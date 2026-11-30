@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 use super::EngineError;
@@ -11,6 +12,7 @@ pub struct PoolPlace {
     pub pool: Arc<dyn PoolIo>,
     pub name: PoolName,
     pub at: u64,
+    losses: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for PoolPlace {
@@ -23,6 +25,7 @@ pub struct Pools {
     pub node: NodeName,
     pub segment: u64,
     pools: HashMap<PoolName, Arc<dyn PoolIo>>,
+    losses: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Default)]
@@ -53,7 +56,12 @@ impl Pools {
             node,
             segment,
             pools,
+            losses: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    pub fn mark(&self) -> Mark {
+        Mark(self.losses.load(Ordering::Acquire))
     }
 
     pub fn place(&self, segment: &Segment) -> Result<PoolPlace, EngineError> {
@@ -75,6 +83,7 @@ impl Pools {
             pool: Arc::clone(pool),
             name: segment.on.clone(),
             at: segment.at,
+            losses: Arc::clone(&self.losses),
         })
     }
 
@@ -114,8 +123,22 @@ impl Pools {
         }
         let place = self.place(&segment)?;
         let header = self.header(kind, ordinal, layer, &place)?;
-        place.pool.write(place.at, &header)?;
-        Ok(place)
+        let mut tries = 0;
+        loop {
+            let mark = self.mark();
+            let written = place
+                .pool
+                .write(place.at, &header)
+                .and_then(|()| flush_all(&[&place], mark));
+            match written {
+                Ok(()) => return Ok(place),
+                Err(failure) if tries < 3 => {
+                    tracing::warn!(%layer, ?place, %failure, "a segment's header was not made safe; writing it again");
+                    tries += 1;
+                }
+                Err(failure) => return Err(failure.into()),
+            }
+        }
     }
 
     pub fn find(&self, layer: &AnyLayer, segments: &[Segment]) -> Result<Found, EngineError> {
@@ -294,13 +317,24 @@ impl Stream {
     }
 }
 
-pub fn flush_all(places: &[&PoolPlace]) -> Result<(), PoolFailure> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mark(u64);
+
+pub fn flush_all(places: &[&PoolPlace], since: Mark) -> Result<(), PoolFailure> {
     let mut flushed: Vec<&PoolName> = Vec::new();
     for place in places {
         if !flushed.contains(&&place.name) {
-            place.pool.flush()?;
+            if let Err(failure) = place.pool.flush() {
+                place.losses.fetch_add(1, Ordering::AcqRel);
+                return Err(failure);
+            }
             flushed.push(&place.name);
         }
     }
-    Ok(())
+    match places.first() {
+        Some(place) if place.losses.load(Ordering::Acquire) != since.0 => Err(PoolFailure(
+            "a flush failed since these writes were made, so they may not be safe; they are written again".to_owned(),
+        )),
+        Some(_) | None => Ok(()),
+    }
 }

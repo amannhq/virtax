@@ -239,3 +239,43 @@ impl PoolIo for FilePool {
         self.send(Command::Write { at, data, done });
     }
 }
+
+fn failure(error: virtax_pool::PoolError) -> PoolFailure {
+    PoolFailure(error.to_string())
+}
+
+impl PoolIo for virtax_pool::PoolVolume {
+    fn size(&self) -> u64 {
+        virtax_pool::PoolVolume::size(self)
+    }
+
+    fn block(&self) -> u32 {
+        virtax_pool::PoolVolume::block(self)
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        virtax_pool::PoolVolume::read(self, at, into).map_err(failure)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        virtax_pool::PoolVolume::write(self, at, data).map_err(failure)
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        virtax_pool::PoolVolume::write_zeroes(self, at, len).map_err(failure)
+    }
+
+    fn flush(&self) -> Result<(), PoolFailure> {
+        virtax_pool::PoolVolume::flush(self).map_err(failure)
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        virtax_pool::PoolVolume::read_then(self, at, len, move |read| done(read.map_err(failure)));
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        virtax_pool::PoolVolume::write_then(self, at, data, move |written| {
+            done(written.map_err(failure))
+        });
+    }
+}

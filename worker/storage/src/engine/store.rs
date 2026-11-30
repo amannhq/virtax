@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 
 use super::format::{HAVE_BYTES, LayerState, PIECE, decode_have, encode_have};
+
+const GRAIN: u64 = 64 << 10;
 use super::place::PoolPlace;
 use super::pool::PoolFailure;
 
@@ -87,6 +89,24 @@ pub enum Opening {
     Fresh { local_from: u64 },
     Pooled { end: u64 },
     Recover,
+}
+
+fn commands(chunk: u64, within: u64, len: u64) -> Vec<(u64, u64)> {
+    let first_from = within / GRAIN * GRAIN;
+    let wanted_to = (within + len.max(1)).min(chunk).div_ceil(GRAIN) * GRAIN;
+    let first_to = wanted_to.min(first_from + PIECE).min(chunk);
+    let mut commands = vec![(first_from, first_to)];
+    let mut split = |from: u64, to: u64| {
+        let mut at = from;
+        while at < to {
+            let next = (at + PIECE).min(to);
+            commands.push((at, next));
+            at = next;
+        }
+    };
+    split(first_to, chunk);
+    split(0, first_from);
+    commands
 }
 
 pub fn escaped(name: &str) -> String {
@@ -307,11 +327,11 @@ impl LayerStore {
         within: u64,
         into: &mut [u8],
     ) -> Result<(), StoreError> {
-        let Some(fetch) = self.fetching(chunk, within)? else {
+        let Some(fetch) = self.fetching(chunk, within, into.len() as u64)? else {
             return self.read_local(chunk * self.chunk + within, into);
         };
-        let first = (within / PIECE) as usize;
-        let last = ((within + into.len() as u64 - 1) / PIECE) as usize;
+        let first = (within / GRAIN) as usize;
+        let last = ((within + into.len() as u64 - 1) / GRAIN) as usize;
         let mut state = fetch.state.lock().map_err(|_| StoreError::Stopped)?;
         loop {
             let mut ready = true;
@@ -335,6 +355,7 @@ impl LayerStore {
         self: &Arc<Self>,
         chunk: u64,
         within: u64,
+        len: u64,
     ) -> Result<Option<Arc<Fetch>>, StoreError> {
         let mut fetching = self.fetching.lock().map_err(|_| StoreError::Stopped)?;
         if let Some(fetch) = fetching.get(&chunk) {
@@ -346,28 +367,25 @@ impl LayerStore {
         let address = chunk * self.chunk;
         let ordinal = self.ordinal(address);
         let place = self.place(ordinal).ok_or(StoreError::NoSegment(address))?;
-        let pieces = self.chunk.div_ceil(PIECE) as usize;
+        let grains = self.chunk.div_ceil(GRAIN) as usize;
         let fetch = Arc::new(Fetch {
             chunk,
             state: Mutex::new(FetchState {
                 data: vec![0; self.chunk as usize],
-                pieces: vec![PieceState::Waiting; pieces],
+                pieces: vec![PieceState::Waiting; grains],
             }),
             arrived: Condvar::new(),
         });
         fetching.insert(chunk, Arc::clone(&fetch));
         drop(fetching);
-        let first = (within / PIECE) as usize;
         let start = place.at + address % self.segment;
-        for index in (first..pieces).chain(0..first) {
+        for (from, to) in commands(self.chunk, within, len) {
             let store = Arc::clone(self);
             let fetch_then = Arc::clone(&fetch);
-            let offset = index as u64 * PIECE;
-            let len = PIECE.min(self.chunk - offset);
             place.pool.read_then(
-                start + offset,
-                len as usize,
-                Box::new(move |read| store.arrived(&fetch_then, index, read)),
+                start + from,
+                (to - from) as usize,
+                Box::new(move |read| store.arrived(&fetch_then, from, read)),
             );
         }
         Ok(Some(fetch))
@@ -376,18 +394,22 @@ impl LayerStore {
     fn arrived(
         self: &Arc<Self>,
         fetch: &Arc<Fetch>,
-        index: usize,
+        from: u64,
         read: Result<Vec<u8>, PoolFailure>,
     ) {
         let Ok(mut state) = fetch.state.lock() else {
             return;
         };
+        let first = (from / GRAIN) as usize;
         let whole = match read {
             Ok(data) => {
-                let from = index * PIECE as usize;
-                let len = data.len().min(state.data.len() - from);
-                state.data[from..from + len].copy_from_slice(&data[..len]);
-                state.pieces[index] = PieceState::Here;
+                let at = from as usize;
+                let len = data.len().min(state.data.len() - at);
+                state.data[at..at + len].copy_from_slice(&data[..len]);
+                let last = (from + len as u64).div_ceil(GRAIN) as usize;
+                for grain in &mut state.pieces[first..last] {
+                    *grain = PieceState::Here;
+                }
                 state
                     .pieces
                     .iter()
@@ -395,7 +417,7 @@ impl LayerStore {
             }
             Err(failure) => {
                 tracing::warn!(layer = self.name, chunk = fetch.chunk, %failure, "a piece of a chunk did not come");
-                state.pieces[index] = PieceState::Failed(failure);
+                state.pieces[first] = PieceState::Failed(failure);
                 if let Ok(mut fetching) = self.fetching.lock() {
                     fetching.remove(&fetch.chunk);
                 }
@@ -459,5 +481,41 @@ impl LayerStore {
 
     pub fn segment_size(&self) -> u64 {
         self.segment
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chunk_is_fetched_once_with_the_asked_bytes_first_in_commands_of_at_most_one_mib() {
+        for (within, len) in [
+            (0, 4096),
+            (9 << 20, 4096),
+            (5 << 20, 3 << 20),
+            ((16 << 20) - 4096, 4096),
+            (0, 16 << 20),
+        ] {
+            let commands = commands(16 << 20, within, len);
+            assert!(commands[0].0 <= within && within < commands[0].1);
+            assert!(
+                commands
+                    .iter()
+                    .all(|(from, to)| from < to && to - from <= PIECE)
+            );
+            let mut sorted = commands.clone();
+            sorted.sort();
+            let mut at = 0;
+            for (from, to) in sorted {
+                assert_eq!(from, at);
+                at = to;
+            }
+            assert_eq!(at, 16 << 20);
+        }
+        assert_eq!(
+            commands(16 << 20, 9 << 20, 4096)[0],
+            (9 << 20, (9 << 20) + GRAIN)
+        );
     }
 }

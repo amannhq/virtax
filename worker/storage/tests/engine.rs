@@ -27,7 +27,11 @@ struct Record {
 
 impl Record {
     fn new(pool: &str, size: u64, segment: u64) -> Self {
-        let segments = (0..size / segment)
+        Self::range(pool, 0, size, segment)
+    }
+
+    fn range(pool: &str, from: u64, to: u64, segment: u64) -> Self {
+        let segments = (from / segment..to / segment)
             .map(|index| Segment {
                 on: PoolName::from(pool),
                 at: index * segment,
@@ -527,7 +531,7 @@ fn readers_of_one_chunk_share_one_fetch_and_the_first_bytes_come_first() {
     let reader = place.worker("worker-1");
     let copy = reader.warm(&VolumeName::from("copy")).expect("warm");
     place.pool.set_delay(Duration::from_millis(25));
-    let before = place.pool.commands();
+    let before = place.pool.read_bytes();
     let mut readers = Vec::new();
     for index in 0..12u64 {
         let copy = Arc::clone(&copy);
@@ -542,10 +546,11 @@ fn readers_of_one_chunk_share_one_fetch_and_the_first_bytes_come_first() {
     for reader in readers {
         reader.join().expect("a reader");
     }
+    thread::sleep(Duration::from_millis(500));
     assert_eq!(
-        place.pool.commands() - before,
-        16,
-        "one chunk is 16 commands of 1 MiB"
+        place.pool.read_bytes() - before,
+        16 * MIB,
+        "the readers of one chunk did not share one fetch"
     );
     let first = Instant::now();
     let mut data = vec![0; 4096];
@@ -896,4 +901,237 @@ fn an_imported_file_is_a_base_layer() {
         read_before,
         "the importing worker read the pool"
     );
+}
+
+fn counted(seed: u64, len: usize) -> Vec<u8> {
+    let mut data = Vec::with_capacity(len);
+    let mut value = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    while data.len() < len {
+        value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        data.extend_from_slice(&value.to_le_bytes());
+    }
+    data.truncate(len);
+    data
+}
+
+fn uuid(text: &str) -> [u8; 16] {
+    let hex: String = text.chars().filter(|c| *c != '-').collect();
+    let mut out = [0; 16];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).expect("a uuid");
+    }
+    out
+}
+
+fn spread(mut times: Vec<Duration>) -> String {
+    times.sort();
+    format!(
+        "min {:?} median {:?} max {:?} of {}",
+        times[0],
+        times[times.len() / 2],
+        times[times.len() - 1],
+        times.len()
+    )
+}
+
+#[test]
+#[ignore = "needs the pool: run by worker/storage/try/engine-on-worker"]
+fn on_the_pool() {
+    let host_id = std::env::var("VIRTAX_ENGINE_HOST_ID").expect("VIRTAX_ENGINE_HOST_ID");
+    let local = std::path::PathBuf::from(
+        std::env::var("VIRTAX_ENGINE_LOCAL")
+            .unwrap_or_else(|_| "/var/tmp/virtax-engine".to_owned()),
+    );
+    let run = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock")
+        .as_secs();
+    let gib = 1u64 << 30;
+    let target = virtax_pool::Target {
+        paths: (180..196)
+            .map(|last| std::net::SocketAddr::from(([10, 248, 213, last], 4420)))
+            .collect(),
+        subsystem: "nqn.2024-08.com.vastdata:67d8742a-30d3-5c08-80df-405e43fae9a3:storage-test-32715:storage-test-32715-block".to_owned(),
+        host_nqn: "nqn.2014-08.sh.latitude:id:sv-ogXka9ZxM0JdB".to_owned(),
+        host_id: uuid(&host_id),
+    };
+    let volume = virtax_pool::PoolVolume::connect(&virtax_pool::Config {
+        target,
+        nguid: uuid("91cfa70d-b9f2-45d5-8c87-26d8c80e4e54"),
+        connections: 8,
+        timeout: Duration::from_secs(10),
+    })
+    .expect("storage-2");
+    assert!(
+        volume.size() >= 192 * gib,
+        "storage-2 is {} bytes",
+        volume.size()
+    );
+    println!(
+        "storage-2: {} bytes in blocks of {}",
+        volume.size(),
+        volume.block()
+    );
+    let pool: Arc<dyn PoolIo> = Arc::new(volume);
+    let record = Record::range("storage-2", 64 * gib, 192 * gib, 64 * MIB);
+    let worker = |node: &str| {
+        Engine::new(EngineConfig {
+            node: NodeName::from(node),
+            local: local.join(node),
+            pools: HashMap::from([(PoolName::from("storage-2"), Arc::clone(&pool))]),
+            chunk: 16 * MIB,
+            segment: 64 * MIB,
+            cluster: record.view(node),
+        })
+        .expect("an engine")
+    };
+    let name = |what: &str| format!("try-{run}-{what}");
+    let size = 8 * gib;
+    let written = 2 * gib;
+    record.put(&name("v"), size, &[], Some(&name("v-0")), None);
+    let first = worker("worker-0");
+    let disk = first.warm(&VolumeName::from(name("v"))).expect("warm");
+    let started = Instant::now();
+    for index in 0..written / MIB {
+        disk.write(index * MIB, &counted(index, MIB as usize))
+            .expect("a write");
+    }
+    let wrote = started.elapsed();
+    disk.flush().expect("a flush");
+    settle(&first);
+    let pushed = started.elapsed();
+    println!(
+        "push: {} MiB written locally in {wrote:?}, all in the pool after {pushed:?}: {:.0} MiB/s",
+        written / MIB,
+        (written / MIB) as f64 / pushed.as_secs_f64()
+    );
+    let mut seed = run;
+    let mut small = HashMap::new();
+    let started = Instant::now();
+    for _ in 0..20_000 {
+        seed = next(seed);
+        let at = (seed >> 20) % (written / 4096) * 4096;
+        let data = counted(seed, 4096);
+        disk.write(at, &data).expect("a write");
+        small.insert(at, data);
+    }
+    settle(&first);
+    println!(
+        "push: 20000 writes of 4 KiB in the pool after {:?}",
+        started.elapsed()
+    );
+    let started = Instant::now();
+    first
+        .freeze(&VolumeName::from(name("v")), LayerName::from(name("v-1")))
+        .expect("freeze");
+    let froze = started.elapsed();
+    settle(&first);
+    println!(
+        "freeze: {froze:?}; the frozen layer whole in the pool after {:?}",
+        started.elapsed()
+    );
+    record.put(&name("c"), size, &[&name("v-0")], Some(&name("c-0")), None);
+    let second = worker("worker-1");
+    let started = Instant::now();
+    let copy = second
+        .warm(&VolumeName::from(name("c")))
+        .expect("warm the copy");
+    println!("warm: the copy's whole map in {:?}", started.elapsed());
+    let expect = |at: u64, len: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        let mut block = at / 4096 * 4096;
+        while out.len() < len {
+            let mib = block / MIB;
+            let data = small.get(&block).cloned().unwrap_or_else(|| {
+                counted(mib, MIB as usize)[(block % MIB) as usize..][..4096].to_vec()
+            });
+            out.extend_from_slice(&data);
+            block += 4096;
+        }
+        out
+    };
+    let chunks = written / (16 * MIB);
+    let mut firsts = Vec::new();
+    let mut wholes = Vec::new();
+    for sample in 0..40u64 {
+        seed = next(seed);
+        let chunk = sample * (chunks / 40);
+        if sample % 2 == 0 {
+            let at = chunk * 16 * MIB + (seed >> 24) % (16 * MIB / 4096) * 4096;
+            let mut data = vec![0; 4096];
+            let started = Instant::now();
+            copy.read(at, &mut data).expect("a read");
+            firsts.push(started.elapsed());
+            assert!(data == expect(at, 4096), "4 KiB at {at} differ");
+        } else {
+            let at = chunk * 16 * MIB;
+            let mut data = vec![0; (16 * MIB) as usize];
+            let started = Instant::now();
+            copy.read(at, &mut data).expect("a read");
+            wholes.push(started.elapsed());
+            assert!(data == expect(at, data.len()), "the chunk at {at} differs");
+        }
+    }
+    println!(
+        "read: the first 4 KiB of an unfetched chunk: {}",
+        spread(firsts)
+    );
+    println!("read: a whole chunk of 16 MiB: {}", spread(wholes));
+    let started = Instant::now();
+    let mut data = vec![0; (256 * MIB) as usize];
+    copy.read(gib, &mut data).expect("a read");
+    let took = started.elapsed();
+    assert!(data == expect(gib, data.len()));
+    println!(
+        "read: 256 MiB in order in {took:?}: {:.0} MiB/s",
+        256.0 / took.as_secs_f64()
+    );
+    let memory_size = 512 * MIB;
+    let memory = counted(run, memory_size as usize);
+    let pages = vec![
+        Pages {
+            from: Bytes(0),
+            size: Bytes(64 * MIB),
+        },
+        Pages {
+            from: Bytes(100 * MIB),
+            size: Bytes(memory_size - 100 * MIB),
+        },
+    ];
+    let layer = MemoryLayerName::try_from(name("m").as_str()).expect("a name");
+    let source = Source {
+        pages: pages.clone(),
+        memory: memory.clone(),
+        fail_after: None,
+        reads: AtomicU64::new(0),
+    };
+    let started = Instant::now();
+    first.save_memory(&layer, &source).expect("save");
+    let saved = started.elapsed();
+    let sink = Sink {
+        memory: Mutex::new(vec![0; memory_size as usize]),
+        written: Mutex::new(Vec::new()),
+        finished: AtomicBool::new(false),
+    };
+    let started = Instant::now();
+    second.bring_memory(&layer, &sink).expect("bring");
+    let brought = started.elapsed();
+    let total = memory_size - 36 * MIB;
+    println!(
+        "memory: {} MiB saved in {saved:?} ({:.0} MiB/s), brought in {brought:?} ({:.0} MiB/s)",
+        total / MIB,
+        (total / MIB) as f64 / saved.as_secs_f64(),
+        (total / MIB) as f64 / brought.as_secs_f64()
+    );
+    let held = sink.memory.lock().expect("sink");
+    for run in &pages {
+        let range = run.from.0 as usize..(run.from.0 + run.size.0) as usize;
+        assert!(held[range.clone()] == memory[range]);
+    }
+    drop(held);
+    first.stop();
+    second.stop();
+    drop((first, second));
+    std::fs::remove_dir_all(&local).expect("the local directory removed");
+    println!("on the pool: done");
 }
