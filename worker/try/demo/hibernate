@@ -7,8 +7,9 @@ hibernate() {
     module_up
     worker_up "$node"
     si "$node" import base "$bin/root.ext4"
+    prepared
     si "$node" volume m1.root --size-mib "$root_mib" --over base
-    si "$node" create m1 --disk root=m1.root --address 192.168.79.2
+    si "$node" create m1 --disk root=m1.root --address 192.168.79.2 --memory-mib "$memory_mib"
     with_tmpfs "$node" m1
     si "$node" run m1 'echo "in memory before the sleep" >/dev/shm/mark; echo "on the disk before the sleep" >/disk-mark; sync; cat /proc/uptime'
     si "$node" hibernate m1

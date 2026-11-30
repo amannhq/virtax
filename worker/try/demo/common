@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+shopt -s lastpipe
 export PATH="$HOME/.cargo/bin:$PATH:/usr/sbin:/sbin"
 
 demo=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -18,6 +19,32 @@ for argument in "$@"; do
     esac
 done
 set -- "${given[@]}"
+
+memory_mib=${VIRTAX_DEMO_MEMORY_MIB:-512}
+touch_mib=${VIRTAX_DEMO_TOUCH_MIB:-0}
+began=$(date +%s.%N)
+build_s=0
+copy_s=0
+host_preparation_s=0
+demonstration_s=0
+cleanup_s=0
+
+since() {
+    awk -v from="$1" -v to="$(date +%s.%N)" 'BEGIN { printf "%.1f", to - from }'
+}
+
+add() {
+    awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f", a + b }'
+}
+
+timings() {
+    local status=$?
+    if [ $status -eq 0 ]; then
+        echo "virtax-demo: timings of $(basename "$0"): build and module gate ${build_s} s; preparation $(add "$copy_s" "$host_preparation_s") s (copying to the hosts ${copy_s} s, on the hosts ${host_preparation_s} s: module, storage server, stand-in, base imported); demonstration ${demonstration_s} s; cleaning up ${cleanup_s} s; in all $(since "$began") s"
+    fi
+}
+
+trap timings EXIT
 
 data_mib=640
 image_mib=1024
@@ -38,6 +65,8 @@ with_data() {
 }
 
 build() {
+    local started
+    started=$(date +%s.%N)
     "$repository/worker/vmm/try/guest" "$cache" >/dev/null
     with_data
     cd "$repository"
@@ -62,16 +91,19 @@ build() {
         echo "virtax-demo: this build of the host module passed in a virtual machine first"
     fi
     cd "$repository"
+    build_s=$(since "$started")
 }
 
 ship() {
-    local host=$1
+    local host=$1 started
+    started=$(date +%s.%N)
     ssh "$host" "test \"\$(uname -r)\" = '$release' || { echo 'the host runs another kernel than $release' >&2; exit 1; }
         if [ -e $remote ] || grep -q '^virtax_host ' /proc/modules; then echo 'a demonstration is running there or was not cleaned up' >&2; exit 1; fi
         mkdir -p $remote/bin"
     scp -q target/release/virtax-vmm target/release/virtax-worker target/release/virtax-stand-in \
         "$module" "$cache/vmlinuz" "$host:$remote/bin/"
     scp -q "$cache/root-data.ext4" "$host:$remote/bin/root.ext4"
+    copy_s=$(add "$copy_s" "$(since "$started")")
 }
 
 on() {
@@ -80,12 +112,22 @@ on() {
     local bounded="timeout --signal=INT $limit_seconds"
     [ -n "$over_the_limit" ] && bounded=""
     {
-        echo "over_the_limit=$over_the_limit"
+        echo "over_the_limit=$over_the_limit memory_mib=$memory_mib touch_mib=$touch_mib"
         cat "$demo/on-host"
         declare -f "$steps" ${helpers:-}
         printf '%q ' "$steps" "$@"
         echo
-    } | ssh "$host" "sudo flock -w 3600 /run/lock/virtax-host.lock $bounded bash -s"
+    } | ssh "$host" "sudo flock -w 3600 /run/lock/virtax-host.lock $bounded bash -s" | while IFS= read -r line; do
+        case "$line" in
+        "virtax-demo-time: "*)
+            read -r _ preparation demonstration cleanup <<<"$line"
+            host_preparation_s=$(add "$host_preparation_s" "${preparation#*=}")
+            demonstration_s=$(add "$demonstration_s" "${demonstration#*=}")
+            cleanup_s=$(add "$cleanup_s" "${cleanup#*=}")
+            ;;
+        *) echo "$line" ;;
+        esac
+    done
 }
 
 carry_record() {

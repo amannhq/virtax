@@ -24,6 +24,37 @@ declare -A host_ids=(
     [worker-1b]=0e47c8c3-bcbb-420d-bad5-4b68593c31a4
 )
 
+begun=$(date +%s.%N)
+mark=$begun
+phase=preparing
+preparing_s=0
+demonstrating_s=0
+
+elapsed() {
+    awk -v from="$1" -v to="$2" 'BEGIN { printf "%.1f", to - from }'
+}
+
+switch() {
+    local now spent
+    now=$(date +%s.%N)
+    spent=$(elapsed "$mark" "$now")
+    case "$phase" in
+    preparing) preparing_s=$(awk -v a="$preparing_s" -v b="$spent" 'BEGIN { printf "%.1f", a + b }') ;;
+    demonstrating) demonstrating_s=$(awk -v a="$demonstrating_s" -v b="$spent" 'BEGIN { printf "%.1f", a + b }') ;;
+    esac
+    mark=$now
+    phase=$1
+}
+
+prepared() {
+    switch demonstrating
+    say "prepared ($preparing_s s of preparation on this host so far)"
+}
+
+preparing() {
+    switch preparing
+}
+
 say() {
     echo "virtax-demo: $*"
 }
@@ -188,7 +219,10 @@ si() {
 }
 
 with_tmpfs() {
-    si "$1" run "$2" 'mkdir -p /dev/shm && mount -t tmpfs shm /dev/shm && echo /dev/shm is in memory'
+    si "$1" run "$2" 'mkdir -p /dev/shm && mount -t tmpfs -o size=90% shm /dev/shm && echo /dev/shm is in memory'
+    if [ "${touch_mib:-0}" -gt 0 ]; then
+        si "$1" run "$2" "dd if=/dev/urandom of=/dev/shm/touched bs=1M count=$touch_mib 2>&1 | tail -n 1"
+    fi
 }
 
 read_data() {
@@ -204,9 +238,11 @@ served() {
 }
 
 cleanup() {
-    local status=$?
+    local status=$? cleaning
     trap - EXIT
     set +e
+    switch cleaning
+    cleaning=$mark
     if [ $status -ne 0 ]; then
         for log in "$remote"/run/*/*.log; do
             [ -f "$log" ] || continue
@@ -228,6 +264,7 @@ cleanup() {
         cp "$record" "$kept"
     fi
     rm -rf "$remote"
+    echo "virtax-demo-time: preparation=$preparing_s demonstration=$demonstrating_s cleanup=$(elapsed "$cleaning" "$(date +%s.%N)")"
     say "cleaned up: $(ls -d /var/tmp/virtax* 2>/dev/null | tr '\n' ' ')$(ip -o link show | grep -c 'virtax-w') virtax-w devices, module $(grep -c '^virtax_host ' /proc/modules) loaded"
     exit $status
 }

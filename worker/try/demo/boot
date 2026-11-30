@@ -7,8 +7,9 @@ boot() {
     module_up
     worker_up "$node"
     si "$node" import base "$bin/root.ext4"
+    prepared
     si "$node" volume m1.root --size-mib "$root_mib" --over base
-    si "$node" create m1 --disk root=m1.root --address 192.168.79.2
+    si "$node" create m1 --disk root=m1.root --address 192.168.79.2 --memory-mib "$memory_mib"
     si "$node" run m1 'grep " / " /proc/mounts; cat /sys/block/vda/size'
     si "$node" run m1 'dd if=/dev/urandom of=/written bs=1M count=16 2>/dev/null && sync && sha256sum /written'
     sleep 5
