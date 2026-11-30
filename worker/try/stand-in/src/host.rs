@@ -1,4 +1,4 @@
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 use virtax_host_module as module;
 use virtax_machine::Bytes;
 
@@ -74,22 +74,32 @@ impl Module {
     }
 
     pub fn receive(&self, name: &MemoryLayerName, size: u64) -> anyhow::Result<()> {
-        let _ = (name, size);
-        Err(anyhow!("receive is not in the host module yet"))
+        self.0
+            .receive(&layer(name)?, Bytes(size))?
+            .with_context(|| format!("memory layer {name} cannot be received"))?;
+        Ok(())
     }
 
     pub fn holds(&self, name: &MemoryLayerName) -> anyhow::Result<Present> {
-        let _ = name;
-        Err(anyhow!("holds is not in the host module yet"))
+        Ok(match self.0.holds(&layer(name)?)? {
+            Ok(pages) => Present::Holds(pages.iter().map(|run| run.size.0).sum()),
+            Err(module::NoSuchLayer { .. }) => Present::Absent,
+        })
     }
 
     pub fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome> {
-        let _ = region;
-        Err(anyhow!("remove is not in the host module yet"))
+        Ok(match self.0.remove(&region_name(region)?)? {
+            Ok(_) => Outcome::Done,
+            Err(module::RemoveFailure::NoSuchRegion(_)) => Outcome::Missing,
+            Err(module::RemoveFailure::RegionInUse(_)) => Outcome::InUse,
+        })
     }
 
     pub fn forget(&self, name: &MemoryLayerName) -> anyhow::Result<Outcome> {
-        let _ = name;
-        Err(anyhow!("forget is not in the host module yet"))
+        Ok(match self.0.forget(&layer(name)?)? {
+            Ok(_) => Outcome::Done,
+            Err(module::ForgetFailure::NoSuchLayer(_)) => Outcome::Missing,
+            Err(module::ForgetFailure::LayerInUse(_)) => Outcome::InUse,
+        })
     }
 }

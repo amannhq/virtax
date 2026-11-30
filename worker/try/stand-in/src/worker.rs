@@ -115,11 +115,35 @@ impl Worker {
             Request::Wake { machine } => self.wake(&machine).await,
             Request::Remove { machine } => self.remove(&machine).await,
             Request::Run { machine, command } => self.run(&machine, &command).await,
+            Request::Import { layer, file } => self.import(layer, file).await,
             Request::Show => Ok(self.cluster.read(show)),
             Request::Module => self.module_left(),
             Request::Drop => self.drop_local().await,
             Request::Quit => Ok(vec!["virtax-stand-in: quitting".into()]),
         }
+    }
+
+    async fn import(&self, layer: LayerName, file: std::path::PathBuf) -> anyhow::Result<Lines> {
+        let cluster = self.cluster.clone();
+        let pools = self.config.pools.clone();
+        let local = self.config.work.join("import");
+        let since = Instant::now();
+        let named = layer.clone();
+        let size = tokio::task::spawn_blocking(move || {
+            crate::import::import(&cluster, &pools, &local, &named, &file)
+        })
+        .await??;
+        let segments = self.cluster.read(|record| {
+            record
+                .layers
+                .get(&layer)
+                .map_or(0, |found| found.segments.len())
+        });
+        Ok(vec![format!(
+            "virtax-stand-in: imported frozen layer {layer} of {} into the pool in {}, in {segments} segments",
+            mib(size),
+            ms(since.elapsed())
+        )])
     }
 
     fn volume(&self, volume: VolumeName, size: u64, over: &[LayerName]) -> anyhow::Result<Lines> {

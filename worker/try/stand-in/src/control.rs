@@ -48,6 +48,10 @@ pub enum Request {
         machine: MachineId,
         command: String,
     },
+    Import {
+        layer: LayerName,
+        file: std::path::PathBuf,
+    },
     Show,
     Module,
     Drop,

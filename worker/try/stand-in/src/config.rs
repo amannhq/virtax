@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::import::Pool;
 use crate::names::NodeName;
 use crate::record::Stretch;
 
@@ -17,14 +18,8 @@ pub struct Config {
     pub kernel: PathBuf,
     pub work: PathBuf,
     pub prefix: String,
-    pub new: New,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct New {
-    pub segment: u64,
-    pub pools: Vec<Stretch>,
+    pub stretches: Vec<Stretch>,
+    pub pools: Vec<Pool>,
 }
 
 impl Config {

@@ -2,6 +2,7 @@ mod cluster;
 mod config;
 mod control;
 mod host;
+mod import;
 mod link;
 mod names;
 mod record;
@@ -86,6 +87,10 @@ enum Command {
         #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
     },
+    Import {
+        layer: LayerName,
+        file: PathBuf,
+    },
     Show,
     Module,
     Drop,
@@ -140,6 +145,7 @@ impl Command {
                 machine,
                 command: command.join(" "),
             },
+            Self::Import { layer, file } => Request::Import { layer, file },
             Self::Show => Request::Show,
             Self::Module => Request::Module,
             Self::Drop => Request::Drop,
@@ -182,7 +188,7 @@ async fn work(config: PathBuf) -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.work)?;
     let record = match config.record.exists() {
         true => Record::load(&config.record).context("the record")?,
-        false => Record::new(config.new.segment, config.new.pools.clone()),
+        false => Record::new(virtax_storage::engine::SEGMENT, config.stretches.clone()),
     };
     let cluster = Arc::new(cluster::Cluster::new(
         config.node.clone(),
