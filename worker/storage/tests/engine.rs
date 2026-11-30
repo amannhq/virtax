@@ -1497,7 +1497,7 @@ fn bring_on_the_pool() {
     });
     let mut in_flight = 0;
     loop {
-        while in_flight < 256 {
+        while in_flight < 1024 {
             let Some((at, len)) = commands.next() else {
                 break;
             };
@@ -1515,7 +1515,7 @@ fn bring_on_the_pool() {
     }
     let took = started.elapsed();
     println!(
-        "pool: the layers' {} segments read whole with virtax-pool, 256 MiB in flight, {} MiB in {took:?}: {}",
+        "pool: the layers' {} segments read whole with virtax-pool, 1024 MiB in flight, {} MiB in {took:?}: {}",
         segments.len(),
         read_bytes / MIB,
         rate(read_bytes, took)
