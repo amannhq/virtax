@@ -13,6 +13,7 @@ pub const NOT_SHARED: u32 = 4;
 pub const NO_SUCH_MEMORY: u32 = 5;
 pub const LAYER_IN_USE: u32 = 6;
 pub const REGION_IN_USE: u32 = 7;
+pub const LAYER_INCOMPLETE: u32 = 8;
 
 pub const PROVIDED: u32 = 0;
 pub const SHARED: u32 = 1;

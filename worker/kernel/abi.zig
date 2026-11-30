@@ -14,6 +14,7 @@ pub const Failure = enum(u32) {
     no_such_memory = 5,
     layer_in_use = 6,
     region_in_use = 7,
+    layer_incomplete = 8,
 };
 
 pub const Is = enum(u32) {
