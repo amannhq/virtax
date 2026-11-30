@@ -1727,11 +1727,16 @@ version = "0.0.0"
 dependencies = [
  "prost",
  "protox",
+ "tempfile",
+ "thiserror",
  "tokio",
  "tokio-util",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "tracing",
+ "virtax-host-module",
+ "virtax-machine",
  "virtax-program",
 ]
 

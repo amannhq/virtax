@@ -1,0 +1,143 @@
+use std::fmt;
+
+pub use virtax_host_module::MemoryLayerName;
+pub use virtax_machine::VolumeName;
+
+macro_rules! name {
+    ($($name:ident),*) => {$(
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub struct $name(String);
+
+        impl $name {
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl From<String> for $name {
+            fn from(name: String) -> Self {
+                Self(name)
+            }
+        }
+
+        impl From<&str> for $name {
+            fn from(name: &str) -> Self {
+                Self(name.to_owned())
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(name: $name) -> Self {
+                name.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    )*};
+}
+
+name!(LayerName, NodeName, PoolName);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AnyLayer {
+    Disk(LayerName),
+    Memory(MemoryLayerName),
+}
+
+impl AnyLayer {
+    pub fn as_str(&self) -> &str {
+        match self {
+            AnyLayer::Disk(layer) => layer.as_str(),
+            AnyLayer::Memory(layer) => layer.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for AnyLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AnyLayer::Disk(layer) => write!(f, "disk layer {layer}"),
+            AnyLayer::Memory(layer) => write!(f, "memory layer {layer}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chain {
+    pub frozen: Vec<LayerName>,
+    pub live: Option<LayerName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Volume {
+    pub name: VolumeName,
+    pub size: u64,
+    pub chain: Chain,
+    pub open: Option<NodeName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Use {
+    Free,
+    Held { by: NodeName, layer: AnyLayer },
+    Sealed { layer: AnyLayer },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Segment {
+    pub on: PoolName,
+    pub at: u64,
+    pub usage: Use,
+}
+
+impl Segment {
+    pub fn layer(&self) -> Option<&AnyLayer> {
+        match &self.usage {
+            Use::Free => None,
+            Use::Held { layer, .. } | Use::Sealed { layer } => Some(layer),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Told {
+    Frozen { volume: VolumeName, live: LayerName },
+    Pushed { layer: LayerName, through: u64 },
+    Whole(AnyLayer),
+    Here(MemoryLayerName),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("no such volume {volume}")]
+pub struct NoSuchVolume {
+    pub volume: VolumeName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the pool has no free segment")]
+pub struct PoolFull;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("no such layer of memory {layer}")]
+pub struct NoSuchLayer {
+    pub layer: MemoryLayerName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Asking<E> {
+    #[error(transparent)]
+    No(E),
+    #[error("the worker did not answer: {0}")]
+    Unanswered(String),
+}
+
+pub trait Cluster: Send + Sync {
+    fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>>;
+    fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>>;
+    fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>>;
+    fn tell(&self, told: Told);
+}
