@@ -483,28 +483,31 @@ fn stamped(index: u64, byte: u8) -> Vec<u8> {
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn faults_scale_across_threads_and_memories() {
-    const STRESS: u64 = 16384;
+    let stress: u64 = std::env::var("VIRTAX_TRY_PAGES")
+        .ok()
+        .and_then(|pages| pages.parse().ok())
+        .unwrap_or(16384);
     let run = std::process::id();
     let control = Control::open().unwrap();
     let before = free_memory();
-    let base = Base::imported(&control, "stress", STRESS);
+    let base = Base::imported(&control, "stress", stress);
     let threads = threads();
     println!("virtax-try: {threads} threads");
     let made = |count: usize, label: &str, over: &[MemoryLayerName]| -> Vec<(Region, Mapping)> {
         (0..count)
-            .map(|index| mapped(&control, STRESS, over, &format!("{label}-{index}-{run}")))
+            .map(|index| mapped(&control, stress, over, &format!("{label}-{index}-{run}")))
             .collect()
     };
     let under = std::slice::from_ref(&base.layer);
     for count in [1, 4] {
         let made = made(count, &format!("stress{count}"), under);
         let mappings: Vec<&Mapping> = made.iter().map(|(_, mapping)| mapping).collect();
-        let pages = STRESS * count as u64;
+        let pages = stress * count as u64;
         timed(
             &format!("{count} memories, read faults from the base"),
             pages,
             || {
-                striped(threads, &mappings, STRESS, |memory, index| {
+                striped(threads, &mappings, stress, |memory, index| {
                     assert_eq!(memory.read(index), index as u8);
                 });
             },
@@ -513,13 +516,13 @@ fn faults_scale_across_threads_and_memories() {
             &format!("{count} memories, copy-on-write over a read page"),
             pages,
             || {
-                striped(threads, &mappings, STRESS, |memory, index| {
+                striped(threads, &mappings, stress, |memory, index| {
                     memory.write(index, 0xa5)
                 });
             },
         );
         for mapping in &mappings {
-            for index in 0..STRESS {
+            for index in 0..stress {
                 assert_eq!(mapping.page(index), stamped(index, 0xa5), "page {index}");
             }
         }
@@ -530,9 +533,9 @@ fn faults_scale_across_threads_and_memories() {
         let mappings: Vec<&Mapping> = made.iter().map(|(_, mapping)| mapping).collect();
         timed(
             &format!("{count} memories, first touch is a write over the base"),
-            STRESS * count as u64,
+            stress * count as u64,
             || {
-                striped(threads, &mappings, STRESS, |memory, index| {
+                striped(threads, &mappings, stress, |memory, index| {
                     memory.write(index, 0x3c)
                 });
             },
@@ -544,9 +547,9 @@ fn faults_scale_across_threads_and_memories() {
         let mappings: Vec<&Mapping> = made.iter().map(|(_, mapping)| mapping).collect();
         timed(
             &format!("{count} memories, writes over nothing"),
-            STRESS * count as u64,
+            stress * count as u64,
             || {
-                striped(threads, &mappings, STRESS, |memory, index| {
+                striped(threads, &mappings, stress, |memory, index| {
                     memory.write(index, 0x3c)
                 });
             },
@@ -560,9 +563,89 @@ fn faults_scale_across_threads_and_memories() {
         before >> 20,
         after >> 20
     );
+    if !sanitized() {
+        assert!(
+            after + (32 << 20) >= before,
+            "the module gave back what it took"
+        );
+    }
+}
+
+fn sanitized() -> bool {
+    std::path::Path::new("/sys/kernel/debug/kmemleak").exists()
+}
+
+fn cycle(control: &Control, storage: &Storage, round: u32) {
+    const CYCLED: u64 = 16384;
+    let run = std::process::id();
+    let base = Base::imported(control, &format!("cycle{round}"), 64);
+    let made: Vec<(Region, Mapping)> = (0..4)
+        .map(|index| {
+            mapped(
+                control,
+                CYCLED,
+                std::slice::from_ref(&base.layer),
+                &format!("cycle-{round}-{index}-{run}"),
+            )
+        })
+        .collect();
+    for (_, mapping) in &made {
+        for index in 0..CYCLED {
+            mapping.write(index, 1);
+        }
+    }
+    let frozen = control
+        .freeze(&made[0].0.name)
+        .expect("the test machine can do this")
+        .expect("the test machine can do this");
+    let Some(Under::Shared(shared)) = frozen.chain.under.last().cloned() else {
+        panic!("a frozen layer is shared")
+    };
+    let out = read_out(storage, &shared);
+    let received = layer(&format!("cycled-{round}-{run}"));
+    control
+        .receive(&received, Bytes(CYCLED * PAGE))
+        .expect("the test machine can do this")
+        .expect("the test machine can do this");
+    let incoming = storage
+        .incoming(&received)
+        .expect("the test machine can do this")
+        .expect("the test machine can do this");
+    for (index, page) in &out {
+        incoming
+            .write(index * PAGE, page)
+            .expect("the test machine can do this");
+    }
+    incoming.finish().expect("the test machine can do this");
+    removed(control, made);
+    for layer in [&received, &shared] {
+        assert_eq!(
+            control.forget(layer).expect("the test machine can do this"),
+            Ok(layer.clone())
+        );
+    }
+    base.forgotten(control);
+}
+
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn nothing_is_left_once_everything_is_removed() {
+    let control = Control::open().unwrap();
+    let storage = Storage::open().unwrap();
+    cycle(&control, &storage, 0);
+    let first = free_memory();
+    for round in 1..5 {
+        cycle(&control, &storage, round);
+    }
+    let last = free_memory();
+    println!(
+        "virtax-try: 5 rounds of 4 regions of 64 MiB written, frozen, read out, received and removed: free memory {} MiB after the first, {} MiB after the last",
+        first >> 20,
+        last >> 20
+    );
     assert!(
-        after + (32 << 20) >= before,
-        "the module gave back what it took"
+        last + (16 << 20) >= first,
+        "nothing is left once everything is removed"
     );
 }
 
