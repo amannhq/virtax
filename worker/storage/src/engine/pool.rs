@@ -1,0 +1,281 @@
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the pool failed: {0}")]
+pub struct PoolFailure(pub String);
+
+pub type ReadDone = Box<dyn FnOnce(Result<Vec<u8>, PoolFailure>) + Send>;
+pub type WriteDone = Box<dyn FnOnce(Result<(), PoolFailure>) + Send>;
+
+pub trait PoolIo: Send + Sync {
+    fn size(&self) -> u64;
+    fn block(&self) -> u32;
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure>;
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure>;
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure>;
+    fn flush(&self) -> Result<(), PoolFailure>;
+    fn read_then(&self, at: u64, len: usize, done: ReadDone);
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone);
+}
+
+enum Command {
+    Read {
+        at: u64,
+        len: usize,
+        done: ReadDone,
+    },
+    Write {
+        at: u64,
+        data: Arc<[u8]>,
+        done: WriteDone,
+    },
+}
+
+struct FileShared {
+    file: File,
+    size: u64,
+    block: u32,
+    delay: AtomicU64,
+    broken: AtomicBool,
+    commands: AtomicU64,
+    read_bytes: AtomicU64,
+    written_bytes: AtomicU64,
+}
+
+impl FileShared {
+    fn check(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        let block = u64::from(self.block);
+        if !at.is_multiple_of(block) || !len.is_multiple_of(block) {
+            return Err(PoolFailure(format!(
+                "{len} bytes at {at} are not whole blocks of {block}"
+            )));
+        }
+        match at.checked_add(len) {
+            Some(end) if end <= self.size => Ok(()),
+            _ => Err(PoolFailure(format!(
+                "{len} bytes at {at} go past the end of the volume ({})",
+                self.size
+            ))),
+        }
+    }
+
+    fn count(&self) -> Result<(), PoolFailure> {
+        self.commands.fetch_add(1, Ordering::Relaxed);
+        if self.broken.load(Ordering::Relaxed) {
+            return Err(PoolFailure("the file pool is broken on purpose".to_owned()));
+        }
+        let nanos = self.delay.load(Ordering::Relaxed);
+        if nanos > 0 {
+            thread::sleep(Duration::from_nanos(nanos));
+        }
+        Ok(())
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.check(at, into.len() as u64)?;
+        self.count()?;
+        self.read_bytes
+            .fetch_add(into.len() as u64, Ordering::Relaxed);
+        self.file
+            .read_exact_at(into, at)
+            .map_err(|error| PoolFailure(error.to_string()))
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        self.check(at, data.len() as u64)?;
+        self.count()?;
+        self.written_bytes
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        self.file
+            .write_all_at(data, at)
+            .map_err(|error| PoolFailure(error.to_string()))
+    }
+}
+
+pub struct FilePool {
+    shared: Arc<FileShared>,
+    queue: Mutex<mpsc::Sender<Command>>,
+}
+
+impl FilePool {
+    pub fn create(path: &Path, size: u64, block: u32) -> std::io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        if file.metadata()?.len() < size {
+            file.set_len(size)?;
+        }
+        Ok(Self::with(file, size, block, 8))
+    }
+
+    pub fn set_delay(&self, delay: Duration) {
+        let nanos = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
+        self.shared.delay.store(nanos, Ordering::Relaxed);
+    }
+
+    fn with(file: File, size: u64, block: u32, threads: usize) -> Self {
+        let shared = Arc::new(FileShared {
+            file,
+            size,
+            block,
+            delay: AtomicU64::new(0),
+            broken: AtomicBool::new(false),
+            commands: AtomicU64::new(0),
+            read_bytes: AtomicU64::new(0),
+            written_bytes: AtomicU64::new(0),
+        });
+        let (sender, receiver) = mpsc::channel::<Command>();
+        let receiver = Arc::new(Mutex::new(receiver));
+        for _ in 0..threads {
+            let receiver = Arc::clone(&receiver);
+            let weak = Arc::downgrade(&shared);
+            thread::spawn(move || {
+                loop {
+                    let command = {
+                        let Ok(receiver) = receiver.lock() else {
+                            return;
+                        };
+                        receiver.recv()
+                    };
+                    let Ok(command) = command else { return };
+                    let Some(shared) = weak.upgrade() else { return };
+                    match command {
+                        Command::Read { at, len, done } => {
+                            let mut data = vec![0; len];
+                            done(shared.read(at, &mut data).map(|()| data));
+                        }
+                        Command::Write { at, data, done } => done(shared.write(at, &data)),
+                    }
+                }
+            });
+        }
+        Self {
+            shared,
+            queue: Mutex::new(sender),
+        }
+    }
+
+    pub fn set_broken(&self, broken: bool) {
+        self.shared.broken.store(broken, Ordering::Relaxed);
+    }
+
+    pub fn commands(&self) -> u64 {
+        self.shared.commands.load(Ordering::Relaxed)
+    }
+
+    pub fn read_bytes(&self) -> u64 {
+        self.shared.read_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn written_bytes(&self) -> u64 {
+        self.shared.written_bytes.load(Ordering::Relaxed)
+    }
+
+    fn send(&self, command: Command) {
+        let sent = match self.queue.lock() {
+            Ok(queue) => queue.send(command).map_err(|failed| failed.0),
+            Err(_) => Err(command),
+        };
+        if let Err(command) = sent {
+            let failure = PoolFailure("the file pool has stopped".to_owned());
+            match command {
+                Command::Read { done, .. } => done(Err(failure)),
+                Command::Write { done, .. } => done(Err(failure)),
+            }
+        }
+    }
+}
+
+impl PoolIo for FilePool {
+    fn size(&self) -> u64 {
+        self.shared.size
+    }
+
+    fn block(&self) -> u32 {
+        self.shared.block
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.shared.read(at, into)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        self.shared.write(at, data)
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        let zeros = vec![0; usize::try_from(len.min(1 << 20)).unwrap_or(1 << 20)];
+        let mut done = 0;
+        while done < len {
+            let step = (len - done).min(zeros.len() as u64);
+            self.shared.write(at + done, &zeros[..step as usize])?;
+            done += step;
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), PoolFailure> {
+        self.shared.count()?;
+        self.shared
+            .file
+            .sync_data()
+            .map_err(|error| PoolFailure(error.to_string()))
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        self.send(Command::Read { at, len, done });
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        self.send(Command::Write { at, data, done });
+    }
+}
+
+fn failure(error: virtax_pool::PoolError) -> PoolFailure {
+    PoolFailure(error.to_string())
+}
+
+impl PoolIo for virtax_pool::PoolVolume {
+    fn size(&self) -> u64 {
+        virtax_pool::PoolVolume::size(self)
+    }
+
+    fn block(&self) -> u32 {
+        virtax_pool::PoolVolume::block(self)
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        virtax_pool::PoolVolume::read(self, at, into).map_err(failure)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        virtax_pool::PoolVolume::write(self, at, data).map_err(failure)
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        virtax_pool::PoolVolume::write_zeroes(self, at, len).map_err(failure)
+    }
+
+    fn flush(&self) -> Result<(), PoolFailure> {
+        virtax_pool::PoolVolume::flush(self).map_err(failure)
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        virtax_pool::PoolVolume::read_then(self, at, len, move |read| done(read.map_err(failure)));
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        virtax_pool::PoolVolume::write_then(self, at, data, move |written| {
+            done(written.map_err(failure))
+        });
+    }
+}
