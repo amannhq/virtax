@@ -16,6 +16,7 @@ use super::{EngineError, PageSink, PageSource};
 
 const IN_FLIGHT: usize = 16;
 const FLUSH_EVERY: u64 = 64 << 20;
+const MAX_INDEX: u64 = 1 << 30;
 
 struct Runs {
     pages: Vec<Pages>,
@@ -281,7 +282,10 @@ impl Engine {
         if header.tag != tag(layer.as_str()) {
             return Err(not_whole());
         }
-        let mut body = vec![0; header.index_bytes() as usize];
+        if header.index_bytes() + BLOCK_U64 > header.data_at || header.data_at > MAX_INDEX {
+            return Err(not_whole());
+        }
+        let mut body = vec![0; (header.data_at - BLOCK_U64) as usize];
         layout
             .read(&places, BLOCK_U64, &mut body)
             .map_err(|_| not_whole())?;
