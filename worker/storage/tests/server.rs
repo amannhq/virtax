@@ -181,6 +181,11 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
+        let fake = FakeModule::default();
+        Self::start_with(fake.clone(), Arc::new(fake)).await
+    }
+
+    async fn start_with(module: FakeModule, serving: Arc<dyn Module>) -> Self {
         static LOGS: std::sync::Once = std::sync::Once::new();
         LOGS.call_once(virtax_program::logs);
         let directory = tempfile::tempdir().expect("the fixture works");
@@ -200,11 +205,9 @@ impl Server {
             link: directory.path().join("link.sock"),
         };
         let stop = CancellationToken::new();
-        let module = FakeModule::default();
         let served = tokio::spawn({
             let stop = stop.clone();
-            let module: Arc<dyn Module> = Arc::new(module.clone());
-            async move { virtax_storage::serve(config, module, &sockets, stop).await }
+            async move { virtax_storage::serve(config, serving, &sockets, stop).await }
         });
         let server = Self {
             directory,
@@ -760,5 +763,127 @@ async fn a_guest_writes_its_block_through_vhost_user_and_reads_it_back_after_boo
         }
     }
     answering.abort();
+    server.stop().await;
+}
+
+struct Mapped {
+    address: *mut u8,
+    size: usize,
+    _memory: virtax_host_module::Memory,
+}
+
+impl Mapped {
+    fn of(control: &virtax_host_module::Control, region: &virtax_host_module::Region) -> Self {
+        let name = virtax_host_module::MemoryName::try_from(format!(
+            "virtax-server-{}-{}",
+            std::process::id(),
+            region.name
+        ))
+        .expect("a memory name");
+        control
+            .map(&region.name, &name, Bytes(0))
+            .expect("the module maps")
+            .expect("the region is there");
+        let memory = virtax_host_module::Memory::take(&name)
+            .expect("the module takes")
+            .expect("the memory is there");
+        let size = usize::try_from(memory.size().0).expect("a size");
+        // SAFETY: a shared mapping of the memory's descriptor, which Mapped keeps open.
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                std::os::fd::AsRawFd::as_raw_fd(memory.file()),
+                0,
+            )
+        };
+        assert_ne!(address, libc::MAP_FAILED);
+        Self {
+            address: address.cast(),
+            size,
+            _memory: memory,
+        }
+    }
+
+    fn page(&mut self, index: usize) -> &mut [u8] {
+        assert!((index + 1) * 4096 <= self.size);
+        // SAFETY: the page lies inside the live, writable mapping.
+        unsafe { std::slice::from_raw_parts_mut(self.address.add(index * 4096), 4096) }
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        // SAFETY: the address and size are those mmap returned.
+        unsafe { libc::munmap(self.address.cast(), self.size) };
+    }
+}
+
+fn stamp(index: usize) -> u8 {
+    (index % 251) as u8 + 1
+}
+
+#[tokio::test]
+#[ignore = "needs root and the host module loaded"]
+async fn a_layer_of_memory_goes_from_the_module_to_the_pool_and_back_into_the_module() {
+    const PAGES: usize = 4096;
+    let size = Bytes((PAGES * 4096) as u64);
+    let control = virtax_host_module::Control::open().unwrap();
+    let server = Server::start_with(FakeModule::default(), virtax_storage::memory::module()).await;
+    let mut worker = server.talk().await;
+
+    let region = control.create(size, &[]).unwrap().unwrap();
+    let mut mapped = Mapped::of(&control, &region);
+    for index in (0..PAGES).step_by(3) {
+        mapped.page(index).fill(stamp(index));
+    }
+    let frozen = control.freeze(&region.name).unwrap().unwrap();
+    let Some(virtax_host_module::Under::Shared(shared)) = frozen.chain.under.last().cloned() else {
+        panic!("a frozen layer is shared");
+    };
+    worker.order(ordered::Order::Save(virtax_storage::OrderSave {
+        layer: shared.as_str().to_owned(),
+    }));
+    assert_eq!(
+        worker.told().await,
+        told::Told::Whole(virtax_storage::TellWhole {
+            layer: Some(memory(shared.as_str())),
+        })
+    );
+    drop(mapped);
+    control.remove(&region.name).unwrap().unwrap();
+    control.forget(&shared).unwrap().unwrap();
+
+    control.receive(&shared, size).unwrap().unwrap();
+    worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
+        layers: vec![shared.as_str().to_owned()],
+    }));
+    assert_eq!(
+        worker.told().await,
+        told::Told::Here(virtax_storage::TellHere {
+            layer: shared.as_str().to_owned(),
+        })
+    );
+    let again = control
+        .create(size, std::slice::from_ref(&shared))
+        .unwrap()
+        .unwrap();
+    let mut mapped = Mapped::of(&control, &again);
+    for index in 0..PAGES {
+        let want = match index % 3 {
+            0 => stamp(index),
+            _ => 0,
+        };
+        assert!(
+            mapped.page(index).iter().all(|byte| *byte == want),
+            "page {index} came back"
+        );
+    }
+    drop(mapped);
+    control.remove(&again.name).unwrap().unwrap();
+    control.forget(&shared).unwrap().unwrap();
+    drop(worker);
     server.stop().await;
 }
