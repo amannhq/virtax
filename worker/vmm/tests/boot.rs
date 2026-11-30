@@ -201,7 +201,7 @@ async fn boots_a_machine_and_follows_what_it_does() {
     let busy = vmm
         .take(TakeRequest {
             machine: Some(machine::Machine {
-                name: "virtax-try".into(),
+                id: "virtax-try".into(),
                 cpus,
                 memory,
                 most: Some(machine::Most { cpus, memory }),
@@ -239,6 +239,7 @@ async fn boots_a_machine_and_follows_what_it_does() {
                     block: "root".into(),
                     file: root,
                 }],
+                state: None,
             }),
         })
         .await

@@ -11,7 +11,7 @@ service Vmm {
   rpc Stop(StopRequest) returns (Busy);
   rpc Pause(PauseRequest) returns (Busy);
   rpc Resume(ResumeRequest) returns (Busy);
-  rpc Hibernate(HibernateRequest) returns (Busy);
+  rpc Save(SaveRequest) returns (Saved);
   rpc Resize(ResizeRequest) returns (Busy);
   rpc Plug(PlugRequest) returns (Busy);
   rpc Unplug(UnplugRequest) returns (Busy);
@@ -63,6 +63,7 @@ message Fittings {
   repeated Tap taps = 3;
   optional string memory = 4;
   repeated File files = 5;
+  optional Saved state = 6;
 }
 
 message TakeRequest {
@@ -78,7 +79,11 @@ message PauseRequest {}
 
 message ResumeRequest {}
 
-message HibernateRequest {}
+message SaveRequest {}
+
+message Saved {
+  bytes bytes = 1;
+}
 
 message ResizeRequest {
   optional uint32 cpus = 1;

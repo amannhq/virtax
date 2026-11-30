@@ -7,7 +7,7 @@ use virtax_vmm::*;
 
 fn a_machine() -> machine::Machine {
     machine::Machine {
-        name: "one".into(),
+        id: "one".into(),
         cpus: 1,
         memory: 256 << 20,
         most: Some(machine::Most {
@@ -45,6 +45,7 @@ fn its_fittings() -> Fittings {
             block: "root".into(),
             file: "/nowhere/root".into(),
         }],
+        state: None,
     }
 }
 
@@ -109,7 +110,7 @@ async fn answers_orders_by_what_it_holds_and_stops() {
         vmm.resume(ResumeRequest::default()).await,
         Code::FailedPrecondition,
     );
-    unimplemented(vmm.hibernate(HibernateRequest::default()).await);
+    unimplemented(vmm.save(SaveRequest::default()).await);
     unimplemented(vmm.resize(ResizeRequest::default()).await);
     unimplemented(vmm.plug(PlugRequest::default()).await);
     unimplemented(vmm.unplug(UnplugRequest::default()).await);

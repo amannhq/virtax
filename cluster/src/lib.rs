@@ -4,7 +4,8 @@ pub mod proposer;
 pub mod replica;
 pub mod repository;
 
-use virtax_machine::{Machine, MachineName, Phase};
+use virtax_machine::proto::{Disk, Network, Point, Shape};
+use virtax_machine::{MachineId, Phase};
 
 pub use configuration::{Common, Configuration};
 pub use node::{Control, Ingress, Learner, Member, Node, NodeAddress, NodeName, Worker};
@@ -33,9 +34,11 @@ pub struct Agreed {
     pub at: Position,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Placed {
-    pub machine: Machine,
+    pub id: MachineId,
+    pub label: String,
+    pub shape: Shape,
     pub on: NodeName,
     pub phase: Phase,
     pub wanted: Phase,
@@ -43,20 +46,23 @@ pub struct Placed {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wanted {
-    pub machine: MachineName,
+    pub machine: MachineId,
     pub wanted: Phase,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transition {
-    pub machine: MachineName,
+    pub machine: MachineId,
     pub to: Phase,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct State {
     pub members: Vec<Member>,
     pub machines: Vec<Placed>,
+    pub networks: Vec<Network>,
+    pub disks: Vec<Disk>,
+    pub points: Vec<Point>,
 }
 
 pub struct Cluster {

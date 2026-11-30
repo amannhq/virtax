@@ -3,6 +3,7 @@ syntax = "proto3";
 package virtax.control.cluster;
 
 import "virtax/machine/machine.proto";
+import "virtax/machine/model.proto";
 
 message Control {
   string name = 1;
@@ -38,10 +39,12 @@ message Member {
 }
 
 message Placed {
-  virtax.machine.Machine machine = 1;
-  string on = 2;
-  virtax.machine.Phase phase = 3;
-  virtax.machine.Phase wanted = 4;
+  string id = 1;
+  string label = 2;
+  virtax.machine.Shape shape = 3;
+  string on = 4;
+  virtax.machine.Phase phase = 5;
+  virtax.machine.Phase wanted = 6;
 }
 
 message Wanted {
@@ -57,4 +60,50 @@ message NoSuchNode {
 
 message NotDrained {
   string node = 1;
+}
+
+service Cluster {
+  rpc Join(JoinRequest) returns (Member);
+  rpc Drain(DrainRequest) returns (Member);
+  rpc Leave(LeaveRequest) returns (LeaveAnswer);
+  rpc Nodes(NodesRequest) returns (NodesAnswer);
+  rpc Leadership(LeadershipRequest) returns (stream LeadershipAnswer);
+  rpc Events(EventsRequest) returns (stream Event);
+}
+
+message JoinRequest {
+  Learner node = 1;
+}
+
+message DrainRequest {
+  string node = 1;
+}
+
+message LeaveRequest {
+  string node = 1;
+}
+
+message LeaveAnswer {
+  string left = 1;
+}
+
+message NodesRequest {}
+
+message NodesAnswer {
+  repeated Control controls = 1;
+  repeated Member members = 2;
+}
+
+message LeadershipRequest {}
+
+message LeadershipAnswer {
+  Control leader = 1;
+}
+
+message EventsRequest {
+  optional uint64 after = 1;
+}
+
+message Event {
+  uint64 at = 1;
 }

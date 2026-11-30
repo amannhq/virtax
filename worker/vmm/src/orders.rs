@@ -164,7 +164,7 @@ impl Shared {
         held.vm = None;
         match ending {
             Ending::Reset => {
-                tracing::info!(machine = %held.machine.name, "the machine restarts itself");
+                tracing::info!(machine = %held.machine.id, "the machine restarts itself");
                 if let Err(error) = self.boot(held) {
                     tracing::error!(
                         error = format!("{error:#}"),
@@ -174,11 +174,11 @@ impl Shared {
                 }
             }
             Ending::PowerOff => {
-                tracing::info!(machine = %held.machine.name, "the machine powered itself off");
+                tracing::info!(machine = %held.machine.id, "the machine powered itself off");
                 held.phase = Phase::Stopped;
             }
             Ending::Crash(reason) => {
-                tracing::error!(machine = %held.machine.name, %reason, "the machine crashed");
+                tracing::error!(machine = %held.machine.id, %reason, "the machine crashed");
                 held.phase = Phase::Stopped;
             }
         }
@@ -258,6 +258,9 @@ impl vmm_server::Vmm for Orders {
             .any(|block| !fittings.files.contains_key(&block.name))
         {
             return Err(unbuilt("taking a block from the storage server"));
+        }
+        if fittings.state.is_some() {
+            return Err(unbuilt("carrying on from a state"));
         }
         let held = Held {
             machine,

@@ -3,6 +3,7 @@ syntax = "proto3";
 package virtax.cluster;
 
 import "virtax/machine/machine.proto";
+import "virtax/machine/model.proto";
 
 message Control {
   string name = 1;
@@ -45,13 +46,18 @@ message Agreed {
 }
 
 message Placed {
-  virtax.machine.Machine machine = 1;
-  string on = 2;
-  virtax.machine.Phase phase = 3;
-  virtax.machine.Phase wanted = 4;
+  string id = 1;
+  string label = 2;
+  virtax.machine.Shape shape = 3;
+  string on = 4;
+  virtax.machine.Phase phase = 5;
+  virtax.machine.Phase wanted = 6;
 }
 
 message State {
   repeated Member members = 1;
   repeated Placed machines = 2;
+  repeated virtax.machine.Network networks = 3;
+  repeated virtax.machine.Disk disks = 4;
+  repeated virtax.machine.Point points = 5;
 }

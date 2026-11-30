@@ -3,7 +3,7 @@ syntax = "proto3";
 package virtax.storage;
 
 service StorageLink {
-  rpc Talk(stream TalkRequest) returns (stream Question);
+  rpc Talk(stream TalkRequest) returns (stream TalkAnswer);
 }
 
 service Storage {
@@ -11,49 +11,148 @@ service Storage {
   rpc Detach(DetachRequest) returns (DetachAnswer);
 }
 
-message Question {
-  string about = 1;
+message AnyLayer {
+  oneof kind {
+    string disk = 1;
+    string memory = 2;
+  }
 }
 
-message Frozen {
+message Layer {
+  enum Is {
+    IS_FROZEN = 0;
+    IS_LIVE = 1;
+  }
   string layer = 1;
-}
-
-message Live {
-  string layer = 1;
-}
-
-message Chain {
-  repeated Frozen frozen = 1;
-  Live live = 2;
+  Is is = 2;
 }
 
 message Volume {
   string name = 1;
-  Chain chain = 2;
+  repeated Layer chain = 2;
   optional string open = 3;
+}
+
+message Free {}
+
+message Held {
+  string by = 1;
+  AnyLayer layer = 2;
+}
+
+message Sealed {
+  AnyLayer layer = 1;
+}
+
+message Segment {
+  string on = 1;
+  uint64 at = 2;
+  oneof use {
+    Free free = 3;
+    Held held = 4;
+    Sealed sealed = 5;
+  }
 }
 
 message NoSuchVolume {
   string volume = 1;
 }
 
-message Answer {
-  Question to = 1;
-  oneof volume {
-    Volume known = 2;
-    NoSuchVolume no_such_volume = 3;
+message PoolFull {}
+
+message AskVolume {
+  string volume = 1;
+}
+
+message AskSegment {
+  AnyLayer layer = 1;
+}
+
+message Asked {
+  uint64 question = 1;
+  oneof ask {
+    AskVolume volume = 2;
+    AskSegment segment = 3;
   }
 }
 
-message Warm {
-  string warm = 1;
+message TellPushed {
+  string layer = 1;
+  uint64 through = 2;
+}
+
+message TellWhole {
+  AnyLayer layer = 1;
+}
+
+message TellHere {
+  string layer = 1;
+}
+
+message Told {
+  oneof told {
+    TellPushed pushed = 1;
+    TellWhole whole = 2;
+    TellHere here = 3;
+  }
+}
+
+message VolumeAnswer {
+  Volume volume = 1;
+  repeated Segment segments = 2;
+}
+
+message SegmentAnswer {
+  Segment segment = 1;
+}
+
+message Answered {
+  uint64 question = 1;
+  oneof to {
+    VolumeAnswer volume = 2;
+    NoSuchVolume missing = 3;
+    SegmentAnswer segment = 4;
+    PoolFull none = 5;
+  }
+}
+
+message OrderWarm {
+  string volume = 1;
+}
+
+message OrderFreeze {
+  string volume = 1;
+  string live = 2;
+}
+
+message OrderSave {
+  string layer = 1;
+}
+
+message OrderBring {
+  repeated string layers = 1;
+}
+
+message Ordered {
+  oneof order {
+    OrderWarm warm = 1;
+    OrderFreeze freeze = 2;
+    OrderSave save = 3;
+    OrderBring bring = 4;
+  }
 }
 
 message TalkRequest {
+  oneof from_worker {
+    Answered answered = 1;
+    Ordered ordered = 2;
+  }
+}
+
+message TalkAnswer {
   oneof said {
-    Answer answer = 1;
-    Warm warm = 2;
+    Asked asked = 1;
+    Told told = 2;
   }
 }
 

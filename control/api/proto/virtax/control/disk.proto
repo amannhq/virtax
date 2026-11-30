@@ -1,0 +1,52 @@
+syntax = "proto3";
+
+package virtax.control.disk;
+
+import "virtax/machine/model.proto";
+
+service Disk {
+  rpc Create(CreateRequest) returns (virtax.machine.Disk);
+  rpc FromImage(FromImageRequest) returns (virtax.machine.Disk);
+  rpc Copy(CopyRequest) returns (virtax.machine.Disk);
+  rpc Get(GetRequest) returns (virtax.machine.Disk);
+  rpc List(ListRequest) returns (ListAnswer);
+  rpc Ready(ReadyRequest) returns (virtax.machine.Disk);
+  rpc Remove(RemoveRequest) returns (RemoveAnswer);
+}
+
+message CreateRequest {
+  string label = 1;
+  uint64 size = 2;
+}
+
+message FromImageRequest {
+  string image = 1;
+  optional string label = 2;
+}
+
+message CopyRequest {
+  string disk = 1;
+  optional string label = 2;
+}
+
+message GetRequest {
+  string disk = 1;
+}
+
+message ListRequest {}
+
+message ListAnswer {
+  repeated virtax.machine.Disk disks = 1;
+}
+
+message ReadyRequest {
+  string disk = 1;
+}
+
+message RemoveRequest {
+  string disk = 1;
+}
+
+message RemoveAnswer {
+  string removed = 1;
+}

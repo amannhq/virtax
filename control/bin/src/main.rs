@@ -1,12 +1,17 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser;
 use tonic::transport::{Channel, Server};
 use virtax_cluster::proto::replica_client::ReplicaClient;
 use virtax_cluster::{Cluster, Configuration, Control, Node, ports};
-use virtax_control_api::control_server::{self, ControlServer};
+use virtax_control_api::cluster::cluster_server::{self, ClusterServer};
+use virtax_control_api::disk::disk_server::{self, DiskServer};
+use virtax_control_api::machine::machine_server::{self, MachineServer};
+use virtax_control_api::network::network_server::{self, NetworkServer};
+use virtax_control_api::point::point_server::{self, PointServer};
 
 #[derive(Parser)]
 struct Flags {
@@ -14,13 +19,18 @@ struct Flags {
     config: PathBuf,
 }
 
+#[derive(Clone)]
 #[expect(dead_code, reason = "no operation of the control API is built yet")]
 struct Api {
-    cluster: Cluster,
+    cluster: Arc<Cluster>,
     replicas: Vec<ReplicaClient<Channel>>,
 }
 
-impl control_server::Control for Api {}
+impl cluster_server::Cluster for Api {}
+impl network_server::Network for Api {}
+impl disk_server::Disk for Api {}
+impl machine_server::Machine for Api {}
+impl point_server::Point for Api {}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -50,12 +60,20 @@ async fn run(flags: Flags) -> anyhow::Result<()> {
         })
         .collect::<Result<_, _>>()?;
     let replica = cluster.replica();
-    let api = ControlServer::new(Api { cluster, replicas });
+    let api = Api {
+        cluster: Arc::new(cluster),
+        replicas,
+    };
 
     let stop = virtax_program::stop_on_signals()?;
     tokio::try_join!(
         virtax_program::serve_tcp(
-            Server::builder().add_service(api),
+            Server::builder()
+                .add_service(ClusterServer::new(api.clone()))
+                .add_service(NetworkServer::new(api.clone()))
+                .add_service(DiskServer::new(api.clone()))
+                .add_service(MachineServer::new(api.clone()))
+                .add_service(PointServer::new(api)),
             SocketAddr::new(own.listen, virtax_control_api::PORT),
             stop.clone(),
         ),

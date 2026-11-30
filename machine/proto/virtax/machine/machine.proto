@@ -27,7 +27,7 @@ message Most {
 }
 
 message Machine {
-  string name = 1;
+  string id = 1;
   uint32 cpus = 5;
   uint64 memory = 6;
   Most most = 7;
@@ -50,10 +50,6 @@ enum Phase {
 
 message NoBootBlock {
   string block = 1;
-}
-
-message NameTaken {
-  string machine = 1;
 }
 
 message NoSuchMachine {
@@ -84,4 +80,8 @@ message NoTap {
 
 message BootBlockStays {
   string block = 1;
+}
+
+message CannotStart {
+  string why = 1;
 }

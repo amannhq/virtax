@@ -99,7 +99,7 @@ impl Vm {
                 .get(&net.name)
                 .with_context(|| format!("the net {} has no tap", net.name))?;
             let device = virtio::net::Net::new(
-                virtio::net::mac(machine.name.as_str(), net.name.as_str()),
+                virtio::net::mac(machine.id.as_str(), net.name.as_str()),
                 tap.as_str(),
                 usize::from(cpus),
             )
