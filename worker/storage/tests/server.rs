@@ -1,0 +1,764 @@
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_util::sync::CancellationToken;
+use tonic::Streaming;
+use tonic::transport::Channel;
+use virtax_host_module::{MemoryLayerName, Pages};
+use virtax_machine::Bytes;
+use virtax_storage::engine::{PageSink, PageSource};
+use virtax_storage::memory::Module;
+use virtax_storage::storage_client::StorageClient;
+use virtax_storage::storage_link_client::StorageLinkClient;
+use virtax_storage::{
+    AnyLayer, AskVolume, Asked, AttachRequest, Config, DetachRequest, Layer, LayerAnswer, Ordered,
+    Segment, SegmentAnswer, Sockets, TalkAnswer, TalkRequest, Volume, VolumeAnswer, answered,
+    any_layer, asked, layer, ordered, segment, talk_answer, talk_request, told,
+};
+
+const PATIENCE: Duration = Duration::from_secs(10);
+const POOL: u64 = 4 << 30;
+
+#[derive(Default)]
+struct Record {
+    next: u64,
+    held: Vec<Segment>,
+}
+
+#[derive(Clone, Default)]
+struct FakeCluster(Arc<Mutex<Record>>);
+
+impl FakeCluster {
+    fn segment(&self, layer: AnyLayer) -> Segment {
+        let mut record = self.0.lock().expect("the record is there");
+        let segment = Segment {
+            on: "scratch".to_owned(),
+            at: record.next * virtax_storage::engine::SEGMENT,
+            r#use: Some(segment::Use::Held(virtax_storage::Held {
+                by: "worker-test".to_owned(),
+                layer: Some(layer),
+            })),
+        };
+        record.next += 1;
+        record.held.push(segment.clone());
+        segment
+    }
+
+    fn heard(&self, told: &told::Told) {
+        let told::Told::Whole(virtax_storage::TellWhole { layer: Some(whole) }) = told else {
+            return;
+        };
+        for segment in &mut self.0.lock().expect("the record is there").held {
+            if let Some(segment::Use::Held(held)) = &segment.r#use
+                && held.layer.as_ref() == Some(whole)
+            {
+                segment.r#use = Some(segment::Use::Sealed(virtax_storage::Sealed {
+                    layer: Some(whole.clone()),
+                }));
+            }
+        }
+    }
+
+    fn holding(&self, layer: &AnyLayer) -> Vec<Segment> {
+        self.0
+            .lock()
+            .expect("the record is there")
+            .held
+            .iter()
+            .filter(|segment| match &segment.r#use {
+                Some(segment::Use::Held(virtax_storage::Held { layer: held, .. }))
+                | Some(segment::Use::Sealed(virtax_storage::Sealed { layer: held })) => {
+                    held.as_ref() == Some(layer)
+                }
+                _ => false,
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn volume(&self, volume: &str, size: u64) -> answered::To {
+        let live = format!("{volume}-live");
+        answered::To::Volume(VolumeAnswer {
+            volume: Some(Volume {
+                name: volume.to_owned(),
+                size,
+                chain: vec![Layer {
+                    layer: live.clone(),
+                    is: layer::Is::Live.into(),
+                }],
+                open: Some("worker-test".to_owned()),
+            }),
+            segments: self.holding(&AnyLayer {
+                kind: Some(any_layer::Kind::Disk(live)),
+            }),
+        })
+    }
+
+    fn answer(&self, ask: asked::Ask, size: u64) -> answered::To {
+        match ask {
+            asked::Ask::Volume(AskVolume { volume }) => self.volume(&volume, size),
+            asked::Ask::Segment(virtax_storage::AskSegment { layer }) => {
+                answered::To::Segment(SegmentAnswer {
+                    segment: Some(self.segment(layer.expect("a segment is asked for a layer"))),
+                })
+            }
+            asked::Ask::Layer(virtax_storage::AskLayer { layer }) => {
+                let segments = self.holding(&memory(&layer));
+                answered::To::Layer(LayerAnswer { layer, segments })
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Kept {
+    pages: Vec<u8>,
+    brought: Vec<u8>,
+    finished: bool,
+}
+
+#[derive(Clone, Default)]
+struct FakeModule(Arc<Mutex<Kept>>);
+
+struct Source(Vec<u8>);
+
+impl PageSource for Source {
+    fn pages(&self) -> Vec<Pages> {
+        vec![Pages {
+            from: Bytes(0),
+            size: Bytes(self.0.len() as u64),
+        }]
+    }
+
+    fn read(&self, from: u64, into: &mut [u8]) -> io::Result<()> {
+        let from = usize::try_from(from).map_err(io::Error::other)?;
+        into.copy_from_slice(&self.0[from..from + into.len()]);
+        Ok(())
+    }
+}
+
+struct Sink(FakeModule);
+
+impl PageSink for Sink {
+    fn write(&self, from: u64, data: &[u8]) -> io::Result<()> {
+        let mut kept = self.0.0.lock().expect("the fixture works");
+        let from = usize::try_from(from).map_err(io::Error::other)?;
+        if kept.brought.len() < from + data.len() {
+            kept.brought.resize(from + data.len(), 0);
+        }
+        kept.brought[from..from + data.len()].copy_from_slice(data);
+        Ok(())
+    }
+
+    fn finish(&self) -> io::Result<()> {
+        self.0.0.lock().expect("the fixture works").finished = true;
+        Ok(())
+    }
+}
+
+impl Module for FakeModule {
+    fn outgoing(&self, _: &MemoryLayerName) -> io::Result<Box<dyn PageSource>> {
+        Ok(Box::new(Source(
+            self.0.lock().expect("the fixture works").pages.clone(),
+        )))
+    }
+
+    fn incoming(&self, _: &MemoryLayerName) -> io::Result<Box<dyn PageSink>> {
+        Ok(Box::new(Sink(self.clone())))
+    }
+}
+
+struct Server {
+    directory: tempfile::TempDir,
+    stop: CancellationToken,
+    served: tokio::task::JoinHandle<Result<(), virtax_storage::Error>>,
+    module: FakeModule,
+}
+
+impl Server {
+    async fn start() -> Self {
+        static LOGS: std::sync::Once = std::sync::Once::new();
+        LOGS.call_once(virtax_program::logs);
+        let directory = tempfile::tempdir().expect("the fixture works");
+        let config = directory.path().join("storage.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "node = \"worker-test\"\nlocal = \"{}\"\nqueues = 2\n\n[pools.scratch]\nfile = \"{}\"\nsize = {POOL}\n",
+                directory.path().join("local").display(),
+                directory.path().join("pool").display()
+            ),
+        )
+        .expect("the fixture works");
+        let config = Config::load(&config).expect("the fixture works");
+        let sockets = Sockets {
+            blocks: directory.path().join("blocks.sock"),
+            link: directory.path().join("link.sock"),
+        };
+        let stop = CancellationToken::new();
+        let module = FakeModule::default();
+        let served = tokio::spawn({
+            let stop = stop.clone();
+            let module: Arc<dyn Module> = Arc::new(module.clone());
+            async move { virtax_storage::serve(config, module, &sockets, stop).await }
+        });
+        let server = Self {
+            directory,
+            stop,
+            served,
+            module,
+        };
+        for socket in [server.blocks(), server.link()] {
+            let started = tokio::time::Instant::now();
+            while !socket.exists() {
+                assert!(started.elapsed() < PATIENCE, "the server never listened");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        server
+    }
+
+    fn blocks(&self) -> PathBuf {
+        self.directory.path().join("blocks.sock")
+    }
+
+    fn link(&self) -> PathBuf {
+        self.directory.path().join("link.sock")
+    }
+
+    fn storage(&self) -> StorageClient<Channel> {
+        StorageClient::new(virtax_program::unix_channel(self.blocks()))
+    }
+
+    async fn talk(&self) -> FakeWorker {
+        FakeWorker::open(&self.link()).await
+    }
+
+    async fn stop(self) {
+        let (blocks, link) = (self.blocks(), self.link());
+        self.stop.cancel();
+        self.served
+            .await
+            .expect("the fixture works")
+            .expect("the fixture works");
+        assert!(!blocks.exists() && !link.exists());
+    }
+}
+
+struct FakeWorker {
+    send: UnboundedSender<TalkRequest>,
+    said: Streaming<TalkAnswer>,
+    cluster: FakeCluster,
+}
+
+impl FakeWorker {
+    async fn open(link: &Path) -> Self {
+        let mut client = StorageLinkClient::new(virtax_program::unix_channel(link));
+        let (send, receive) = unbounded_channel();
+        let said = client
+            .talk(UnboundedReceiverStream::new(receive))
+            .await
+            .expect("the fixture works")
+            .into_inner();
+        Self {
+            send,
+            said,
+            cluster: FakeCluster::default(),
+        }
+    }
+
+    async fn hear(&mut self) -> talk_answer::Said {
+        tokio::time::timeout(PATIENCE, self.said.message())
+            .await
+            .expect("the server says something in time")
+            .expect("the fixture works")
+            .expect("the conversation goes on")
+            .said
+            .expect("the fixture works")
+    }
+
+    async fn asked(&mut self) -> Asked {
+        match self.hear().await {
+            talk_answer::Said::Asked(asked) => asked,
+            talk_answer::Said::Told(told) => panic!("expected a question, heard {told:?}"),
+        }
+    }
+
+    async fn told(&mut self) -> told::Told {
+        loop {
+            match self.hear().await {
+                talk_answer::Said::Told(told) => {
+                    let told = told.told.expect("a tell says something");
+                    self.cluster.heard(&told);
+                    return told;
+                }
+                talk_answer::Said::Asked(Asked {
+                    question,
+                    ask: Some(ask),
+                }) => {
+                    let to = self.cluster.answer(ask, 0);
+                    self.answer(question, to);
+                }
+                talk_answer::Said::Asked(asked) => panic!("a question of nothing: {asked:?}"),
+            }
+        }
+    }
+
+    fn answer(&self, question: u64, to: answered::To) {
+        self.send
+            .send(TalkRequest {
+                from_worker: Some(talk_request::FromWorker::Answered(
+                    virtax_storage::Answered {
+                        question,
+                        to: Some(to),
+                    },
+                )),
+            })
+            .expect("the fixture works");
+    }
+
+    fn order(&self, order: ordered::Order) {
+        self.send
+            .send(TalkRequest {
+                from_worker: Some(talk_request::FromWorker::Ordered(Ordered {
+                    order: Some(order),
+                })),
+            })
+            .expect("the fixture works");
+    }
+
+    async fn answer_volume(&mut self, volume: &str, size: u64) {
+        let asked = self.asked().await;
+        assert_eq!(
+            asked.ask,
+            Some(asked::Ask::Volume(AskVolume {
+                volume: volume.to_owned()
+            }))
+        );
+        let to = self.cluster.volume(volume, size);
+        self.answer(asked.question, to);
+    }
+}
+
+fn memory(name: &str) -> AnyLayer {
+    AnyLayer {
+        kind: Some(any_layer::Kind::Memory(name.to_owned())),
+    }
+}
+
+fn free_segment() -> Segment {
+    Segment {
+        on: "scratch".to_owned(),
+        at: 0,
+        r#use: Some(segment::Use::Free(virtax_storage::Free {})),
+    }
+}
+
+#[tokio::test]
+async fn a_warm_order_asks_for_the_volume_and_a_vmm_then_attaches_without_asking_again() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
+        volume: "disk-a".to_owned(),
+    }));
+    worker.answer_volume("disk-a", 1 << 20).await;
+
+    let attached = server
+        .storage()
+        .attach(AttachRequest {
+            volume: "disk-a".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(attached.attached, "disk-a");
+    let socket = virtax_storage::vhost_socket(&server.blocks(), &"disk-a".into());
+    assert!(socket.exists());
+
+    let detached = server
+        .storage()
+        .detach(DetachRequest {
+            volume: "disk-a".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(detached.detached, "disk-a");
+    assert!(!socket.exists());
+    drop(worker);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn attaching_a_volume_the_worker_does_not_know_is_no_such_volume() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    let attaching = tokio::spawn({
+        let mut storage = server.storage();
+        async move {
+            storage
+                .attach(AttachRequest {
+                    volume: "nowhere".to_owned(),
+                })
+                .await
+        }
+    });
+    let asked = worker.asked().await;
+    worker.answer(
+        asked.question,
+        answered::To::Missing(virtax_storage::NoSuchVolume {
+            volume: "nowhere".to_owned(),
+        }),
+    );
+    let refused = attaching.await.unwrap().unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::NotFound);
+    let detail: virtax_storage::NoSuchVolume =
+        virtax_program::failure_detail(&refused, "virtax.storage.NoSuchVolume").unwrap();
+    assert_eq!(detail.volume, "nowhere");
+
+    let refused = server
+        .storage()
+        .detach(DetachRequest {
+            volume: "nowhere".to_owned(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::NotFound);
+    drop(worker);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_question_waits_while_the_link_is_down_and_is_asked_again_when_it_opens() {
+    let server = Server::start().await;
+    let attaching = tokio::spawn({
+        let mut storage = server.storage();
+        async move {
+            storage
+                .attach(AttachRequest {
+                    volume: "disk-b".to_owned(),
+                })
+                .await
+        }
+    });
+    let mut first = server.talk().await;
+    let asked = first.asked().await;
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!attaching.is_finished());
+
+    let mut second = server.talk().await;
+    let again = second.asked().await;
+    assert_eq!(again, asked);
+    let volume = second.cluster.volume("disk-b", 1 << 20);
+    second.answer(again.question + 100, volume.clone());
+    second.answer(
+        again.question,
+        answered::To::Segment(SegmentAnswer {
+            segment: Some(free_segment()),
+        }),
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!attaching.is_finished());
+    second.answer(again.question, volume);
+    let attached = attaching.await.unwrap().unwrap().into_inner();
+    assert_eq!(attached.attached, "disk-b");
+    drop(second);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_freeze_is_told_frozen_and_what_was_told_is_told_again_on_a_new_link() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
+        volume: "disk-c".to_owned(),
+    }));
+    worker.answer_volume("disk-c", 1 << 20).await;
+    worker.order(ordered::Order::Freeze(virtax_storage::OrderFreeze {
+        volume: "disk-c".to_owned(),
+        live: "disk-c-live-2".to_owned(),
+    }));
+    let frozen = told::Told::Frozen(virtax_storage::TellFrozen {
+        volume: "disk-c".to_owned(),
+        live: "disk-c-live-2".to_owned(),
+    });
+    assert_eq!(worker.told().await, frozen);
+    drop(worker);
+
+    let mut again = server.talk().await;
+    assert_eq!(again.told().await, frozen);
+    drop(again);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_and_told_here() {
+    let server = Server::start().await;
+    let pages: Vec<u8> = (0..64 * 1024).map(|byte| (byte % 251) as u8).collect();
+    server.module.0.lock().unwrap().pages = pages.clone();
+    let mut worker = server.talk().await;
+    worker.order(ordered::Order::Save(virtax_storage::OrderSave {
+        layer: "point-1".to_owned(),
+    }));
+    let asked = worker.asked().await;
+    assert_eq!(
+        asked.ask,
+        Some(asked::Ask::Segment(virtax_storage::AskSegment {
+            layer: Some(memory("point-1")),
+        }))
+    );
+    let to = worker.cluster.answer(asked.ask.expect("a question"), 0);
+    worker.answer(asked.question, to);
+    assert_eq!(
+        worker.told().await,
+        told::Told::Whole(virtax_storage::TellWhole {
+            layer: Some(memory("point-1")),
+        })
+    );
+
+    worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
+        layers: vec!["point-1".to_owned()],
+    }));
+    let asked = worker.asked().await;
+    assert_eq!(
+        asked.ask,
+        Some(asked::Ask::Layer(virtax_storage::AskLayer {
+            layer: "point-1".to_owned(),
+        }))
+    );
+    let to = worker.cluster.answer(asked.ask.expect("a question"), 0);
+    worker.answer(asked.question, to);
+    assert_eq!(
+        worker.told().await,
+        told::Told::Here(virtax_storage::TellHere {
+            layer: "point-1".to_owned(),
+        })
+    );
+    {
+        let kept = server.module.0.lock().unwrap();
+        assert!(kept.finished);
+        assert!(kept.brought == pages);
+    }
+    drop(worker);
+    server.stop().await;
+}
+
+async fn answer_everything(mut worker: FakeWorker, size: u64) {
+    loop {
+        let Ok(Some(message)) = worker.said.message().await else {
+            return;
+        };
+        match message.said {
+            Some(talk_answer::Said::Asked(Asked {
+                question,
+                ask: Some(ask),
+            })) => {
+                let to = worker.cluster.answer(ask, size);
+                worker.answer(question, to);
+            }
+            Some(talk_answer::Said::Told(virtax_storage::Told { told: Some(told) })) => {
+                worker.cluster.heard(&told);
+            }
+            _ => {}
+        }
+    }
+}
+
+const CONNECT: &str = "VIRTAX_TEST_CONNECT";
+const ATTACH_BLOCKS: &str = "VIRTAX_TEST_ATTACH_BLOCKS";
+const ATTACH_VOLUME: &str = "VIRTAX_TEST_ATTACH_VOLUME";
+const ATTACH_EXEC: &str = "VIRTAX_TEST_ATTACH_EXEC";
+const CLOSED: i32 = 0;
+const OPEN: i32 = 3;
+
+fn helper(name: &str) -> std::process::Command {
+    let mut command =
+        std::process::Command::new(std::env::current_exe().expect("the test knows itself"));
+    command.args([
+        "--exact",
+        name,
+        "--ignored",
+        "--quiet",
+        "--test-threads",
+        "1",
+    ]);
+    command
+}
+
+#[test]
+#[ignore = "run by another test as a process of its own"]
+fn helper_connect() {
+    let Some(path) = std::env::var_os(CONNECT) else {
+        return;
+    };
+    let mut stream = std::os::unix::net::UnixStream::connect(path).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let code = match std::io::Read::read(&mut stream, &mut byte) {
+        Ok(0) => CLOSED,
+        _ => OPEN,
+    };
+    std::process::exit(code);
+}
+
+#[test]
+#[ignore = "run by another test as a process of its own"]
+fn helper_attach_then_exec() {
+    let (Some(blocks), Ok(volume), Ok(exec)) = (
+        std::env::var_os(ATTACH_BLOCKS),
+        std::env::var(ATTACH_VOLUME),
+        std::env::var(ATTACH_EXEC),
+    ) else {
+        return;
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        StorageClient::new(virtax_program::unix_channel(PathBuf::from(blocks)))
+            .attach(AttachRequest { volume })
+            .await
+            .unwrap();
+    });
+    let mut words = exec.split('\u{1f}');
+    let program = words.next().unwrap();
+    let error =
+        std::os::unix::process::CommandExt::exec(std::process::Command::new(program).args(words));
+    panic!("cannot run {program}: {error}");
+}
+
+#[tokio::test]
+async fn the_volume_is_served_only_to_the_process_that_attached_it() {
+    let server = Server::start().await;
+    let worker = server.talk().await;
+    let answering = tokio::spawn(answer_everything(worker, 1 << 20));
+    server
+        .storage()
+        .attach(AttachRequest {
+            volume: "disk-d".to_owned(),
+        })
+        .await
+        .unwrap();
+    let socket = virtax_storage::vhost_socket(&server.blocks(), &"disk-d".into());
+
+    let other = tokio::task::spawn_blocking({
+        let socket = socket.clone();
+        move || {
+            helper("helper_connect")
+                .env(CONNECT, socket)
+                .status()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(other.code(), Some(CLOSED), "another process is refused");
+
+    let mut own = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    own.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    assert!(
+        std::io::Read::read(&mut own, &mut byte).is_err(),
+        "the process that attached is served"
+    );
+    drop(own);
+
+    answering.abort();
+    server.stop().await;
+}
+
+fn wanted(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("{name} names a file the test needs"))
+}
+
+async fn boot(server: &Server, volume: &str, stage: &str) -> String {
+    let socket = virtax_storage::vhost_socket(&server.blocks(), &volume.into());
+    let qemu = [
+        "qemu-system-x86_64".to_owned(),
+        "-enable-kvm".to_owned(),
+        "-cpu".to_owned(),
+        "host".to_owned(),
+        "-smp".to_owned(),
+        "2".to_owned(),
+        "-m".to_owned(),
+        "512M".to_owned(),
+        "-object".to_owned(),
+        "memory-backend-memfd,id=memory,size=512M,share=on".to_owned(),
+        "-numa".to_owned(),
+        "node,memdev=memory".to_owned(),
+        "-nographic".to_owned(),
+        "-no-reboot".to_owned(),
+        "-kernel".to_owned(),
+        wanted("VIRTAX_TRY_KERNEL"),
+        "-initrd".to_owned(),
+        wanted("VIRTAX_TRY_INITRAMFS"),
+        "-append".to_owned(),
+        format!("console=ttyS0 panic=-1 rdinit=/init virtax_stage={stage}"),
+        "-chardev".to_owned(),
+        format!("socket,id=block,path={}", socket.display()),
+        "-device".to_owned(),
+        "vhost-user-blk-pci,chardev=block,num-queues=2".to_owned(),
+    ];
+    let mut child = helper("helper_attach_then_exec")
+        .env(ATTACH_BLOCKS, server.blocks())
+        .env(ATTACH_VOLUME, volume)
+        .env(ATTACH_EXEC, qemu.join("\u{1f}"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("the helper starts");
+    let pid = child.id();
+    let output = tokio::task::spawn_blocking(move || {
+        let mut output = String::new();
+        if let Some(stdout) = child.stdout.as_mut() {
+            let _ = std::io::Read::read_to_string(stdout, &mut output);
+        }
+        let _ = child.wait();
+        output
+    });
+    match tokio::time::timeout(Duration::from_secs(180), output).await {
+        Ok(output) => output.expect("the guest's output is read"),
+        Err(_) => {
+            let _ = std::process::Command::new("kill")
+                .arg(pid.to_string())
+                .status();
+            panic!("the guest did not finish in time");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "boots a guest under QEMU: needs KVM, qemu-system-x86_64 and the files VIRTAX_TRY_KERNEL and VIRTAX_TRY_INITRAMFS name"]
+async fn a_guest_writes_its_block_through_vhost_user_and_reads_it_back_after_booting_again() {
+    let server = Server::start().await;
+    let worker = server.talk().await;
+    let answering = tokio::spawn(answer_everything(worker, 256 << 20));
+    for stage in ["write", "read"] {
+        let output = boot(&server, "disk-q", stage).await;
+        let line = format!("virtax-check: ok {stage}");
+        assert!(
+            output.contains(&line),
+            "the guest did not say {line:?}:\n{output}"
+        );
+        let socket = virtax_storage::vhost_socket(&server.blocks(), &"disk-q".into());
+        let started = tokio::time::Instant::now();
+        while socket.exists() {
+            assert!(
+                started.elapsed() < PATIENCE,
+                "the volume is let go when the vmm is gone"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    answering.abort();
+    server.stop().await;
+}

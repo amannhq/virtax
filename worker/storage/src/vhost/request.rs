@@ -1,0 +1,285 @@
+use virtio_queue::desc::split::Descriptor;
+use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+
+use super::Block;
+
+pub const SECTOR: u64 = 512;
+pub const ID_BYTES: usize = 20;
+pub const LARGEST: u64 = 32 << 20;
+const HEADER: u64 = 16;
+const RANGE: u64 = 16;
+const UNMAP: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    In,
+    Out,
+    Flush,
+    Id,
+    Discard,
+    WriteZeroes,
+    Other,
+}
+
+impl From<u32> for Kind {
+    fn from(kind: u32) -> Self {
+        match kind {
+            0 => Self::In,
+            1 => Self::Out,
+            4 => Self::Flush,
+            8 => Self::Id,
+            11 => Self::Discard,
+            13 => Self::WriteZeroes,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Done = 0,
+    Failed = 1,
+    Unsupported = 2,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    at: u64,
+    len: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Runs(Vec<Run>);
+
+impl Runs {
+    fn len(&self) -> u64 {
+        self.0.iter().map(|run| run.len).sum()
+    }
+
+    fn split_at(&self, at: u64) -> (Runs, Runs) {
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        let mut seen = 0u64;
+        for run in &self.0 {
+            let end = seen + run.len;
+            match (end <= at, seen >= at) {
+                (true, _) => before.push(*run),
+                (_, true) => after.push(*run),
+                _ => {
+                    let cut = at - seen;
+                    before.push(Run {
+                        at: run.at,
+                        len: cut,
+                    });
+                    after.push(Run {
+                        at: run.at + cut,
+                        len: run.len - cut,
+                    });
+                }
+            }
+            seen = end;
+        }
+        (Runs(before), Runs(after))
+    }
+
+    fn gather(&self, memory: &GuestMemoryMmap, into: &mut [u8]) -> Result<(), Status> {
+        let mut done = 0usize;
+        for run in &self.0 {
+            let len = usize::try_from(run.len).map_err(|_| Status::Failed)?;
+            let part = into.get_mut(done..done + len).ok_or(Status::Failed)?;
+            memory
+                .read_slice(part, GuestAddress(run.at))
+                .map_err(|_| Status::Failed)?;
+            done += len;
+        }
+        Ok(())
+    }
+
+    fn scatter(&self, memory: &GuestMemoryMmap, from: &[u8]) -> Result<(), Status> {
+        let mut done = 0usize;
+        for run in &self.0 {
+            let len = usize::try_from(run.len).map_err(|_| Status::Failed)?;
+            let part = from.get(done..done + len).ok_or(Status::Failed)?;
+            memory
+                .write_slice(part, GuestAddress(run.at))
+                .map_err(|_| Status::Failed)?;
+            done += len;
+        }
+        Ok(())
+    }
+
+    fn direct<T>(&self, memory: &GuestMemoryMmap, act: impl FnOnce(&mut [u8]) -> T) -> Option<T> {
+        let [run] = self.0.as_slice() else {
+            return None;
+        };
+        let len = usize::try_from(run.len).ok()?;
+        let slice = memory.get_slice(GuestAddress(run.at), len).ok()?;
+        let pointer = slice.ptr_guard_mut().as_ptr();
+        // SAFETY: the slice lies within one shared mapping of guest memory that stays mapped while
+        // the request is in flight; the guest gave this buffer to the device until it is answered.
+        let buffer = unsafe { std::slice::from_raw_parts_mut(pointer, len) };
+        Some(act(buffer))
+    }
+}
+
+pub struct Answer {
+    pub written: u32,
+}
+
+pub fn handle<B: Block>(
+    memory: &GuestMemoryMmap,
+    disk: &B,
+    id: &[u8; ID_BYTES],
+    descriptors: &[Descriptor],
+) -> Answer {
+    let mut readable = Runs::default();
+    let mut writable = Runs::default();
+    for descriptor in descriptors {
+        let run = Run {
+            at: descriptor.addr().0,
+            len: u64::from(descriptor.len()),
+        };
+        match descriptor.is_write_only() {
+            true => writable.0.push(run),
+            false => readable.0.push(run),
+        }
+    }
+    let Some(status_at) = writable.len().checked_sub(1) else {
+        return Answer { written: 0 };
+    };
+    let (data_in, status) = writable.split_at(status_at);
+    let (header, data_out) = readable.split_at(HEADER);
+    let (outcome, written) = match read_header(memory, &header) {
+        Ok((kind, sector)) => serve(memory, disk, id, kind, sector, &data_out, &data_in),
+        Err(status) => (Err(status), 0),
+    };
+    let code = match outcome {
+        Ok(()) => Status::Done,
+        Err(status) => status,
+    };
+    if status.scatter(memory, &[code as u8]).is_err() {
+        return Answer { written: 0 };
+    }
+    Answer {
+        written: u32::try_from(written + 1).unwrap_or(u32::MAX),
+    }
+}
+
+fn read_header(memory: &GuestMemoryMmap, header: &Runs) -> Result<(Kind, u64), Status> {
+    if header.len() != HEADER {
+        return Err(Status::Failed);
+    }
+    let mut bytes = [0u8; HEADER as usize];
+    header.gather(memory, &mut bytes)?;
+    let (kind, rest) = bytes.split_at(4);
+    let kind = u32::from_le_bytes(kind.try_into().map_err(|_| Status::Failed)?);
+    let sector = u64::from_le_bytes(rest[4..].try_into().map_err(|_| Status::Failed)?);
+    Ok((Kind::from(kind), sector))
+}
+
+fn place<B: Block>(disk: &B, sector: u64, len: u64) -> Result<u64, Status> {
+    let at = sector.checked_mul(SECTOR).ok_or(Status::Failed)?;
+    match at.checked_add(len) {
+        Some(end) if end <= disk.size() => Ok(at),
+        _ => Err(Status::Failed),
+    }
+}
+
+fn failed(error: &impl std::fmt::Display) -> Status {
+    tracing::warn!(%error, "a block request failed");
+    Status::Failed
+}
+
+fn serve<B: Block>(
+    memory: &GuestMemoryMmap,
+    disk: &B,
+    id: &[u8; ID_BYTES],
+    kind: Kind,
+    sector: u64,
+    data_out: &Runs,
+    data_in: &Runs,
+) -> (Result<(), Status>, u64) {
+    match kind {
+        Kind::In => {
+            let len = data_in.len();
+            (read(memory, disk, sector, data_in), len)
+        }
+        Kind::Out => (write(memory, disk, sector, data_out), 0),
+        Kind::Flush => (disk.flush().map_err(|error| failed(&error)), 0),
+        Kind::Id => {
+            let len = data_in.len().min(ID_BYTES as u64);
+            let (target, _) = data_in.split_at(len);
+            (target.scatter(memory, &id[..len as usize]), len)
+        }
+        Kind::Discard => (ranges(memory, disk, data_out, Kind::Discard), 0),
+        Kind::WriteZeroes => (ranges(memory, disk, data_out, Kind::WriteZeroes), 0),
+        Kind::Other => (Err(Status::Unsupported), 0),
+    }
+}
+
+fn read<B: Block>(
+    memory: &GuestMemoryMmap,
+    disk: &B,
+    sector: u64,
+    data: &Runs,
+) -> Result<(), Status> {
+    let len = data.len();
+    if len > LARGEST || !len.is_multiple_of(SECTOR) {
+        return Err(Status::Failed);
+    }
+    let at = place(disk, sector, len)?;
+    if let Some(done) = data.direct(memory, |direct| disk.read(at, direct)) {
+        return done.map_err(|error| failed(&error));
+    }
+    let mut buffer = vec![0u8; usize::try_from(len).map_err(|_| Status::Failed)?];
+    disk.read(at, &mut buffer).map_err(|error| failed(&error))?;
+    data.scatter(memory, &buffer)
+}
+
+fn write<B: Block>(
+    memory: &GuestMemoryMmap,
+    disk: &B,
+    sector: u64,
+    data: &Runs,
+) -> Result<(), Status> {
+    let len = data.len();
+    if len > LARGEST || !len.is_multiple_of(SECTOR) {
+        return Err(Status::Failed);
+    }
+    let at = place(disk, sector, len)?;
+    if let Some(done) = data.direct(memory, |direct| disk.write(at, direct)) {
+        return done.map_err(|error| failed(&error));
+    }
+    let mut buffer = vec![0u8; usize::try_from(len).map_err(|_| Status::Failed)?];
+    data.gather(memory, &mut buffer)?;
+    disk.write(at, &buffer).map_err(|error| failed(&error))
+}
+
+fn ranges<B: Block>(
+    memory: &GuestMemoryMmap,
+    disk: &B,
+    data: &Runs,
+    kind: Kind,
+) -> Result<(), Status> {
+    let len = data.len();
+    if len == 0 || !len.is_multiple_of(RANGE) || len > RANGE * 16 {
+        return Err(Status::Failed);
+    }
+    let mut bytes = vec![0u8; usize::try_from(len).map_err(|_| Status::Failed)?];
+    data.gather(memory, &mut bytes)?;
+    for range in bytes.as_chunks::<{ RANGE as usize }>().0 {
+        let sector = u64::from_le_bytes(range[0..8].try_into().map_err(|_| Status::Failed)?);
+        let sectors = u32::from_le_bytes(range[8..12].try_into().map_err(|_| Status::Failed)?);
+        let flags = u32::from_le_bytes(range[12..16].try_into().map_err(|_| Status::Failed)?);
+        let size = u64::from(sectors) * SECTOR;
+        let at = place(disk, sector, size)?;
+        match kind {
+            Kind::Discard if flags != 0 => return Err(Status::Unsupported),
+            Kind::Discard => disk.discard(at, size),
+            _ if flags & !UNMAP != 0 => return Err(Status::Unsupported),
+            _ => disk.write_zeroes(at, size),
+        }
+        .map_err(|error| failed(&error))?;
+    }
+    Ok(())
+}

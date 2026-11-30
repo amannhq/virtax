@@ -1771,20 +1771,28 @@ version = "0.0.0"
 dependencies = [
  "crc32c",
  "libc",
+ "nix",
  "prost",
  "protox",
+ "serde",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-stream",
  "tokio-util",
+ "toml",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
  "tracing",
+ "vhost",
  "virtax-host-module",
  "virtax-machine",
  "virtax-pool",
  "virtax-program",
+ "virtio-queue",
+ "vm-memory",
+ "vmm-sys-util",
 ]
 
 [[package]]
