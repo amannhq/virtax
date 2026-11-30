@@ -123,7 +123,7 @@ storage_up() {
     echo $! >"$directory/storage.pid"
     started+=("$directory/storage.pid")
     wait_for "$directory/storage/link.sock" "$!" "$directory/storage.log"
-    say "the storage server of $node runs (pid $(cat "$directory/storage.pid"), host id ${host_ids[$node]})"
+    say "backend: virtax-worker storage, our own storage server, serves $node's blocks over vhost-user-blk (pid $(cat "$directory/storage.pid"), host id ${host_ids[$node]})"
 }
 
 stand_in_up() {

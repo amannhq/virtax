@@ -115,9 +115,38 @@ async fn talk(at: PathBuf, cluster: Arc<Cluster>, mut orders: mpsc::UnboundedRec
     }
 }
 
+impl TryFrom<wire::Ordered> for Order {
+    type Error = ();
+
+    fn try_from(ordered: wire::Ordered) -> Result<Self, ()> {
+        use wire::ordered::Order as O;
+        Ok(match ordered.order.ok_or(())? {
+            O::Warm(warm) => Order::Warm(warm.volume.into()),
+            O::Freeze(freeze) => Order::Freeze {
+                volume: freeze.volume.into(),
+                live: freeze.live.into(),
+            },
+            O::Save(save) => Order::Save(save.layer.into()),
+            O::Bring(bring) => Order::Bring(bring.layers.into_iter().map(Into::into).collect()),
+        })
+    }
+}
+
 fn hear(cluster: &Cluster, said: wire::talk_answer::Said) -> Option<wire::Answered> {
     match said {
         wire::talk_answer::Said::Asked(asked) => Some(answer(cluster, asked)),
+        wire::talk_answer::Said::Told(wire::Told {
+            told: Some(wire::told::Told::Failed(failed)),
+        }) => {
+            match failed.order.map(Order::try_from) {
+                Some(Ok(order)) => cluster.failed(order, failed.why),
+                _ => tracing::error!(
+                    why = failed.why,
+                    "the storage server says an unreadable order failed"
+                ),
+            }
+            None
+        }
         wire::talk_answer::Said::Told(told) => {
             match change(told) {
                 Some(change) => cluster.told(&change),
@@ -148,6 +177,7 @@ fn change(told: wire::Told) -> Option<Change> {
         },
         T::Whole(whole) => Change::Whole(layer(whole.layer)?),
         T::Here(here) => Change::Here(here.layer.into()),
+        T::Failed(_) => return None,
     })
 }
 
@@ -410,10 +440,15 @@ mod tests {
             .await
             .unwrap();
         cluster
-            .until(Duration::from_secs(5), "frozen", |record| {
-                (record.volumes[&VolumeName::from("root")].live.as_ref() == Some(&next))
-                    .then_some(())
-            })
+            .until(
+                Duration::from_secs(5),
+                "frozen",
+                |_| false,
+                |record| {
+                    (record.volumes[&VolumeName::from("root")].live.as_ref() == Some(&next))
+                        .then_some(())
+                },
+            )
             .await
             .unwrap();
         cluster.read(|record| {
