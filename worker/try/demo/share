@@ -7,17 +7,18 @@ share() {
     module_up
     worker_up "$node"
     si "$node" import base "$bin/root.ext4"
-    si "$node" volume m1.root --size-mib 256 --over base
-    si "$node" volume m2.root --size-mib 256 --over base
+    si "$node" volume m1.root --size-mib "$root_mib" --over base
+    si "$node" volume m2.root --size-mib "$root_mib" --over base
     si "$node" create m1 --disk root=m1.root --address 192.168.79.2
-    served "$node" 'is warm|chunk'
+    served "$node" 'is warm'
     say "the second machine over the same base"
     si "$node" create m2 --disk root=m2.root --address 192.168.79.2
-    served "$node" 'is warm|chunk'
-    say "m1 reads all of its disk first, fetching the base's chunks from the pool; m2 reads the same base after it"
-    read_disk "$node" m1
-    read_disk "$node" m2
-    read_disk "$node" m1
+    served "$node" 'is warm|chunks '
+    say "m1 reads the base's data file first, fetching its chunks from the pool; m2 reads the same file after it"
+    read_data "$node" m1
+    read_data "$node" m2
+    read_data "$node" m1
+    served "$node" 'chunks '
     si "$node" run m2 'sha256sum /bin/busybox'
     si "$node" run m1 'sha256sum /bin/busybox'
     si "$node" show

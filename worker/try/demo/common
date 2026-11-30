@@ -19,8 +19,27 @@ for argument in "$@"; do
 done
 set -- "${given[@]}"
 
+data_mib=640
+image_mib=1024
+
+with_data() {
+    local image=$cache/root-data.ext4 data=$cache/data.bin
+    [ -f "$image" ] && [ "$image" -nt "$cache/root.ext4" ] && return 0
+    head -c $((data_mib << 20)) /dev/urandom >"$data"
+    cp "$cache/root.ext4" "$image.new"
+    truncate -s "${image_mib}M" "$image.new"
+    e2fsck -fy "$image.new" >/dev/null || [ $? -le 1 ]
+    resize2fs -f "$image.new" >/dev/null 2>&1
+    debugfs -w -R "write $data /data" "$image.new" >/dev/null 2>&1
+    debugfs -R "stat /data" "$image.new" 2>/dev/null | grep -q "Size: $((data_mib << 20))" ||
+        { echo "the data file did not go into the image" >&2; exit 1; }
+    rm -f "$data"
+    mv "$image.new" "$image"
+}
+
 build() {
     "$repository/worker/vmm/try/guest" "$cache" >/dev/null
+    with_data
     cd "$repository"
     export VIRTAX_KERNEL_HEADERS=$tree/linux
     cargo build --release --package virtax-vmm --package virtax-worker --package virtax-stand-in
@@ -50,7 +69,8 @@ ship() {
         if [ -e $remote ] || grep -q '^virtax_host ' /proc/modules; then echo 'a demonstration is running there or was not cleaned up' >&2; exit 1; fi
         mkdir -p $remote/bin"
     scp -q target/release/virtax-vmm target/release/virtax-worker target/release/virtax-stand-in \
-        "$module" "$cache/vmlinuz" "$cache/root.ext4" "$host:$remote/bin/"
+        "$module" "$cache/vmlinuz" "$host:$remote/bin/"
+    scp -q "$cache/root-data.ext4" "$host:$remote/bin/root.ext4"
 }
 
 on() {

@@ -16,6 +16,7 @@ storage_1_size=${VIRTAX_DEMO_STORAGE_1_SIZE:-1099511627776}
 storage_2_size=${VIRTAX_DEMO_STORAGE_2_SIZE:-1099511627776}
 gib=$((1 << 30))
 mib=$((1 << 20))
+root_mib=$(( $(stat -c %s $bin/root.ext4 2>/dev/null || echo 0) >> 20 ))
 
 declare -A host_ids=(
     [worker-0]=9927973b-576a-4b2a-a9dc-46476fbd21e1
@@ -190,9 +191,9 @@ with_tmpfs() {
     si "$1" run "$2" 'mkdir -p /dev/shm && mount -t tmpfs shm /dev/shm && echo /dev/shm is in memory'
 }
 
-read_disk() {
-    si "$1" run "$2" 'dmesg -n 1; sync; echo 3 >/proc/sys/vm/drop_caches; { time dd if=/dev/vda of=/dev/null bs=1M; } 2>&1 | grep -E "real|copied"' |
-        tr '\n' ' ' | sed "s/^/virtax-demo: $2 read all of its disk with the guest's cache dropped: /"
+read_data() {
+    si "$1" run "$2" 'dmesg -n 1; sync; echo 3 >/proc/sys/vm/drop_caches; { time dd if=/data of=/dev/null bs=1M; } 2>&1 | grep -E "real|copied"' |
+        tr '\n' ' ' | sed "s/^/virtax-demo: $2 read its 640 MiB data file with the guest's cache dropped: /"
     echo
 }
 
