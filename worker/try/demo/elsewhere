@@ -7,7 +7,8 @@ there=${2:-worker-0}
 origin() {
     local node=$1
     worker_up "$node"
-    si "$node" import base "$bin/root.ext4"
+    base_image
+    si "$node" import base "$base"
     prepared
     si "$node" volume m1.root --size-mib "$root_mib" --over base
     si "$node" create m1 --disk root=m1.root --address 192.168.79.2 --memory-mib "$memory_mib"

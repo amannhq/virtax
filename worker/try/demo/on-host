@@ -16,7 +16,9 @@ storage_1_size=${VIRTAX_DEMO_STORAGE_1_SIZE:-1099511627776}
 storage_2_size=${VIRTAX_DEMO_STORAGE_2_SIZE:-1099511627776}
 gib=$((1 << 30))
 mib=$((1 << 20))
-root_mib=$(( $(stat -c %s $bin/root.ext4 2>/dev/null || echo 0) >> 20 ))
+data_mib=640
+root_mib=1024
+base=$bin/root-data.ext4
 
 declare -A host_ids=(
     [worker-0]=9927973b-576a-4b2a-a9dc-46476fbd21e1
@@ -223,6 +225,21 @@ with_tmpfs() {
     if [ "${touch_mib:-0}" -gt 0 ]; then
         si "$1" run "$2" "dd if=/dev/urandom of=/dev/shm/touched bs=1M count=$touch_mib 2>&1 | tail -n 1"
     fi
+}
+
+base_image() {
+    [ -f "$base" ] && return 0
+    cp --sparse=always "$bin/root.ext4" "$base.new"
+    truncate -s "${root_mib}M" "$base.new"
+    e2fsck -fy "$base.new" >/dev/null 2>&1 || [ $? -le 1 ]
+    resize2fs -f "$base.new" >/dev/null 2>&1
+    head -c $((data_mib << 20)) /dev/urandom >"$remote/data.bin"
+    debugfs -w -R "write $remote/data.bin /data" "$base.new" >/dev/null 2>&1
+    rm -f "$remote/data.bin"
+    debugfs -R "stat /data" "$base.new" 2>/dev/null | grep -q "Size: $((data_mib << 20))" ||
+        { echo "the data file did not go into the base image" >&2; return 1; }
+    mv "$base.new" "$base"
+    say "the base image: the alpine root grown to $root_mib MiB with a $data_mib MiB file of random bytes at /data"
 }
 
 read_data() {

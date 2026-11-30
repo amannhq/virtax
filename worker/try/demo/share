@@ -6,7 +6,8 @@ share() {
     local node=$1
     module_up
     worker_up "$node"
-    si "$node" import base "$bin/root.ext4"
+    base_image
+    si "$node" import base "$base"
     prepared
     si "$node" volume m1.root --size-mib "$root_mib" --over base
     si "$node" volume m2.root --size-mib "$root_mib" --over base
