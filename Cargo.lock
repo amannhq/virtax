@@ -1722,6 +1722,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-stand-in"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "nix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "toml",
+ "tonic",
+ "tracing",
+ "virtax-host-module",
+ "virtax-machine",
+ "virtax-program",
+ "virtax-storage",
+ "virtax-vmm",
+]
+
+[[package]]
 name = "virtax-storage"
 version = "0.0.0"
 dependencies = [
