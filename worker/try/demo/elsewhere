@@ -28,9 +28,9 @@ destination() {
     say "the disk's blocks come as they are read: a first read of the data file brings its chunks, a second finds them here"
     read_data "$node" m2
     read_data "$node" m2
-    served "$node" 'is warm|chunks |brought'
     si "$node" memory m2
     si "$node" drop
+    served "$node" 'is warm|chunks |brought'
     si "$node" module
     worker_down "$node"
 }

@@ -18,12 +18,13 @@ share() {
     read_data "$node" m1
     read_data "$node" m2
     read_data "$node" m1
-    served "$node" 'chunks '
     si "$node" run m2 'sha256sum /bin/busybox'
     si "$node" run m1 'sha256sum /bin/busybox'
     si "$node" show
     si "$node" remove m2
     si "$node" remove m1
+    say "what each volume fetched from the pool and found here, from the storage server's counters"
+    served "$node" 'chunks '
     worker_down "$node"
     module_down
 }
