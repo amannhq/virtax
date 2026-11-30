@@ -1,0 +1,69 @@
+#!/bin/bash
+set -euo pipefail
+export PATH="$PATH:/usr/sbin:/sbin"
+
+usage="usage: bring-on-worker DIRECTORY-FROM-HEADERS [worker-1|worker-0] [--over-the-limit]"
+tree=""
+host=worker-1
+over_the_limit=no
+for argument in "$@"; do
+    case "$argument" in
+    --over-the-limit) over_the_limit=yes ;;
+    worker-*) host=$argument ;;
+    -*) echo "$usage" >&2; exit 2 ;;
+    *) tree=$argument ;;
+    esac
+done
+test -n "$tree" || { echo "$usage" >&2; exit 2; }
+tree=$(cd "$tree" && pwd)
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+work=/var/tmp/virtax-engine-bring
+
+case "$host" in
+worker-0) host_id=9927973b-576a-4b2a-a9dc-46476fbd21e1 ;;
+worker-1) host_id=419f308a-1a1b-424a-87bd-fec269a259ca ;;
+*) echo "no host id is known for $host" >&2; exit 2 ;;
+esac
+
+cd "$repository"
+export VIRTAX_KERNEL_HEADERS=$tree/linux
+test=$(cargo test --release --package virtax-storage --test engine --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/engine-[^"]*"' | cut -d'"' -f4)
+release=$(cat "$tree/linux/include/config/kernel.release")
+module=""
+for built in $(ls -t target/release/build/virtax-host-module/*/out/module/virtax_host.ko); do
+    if [ "$(modinfo -F vermagic "$built" | cut -d' ' -f1)" = "$release" ]; then
+        module=$built
+        break
+    fi
+done
+test -n "$module" || { echo "no module was built for $release" >&2; exit 1; }
+
+ssh "$host" "test \"\$(uname -r)\" = '$release' && rm -rf $work && mkdir -p $work"
+scp -q "$module" "$host:$work/virtax_host.ko"
+scp -q "$test" "$host:$work/virtax-engine-try"
+ssh "$host" sudo flock -w 3600 /run/lock/virtax-host.lock bash -s <<REMOTE
+set -euo pipefail
+cleanup() {
+    if grep -q '^virtax_host ' /proc/modules; then rmmod virtax_host && echo "virtax-try: unloaded"; fi
+    rm -rf $work
+}
+trap cleanup EXIT
+if grep -q '^virtax_host ' /proc/modules; then
+    echo "virtax-try: the host module is loaded already; leaving it" >&2
+    trap - EXIT
+    rm -rf $work
+    exit 1
+fi
+since=\$(date '+%Y-%m-%d %H:%M:%S')
+insmod $work/virtax_host.ko
+echo "virtax-try: loaded: \$(grep '^virtax_host ' /proc/modules)"
+cd $work
+VIRTAX_ENGINE_HOST_ID=$host_id VIRTAX_ENGINE_LOCAL=$work/local VIRTAX_ENGINE_OVER_THE_LIMIT=$over_the_limit \
+    VIRTAX_ENGINE_CONNECTIONS=\${VIRTAX_ENGINE_CONNECTIONS:-8} \
+    ./virtax-engine-try --ignored --nocapture --exact bring_on_the_pool
+echo "virtax-try: done"
+journalctl -k --since "\$since" --no-pager | grep -iE "virtax|bug|warn|oops|bad page|call trace" || true
+REMOTE
+ssh "$host" "test ! -e $work && ! grep -q '^virtax_host ' /proc/modules && echo 'virtax-try: $host is clean'"

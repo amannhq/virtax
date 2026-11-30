@@ -113,7 +113,7 @@ pub trait PageSource {
     fn read(&self, from: u64, into: &mut [u8]) -> io::Result<()>;
 }
 
-pub trait PageSink {
+pub trait PageSink: Sync {
     fn write(&self, from: u64, data: &[u8]) -> io::Result<()>;
     fn finish(&self) -> io::Result<()>;
 }
