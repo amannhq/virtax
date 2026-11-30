@@ -1,12 +1,12 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::Target;
-use crate::command::{Command, Op, Session, Work, lock};
+use crate::command::{Command, Job, Op, Session, Work, completions, lock};
 use crate::controller::Controller;
 use crate::error::{Fault, PoolError};
 use crate::link::{Link, Outcome};
@@ -16,17 +16,19 @@ pub(crate) const QUEUES: u16 = 2;
 pub(crate) const DEPTH: u16 = 32;
 pub(crate) const LARGEST_COMMAND: u64 = 1 << 20;
 pub(crate) const ATTEMPTS: u32 = 5;
-pub(crate) const KATO: Duration = Duration::from_secs(10);
+pub(crate) const KATO: Duration = Duration::from_secs(30);
 const KEEP_ALIVE_EVERY: Duration = Duration::from_millis(2500);
 const TICK: Duration = Duration::from_millis(50);
 const QUEUE_FAILURES: u32 = 3;
 const BACKOFF_FIRST: Duration = Duration::from_millis(100);
 const BACKOFF_MOST: Duration = Duration::from_secs(5);
 const ZEROES_MOST_BLOCKS: u64 = 1 << 16;
+const COMPLETION_THREADS: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Namespace {
     pub nsid: u32,
+    pub nguid: [u8; 16],
     pub shift: u8,
     pub size: u64,
 }
@@ -56,8 +58,8 @@ impl Limits {
                 largest: floor(
                     controllers
                         .iter()
-                        .filter_map(|c| c.largest_zeroes())
-                        .fold(LARGEST_COMMAND.min(ZEROES_MOST_BLOCKS << shift), u64::min),
+                        .map(|c| c.largest_zeroes().unwrap_or(LARGEST_COMMAND))
+                        .fold(ZEROES_MOST_BLOCKS << shift, u64::min),
                 ),
             },
             false => Zeroes::Written,
@@ -126,6 +128,7 @@ pub(crate) struct Shared {
     pub namespace: Namespace,
     pub limits: Limits,
     pub zeroes: Arc<[u8]>,
+    pub completions: mpsc::Sender<Job>,
     lanes: Vec<Lane>,
     next: AtomicUsize,
     backlog: Mutex<VecDeque<Command>>,
@@ -139,12 +142,17 @@ pub(crate) struct Shared {
 pub(crate) struct Up {
     controller: Controller,
     session: Arc<Session>,
+    path: usize,
     keep_alive_at: Instant,
     failures: u32,
 }
 
 enum State {
-    Down { attempt: u32, at: Instant },
+    Down {
+        attempt: u32,
+        at: Instant,
+        path: usize,
+    },
     Up(Box<Up>),
 }
 
@@ -161,17 +169,18 @@ impl Shared {
         namespace: Namespace,
         limits: Limits,
         controllers: usize,
-    ) -> Arc<Self> {
+    ) -> std::io::Result<Arc<Self>> {
         let zeroes = match limits.zeroes {
             Zeroes::Written => Arc::from(vec![0u8; limits.transfer as usize]),
             Zeroes::Command { .. } => Arc::from(Vec::new()),
         };
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             target,
             timeout,
             namespace,
             limits,
             zeroes,
+            completions: completions(controllers.max(COMPLETION_THREADS))?,
             lanes: (0..controllers * usize::from(QUEUES))
                 .map(|_| Lane {
                     link: RwLock::new(None),
@@ -184,7 +193,7 @@ impl Shared {
             closing: AtomicBool::new(false),
             wakes: (0..controllers).map(|_| Wake::default()).collect(),
             sessions: AtomicU64::new(0),
-        })
+        }))
     }
 
     pub fn is_closing(&self) -> bool {
@@ -333,6 +342,25 @@ impl Shared {
             .collect()
     }
 
+    #[cfg(test)]
+    pub fn kill_lane(&self, lane: usize) -> bool {
+        match self.lanes.get(lane).and_then(Lane::get) {
+            Some(link) if !link.is_broken() => {
+                link.kill(Fault::Closed);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn lanes_up(&self) -> usize {
+        self.lanes
+            .iter()
+            .filter_map(Lane::get)
+            .filter(|l| !l.is_broken())
+            .count()
+    }
+
     pub fn close(&self) {
         self.closing.store(true, Ordering::SeqCst);
         for lane in &self.lanes {
@@ -355,9 +383,9 @@ impl Shared {
         )
     }
 
-    fn connect_controller(&self, index: usize, attempt: u32) -> Result<Controller, Fault> {
+    fn connect_controller(&self, path: usize) -> Result<Controller, Fault> {
         let paths = &self.target.paths;
-        let path = paths[(index + attempt as usize) % paths.len()];
+        let path = paths[path % paths.len()];
         let mut controller = Controller::connect(&self.target, path, KATO, self.timeout, QUEUES)?;
         let found = controller.namespace(self.namespace.nsid)?;
         check_namespace(&self.namespace, &found)?;
@@ -391,21 +419,29 @@ impl Shared {
         Ok(())
     }
 
-    fn adopt(self: &Arc<Self>, index: usize, controller: Controller) -> Box<Up> {
+    fn adopt(
+        self: &Arc<Self>,
+        index: usize,
+        path: usize,
+        controller: Controller,
+    ) -> (Box<Up>, Option<Fault>) {
         let session = self.new_session(index, &controller);
         let mut up = Box::new(Up {
             controller,
             session,
+            path,
             keep_alive_at: Instant::now() + KEEP_ALIVE_EVERY,
             failures: 0,
         });
+        let mut last = None;
         for queue in 0..up.controller.queues {
             if let Err(fault) = self.open_lane(&up, queue) {
                 tracing::warn!(controller = index, queue, %fault, "pool queue did not connect");
                 up.failures += 1;
+                last = Some(fault);
             }
         }
-        up
+        (up, last)
     }
 
     fn tend(self: &Arc<Self>, up: &mut Up) -> Result<(), Fault> {
@@ -447,24 +483,26 @@ impl Shared {
     fn supervise(self: Arc<Self>, index: usize, mut state: State) {
         loop {
             if self.is_closing() {
-                if let State::Up(up) = &state {
-                    self.teardown(up, &Fault::Closing);
+                if let State::Up(mut up) = state {
+                    self.teardown(&up, &Fault::Closing);
+                    up.controller.shut_down();
                 }
                 return;
             }
             let now = Instant::now();
             state = match state {
-                State::Down { attempt, at } if now < at => State::Down { attempt, at },
-                State::Down { attempt, .. } => match self.connect_controller(index, attempt) {
+                State::Down { attempt, at, path } if now < at => State::Down { attempt, at, path },
+                State::Down { attempt, path, .. } => match self.connect_controller(path) {
                     Ok(controller) => {
                         tracing::info!(controller = index, path = %controller.path(), cntlid = controller.cntlid, "pool controller up");
-                        State::Up(self.adopt(index, controller))
+                        State::Up(self.adopt(index, path, controller).0)
                     }
                     Err(fault) => {
                         tracing::warn!(controller = index, attempt, %fault, "pool controller did not come up");
                         State::Down {
                             attempt: attempt + 1,
                             at: now + backoff(attempt),
+                            path: path + 1,
                         }
                     }
                 },
@@ -474,8 +512,9 @@ impl Shared {
                         tracing::warn!(controller = index, path = %up.session.path, %fault, "pool controller lost");
                         self.teardown(&up, &fault);
                         State::Down {
-                            attempt: 1,
+                            attempt: 0,
                             at: now + BACKOFF_FIRST,
+                            path: up.path + 1,
                         }
                     }
                 },
@@ -519,6 +558,9 @@ impl Shared {
 }
 
 pub(crate) fn check_namespace(want: &Namespace, got: &NamespaceIdentity) -> Result<(), Fault> {
+    if got.nguid != want.nguid {
+        return Err(Fault::NoNamespace);
+    }
     match got.block_shift == want.shift && got.bytes() == want.size {
         true => Ok(()),
         false => Err(Fault::Mismatch {
@@ -536,14 +578,30 @@ pub(crate) fn start(
 ) -> Result<(), PoolError> {
     let now = Instant::now();
     let mut threads = Vec::with_capacity(controllers.len() + 1);
+    let mut last = None;
+    let mut states = Vec::with_capacity(controllers.len());
     for (index, controller) in controllers.into_iter().enumerate() {
-        let state = match controller {
-            Ok(controller) => State::Up(shared.adopt(index, controller)),
+        states.push(match controller {
+            Ok(controller) => {
+                let (up, fault) = shared.adopt(index, index, controller);
+                if let Some(fault) = fault {
+                    last = Some((up.session.path, fault));
+                }
+                State::Up(up)
+            }
             Err(_) => State::Down {
-                attempt: 1,
+                attempt: 0,
                 at: now + BACKOFF_FIRST,
+                path: index + 1,
             },
-        };
+        });
+    }
+    if shared.lanes_up() == 0 {
+        shared.close();
+        let (path, fault) = last.unwrap_or((shared.target.paths[0], Fault::NoQueues));
+        return Err(PoolError::Unreachable { path, fault });
+    }
+    for (index, state) in states.into_iter().enumerate() {
         let shared = shared.clone();
         threads.push(
             thread::Builder::new()

@@ -1,6 +1,9 @@
+use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
 
 use bytes::BytesMut;
 
@@ -12,6 +15,28 @@ pub(crate) type Done = Box<dyn FnOnce(Result<(), PoolError>) + Send>;
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) type Job = Box<dyn FnOnce() + Send>;
+
+pub(crate) fn completions(threads: usize) -> io::Result<mpsc::Sender<Job>> {
+    let (jobs, queue) = mpsc::channel::<Job>();
+    let queue = Arc::new(Mutex::new(queue));
+    for i in 0..threads {
+        let queue = queue.clone();
+        thread::Builder::new()
+            .name(format!("virtax-pool-done{i}"))
+            .spawn(move || {
+                loop {
+                    let next = lock(&queue).recv();
+                    match next {
+                        Ok(job) => job(),
+                        Err(mpsc::RecvError) => return,
+                    }
+                }
+            })?;
+    }
+    Ok(jobs)
 }
 
 pub(crate) enum Finish {

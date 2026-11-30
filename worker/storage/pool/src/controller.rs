@@ -11,6 +11,7 @@ use crate::wire::Wire;
 
 const ADMIN_SQSIZE: u16 = 31;
 const ENABLE: u64 = (6 << 16) | (4 << 20) | 1;
+const SHUTDOWN: u64 = ENABLE | (1 << 14);
 const READY: u64 = 1;
 const FATAL: u64 = 1 << 1;
 const AUTHENTICATION: u64 = 0x3 << 16;
@@ -159,6 +160,15 @@ impl Controller {
         self.wire
             .command(Step::KeepAlive, Sqe::keep_alive(), &[], None)
             .map(|_| ())
+    }
+
+    pub fn shut_down(&mut self) {
+        let _ = self.wire.command(
+            Step::Property,
+            Sqe::property_set(Property::Configuration, SHUTDOWN),
+            &[],
+            None,
+        );
     }
 
     pub fn depth(&self) -> u16 {

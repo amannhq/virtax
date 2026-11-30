@@ -45,6 +45,9 @@ struct TargetArgs {
     timeout: u64,
 }
 
+const MOST_SECONDS: f64 = 10.0;
+const MOST_BYTES: u64 = 16 << 30;
+
 #[derive(Subcommand)]
 enum Command {
     Identify {
@@ -62,12 +65,28 @@ enum Command {
         connections: usize,
         #[arg(long, default_value_t = 64, help = "commands kept outstanding")]
         depth: usize,
-        #[arg(long, default_value_t = 3.0)]
+        #[arg(
+            long,
+            default_value_t = 3.0,
+            help = "at most 10 without --over-the-limit"
+        )]
         seconds: f64,
         #[arg(long, value_parser = size, help = "first byte of the area used")]
         area: u64,
         #[arg(long, value_parser = size)]
         area_len: u64,
+        #[arg(
+            long,
+            value_parser = size,
+            default_value = "2g",
+            help = "stop after moving this much; at most 16g without --over-the-limit"
+        )]
+        max: u64,
+        #[arg(
+            long,
+            help = "allow a run longer than 10 seconds or larger than 16 GiB on the shared storage network"
+        )]
+        over_the_limit: bool,
     },
 }
 
@@ -178,6 +197,7 @@ struct Bench {
     seconds: f64,
     area: u64,
     area_len: u64,
+    max: u64,
 }
 
 fn bench(volume: &PoolVolume, b: &Bench) -> Result<()> {
@@ -206,11 +226,24 @@ fn bench(volume: &PoolVolume, b: &Bench) -> Result<()> {
                 let mut buf = vec![0u8; b.bs as usize];
                 let mut mine = Vec::new();
                 let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ (worker as u64 + 1);
-                while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    let at = b.area + (seed % slots) * b.bs;
+                let mut next = worker as u64;
+                while !stop.load(Ordering::Relaxed)
+                    && Instant::now() < deadline
+                    && moved.load(Ordering::Relaxed) < b.max
+                {
+                    let slot = match b.bs {
+                        0..=4096 => {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                            seed % slots
+                        }
+                        _ => {
+                            next += b.depth as u64;
+                            next % slots
+                        }
+                    };
+                    let at = b.area + slot * b.bs;
                     let began = Instant::now();
                     let r = match b.op {
                         Op::Read => volume.read(at, &mut buf),
@@ -279,7 +312,15 @@ fn run(cli: Cli) -> Result<()> {
             seconds,
             area,
             area_len,
+            max,
+            over_the_limit,
         } => {
+            if !over_the_limit && (seconds > MOST_SECONDS || max > MOST_BYTES) {
+                bail!(
+                    "a run on the shared storage network is at most {MOST_SECONDS} seconds and {} GiB; give --over-the-limit to go past that",
+                    MOST_BYTES >> 30
+                );
+            }
             let started = Instant::now();
             let volume = PoolVolume::connect(&Config {
                 target: cli.target.target()?,
@@ -302,6 +343,7 @@ fn run(cli: Cli) -> Result<()> {
                     seconds,
                     area,
                     area_len,
+                    max,
                 },
             )
         }
