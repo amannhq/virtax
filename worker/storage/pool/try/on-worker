@@ -3,6 +3,7 @@ set -euo pipefail
 
 host=${1:-worker-0}
 seconds=${VIRTAX_TRY_SECONDS:-1}
+bench=${VIRTAX_TRY_BENCH:-1}
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../../../.." && pwd)
 work=/var/tmp/virtax-pool
@@ -31,7 +32,7 @@ cd $work
 export VIRTAX_LOG=\${VIRTAX_LOG:-info}
 VIRTAX_POOL_HOST_ID=$host_id ./"\$1" --ignored --nocapture --test-threads 1 on_pool
 ./virtax-pool-try --host-id $host_id identify --only 1
-for connections in 1 4 8; do
+for connections in \$(test "$bench" = 1 && echo 1 4 8); do
     depth=\$((connections * 64))
     for op in write read; do
         ./virtax-pool-try --host-id $host_id bench --nguid $storage_2 --op \$op --bs 4k \
