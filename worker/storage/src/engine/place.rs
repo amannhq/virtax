@@ -1,0 +1,306 @@
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, mpsc};
+
+use super::EngineError;
+use super::cluster::{AnyLayer, NodeName, PoolName, Segment, Use};
+use super::format::{BLOCK, BLOCK_U64, PIECE, SegmentHeader, SegmentKind};
+use super::pool::{PoolFailure, PoolIo};
+
+#[derive(Clone)]
+pub struct PoolPlace {
+    pub pool: Arc<dyn PoolIo>,
+    pub name: PoolName,
+    pub at: u64,
+}
+
+impl std::fmt::Debug for PoolPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}@{}", self.name, self.at)
+    }
+}
+
+pub struct Pools {
+    pub node: NodeName,
+    pub segment: u64,
+    pools: HashMap<PoolName, Arc<dyn PoolIo>>,
+}
+
+#[derive(Debug, Default)]
+pub struct Found {
+    pub log: BTreeMap<u32, PoolPlace>,
+    pub map: BTreeMap<u32, PoolPlace>,
+    pub memory: BTreeMap<u32, PoolPlace>,
+    pub held_here: usize,
+    pub held_elsewhere: usize,
+    pub sealed: usize,
+}
+
+impl Pools {
+    pub fn new(
+        node: NodeName,
+        segment: u64,
+        pools: HashMap<PoolName, Arc<dyn PoolIo>>,
+    ) -> Result<Self, EngineError> {
+        for (name, pool) in &pools {
+            let block = u64::from(pool.block());
+            if block == 0 || !BLOCK_U64.is_multiple_of(block) {
+                return Err(EngineError::Invalid(format!(
+                    "pool volume {name} has blocks of {block} bytes; the engine needs a size that divides 4096"
+                )));
+            }
+        }
+        Ok(Self {
+            node,
+            segment,
+            pools,
+        })
+    }
+
+    pub fn place(&self, segment: &Segment) -> Result<PoolPlace, EngineError> {
+        let pool = self
+            .pools
+            .get(&segment.on)
+            .ok_or_else(|| EngineError::NoSuchPool(segment.on.clone()))?;
+        let fits = segment
+            .at
+            .checked_add(self.segment)
+            .is_some_and(|end| end <= pool.size());
+        if !fits || !segment.at.is_multiple_of(BLOCK_U64) {
+            return Err(EngineError::Invalid(format!(
+                "a segment at {} of {} is not a whole segment of {} bytes in it",
+                segment.at, segment.on, self.segment
+            )));
+        }
+        Ok(PoolPlace {
+            pool: Arc::clone(pool),
+            name: segment.on.clone(),
+            at: segment.at,
+        })
+    }
+
+    pub fn header(
+        &self,
+        kind: SegmentKind,
+        ordinal: u32,
+        layer: &AnyLayer,
+        place: &PoolPlace,
+    ) -> Result<Vec<u8>, EngineError> {
+        SegmentHeader {
+            kind,
+            ordinal,
+            segment: self.segment,
+            at: place.at,
+            layer: layer.as_str().to_owned(),
+            node: self.node.as_str().to_owned(),
+        }
+        .encode()
+        .map_err(|error| EngineError::Invalid(format!("{layer}: {error}")))
+    }
+
+    pub fn take(
+        &self,
+        segment: Segment,
+        kind: SegmentKind,
+        ordinal: u32,
+        layer: &AnyLayer,
+    ) -> Result<PoolPlace, EngineError> {
+        match &segment.usage {
+            Use::Held { by, layer: held } if *by == self.node && held == layer => {}
+            other => {
+                return Err(EngineError::Invalid(format!(
+                    "the worker gave a segment for {layer} that this worker does not hold for it: {other:?}"
+                )));
+            }
+        }
+        let place = self.place(&segment)?;
+        let header = self.header(kind, ordinal, layer, &place)?;
+        place.pool.write(place.at, &header)?;
+        Ok(place)
+    }
+
+    pub fn find(&self, layer: &AnyLayer, segments: &[Segment]) -> Result<Found, EngineError> {
+        let mine: Vec<&Segment> = segments
+            .iter()
+            .filter(|segment| segment.layer() == Some(layer))
+            .collect();
+        let (sender, receiver) = mpsc::channel();
+        let mut found = Found::default();
+        let mut asked = 0;
+        for segment in &mine {
+            match &segment.usage {
+                Use::Held { by, .. } if *by == self.node => found.held_here += 1,
+                Use::Held { .. } => found.held_elsewhere += 1,
+                Use::Sealed { .. } => found.sealed += 1,
+                Use::Free => {}
+            }
+            let place = self.place(segment)?;
+            let sender = sender.clone();
+            let reading = place.clone();
+            place.pool.read_then(
+                place.at,
+                BLOCK,
+                Box::new(move |read| {
+                    let _ = sender.send((reading, read));
+                }),
+            );
+            asked += 1;
+        }
+        drop(sender);
+        for _ in 0..asked {
+            let (place, read) = receiver
+                .recv()
+                .map_err(|_| PoolFailure("a read of a segment header was dropped".to_owned()))?;
+            let block = read?;
+            let header = match SegmentHeader::decode(&block) {
+                Ok(header) => header,
+                Err(error) => {
+                    tracing::debug!(%layer, ?place, %error, "a segment of the layer has no header of it yet");
+                    continue;
+                }
+            };
+            if header.layer != layer.as_str() || header.at != place.at {
+                tracing::debug!(%layer, ?place, other = header.layer, "a segment's header names another layer or place");
+                continue;
+            }
+            if header.segment != self.segment {
+                return Err(EngineError::Corrupt(
+                    layer.clone(),
+                    format!(
+                        "its segment at {place:?} is {} bytes, and this worker's are {}",
+                        header.segment, self.segment
+                    ),
+                ));
+            }
+            let kind = match header.kind {
+                SegmentKind::Log => &mut found.log,
+                SegmentKind::Map => &mut found.map,
+                SegmentKind::Memory => &mut found.memory,
+            };
+            if kind.insert(header.ordinal, place).is_some() {
+                return Err(EngineError::Corrupt(
+                    layer.clone(),
+                    format!(
+                        "two segments are its {:?} segment {}",
+                        header.kind, header.ordinal
+                    ),
+                ));
+            }
+        }
+        Ok(found)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Stream {
+    pub segment: u64,
+}
+
+impl Stream {
+    pub fn room(&self) -> u64 {
+        self.segment - BLOCK_U64
+    }
+
+    pub fn segments_for(&self, bytes: u64) -> u32 {
+        u32::try_from(bytes.div_ceil(self.room()).max(1)).unwrap_or(u32::MAX)
+    }
+
+    pub fn spans(&self, from: u64, len: u64) -> Vec<(u32, u64, u64)> {
+        let mut spans = Vec::new();
+        let mut at = from;
+        let end = from + len;
+        while at < end {
+            let ordinal = at / self.room();
+            let within = at % self.room();
+            let step = (self.room() - within).min(end - at).min(PIECE);
+            spans.push((
+                u32::try_from(ordinal).unwrap_or(u32::MAX),
+                BLOCK_U64 + within,
+                step,
+            ));
+            at += step;
+        }
+        spans
+    }
+
+    pub fn read(
+        &self,
+        places: &BTreeMap<u32, PoolPlace>,
+        from: u64,
+        into: &mut [u8],
+    ) -> Result<(), EngineError> {
+        let (sender, receiver) = mpsc::channel();
+        let spans = self.spans(from, into.len() as u64);
+        for (index, &(ordinal, within, len)) in spans.iter().enumerate() {
+            let place = places.get(&ordinal).ok_or_else(|| {
+                EngineError::Invalid(format!("no segment {ordinal} to read {len} bytes from"))
+            })?;
+            let sender = sender.clone();
+            place.pool.read_then(
+                place.at + within,
+                len as usize,
+                Box::new(move |read| {
+                    let _ = sender.send((index, read));
+                }),
+            );
+        }
+        drop(sender);
+        let mut offsets = Vec::with_capacity(spans.len());
+        let mut offset = 0;
+        for &(_, _, len) in &spans {
+            offsets.push(offset);
+            offset += len as usize;
+        }
+        for _ in 0..spans.len() {
+            let (index, read) = receiver
+                .recv()
+                .map_err(|_| PoolFailure("a read was dropped".to_owned()))?;
+            let data = read?;
+            into[offsets[index]..offsets[index] + data.len()].copy_from_slice(&data);
+        }
+        Ok(())
+    }
+
+    pub fn write(
+        &self,
+        places: &BTreeMap<u32, PoolPlace>,
+        from: u64,
+        data: &[u8],
+    ) -> Result<(), EngineError> {
+        let (sender, receiver) = mpsc::channel();
+        let spans = self.spans(from, data.len() as u64);
+        let mut offset = 0;
+        for &(ordinal, within, len) in &spans {
+            let place = places.get(&ordinal).ok_or_else(|| {
+                EngineError::Invalid(format!("no segment {ordinal} to write {len} bytes into"))
+            })?;
+            let piece: Arc<[u8]> = Arc::from(&data[offset..offset + len as usize]);
+            offset += len as usize;
+            let sender = sender.clone();
+            place.pool.write_then(
+                place.at + within,
+                piece,
+                Box::new(move |written| {
+                    let _ = sender.send(written);
+                }),
+            );
+        }
+        drop(sender);
+        for _ in 0..spans.len() {
+            receiver
+                .recv()
+                .map_err(|_| PoolFailure("a write was dropped".to_owned()))??;
+        }
+        Ok(())
+    }
+}
+
+pub fn flush_all(places: &[&PoolPlace]) -> Result<(), PoolFailure> {
+    let mut flushed: Vec<&PoolName> = Vec::new();
+    for place in places {
+        if !flushed.contains(&&place.name) {
+            place.pool.flush()?;
+            flushed.push(&place.name);
+        }
+    }
+    Ok(())
+}
