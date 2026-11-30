@@ -22,6 +22,7 @@ const FREEZING: Duration = Duration::from_secs(30);
 const SAVING: Duration = Duration::from_secs(600);
 const BRINGING: Duration = Duration::from_secs(600);
 const ANSWERING: Duration = Duration::from_secs(30);
+const LETTING_GO: Duration = Duration::from_secs(10);
 const UP: &str = "virtax-guest: up";
 const MIB: u64 = 1 << 20;
 
@@ -833,7 +834,12 @@ impl Worker {
                 },
             );
         if let Some(region) = region {
-            let outcome = self.module.remove(&region)?;
+            let since = Instant::now();
+            let mut outcome = self.module.remove(&region)?;
+            while outcome == Outcome::InUse && since.elapsed() < LETTING_GO {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                outcome = self.module.remove(&region)?;
+            }
             lines.push(format!(
                 "virtax-stand-in: region {region} given up: {outcome:?}"
             ));
