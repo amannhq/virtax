@@ -29,6 +29,7 @@ message Layer {
 
 message Volume {
   string name = 1;
+  uint64 size = 4;
   repeated Layer chain = 2;
   optional string open = 3;
 }
@@ -68,11 +69,16 @@ message AskSegment {
   AnyLayer layer = 1;
 }
 
+message AskLayer {
+  string layer = 1;
+}
+
 message Asked {
   uint64 question = 1;
   oneof ask {
     AskVolume volume = 2;
     AskSegment segment = 3;
+    AskLayer layer = 4;
   }
 }
 
@@ -89,11 +95,17 @@ message TellHere {
   string layer = 1;
 }
 
+message TellFrozen {
+  string volume = 1;
+  string live = 2;
+}
+
 message Told {
   oneof told {
     TellPushed pushed = 1;
     TellWhole whole = 2;
     TellHere here = 3;
+    TellFrozen frozen = 4;
   }
 }
 
@@ -106,6 +118,15 @@ message SegmentAnswer {
   Segment segment = 1;
 }
 
+message LayerAnswer {
+  string layer = 1;
+  repeated Segment segments = 2;
+}
+
+message NoSuchLayer {
+  string layer = 1;
+}
+
 message Answered {
   uint64 question = 1;
   oneof to {
@@ -113,6 +134,8 @@ message Answered {
     NoSuchVolume missing = 3;
     SegmentAnswer segment = 4;
     PoolFull none = 5;
+    LayerAnswer layer = 6;
+    NoSuchLayer missing_layer = 7;
   }
 }
 
