@@ -190,6 +190,12 @@ with_tmpfs() {
     si "$1" run "$2" 'mkdir -p /dev/shm && mount -t tmpfs shm /dev/shm && echo /dev/shm is in memory'
 }
 
+read_disk() {
+    si "$1" run "$2" 'sync; echo 3 >/proc/sys/vm/drop_caches; time dd if=/dev/vda of=/dev/null bs=1M 2>&1 | tail -n 1' |
+        tr '\n' ' ' | sed "s/^/virtax-demo: $2 read all of its disk with the guest's cache dropped: /"
+    echo
+}
+
 served() {
     local node=$1 pattern=$2
     sed 's/\x1b\[[0-9;]*m//g' "$remote/run/$node/storage.log" | grep -E "$pattern" |

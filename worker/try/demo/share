@@ -14,6 +14,10 @@ share() {
     say "the second machine over the same base"
     si "$node" create m2 --disk root=m2.root --address 192.168.79.2
     served "$node" 'is warm|chunk'
+    say "m1 reads all of its disk first, fetching the base's chunks from the pool; m2 reads the same base after it"
+    read_disk "$node" m1
+    read_disk "$node" m2
+    read_disk "$node" m1
     si "$node" run m2 'sha256sum /bin/busybox'
     si "$node" run m1 'sha256sum /bin/busybox'
     si "$node" show

@@ -61,7 +61,7 @@ on() {
     {
         echo "over_the_limit=$over_the_limit"
         cat "$demo/on-host"
-        declare -f "$steps"
+        declare -f "$steps" ${helpers:-}
         printf '%q ' "$steps" "$@"
         echo
     } | ssh "$host" "sudo flock -w 3600 /run/lock/virtax-host.lock $bounded bash -s"

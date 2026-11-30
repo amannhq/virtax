@@ -1,5 +1,6 @@
 #!/bin/bash
 . "$(dirname "$0")/common"
+helpers="origin destination"
 here=${1:-worker-1}
 there=${2:-worker-0}
 
@@ -23,7 +24,10 @@ destination() {
     local node=$1
     worker_up "$node"
     si "$node" carry-on p1 m2
-    si "$node" run m2 'cat /dev/shm/mark /disk-mark; cat /proc/uptime; sha256sum /bin/busybox >/dev/null; echo read the rest'
+    si "$node" run m2 'cat /dev/shm/mark /disk-mark; cat /proc/uptime'
+    say "the disk's blocks come as they are read: a first read of the whole disk brings its chunks, a second finds them here"
+    read_disk "$node" m2
+    read_disk "$node" m2
     served "$node" 'is warm|chunk|brought'
     si "$node" memory m2
     si "$node" drop
