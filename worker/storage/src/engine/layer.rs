@@ -539,9 +539,9 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     layout.write(&places, 0, &stream)?;
     let all: Vec<&PoolPlace> = places.values().collect();
     flush_all(&all)?;
-    layer.log().phase = Phase::Whole;
-    layer.changed.notify_all();
     tracing::info!(layer = %layer.name, extents = extents.len(), end, "a frozen layer is whole in the pool");
     shared.tell(Told::Whole(any));
+    layer.log().phase = Phase::Whole;
+    layer.changed.notify_all();
     Ok(())
 }
