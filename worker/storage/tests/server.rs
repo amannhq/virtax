@@ -1137,3 +1137,109 @@ async fn a_layer_of_memory_and_a_frozen_layer_of_a_disk_go_into_the_pool_and_mem
     drop(worker);
     server.stop().await;
 }
+
+#[tokio::test]
+async fn an_order_that_cannot_be_carried_out_is_told_failed_and_told_again_on_a_new_link() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    let freeze = Ordered {
+        order: Some(ordered::Order::Freeze(virtax_storage::OrderFreeze {
+            volume: "never-warmed".to_owned(),
+            live: "never-live".to_owned(),
+        })),
+    };
+    worker.order(freeze.order.clone().expect("an order"));
+    let told::Told::Failed(failed) = worker.told().await else {
+        panic!("the freeze is told failed");
+    };
+    assert_eq!(failed.order, Some(freeze.clone()));
+    assert!(!failed.why.is_empty());
+
+    let unreadable = Ordered {
+        order: Some(ordered::Order::Warm(virtax_storage::OrderWarm {
+            volume: String::new(),
+        })),
+    };
+    worker.order(unreadable.order.clone().expect("an order"));
+    let told::Told::Failed(failed) = worker.told().await else {
+        panic!("an order that cannot be read is told failed");
+    };
+    assert_eq!(failed.order, Some(unreadable.clone()));
+    drop(worker);
+
+    let mut again = server.talk().await;
+    let mut repeated = Vec::new();
+    for _ in 0..2 {
+        let told::Told::Failed(failed) = again.told().await else {
+            panic!("a failure is told again");
+        };
+        repeated.push(failed.order.expect("a failed order"));
+    }
+    assert_eq!(repeated, vec![freeze, unreadable]);
+    drop(again);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn attaching_a_volume_that_cannot_be_warmed_here_is_cannot_serve() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    let attaching = tokio::spawn({
+        let mut storage = server.storage();
+        async move {
+            storage
+                .attach(AttachRequest {
+                    volume: "elsewhere".to_owned(),
+                })
+                .await
+        }
+    });
+    let asked = worker.asked().await;
+    let answered::To::Volume(mut answer) = worker.cluster.volume("elsewhere", 1 << 20) else {
+        panic!("a volume answer");
+    };
+    if let Some(volume) = answer.volume.as_mut() {
+        volume.open = Some("another-worker".to_owned());
+    }
+    worker.answer(asked.question, answered::To::Volume(answer));
+    let refused = attaching.await.unwrap().unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    let detail: virtax_storage::CannotServe =
+        virtax_program::failure_detail(&refused, "virtax.storage.CannotServe").unwrap();
+    assert_eq!(detail.volume, "elsewhere");
+    drop(worker);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_volume_of_any_name_is_served_on_a_socket_named_after_a_hash_of_the_name() {
+    assert_eq!(
+        virtax_storage::vhost_socket_name(&"disk-a".into()),
+        "a0583f4d66080363b2ad9b84dece5e0b.sock"
+    );
+    let server = Server::start().await;
+    let worker = server.talk().await;
+    let answering = tokio::spawn(answer_everything(worker, 1 << 20));
+    let name = format!("machine/7 disk: \u{e9}t\u{e9} {}", "x".repeat(200));
+    server
+        .storage()
+        .attach(AttachRequest {
+            volume: name.clone(),
+        })
+        .await
+        .unwrap();
+    let socket = virtax_storage::vhost_socket(&server.blocks(), &name.as_str().into());
+    assert_eq!(
+        socket.parent(),
+        Some(server.directory.path().join("vhost").as_path())
+    );
+    assert!(socket.exists());
+    server
+        .storage()
+        .detach(DetachRequest { volume: name })
+        .await
+        .unwrap();
+    assert!(!socket.exists());
+    answering.abort();
+    server.stop().await;
+}

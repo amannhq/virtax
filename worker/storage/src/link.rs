@@ -26,6 +26,7 @@ struct Said {
     pushed: BTreeMap<LayerName, u64>,
     whole: HashSet<AnyLayer>,
     here: HashSet<MemoryLayerName>,
+    failed: Vec<crate::TellFailed>,
 }
 
 impl Said {
@@ -47,7 +48,7 @@ impl Said {
         }
     }
 
-    fn all(&self) -> impl Iterator<Item = Told> + '_ {
+    fn all(&self) -> impl Iterator<Item = crate::Told> + '_ {
         let frozen = self.frozen.iter().map(|(volume, live)| Told::Frozen {
             volume: volume.clone(),
             live: live.clone(),
@@ -58,7 +59,15 @@ impl Said {
         });
         let whole = self.whole.iter().cloned().map(Told::Whole);
         let here = self.here.iter().cloned().map(Told::Here);
-        frozen.chain(pushed).chain(whole).chain(here)
+        let failed = self.failed.iter().cloned().map(|failed| crate::Told {
+            told: Some(crate::told::Told::Failed(failed)),
+        });
+        frozen
+            .chain(pushed)
+            .chain(whole)
+            .chain(here)
+            .map(|told| wire::told(&told))
+            .chain(failed)
     }
 }
 
@@ -93,9 +102,9 @@ fn asked(question: u64, ask: crate::asked::Ask) -> crate::TalkAnswer {
     }
 }
 
-fn telling(told: &Told) -> crate::TalkAnswer {
+fn telling(told: crate::Told) -> crate::TalkAnswer {
     crate::TalkAnswer {
-        said: Some(crate::talk_answer::Said::Told(wire::told(told))),
+        said: Some(crate::talk_answer::Said::Told(told)),
     }
 }
 
@@ -120,7 +129,7 @@ impl Link {
             .waiting
             .iter()
             .map(|(question, waiting)| asked(*question, waiting.ask.clone()))
-            .chain(state.said.all().map(|told| telling(&told)));
+            .chain(state.said.all().map(telling));
         for message in repeated {
             if out.send(Ok(message)).is_err() {
                 break;
@@ -210,9 +219,24 @@ impl Link {
         let mut state = self.state();
         state.said.remember(&told);
         if let Some(talk) = &state.talk {
-            let _ = talk.out.send(Ok(telling(&told)));
+            let _ = talk.out.send(Ok(telling(wire::told(&told))));
         }
         tracing::debug!(?told, "told the worker");
+    }
+
+    pub fn failed(&self, order: crate::Ordered, why: String) {
+        tracing::warn!(?order, %why, "an order failed");
+        let failed = crate::TellFailed {
+            order: Some(order),
+            why,
+        };
+        let mut state = self.state();
+        state.said.failed.push(failed.clone());
+        if let Some(talk) = &state.talk {
+            let _ = talk.out.send(Ok(telling(crate::Told {
+                told: Some(crate::told::Told::Failed(failed)),
+            })));
+        }
     }
 }
 
@@ -274,9 +298,9 @@ impl crate::storage_link_server::StorageLink for LinkService {
                             link.answer(answered);
                         }
                         Some(crate::talk_request::FromWorker::Ordered(ordered)) => {
-                            match wire::order(ordered) {
+                            match wire::order(ordered.clone()) {
                                 Ok(order) => orders.order(order),
-                                Err(error) => tracing::warn!(%error, "an order is ignored"),
+                                Err(error) => link.failed(ordered, error.to_string()),
                             }
                         }
                         None => tracing::warn!("the worker said nothing in a message"),

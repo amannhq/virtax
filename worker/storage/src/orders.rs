@@ -30,6 +30,28 @@ impl Job {
             Self::Save(layer) | Self::Bring(layer) => Subject::Memory(layer.clone()),
         }
     }
+
+    fn ordered(&self) -> crate::Ordered {
+        crate::Ordered {
+            order: Some(match self {
+                Self::Warm(volume) => crate::ordered::Order::Warm(crate::OrderWarm {
+                    volume: volume.as_str().to_owned(),
+                }),
+                Self::Freeze { volume, live } => {
+                    crate::ordered::Order::Freeze(crate::OrderFreeze {
+                        volume: volume.as_str().to_owned(),
+                        live: live.as_str().to_owned(),
+                    })
+                }
+                Self::Save(layer) => crate::ordered::Order::Save(crate::OrderSave {
+                    layer: layer.as_str().to_owned(),
+                }),
+                Self::Bring(layer) => crate::ordered::Order::Bring(crate::OrderBring {
+                    layers: vec![layer.as_str().to_owned()],
+                }),
+            }),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -84,11 +106,17 @@ impl Orders {
         queues.insert(subject.clone(), VecDeque::new());
         drop(queues);
         let orders = self.clone();
+        let ordered = job.ordered();
+        let working = subject.clone();
         let spawned = std::thread::Builder::new()
             .name("virtax-order".into())
-            .spawn(move || orders.work(subject, job));
+            .spawn(move || orders.work(working, job));
         if let Err(error) = spawned {
-            tracing::error!(%error, "cannot start a thread for an order");
+            self.queues().remove(&subject);
+            self.link.failed(
+                ordered,
+                format!("cannot start a thread for the order: {error}"),
+            );
         }
     }
 
@@ -96,7 +124,7 @@ impl Orders {
         let mut job = first;
         loop {
             if let Err(error) = self.carry_out(&job) {
-                tracing::error!(?job, error = %causes(&error), "an order failed");
+                self.link.failed(job.ordered(), causes(&error));
             }
             let mut queues = self.queues();
             match queues.get_mut(&subject).and_then(VecDeque::pop_front) {

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -7,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+use sha2::{Digest, Sha256};
 use tokio::io::unix::AsyncFd;
 use tonic::transport::server::UdsConnectInfo;
 use tonic::{Request, Response, Status};
@@ -16,7 +18,7 @@ use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 use crate::engine::{Disk, Engine, EngineError};
 use crate::vhost;
 
-const NAME: usize = 64;
+const SOCKET_NAME: usize = 32;
 const SOCKET_PATH: usize = 107;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,39 +101,62 @@ pub struct Blocks {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum Refused {
-    #[error(
-        "a volume served to a vmm is named with letters, digits, '.', '_' and '-', not starting with '.', in at most {NAME} bytes"
-    )]
-    Name,
-    #[error("no such volume")]
-    NoSuchVolume,
-    #[error("the vmm's process cannot be told from its connection")]
-    Unknown,
+enum Cause {
     #[error("the storage server is stopping")]
     Stopping,
-    #[error("cannot serve the volume")]
-    Io(#[source] std::io::Error),
+    #[error("the socket's path is too long for a unix socket: {0}")]
+    LongPath(String),
+    #[error(transparent)]
+    Io(std::io::Error),
     #[error(transparent)]
     Engine(EngineError),
 }
 
+#[derive(Debug, thiserror::Error)]
+enum Refused {
+    #[error("no such volume")]
+    NoSuchVolume,
+    #[error("the volume cannot be served now")]
+    CannotServe(#[source] Cause),
+    #[error("the caller cannot be told apart from other programs on the worker")]
+    UnknownCaller,
+}
+
+impl From<Cause> for Refused {
+    fn from(cause: Cause) -> Self {
+        Self::CannotServe(cause)
+    }
+}
+
+fn io(error: std::io::Error) -> Refused {
+    Refused::CannotServe(Cause::Io(error))
+}
+
 impl Refused {
     fn status(&self, volume: &VolumeName) -> Status {
+        let volume = volume.as_str().to_owned();
         match self {
             Self::NoSuchVolume => virtax_program::failure(
                 tonic::Code::NotFound,
                 self,
                 "virtax.storage.NoSuchVolume",
-                &crate::NoSuchVolume {
-                    volume: volume.as_str().to_owned(),
-                },
+                &crate::NoSuchVolume { volume },
             ),
-            Self::Name => Status::invalid_argument(self.to_string()),
-            Self::Unknown => Status::permission_denied(self.to_string()),
-            Self::Stopping => Status::unavailable(self.to_string()),
-            Self::Io(error) => Status::unavailable(format!("{self}: {error}")),
-            Self::Engine(error) => Status::unavailable(error.to_string()),
+            Self::CannotServe(cause) => {
+                tracing::warn!(%volume, %cause, "a volume cannot be served");
+                virtax_program::failure(
+                    tonic::Code::Unavailable,
+                    self,
+                    "virtax.storage.CannotServe",
+                    &crate::CannotServe { volume },
+                )
+            }
+            Self::UnknownCaller => virtax_program::failure(
+                tonic::Code::PermissionDenied,
+                self,
+                "virtax.storage.UnknownCaller",
+                &crate::UnknownCaller {},
+            ),
         }
     }
 }
@@ -143,24 +168,21 @@ fn peer<T>(request: &Request<T>) -> Result<Pid, Refused> {
         .and_then(|info| info.peer_cred)
         .and_then(|credentials| credentials.pid())
         .map(Pid)
-        .ok_or(Refused::Unknown)
+        .ok_or(Refused::UnknownCaller)
 }
 
-fn named(volume: &str) -> Result<VolumeName, Refused> {
-    let usable = !volume.is_empty()
-        && volume.len() <= NAME
-        && !volume.starts_with('.')
-        && volume
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
-    match usable {
-        true => Ok(VolumeName::from(volume)),
-        false => Err(Refused::Name),
+pub fn socket_name(volume: &VolumeName) -> String {
+    let digest = Sha256::digest(volume.as_str().as_bytes());
+    let mut name = String::with_capacity(SOCKET_NAME + 5);
+    for byte in &digest[..SOCKET_NAME / 2] {
+        let _ = write!(name, "{byte:02x}");
     }
+    name.push_str(".sock");
+    name
 }
 
 pub fn socket(vhost: &Path, volume: &VolumeName) -> PathBuf {
-    vhost.join(format!("{volume}.sock"))
+    vhost.join(socket_name(volume))
 }
 
 fn pidfd(pid: Pid) -> std::io::Result<OwnedFd> {
@@ -204,11 +226,11 @@ impl Blocks {
         let warming = volume.clone();
         let disk = tokio::task::spawn_blocking(move || engine.warm(&warming))
             .await
-            .map_err(|_| Refused::Stopping)?
+            .map_err(|_| Cause::Stopping)?
             .map_err(|error| match error {
                 EngineError::NoSuchVolume(_) => Refused::NoSuchVolume,
-                EngineError::Unanswered(_) | EngineError::Stopped => Refused::Stopping,
-                other => Refused::Engine(other),
+                EngineError::Unanswered(_) | EngineError::Stopped => Cause::Stopping.into(),
+                other => Cause::Engine(other).into(),
             })?;
         let _changing = self.inner.changing.lock().await;
         let earlier = {
@@ -223,25 +245,25 @@ impl Blocks {
             tracing::info!(%volume, earlier = %earlier.pid, %pid, "another vmm takes the volume");
             tokio::task::spawn_blocking(move || earlier.end())
                 .await
-                .map_err(|_| Refused::Stopping)?;
+                .map_err(|_| Cause::Stopping)?;
         }
-        let process = pidfd(pid).map_err(Refused::Io)?;
+        let process = pidfd(pid).map_err(io)?;
         let generation = self.inner.generations.fetch_add(1, Ordering::Relaxed);
         let path = socket(&self.inner.vhost, &volume);
         if path.as_os_str().len() > SOCKET_PATH {
-            return Err(Refused::Name);
+            return Err(Cause::LongPath(path.display().to_string()).into());
         }
-        std::fs::create_dir_all(&self.inner.vhost).map_err(Refused::Io)?;
+        std::fs::create_dir_all(&self.inner.vhost).map_err(io)?;
         match std::fs::remove_file(&path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(Refused::Io(error));
+                return Err(io(error));
             }
             _ => {}
         }
-        let listener = UnixListener::bind(&path).map_err(Refused::Io)?;
-        listener.set_nonblocking(true).map_err(Refused::Io)?;
+        let listener = UnixListener::bind(&path).map_err(io)?;
+        listener.set_nonblocking(true).map_err(io)?;
         let ending = Arc::new(Ending {
-            stop: EventFd::new(EFD_NONBLOCK).map_err(Refused::Io)?,
+            stop: EventFd::new(EFD_NONBLOCK).map_err(io)?,
             stopped: AtomicBool::new(false),
             connection: Mutex::new(None),
         });
@@ -258,7 +280,7 @@ impl Blocks {
         let thread = std::thread::Builder::new()
             .name("virtax-blk".into())
             .spawn(move || serving.run())
-            .map_err(Refused::Io)?;
+            .map_err(io)?;
         let watcher = watch(self.inner.clone(), volume.clone(), generation, process);
         locked(&self.inner.attached).insert(
             volume.clone(),
@@ -286,7 +308,7 @@ impl Blocks {
         .ok_or(Refused::NoSuchVolume)?;
         tokio::task::spawn_blocking(move || attachment.end())
             .await
-            .map_err(|_| Refused::Stopping)?;
+            .map_err(|_| Cause::Stopping)?;
         tracing::info!(%volume, %pid, "detached");
         Ok(())
     }
@@ -426,8 +448,7 @@ impl crate::storage_server::Storage for Blocks {
         let volume = VolumeName::from(request.get_ref().volume.clone());
         let attached = async {
             let pid = peer(&request)?;
-            let volume = named(volume.as_str())?;
-            Blocks::attach(self, pid, volume).await
+            Blocks::attach(self, pid, volume.clone()).await
         }
         .await;
         attached.map_err(|refused| refused.status(&volume))?;
@@ -450,5 +471,20 @@ impl crate::storage_server::Storage for Blocks {
         Ok(Response::new(crate::DetachAnswer {
             detached: volume.into(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_caller_without_credentials_is_an_unknown_caller() {
+        let refused = peer(&Request::new(())).unwrap_err();
+        let status = refused.status(&VolumeName::from("any"));
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        let detail: Option<crate::UnknownCaller> =
+            virtax_program::failure_detail(&status, "virtax.storage.UnknownCaller");
+        assert_eq!(detail, Some(crate::UnknownCaller {}));
     }
 }
