@@ -191,7 +191,7 @@ with_tmpfs() {
 }
 
 read_disk() {
-    si "$1" run "$2" 'sync; echo 3 >/proc/sys/vm/drop_caches; time dd if=/dev/vda of=/dev/null bs=1M 2>&1 | tail -n 1' |
+    si "$1" run "$2" 'dmesg -n 1; sync; echo 3 >/proc/sys/vm/drop_caches; { time dd if=/dev/vda of=/dev/null bs=1M; } 2>&1 | grep -E "real|copied"' |
         tr '\n' ' ' | sed "s/^/virtax-demo: $2 read all of its disk with the guest's cache dropped: /"
     echo
 }
