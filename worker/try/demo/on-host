@@ -186,6 +186,10 @@ si() {
     "$bin/virtax-stand-in" --at "$remote/run/$node/control.sock" "$@"
 }
 
+with_tmpfs() {
+    si "$1" run "$2" 'mkdir -p /dev/shm && mount -t tmpfs shm /dev/shm && echo /dev/shm is in memory'
+}
+
 served() {
     local node=$1 pattern=$2
     sed 's/\x1b\[[0-9;]*m//g' "$remote/run/$node/storage.log" | grep -E "$pattern" |

@@ -9,6 +9,7 @@ deep() {
     si "$node" import base "$bin/root.ext4"
     si "$node" volume m1.root --size-mib 256 --over base
     si "$node" create m1 --disk root=m1.root --address 192.168.79.2
+    with_tmpfs "$node" m1
     si "$node" run m1 'echo m1 >>/dev/shm/lineage; echo m1 >>/lineage; sync'
     local from=m1
     for next in 2 3 4; do
