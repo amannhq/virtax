@@ -36,6 +36,7 @@ pub struct Worker {
     cluster: Arc<Cluster>,
     link: Link,
     local: Mutex<BTreeMap<MachineId, Local>>,
+    saving: Mutex<BTreeSet<MemoryLayerName>>,
     taps: AtomicU32,
 }
 
@@ -78,6 +79,7 @@ impl Worker {
             cluster,
             link,
             local: Mutex::new(BTreeMap::new()),
+            saving: Mutex::new(BTreeSet::new()),
             taps: AtomicU32::new(0),
         })
     }
@@ -186,6 +188,7 @@ impl Worker {
             }
             Ok(())
         })??;
+        self.warm(&disks);
         let region = self.module()?.create(shape.memory, &[])?;
         self.module()?.map(&region.name, &memory_name(&id))?;
         self.cluster.change(|record| {
@@ -223,6 +226,12 @@ impl Worker {
         Ok(lines)
     }
 
+    fn warm(&self, disks: &[Disk]) {
+        for disk in disks {
+            self.link.order(Order::Warm(disk.volume.clone()));
+        }
+    }
+
     fn disk_lines(&self, disks: &[Disk]) -> Lines {
         self.cluster.read(|record| {
             disks
@@ -249,9 +258,6 @@ impl Worker {
         disks: &[Disk],
         state: Option<&Saved>,
     ) -> anyhow::Result<Started> {
-        for disk in disks {
-            self.link.order(Order::Warm(disk.volume.clone()));
-        }
         let work = &self.config.work;
         let index = self.taps.fetch_add(1, Ordering::Relaxed);
         let tap = Tap::make(&self.config.prefix, index)?;
@@ -377,15 +383,28 @@ impl Worker {
             .await
             .map_err(status("pause"))?;
         let paused = since.elapsed();
-        let saved = held
-            .vmm
-            .orders
-            .save(vmm::SaveRequest {})
-            .await
-            .map_err(status("save"))?
-            .into_inner();
-        let save = since.elapsed() - paused;
-        let frozen = self.module()?.freeze(&region)?;
+        let still = async {
+            let saved = held
+                .vmm
+                .orders
+                .save(vmm::SaveRequest {})
+                .await
+                .map_err(status("save"))?
+                .into_inner();
+            let save = since.elapsed() - paused;
+            let frozen = self.module()?.freeze(&region)?;
+            anyhow::Ok((saved, save, frozen))
+        }
+        .await;
+        let (saved, save, frozen) = match still {
+            Ok(still) => still,
+            Err(error) => {
+                if let Err(status) = held.vmm.orders.resume(vmm::ResumeRequest {}).await {
+                    tracing::error!(%id, %status, "the machine stays paused");
+                }
+                return Err(error);
+            }
+        };
         let freeze = since.elapsed() - paused - save;
         for (volume, live) in &lives {
             self.link.order(Order::Freeze {
@@ -489,8 +508,13 @@ impl Worker {
                 .cloned()
                 .collect()
         });
-        for layer in &unsaved {
-            self.link.order(Order::Save(layer.clone()));
+        {
+            let mut saving = self.saving.lock().await;
+            for layer in &unsaved {
+                if saving.insert(layer.clone()) {
+                    self.link.order(Order::Save(layer.clone()));
+                }
+            }
         }
 
         let mut lines = Vec::new();
@@ -691,6 +715,7 @@ impl Worker {
         disks: Vec<Disk>,
     ) -> anyhow::Result<Lines> {
         let node = self.node().clone();
+        self.warm(&disks);
         let mut lines = self.bring(&found.memory).await?;
         let region = self.module()?.create(found.shape.memory, &found.memory)?;
         self.module()?.map(&region.name, &memory_name(id))?;
