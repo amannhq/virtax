@@ -1,7 +1,15 @@
 #!/bin/bash
 set -euo pipefail
 
-host=${1:-worker-0}
+host=worker-0
+over_the_limit=no
+for argument in "$@"; do
+    case "$argument" in
+    --over-the-limit) over_the_limit=yes ;;
+    worker-*) host=$argument ;;
+    *) echo "usage: $0 [worker-0|worker-1] [--over-the-limit]" >&2; exit 2 ;;
+    esac
+done
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../../.." && pwd)
 work=/var/tmp/virtax-engine
@@ -25,7 +33,7 @@ cleanup() {
 }
 trap cleanup EXIT
 cd $work
-VIRTAX_ENGINE_HOST_ID=$host_id VIRTAX_ENGINE_LOCAL=$work/local \
+VIRTAX_ENGINE_HOST_ID=$host_id VIRTAX_ENGINE_LOCAL=$work/local VIRTAX_ENGINE_OVER_THE_LIMIT=$over_the_limit \
     ./virtax-engine-try --ignored --nocapture --exact on_the_pool
 echo "virtax-try: done"
 REMOTE

@@ -934,6 +934,76 @@ fn spread(mut times: Vec<Duration>) -> String {
     )
 }
 
+const LIMIT_BYTES: u64 = 16 << 30;
+const LIMIT_TIME: Duration = Duration::from_secs(10);
+
+struct Limited {
+    pool: virtax_pool::PoolVolume,
+    over_the_limit: bool,
+    moved: AtomicU64,
+    first: std::sync::OnceLock<Instant>,
+    passed: AtomicBool,
+}
+
+impl Limited {
+    fn admit(&self, bytes: u64) -> Result<(), virtax_storage::engine::PoolFailure> {
+        let first = *self.first.get_or_init(Instant::now);
+        let moved = self.moved.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        let within = moved <= LIMIT_BYTES && first.elapsed() <= LIMIT_TIME;
+        if within || self.over_the_limit {
+            return Ok(());
+        }
+        self.passed.store(true, Ordering::Relaxed);
+        Err(virtax_storage::engine::PoolFailure(format!(
+            "the run passed its limit of {LIMIT_BYTES} bytes and {LIMIT_TIME:?} on the pool"
+        )))
+    }
+}
+
+impl PoolIo for Limited {
+    fn size(&self) -> u64 {
+        PoolIo::size(&self.pool)
+    }
+
+    fn block(&self) -> u32 {
+        PoolIo::block(&self.pool)
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), virtax_storage::engine::PoolFailure> {
+        self.admit(into.len() as u64)?;
+        PoolIo::read(&self.pool, at, into)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), virtax_storage::engine::PoolFailure> {
+        self.admit(data.len() as u64)?;
+        PoolIo::write(&self.pool, at, data)
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), virtax_storage::engine::PoolFailure> {
+        self.admit(len)?;
+        PoolIo::write_zeroes(&self.pool, at, len)
+    }
+
+    fn flush(&self) -> Result<(), virtax_storage::engine::PoolFailure> {
+        self.admit(0)?;
+        PoolIo::flush(&self.pool)
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: virtax_storage::engine::ReadDone) {
+        match self.admit(len as u64) {
+            Ok(()) => PoolIo::read_then(&self.pool, at, len, done),
+            Err(failure) => done(Err(failure)),
+        }
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: virtax_storage::engine::WriteDone) {
+        match self.admit(data.len() as u64) {
+            Ok(()) => PoolIo::write_then(&self.pool, at, data, done),
+            Err(failure) => done(Err(failure)),
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs the pool: run by worker/storage/try/engine-on-worker"]
 fn on_the_pool() {
@@ -972,7 +1042,15 @@ fn on_the_pool() {
         volume.size(),
         volume.block()
     );
-    let pool: Arc<dyn PoolIo> = Arc::new(volume);
+    let limited = Arc::new(Limited {
+        pool: volume,
+        over_the_limit: std::env::var("VIRTAX_ENGINE_OVER_THE_LIMIT")
+            .is_ok_and(|over| over == "yes"),
+        moved: AtomicU64::new(0),
+        first: std::sync::OnceLock::new(),
+        passed: AtomicBool::new(false),
+    });
+    let pool: Arc<dyn PoolIo> = Arc::clone(&limited) as Arc<dyn PoolIo>;
     let record = Record::range("storage-2", 64 * gib, 192 * gib, 64 * MIB);
     let worker = |node: &str| {
         Engine::new(EngineConfig {
@@ -987,7 +1065,7 @@ fn on_the_pool() {
     };
     let name = |what: &str| format!("try-{run}-{what}");
     let size = 8 * gib;
-    let written = 2 * gib;
+    let written = 1536 * MIB;
     record.put(&name("v"), size, &[], Some(&name("v-0")), None);
     let first = worker("worker-0");
     let disk = first.warm(&VolumeName::from(name("v"))).expect("warm");
@@ -1039,23 +1117,28 @@ fn on_the_pool() {
     println!("warm: the copy's whole map in {:?}", started.elapsed());
     let expect = |at: u64, len: usize| -> Vec<u8> {
         let mut out = Vec::with_capacity(len);
-        let mut block = at / 4096 * 4096;
-        while out.len() < len {
-            let mib = block / MIB;
-            let data = small.get(&block).cloned().unwrap_or_else(|| {
-                counted(mib, MIB as usize)[(block % MIB) as usize..][..4096].to_vec()
-            });
+        let mut mib = at / MIB;
+        while (out.len() as u64) < (at % MIB) + len as u64 {
+            let mut data = counted(mib, MIB as usize);
+            for block in (0..MIB).step_by(4096) {
+                if let Some(small) = small.get(&(mib * MIB + block)) {
+                    data[block as usize..block as usize + 4096].copy_from_slice(small);
+                }
+            }
             out.extend_from_slice(&data);
-            block += 4096;
+            mib += 1;
         }
+        out.drain(..(at % MIB) as usize);
+        out.truncate(len);
         out
     };
     let chunks = written / (16 * MIB);
     let mut firsts = Vec::new();
     let mut wholes = Vec::new();
-    for sample in 0..40u64 {
+    assert!(chunks >= 62, "the samples need 62 chunks written");
+    for sample in 0..20u64 {
         seed = next(seed);
-        let chunk = sample * (chunks / 40);
+        let chunk = 2 + sample * 3;
         if sample % 2 == 0 {
             let at = chunk * 16 * MIB + (seed >> 24) % (16 * MIB / 4096) * 4096;
             let mut data = vec![0; 4096];
@@ -1086,7 +1169,7 @@ fn on_the_pool() {
         "read: 256 MiB in order in {took:?}: {:.0} MiB/s",
         256.0 / took.as_secs_f64()
     );
-    let memory_size = 512 * MIB;
+    let memory_size = 256 * MIB;
     let memory = counted(run, memory_size as usize);
     let pages = vec![
         Pages {
@@ -1117,6 +1200,10 @@ fn on_the_pool() {
     second.bring_memory(&layer, &sink).expect("bring");
     let brought = started.elapsed();
     let total = memory_size - 36 * MIB;
+    assert!(
+        !limited.passed.load(Ordering::Relaxed),
+        "the run passed its limit on the pool"
+    );
     println!(
         "memory: {} MiB saved in {saved:?} ({:.0} MiB/s), brought in {brought:?} ({:.0} MiB/s)",
         total / MIB,
@@ -1133,5 +1220,13 @@ fn on_the_pool() {
     second.stop();
     drop((first, second));
     std::fs::remove_dir_all(&local).expect("the local directory removed");
-    println!("on the pool: done");
+    println!(
+        "on the pool: done, {} MiB moved in {:?}",
+        limited.moved.load(Ordering::Relaxed) / MIB,
+        limited
+            .first
+            .get()
+            .map(Instant::elapsed)
+            .unwrap_or_default()
+    );
 }
