@@ -13,6 +13,7 @@
 #include <linux/rwsem.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/version.h>
 #include <linux/xarray.h>
 
 #define VIRTAX_NAME_SIZE 64
@@ -228,10 +229,19 @@ struct page *virtax_zero_page(void)
 	return virtax_zero;
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+#define VIRTAX_CAN_INSERT 1
 vm_fault_t virtax_insert(struct vm_fault *vmf, struct page *page, bool write)
 {
 	return vmf_insert_page_mkwrite(vmf, page, write);
 }
+#else
+#define VIRTAX_CAN_INSERT 0
+vm_fault_t virtax_insert(struct vm_fault *vmf, struct page *page, bool write)
+{
+	return VM_FAULT_SIGBUS;
+}
+#endif
 
 struct file *virtax_file_open(const char *path, bool write, u64 *size)
 {
@@ -630,6 +640,10 @@ static int __init virtax_host_init(void)
 {
 	int error;
 
+	if (!VIRTAX_CAN_INSERT) {
+		pr_err("virtax_host: this kernel cannot install a page in a fault with vmf_insert_page_mkwrite; it needs 6.17 or later\n");
+		return -ENODEV;
+	}
 	if (!virtax_host_ready())
 		return -ENODEV;
 	virtax_zero = alloc_page(GFP_HIGHUSER | __GFP_ZERO);

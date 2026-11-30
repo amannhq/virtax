@@ -163,6 +163,20 @@ pub enum ExportFailure {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the layer's pages are not all there yet")]
+pub struct LayerIncomplete {
+    pub layer: MemoryLayerName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CreateFailure {
+    #[error(transparent)]
+    NoSuchLayer(NoSuchLayer),
+    #[error(transparent)]
+    LayerIncomplete(LayerIncomplete),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RemoveFailure {
     #[error(transparent)]
     NoSuchRegion(NoSuchRegion),
@@ -311,7 +325,7 @@ impl Control {
         &self,
         size: Bytes,
         over: &[MemoryLayerName],
-    ) -> Result<Result<Region, NoSuchLayer>, Error<Unencodable>> {
+    ) -> Result<Result<Region, CreateFailure>, Error<Unencodable>> {
         let mut argument = abi::Create::zeroed();
         if over.len() >= abi::MOST_LAYERS {
             return Err(Error::Failed(Unencodable::Deep));
@@ -325,9 +339,12 @@ impl Control {
         unsafe { abi::create(self.0.as_raw_fd(), &mut *argument) }.map_err(io::Error::from)?;
         Ok(match argument.failure {
             abi::NONE => Ok(region(&argument.region)?),
-            abi::NO_SUCH_LAYER => Err(NoSuchLayer {
+            abi::NO_SUCH_LAYER => Err(CreateFailure::NoSuchLayer(NoSuchLayer {
                 layer: MemoryLayerName(decoded(&argument.missing)),
-            }),
+            })),
+            abi::LAYER_INCOMPLETE => Err(CreateFailure::LayerIncomplete(LayerIncomplete {
+                layer: MemoryLayerName(decoded(&argument.missing)),
+            })),
             other => return Err(unknown(other).into()),
         })
     }

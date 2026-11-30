@@ -361,7 +361,11 @@ fn createRegion(argument: *abi.Create) c_int {
             return 0;
         };
         if (layer.is == .own) return -EINVAL;
-        if (!isWhole(layer)) return -EBUSY;
+        if (!isWhole(layer)) {
+            argument.failure = .layer_incomplete;
+            argument.missing = name.*;
+            return 0;
+        }
         under[index] = layer;
     }
     const pages = argument.size / page_size;

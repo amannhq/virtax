@@ -4,8 +4,9 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 
 use virtax_host_module::{
-    Control, Error, ExportFailure, ForgetFailure, Memory, MemoryLayerName, MemoryName, NoSuchLayer,
-    OutgoingFailure, PAGE, Pages, Region, RegionName, RemoveFailure, Storage, Under, Unencodable,
+    Control, CreateFailure, ExportFailure, ForgetFailure, LayerIncomplete, Memory, MemoryLayerName,
+    MemoryName, NoSuchLayer, OutgoingFailure, PAGE, Pages, Region, RegionName, RemoveFailure,
+    Storage, Under,
 };
 use virtax_machine::{Bytes, HostFile};
 
@@ -126,11 +127,11 @@ fn layers_share_reads_and_keep_writes_apart() {
     let missing = layer(&format!("missing-{run}"));
     assert_eq!(
         control
-            .create(Bytes(PAGES * PAGE), std::slice::from_ref(&missing))
-            .unwrap()
-            .unwrap_err()
-            .layer,
-        missing
+            .create(Bytes(PAGES * PAGE), &[base_layer.clone(), missing.clone()])
+            .unwrap(),
+        Err(CreateFailure::NoSuchLayer(NoSuchLayer {
+            layer: missing.clone()
+        }))
     );
 
     let first = control
@@ -1177,9 +1178,10 @@ fn a_received_layer_comes_in_through_the_storage_device() {
     assert_eq!(
         control
             .create(Bytes(PAGES * PAGE), &[base.layer.clone(), received.clone()])
-            .unwrap_err()
-            .to_string(),
-        Error::<Unencodable>::Host(std::io::Error::from_raw_os_error(libc::EBUSY)).to_string(),
+            .unwrap(),
+        Err(CreateFailure::LayerIncomplete(LayerIncomplete {
+            layer: received.clone()
+        })),
         "a layer cannot go under a region before all of it is there"
     );
     assert!(storage.outgoing(&received).is_err(), "nor be read out");
