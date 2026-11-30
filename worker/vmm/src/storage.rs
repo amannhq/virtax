@@ -19,6 +19,10 @@ pub struct Storage {
 pub enum Refused {
     #[error("the storage server has no volume {0}")]
     NoSuchVolume(VolumeName),
+    #[error("the storage server cannot serve the volume {volume}: {reason}")]
+    CannotServe { volume: VolumeName, reason: String },
+    #[error("the storage server does not know this vmm as a caller: {0}")]
+    UnknownCaller(String),
     #[error("the storage server cannot attach the volume {volume}: {status}")]
     Unreachable {
         volume: VolumeName,
@@ -83,18 +87,27 @@ impl Storage {
                 Ok(Lease {
                     storage: self.clone(),
                     volume: volume.clone(),
-                    socket: self.vhost.join(format!("{volume}.sock")),
+                    socket: socket(&self.vhost, volume),
                 })
             }
-            Err(status) if status.code() == Code::NotFound => {
-                Err(Refused::NoSuchVolume(volume.clone()))
-            }
-            Err(status) => Err(Refused::Unreachable {
-                volume: volume.clone(),
-                status,
+            Err(status) => Err(match status.code() {
+                Code::NotFound => Refused::NoSuchVolume(volume.clone()),
+                Code::Unavailable => Refused::CannotServe {
+                    volume: volume.clone(),
+                    reason: status.message().to_owned(),
+                },
+                Code::PermissionDenied => Refused::UnknownCaller(status.message().to_owned()),
+                _ => Refused::Unreachable {
+                    volume: volume.clone(),
+                    status,
+                },
             }),
         }
     }
+}
+
+pub fn socket(vhost: &Path, volume: &VolumeName) -> PathBuf {
+    vhost.join(virtax_storage::vhost_socket_name(volume))
 }
 
 impl Drop for Lease {
@@ -109,5 +122,21 @@ impl Drop for Lease {
                 tracing::warn!(volume = %self.volume, %status, "cannot detach");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_volume_is_served_on_a_socket_named_after_the_hash_of_its_name() {
+        assert_eq!(
+            socket(
+                Path::new("/run/virtax/storage/vhost"),
+                &VolumeName::from("abc")
+            ),
+            Path::new("/run/virtax/storage/vhost/ba7816bf8f01cfea414140de5dae2223.sock")
+        );
     }
 }

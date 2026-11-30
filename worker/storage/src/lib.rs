@@ -14,6 +14,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 
+pub use blocks::socket_name as vhost_socket_name;
 pub use config::Config;
 
 tonic::include_proto!("virtax.storage");
