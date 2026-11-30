@@ -16,6 +16,8 @@ members = [
     "worker/images",
     "worker/kernel",
     "worker/storage",
+    "worker/storage/pool",
+    "worker/storage/pool/try",
     "worker/vmm",
 ]
 exclude = ["worker/ebpf"]
@@ -33,6 +35,7 @@ virtax-control-api = { path = "control/api" }
 virtax-host-module = { path = "worker/kernel" }
 virtax-images = { path = "worker/images" }
 virtax-machine = { path = "machine" }
+virtax-pool = { path = "worker/storage/pool" }
 virtax-program = { path = "program" }
 virtax-storage = { path = "worker/storage" }
 virtax-vmm = { path = "worker/vmm" }
@@ -42,6 +45,7 @@ anyhow = "1"
 aya = "0.16"
 aya-obj = "0.6"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+bytes = "1"
 clap = { version = "4", features = ["derive"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 include_dir = "0.7"
