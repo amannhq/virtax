@@ -5,12 +5,14 @@ use std::thread::JoinHandle;
 use vhost::net::VhostNet;
 use vhost::vhost_kern::net::Net as Vhost;
 use vhost::{VhostBackend, VhostUserMemoryRegionInfo, VringConfigData};
-use virtio_queue::QueueT;
+use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use super::tap::{self, Queues};
-use super::{Activation, Active, Backend, RING_EVENT_IDX, RING_INDIRECT_DESC, VERSION_1};
+use super::{
+    Activation, Active, Backend, Position, Positions, RING_EVENT_IDX, RING_INDIRECT_DESC, VERSION_1,
+};
 
 const QUEUE_SIZE: u16 = 256;
 const CSUM: u64 = 1 << 0;
@@ -40,14 +42,23 @@ pub fn mac(machine: &str, net: &str) -> Mac {
 }
 
 struct Control {
+    index: usize,
     stop: EventFd,
-    thread: JoinHandle<()>,
+    thread: JoinHandle<Queue>,
 }
+
+struct Pair {
+    first: usize,
+    vhost: Device,
+}
+
+type Device = Vhost<Arc<GuestMemoryMmap>>;
 
 pub struct Net {
     mac: Mac,
     taps: Queues,
-    vhosts: Vec<Vhost<Arc<GuestMemoryMmap>>>,
+    pairs: Vec<Pair>,
+    idle: Vec<Device>,
     control: Option<Control>,
 }
 
@@ -56,7 +67,8 @@ impl Net {
         Ok(Self {
             mac,
             taps: Queues::open(tap, pairs.max(1))?,
-            vhosts: Vec::new(),
+            pairs: Vec::new(),
+            idle: Vec::new(),
             control: None,
         })
     }
@@ -66,14 +78,20 @@ impl Net {
     }
 
     fn start_pair(
-        &self,
+        &mut self,
         memory: &Arc<GuestMemoryMmap>,
         features: u64,
         pair: usize,
         rings: [Active; 2],
-    ) -> anyhow::Result<Vhost<Arc<GuestMemoryMmap>>> {
-        let vhost = Vhost::new(memory.clone())?;
-        vhost.set_owner()?;
+    ) -> anyhow::Result<Device> {
+        let vhost = match self.idle.pop() {
+            Some(vhost) => vhost,
+            None => {
+                let vhost = Vhost::new(memory.clone())?;
+                vhost.set_owner()?;
+                vhost
+            }
+        };
         vhost.set_features(features & VRINGS)?;
         let regions: Vec<_> = memory
             .iter()
@@ -101,12 +119,13 @@ impl Net {
                     log_addr: None,
                 },
             )?;
-            vhost.set_vring_base(index, 0)?;
+            vhost.set_vring_base(index, queue.next_avail())?;
             if let Some(event) = active.interrupt.event() {
                 vhost.set_vring_call(index, event)?;
             }
             vhost.set_vring_kick(index, &active.kick)?;
             vhost.set_backend(index, Some(&self.taps.0[pair]))?;
+            active.kick.write(1)?;
         }
         Ok(vhost)
     }
@@ -179,30 +198,65 @@ impl Backend for Net {
         let memory = Arc::new(activation.memory);
         let pairs = usize::from(self.pairs());
         let mut queues = activation.queues.into_iter();
-        let mut vhosts = Vec::with_capacity(pairs);
+        let mut started = Vec::with_capacity(pairs);
         for pair in 0..pairs {
             let (Some(Some(receive)), Some(Some(transmit))) = (queues.next(), queues.next()) else {
                 continue;
             };
-            vhosts.push(self.start_pair(&memory, features, pair, [receive, transmit])?);
+            started.push(Pair {
+                first: pair * 2,
+                vhost: self.start_pair(&memory, features, pair, [receive, transmit])?,
+            });
         }
-        self.vhosts = vhosts;
+        self.pairs = started;
         if let Some(Some(control)) = queues.next() {
             let stop = EventFd::new(EFD_NONBLOCK)?;
             let watching = stop.try_clone()?;
             let thread = std::thread::Builder::new()
                 .name("virtax-net-control".into())
                 .spawn(move || serve_control(&memory, control, &watching))?;
-            self.control = Some(Control { stop, thread });
+            self.control = Some(Control {
+                index: pairs * 2,
+                stop,
+                thread,
+            });
         }
         Ok(())
     }
 
-    fn reset(&mut self) {
-        for vhost in self.vhosts.drain(..) {
-            for index in 0..2 {
-                let _ = vhost.set_backend(index, None);
+    fn quiesce(&mut self) -> anyhow::Result<Positions> {
+        let mut positions = vec![None; usize::from(self.queues())];
+        for pair in std::mem::take(&mut self.pairs) {
+            let stopped = (0..2).try_for_each(|index| -> anyhow::Result<()> {
+                pair.vhost.set_backend(index, None)?;
+                let next = u16::try_from(pair.vhost.get_vring_base(index)?)?;
+                if let Some(position) = positions.get_mut(pair.first + index) {
+                    *position = Some(Position::settled(next));
+                }
+                Ok(())
+            });
+            self.idle.push(pair.vhost);
+            stopped?;
+        }
+        if let Some(control) = self.control.take() {
+            control.stop.write(1)?;
+            let queue = control
+                .thread
+                .join()
+                .map_err(|_| anyhow::anyhow!("the net's control thread panicked"))?;
+            if let Some(position) = positions.get_mut(control.index) {
+                *position = Some(Position::of(&queue));
             }
+        }
+        Ok(positions)
+    }
+
+    fn reset(&mut self) {
+        for pair in std::mem::take(&mut self.pairs) {
+            for index in 0..2 {
+                let _ = pair.vhost.set_backend(index, None);
+            }
+            self.idle.push(pair.vhost);
         }
         if let Some(control) = self.control.take() {
             let _ = control.stop.write(1);
@@ -217,7 +271,8 @@ impl Drop for Net {
     }
 }
 
-fn serve_control(memory: &GuestMemoryMmap, mut active: Active, stop: &EventFd) {
+fn serve_control(memory: &GuestMemoryMmap, mut active: Active, stop: &EventFd) -> Queue {
+    let _ = active.kick.write(1);
     loop {
         let mut polled = [
             libc::pollfd {
@@ -236,7 +291,7 @@ fn serve_control(memory: &GuestMemoryMmap, mut active: Active, stop: &EventFd) {
             continue;
         }
         if polled[1].revents != 0 {
-            return;
+            return active.queue;
         }
         let _ = active.kick.read();
         let queue = &mut active.queue;
@@ -253,7 +308,7 @@ fn serve_control(memory: &GuestMemoryMmap, mut active: Active, stop: &EventFd) {
             };
             let _ = memory.write_obj(0u8, ack.addr());
             if queue.add_used(memory, head, 1).is_err() {
-                return;
+                return active.queue;
             }
             answered = true;
         }

@@ -1,5 +1,6 @@
 use kvm_bindings::{
-    CpuId, KVM_MAX_CPUID_ENTRIES, Msrs, kvm_fpu, kvm_msr_entry, kvm_regs, kvm_segment,
+    CpuId, KVM_MAX_CPUID_ENTRIES, Msrs, kvm_cpuid_entry2, kvm_fpu, kvm_msr_entry, kvm_regs,
+    kvm_segment,
 };
 use kvm_ioctls::{Kvm, VcpuFd};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
@@ -9,6 +10,79 @@ use super::layout;
 const HYPERVISOR: u32 = 1 << 31;
 const TSC_DEADLINE: u32 = 1 << 24;
 const HTT: u32 = 1 << 28;
+const OSXSAVE: u32 = 1 << 27;
+const APIC: u32 = 1 << 9;
+const OSPKE: u32 = 1 << 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Register {
+    Eax,
+    Ebx,
+    Ecx,
+    Edx,
+}
+
+impl Register {
+    pub fn of(self, entry: &kvm_cpuid_entry2) -> u32 {
+        match self {
+            Self::Eax => entry.eax,
+            Self::Ebx => entry.ebx,
+            Self::Ecx => entry.ecx,
+            Self::Edx => entry.edx,
+        }
+    }
+}
+
+pub struct Feature {
+    pub function: u32,
+    pub index: u32,
+    pub registers: &'static [(Register, u32)],
+}
+
+pub const FEATURES: &[Feature] = &[
+    Feature {
+        function: 1,
+        index: 0,
+        registers: &[
+            (Register::Ecx, !(HYPERVISOR | TSC_DEADLINE | OSXSAVE)),
+            (Register::Edx, !(HTT | APIC)),
+        ],
+    },
+    Feature {
+        function: 7,
+        index: 0,
+        registers: &[
+            (Register::Ebx, u32::MAX),
+            (Register::Ecx, !OSPKE),
+            (Register::Edx, u32::MAX),
+        ],
+    },
+    Feature {
+        function: 7,
+        index: 1,
+        registers: &[(Register::Eax, u32::MAX)],
+    },
+    Feature {
+        function: 0xd,
+        index: 0,
+        registers: &[(Register::Eax, u32::MAX), (Register::Edx, u32::MAX)],
+    },
+    Feature {
+        function: 0xd,
+        index: 1,
+        registers: &[(Register::Eax, u32::MAX)],
+    },
+    Feature {
+        function: 0x8000_0001,
+        index: 0,
+        registers: &[(Register::Ecx, u32::MAX), (Register::Edx, u32::MAX)],
+    },
+    Feature {
+        function: 0x8000_0008,
+        index: 0,
+        registers: &[(Register::Ebx, u32::MAX)],
+    },
+];
 
 fn width(count: u32) -> u32 {
     32 - count.saturating_sub(1).leading_zeros()

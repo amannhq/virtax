@@ -95,6 +95,14 @@ fn civil(days: i64) -> (i64, u64, u64) {
 }
 
 impl Clock {
+    pub fn index(&self) -> u8 {
+        self.index
+    }
+
+    pub fn set_index(&mut self, index: u8) {
+        self.index = index;
+    }
+
     fn register(&self) -> u8 {
         let seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
