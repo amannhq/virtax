@@ -13,7 +13,7 @@ boot() {
     si "$node" run m1 'dd if=/dev/urandom of=/written bs=1M count=16 2>/dev/null && sync && sha256sum /written'
     sleep 5
     si "$node" show
-    served "$node" 'warm|chunk|push'
+    served "$node" 'is warm|chunk|pushed|whole in the pool'
     si "$node" remove m1
     worker_down "$node"
     module_down

@@ -10,10 +10,10 @@ share() {
     si "$node" volume m1.root --size-mib 256 --over base
     si "$node" volume m2.root --size-mib 256 --over base
     si "$node" create m1 --disk root=m1.root --address 192.168.79.2
-    served "$node" 'warm|chunk'
+    served "$node" 'is warm|chunk'
     say "the second machine over the same base"
     si "$node" create m2 --disk root=m2.root --address 192.168.79.2
-    served "$node" 'warm|chunk'
+    served "$node" 'is warm|chunk'
     si "$node" run m2 'sha256sum /bin/busybox'
     si "$node" run m1 'sha256sum /bin/busybox'
     si "$node" show

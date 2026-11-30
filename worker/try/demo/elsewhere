@@ -23,7 +23,7 @@ destination() {
     worker_up "$node"
     si "$node" carry-on p1 m2
     si "$node" run m2 'cat /dev/shm/mark /disk-mark; cat /proc/uptime; sha256sum /bin/busybox >/dev/null; echo read the rest'
-    served "$node" 'warm|chunk|brought|bring'
+    served "$node" 'is warm|chunk|brought'
     si "$node" memory m2
     si "$node" drop
     si "$node" module

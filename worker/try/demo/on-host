@@ -186,7 +186,8 @@ si() {
 
 served() {
     local node=$1 pattern=$2
-    grep -E "$pattern" "$remote/run/$node/storage.log" | sed "s/^/virtax-demo: $node's storage server: /" || true
+    sed 's/\x1b\[[0-9;]*m//g' "$remote/run/$node/storage.log" | grep -E "$pattern" |
+        sed "s/^/virtax-demo: $node's storage server: /" || true
 }
 
 cleanup() {
