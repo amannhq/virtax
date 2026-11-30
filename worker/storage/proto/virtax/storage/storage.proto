@@ -61,6 +61,12 @@ message NoSuchVolume {
 
 message PoolFull {}
 
+message CannotServe {
+  string volume = 1;
+}
+
+message UnknownCaller {}
+
 message AskVolume {
   string volume = 1;
 }
@@ -100,12 +106,18 @@ message TellFrozen {
   string live = 2;
 }
 
+message TellFailed {
+  Ordered order = 1;
+  string why = 2;
+}
+
 message Told {
   oneof told {
     TellPushed pushed = 1;
     TellWhole whole = 2;
     TellHere here = 3;
     TellFrozen frozen = 4;
+    TellFailed failed = 5;
   }
 }
 

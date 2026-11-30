@@ -85,3 +85,7 @@ message BootBlockStays {
 message CannotStart {
   string why = 1;
 }
+
+message CannotSave {
+  string why = 1;
+}
