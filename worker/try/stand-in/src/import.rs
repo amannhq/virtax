@@ -54,48 +54,6 @@ fn identifier(text: &str) -> anyhow::Result<[u8; 16]> {
     }
 }
 
-struct Reached(virtax_pool::PoolVolume);
-
-fn failure(error: virtax_pool::PoolError) -> engine::PoolFailure {
-    engine::PoolFailure(error.to_string())
-}
-
-impl engine::PoolIo for Reached {
-    fn size(&self) -> u64 {
-        self.0.size()
-    }
-
-    fn block(&self) -> u32 {
-        self.0.block()
-    }
-
-    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), engine::PoolFailure> {
-        self.0.read(at, into).map_err(failure)
-    }
-
-    fn write(&self, at: u64, data: &[u8]) -> Result<(), engine::PoolFailure> {
-        self.0.write(at, data).map_err(failure)
-    }
-
-    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), engine::PoolFailure> {
-        self.0.write_zeroes(at, len).map_err(failure)
-    }
-
-    fn flush(&self) -> Result<(), engine::PoolFailure> {
-        self.0.flush().map_err(failure)
-    }
-
-    fn read_then(&self, at: u64, len: usize, done: engine::ReadDone) {
-        self.0
-            .read_then(at, len, move |read| done(read.map_err(failure)));
-    }
-
-    fn write_then(&self, at: u64, data: Arc<[u8]>, done: engine::WriteDone) {
-        self.0
-            .write_then(at, data, move |written| done(written.map_err(failure)));
-    }
-}
-
 fn disk_layer(layer: &engine::AnyLayer) -> AnyLayer {
     match layer {
         engine::AnyLayer::Disk(name) => AnyLayer::Disk(name.as_str().into()),
@@ -253,7 +211,7 @@ pub fn pools(pools: &Pools) -> anyhow::Result<HashMap<engine::PoolName, Arc<dyn 
                         .target
                         .as_ref()
                         .with_context(|| format!("pool volume {name} needs a [pools.target]"))?;
-                    Arc::new(Reached(
+                    Arc::new(
                         virtax_pool::PoolVolume::connect(&virtax_pool::Config {
                             target: virtax_pool::Target {
                                 paths: target.paths.clone(),
@@ -266,7 +224,7 @@ pub fn pools(pools: &Pools) -> anyhow::Result<HashMap<engine::PoolName, Arc<dyn 
                             timeout: TIMEOUT,
                         })
                         .with_context(|| format!("pool volume {name} does not connect"))?,
-                    ))
+                    )
                 }
             };
             Ok((name.0.as_str().into(), reached))
