@@ -16,6 +16,7 @@ use super::{EngineError, PageSink, PageSource};
 
 const IN_FLIGHT: usize = 16;
 const FLUSH_EVERY: u64 = 64 << 20;
+const MAX_INDEX: u64 = 1 << 30;
 
 struct Runs {
     pages: Vec<Pages>,
@@ -149,6 +150,23 @@ impl Engine {
         layer: &MemoryLayerName,
         source: &dyn PageSource,
     ) -> Result<(), EngineError> {
+        let mut tries = 0;
+        loop {
+            match self.save_memory_once(layer, source) {
+                Err(EngineError::Pool(failure)) if tries < 3 => {
+                    tracing::warn!(%layer, %failure, "saving a layer of memory failed; carrying on from what is safe");
+                    tries += 1;
+                }
+                saved => return saved,
+            }
+        }
+    }
+
+    fn save_memory_once(
+        &self,
+        layer: &MemoryLayerName,
+        source: &dyn PageSource,
+    ) -> Result<(), EngineError> {
         let started = Instant::now();
         let pages = source.pages();
         check_pages(layer, &pages)?;
@@ -185,6 +203,7 @@ impl Engine {
         let (sender, receiver) = mpsc::channel();
         let mut in_flight = 0usize;
         let mut since_flush = 0u64;
+        let mut mark = self.shared.pools.mark();
         for piece in resumed..pieces {
             let len = runs.piece_len(piece);
             let mut data = vec![0; len as usize];
@@ -223,7 +242,8 @@ impl Engine {
                     receiver.recv().map_err(|_| EngineError::Stopped)??;
                     in_flight -= 1;
                 }
-                flush_all(&places.values().collect::<Vec<_>>())?;
+                flush_all(&places.values().collect::<Vec<_>>(), mark)?;
+                mark = self.shared.pools.mark();
                 since_flush = 0;
                 self.save_saving(layer, sum, (piece + 1) * PIECE, &places)?;
             }
@@ -235,14 +255,15 @@ impl Engine {
             receiver.recv().map_err(|_| EngineError::Stopped)??;
             in_flight -= 1;
         }
-        flush_all(&places.values().collect::<Vec<_>>())?;
+        flush_all(&places.values().collect::<Vec<_>>(), mark)?;
+        let mark = self.shared.pools.mark();
         let index = MemoryIndex {
             tag: tag(layer.as_str()),
             pages: runs.pages.clone(),
             crcs,
         };
         layout.write(&places, 0, &index.encode())?;
-        flush_all(&places.values().collect::<Vec<_>>())?;
+        flush_all(&places.values().collect::<Vec<_>>(), mark)?;
         if let Err(error) = fs::remove_file(self.saving_path(layer)) {
             tracing::warn!(%layer, %error, "the record of a saved layer of memory was not removed");
         }
@@ -281,7 +302,10 @@ impl Engine {
         if header.tag != tag(layer.as_str()) {
             return Err(not_whole());
         }
-        let mut body = vec![0; header.index_bytes() as usize];
+        if header.index_bytes() + BLOCK_U64 > header.data_at || header.data_at > MAX_INDEX {
+            return Err(not_whole());
+        }
+        let mut body = vec![0; (header.data_at - BLOCK_U64) as usize];
         layout
             .read(&places, BLOCK_U64, &mut body)
             .map_err(|_| not_whole())?;

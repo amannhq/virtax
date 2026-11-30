@@ -1,7 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -42,6 +42,7 @@ struct FileShared {
     size: u64,
     block: u32,
     delay: AtomicU64,
+    broken: AtomicBool,
     commands: AtomicU64,
     read_bytes: AtomicU64,
     written_bytes: AtomicU64,
@@ -64,17 +65,21 @@ impl FileShared {
         }
     }
 
-    fn count(&self) {
+    fn count(&self) -> Result<(), PoolFailure> {
         self.commands.fetch_add(1, Ordering::Relaxed);
+        if self.broken.load(Ordering::Relaxed) {
+            return Err(PoolFailure("the file pool is broken on purpose".to_owned()));
+        }
         let nanos = self.delay.load(Ordering::Relaxed);
         if nanos > 0 {
             thread::sleep(Duration::from_nanos(nanos));
         }
+        Ok(())
     }
 
     fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
         self.check(at, into.len() as u64)?;
-        self.count();
+        self.count()?;
         self.read_bytes
             .fetch_add(into.len() as u64, Ordering::Relaxed);
         self.file
@@ -84,7 +89,7 @@ impl FileShared {
 
     fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
         self.check(at, data.len() as u64)?;
-        self.count();
+        self.count()?;
         self.written_bytes
             .fetch_add(data.len() as u64, Ordering::Relaxed);
         self.file
@@ -123,6 +128,7 @@ impl FilePool {
             size,
             block,
             delay: AtomicU64::new(0),
+            broken: AtomicBool::new(false),
             commands: AtomicU64::new(0),
             read_bytes: AtomicU64::new(0),
             written_bytes: AtomicU64::new(0),
@@ -156,6 +162,10 @@ impl FilePool {
             shared,
             queue: Mutex::new(sender),
         }
+    }
+
+    pub fn set_broken(&self, broken: bool) {
+        self.shared.broken.store(broken, Ordering::Relaxed);
     }
 
     pub fn commands(&self) -> u64 {
@@ -214,7 +224,7 @@ impl PoolIo for FilePool {
     }
 
     fn flush(&self) -> Result<(), PoolFailure> {
-        self.shared.count();
+        self.shared.count()?;
         self.shared
             .file
             .sync_data()
@@ -227,5 +237,45 @@ impl PoolIo for FilePool {
 
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
         self.send(Command::Write { at, data, done });
+    }
+}
+
+fn failure(error: virtax_pool::PoolError) -> PoolFailure {
+    PoolFailure(error.to_string())
+}
+
+impl PoolIo for virtax_pool::PoolVolume {
+    fn size(&self) -> u64 {
+        virtax_pool::PoolVolume::size(self)
+    }
+
+    fn block(&self) -> u32 {
+        virtax_pool::PoolVolume::block(self)
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        virtax_pool::PoolVolume::read(self, at, into).map_err(failure)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        virtax_pool::PoolVolume::write(self, at, data).map_err(failure)
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        virtax_pool::PoolVolume::write_zeroes(self, at, len).map_err(failure)
+    }
+
+    fn flush(&self) -> Result<(), PoolFailure> {
+        virtax_pool::PoolVolume::flush(self).map_err(failure)
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        virtax_pool::PoolVolume::read_then(self, at, len, move |read| done(read.map_err(failure)));
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        virtax_pool::PoolVolume::write_then(self, at, data, move |written| {
+            done(written.map_err(failure))
+        });
     }
 }

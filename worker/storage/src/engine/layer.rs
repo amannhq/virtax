@@ -15,7 +15,7 @@ use super::shared::Shared;
 use super::store::{LayerStore, StoreError};
 
 const MAX_PAYLOAD: u64 = 4 << 20;
-const PUSH_ROUND: u64 = 16 << 20;
+const PUSH_ROUND: u64 = 64 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -464,6 +464,7 @@ fn push_range(
     from: u64,
     to: u64,
 ) -> Result<(), EngineError> {
+    let mark = shared.pools.mark();
     let ordinal = layer.store.ordinal(from);
     let place = match layer.store.place(ordinal) {
         Some(place) => place,
@@ -501,11 +502,12 @@ fn push_range(
             .recv()
             .map_err(|_| EngineError::Invalid("a write to the pool was dropped".to_owned()))??;
     }
-    place.pool.flush()?;
+    flush_all(&[&place], mark)?;
     Ok(())
 }
 
 fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
+    let mark = shared.pools.mark();
     let (end, seq) = {
         let log = layer.log();
         (log.end, log.seq)
@@ -538,10 +540,10 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     }
     layout.write(&places, 0, &stream)?;
     let all: Vec<&PoolPlace> = places.values().collect();
-    flush_all(&all)?;
-    layer.log().phase = Phase::Whole;
-    layer.changed.notify_all();
+    flush_all(&all, mark)?;
     tracing::info!(layer = %layer.name, extents = extents.len(), end, "a frozen layer is whole in the pool");
     shared.tell(Told::Whole(any));
+    layer.log().phase = Phase::Whole;
+    layer.changed.notify_all();
     Ok(())
 }
