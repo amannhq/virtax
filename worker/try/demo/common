@@ -24,7 +24,7 @@ image_mib=1024
 
 with_data() {
     local image=$cache/root-data.ext4 data=$cache/data.bin
-    [ -f "$image" ] && [ "$image" -nt "$cache/root.ext4" ] && return 0
+    [ -f "$image" ] && return 0
     head -c $((data_mib << 20)) /dev/urandom >"$data"
     cp "$cache/root.ext4" "$image.new"
     truncate -s "${image_mib}M" "$image.new"
