@@ -150,6 +150,23 @@ impl Engine {
         layer: &MemoryLayerName,
         source: &dyn PageSource,
     ) -> Result<(), EngineError> {
+        let mut tries = 0;
+        loop {
+            match self.save_memory_once(layer, source) {
+                Err(EngineError::Pool(failure)) if tries < 3 => {
+                    tracing::warn!(%layer, %failure, "saving a layer of memory failed; carrying on from what is safe");
+                    tries += 1;
+                }
+                saved => return saved,
+            }
+        }
+    }
+
+    fn save_memory_once(
+        &self,
+        layer: &MemoryLayerName,
+        source: &dyn PageSource,
+    ) -> Result<(), EngineError> {
         let started = Instant::now();
         let pages = source.pages();
         check_pages(layer, &pages)?;
@@ -186,6 +203,7 @@ impl Engine {
         let (sender, receiver) = mpsc::channel();
         let mut in_flight = 0usize;
         let mut since_flush = 0u64;
+        let mut mark = self.shared.pools.mark();
         for piece in resumed..pieces {
             let len = runs.piece_len(piece);
             let mut data = vec![0; len as usize];
@@ -224,7 +242,8 @@ impl Engine {
                     receiver.recv().map_err(|_| EngineError::Stopped)??;
                     in_flight -= 1;
                 }
-                flush_all(&places.values().collect::<Vec<_>>())?;
+                flush_all(&places.values().collect::<Vec<_>>(), mark)?;
+                mark = self.shared.pools.mark();
                 since_flush = 0;
                 self.save_saving(layer, sum, (piece + 1) * PIECE, &places)?;
             }
@@ -236,14 +255,15 @@ impl Engine {
             receiver.recv().map_err(|_| EngineError::Stopped)??;
             in_flight -= 1;
         }
-        flush_all(&places.values().collect::<Vec<_>>())?;
+        flush_all(&places.values().collect::<Vec<_>>(), mark)?;
+        let mark = self.shared.pools.mark();
         let index = MemoryIndex {
             tag: tag(layer.as_str()),
             pages: runs.pages.clone(),
             crcs,
         };
         layout.write(&places, 0, &index.encode())?;
-        flush_all(&places.values().collect::<Vec<_>>())?;
+        flush_all(&places.values().collect::<Vec<_>>(), mark)?;
         if let Err(error) = fs::remove_file(self.saving_path(layer)) {
             tracing::warn!(%layer, %error, "the record of a saved layer of memory was not removed");
         }

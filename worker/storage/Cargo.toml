@@ -17,6 +17,7 @@ tonic-prost.workspace = true
 tracing.workspace = true
 virtax-host-module.workspace = true
 virtax-machine.workspace = true
+virtax-pool.workspace = true
 virtax-program.workspace = true
 
 [dev-dependencies]
