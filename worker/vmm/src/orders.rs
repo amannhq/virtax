@@ -6,7 +6,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming};
-use virtax_machine::{CannotStart, Machine, NoBootBlock, Phase, WrongPhase};
+use virtax_machine::{CannotSave, CannotStart, Machine, NoBootBlock, Phase, WrongPhase};
 use virtax_program::failure;
 
 use crate::fitting::{Fittings, Mismatch, Saved};
@@ -87,6 +87,15 @@ fn cannot_start(why: String) -> Status {
         format!("{}: {why}", CannotStart { why: why.clone() }),
         "virtax.machine.CannotStart",
         &virtax_machine::proto::CannotStart { why },
+    )
+}
+
+fn cannot_save(why: String) -> Status {
+    failure(
+        Code::Unavailable,
+        format!("{}: {why}", CannotSave { why: why.clone() }),
+        "virtax.machine.CannotSave",
+        &virtax_machine::proto::CannotSave { why },
     )
 }
 
@@ -410,9 +419,9 @@ impl vmm_server::Vmm for Orders {
                 return Err(wrong_phase(held.phase));
             };
             let started = std::time::Instant::now();
-            let state = vm.save().map_err(|error| {
-                Status::internal(format!("the machine cannot be saved: {error:#}"))
-            })?;
+            let state = vm
+                .save()
+                .map_err(|error| cannot_save(format!("{error:#}")))?;
             let bytes = crate::saved::encode(&state);
             tracing::info!(machine = %held.machine.id, bytes = bytes.len(), took = ?started.elapsed(), "saved the machine's state");
             Ok(Response::new(proto::Saved { bytes }))

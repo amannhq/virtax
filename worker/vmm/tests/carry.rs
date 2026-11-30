@@ -264,7 +264,11 @@ async fn a_machine_saved_while_paused_carries_on_from_its_state() {
     std::fs::create_dir(&vhost).unwrap();
     let cpus = 2;
     let size = 512 << 20;
-    let _daemon = serve_volume(&disk, &vhost.join(format!("{VOLUME}.sock")), 2);
+    let _daemon = serve_volume(
+        &disk,
+        &virtax_vmm::storage::socket(&vhost, &VolumeName::from(VOLUME)),
+        2,
+    );
 
     let ledger = Arc::new(Mutex::new(Ledger::default()));
     let stop = CancellationToken::new();

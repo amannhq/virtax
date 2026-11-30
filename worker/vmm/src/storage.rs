@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
 use tokio::runtime::Handle;
 use tonic::Code;
 use tonic::transport::Channel;
@@ -19,6 +20,10 @@ pub struct Storage {
 pub enum Refused {
     #[error("the storage server has no volume {0}")]
     NoSuchVolume(VolumeName),
+    #[error("the storage server cannot serve the volume {volume}: {reason}")]
+    CannotServe { volume: VolumeName, reason: String },
+    #[error("the storage server does not know this vmm as a caller: {0}")]
+    UnknownCaller(String),
     #[error("the storage server cannot attach the volume {volume}: {status}")]
     Unreachable {
         volume: VolumeName,
@@ -83,18 +88,32 @@ impl Storage {
                 Ok(Lease {
                     storage: self.clone(),
                     volume: volume.clone(),
-                    socket: self.vhost.join(format!("{volume}.sock")),
+                    socket: socket(&self.vhost, volume),
                 })
             }
-            Err(status) if status.code() == Code::NotFound => {
-                Err(Refused::NoSuchVolume(volume.clone()))
-            }
-            Err(status) => Err(Refused::Unreachable {
-                volume: volume.clone(),
-                status,
+            Err(status) => Err(match status.code() {
+                Code::NotFound => Refused::NoSuchVolume(volume.clone()),
+                Code::Unavailable => Refused::CannotServe {
+                    volume: volume.clone(),
+                    reason: status.message().to_owned(),
+                },
+                Code::PermissionDenied => Refused::UnknownCaller(status.message().to_owned()),
+                _ => Refused::Unreachable {
+                    volume: volume.clone(),
+                    status,
+                },
             }),
         }
     }
+}
+
+pub fn socket(vhost: &Path, volume: &VolumeName) -> PathBuf {
+    let digest = Sha256::digest(volume.as_str().as_bytes());
+    let name: String = digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    vhost.join(format!("{name}.sock"))
 }
 
 impl Drop for Lease {
@@ -109,5 +128,21 @@ impl Drop for Lease {
                 tracing::warn!(volume = %self.volume, %status, "cannot detach");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_volume_is_served_on_a_socket_named_after_the_hash_of_its_name() {
+        assert_eq!(
+            socket(
+                Path::new("/run/virtax/storage/vhost"),
+                &VolumeName::from("abc")
+            ),
+            Path::new("/run/virtax/storage/vhost/ba7816bf8f01cfea414140de5dae2223.sock")
+        );
     }
 }
