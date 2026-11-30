@@ -23,6 +23,14 @@ build() {
         fi
     done
     test -n "$module" || { echo "no host module was built for $release" >&2; exit 1; }
+    local passed
+    passed="$cache/module-passed-in-vm-$(sha256sum "$module" | cut -c1-16)"
+    if [ ! -e "$passed" ]; then
+        "$repository/worker/kernel/try/in-vm" "$tree" >/dev/null
+        touch "$passed"
+        echo "virtax-demo: this build of the host module passed in a virtual machine first"
+    fi
+    cd "$repository"
 }
 
 ship() {
