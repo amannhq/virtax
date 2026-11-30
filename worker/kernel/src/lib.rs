@@ -3,13 +3,15 @@ mod abi;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 
 use abi::Plain;
 use virtax_machine::{Bytes, HostFile};
 
 pub const CONTROL: &str = "/dev/virtax-control";
 pub const MEMORY: &str = "/dev/virtax-memory";
+pub const STORAGE: &str = "/dev/virtax-storage";
 pub const PAGE: u64 = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -127,6 +129,18 @@ pub struct NotShared {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("regions still have the layer under them")]
+pub struct LayerInUse {
+    pub layer: MemoryLayerName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("a vmm still has the memory the region is part of")]
+pub struct RegionInUse {
+    pub region: RegionName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("no such memory")]
 pub struct NoSuchMemory {
     pub memory: MemoryName,
@@ -142,6 +156,44 @@ pub enum Error<F> {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ExportFailure {
+    #[error(transparent)]
+    NoSuchLayer(NoSuchLayer),
+    #[error(transparent)]
+    NotShared(NotShared),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the layer's pages are not all there yet")]
+pub struct LayerIncomplete {
+    pub layer: MemoryLayerName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CreateFailure {
+    #[error(transparent)]
+    NoSuchLayer(NoSuchLayer),
+    #[error(transparent)]
+    LayerIncomplete(LayerIncomplete),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RemoveFailure {
+    #[error(transparent)]
+    NoSuchRegion(NoSuchRegion),
+    #[error(transparent)]
+    RegionInUse(RegionInUse),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ForgetFailure {
+    #[error(transparent)]
+    NoSuchLayer(NoSuchLayer),
+    #[error(transparent)]
+    LayerInUse(LayerInUse),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OutgoingFailure {
     #[error(transparent)]
     NoSuchLayer(NoSuchLayer),
     #[error(transparent)]
@@ -196,6 +248,45 @@ fn region(encoded: &abi::Region) -> io::Result<Region> {
     })
 }
 
+fn pages(runs: &[abi::Pages]) -> Vec<Pages> {
+    runs.iter()
+        .map(|run| Pages {
+            from: Bytes(run.from),
+            size: Bytes(run.size),
+        })
+        .collect()
+}
+
+enum Listed<F> {
+    Runs(Vec<Pages>),
+    Failed(F),
+}
+
+fn listed<F>(
+    mut ask: impl FnMut(&mut [abi::Pages]) -> io::Result<Result<u64, F>>,
+) -> io::Result<Listed<F>> {
+    let mut capacity = 64;
+    loop {
+        let mut runs = vec![abi::Pages::default(); capacity];
+        let count = match ask(&mut runs)? {
+            Ok(count) => usize::try_from(count).map_err(|_| io::ErrorKind::InvalidData)?,
+            Err(failure) => return Ok(Listed::Failed(failure)),
+        };
+        if count <= capacity {
+            runs.truncate(count);
+            return Ok(Listed::Runs(pages(&runs)));
+        }
+        capacity = count + count / 8 + 1;
+    }
+}
+
+fn counted(answer: nix::Result<i32>, count: u64) -> io::Result<u64> {
+    match answer {
+        Ok(_) | Err(nix::errno::Errno::ENOSPC) => Ok(count),
+        Err(other) => Err(other.into()),
+    }
+}
+
 pub struct Control(File);
 
 impl Control {
@@ -234,7 +325,7 @@ impl Control {
         &self,
         size: Bytes,
         over: &[MemoryLayerName],
-    ) -> Result<Result<Region, NoSuchLayer>, Error<Unencodable>> {
+    ) -> Result<Result<Region, CreateFailure>, Error<Unencodable>> {
         let mut argument = abi::Create::zeroed();
         if over.len() >= abi::MOST_LAYERS {
             return Err(Error::Failed(Unencodable::Deep));
@@ -248,9 +339,12 @@ impl Control {
         unsafe { abi::create(self.0.as_raw_fd(), &mut *argument) }.map_err(io::Error::from)?;
         Ok(match argument.failure {
             abi::NONE => Ok(region(&argument.region)?),
-            abi::NO_SUCH_LAYER => Err(NoSuchLayer {
+            abi::NO_SUCH_LAYER => Err(CreateFailure::NoSuchLayer(NoSuchLayer {
                 layer: MemoryLayerName(decoded(&argument.missing)),
-            }),
+            })),
+            abi::LAYER_INCOMPLETE => Err(CreateFailure::LayerIncomplete(LayerIncomplete {
+                layer: MemoryLayerName(decoded(&argument.missing)),
+            })),
             other => return Err(unknown(other).into()),
         })
     }
@@ -333,13 +427,200 @@ impl Control {
             other => return Err(unknown(other)),
         }
         runs.truncate(usize::try_from(argument.count).map_err(|_| io::ErrorKind::InvalidData)?);
-        Ok(Ok(runs
-            .into_iter()
-            .map(|run| Pages {
-                from: Bytes(run.from),
-                size: Bytes(run.size),
-            })
-            .collect()))
+        Ok(Ok(pages(&runs)))
+    }
+
+    pub fn receive(
+        &self,
+        layer: &MemoryLayerName,
+        size: Bytes,
+    ) -> io::Result<Result<MemoryLayerName, LayerExists>> {
+        let mut argument = abi::Receive::zeroed();
+        argument.layer = layer.encode();
+        argument.size = size.0;
+        // SAFETY: the argument is the struct this ioctl takes, and lives through the call.
+        unsafe { abi::receive(self.0.as_raw_fd(), &mut *argument) }?;
+        Ok(match argument.failure {
+            abi::NONE => Ok(layer.clone()),
+            abi::LAYER_EXISTS => Err(LayerExists {
+                layer: layer.clone(),
+            }),
+            other => return Err(unknown(other)),
+        })
+    }
+
+    pub fn holds(&self, layer: &MemoryLayerName) -> io::Result<Result<Vec<Pages>, NoSuchLayer>> {
+        let answer = listed(|runs| {
+            let mut argument = abi::Holds::zeroed();
+            argument.layer = layer.encode();
+            argument.runs = runs.as_mut_ptr().addr() as u64;
+            argument.capacity = runs.len() as u64;
+            // SAFETY: the argument is the struct this ioctl takes and points at runs, which has room for capacity runs; both live through the call.
+            let answer = unsafe { abi::holds(self.0.as_raw_fd(), &mut *argument) };
+            let count = counted(answer, argument.count)?;
+            match argument.failure {
+                abi::NONE => Ok(Ok(count)),
+                abi::NO_SUCH_LAYER => Ok(Err(NoSuchLayer {
+                    layer: layer.clone(),
+                })),
+                other => Err(unknown(other)),
+            }
+        })?;
+        Ok(match answer {
+            Listed::Runs(runs) => Ok(runs),
+            Listed::Failed(failure) => Err(failure),
+        })
+    }
+
+    pub fn remove(&self, region: &RegionName) -> io::Result<Result<RegionName, RemoveFailure>> {
+        let mut argument = abi::Remove::zeroed();
+        argument.region = region.encode();
+        // SAFETY: the argument is the struct this ioctl takes, and lives through the call.
+        unsafe { abi::remove(self.0.as_raw_fd(), &mut *argument) }?;
+        let region = region.clone();
+        Ok(match argument.failure {
+            abi::NONE => Ok(region),
+            abi::NO_SUCH_REGION => Err(RemoveFailure::NoSuchRegion(NoSuchRegion { region })),
+            abi::REGION_IN_USE => Err(RemoveFailure::RegionInUse(RegionInUse { region })),
+            other => return Err(unknown(other)),
+        })
+    }
+
+    pub fn forget(
+        &self,
+        layer: &MemoryLayerName,
+    ) -> io::Result<Result<MemoryLayerName, ForgetFailure>> {
+        let mut argument = abi::Forget::zeroed();
+        argument.layer = layer.encode();
+        // SAFETY: the argument is the struct this ioctl takes, and lives through the call.
+        unsafe { abi::forget(self.0.as_raw_fd(), &mut *argument) }?;
+        let layer = layer.clone();
+        Ok(match argument.failure {
+            abi::NONE => Ok(layer),
+            abi::NO_SUCH_LAYER => Err(ForgetFailure::NoSuchLayer(NoSuchLayer { layer })),
+            abi::LAYER_IN_USE => Err(ForgetFailure::LayerInUse(LayerInUse { layer })),
+            other => return Err(unknown(other)),
+        })
+    }
+}
+
+pub struct Storage {
+    device: PathBuf,
+}
+
+impl Storage {
+    pub fn open() -> io::Result<Self> {
+        Self::open_at(Path::new(STORAGE))
+    }
+
+    pub fn open_at(device: &Path) -> io::Result<Self> {
+        Self::device(device)?;
+        Ok(Self {
+            device: device.to_path_buf(),
+        })
+    }
+
+    fn device(device: &Path) -> io::Result<File> {
+        OpenOptions::new().read(true).write(true).open(device)
+    }
+
+    fn bind(
+        &self,
+        layer: &MemoryLayerName,
+        how: unsafe fn(i32, *mut abi::Open) -> nix::Result<i32>,
+    ) -> io::Result<(File, Box<abi::Open>)> {
+        let file = Self::device(&self.device)?;
+        let mut argument = abi::Open::zeroed();
+        argument.layer = layer.encode();
+        // SAFETY: how is one of the storage device's open ioctls, which take this struct; it lives through the call.
+        unsafe { how(file.as_raw_fd(), &mut *argument) }?;
+        Ok((file, argument))
+    }
+
+    pub fn outgoing(
+        &self,
+        layer: &MemoryLayerName,
+    ) -> io::Result<Result<Outgoing, OutgoingFailure>> {
+        let (file, argument) = self.bind(layer, abi::outgoing)?;
+        let layer = layer.clone();
+        Ok(match argument.failure {
+            abi::NONE => Ok(Outgoing { file, layer }),
+            abi::NO_SUCH_LAYER => Err(OutgoingFailure::NoSuchLayer(NoSuchLayer { layer })),
+            abi::NOT_SHARED => Err(OutgoingFailure::NotShared(NotShared { layer })),
+            other => return Err(unknown(other)),
+        })
+    }
+
+    pub fn incoming(&self, layer: &MemoryLayerName) -> io::Result<Result<Incoming, NoSuchLayer>> {
+        let (file, argument) = self.bind(layer, abi::incoming)?;
+        Ok(match argument.failure {
+            abi::NONE => Ok(Incoming {
+                file,
+                layer: layer.clone(),
+                size: Bytes(argument.size),
+            }),
+            abi::NO_SUCH_LAYER => Err(NoSuchLayer {
+                layer: layer.clone(),
+            }),
+            other => return Err(unknown(other)),
+        })
+    }
+}
+
+pub struct Outgoing {
+    file: File,
+    layer: MemoryLayerName,
+}
+
+impl Outgoing {
+    pub fn layer(&self) -> &MemoryLayerName {
+        &self.layer
+    }
+
+    pub fn pages(&self) -> io::Result<Vec<Pages>> {
+        let answer = listed(|runs| {
+            let mut argument = abi::Runs {
+                runs: runs.as_mut_ptr().addr() as u64,
+                capacity: runs.len() as u64,
+                count: 0,
+            };
+            // SAFETY: the argument is the struct this ioctl takes and points at runs, which has room for capacity runs; both live through the call.
+            let answer = unsafe { abi::pages(self.file.as_raw_fd(), &raw mut argument) };
+            counted(answer, argument.count).map(Ok::<u64, std::convert::Infallible>)
+        })?;
+        match answer {
+            Listed::Runs(runs) => Ok(runs),
+        }
+    }
+
+    pub fn read(&self, from: u64, into: &mut [u8]) -> io::Result<()> {
+        self.file.read_exact_at(into, from)
+    }
+}
+
+pub struct Incoming {
+    file: File,
+    layer: MemoryLayerName,
+    size: Bytes,
+}
+
+impl Incoming {
+    pub fn layer(&self) -> &MemoryLayerName {
+        &self.layer
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size.0
+    }
+
+    pub fn write(&self, from: u64, data: &[u8]) -> io::Result<()> {
+        self.file.write_all_at(data, from)
+    }
+
+    pub fn finish(self) -> io::Result<()> {
+        // SAFETY: finish takes no argument.
+        unsafe { abi::finish(self.file.as_raw_fd()) }?;
+        Ok(())
     }
 }
 
@@ -393,6 +674,7 @@ mod tests {
             b"vermagic=",
             b"virtax-control",
             b"virtax-memory",
+            b"virtax-storage",
         ] {
             assert!(module.windows(wanted.len()).any(|window| window == wanted));
         }
@@ -420,5 +702,11 @@ mod tests {
         assert_eq!(size_of::<abi::Map>(), 64 + 64 + 8 + 8);
         assert_eq!(size_of::<abi::Written>(), 64 + 24 + 8);
         assert_eq!(size_of::<abi::Take>(), 64 + 16);
+        assert_eq!(size_of::<abi::Receive>(), 64 + 16);
+        assert_eq!(size_of::<abi::Holds>(), 64 + 24 + 8);
+        assert_eq!(size_of::<abi::Remove>(), 64 + 8);
+        assert_eq!(size_of::<abi::Forget>(), 64 + 8);
+        assert_eq!(size_of::<abi::Open>(), 64 + 16);
+        assert_eq!(size_of::<abi::Runs>(), 24);
     }
 }

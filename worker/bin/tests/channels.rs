@@ -5,9 +5,9 @@ use virtax_cluster::ports;
 use virtax_cluster::proto::replica_client::ReplicaClient;
 use virtax_cluster::proto::{LearnRequest, RestoreRequest, VoteRequest};
 use virtax_program::testing::{Running, loopback, tcp, unimplemented, unix};
+use virtax_storage::DetachRequest;
 use virtax_storage::storage_client::StorageClient;
 use virtax_storage::storage_link_client::StorageLinkClient;
-use virtax_storage::{AttachRequest, DetachRequest};
 
 #[tokio::test]
 async fn the_node_starts_answers_every_operation_unimplemented_and_stops() {
@@ -75,14 +75,25 @@ async fn the_node_starts_answers_every_operation_unimplemented_and_stops() {
 }
 
 #[tokio::test]
-async fn the_storage_server_starts_answers_every_operation_unimplemented_and_stops() {
+async fn the_storage_server_starts_with_its_configuration_answers_and_stops() {
     let directory = tempfile::tempdir().unwrap();
     let blocks = directory.path().join("blocks.sock");
     let link = directory.path().join("link.sock");
+    let config = directory.path().join("storage.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "node = \"worker-0\"\nlocal = \"{}\"\n",
+            directory.path().join("local").display()
+        ),
+    )
+    .unwrap();
     let mut running = Running::start(
         env!("CARGO_BIN_EXE_virtax-worker"),
         &[
             "storage",
+            "--config",
+            config.to_str().unwrap(),
             "--blocks",
             blocks.to_str().unwrap(),
             "--link",
@@ -91,13 +102,18 @@ async fn the_storage_server_starts_answers_every_operation_unimplemented_and_sto
     );
 
     let mut storage = StorageClient::new(unix(&mut running, &blocks).await);
-    unimplemented(storage.attach(AttachRequest::default()).await);
-    unimplemented(storage.detach(DetachRequest::default()).await);
+    let refused = storage
+        .detach(DetachRequest {
+            volume: "nothing".to_owned(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::NotFound);
 
-    let mut talk = StorageLinkClient::new(unix(&mut running, &link).await);
-    unimplemented(talk.talk(tokio_stream::empty()).await);
+    let mut link_client = StorageLinkClient::new(unix(&mut running, &link).await);
+    let talk = link_client.talk(tokio_stream::empty()).await.unwrap();
 
-    drop((storage, talk));
+    drop((storage, link_client, talk));
     assert!(running.stop().await.success());
     assert!(!blocks.exists() && !link.exists());
 }

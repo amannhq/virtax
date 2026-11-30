@@ -12,6 +12,9 @@ pub const Failure = enum(u32) {
     layer_exists = 3,
     not_shared = 4,
     no_such_memory = 5,
+    layer_in_use = 6,
+    region_in_use = 7,
+    layer_incomplete = 8,
 };
 
 pub const Is = enum(u32) {
@@ -85,6 +88,47 @@ pub const Written = extern struct {
     reserved: u32,
 };
 
+pub const Receive = extern struct {
+    layer: Name,
+    size: u64,
+    failure: Failure,
+    reserved: u32,
+};
+
+pub const Holds = extern struct {
+    layer: Name,
+    runs: u64,
+    capacity: u64,
+    count: u64,
+    failure: Failure,
+    reserved: u32,
+};
+
+pub const Remove = extern struct {
+    region: Name,
+    failure: Failure,
+    reserved: u32,
+};
+
+pub const Forget = extern struct {
+    layer: Name,
+    failure: Failure,
+    reserved: u32,
+};
+
+pub const Open = extern struct {
+    layer: Name,
+    size: u64,
+    failure: Failure,
+    reserved: u32,
+};
+
+pub const Runs = extern struct {
+    runs: u64,
+    capacity: u64,
+    count: u64,
+};
+
 pub const Take = extern struct {
     memory: Name,
     size: u64,
@@ -98,6 +142,10 @@ fn readWrite(comptime number: u8, comptime T: type) u32 {
     return (3 << 30) | (@as(u32, @sizeOf(T)) << 16) | (@as(u32, kind) << 8) | number;
 }
 
+fn plain(comptime number: u8) u32 {
+    return (@as(u32, kind) << 8) | number;
+}
+
 pub const control = struct {
     pub const import = readWrite(1, Import);
     pub const create = readWrite(2, Create);
@@ -105,14 +153,25 @@ pub const control = struct {
     pub const map = readWrite(4, Map);
     pub const freeze = readWrite(5, Freeze);
     pub const written = readWrite(6, Written);
+    pub const receive = readWrite(7, Receive);
+    pub const holds = readWrite(8, Holds);
+    pub const remove = readWrite(9, Remove);
+    pub const forget = readWrite(10, Forget);
 };
 
 pub const memory = struct {
     pub const take = readWrite(1, Take);
 };
 
+pub const storage = struct {
+    pub const outgoing = readWrite(1, Open);
+    pub const incoming = readWrite(2, Open);
+    pub const pages = readWrite(3, Runs);
+    pub const finish = plain(4);
+};
+
 comptime {
-    for (.{ Import, Create, Export, Map, Freeze, Written, Take }) |T| {
+    for (.{ Import, Create, Export, Map, Freeze, Written, Receive, Holds, Remove, Forget, Open, Runs, Take }) |T| {
         if (@sizeOf(T) >= 1 << 14) @compileError("an ioctl argument must stay under 16 KiB");
     }
 }

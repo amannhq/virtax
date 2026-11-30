@@ -1,0 +1,30 @@
+#!/bin/bash
+. "$(dirname "$0")/common"
+host=${1:-worker-1}
+
+hibernate() {
+    local node=$1
+    module_up
+    worker_up "$node"
+    base_image
+    si "$node" import base "$base"
+    prepared
+    si "$node" volume m1.root --size-mib "$root_mib" --over base
+    si "$node" create m1 --disk root=m1.root --address 192.168.79.2 --memory-mib "$memory_mib"
+    with_tmpfs "$node" m1
+    si "$node" run m1 'echo "in memory before the sleep" >/dev/shm/mark; echo "on the disk before the sleep" >/disk-mark; sync; cat /proc/uptime'
+    si "$node" hibernate m1
+    si "$node" module
+    si "$node" show
+    si "$node" wake m1
+    si "$node" run m1 'cat /dev/shm/mark /disk-mark; cat /proc/uptime'
+    si "$node" memory m1
+    si "$node" remove m1
+    si "$node" module
+    worker_down "$node"
+    module_down
+}
+
+build
+ship "$host"
+on "$host" hibernate "$host"

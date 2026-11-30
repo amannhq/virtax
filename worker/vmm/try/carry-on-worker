@@ -1,0 +1,110 @@
+#!/bin/bash
+set -euo pipefail
+export PATH="$PATH:/usr/sbin:/sbin"
+
+tree=${1:?usage: carry-on-worker DIRECTORY-FROM-HEADERS [HOST]}
+host=${2:-worker-1}
+tree=$(cd "$tree" && pwd)
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
+work=/var/tmp/virtax-vmm
+bridge=virtax-vbr0
+tap=virtax-vtap0
+second=virtax-vtap1
+network=192.168.78
+lock=/run/lock/virtax-host.lock
+
+"$here/guest" "$cache" >/dev/null
+cd "$repository"
+export VIRTAX_KERNEL_HEADERS=$tree/linux
+cargo build --release --package virtax-vmm
+frozen=$(cargo test --release --package virtax-vmm --test frozen --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/frozen-[^"]*"' | cut -d'"' -f4)
+carry=$(cargo test --release --package virtax-vmm --test carry --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/carry-[^"]*"' | cut -d'"' -f4)
+daemon=$(command -v qemu-storage-daemon)
+uring=$(ldd "$daemon" | grep -o '/[^ ]*liburing[^ ]*')
+cargo build --package virtax-host-module
+release=$(cat "$tree/linux/include/config/kernel.release")
+host_module=""
+for built in $(ls -t target/*/build/virtax-host-module/*/out/module/virtax_host.ko); do
+    if [ "$(modinfo -F vermagic "$built" | cut -d' ' -f1)" = "$release" ]; then
+        host_module=$built
+        break
+    fi
+done
+test -n "$host_module" || { echo "no host module was built for $release" >&2; exit 1; }
+
+ssh "$host" "test \"\$(uname -r)\" = '$release' && test ! -e $work"
+ssh "$host" "mkdir -p $work/lib"
+scp -q target/release/virtax-vmm "$frozen" "$carry" "$daemon" "$cache/vmlinuz" "$cache/root.ext4" "$host_module" "$host:$work/"
+scp -q "$uring" "$host:$work/lib/"
+ssh "$host" sudo flock -w 3600 $lock bash -s -- "$(basename "$frozen")" "$(basename "$carry")" <<REMOTE
+set -euo pipefail
+cleanup() {
+    if grep -q '^virtax_host ' /proc/modules; then
+        rmmod virtax_host && echo "virtax-try: the host module is unloaded"
+    fi
+    for link in $tap $second $bridge; do
+        ip link del \$link 2>/dev/null || true
+    done
+    rm -rf $work
+}
+trap cleanup EXIT
+if grep -q '^virtax_host ' /proc/modules; then
+    echo "the host module is loaded already" >&2
+    trap - EXIT
+    rm -rf $work
+    exit 1
+fi
+for link in $tap $second $bridge; do
+    if ip link show \$link >/dev/null 2>&1; then
+        echo "\$link exists" >&2
+        trap - EXIT
+        rm -rf $work
+        exit 1
+    fi
+done
+if ip -4 addr | grep -q " $network\."; then
+    echo "$network.0/24 is in use on this host" >&2
+    exit 1
+fi
+ip link add $bridge type bridge
+ip addr add $network.1/24 dev $bridge
+ip link set $bridge up
+for link in $tap $second; do
+    ip tuntap add dev \$link mode tap multi_queue vnet_hdr
+    ip link set \$link up
+done
+ip link set $tap master $bridge
+insmod $work/virtax_host.ko
+echo "virtax-try: the host module is loaded: \$(grep '^virtax_host ' /proc/modules)"
+cd $work
+TMPDIR=$work \
+VIRTAX_LOG=${VIRTAX_LOG:-info} \
+VIRTAX_TRY_VMM=$work/virtax-vmm \
+VIRTAX_TRY_KERNEL=$work/vmlinuz \
+VIRTAX_TRY_ROOT=$work/root.ext4 \
+VIRTAX_TRY_TAP=$tap \
+VIRTAX_TRY_SECOND_TAP=$second \
+VIRTAX_TRY_BRIDGE=$bridge \
+VIRTAX_TRY_ADDRESS=$network.2 \
+VIRTAX_TRY_CPUS=${VIRTAX_TRY_CPUS:-4} \
+VIRTAX_TRY_MEMORY_MIB=${VIRTAX_TRY_MEMORY_MIB:-1024} \
+    ./"\$1" --ignored --nocapture
+ip link set $second nomaster
+ip link set $tap master $bridge
+ip neigh flush dev $bridge
+TMPDIR=$work \
+VIRTAX_LOG=${VIRTAX_LOG:-info} \
+VIRTAX_TRY_MODULE=1 \
+VIRTAX_TRY_STORAGE_DAEMON=$work/qemu-storage-daemon \
+LD_LIBRARY_PATH=$work/lib \
+VIRTAX_TRY_KERNEL=$work/vmlinuz \
+VIRTAX_TRY_ROOT=$work/root.ext4 \
+VIRTAX_TRY_TAP=$tap \
+VIRTAX_TRY_ADDRESS=$network.2 \
+    ./"\$2" --ignored --nocapture
+dmesg | grep -iE "virtax|bug:|oops|bad page" | tail -n 10 || true
+REMOTE

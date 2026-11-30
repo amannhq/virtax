@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+package virtax.control.point;
+
+import "virtax/machine/model.proto";
+
+service Point {
+  rpc Get(GetRequest) returns (virtax.machine.Point);
+  rpc List(ListRequest) returns (ListAnswer);
+  rpc Ready(ReadyRequest) returns (virtax.machine.Point);
+  rpc Remove(RemoveRequest) returns (RemoveAnswer);
+}
+
+message GetRequest {
+  string point = 1;
+}
+
+message ListRequest {}
+
+message ListAnswer {
+  repeated virtax.machine.Point points = 1;
+}
+
+message ReadyRequest {
+  string point = 1;
+}
+
+message RemoveRequest {
+  string point = 1;
+}
+
+message RemoveAnswer {
+  string removed = 1;
+}

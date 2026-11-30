@@ -1,0 +1,123 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use super::EngineError;
+use super::cluster::{AnyLayer, Asking, Cluster, PoolFull, Segment, Told};
+use super::place::Pools;
+use super::store::Stored;
+
+pub struct Shared {
+    pub layers_root: PathBuf,
+    pub memory_root: PathBuf,
+    pub pools: Pools,
+    pub cluster: Arc<dyn Cluster>,
+    pub segment: u64,
+    pub chunk: u64,
+    pub writer: Mutex<mpsc::Sender<Stored>>,
+    stopped: AtomicBool,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Shared {
+    pub fn new(
+        layers_root: PathBuf,
+        memory_root: PathBuf,
+        pools: Pools,
+        cluster: Arc<dyn Cluster>,
+        chunk: u64,
+        writer: mpsc::Sender<Stored>,
+    ) -> Self {
+        Self {
+            layers_root,
+            memory_root,
+            segment: pools.segment,
+            pools,
+            cluster,
+            chunk,
+            writer: Mutex::new(writer),
+            stopped: AtomicBool::new(false),
+            threads: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn writer(&self) -> Result<mpsc::Sender<Stored>, EngineError> {
+        self.writer
+            .lock()
+            .map(|writer| writer.clone())
+            .map_err(|_| EngineError::Stopped)
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    pub fn spawn(&self, name: String, work: impl FnOnce() + Send + 'static) {
+        match thread::Builder::new().name(name).spawn(work) {
+            Ok(handle) => {
+                if let Ok(mut threads) = self.threads.lock() {
+                    threads.retain(|thread| !thread.is_finished());
+                    threads.push(handle);
+                }
+            }
+            Err(error) => tracing::error!(%error, "an engine thread did not start"),
+        }
+    }
+
+    pub fn halt(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    pub fn join(&self) {
+        let threads = self
+            .threads
+            .lock()
+            .map(|mut threads| std::mem::take(&mut *threads))
+            .unwrap_or_default();
+        for thread in threads {
+            if thread.join().is_err() {
+                tracing::error!("an engine thread panicked");
+            }
+        }
+    }
+
+    pub fn tell(&self, told: Told) {
+        if !self.is_stopped() {
+            self.cluster.tell(told);
+        }
+    }
+
+    pub fn segment_waiting(&self, layer: &AnyLayer) -> Result<Segment, EngineError> {
+        let mut wait = Duration::from_millis(50);
+        loop {
+            match self.cluster.segment(layer.clone()) {
+                Ok(segment) => return Ok(segment),
+                Err(Asking::No(PoolFull)) => {
+                    tracing::warn!(%layer, "the pool has no free segment; asking again")
+                }
+                Err(Asking::Unanswered(why)) => {
+                    tracing::warn!(%layer, why, "no answer to a segment asked for; asking again")
+                }
+            }
+            if self.pause(wait) {
+                return Err(EngineError::Stopped);
+            }
+            wait = (wait * 2).min(Duration::from_secs(5));
+        }
+    }
+
+    pub fn pause(&self, wait: Duration) -> bool {
+        let step = Duration::from_millis(20);
+        let mut waited = Duration::ZERO;
+        while waited < wait {
+            if self.is_stopped() {
+                return true;
+            }
+            thread::sleep(step);
+            waited += step;
+        }
+        self.is_stopped()
+    }
+}

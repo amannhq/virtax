@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+package virtax.control.network;
+
+import "virtax/machine/model.proto";
+
+service Network {
+  rpc Create(CreateRequest) returns (virtax.machine.Network);
+  rpc Get(GetRequest) returns (virtax.machine.Network);
+  rpc List(ListRequest) returns (ListAnswer);
+  rpc Remove(RemoveRequest) returns (RemoveAnswer);
+}
+
+message CreateRequest {
+  string label = 1;
+}
+
+message GetRequest {
+  string network = 1;
+}
+
+message ListRequest {}
+
+message ListAnswer {
+  repeated virtax.machine.Network networks = 1;
+}
+
+message RemoveRequest {
+  string network = 1;
+}
+
+message RemoveAnswer {
+  string removed = 1;
+}

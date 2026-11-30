@@ -1,0 +1,38 @@
+#!/bin/bash
+. "$(dirname "$0")/common"
+host=${1:-worker-1}
+
+deep() {
+    local node=$1
+    module_up
+    worker_up "$node"
+    base_image
+    si "$node" import base "$base"
+    prepared
+    si "$node" volume m1.root --size-mib "$root_mib" --over base
+    si "$node" create m1 --disk root=m1.root --address 192.168.79.2 --memory-mib "$memory_mib"
+    with_tmpfs "$node" m1
+    si "$node" run m1 'echo m1 >>/dev/shm/lineage; echo m1 >>/lineage; sync'
+    local from=m1
+    for next in 2 3 4; do
+        si "$node" capture "$from" "p$((next - 1))"
+        si "$node" carry-on "p$((next - 1))" "m$next"
+        si "$node" run "m$next" "echo m$next >>/dev/shm/lineage; echo m$next >>/lineage; sync; cat /dev/shm/lineage | tr '\n' ' '; echo; cat /lineage | tr '\n' ' '"
+        si "$node" memory "m$next"
+        from=m$next
+    done
+    for point in p1 p2 p3; do
+        si "$node" ready "$point"
+    done
+    si "$node" show
+    for machine in m4 m3 m2 m1; do
+        si "$node" remove "$machine"
+    done
+    si "$node" module
+    worker_down "$node"
+    module_down
+}
+
+build
+ship "$host"
+on "$host" deep "$host"

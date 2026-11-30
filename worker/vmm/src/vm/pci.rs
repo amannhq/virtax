@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::bus::{Device, Shared, lock, read_le, write_le};
+use crate::proto::saved;
 
 pub const CONFIG_SIZE: usize = 4096;
 pub const SLOTS: usize = 32;
@@ -20,6 +21,10 @@ pub trait Function: Send {
     fn bar(&self) -> Option<(u64, u64)>;
     fn bar_read(&mut self, offset: u64, data: &mut [u8]);
     fn bar_write(&mut self, offset: u64, data: &[u8]);
+    fn quiesce(&mut self) -> anyhow::Result<()>;
+    fn thaw(&mut self);
+    fn save(&mut self) -> anyhow::Result<saved::Device>;
+    fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()>;
 }
 
 pub struct Config {
@@ -96,6 +101,20 @@ impl Config {
         at
     }
 
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..]
+    }
+
+    pub fn restore(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            bytes.len() == CONFIG_SIZE,
+            "a saved PCI configuration has {} bytes, not {CONFIG_SIZE}",
+            bytes.len()
+        );
+        self.bytes.copy_from_slice(bytes);
+        Ok(())
+    }
+
     pub fn read(&self, offset: usize, data: &mut [u8]) {
         match self.bytes.get(offset..offset + data.len()) {
             Some(bytes) => data.copy_from_slice(bytes),
@@ -137,6 +156,49 @@ impl Root {
         let slot = (1..SLOTS).find(|slot| self.functions[*slot].is_none())?;
         self.functions[slot] = Some(function);
         Some(slot)
+    }
+
+    pub fn functions(&mut self) -> impl Iterator<Item = &mut Box<dyn Function>> {
+        self.functions.iter_mut().flatten()
+    }
+
+    pub fn address(&self) -> u32 {
+        self.address
+    }
+
+    pub fn set_address(&mut self, address: u32) {
+        self.address = address;
+    }
+
+    pub fn quiesce(&mut self) -> anyhow::Result<()> {
+        self.functions().try_for_each(|function| function.quiesce())
+    }
+
+    pub fn thaw(&mut self) {
+        self.functions().for_each(|function| function.thaw());
+    }
+
+    pub fn save(&mut self) -> anyhow::Result<Vec<saved::Device>> {
+        self.functions()
+            .map(|function| {
+                let started = std::time::Instant::now();
+                let saved = function.save();
+                tracing::debug!(took = ?started.elapsed(), "saved a device");
+                saved
+            })
+            .collect()
+    }
+
+    pub fn restore(&mut self, devices: &[saved::Device]) -> anyhow::Result<()> {
+        let count = self.functions().count();
+        anyhow::ensure!(
+            devices.len() == count,
+            "the state has {} devices where the machine has {count}",
+            devices.len()
+        );
+        self.functions()
+            .zip(devices)
+            .try_for_each(|(function, device)| function.restore(device))
     }
 
     fn function(&mut self, bus: u64, slot: u64, number: u64) -> Option<&mut Box<dyn Function>> {

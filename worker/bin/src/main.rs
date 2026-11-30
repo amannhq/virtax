@@ -49,6 +49,8 @@ struct NodeFlags {
 
 #[derive(Args)]
 struct StorageFlags {
+    #[arg(long)]
+    config: PathBuf,
     #[arg(long, default_value = virtax_storage::BLOCKS)]
     blocks: PathBuf,
     #[arg(long, default_value = virtax_storage::LINK)]
@@ -122,11 +124,12 @@ async fn run(role: Role) -> anyhow::Result<()> {
     let stop = virtax_program::stop_on_signals()?;
     match role {
         Role::Storage(flags) => {
+            let config = virtax_storage::Config::load(&flags.config)?;
             let sockets = virtax_storage::Sockets {
                 blocks: flags.blocks,
                 link: flags.link,
             };
-            virtax_storage::serve(&sockets, stop).await?;
+            virtax_storage::serve(config, virtax_storage::memory::module(), &sockets, stop).await?;
         }
         Role::Node { config, link, vmms } => {
             let Configuration { common, own } = Configuration::load(&config)?;

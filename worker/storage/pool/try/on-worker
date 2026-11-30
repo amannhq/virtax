@@ -1,0 +1,46 @@
+#!/bin/bash
+set -euo pipefail
+
+host=${1:-worker-0}
+seconds=${VIRTAX_TRY_SECONDS:-1}
+bench=${VIRTAX_TRY_BENCH:-1}
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../../.." && pwd)
+work=/var/tmp/virtax-pool
+storage_2=91cfa70d-b9f2-45d5-8c87-26d8c80e4e54
+
+case "$host" in
+worker-0) host_id=9927973b-576a-4b2a-a9dc-46476fbd21e1 ;;
+worker-1) host_id=419f308a-1a1b-424a-87bd-fec269a259ca ;;
+*) echo "no host id is known for $host" >&2; exit 1 ;;
+esac
+
+cd "$repository"
+cargo build --release --package virtax-pool-try
+test=$(cargo test --release --package virtax-pool --lib --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/virtax_pool-[^"]*"' | cut -d'"' -f4)
+
+ssh "$host" "rm -rf $work && mkdir -p $work"
+scp -q target/release/virtax-pool-try "$test" "$host:$work/"
+ssh "$host" bash -s -- "$(basename "$test")" <<REMOTE
+set -euo pipefail
+cleanup() {
+    rm -rf $work
+}
+trap cleanup EXIT
+cd $work
+export VIRTAX_LOG=\${VIRTAX_LOG:-info}
+VIRTAX_POOL_HOST_ID=$host_id ./"\$1" --ignored --nocapture --test-threads 1 on_pool
+./virtax-pool-try --host-id $host_id identify --only 1
+for connections in \$(test "$bench" = 1 && echo 1 4 8); do
+    depth=\$((connections * 64))
+    for op in write read; do
+        ./virtax-pool-try --host-id $host_id bench --nguid $storage_2 --op \$op --bs 4k \
+            --connections \$connections --depth \$depth --seconds $seconds --max 1g --area 34g --area-len 256m
+        ./virtax-pool-try --host-id $host_id bench --nguid $storage_2 --op \$op --bs 1m \
+            --connections \$connections --depth \$depth --seconds $seconds --max 2g --area 32g --area-len 2g
+    done
+done
+echo "virtax-try: done"
+REMOTE
+ssh "$host" "test ! -e $work && ! pgrep -u \$(id -u) "^virtax.pool" >/dev/null && echo 'virtax-try: $host is clean'"

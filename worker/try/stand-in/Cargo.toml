@@ -1,0 +1,32 @@
+[package]
+name = "virtax-stand-in"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+nix = { workspace = true, features = ["signal"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+toml.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+virtax-host-module.workspace = true
+virtax-machine.workspace = true
+virtax-pool.workspace = true
+virtax-program.workspace = true
+virtax-storage.workspace = true
+virtax-vmm.workspace = true
+
+[dev-dependencies]
+tokio-util.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

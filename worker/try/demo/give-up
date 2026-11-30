@@ -1,0 +1,30 @@
+#!/bin/bash
+. "$(dirname "$0")/common"
+host=${1:-worker-1}
+
+give_up() {
+    local node=$1
+    module_up
+    worker_up "$node"
+    base_image
+    si "$node" import base "$base"
+    prepared
+    si "$node" volume m1.root --size-mib "$root_mib" --over base
+    si "$node" create m1 --disk root=m1.root --address 192.168.79.2 --memory-mib "$memory_mib"
+    si "$node" capture m1 p1
+    si "$node" carry-on p1 m2
+    si "$node" memory m1
+    si "$node" memory m2
+    si "$node" ready p1
+    si "$node" remove m2
+    si "$node" memory m1
+    si "$node" remove m1
+    si "$node" module
+    si "$node" show
+    worker_down "$node"
+    module_down
+}
+
+build
+ship "$host"
+on "$host" give_up "$host"

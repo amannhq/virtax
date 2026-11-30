@@ -7,7 +7,7 @@ use virtax_vmm::*;
 
 fn a_machine() -> machine::Machine {
     machine::Machine {
-        name: "one".into(),
+        id: "one".into(),
         cpus: 1,
         memory: 256 << 20,
         most: Some(machine::Most {
@@ -45,6 +45,7 @@ fn its_fittings() -> Fittings {
             block: "root".into(),
             file: "/nowhere/root".into(),
         }],
+        state: None,
     }
 }
 
@@ -68,7 +69,7 @@ async fn answers_orders_by_what_it_holds_and_stops() {
         &[
             "--orders",
             orders.to_str().unwrap(),
-            "--blocks",
+            "--storage",
             blocks.to_str().unwrap(),
         ],
     );
@@ -109,7 +110,10 @@ async fn answers_orders_by_what_it_holds_and_stops() {
         vmm.resume(ResumeRequest::default()).await,
         Code::FailedPrecondition,
     );
-    unimplemented(vmm.hibernate(HibernateRequest::default()).await);
+    failed(
+        vmm.save(SaveRequest::default()).await,
+        Code::FailedPrecondition,
+    );
     unimplemented(vmm.resize(ResizeRequest::default()).await);
     unimplemented(vmm.plug(PlugRequest::default()).await);
     unimplemented(vmm.unplug(UnplugRequest::default()).await);
@@ -159,18 +163,10 @@ async fn answers_orders_by_what_it_holds_and_stops() {
 
     let mut fileless = its_fittings();
     fileless.files.clear();
-    unimplemented(
-        vmm.take(TakeRequest {
-            machine: Some(a_machine()),
-            fittings: Some(fileless),
-        })
-        .await,
-    );
-
     let busy = vmm
         .take(TakeRequest {
             machine: Some(a_machine()),
-            fittings: Some(its_fittings()),
+            fittings: Some(fileless),
         })
         .await
         .unwrap()
@@ -200,6 +196,25 @@ async fn answers_orders_by_what_it_holds_and_stops() {
         vmm.stop(StopRequest::default()).await,
         Code::FailedPrecondition,
     );
+    failed(
+        vmm.save(SaveRequest::default()).await,
+        Code::FailedPrecondition,
+    );
+    let status = failed(vmm.start(StartRequest::default()).await, Code::Unavailable);
+    let detail: machine::CannotStart =
+        failure_detail(&status, "virtax.machine.CannotStart").unwrap();
+    assert!(!detail.why.is_empty());
+    let holding = vmm
+        .holding(HoldingRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    match holding.holding {
+        Some(holding_answer::Holding::Busy(busy)) => {
+            assert_eq!(busy.phase(), machine::Phase::Stopped);
+        }
+        other => panic!("expected the machine, got {other:?}"),
+    }
 
     drop(changes);
     drop(vmm);

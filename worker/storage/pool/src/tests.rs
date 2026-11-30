@@ -1,0 +1,381 @@
+use std::net::{SocketAddr, TcpListener};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::fake::{Fake, NGUID, Options, SHIFT, Trouble};
+use crate::{Config, ConfigError, PoolError, PoolVolume, Target};
+
+const BLOCK: u64 = 1 << SHIFT;
+
+fn config(paths: Vec<SocketAddr>, connections: usize, timeout: Duration) -> Config {
+    Config {
+        target: Target {
+            paths,
+            subsystem: "nqn.2026-11.sh.boxd:virtax-fake".to_owned(),
+            host_nqn: "nqn.2026-11.sh.boxd:host".to_owned(),
+            host_id: [0x42; 16],
+        },
+        nguid: NGUID,
+        connections,
+        timeout,
+    }
+}
+
+fn fake(options: Options, paths: usize) -> Fake {
+    Fake::start(options, paths).expect("the fake target starts")
+}
+
+fn connect(f: &Fake, connections: usize, timeout: Duration) -> PoolVolume {
+    PoolVolume::connect(&config(f.paths.clone(), connections, timeout)).expect("connects")
+}
+
+fn pattern(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+fn until(within: Duration, what: impl Fn() -> bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < within {
+        if what() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    what()
+}
+
+fn dead_path() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").expect("binds");
+    l.local_addr().expect("has an address")
+}
+
+#[test]
+fn it_says_the_volume_size_and_block() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_secs(5));
+    assert_eq!(v.size(), 16 << 20);
+    assert_eq!(v.block(), 512);
+    assert_eq!(v.connections_up(), 2);
+}
+
+#[test]
+fn what_is_written_and_flushed_reads_back_over_several_connections() {
+    let f = fake(Options::default(), 2);
+    let v = connect(&f, 3, Duration::from_secs(5));
+    assert_eq!(v.connections_up(), 6);
+    let data = pattern(1, 3 << 20);
+    v.write(1 << 20, &data).expect("writes");
+    v.flush().expect("flushes");
+    assert!(f.state.flushes.load(Ordering::SeqCst) >= 1);
+    let mut back = vec![0u8; data.len()];
+    v.read(1 << 20, &mut back).expect("reads");
+    assert!(back == data);
+    assert!(f.disk(1 << 20, data.len()) == data);
+    assert_eq!(f.state.largest_seen.load(Ordering::SeqCst), 1 << 20);
+    assert_eq!(f.state.too_large.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn small_writes_go_in_the_capsule_and_larger_ones_after_a_transfer_request() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_secs(5));
+    for (i, len) in [512usize, 4096, 4608, 65_536 + 512, 200 << 10]
+        .into_iter()
+        .enumerate()
+    {
+        let at = (i as u64) << 20;
+        let data = pattern(i as u64 + 7, len);
+        v.write(at, &data).expect("writes");
+        let mut back = vec![0u8; len];
+        v.read(at, &mut back).expect("reads");
+        assert!(back == data, "{len} bytes read back as written");
+    }
+}
+
+#[test]
+fn no_command_is_larger_than_the_controller_allows() {
+    let f = fake(
+        Options {
+            mdts: 5,
+            ..Options::default()
+        },
+        1,
+    );
+    let v = connect(&f, 2, Duration::from_secs(5));
+    assert_eq!(v.largest_command(), 128 << 10);
+    let data = pattern(3, 1 << 20);
+    v.write(0, &data).expect("writes");
+    let mut back = vec![0u8; data.len()];
+    v.read(0, &mut back).expect("reads");
+    assert!(back == data);
+    assert_eq!(f.state.largest_seen.load(Ordering::SeqCst), 128 << 10);
+    assert_eq!(f.state.too_large.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_connection_that_breaks_is_made_again_and_what_was_on_it_is_done() {
+    let f = fake(Options::default(), 2);
+    let v = connect(&f, 2, Duration::from_secs(5));
+    let queues = f.state.queues.load(Ordering::SeqCst);
+    f.trouble(20, Trouble::Kill);
+    let (tx, rx) = mpsc::channel();
+    let ops = 200u64;
+    for i in 0..ops {
+        let data: Arc<[u8]> = pattern(i, 64 << 10).into();
+        let tx = tx.clone();
+        v.write_then(i * (64 << 10), data, move |r| {
+            let _ = tx.send(r);
+        });
+    }
+    for _ in 0..ops {
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("every write finishes")
+            .expect("every write succeeds");
+    }
+    for i in 0..ops {
+        let mut back = vec![0u8; 64 << 10];
+        v.read(i * (64 << 10), &mut back).expect("reads");
+        assert!(back == pattern(i, 64 << 10));
+    }
+    assert!(until(Duration::from_secs(2), || v.connections_up() == 4));
+    assert!(f.state.queues.load(Ordering::SeqCst) > queues);
+}
+
+#[test]
+fn a_connection_killed_by_this_side_is_made_again() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_secs(5));
+    assert!(v.kill_connection(0));
+    let data = pattern(9, 256 << 10);
+    v.write(0, &data).expect("writes on the other connection");
+    assert!(until(Duration::from_secs(2), || v.connections_up() == 2));
+    let mut back = vec![0u8; data.len()];
+    v.read(0, &mut back).expect("reads");
+    assert!(back == data);
+}
+
+#[test]
+fn a_command_without_an_answer_is_given_up_after_the_timeout_and_tried_again() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_millis(300));
+    f.trouble(1, Trouble::Stall);
+    let start = Instant::now();
+    let mut back = vec![0u8; 4096];
+    v.read(0, &mut back).expect("the second try answers");
+    assert!(start.elapsed() >= Duration::from_millis(300));
+}
+
+#[test]
+fn a_refusal_that_may_be_retried_is_retried_and_one_that_may_not_is_returned() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_secs(5));
+    f.trouble(1, Trouble::Refuse(0x0082));
+    let mut back = vec![0u8; 4096];
+    v.read(0, &mut back).expect("the retry succeeds");
+    f.trouble(1, Trouble::Refuse(0x0080 | (1 << 14)));
+    match v.read(0, &mut back) {
+        Err(PoolError::Refused(status)) => {
+            assert_eq!(status.code(), 0x80);
+            assert!(status.do_not_retry());
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn ranges_that_are_not_whole_blocks_inside_the_volume_are_refused_here() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_secs(5));
+    let mut b = vec![0u8; 100];
+    assert!(matches!(
+        v.read(0, &mut b),
+        Err(PoolError::Unaligned { len: 100, .. })
+    ));
+    assert!(matches!(
+        v.write(BLOCK + 1, &[0u8; 512]),
+        Err(PoolError::Unaligned { .. })
+    ));
+    assert!(matches!(
+        v.write_zeroes(v.size() - BLOCK, 2 * BLOCK),
+        Err(PoolError::OutOfRange { .. })
+    ));
+    assert!(matches!(
+        v.write(u64::MAX - 511, &[0u8; 512]),
+        Err(PoolError::OutOfRange { .. })
+    ));
+    assert_eq!(f.state.largest_seen.load(Ordering::SeqCst), 0);
+    v.read(0, &mut []).expect("nothing is read");
+}
+
+#[test]
+fn zeroes_are_written_with_the_command_or_as_data_when_the_target_lacks_it() {
+    for zeroes in [true, false] {
+        let f = fake(
+            Options {
+                zeroes,
+                ..Options::default()
+            },
+            1,
+        );
+        let v = connect(&f, 1, Duration::from_secs(5));
+        v.write(0, &pattern(5, 3 << 20)).expect("writes");
+        v.write_zeroes(BLOCK, (3 << 20) - 2 * BLOCK)
+            .expect("zeroes");
+        let mut back = vec![0u8; 3 << 20];
+        v.read(0, &mut back).expect("reads");
+        let first = pattern(5, 3 << 20);
+        assert!(back[..512] == first[..512]);
+        assert!(back[512..(3 << 20) - 512].iter().all(|&b| b == 0));
+        assert!(back[(3 << 20) - 512..] == first[(3 << 20) - 512..]);
+        assert_eq!(f.state.zeroes.load(Ordering::SeqCst) > 0, zeroes);
+    }
+}
+
+#[test]
+fn a_flush_goes_to_every_controller_that_took_writes_and_none_when_nothing_was_written() {
+    let f = fake(Options::default(), 2);
+    let v = connect(&f, 4, Duration::from_secs(5));
+    v.flush().expect("flushes");
+    assert_eq!(f.state.flushes.load(Ordering::SeqCst), 0);
+    v.write(0, &pattern(1, 8 << 20)).expect("writes");
+    v.flush().expect("flushes");
+    let flushes = f.state.flushes.load(Ordering::SeqCst);
+    assert!((1..=4).contains(&flushes));
+    v.flush().expect("flushes");
+    assert_eq!(f.state.flushes.load(Ordering::SeqCst), flushes);
+}
+
+#[test]
+fn a_flush_after_losing_a_controller_that_took_writes_says_so_once() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_secs(2));
+    v.write(0, &pattern(1, 4096)).expect("writes");
+    f.kill_admins();
+    assert!(until(Duration::from_secs(8), || f
+        .state
+        .admins
+        .load(Ordering::SeqCst)
+        == 2
+        && v.connections_up() == 2));
+    assert!(matches!(v.flush(), Err(PoolError::Unflushed)));
+    v.write(0, &pattern(1, 4096)).expect("writes again");
+    v.flush().expect("flushes");
+}
+
+#[test]
+fn when_no_connection_stays_up_waiting_commands_fail_after_the_timeout() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_millis(300));
+    f.set_down(true);
+    let start = Instant::now();
+    let mut back = vec![0u8; 4096];
+    match v.read(0, &mut back) {
+        Err(PoolError::Unavailable(_)) => {}
+        other => panic!("expected the target to be unavailable, got {other:?}"),
+    }
+    assert!(start.elapsed() < Duration::from_secs(5));
+    f.set_down(false);
+    assert!(until(Duration::from_secs(8), || v.connections_up() == 2));
+    v.read(0, &mut back).expect("reads once the target is back");
+}
+
+#[test]
+fn a_controller_whose_path_is_down_comes_up_on_the_next_path() {
+    let f = fake(Options::default(), 1);
+    let paths = vec![dead_path(), f.paths[0]];
+    let v = PoolVolume::connect(&config(paths, 2, Duration::from_secs(1))).expect("connects");
+    assert_eq!(f.state.admins.load(Ordering::SeqCst), 1);
+    assert!(until(Duration::from_secs(3), || v.connections_up() == 4));
+    assert_eq!(f.state.admins.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn connect_fails_when_no_path_answers_or_the_namespace_is_absent() {
+    let err = PoolVolume::connect(&config(vec![dead_path()], 1, Duration::from_secs(1)))
+        .expect_err("nothing answers");
+    assert!(matches!(err, PoolError::Unreachable { .. }));
+    let f = fake(Options::default(), 1);
+    let mut c = config(f.paths.clone(), 1, Duration::from_secs(1));
+    c.nguid = [0x07; 16];
+    assert!(matches!(
+        PoolVolume::connect(&c),
+        Err(PoolError::NoNamespace(n)) if n == [0x07; 16]
+    ));
+    c.connections = 0;
+    assert!(matches!(
+        PoolVolume::connect(&c),
+        Err(PoolError::Config(ConfigError::NoConnections))
+    ));
+}
+
+#[test]
+fn what_is_outstanding_when_the_last_clone_goes_ends_as_closed() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_secs(30));
+    f.trouble(1, Trouble::Stall);
+    let (tx, rx) = mpsc::channel();
+    v.read_then(0, 4096, move |r| {
+        let _ = tx.send(r);
+    });
+    let other = v.clone();
+    drop(v);
+    thread::sleep(Duration::from_millis(50));
+    assert!(rx.try_recv().is_err());
+    drop(other);
+    match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Err(PoolError::Closed)) => {}
+        other => panic!("expected closed, got {other:?}"),
+    }
+}
+
+#[test]
+fn many_threads_share_one_volume() {
+    let f = fake(Options::default(), 2);
+    let v = connect(&f, 2, Duration::from_secs(5));
+    thread::scope(|s| {
+        for t in 0..16u64 {
+            let v = v.clone();
+            s.spawn(move || {
+                for i in 0..20u64 {
+                    let at = (t << 20) + ((i % 4) << 18);
+                    let data = pattern(t * 100 + i, 64 << 10);
+                    v.write(at, &data).expect("writes");
+                    let mut back = vec![0u8; data.len()];
+                    v.read(at, &mut back).expect("reads");
+                    assert!(back == data);
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_callback_may_wait_for_the_volume() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_secs(5));
+    v.write(0, &pattern(4, 8192)).expect("writes");
+    let (tx, rx) = mpsc::channel();
+    let inner = v.clone();
+    v.read_then(0, 4096, move |first| {
+        let mut second = vec![0u8; 4096];
+        let again = inner.read(4096, &mut second).map(|()| second);
+        let _ = tx.send((first, again));
+    });
+    let (first, second) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the callback finishes");
+    let whole = pattern(4, 8192);
+    assert!(first.expect("reads") == whole[..4096]);
+    assert!(second.expect("reads inside the callback") == whole[4096..]);
+}

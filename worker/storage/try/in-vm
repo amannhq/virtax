@@ -1,0 +1,78 @@
+#!/bin/bash
+set -euo pipefail
+export PATH="$PATH:/usr/sbin:/sbin"
+
+tree=${1:?usage: in-vm DIRECTORY-FROM-HEADERS}
+tree=$(cd "$tree" && pwd)
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+root_url=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-minirootfs-3.24.4-x86_64.tar.gz
+root_sha256=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
+
+mkdir -p "$cache"
+if ! echo "$root_sha256  $cache/alpine.tar.gz" | sha256sum --check --status 2>/dev/null; then
+    curl -fsSL --retry 3 -o "$cache/alpine.tar.gz" "$root_url"
+    echo "$root_sha256  $cache/alpine.tar.gz" | sha256sum --check --quiet
+fi
+
+cd "$repository"
+export VIRTAX_KERNEL_HEADERS=$tree/linux
+built() {
+    cargo test --package virtax-storage "$@" --no-run --message-format=json |
+        grep -o '"executable":"[^"]*"' | cut -d'"' -f4 | grep -v '"' | tail -n 1
+}
+library=$(built --lib)
+server=$(built --test server)
+release=$(cat "$tree/linux/include/config/kernel.release")
+module=""
+for candidate in $(ls -t target/debug/build/virtax-host-module/*/out/module/virtax_host.ko); do
+    if [ "$(modinfo -F vermagic "$candidate" | cut -d' ' -f1)" = "$release" ]; then
+        module=$candidate
+        break
+    fi
+done
+test -n "$module" || { echo "no module was built for $release" >&2; exit 1; }
+
+initramfs=$(mktemp -d)
+trap 'rm -rf "$initramfs"' EXIT
+tar -xzf "$cache/alpine.tar.gz" -C "$initramfs"
+cp "$module" "$initramfs/virtax_host.ko"
+cp "$library" "$initramfs/library-test"
+cp "$server" "$initramfs/server-test"
+for binary in "$library" "$server"; do
+    for shared in $(ldd "$binary" | grep -o '/[^ ]*'); do
+        mkdir -p "$initramfs$(dirname "$shared")"
+        cp -L "$shared" "$initramfs$shared"
+    done
+done
+cat >"$initramfs/init" <<'INIT'
+#!/bin/sh
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mount -t tmpfs tmp /tmp
+echo "virtax-try: running $(uname -r)"
+insmod /virtax_host.ko && echo "virtax-try: loaded"
+cd /tmp
+/library-test --ignored --exact --nocapture --test-threads 1 \
+    vhost::tests::the_host_module_s_memory_is_served_and_what_the_server_writes_is_counted_as_written &&
+    echo "virtax-try: the vhost test passed"
+VIRTAX_LOG=info /server-test --ignored --exact --nocapture --test-threads 1 \
+    a_layer_of_memory_goes_from_the_module_to_the_pool_and_back_into_the_module &&
+    echo "virtax-try: the memory test passed"
+rmmod virtax_host && echo "virtax-try: unloaded"
+dmesg | grep -iE "virtax|bug|warn|oops|call trace" | tail -n 20
+poweroff -f
+INIT
+chmod 755 "$initramfs/init"
+(cd "$initramfs" && find . | cpio --quiet -o -H newc | gzip -1) >"$cache/server-initramfs.gz"
+
+as_root=""
+[ -w /dev/kvm ] || as_root=sudo
+$as_root qemu-system-x86_64 -enable-kvm -cpu host -smp "${VIRTAX_TRY_CPUS:-4}" -m "${VIRTAX_TRY_MEMORY:-3072}" -nographic -no-reboot \
+    -kernel "$tree/vmlinuz" -initrd "$cache/server-initramfs.gz" \
+    -append "console=ttyS0 rdinit=/init panic=-1 quiet" | tee "$cache/server-vm.log"
+grep -q "virtax-try: the vhost test passed" "$cache/server-vm.log"
+grep -q "virtax-try: the memory test passed" "$cache/server-vm.log"
+grep -q "virtax-try: unloaded" "$cache/server-vm.log"

@@ -1,0 +1,319 @@
+use std::collections::{BTreeMap, HashSet};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio_stream::wrappers::UnboundedReceiverStream;
+use tonic::{Request, Response, Status, Streaming};
+use virtax_host_module::MemoryLayerName;
+use virtax_machine::VolumeName;
+
+use crate::engine::{
+    AnyLayer, Asking, Cluster, LayerName, NoSuchLayer, NoSuchVolume, PoolFull, Segment, Told,
+    Volume,
+};
+use crate::orders::Orders;
+use crate::wire;
+
+struct Waiting {
+    ask: crate::asked::Ask,
+    answer: SyncSender<crate::answered::To>,
+}
+
+#[derive(Default)]
+struct Said {
+    frozen: BTreeMap<VolumeName, LayerName>,
+    pushed: BTreeMap<LayerName, u64>,
+    whole: HashSet<AnyLayer>,
+    here: HashSet<MemoryLayerName>,
+    failed: Vec<crate::TellFailed>,
+}
+
+impl Said {
+    fn remember(&mut self, told: &Told) {
+        match told {
+            Told::Frozen { volume, live } => {
+                self.frozen.insert(volume.clone(), live.clone());
+            }
+            Told::Pushed { layer, through } => {
+                let kept = self.pushed.entry(layer.clone()).or_insert(*through);
+                *kept = (*kept).max(*through);
+            }
+            Told::Whole(layer) => {
+                self.whole.insert(layer.clone());
+            }
+            Told::Here(layer) => {
+                self.here.insert(layer.clone());
+            }
+        }
+    }
+
+    fn all(&self) -> impl Iterator<Item = crate::Told> + '_ {
+        let frozen = self.frozen.iter().map(|(volume, live)| Told::Frozen {
+            volume: volume.clone(),
+            live: live.clone(),
+        });
+        let pushed = self.pushed.iter().map(|(layer, through)| Told::Pushed {
+            layer: layer.clone(),
+            through: *through,
+        });
+        let whole = self.whole.iter().cloned().map(Told::Whole);
+        let here = self.here.iter().cloned().map(Told::Here);
+        let failed = self.failed.iter().cloned().map(|failed| crate::Told {
+            told: Some(crate::told::Told::Failed(failed)),
+        });
+        frozen
+            .chain(pushed)
+            .chain(whole)
+            .chain(here)
+            .map(|told| wire::told(&told))
+            .chain(failed)
+    }
+}
+
+type Outgoing = Result<crate::TalkAnswer, Status>;
+
+struct Talk {
+    id: u64,
+    out: UnboundedSender<Outgoing>,
+}
+
+#[derive(Default)]
+struct State {
+    next_question: u64,
+    next_talk: u64,
+    waiting: BTreeMap<u64, Waiting>,
+    said: Said,
+    talk: Option<Talk>,
+    stopped: bool,
+}
+
+#[derive(Default)]
+pub struct Link {
+    state: Mutex<State>,
+}
+
+fn asked(question: u64, ask: crate::asked::Ask) -> crate::TalkAnswer {
+    crate::TalkAnswer {
+        said: Some(crate::talk_answer::Said::Asked(crate::Asked {
+            question,
+            ask: Some(ask),
+        })),
+    }
+}
+
+fn telling(told: crate::Told) -> crate::TalkAnswer {
+    crate::TalkAnswer {
+        said: Some(crate::talk_answer::Said::Told(told)),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the storage server is stopping")]
+pub struct Stopped;
+
+impl Link {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn open(&self, out: UnboundedSender<Outgoing>) -> u64 {
+        let mut state = self.state();
+        state.next_talk += 1;
+        let id = state.next_talk;
+        let repeated = state
+            .waiting
+            .iter()
+            .map(|(question, waiting)| asked(*question, waiting.ask.clone()))
+            .chain(state.said.all().map(telling));
+        for message in repeated {
+            if out.send(Ok(message)).is_err() {
+                break;
+            }
+        }
+        if state.talk.replace(Talk { id, out }).is_some() {
+            tracing::info!("the worker opened the link again; the earlier conversation is over");
+        }
+        id
+    }
+
+    fn close(&self, id: u64) {
+        let mut state = self.state();
+        if state.talk.as_ref().is_some_and(|talk| talk.id == id) {
+            state.talk = None;
+            tracing::info!("the worker closed the link");
+        }
+    }
+
+    fn answer(&self, answered: crate::Answered) {
+        let Some(to) = answered.to else {
+            tracing::warn!(question = answered.question, "an answer to nothing");
+            return;
+        };
+        let mut state = self.state();
+        let Some(waiting) = state.waiting.get(&answered.question) else {
+            tracing::warn!(
+                question = answered.question,
+                "an answer to a question that is not waiting"
+            );
+            return;
+        };
+        if wire::asked_kind(&waiting.ask) != wire::answered_kind(&to) {
+            tracing::warn!(
+                question = answered.question,
+                "an answer of the wrong kind; the question waits for another"
+            );
+            return;
+        }
+        if let Some(waiting) = state.waiting.remove(&answered.question) {
+            let _ = waiting.answer.send(to);
+        }
+    }
+
+    pub fn stop(&self) {
+        let mut state = self.state();
+        state.stopped = true;
+        state.waiting.clear();
+        state.talk = None;
+    }
+
+    fn ask(&self, ask: crate::asked::Ask) -> Result<crate::answered::To, Stopped> {
+        let (answer, answered) = sync_channel(1);
+        {
+            let mut state = self.state();
+            if state.stopped {
+                return Err(Stopped);
+            }
+            state.next_question += 1;
+            let question = state.next_question;
+            if let Some(talk) = &state.talk {
+                let _ = talk.out.send(Ok(asked(question, ask.clone())));
+            }
+            tracing::debug!(question, kind = ?wire::asked_kind(&ask), "asking the worker");
+            state.waiting.insert(question, Waiting { ask, answer });
+        }
+        answered.recv().map_err(|_| Stopped)
+    }
+
+    fn ask_until_read<T, E>(
+        &self,
+        ask: crate::asked::Ask,
+        read: impl Fn(crate::answered::To) -> Result<Result<T, E>, wire::Unreadable>,
+    ) -> Result<T, Asking<E>> {
+        loop {
+            let to = self
+                .ask(ask.clone())
+                .map_err(|Stopped| Asking::Unanswered(Stopped.to_string()))?;
+            match read(to) {
+                Ok(answer) => return answer.map_err(Asking::No),
+                Err(error) => tracing::warn!(%error, "asking again"),
+            }
+        }
+    }
+
+    pub fn tell(&self, told: Told) {
+        let mut state = self.state();
+        state.said.remember(&told);
+        if let Some(talk) = &state.talk {
+            let _ = talk.out.send(Ok(telling(wire::told(&told))));
+        }
+        tracing::debug!(?told, "told the worker");
+    }
+
+    pub fn failed(&self, order: crate::Ordered, why: String) {
+        tracing::warn!(?order, %why, "an order failed");
+        let failed = crate::TellFailed {
+            order: Some(order),
+            why,
+        };
+        let mut state = self.state();
+        state.said.failed.push(failed.clone());
+        if let Some(talk) = &state.talk {
+            let _ = talk.out.send(Ok(telling(crate::Told {
+                told: Some(crate::told::Told::Failed(failed)),
+            })));
+        }
+    }
+}
+
+impl Cluster for Link {
+    fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>> {
+        self.ask_until_read(
+            crate::asked::Ask::Volume(crate::AskVolume {
+                volume: volume.as_str().to_owned(),
+            }),
+            wire::volume_answer,
+        )
+    }
+
+    fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        self.ask_until_read(
+            crate::asked::Ask::Segment(crate::AskSegment {
+                layer: Some(wire::any_layer_out(&layer)),
+            }),
+            wire::segment_answer,
+        )
+    }
+
+    fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
+        self.ask_until_read(
+            crate::asked::Ask::Layer(crate::AskLayer {
+                layer: layer.as_str().to_owned(),
+            }),
+            wire::layer_answer,
+        )
+    }
+
+    fn tell(&self, told: Told) {
+        Link::tell(self, told);
+    }
+}
+
+pub struct LinkService {
+    pub link: Arc<Link>,
+    pub orders: Arc<Orders>,
+}
+
+#[tonic::async_trait]
+impl crate::storage_link_server::StorageLink for LinkService {
+    async fn talk(
+        &self,
+        request: Request<Streaming<crate::TalkRequest>>,
+    ) -> Result<Response<tonic::codegen::BoxStream<crate::TalkAnswer>>, Status> {
+        let mut from_worker = request.into_inner();
+        let (out, said) = unbounded_channel();
+        let id = self.link.open(out);
+        tracing::info!("the worker opened the link");
+        let link = self.link.clone();
+        let orders = self.orders.clone();
+        tokio::spawn(async move {
+            loop {
+                match from_worker.message().await {
+                    Ok(Some(message)) => match message.from_worker {
+                        Some(crate::talk_request::FromWorker::Answered(answered)) => {
+                            link.answer(answered);
+                        }
+                        Some(crate::talk_request::FromWorker::Ordered(ordered)) => {
+                            match wire::order(ordered.clone()) {
+                                Ok(order) => orders.order(order),
+                                Err(error) => link.failed(ordered, error.to_string()),
+                            }
+                        }
+                        None => tracing::warn!("the worker said nothing in a message"),
+                    },
+                    Ok(None) => break,
+                    Err(status) => {
+                        tracing::info!(%status, "the link broke");
+                        break;
+                    }
+                }
+            }
+            link.close(id);
+        });
+        Ok(Response::new(Box::pin(UnboundedReceiverStream::new(said))))
+    }
+}

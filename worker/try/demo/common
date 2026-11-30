@@ -1,0 +1,119 @@
+#!/bin/bash
+set -euo pipefail
+shopt -s lastpipe
+export PATH="$HOME/.cargo/bin:$PATH:/usr/sbin:/sbin"
+
+demo=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repository=$(cd "$demo/../../.." && pwd)
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
+tree=${VIRTAX_KERNEL_TREE:-$HOME/work/hostkernel}
+remote=/var/tmp/virtax-stand-in
+kept=/var/tmp/virtax-stand-in.record.json
+limit_seconds=2400
+over_the_limit=""
+given=()
+for argument in "$@"; do
+    case "$argument" in
+    --over-the-limit) over_the_limit=1 ;;
+    *) given+=("$argument") ;;
+    esac
+done
+set -- "${given[@]}"
+
+memory_mib=${VIRTAX_DEMO_MEMORY_MIB:-512}
+touch_mib=${VIRTAX_DEMO_TOUCH_MIB:-0}
+began=$(date +%s.%N)
+build_s=0
+copy_s=0
+host_preparation_s=0
+demonstration_s=0
+cleanup_s=0
+
+since() {
+    awk -v from="$1" -v to="$(date +%s.%N)" 'BEGIN { printf "%.1f", to - from }'
+}
+
+add() {
+    awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f", a + b }'
+}
+
+timings() {
+    local status=$?
+    if [ $status -eq 0 ]; then
+        echo "virtax-demo: timings of $(basename "$0"): build and module gate ${build_s} s; preparation $(add "$copy_s" "$host_preparation_s") s (copying to the hosts ${copy_s} s, on the hosts ${host_preparation_s} s: module, storage server, stand-in, base imported); demonstration ${demonstration_s} s; cleaning up ${cleanup_s} s; in all $(since "$began") s"
+    fi
+}
+
+trap timings EXIT
+
+build() {
+    local started
+    started=$(date +%s.%N)
+    "$repository/worker/vmm/try/guest" "$cache" >/dev/null
+    cd "$repository"
+    export VIRTAX_KERNEL_HEADERS=$tree/linux
+    cargo build --release --package virtax-vmm --package virtax-worker --package virtax-stand-in
+    release=$(cat "$tree/linux/include/config/kernel.release")
+    cargo build --package virtax-host-module
+    module=""
+    for built in $(ls -t target/debug/build/virtax-host-module/*/out/module/virtax_host.ko); do
+        if [ "$(modinfo -F vermagic "$built" | cut -d' ' -f1)" = "$release" ]; then
+            module=$built
+            break
+        fi
+    done
+    test -n "$module" || { echo "no host module was built for $release" >&2; exit 1; }
+    local passed
+    passed="$cache/module-passed-in-vm-$(sha256sum "$module" | cut -c1-16)"
+    if [ ! -e "$passed" ]; then
+        VIRTAX_TRY_FREEZE_MIB=${VIRTAX_TRY_FREEZE_MIB:-512} "$repository/worker/kernel/try/in-vm" "$tree" >"$cache/module-vm.out" 2>&1 ||
+            { tail -n 30 "$cache/module-vm.out" >&2; exit 1; }
+        touch "$passed"
+        echo "virtax-demo: this build of the host module passed in a virtual machine first"
+    fi
+    cd "$repository"
+    build_s=$(since "$started")
+}
+
+ship() {
+    local host=$1 started
+    started=$(date +%s.%N)
+    ssh "$host" "test \"\$(uname -r)\" = '$release' || { echo 'the host runs another kernel than $release' >&2; exit 1; }
+        if [ -e $remote ] || grep -q '^virtax_host ' /proc/modules; then echo 'a demonstration is running there or was not cleaned up' >&2; exit 1; fi
+        mkdir -p $remote/bin"
+    scp -q target/release/virtax-vmm target/release/virtax-worker target/release/virtax-stand-in \
+        "$module" "$cache/vmlinuz" "$host:$remote/bin/"
+    tar -C "$cache" -cSzf - root.ext4 | ssh "$host" "tar -C $remote/bin -xSzf -"
+    copy_s=$(add "$copy_s" "$(since "$started")")
+}
+
+on() {
+    local host=$1 steps=$2
+    shift 2
+    local bounded="timeout --signal=INT $limit_seconds"
+    [ -n "$over_the_limit" ] && bounded=""
+    {
+        echo "over_the_limit=$over_the_limit memory_mib=$memory_mib touch_mib=$touch_mib"
+        cat "$demo/on-host"
+        declare -f "$steps" ${helpers:-}
+        printf '%q ' "$steps" "$@"
+        echo
+    } | ssh "$host" "sudo flock -w 3600 /run/lock/virtax-host.lock $bounded bash -s" | while IFS= read -r line; do
+        case "$line" in
+        "virtax-demo-time: "*)
+            read -r _ preparation demonstration cleanup <<<"$line"
+            host_preparation_s=$(add "$host_preparation_s" "${preparation#*=}")
+            demonstration_s=$(add "$demonstration_s" "${demonstration#*=}")
+            cleanup_s=$(add "$cleanup_s" "${cleanup#*=}")
+            ;;
+        *) echo "$line" ;;
+        esac
+    done
+}
+
+carry_record() {
+    local from=$1 to=$2
+    ssh "$from" "sudo cat $kept && sudo rm -f $kept" >"$cache/record.json"
+    ssh "$to" "mkdir -p $remote && cat >$remote/record.json" <"$cache/record.json"
+    rm -f "$cache/record.json"
+}

@@ -58,7 +58,7 @@ async fn brings_a_machine_up_and_follows_its_console() {
         .into_inner();
     vmm.take(TakeRequest {
         machine: Some(machine::Machine {
-            name: "virtax-ssh".into(),
+            id: "virtax-ssh".into(),
             cpus,
             memory,
             most: Some(machine::Most { cpus, memory }),
@@ -90,6 +90,7 @@ async fn brings_a_machine_up_and_follows_its_console() {
                 block: "root".into(),
                 file: wanted("VIRTAX_TRY_ROOT"),
             }],
+            state: None,
         }),
     })
     .await

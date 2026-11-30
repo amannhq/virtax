@@ -1,0 +1,71 @@
+#!/bin/bash
+. "$(dirname "$0")/common"
+helpers="origin destination"
+here=${1:-worker-1}
+there=${2:-worker-0}
+
+origin() {
+    local node=$1
+    worker_up "$node"
+    base_image
+    si "$node" import base "$base"
+    prepared
+    si "$node" volume m1.root --size-mib "$root_mib" --over base
+    si "$node" create m1 --disk root=m1.root --address 192.168.79.2 --memory-mib "$memory_mib"
+    with_tmpfs "$node" m1
+    si "$node" run m1 'echo "in memory at the point" >/dev/shm/mark; echo "on the disk at the point" >/disk-mark; sync; cat /proc/uptime'
+    si "$node" capture m1 p1
+    si "$node" ready p1
+    si "$node" drop
+    si "$node" module
+    worker_down "$node"
+    forget_local "$node"
+}
+
+destination() {
+    local node=$1
+    preparing
+    worker_up "$node"
+    prepared
+    si "$node" carry-on p1 m2
+    si "$node" run m2 'cat /dev/shm/mark /disk-mark; cat /proc/uptime'
+    say "the disk's blocks come as they are read: a first read of the data file brings its chunks, a second finds them here"
+    read_data "$node" m2
+    read_data "$node" m2
+    si "$node" memory m2
+    si "$node" drop
+    served "$node" 'is warm|chunks |brought'
+    si "$node" module
+    worker_down "$node"
+}
+
+on_one_host() {
+    module_up
+    origin "$1"
+    say "a second worker on the same host, with an empty local disk and a host id of its own"
+    destination "$2"
+    module_down
+}
+
+on_the_origin() {
+    keep_record=1
+    module_up
+    origin "$1"
+    module_down
+}
+
+on_the_destination() {
+    module_up
+    destination "$1"
+    module_down
+}
+
+build
+ship "$here"
+on "$here" on_one_host "$here" "${here}b"
+echo "virtax-demo: passed with a second identity on $here; now from $here to $there"
+ship "$here"
+on "$here" on_the_origin "$here"
+ship "$there"
+carry_record "$here" "$there"
+on "$there" on_the_destination "$there"

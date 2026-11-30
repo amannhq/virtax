@@ -1,0 +1,283 @@
+use anyhow::Context;
+use kvm_bindings::{
+    CpuId, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
+    KVM_MAX_CPUID_ENTRIES, Msrs, kvm_clock_data, kvm_cpuid_entry2, kvm_irqchip, kvm_msr_entry,
+    kvm_xsave,
+};
+use kvm_ioctls::{Cap, Kvm, VcpuFd, VmFd};
+use zerocopy::{FromBytes, Immutable, IntoBytes};
+
+use super::cpu;
+use crate::proto::saved;
+
+const CHUNK: usize = 128;
+const TSC: u32 = 0x10;
+const TSC_DEADLINE: u32 = 0x6e0;
+const CHIPS: [u32; 3] = [
+    KVM_IRQCHIP_PIC_MASTER,
+    KVM_IRQCHIP_PIC_SLAVE,
+    KVM_IRQCHIP_IOAPIC,
+];
+
+fn bytes<T: IntoBytes + Immutable>(value: &T) -> Vec<u8> {
+    value.as_bytes().to_vec()
+}
+
+fn read<T: FromBytes>(bytes: &[u8], what: &str) -> anyhow::Result<T> {
+    T::read_from_bytes(bytes).map_err(|_| {
+        anyhow::anyhow!(
+            "the saved {what} has {} bytes where this vmm keeps {}",
+            bytes.len(),
+            size_of::<T>()
+        )
+    })
+}
+
+pub struct Host {
+    msrs: Vec<u32>,
+    cpuid: CpuId,
+}
+
+impl Host {
+    pub fn new(kvm: &Kvm) -> anyhow::Result<Self> {
+        let msrs = kvm
+            .get_msr_index_list()
+            .context("cannot list the processor's MSRs")?
+            .as_slice()
+            .to_vec();
+        let cpuid = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)?;
+        let xsave = kvm.check_extension_int(Cap::Xsave2);
+        anyhow::ensure!(
+            usize::try_from(xsave).unwrap_or(0) <= size_of::<kvm_xsave>(),
+            "the processor's XSAVE area of {xsave} bytes is larger than this vmm keeps"
+        );
+        Ok(Self { msrs, cpuid })
+    }
+}
+
+fn read_msrs(vcpu: &VcpuFd, indices: &[u32]) -> anyhow::Result<Vec<kvm_msr_entry>> {
+    let mut read = Vec::with_capacity(indices.len());
+    let mut rest = indices;
+    while !rest.is_empty() {
+        let chunk = &rest[..rest.len().min(CHUNK)];
+        let entries: Vec<_> = chunk
+            .iter()
+            .map(|&index| kvm_msr_entry {
+                index,
+                ..Default::default()
+            })
+            .collect();
+        let mut msrs =
+            Msrs::from_entries(&entries).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let count = vcpu.get_msrs(&mut msrs)?.min(chunk.len());
+        read.extend_from_slice(&msrs.as_slice()[..count]);
+        rest = &rest[count..];
+        if count < chunk.len() {
+            rest = &rest[1..];
+        }
+    }
+    Ok(read)
+}
+
+pub fn save_processor(vcpu: &VcpuFd, host: &Host) -> anyhow::Result<saved::Processor> {
+    let mp_state = vcpu.get_mp_state()?;
+    let regs = vcpu.get_regs()?;
+    let sregs = vcpu.get_sregs()?;
+    let xsave = vcpu.get_xsave()?;
+    let xcrs = vcpu.get_xcrs()?;
+    let debug_regs = vcpu.get_debug_regs()?;
+    let lapic = vcpu.get_lapic()?;
+    let tsc_khz = vcpu.get_tsc_khz().unwrap_or(0);
+    let cpuid = vcpu.get_cpuid2(KVM_MAX_CPUID_ENTRIES)?;
+    let msrs = read_msrs(vcpu, &host.msrs)?;
+    let events = vcpu.get_vcpu_events()?;
+    Ok(saved::Processor {
+        cpuid: cpuid.as_slice().iter().map(bytes).collect(),
+        mp_state: bytes(&mp_state),
+        regs: bytes(&regs),
+        sregs: bytes(&sregs),
+        xsave: bytes(&xsave),
+        xcrs: bytes(&xcrs),
+        debug_regs: bytes(&debug_regs),
+        lapic: bytes(&lapic),
+        msrs: msrs
+            .iter()
+            .map(|entry| saved::Msr {
+                index: entry.index,
+                data: entry.data,
+            })
+            .collect(),
+        events: bytes(&events),
+        tsc_khz,
+    })
+}
+
+fn supported(host: &CpuId, function: u32, index: u32) -> Option<&kvm_cpuid_entry2> {
+    host.as_slice()
+        .iter()
+        .find(|entry| entry.function == function && entry.index == index)
+}
+
+fn check_features(saved: &[kvm_cpuid_entry2], host: &CpuId) -> anyhow::Result<()> {
+    let mut missing = Vec::new();
+    for entry in saved {
+        for (register, mask) in cpu::FEATURES
+            .iter()
+            .filter(|feature| feature.function == entry.function && feature.index == entry.index)
+            .flat_map(|feature| feature.registers.iter())
+        {
+            let wanted = register.of(entry) & mask;
+            let offered =
+                supported(host, entry.function, entry.index).map_or(0, |host| register.of(host));
+            let lacking = wanted & !offered;
+            if lacking != 0 {
+                missing.push(format!(
+                    "leaf {:#x}.{} {register:?} {lacking:#x}",
+                    entry.function, entry.index
+                ));
+            }
+        }
+    }
+    anyhow::ensure!(
+        missing.is_empty(),
+        "this host's processor lacks features the machine uses: {}",
+        missing.join(", ")
+    );
+    Ok(())
+}
+
+pub fn restore_processor(
+    vcpu: &VcpuFd,
+    saved: &saved::Processor,
+    host: &Host,
+) -> anyhow::Result<()> {
+    let entries = saved
+        .cpuid
+        .iter()
+        .map(|entry| read::<kvm_cpuid_entry2>(entry, "CPUID entry"))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    check_features(&entries, &host.cpuid)?;
+    let cpuid = CpuId::from_entries(&entries).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    vcpu.set_cpuid2(&cpuid)
+        .context("this host does not take the machine's CPUID")?;
+    if saved.tsc_khz != 0 && vcpu.get_tsc_khz().ok() != Some(saved.tsc_khz) {
+        vcpu.set_tsc_khz(saved.tsc_khz).with_context(|| {
+            format!(
+                "this host cannot run the machine's clock at {} kHz",
+                saved.tsc_khz
+            )
+        })?;
+    }
+    vcpu.set_mp_state(read(&saved.mp_state, "processor state")?)?;
+    vcpu.set_regs(&read(&saved.regs, "registers")?)?;
+    vcpu.set_sregs(&read(&saved.sregs, "special registers")?)?;
+    let xsave: kvm_xsave = read(&saved.xsave, "XSAVE area")?;
+    // SAFETY: the area is a whole kvm_xsave, the size KVM_SET_XSAVE reads.
+    unsafe { vcpu.set_xsave(&xsave) }
+        .context("this host does not take the machine's XSAVE area")?;
+    vcpu.set_xcrs(&read(&saved.xcrs, "extended control registers")?)?;
+    vcpu.set_debug_regs(&read(&saved.debug_regs, "debug registers")?)?;
+    vcpu.set_lapic(&read(&saved.lapic, "local APIC")?)?;
+    let mut msrs: Vec<_> = saved
+        .msrs
+        .iter()
+        .map(|msr| kvm_msr_entry {
+            index: msr.index,
+            data: msr.data,
+            ..Default::default()
+        })
+        .collect();
+    msrs.sort_by_key(|entry| match entry.index {
+        TSC => 0,
+        TSC_DEADLINE => 2,
+        _ => 1,
+    });
+    for chunk in msrs.chunks(CHUNK) {
+        let wrapped = Msrs::from_entries(chunk).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let written = vcpu.set_msrs(&wrapped)?;
+        if let Some(refused) = chunk.get(written) {
+            anyhow::bail!(
+                "this host does not take the machine's MSR {:#x}",
+                refused.index
+            );
+        }
+    }
+    vcpu.set_vcpu_events(&read(&saved.events, "pending events")?)?;
+    Ok(())
+}
+
+pub fn save_chips(vm: &VmFd) -> anyhow::Result<saved::Chips> {
+    let clock = vm.get_clock()?;
+    let irqchips = CHIPS
+        .iter()
+        .map(|&chip_id| {
+            let mut chip = kvm_irqchip {
+                chip_id,
+                ..Default::default()
+            };
+            vm.get_irqchip(&mut chip)?;
+            Ok(bytes(&chip))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    Ok(saved::Chips {
+        clock: bytes(&clock),
+        irqchips,
+    })
+}
+
+pub fn restore_chips(vm: &VmFd, saved: &saved::Chips) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        saved.irqchips.len() == CHIPS.len(),
+        "the state has {} interrupt controllers where a machine has {}",
+        saved.irqchips.len(),
+        CHIPS.len()
+    );
+    for (chip, &chip_id) in saved.irqchips.iter().zip(&CHIPS) {
+        let chip: kvm_irqchip = read(chip, "interrupt controller")?;
+        anyhow::ensure!(
+            chip.chip_id == chip_id,
+            "the state's interrupt controllers are out of order"
+        );
+        vm.set_irqchip(&chip)?;
+    }
+    let mut clock: kvm_clock_data = read(&saved.clock, "clock")?;
+    clock.flags = 0;
+    vm.set_clock(&clock)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(function: u32, ecx: u32, edx: u32) -> kvm_cpuid_entry2 {
+        kvm_cpuid_entry2 {
+            function,
+            ecx,
+            edx,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_feature_the_host_lacks_keeps_the_machine_from_carrying_on() {
+        let host = CpuId::from_entries(&[entry(1, 0b0110, 0)]).expect("a CPUID fits");
+        assert!(check_features(&[entry(1, 0b0010, 0)], &host).is_ok());
+        let refused =
+            check_features(&[entry(1, 0b1010, 0)], &host).expect_err("the host lacks bit 3");
+        assert!(refused.to_string().contains("0x8"), "{refused}");
+    }
+
+    #[test]
+    fn what_the_vmm_or_the_guest_sets_itself_is_not_asked_of_the_host() {
+        let host = CpuId::from_entries(&[entry(1, 0, 0)]).expect("a CPUID fits");
+        let ours = (1 << 31) | (1 << 24) | (1 << 27);
+        assert!(check_features(&[entry(1, ours, (1 << 28) | (1 << 9))], &host).is_ok());
+    }
+
+    #[test]
+    fn a_saved_structure_of_the_wrong_size_is_refused() {
+        let wrong = read::<kvm_clock_data>(&[0; 12], "clock").expect_err("12 bytes are no clock");
+        assert!(wrong.to_string().contains("48"), "{wrong}");
+    }
+}

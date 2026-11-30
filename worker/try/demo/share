@@ -1,0 +1,36 @@
+#!/bin/bash
+. "$(dirname "$0")/common"
+host=${1:-worker-1}
+
+share() {
+    local node=$1
+    module_up
+    worker_up "$node"
+    base_image
+    si "$node" import base "$base"
+    prepared
+    si "$node" volume m1.root --size-mib "$root_mib" --over base
+    si "$node" volume m2.root --size-mib "$root_mib" --over base
+    si "$node" create m1 --disk root=m1.root --address 192.168.79.2 --memory-mib "$memory_mib"
+    served "$node" 'is warm'
+    say "the second machine over the same base"
+    si "$node" create m2 --disk root=m2.root --address 192.168.79.2 --memory-mib "$memory_mib"
+    served "$node" 'is warm|chunks '
+    say "m1 reads the base's data file first, fetching its chunks from the pool; m2 reads the same file after it"
+    read_data "$node" m1
+    read_data "$node" m2
+    read_data "$node" m1
+    si "$node" run m2 'sha256sum /bin/busybox'
+    si "$node" run m1 'sha256sum /bin/busybox'
+    si "$node" show
+    si "$node" remove m2
+    si "$node" remove m1
+    say "what each volume fetched from the pool and found here, from the storage server's counters"
+    served "$node" 'chunks '
+    worker_down "$node"
+    module_down
+}
+
+build
+ship "$host"
+on "$host" share "$host"

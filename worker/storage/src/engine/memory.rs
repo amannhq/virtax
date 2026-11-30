@@ -1,0 +1,485 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread;
+use std::time::Instant;
+
+use virtax_host_module::Pages;
+
+use super::cluster::{AnyLayer, MemoryLayerName, PoolName, Segment, Told};
+use super::engine::Engine;
+use super::format::{
+    BLOCK, BLOCK_U64, MemoryIndex, PIECE, Saving, SavingPlace, SegmentKind, data_crc, tag,
+};
+use super::place::{PoolPlace, Stream, flush_all};
+use super::store::escaped;
+use super::{EngineError, PageSink, PageSource};
+
+const IN_FLIGHT: usize = 16;
+const BRING_IN_FLIGHT: u64 = 1024;
+const BRING_WRITERS: usize = 4;
+
+struct Gathering {
+    data: Vec<u8>,
+    missing: usize,
+    failed: bool,
+}
+const FLUSH_EVERY: u64 = 64 << 20;
+const MAX_INDEX: u64 = 1 << 30;
+
+struct Runs {
+    pages: Vec<Pages>,
+    starts: Vec<u64>,
+    total: u64,
+}
+
+impl Runs {
+    fn new(pages: Vec<Pages>) -> Self {
+        let mut starts = Vec::with_capacity(pages.len());
+        let mut total = 0;
+        for run in &pages {
+            starts.push(total);
+            total += run.size.0;
+        }
+        Self {
+            pages,
+            starts,
+            total,
+        }
+    }
+
+    fn parts(&self, from: u64, len: u64) -> Vec<(u64, usize, usize)> {
+        let mut parts = Vec::new();
+        let end = from + len;
+        let first = self
+            .starts
+            .partition_point(|start| *start <= from)
+            .saturating_sub(1);
+        for index in first..self.pages.len() {
+            let start = self.starts[index];
+            if start >= end {
+                break;
+            }
+            let run_end = start + self.pages[index].size.0;
+            let lo = from.max(start);
+            let hi = end.min(run_end);
+            if lo < hi {
+                parts.push((
+                    self.pages[index].from.0 + (lo - start),
+                    (lo - from) as usize,
+                    (hi - lo) as usize,
+                ));
+            }
+        }
+        parts
+    }
+
+    fn piece_len(&self, piece: u64) -> u64 {
+        PIECE.min(self.total - piece * PIECE)
+    }
+}
+
+fn check_pages(layer: &MemoryLayerName, pages: &[Pages]) -> Result<(), EngineError> {
+    let mut sorted: Vec<&Pages> = pages.iter().collect();
+    sorted.sort_by_key(|run| run.from.0);
+    let mut end = 0;
+    for run in sorted {
+        if !run.from.0.is_multiple_of(BLOCK_U64)
+            || !run.size.0.is_multiple_of(BLOCK_U64)
+            || run.size.0 == 0
+            || run.from.0 < end
+        {
+            return Err(EngineError::Invalid(format!(
+                "layer of memory {layer} gives pages that are not whole, apart and in place: {} bytes at {}",
+                run.size.0, run.from.0
+            )));
+        }
+        end = run.from.0 + run.size.0;
+    }
+    Ok(())
+}
+
+impl Engine {
+    fn saving_path(&self, layer: &MemoryLayerName) -> std::path::PathBuf {
+        self.shared.memory_root.join(escaped(layer.as_str()))
+    }
+
+    fn saving(&self, layer: &MemoryLayerName, sum: u32) -> Option<(u64, BTreeMap<u32, PoolPlace>)> {
+        let record = fs::read(self.saving_path(layer)).ok()?;
+        let saving = Saving::decode(&record).ok()?;
+        if saving.tag != tag(layer.as_str()) || saving.pages != sum {
+            return None;
+        }
+        let mut places = BTreeMap::new();
+        for (ordinal, place) in saving.places.iter().enumerate() {
+            let segment = Segment {
+                on: PoolName::from(place.pool.as_str()),
+                at: place.at,
+                usage: super::cluster::Use::Free,
+            };
+            places.insert(
+                u32::try_from(ordinal).ok()?,
+                self.shared.pools.place(&segment).ok()?,
+            );
+        }
+        Some((saving.done, places))
+    }
+
+    fn save_saving(
+        &self,
+        layer: &MemoryLayerName,
+        sum: u32,
+        done: u64,
+        places: &BTreeMap<u32, PoolPlace>,
+    ) -> Result<(), EngineError> {
+        let record = Saving {
+            tag: tag(layer.as_str()),
+            pages: sum,
+            done,
+            places: places
+                .values()
+                .map(|place| SavingPlace {
+                    pool: place.name.to_string(),
+                    at: place.at,
+                })
+                .collect(),
+        };
+        let path = self.saving_path(layer);
+        let temporary = path.with_extension("new");
+        fs::write(&temporary, record.encode())
+            .and_then(|()| fs::rename(&temporary, &path))
+            .map_err(|source| EngineError::Io {
+                what: format!("recording how far layer of memory {layer} is saved"),
+                source,
+            })
+    }
+
+    pub fn save_memory(
+        &self,
+        layer: &MemoryLayerName,
+        source: &dyn PageSource,
+    ) -> Result<(), EngineError> {
+        let mut tries = 0;
+        loop {
+            match self.save_memory_once(layer, source) {
+                Err(EngineError::Pool(failure)) if tries < 3 => {
+                    tracing::warn!(%layer, %failure, "saving a layer of memory failed; carrying on from what is safe");
+                    tries += 1;
+                }
+                saved => return saved,
+            }
+        }
+    }
+
+    fn save_memory_once(
+        &self,
+        layer: &MemoryLayerName,
+        source: &dyn PageSource,
+    ) -> Result<(), EngineError> {
+        let started = Instant::now();
+        let pages = source.pages();
+        check_pages(layer, &pages)?;
+        let sum = Saving::pages_sum(&pages);
+        let runs = Runs::new(pages);
+        let data_at = MemoryIndex::data_at(&runs.pages);
+        let layout = Stream {
+            segment: self.shared.segment,
+        };
+        let any = AnyLayer::Memory(layer.clone());
+        let (mut done, mut places) = self.saving(layer, sum).unwrap_or_default();
+        done = done.min(runs.total) / PIECE * PIECE;
+        for ordinal in 0..layout.segments_for(data_at + runs.total) {
+            if let std::collections::btree_map::Entry::Vacant(vacant) = places.entry(ordinal) {
+                let segment = self.shared.cluster.segment(any.clone())?;
+                vacant.insert(self.shared.pools.take(
+                    segment,
+                    SegmentKind::Memory,
+                    ordinal,
+                    &any,
+                )?);
+                self.save_saving(layer, sum, done, &places)?;
+            }
+        }
+        let pieces = runs.total.div_ceil(PIECE);
+        let mut crcs = vec![0u32; pieces as usize];
+        let resumed = done / PIECE;
+        let mut buffer = vec![0; PIECE as usize];
+        for piece in 0..resumed {
+            let len = runs.piece_len(piece) as usize;
+            layout.read(&places, data_at + piece * PIECE, &mut buffer[..len])?;
+            crcs[piece as usize] = data_crc(&buffer[..len]);
+        }
+        let (sender, receiver) = mpsc::channel();
+        let mut in_flight = 0usize;
+        let mut since_flush = 0u64;
+        let mut mark = self.shared.pools.mark();
+        for piece in resumed..pieces {
+            let len = runs.piece_len(piece);
+            let mut data = vec![0; len as usize];
+            for (from, offset, part) in runs.parts(piece * PIECE, len) {
+                source
+                    .read(from, &mut data[offset..offset + part])
+                    .map_err(|source| EngineError::Io {
+                        what: format!("reading {part} bytes at {from} of layer of memory {layer}"),
+                        source,
+                    })?;
+            }
+            crcs[piece as usize] = data_crc(&data);
+            let mut offset = 0usize;
+            for (ordinal, within, span) in layout.spans(data_at + piece * PIECE, len) {
+                let place = places.get(&ordinal).ok_or_else(|| {
+                    EngineError::Invalid(format!("no segment {ordinal} for {any}"))
+                })?;
+                let sender = sender.clone();
+                place.pool.write_then(
+                    place.at + within,
+                    Arc::from(&data[offset..offset + span as usize]),
+                    Box::new(move |written| {
+                        let _ = sender.send(written);
+                    }),
+                );
+                offset += span as usize;
+                in_flight += 1;
+            }
+            while in_flight >= IN_FLIGHT {
+                receiver.recv().map_err(|_| EngineError::Stopped)??;
+                in_flight -= 1;
+            }
+            since_flush += len;
+            if since_flush >= FLUSH_EVERY {
+                while in_flight > 0 {
+                    receiver.recv().map_err(|_| EngineError::Stopped)??;
+                    in_flight -= 1;
+                }
+                flush_all(&places.values().collect::<Vec<_>>(), mark)?;
+                mark = self.shared.pools.mark();
+                since_flush = 0;
+                self.save_saving(layer, sum, (piece + 1) * PIECE, &places)?;
+            }
+            if self.shared.is_stopped() {
+                return Err(EngineError::Stopped);
+            }
+        }
+        while in_flight > 0 {
+            receiver.recv().map_err(|_| EngineError::Stopped)??;
+            in_flight -= 1;
+        }
+        flush_all(&places.values().collect::<Vec<_>>(), mark)?;
+        let mark = self.shared.pools.mark();
+        let index = MemoryIndex {
+            tag: tag(layer.as_str()),
+            pages: runs.pages.clone(),
+            crcs,
+        };
+        layout.write(&places, 0, &index.encode())?;
+        flush_all(&places.values().collect::<Vec<_>>(), mark)?;
+        if let Err(error) = fs::remove_file(self.saving_path(layer)) {
+            tracing::warn!(%layer, %error, "the record of a saved layer of memory was not removed");
+        }
+        tracing::info!(
+            %layer,
+            bytes = runs.total,
+            runs = runs.pages.len(),
+            resumed_at = resumed * PIECE,
+            took = ?started.elapsed(),
+            "a layer of memory is whole in the pool"
+        );
+        self.shared.tell(Told::Whole(any));
+        Ok(())
+    }
+
+    pub fn bring_memory(
+        &self,
+        layer: &MemoryLayerName,
+        sink: &dyn PageSink,
+    ) -> Result<(), EngineError> {
+        let started = Instant::now();
+        let segments = self.shared.cluster.layer(layer)?;
+        let any = AnyLayer::Memory(layer.clone());
+        let found = self.shared.pools.find(&any, &segments)?;
+        let places = found.memory;
+        let layout = Stream {
+            segment: self.shared.segment,
+        };
+        let not_whole = || EngineError::NotWhole(any.clone());
+        if !places.contains_key(&0) {
+            return Err(not_whole());
+        }
+        let mut head = vec![0; BLOCK];
+        layout.read(&places, 0, &mut head)?;
+        let header = MemoryIndex::decode_header(&head).map_err(|_| not_whole())?;
+        if header.tag != tag(layer.as_str()) {
+            return Err(not_whole());
+        }
+        if header.index_bytes() + BLOCK_U64 > header.data_at || header.data_at > MAX_INDEX {
+            return Err(not_whole());
+        }
+        let mut body = vec![0; (header.data_at - BLOCK_U64) as usize];
+        layout
+            .read(&places, BLOCK_U64, &mut body)
+            .map_err(|_| not_whole())?;
+        let index = MemoryIndex::decode(&header, &body).map_err(|_| not_whole())?;
+        let runs = Runs::new(index.pages);
+        let pieces = runs.total.div_ceil(PIECE);
+        let last = layout
+            .spans(header.data_at, runs.total)
+            .last()
+            .map(|span| span.0);
+        if let Some(last) = last
+            && (0..=last).any(|ordinal| !places.contains_key(&ordinal))
+        {
+            return Err(not_whole());
+        }
+        let crcs = &index.crcs;
+        let runs = &runs;
+        let places = &places;
+        let any = &any;
+        let (arrived, pending) = mpsc::channel::<(u64, Result<Vec<u8>, EngineError>)>();
+        let pending = Mutex::new(pending);
+        let (done, finished) = mpsc::channel::<Result<Vec<u8>, EngineError>>();
+        let failure = thread::scope(|scope| {
+            for _ in 0..BRING_WRITERS {
+                let done = done.clone();
+                let pending = &pending;
+                scope.spawn(move || {
+                    loop {
+                        let next = pending
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .recv();
+                        let Ok((piece, outcome)) = next else {
+                            return;
+                        };
+                        let written = outcome.and_then(|data| {
+                            if data_crc(&data) != crcs[piece as usize] {
+                                return Err(EngineError::Corrupt(
+                                    any.clone(),
+                                    format!("its piece {piece} does not match its checksum"),
+                                ));
+                            }
+                            for (from, offset, part) in runs.parts(piece * PIECE, data.len() as u64)
+                            {
+                                sink.write(from, &data[offset..offset + part]).map_err(
+                                    |source| EngineError::Io {
+                                        what: format!("handing in {part} bytes at {from} of {any}"),
+                                        source,
+                                    },
+                                )?;
+                            }
+                            Ok(data)
+                        });
+                        if done.send(written).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            drop(done);
+            let mut issued = 0u64;
+            let mut landed = 0u64;
+            let mut failure = None;
+            loop {
+                while failure.is_none() && issued < pieces && issued - landed < BRING_IN_FLIGHT {
+                    let piece = issued;
+                    let len = runs.piece_len(piece);
+                    let spans = layout.spans(header.data_at + piece * PIECE, len);
+                    if let [(ordinal, within, span)] = spans[..]
+                        && let Some(place) = places.get(&ordinal)
+                    {
+                        let arrived = arrived.clone();
+                        place.pool.read_then(
+                            place.at + within,
+                            span as usize,
+                            Box::new(move |read| {
+                                let _ = arrived.send((piece, read.map_err(EngineError::from)));
+                            }),
+                        );
+                        issued += 1;
+                        continue;
+                    }
+                    let gathering = Arc::new(Mutex::new(Gathering {
+                        data: vec![0u8; len as usize],
+                        missing: spans.len(),
+                        failed: false,
+                    }));
+                    let mut offset = 0usize;
+                    for (ordinal, within, span) in spans {
+                        let place = places.get(&ordinal).cloned();
+                        let arrived = arrived.clone();
+                        let gathering = Arc::clone(&gathering);
+                        let at = offset;
+                        let Some(place) = place else {
+                            let mut held = gathering.lock().unwrap_or_else(PoisonError::into_inner);
+                            if !held.failed {
+                                held.failed = true;
+                                drop(held);
+                                let _ =
+                                    arrived.send((piece, Err(EngineError::NotWhole(any.clone()))));
+                            }
+                            continue;
+                        };
+                        place.pool.read_then(
+                            place.at + within,
+                            span as usize,
+                            Box::new(move |read| {
+                                let mut held =
+                                    gathering.lock().unwrap_or_else(PoisonError::into_inner);
+                                if held.failed {
+                                    return;
+                                }
+                                let outcome = match read {
+                                    Ok(data) => {
+                                        held.data[at..at + data.len()].copy_from_slice(&data);
+                                        held.missing -= 1;
+                                        if held.missing > 0 {
+                                            return;
+                                        }
+                                        Ok(std::mem::take(&mut held.data))
+                                    }
+                                    Err(failure) => {
+                                        held.failed = true;
+                                        Err(failure.into())
+                                    }
+                                };
+                                drop(held);
+                                let _ = arrived.send((piece, outcome));
+                            }),
+                        );
+                        offset += span as usize;
+                    }
+                    issued += 1;
+                }
+                if landed == issued {
+                    break;
+                }
+                match finished.recv() {
+                    Ok(Ok(data)) => {
+                        // The pool client allocated this buffer on this thread; glibc frees it
+                        // fastest here, and freeing on the writers held a bring to 2 GB/s.
+                        drop(data);
+                        landed += 1;
+                    }
+                    Ok(Err(error)) => {
+                        landed += 1;
+                        failure.get_or_insert(error);
+                    }
+                    Err(_) => {
+                        failure.get_or_insert(EngineError::Stopped);
+                        break;
+                    }
+                }
+            }
+            drop(arrived);
+            failure
+        });
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
+        sink.finish().map_err(|source| EngineError::Io {
+            what: format!("finishing layer of memory {layer}"),
+            source,
+        })?;
+        tracing::info!(%layer, bytes = runs.total, took = ?started.elapsed(), "a layer of memory was brought from the pool");
+        Ok(())
+    }
+}

@@ -41,7 +41,7 @@ macro_rules! name {
     )*};
 }
 
-name!(MachineName, BlockName, NetName, MachineAddress, VolumeName);
+name!(MachineId, BlockName, NetName, MachineAddress, VolumeName);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Bytes(pub u64);
@@ -123,7 +123,7 @@ pub struct Most {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Machine {
-    pub name: MachineName,
+    pub id: MachineId,
     pub cpus: u32,
     pub memory: Bytes,
     pub most: Most,
@@ -147,15 +147,21 @@ pub struct NoBootBlock {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("a machine has this name already")]
-pub struct NameTaken {
-    pub machine: MachineName,
+#[error("no such machine")]
+pub struct NoSuchMachine {
+    pub machine: MachineId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("no such machine")]
-pub struct NoSuchMachine {
-    pub machine: MachineName,
+#[error("the machine cannot be built on this worker")]
+pub struct CannotStart {
+    pub why: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the machine's state cannot be taken now")]
+pub struct CannotSave {
+    pub why: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -238,7 +244,7 @@ impl TryFrom<proto::Machine> for Machine {
         });
         let first = blocks.next().ok_or(Unreadable::NoBlocks)?;
         Ok(Self {
-            name: machine.name.into(),
+            id: machine.id.into(),
             cpus: machine.cpus,
             memory: Bytes(machine.memory),
             most: Most {
@@ -277,7 +283,7 @@ impl From<Most> for proto::Most {
 impl From<Machine> for proto::Machine {
     fn from(machine: Machine) -> Self {
         Self {
-            name: machine.name.into(),
+            id: machine.id.into(),
             cpus: machine.cpus,
             memory: machine.memory.0,
             most: Some(machine.most.into()),
@@ -326,7 +332,7 @@ mod tests {
     #[test]
     fn a_machine_reads_back_as_it_was_written() {
         let machine = Machine {
-            name: "one".into(),
+            id: "one".into(),
             cpus: 2,
             memory: Bytes(1 << 30),
             most: Most {

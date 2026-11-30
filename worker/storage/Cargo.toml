@@ -6,16 +6,37 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+crc32c.workspace = true
+libc.workspace = true
+nix = { workspace = true, features = ["socket"] }
 prost.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
+tokio-stream.workspace = true
 tokio-util.workspace = true
+toml.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
+tracing.workspace = true
+vhost = { workspace = true, features = ["vhost-user-backend"] }
+virtax-host-module.workspace = true
+virtax-machine.workspace = true
+virtax-pool.workspace = true
 virtax-program.workspace = true
+virtio-queue.workspace = true
+vm-memory.workspace = true
+vmm-sys-util.workspace = true
 
 [build-dependencies]
 protox.workspace = true
 tonic-prost-build.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+vhost = { workspace = true, features = ["vhost-user-frontend"] }
+tokio = { workspace = true, features = ["sync"] }
 
 [lints]
 workspace = true

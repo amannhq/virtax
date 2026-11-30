@@ -1,0 +1,43 @@
+#!/bin/bash
+. "$(dirname "$0")/common"
+host=${1:-worker-1}
+
+capture() {
+    local node=$1
+    module_up
+    worker_up "$node"
+    base_image
+    si "$node" import base "$base"
+    prepared
+    si "$node" volume m1.root --size-mib "$root_mib" --over base
+    si "$node" create m1 --disk root=m1.root --address 192.168.79.2 --memory-mib "$memory_mib"
+    with_tmpfs "$node" m1
+    si "$node" run m1 'echo "written before the point" >/dev/shm/mark; echo "on the disk before the point" >/disk-mark; sync; cat /proc/uptime'
+    si "$node" memory m1
+    si "$node" capture m1 p1
+    si "$node" carry-on p1 m2
+    for machine in m1 m2; do
+        si "$node" run "$machine" 'cat /dev/shm/mark /disk-mark; hostname; ip -4 -o addr show eth0; cat /proc/uptime'
+    done
+    si "$node" memory m1
+    si "$node" memory m2
+    say "m2 writes 64 MiB into its memory; m1 does not see it and shares nothing of it"
+    si "$node" run m2 'echo "m2 wrote this" >/dev/shm/mark; dd if=/dev/urandom of=/dev/shm/fill bs=1M count=64 2>/dev/null; cat /dev/shm/mark'
+    si "$node" run m1 'cat /dev/shm/mark; ls /dev/shm'
+    si "$node" memory m1
+    si "$node" memory m2
+    sleep 2
+    for machine in m1 m2; do
+        si "$node" run "$machine" 'cat /proc/uptime'
+    done
+    si "$node" ready p1
+    si "$node" show
+    si "$node" remove m2
+    si "$node" remove m1
+    worker_down "$node"
+    module_down
+}
+
+build
+ship "$host"
+on "$host" capture "$host"

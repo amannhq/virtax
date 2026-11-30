@@ -14,6 +14,12 @@ impl TapName {
     }
 }
 
+impl From<String> for TapName {
+    fn from(name: String) -> Self {
+        Self(name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Boot {
     Kernel {
@@ -41,6 +47,16 @@ pub struct Fittings {
     pub taps: BTreeMap<NetName, TapName>,
     pub memory: Option<MemoryName>,
     pub files: BTreeMap<BlockName, HostFile>,
+    pub state: Option<Saved>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Saved(pub Vec<u8>);
+
+impl std::fmt::Debug for Saved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Saved({} bytes)", self.0.len())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -78,6 +94,7 @@ impl TryFrom<proto::Fittings> for Fittings {
                 .into_iter()
                 .map(|file| (BlockName::from(file.block), HostFile::from(file.file)))
                 .collect(),
+            state: fittings.state.map(|state| Saved(state.bytes)),
         })
     }
 }

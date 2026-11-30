@@ -1,0 +1,9 @@
+#!/bin/bash
+set -euo pipefail
+demo=$(cd "$(dirname "$0")" && pwd)
+began=$(date +%s.%N)
+for step in boot share capture deep elsewhere hibernate give-up; do
+    echo "virtax-demo: === $step"
+    "$demo/$step" "$@"
+done
+echo "virtax-demo: all seven demonstrations passed in $(awk -v from="$began" -v to="$(date +%s.%N)" 'BEGIN { printf "%.1f", to - from }') s"

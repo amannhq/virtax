@@ -16,6 +16,9 @@ members = [
     "worker/images",
     "worker/kernel",
     "worker/storage",
+    "worker/storage/pool",
+    "worker/storage/pool/try",
+    "worker/try/stand-in",
     "worker/vmm",
 ]
 exclude = ["worker/ebpf"]
@@ -33,6 +36,7 @@ virtax-control-api = { path = "control/api" }
 virtax-host-module = { path = "worker/kernel" }
 virtax-images = { path = "worker/images" }
 virtax-machine = { path = "machine" }
+virtax-pool = { path = "worker/storage/pool" }
 virtax-program = { path = "program" }
 virtax-storage = { path = "worker/storage" }
 virtax-vmm = { path = "worker/vmm" }
@@ -42,7 +46,9 @@ anyhow = "1"
 aya = "0.16"
 aya-obj = "0.6"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+bytes = "1"
 clap = { version = "4", features = ["derive"] }
+crc32c = "0.6"
 hyper-util = { version = "0.1", features = ["tokio"] }
 include_dir = "0.7"
 kvm-bindings = { version = "0.14", features = ["fam-wrappers"] }
@@ -56,6 +62,7 @@ prost = "0.14"
 protox = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 signal-hook = "0.3"
 tempfile = "3"
 thiserror = "2"
@@ -69,12 +76,13 @@ tonic-prost-build = "0.14"
 tower = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-vhost = { version = "0.18", features = ["vhost-net", "vhost-kern"] }
+vhost = { version = "0.18", features = ["vhost-net", "vhost-kern", "vhost-user-frontend"] }
 virtio-bindings = "0.2"
 virtio-queue = "0.18"
 vm-memory = { version = "0.18", features = ["backend-mmap"] }
 vm-superio = "0.8"
 vmm-sys-util = "0.15"
+zerocopy = "0.8"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

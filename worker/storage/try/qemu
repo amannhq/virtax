@@ -1,0 +1,83 @@
+#!/bin/bash
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
+work=$(mktemp -d /var/tmp/virtax-server-qemu.XXXXXX)
+trap 'rm -rf "$work"' EXIT
+
+"$repository/worker/vmm/try/guest" "$cache" >/dev/null
+
+tree=$work/tree
+mkdir -p "$tree/bin" "$tree/proc" "$tree/sys" "$tree/dev" "$tree/tmp"
+cp "$(command -v busybox)" "$tree/bin/busybox"
+cat >"$work/zeroout.c" <<'ZEROOUT'
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <sys/ioctl.h>
+
+int main(int argc, char **argv) {
+    if (argc != 4) return 2;
+    uint64_t range[2] = {strtoull(argv[2], 0, 0), strtoull(argv[3], 0, 0)};
+    int fd = open(argv[1], O_WRONLY);
+    return fd < 0 || ioctl(fd, BLKZEROOUT, range) != 0;
+}
+ZEROOUT
+cc -static -O2 -o "$tree/bin/zeroout" "$work/zeroout.c"
+cat >"$tree/init" <<'INIT'
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mount -t tmpfs tmp /tmp
+stage=$(sed -n 's/.*virtax_stage=\([a-z]*\).*/\1/p' /proc/cmdline)
+say() { echo "virtax-check: $*"; }
+fail() { say "failed $stage: $*"; poweroff -f; }
+for _ in $(seq 100); do [ -b /dev/vda ] && break; sleep 0.1; done
+[ -b /dev/vda ] || fail "no block"
+[ "$(cat /sys/block/vda/size)" = 524288 ] || fail "capacity $(cat /sys/block/vda/size)"
+[ "$(ls /sys/block/vda/mq | wc -l)" = 2 ] || fail "queues $(ls /sys/block/vda/mq)"
+[ "$(cat /sys/block/vda/queue/logical_block_size)" = 512 ] || fail "block size"
+pattern() { i=0; while [ $i -lt 4096 ]; do printf 'virtax %s %08d %s\n' "$1" $i 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef; i=$((i + 1)); done | head -c 1048576; }
+for part in a b; do
+    : >/tmp/$part
+    for _ in $(seq 16); do pattern $part >>/tmp/$part; done
+done
+[ "$(wc -c </tmp/a)" = 16777216 ] || fail "the pattern is $(wc -c </tmp/a) bytes"
+want_a=$(md5sum </tmp/a)
+want_b=$(md5sum </tmp/b)
+zeroes=$(head -c 8388608 /dev/zero | md5sum)
+if [ "$stage" = write ]; then
+    dd if=/tmp/a of=/dev/vda bs=1M seek=16 conv=fsync 2>/dev/null &
+    first=$!
+    dd if=/tmp/b of=/dev/vda bs=64k seek=1024 conv=fsync 2>/dev/null &
+    second=$!
+    wait $first || fail "writing a"
+    wait $second || fail "writing b"
+    dd if=/tmp/a of=/dev/vda bs=1M seek=200 count=8 conv=fsync 2>/dev/null || fail "writing c"
+    blkdiscard -o 209715200 -l 4194304 /dev/vda || fail "discard"
+    [ "$(cat /sys/block/vda/queue/write_zeroes_max_bytes)" != 0 ] || fail "no write zeroes"
+    zeroout /dev/vda 213909504 4194304 || fail "write zeroes"
+    sync
+fi
+echo 3 >/proc/sys/vm/drop_caches
+[ "$(dd if=/dev/vda bs=1M skip=16 count=16 2>/dev/null | md5sum)" = "$want_a" ] || fail "reading a"
+[ "$(dd if=/dev/vda bs=1M skip=64 count=16 2>/dev/null | md5sum)" = "$want_b" ] || fail "reading b"
+[ "$(dd if=/dev/vda bs=1M skip=200 count=8 2>/dev/null | md5sum)" = "$zeroes" ] || fail "reading the discarded and zeroed range"
+say "ok $stage"
+poweroff -f
+INIT
+chmod 755 "$tree/init"
+(cd "$tree" && find . | cpio --quiet -o -H newc | gzip -1) >"$work/initramfs.gz"
+
+cd "$repository"
+test=$(cargo test --package virtax-storage --test server --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/server-[^"]*"' | cut -d'"' -f4)
+sudo env VIRTAX_LOG="${VIRTAX_LOG:-info}" PATH="$PATH" \
+    VIRTAX_TRY_KERNEL="$cache/vmlinuz" VIRTAX_TRY_INITRAMFS="$work/initramfs.gz" \
+    "$test" --ignored --exact --nocapture \
+    a_guest_writes_its_block_through_vhost_user_and_reads_it_back_after_booting_again

@@ -2,8 +2,13 @@
 set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
 
-tree=${1:?usage: together-in-vm DIRECTORY-FROM-HEADERS}
+tree=${1:?usage: together-in-vm DIRECTORY-FROM-HEADERS [boot|frozen]}
 tree=$(cd "$tree" && pwd)
+which=${2:-boot}
+case "$which" in
+    boot | frozen) ;;
+    *) echo "not a test: $which" >&2; exit 2 ;;
+esac
 here=$(cd "$(dirname "$0")" && pwd)
 repository=$(cd "$here/../../.." && pwd)
 cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
@@ -17,8 +22,8 @@ done
 cd "$repository"
 export VIRTAX_KERNEL_HEADERS=$linux
 cargo build --release --package virtax-vmm
-test=$(cargo test --release --package virtax-vmm --test boot --no-run --message-format=json |
-    grep -o '"executable":"[^"]*/boot-[^"]*"' | cut -d'"' -f4)
+test=$(cargo test --release --package virtax-vmm --test "$which" --no-run --message-format=json |
+    grep -o "\"executable\":\"[^\"]*/$which-[^\"]*\"" | cut -d'"' -f4)
 cargo build --package virtax-host-module
 release=$(cat "$linux/include/config/kernel.release")
 host_module=""
@@ -36,7 +41,7 @@ tar -xzf "$cache/alpine.tar.gz" -C "$initramfs"
 mkdir -p "$initramfs/try"
 cp $kvm "$host_module" "$initramfs/try/"
 cp target/release/virtax-vmm "$test" "$cache/vmlinuz" "$cache/root.ext4" "$initramfs/try/"
-mv "$initramfs/try/$(basename "$test")" "$initramfs/try/boot-test"
+mv "$initramfs/try/$(basename "$test")" "$initramfs/try/test"
 for binary in target/release/virtax-vmm "$test"; do
     for library in $(ldd "$binary" | grep -o '/[^ ]*'); do
         mkdir -p "$initramfs$(dirname "$library")"
@@ -55,7 +60,7 @@ echo "virtax-try: loaded: $(grep -E '^(kvm_amd|virtax_host) ' /proc/modules | cu
 cd /try
 VIRTAX_LOG=info VIRTAX_TRY_VMM=/try/virtax-vmm VIRTAX_TRY_KERNEL=/try/vmlinuz VIRTAX_TRY_ROOT=/try/root.ext4 \
 VIRTAX_TRY_MODULE=1 VIRTAX_TRY_CPUS=2 VIRTAX_TRY_MEMORY_MIB=512 VIRTAX_TRY_RESTARTS=1 \
-    ./boot-test --ignored --nocapture && echo "virtax-try: the test passed"
+    ./test --ignored --nocapture && echo "virtax-try: the test passed"
 rmmod virtax_host && echo "virtax-try: unloaded"
 dmesg | grep -iE "virtax|bug:|warning|oops|bad page" | tail -n 20
 poweroff -f
