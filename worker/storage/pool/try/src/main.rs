@@ -45,6 +45,9 @@ struct TargetArgs {
     timeout: u64,
 }
 
+const MOST_SECONDS: f64 = 10.0;
+const MOST_BYTES: u64 = 16 << 30;
+
 #[derive(Subcommand)]
 enum Command {
     Identify {
@@ -62,14 +65,28 @@ enum Command {
         connections: usize,
         #[arg(long, default_value_t = 64, help = "commands kept outstanding")]
         depth: usize,
-        #[arg(long, default_value_t = 3.0)]
+        #[arg(
+            long,
+            default_value_t = 3.0,
+            help = "at most 10 without --over-the-limit"
+        )]
         seconds: f64,
         #[arg(long, value_parser = size, help = "first byte of the area used")]
         area: u64,
         #[arg(long, value_parser = size)]
         area_len: u64,
-        #[arg(long, value_parser = size, help = "stop after moving this much")]
+        #[arg(
+            long,
+            value_parser = size,
+            default_value = "2g",
+            help = "stop after moving this much; at most 16g without --over-the-limit"
+        )]
         max: u64,
+        #[arg(
+            long,
+            help = "allow a run longer than 10 seconds or larger than 16 GiB on the shared storage network"
+        )]
+        over_the_limit: bool,
     },
 }
 
@@ -296,7 +313,14 @@ fn run(cli: Cli) -> Result<()> {
             area,
             area_len,
             max,
+            over_the_limit,
         } => {
+            if !over_the_limit && (seconds > MOST_SECONDS || max > MOST_BYTES) {
+                bail!(
+                    "a run on the shared storage network is at most {MOST_SECONDS} seconds and {} GiB; give --over-the-limit to go past that",
+                    MOST_BYTES >> 30
+                );
+            }
             let started = Instant::now();
             let volume = PoolVolume::connect(&Config {
                 target: cli.target.target()?,
