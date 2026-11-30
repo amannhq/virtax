@@ -56,7 +56,8 @@ build() {
     local passed
     passed="$cache/module-passed-in-vm-$(sha256sum "$module" | cut -c1-16)"
     if [ ! -e "$passed" ]; then
-        "$repository/worker/kernel/try/in-vm" "$tree" >/dev/null
+        VIRTAX_TRY_FREEZE_MIB=${VIRTAX_TRY_FREEZE_MIB:-512} "$repository/worker/kernel/try/in-vm" "$tree" >"$cache/module-vm.out" 2>&1 ||
+            { tail -n 30 "$cache/module-vm.out" >&2; exit 1; }
         touch "$passed"
         echo "virtax-demo: this build of the host module passed in a virtual machine first"
     fi
