@@ -657,6 +657,7 @@ mod tests {
             b"vermagic=",
             b"virtax-control",
             b"virtax-memory",
+            b"virtax-storage",
         ] {
             assert!(module.windows(wanted.len()).any(|window| window == wanted));
         }

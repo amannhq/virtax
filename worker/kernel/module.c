@@ -10,6 +10,7 @@
 #include <linux/mutex.h>
 #include <linux/pagemap.h>
 #include <linux/pseudo_fs.h>
+#include <linux/rwsem.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/xarray.h>
@@ -25,13 +26,36 @@ struct virtax_take {
 	u32 reserved;
 };
 
+struct virtax_open {
+	char layer[VIRTAX_NAME_SIZE];
+	u64 size;
+	u32 failure;
+	u32 reserved;
+};
+
+struct virtax_runs {
+	u64 runs;
+	u64 capacity;
+	u64 count;
+};
+
 #define VIRTAX_TAKE _IOWR('x', 1, struct virtax_take)
+#define VIRTAX_OUTGOING _IOWR('x', 1, struct virtax_open)
+#define VIRTAX_INCOMING _IOWR('x', 2, struct virtax_open)
+#define VIRTAX_PAGES _IOWR('x', 3, struct virtax_runs)
+#define VIRTAX_FINISH _IO('x', 4)
 
 int virtax_host_ready(void);
 int virtax_control_ioctl(unsigned int command, void *argument);
 void *virtax_memory_take(const char *name, u64 *size, void **inode);
-struct page *virtax_page_for(void *memory, u64 offset, bool write);
-int virtax_page_write(void *memory, u64 offset, struct page *current_page);
+void virtax_memory_give(void *memory);
+int virtax_fault(void *memory, u64 offset, struct vm_fault *vmf, bool write, struct page *current_page);
+int virtax_storage_open(const char *name, bool incoming, void **layer, u64 *size);
+void virtax_storage_close(void *layer, bool incoming);
+int virtax_storage_runs(void *layer, u64 to, u64 capacity, u64 *count);
+struct page *virtax_storage_page(void *layer, u64 index, struct page *bounce);
+int virtax_storage_fill(void *layer, u64 index, struct page **page);
+void virtax_storage_finish(void *layer);
 void virtax_host_forget(void);
 
 static DEFINE_MUTEX(virtax_mutex);
@@ -58,6 +82,33 @@ void virtax_unlock(void)
 	mutex_unlock(&virtax_mutex);
 }
 
+struct mutex *virtax_buckets_new(u32 count)
+{
+	struct mutex *table = kvmalloc_array(count, sizeof(*table), GFP_KERNEL);
+	u32 bucket;
+
+	if (!table)
+		return NULL;
+	for (bucket = 0; bucket < count; bucket++)
+		mutex_init(&table[bucket]);
+	return table;
+}
+
+void virtax_buckets_free(struct mutex *table)
+{
+	kvfree(table);
+}
+
+void virtax_bucket_lock(struct mutex *table, u32 bucket)
+{
+	mutex_lock(&table[bucket]);
+}
+
+void virtax_bucket_unlock(struct mutex *table, u32 bucket)
+{
+	mutex_unlock(&table[bucket]);
+}
+
 void *virtax_store_new(void)
 {
 	struct xarray *store = kzalloc(sizeof(*store), GFP_KERNEL);
@@ -75,6 +126,7 @@ void virtax_store_free(struct xarray *store)
 	xa_for_each(store, index, entry) {
 		if (!xa_is_value(entry))
 			put_page(entry);
+		cond_resched();
 	}
 	xa_destroy(store);
 	kfree(store);
@@ -92,14 +144,37 @@ bool virtax_store_absent(struct xarray *store, u64 index)
 	return xa_is_value(xa_load(store, index));
 }
 
-int virtax_store_put(struct xarray *store, u64 index, struct page *page)
+struct page *virtax_store_offer(struct xarray *store, u64 index, struct page *page, int *failed)
 {
-	return xa_err(xa_store(store, index, page, GFP_KERNEL));
+	void *old = xa_cmpxchg(store, index, NULL, page, GFP_KERNEL);
+
+	if (xa_is_err(old)) {
+		*failed = xa_err(old);
+		return NULL;
+	}
+	if (!old)
+		return page;
+	return xa_is_value(old) ? NULL : old;
 }
 
-int virtax_store_mark_absent(struct xarray *store, u64 index)
+void virtax_store_mark_absent(struct xarray *store, u64 index)
 {
-	return xa_err(xa_store(store, index, xa_mk_value(0), GFP_KERNEL));
+	xa_cmpxchg(store, index, NULL, xa_mk_value(0), GFP_KERNEL);
+}
+
+bool virtax_store_next(struct xarray *store, u64 *index)
+{
+	unsigned long found;
+	void *entry;
+
+	cond_resched();
+	xa_for_each_start(store, found, entry, *index) {
+		if (!xa_is_value(entry)) {
+			*index = found;
+			return true;
+		}
+	}
+	return false;
 }
 
 int virtax_store_export(struct xarray *store, struct file *file)
@@ -123,6 +198,7 @@ int virtax_store_export(struct xarray *store, struct file *file)
 		kunmap_local(address);
 		if (written != PAGE_SIZE)
 			return written < 0 ? written : -EIO;
+		cond_resched();
 	}
 	return vfs_fsync(file, 0);
 }
@@ -142,14 +218,19 @@ void virtax_page_put(struct page *page)
 	put_page(page);
 }
 
-void virtax_page_get(struct page *page)
+bool virtax_page_mapped(struct page *page)
 {
-	get_page(page);
+	return folio_mapped(page_folio(page));
 }
 
 struct page *virtax_zero_page(void)
 {
 	return virtax_zero;
+}
+
+vm_fault_t virtax_insert(struct vm_fault *vmf, struct page *page, bool write)
+{
+	return vmf_insert_page_mkwrite(vmf, page, write);
 }
 
 struct file *virtax_file_open(const char *path, bool write, u64 *size)
@@ -178,8 +259,25 @@ int virtax_file_page(struct file *file, u64 index, struct page *page)
 		return 0;
 	address = kmap_local_page(page);
 	read = kernel_read(file, address, PAGE_SIZE, &position);
+	if (read >= 0 && read < PAGE_SIZE)
+		memset(address + read, 0, PAGE_SIZE - read);
 	kunmap_local(address);
 	return read < 0 ? read : 1;
+}
+
+bool virtax_file_data(struct file *file, u64 from, u64 *data, u64 *hole)
+{
+	loff_t start = vfs_llseek(file, (loff_t)from << PAGE_SHIFT, SEEK_DATA);
+	loff_t end;
+
+	if (start < 0)
+		return false;
+	end = vfs_llseek(file, start, SEEK_HOLE);
+	if (end < 0)
+		return false;
+	*data = start >> PAGE_SHIFT;
+	*hole = (end + PAGE_SIZE - 1) >> PAGE_SHIFT;
+	return true;
 }
 
 void *virtax_inode_new(void)
@@ -204,35 +302,27 @@ int virtax_copy_to_user(u64 to, const void *from, size_t size)
 	return copy_to_user((void __user *)(uintptr_t)to, from, size) ? -EFAULT : 0;
 }
 
-static vm_fault_t virtax_fault(struct vm_fault *vmf)
+static vm_fault_t virtax_answer(int answer)
 {
-	struct page *page = virtax_page_for(vmf->vma->vm_file->private_data, vmf->pgoff,
-					    vmf->flags & FAULT_FLAG_WRITE);
-
-	if (!page)
-		return VM_FAULT_SIGBUS;
-	vmf->page = page;
-	return 0;
+	if (answer >= 0)
+		return answer;
+	return answer == -ENOMEM ? VM_FAULT_OOM : VM_FAULT_SIGBUS;
 }
 
-static vm_fault_t virtax_page_mkwrite(struct vm_fault *vmf)
+static vm_fault_t virtax_memory_fault(struct vm_fault *vmf)
 {
-	struct file *file = vmf->vma->vm_file;
-	int result = virtax_page_write(file->private_data, vmf->pgoff, vmf->page);
+	return virtax_answer(virtax_fault(vmf->vma->vm_file->private_data, vmf->pgoff, vmf,
+					  vmf->flags & FAULT_FLAG_WRITE, NULL));
+}
 
-	if (result < 0)
-		return result == -ENOMEM ? VM_FAULT_OOM : VM_FAULT_SIGBUS;
-	if (result > 0) {
-		unmap_mapping_range(file->f_mapping, (loff_t)vmf->pgoff << PAGE_SHIFT, PAGE_SIZE, 1);
-		return VM_FAULT_NOPAGE;
-	}
-	lock_page(vmf->page);
-	return VM_FAULT_LOCKED;
+static vm_fault_t virtax_memory_mkwrite(struct vm_fault *vmf)
+{
+	return virtax_answer(virtax_fault(vmf->vma->vm_file->private_data, vmf->pgoff, vmf, true, vmf->page));
 }
 
 static const struct vm_operations_struct virtax_memory_vm_operations = {
-	.fault = virtax_fault,
-	.page_mkwrite = virtax_page_mkwrite,
+	.fault = virtax_memory_fault,
+	.page_mkwrite = virtax_memory_mkwrite,
 };
 
 static long virtax_control_unlocked_ioctl(struct file *file, unsigned int command, unsigned long argument)
@@ -251,7 +341,7 @@ static long virtax_control_unlocked_ioctl(struct file *file, unsigned int comman
 		goto out;
 	}
 	result = virtax_control_ioctl(command, buffer);
-	if (result == 0 && copy_to_user((void __user *)argument, buffer, size))
+	if ((result == 0 || result == -ENOSPC) && copy_to_user((void __user *)argument, buffer, size))
 		result = -EFAULT;
 out:
 	kvfree(buffer);
@@ -272,7 +362,10 @@ static long virtax_memory_unlocked_ioctl(struct file *file, unsigned int command
 		return -EBUSY;
 	memory = virtax_memory_take(take.memory, &take.size, &inode);
 	if (memory) {
-		file->private_data = memory;
+		if (cmpxchg(&file->private_data, NULL, memory)) {
+			virtax_memory_give(memory);
+			return -EBUSY;
+		}
 		file->f_mapping = ((struct inode *)inode)->i_mapping;
 		take.failure = 0;
 	} else {
@@ -290,22 +383,215 @@ static int virtax_memory_mmap(struct file *file, struct vm_area_struct *vma)
 	return 0;
 }
 
-static const struct file_operations virtax_control_operations = {
-	.owner = THIS_MODULE,
-	.unlocked_ioctl = virtax_control_unlocked_ioctl,
-};
-
 static int virtax_memory_open(struct inode *inode, struct file *file)
 {
 	file->private_data = NULL;
 	return 0;
 }
 
+static int virtax_memory_release(struct inode *inode, struct file *file)
+{
+	if (file->private_data)
+		virtax_memory_give(file->private_data);
+	return 0;
+}
+
+struct virtax_handle {
+	void *layer;
+	bool incoming;
+	bool finished;
+	struct rw_semaphore finishing;
+};
+
+static int virtax_storage_device_open(struct inode *inode, struct file *file)
+{
+	file->private_data = NULL;
+	return 0;
+}
+
+static int virtax_storage_release(struct inode *inode, struct file *file)
+{
+	struct virtax_handle *handle = file->private_data;
+
+	if (handle) {
+		virtax_storage_close(handle->layer, handle->incoming);
+		kfree(handle);
+	}
+	return 0;
+}
+
+static long virtax_storage_bind(struct file *file, unsigned long argument, bool incoming)
+{
+	struct virtax_handle *handle;
+	struct virtax_open open;
+	void *layer;
+	u64 size;
+	int answer;
+
+	if (copy_from_user(&open, (void __user *)argument, sizeof(open)))
+		return -EFAULT;
+	if (READ_ONCE(file->private_data))
+		return -EBUSY;
+	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
+	if (!handle)
+		return -ENOMEM;
+	answer = virtax_storage_open(open.layer, incoming, &layer, &size);
+	if (answer < 0) {
+		kfree(handle);
+		return answer;
+	}
+	if (answer > 0) {
+		kfree(handle);
+		open.failure = answer;
+		return copy_to_user((void __user *)argument, &open, sizeof(open)) ? -EFAULT : 0;
+	}
+	handle->layer = layer;
+	handle->incoming = incoming;
+	init_rwsem(&handle->finishing);
+	if (cmpxchg(&file->private_data, NULL, handle)) {
+		virtax_storage_close(layer, incoming);
+		kfree(handle);
+		return -EBUSY;
+	}
+	open.size = size;
+	open.failure = 0;
+	return copy_to_user((void __user *)argument, &open, sizeof(open)) ? -EFAULT : 0;
+}
+
+static long virtax_storage_unlocked_ioctl(struct file *file, unsigned int command, unsigned long argument)
+{
+	struct virtax_handle *handle = READ_ONCE(file->private_data);
+	struct virtax_runs runs;
+	long answer;
+
+	switch (command) {
+	case VIRTAX_OUTGOING:
+		return virtax_storage_bind(file, argument, false);
+	case VIRTAX_INCOMING:
+		return virtax_storage_bind(file, argument, true);
+	case VIRTAX_PAGES:
+		if (!handle || handle->incoming)
+			return -EINVAL;
+		if (copy_from_user(&runs, (void __user *)argument, sizeof(runs)))
+			return -EFAULT;
+		answer = virtax_storage_runs(handle->layer, runs.runs, runs.capacity, &runs.count);
+		if ((answer == 0 || answer == -ENOSPC) &&
+		    copy_to_user((void __user *)argument, &runs, sizeof(runs)))
+			return -EFAULT;
+		return answer;
+	case VIRTAX_FINISH:
+		if (!handle || !handle->incoming)
+			return -EINVAL;
+		down_write(&handle->finishing);
+		handle->finished = true;
+		virtax_storage_finish(handle->layer);
+		up_write(&handle->finishing);
+		return 0;
+	default:
+		return -ENOTTY;
+	}
+}
+
+static ssize_t virtax_storage_read(struct file *file, char __user *to, size_t count, loff_t *position)
+{
+	struct virtax_handle *handle = READ_ONCE(file->private_data);
+	struct page *bounce;
+	size_t done = 0;
+	ssize_t failed = 0;
+
+	if (!handle || handle->incoming || *position < 0)
+		return -EINVAL;
+	bounce = alloc_page(GFP_KERNEL);
+	if (!bounce)
+		return -ENOMEM;
+	while (done < count) {
+		u64 at = *position + done;
+		size_t offset = at & (PAGE_SIZE - 1);
+		size_t length = min_t(size_t, PAGE_SIZE - offset, count - done);
+		struct page *page = virtax_storage_page(handle->layer, at >> PAGE_SHIFT, bounce);
+		void *address;
+		unsigned long left;
+
+		if (!page) {
+			failed = -ENODATA;
+			break;
+		}
+		address = kmap_local_page(page);
+		left = copy_to_user(to + done, address + offset, length);
+		kunmap_local(address);
+		if (left) {
+			failed = -EFAULT;
+			break;
+		}
+		done += length;
+		cond_resched();
+	}
+	__free_page(bounce);
+	*position += done;
+	return done ? done : failed;
+}
+
+static ssize_t virtax_storage_write(struct file *file, const char __user *from, size_t count, loff_t *position)
+{
+	struct virtax_handle *handle = READ_ONCE(file->private_data);
+	size_t done = 0;
+	ssize_t failed = 0;
+
+	if (!handle || !handle->incoming || *position < 0)
+		return -EINVAL;
+	down_read(&handle->finishing);
+	if (handle->finished) {
+		up_read(&handle->finishing);
+		return -EPERM;
+	}
+	while (done < count) {
+		u64 at = *position + done;
+		size_t offset = at & (PAGE_SIZE - 1);
+		size_t length = min_t(size_t, PAGE_SIZE - offset, count - done);
+		struct page *page;
+		void *address;
+		unsigned long left;
+		int filled = virtax_storage_fill(handle->layer, at >> PAGE_SHIFT, &page);
+
+		if (filled) {
+			failed = filled == -ENOSPC ? -EFBIG : filled;
+			break;
+		}
+		address = kmap_local_page(page);
+		left = copy_from_user(address + offset, from + done, length);
+		kunmap_local(address);
+		if (left) {
+			failed = -EFAULT;
+			break;
+		}
+		done += length;
+		cond_resched();
+	}
+	up_read(&handle->finishing);
+	*position += done;
+	return done ? done : failed;
+}
+
+static const struct file_operations virtax_control_operations = {
+	.owner = THIS_MODULE,
+	.unlocked_ioctl = virtax_control_unlocked_ioctl,
+};
+
 static const struct file_operations virtax_memory_operations = {
 	.owner = THIS_MODULE,
 	.open = virtax_memory_open,
+	.release = virtax_memory_release,
 	.unlocked_ioctl = virtax_memory_unlocked_ioctl,
 	.mmap = virtax_memory_mmap,
+};
+
+static const struct file_operations virtax_storage_operations = {
+	.owner = THIS_MODULE,
+	.open = virtax_storage_device_open,
+	.release = virtax_storage_release,
+	.unlocked_ioctl = virtax_storage_unlocked_ioctl,
+	.read = virtax_storage_read,
+	.write = virtax_storage_write,
 };
 
 static struct miscdevice virtax_control_device = {
@@ -319,6 +605,13 @@ static struct miscdevice virtax_memory_device = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name = "virtax-memory",
 	.fops = &virtax_memory_operations,
+	.mode = 0600,
+};
+
+static struct miscdevice virtax_storage_device = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "virtax-storage",
+	.fops = &virtax_storage_operations,
 	.mode = 0600,
 };
 
@@ -353,7 +646,12 @@ static int __init virtax_host_init(void)
 	error = misc_register(&virtax_memory_device);
 	if (error)
 		goto control;
+	error = misc_register(&virtax_storage_device);
+	if (error)
+		goto memory;
 	return 0;
+memory:
+	misc_deregister(&virtax_memory_device);
 control:
 	misc_deregister(&virtax_control_device);
 mount:
@@ -365,6 +663,7 @@ zero:
 
 static void __exit virtax_host_exit(void)
 {
+	misc_deregister(&virtax_storage_device);
 	misc_deregister(&virtax_memory_device);
 	misc_deregister(&virtax_control_device);
 	virtax_host_forget();
