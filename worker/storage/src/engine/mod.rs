@@ -21,7 +21,7 @@ pub use cluster::{
     AnyLayer, Asking, Chain, Cluster, LayerName, MemoryLayerName, NoSuchLayer, NoSuchVolume,
     NodeName, PoolFull, PoolName, Segment, Told, Use, Volume, VolumeName,
 };
-pub use disk::Disk;
+pub use disk::{Chunks, Disk};
 pub use engine::Engine;
 pub use import::Imported;
 pub use pool::{FilePool, PoolFailure, PoolIo, ReadDone, WriteDone};

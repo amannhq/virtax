@@ -99,6 +99,7 @@ impl Engine {
             at += len as u64;
         }
         fresh.seal();
+        fresh.sealed();
         push(&self.shared, &fresh);
         if fresh.phase() != Phase::Whole {
             return Err(fresh

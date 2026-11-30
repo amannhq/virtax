@@ -399,6 +399,21 @@ fn a_chain_four_deep_reads_the_same_on_another_worker() {
         read_twice,
         "a second volume did not share kept chunks"
     );
+    let fetched: u64 = copy.chunks().iter().map(|chunks| chunks.fetched).sum();
+    let pool_bytes: u64 = copy.chunks().iter().map(|chunks| chunks.pool_bytes).sum();
+    assert!(fetched > 0 && pool_bytes == fetched * place.chunk);
+    let shared = same.chunks();
+    assert!(
+        shared
+            .iter()
+            .all(|chunks| chunks.fetched == 0 && chunks.pool_bytes == 0)
+    );
+    assert_eq!(
+        shared.iter().map(|chunks| chunks.found).sum::<u64>(),
+        fetched,
+        "the second volume found every chunk the first fetched"
+    );
+    same.log_chunks();
 }
 
 #[test]

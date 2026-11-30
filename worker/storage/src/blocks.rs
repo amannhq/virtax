@@ -310,6 +310,9 @@ impl Blocks {
             .await
             .map_err(|_| Cause::Stopping)?;
         tracing::info!(%volume, %pid, "detached");
+        if let Some(disk) = self.inner.engine.disk(&volume) {
+            disk.log_chunks();
+        }
         Ok(())
     }
 }
@@ -338,6 +341,9 @@ fn watch(
         if let Some(attachment) = inner.release(&volume, generation) {
             tracing::info!(%volume, pid = %attachment.pid, "the vmm is gone; the volume is let go");
             let _ = tokio::task::spawn_blocking(move || attachment.end()).await;
+            if let Some(disk) = inner.engine.disk(&volume) {
+                disk.log_chunks();
+            }
         }
     })
     .abort_handle()
