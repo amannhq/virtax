@@ -113,9 +113,12 @@ pub struct Processor {
     thread: JoinHandle<()>,
 }
 
+pub type Vcpu = Arc<Mutex<VcpuFd>>;
+
 pub struct Processors {
     gate: Arc<Gate>,
     running: Vec<Processor>,
+    vcpus: Vec<Vcpu>,
 }
 
 impl Processors {
@@ -126,8 +129,12 @@ impl Processors {
     ) -> std::io::Result<Self> {
         install();
         let gate = Arc::new(Gate::new(Wanted::Run));
+        let vcpus: Vec<Vcpu> = vcpus
+            .into_iter()
+            .map(|vcpu| Arc::new(Mutex::new(vcpu)))
+            .collect();
         let mut running = Vec::with_capacity(vcpus.len());
-        for (id, vcpu) in vcpus.into_iter().enumerate() {
+        for (id, vcpu) in vcpus.iter().cloned().enumerate() {
             let gate = gate.clone();
             let buses = buses.clone();
             let endings = endings.clone();
@@ -136,7 +143,15 @@ impl Processors {
                 .spawn(move || run(vcpu, &gate, &buses, &endings))?;
             running.push(Processor { thread });
         }
-        Ok(Self { gate, running })
+        Ok(Self {
+            gate,
+            running,
+            vcpus,
+        })
+    }
+
+    pub fn vcpus(&self) -> &[Vcpu] {
+        &self.vcpus
     }
 
     fn kick(&self) {
@@ -148,6 +163,7 @@ impl Processors {
 
     pub fn pause(&self) {
         self.gate.set(Wanted::Pause);
+        self.kick();
         while !self
             .gate
             .all_parked(self.running.len(), Duration::from_millis(20))
@@ -178,17 +194,31 @@ impl Drop for Processors {
     }
 }
 
-fn run(mut vcpu: VcpuFd, gate: &Gate, buses: &Buses, endings: &UnboundedSender<Ending>) {
-    RUN.with(|run| run.set(vcpu.get_kvm_run()));
+fn settle(vcpu: &mut VcpuFd) {
+    vcpu.set_kvm_immediate_exit(1);
+    match vcpu.run() {
+        Err(error) if error.errno() == libc::EINTR => {}
+        Ok(exit) => tracing::debug!(?exit, "a processor left while settling"),
+        Err(error) => tracing::warn!(%error, "a processor cannot settle"),
+    }
+    vcpu.set_kvm_immediate_exit(0);
+}
+
+fn run(cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSender<Ending>) {
+    RUN.with(|run| run.set(lock(&cell).get_kvm_run()));
     let ending = loop {
         match gate.wanted() {
             Wanted::Run => {}
-            Wanted::Pause => match gate.park() {
-                Wanted::Stop => break None,
-                _ => continue,
-            },
+            Wanted::Pause => {
+                settle(&mut lock(&cell));
+                match gate.park() {
+                    Wanted::Stop => break None,
+                    _ => continue,
+                }
+            }
             Wanted::Stop => break None,
         }
+        let mut vcpu = lock(&cell);
         match vcpu.run() {
             Ok(VcpuExit::IoIn(port, data)) => buses.ports.read(u64::from(port), data),
             Ok(VcpuExit::IoOut(port, data)) => buses.ports.write(u64::from(port), data),

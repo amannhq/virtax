@@ -74,12 +74,13 @@ tonic-prost-build = "0.14"
 tower = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-vhost = { version = "0.18", features = ["vhost-net", "vhost-kern"] }
+vhost = { version = "0.18", features = ["vhost-net", "vhost-kern", "vhost-user-frontend"] }
 virtio-bindings = "0.2"
 virtio-queue = "0.18"
 vm-memory = { version = "0.18", features = ["backend-mmap"] }
 vm-superio = "0.8"
 vmm-sys-util = "0.15"
+zerocopy = "0.8"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

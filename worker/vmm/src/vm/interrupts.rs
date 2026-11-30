@@ -11,6 +11,7 @@ use kvm_ioctls::VmFd;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use super::bus::{lock, read_le, write_le};
+use crate::proto::saved;
 
 pub const PINS: u32 = 24;
 const ENTRY: u64 = 16;
@@ -298,6 +299,58 @@ impl Msix {
                 self.signal(index);
             }
         }
+    }
+}
+
+impl Msix {
+    pub fn save(&self) -> saved::Msix {
+        let state = lock(&self.state);
+        saved::Msix {
+            enabled: state.enabled,
+            masked: state.masked,
+            vectors: state
+                .entries
+                .iter()
+                .zip(&state.pending)
+                .map(|(entry, pending)| saved::Vector {
+                    address_lo: entry.address_lo,
+                    address_hi: entry.address_hi,
+                    data: entry.data,
+                    control: entry.control,
+                    pending: *pending,
+                })
+                .collect(),
+        }
+    }
+
+    pub fn restore(&self, saved: &saved::Msix) -> anyhow::Result<()> {
+        let mut guard = lock(&self.state);
+        let state = &mut *guard;
+        anyhow::ensure!(
+            saved.vectors.len() == state.entries.len(),
+            "the state has {} interrupt vectors for a device that has {}",
+            saved.vectors.len(),
+            state.entries.len()
+        );
+        state.enabled = saved.enabled;
+        state.masked = saved.masked;
+        for ((entry, pending), vector) in state
+            .entries
+            .iter_mut()
+            .zip(state.pending.iter_mut())
+            .zip(&saved.vectors)
+        {
+            *entry = Entry {
+                msi: entry.msi,
+                address_lo: vector.address_lo,
+                address_hi: vector.address_hi,
+                data: vector.data,
+                control: vector.control,
+            };
+            *pending = vector.pending;
+        }
+        self.sync(state);
+        Ok(())
     }
 }
 

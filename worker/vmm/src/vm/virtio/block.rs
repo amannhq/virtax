@@ -9,7 +9,8 @@ use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMma
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use super::{
-    Activation, Active, Backend, Interrupt, RING_EVENT_IDX, RING_INDIRECT_DESC, VERSION_1,
+    Activation, Active, Backend, Interrupt, Position, Positions, RING_EVENT_IDX,
+    RING_INDIRECT_DESC, VERSION_1,
 };
 
 const SECTOR: u64 = 512;
@@ -49,8 +50,9 @@ enum Status {
 }
 
 struct Worker {
+    index: usize,
     stop: EventFd,
-    thread: JoinHandle<()>,
+    thread: JoinHandle<Queue>,
 }
 
 pub struct Block {
@@ -116,9 +118,12 @@ impl Backend for Block {
 
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
         self.reset();
-        for active in activation.queues.into_iter().flatten() {
+        for (index, active) in activation.queues.into_iter().enumerate() {
+            let Some(active) = active else {
+                continue;
+            };
             let stop = EventFd::new(EFD_NONBLOCK)?;
-            let mut serving = Serving {
+            let serving = Serving {
                 memory: activation.memory.clone(),
                 file: self.file.clone(),
                 sectors: self.sectors,
@@ -129,9 +134,28 @@ impl Backend for Block {
             let thread = std::thread::Builder::new()
                 .name("virtax-block".into())
                 .spawn(move || serving.run())?;
-            self.workers.push(Worker { stop, thread });
+            self.workers.push(Worker {
+                index,
+                stop,
+                thread,
+            });
         }
         Ok(())
+    }
+
+    fn quiesce(&mut self) -> anyhow::Result<Positions> {
+        let mut positions = vec![None; usize::from(self.queues)];
+        for worker in self.workers.drain(..) {
+            worker.stop.write(1)?;
+            let queue = worker
+                .thread
+                .join()
+                .map_err(|_| anyhow::anyhow!("a block queue's thread panicked"))?;
+            if let Some(position) = positions.get_mut(worker.index) {
+                *position = Some(Position::of(&queue));
+            }
+        }
+        Ok(positions)
     }
 
     fn reset(&mut self) {
@@ -158,7 +182,10 @@ struct Serving {
 }
 
 impl Serving {
-    fn run(&mut self) {
+    fn run(mut self) -> Queue {
+        if let Err(error) = self.serve() {
+            tracing::warn!(%error, "a block queue failed");
+        }
         loop {
             let mut polled = [
                 libc::pollfd {
@@ -178,19 +205,20 @@ impl Serving {
                 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
-                return;
+                break;
             }
             if polled[1].revents != 0 {
-                return;
+                break;
             }
             if polled[0].revents != 0 {
                 let _ = self.active.kick.read();
                 if let Err(error) = self.serve() {
                     tracing::warn!(%error, "a block queue failed");
-                    return;
+                    break;
                 }
             }
         }
+        self.active.queue
     }
 
     fn serve(&mut self) -> Result<(), virtio_queue::Error> {
