@@ -379,6 +379,9 @@ impl Record {
                     .volumes
                     .get_mut(volume)
                     .ok_or_else(|| Refused::NoSuchVolume(volume.clone()))?;
+                if found.live.as_ref() == Some(live) {
+                    return Ok(());
+                }
                 let old = found
                     .live
                     .replace(live.clone())
@@ -624,6 +627,15 @@ mod tests {
             .add_volume("root".into(), MIB, &["base".into()])
             .unwrap();
         let next = record.fresh_layer("root");
+        record
+            .told(
+                &Change::Frozen {
+                    volume: "root".into(),
+                    live: next.clone(),
+                },
+                &node(),
+            )
+            .unwrap();
         record
             .told(
                 &Change::Frozen {
