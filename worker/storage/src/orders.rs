@@ -96,7 +96,7 @@ impl Orders {
         let mut job = first;
         loop {
             if let Err(error) = self.carry_out(&job) {
-                tracing::error!(?job, error = %anyhow_chain(&error), "an order failed");
+                tracing::error!(?job, error = %causes(&error), "an order failed");
             }
             let mut queues = self.queues();
             match queues.get_mut(&subject).and_then(VecDeque::pop_front) {
@@ -133,7 +133,7 @@ impl Orders {
     }
 }
 
-fn anyhow_chain(error: &dyn std::error::Error) -> String {
+fn causes(error: &dyn std::error::Error) -> String {
     let mut text = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {

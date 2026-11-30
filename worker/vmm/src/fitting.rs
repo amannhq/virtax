@@ -14,6 +14,12 @@ impl TapName {
     }
 }
 
+impl From<String> for TapName {
+    fn from(name: String) -> Self {
+        Self(name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Boot {
     Kernel {

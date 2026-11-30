@@ -9,6 +9,8 @@ use std::time::Duration;
 use vhost::vhost_user::message::{VhostUserConfigFlags, VhostUserProtocolFeatures};
 use vhost::vhost_user::{Frontend, VhostUserFrontend};
 use vhost::{VhostBackend, VhostUserMemoryRegionInfo, VringConfigData};
+use virtax_host_module::{Control, MemoryName};
+use virtax_machine::Bytes as Size;
 use vm_memory::mmap::MmapRegion;
 use vm_memory::{Bytes, FileOffset, GuestAddress, GuestMemoryMmap, GuestRegionMmap};
 use vmm_sys_util::eventfd::EventFd;
@@ -120,7 +122,10 @@ fn read_request(memory: &GuestMemoryMmap, request: u16, sector: u64) {
 
 #[test]
 fn the_ring_base_is_given_only_once_every_request_taken_is_answered() {
-    let file = memfd();
+    check_ring(&memfd(), || {});
+}
+
+fn check_ring(file: &File, before_kick: impl FnOnce()) {
     let region =
         MmapRegion::from_file(FileOffset::new(file.try_clone().unwrap(), 0), MEMORY).unwrap();
     let user = region.as_ptr() as u64;
@@ -183,6 +188,7 @@ fn the_ring_base_is_given_only_once_every_request_taken_is_answered() {
     read_request(&memory, 0, 8);
     read_request(&memory, 1, 16);
     memory.write_obj(2u16, GuestAddress(AVAILABLE + 2)).unwrap();
+    before_kick();
     kick.write(1).unwrap();
     while block.started.load(Ordering::SeqCst) < 2 {
         std::thread::sleep(Duration::from_millis(5));
@@ -221,4 +227,35 @@ fn the_ring_base_is_given_only_once_every_request_taken_is_answered() {
     }
     drop(stopping.join().unwrap());
     serving.join().unwrap().unwrap();
+}
+
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn the_host_module_s_memory_is_served_and_what_the_server_writes_is_counted_as_written() {
+    let control = Control::open().unwrap();
+    let region = control.create(Size(MEMORY as u64), &[]).unwrap().unwrap();
+    let name = MemoryName::try_from(format!("virtax-blk-{}", std::process::id())).unwrap();
+    control.map(&region.name, &name, Size(0)).unwrap().unwrap();
+    let memory = virtax_host_module::Memory::take(&name).unwrap().unwrap();
+    let size = Size(MEMORY as u64);
+    check_ring(memory.file(), || {
+        control.written(&region.name, size).unwrap().unwrap();
+    });
+    let written: Vec<(u64, u64)> = control
+        .written(&region.name, size)
+        .unwrap()
+        .unwrap()
+        .iter()
+        .map(|run| (run.from.0, run.size.0))
+        .collect();
+    for page in [USED, BUFFERS + 0x1000, BUFFERS + 0x3000] {
+        assert!(
+            written
+                .iter()
+                .any(|(from, size)| *from <= page && page < from + size),
+            "page {page:#x} is counted as written: {written:?}"
+        );
+    }
+    drop(memory);
+    control.remove(&region.name).unwrap().unwrap();
 }

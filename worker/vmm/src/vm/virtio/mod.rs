@@ -1,9 +1,11 @@
 pub mod block;
 pub mod net;
 pub mod tap;
+pub mod vhost_user;
 
 use std::sync::Arc;
 
+use anyhow::Context;
 use kvm_ioctls::{IoEventAddress, NoDatamatch};
 use virtio_queue::{Queue, QueueT};
 use vm_memory::GuestMemoryMmap;
@@ -12,6 +14,7 @@ use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 use super::bus::{read_le, write_le};
 use super::interrupts::{Msix, Routes};
 use super::pci::{self, Config, Function, Identity};
+use crate::proto::saved;
 
 pub const VERSION_1: u64 = 1 << 32;
 pub const RING_EVENT_IDX: u64 = 1 << 29;
@@ -54,6 +57,30 @@ pub struct Active {
     pub interrupt: Interrupt,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Position {
+    pub next_avail: u16,
+    pub next_used: u16,
+}
+
+impl Position {
+    pub fn of(queue: &Queue) -> Self {
+        Self {
+            next_avail: queue.next_avail(),
+            next_used: queue.next_used(),
+        }
+    }
+
+    pub fn settled(next: u16) -> Self {
+        Self {
+            next_avail: next,
+            next_used: next,
+        }
+    }
+}
+
+pub type Positions = Vec<Option<Position>>;
+
 pub struct Activation {
     pub memory: GuestMemoryMmap,
     pub features: u64,
@@ -68,7 +95,14 @@ pub trait Backend: Send {
     fn queue_size(&self) -> u16;
     fn read_config(&self, offset: u64, data: &mut [u8]);
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()>;
+    fn quiesce(&mut self) -> anyhow::Result<Positions>;
     fn reset(&mut self);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Label {
+    pub kind: saved::Kind,
+    pub name: String,
 }
 
 #[derive(Clone, Copy)]
@@ -92,6 +126,8 @@ impl Windows {
 }
 
 pub struct Transport {
+    label: Label,
+    held: Option<Positions>,
     config: Config,
     msix_at: usize,
     msix: Arc<Msix>,
@@ -113,6 +149,7 @@ pub struct Transport {
 
 impl Transport {
     pub fn new(
+        label: Label,
         backend: Box<dyn Backend>,
         routes: Arc<Routes>,
         windows: Arc<Windows>,
@@ -163,6 +200,8 @@ impl Transport {
         config.capability(pci::CAPABILITY_EXPRESS, &express);
         let size = backend.queue_size();
         Ok(Self {
+            label,
+            held: None,
             config,
             msix_at,
             msix,
@@ -330,17 +369,17 @@ impl Transport {
         }
         let starting = status & DRIVER_OK != 0 && self.status & DRIVER_OK == 0;
         self.status = status;
-        if starting && let Err(error) = self.activate() {
+        if starting && let Err(error) = self.activate(&[]) {
             tracing::warn!(error = format!("{error:#}"), "a device cannot start");
             self.status |= NEEDS_RESET;
         }
     }
 
-    fn activate(&mut self) -> anyhow::Result<()> {
+    fn activate(&mut self, positions: &[Option<Position>]) -> anyhow::Result<()> {
         let event_idx = self.driver_features & RING_EVENT_IDX != 0;
         let max = self.backend.queue_size();
         let mut queues = Vec::with_capacity(self.settings.len());
-        for (setting, kick) in self.settings.iter().zip(&self.notify) {
+        for (index, (setting, kick)) in self.settings.iter().zip(&self.notify).enumerate() {
             if !setting.enabled {
                 queues.push(None);
                 continue;
@@ -360,6 +399,10 @@ impl Transport {
                 Some((setting.used >> 32) as u32),
             );
             queue.set_event_idx(event_idx);
+            if let Some(Some(position)) = positions.get(index) {
+                queue.set_next_avail(position.next_avail);
+                queue.set_next_used(position.next_used);
+            }
             queue.set_ready(true);
             anyhow::ensure!(
                 queue.is_valid(&self.memory),
@@ -383,6 +426,7 @@ impl Transport {
 
     fn reset(&mut self) {
         self.backend.reset();
+        self.held = None;
         self.status = 0;
         self.driver_features = 0;
         self.device_feature_select = 0;
@@ -398,6 +442,142 @@ impl Transport {
             avail: 0,
             used: 0,
         });
+    }
+}
+
+impl Transport {
+    pub fn label(&self) -> &Label {
+        &self.label
+    }
+
+    fn running(&self) -> bool {
+        self.status & DRIVER_OK != 0 && self.status & NEEDS_RESET == 0
+    }
+
+    pub fn quiesce(&mut self) -> anyhow::Result<()> {
+        if self.held.is_none() && self.running() {
+            self.held = Some(self.backend.quiesce()?);
+        }
+        Ok(())
+    }
+
+    pub fn thaw(&mut self) {
+        if let Some(positions) = self.held.take()
+            && let Err(error) = self.activate(&positions)
+        {
+            tracing::warn!(error = format!("{error:#}"), device = %self.label.name, "a device cannot go on");
+            self.status |= NEEDS_RESET;
+        }
+    }
+
+    pub fn save(&mut self) -> anyhow::Result<saved::Device> {
+        self.quiesce()?;
+        let held = self.held.as_deref().unwrap_or_default();
+        let queues = self
+            .settings
+            .iter()
+            .enumerate()
+            .map(|(index, setting)| saved::Queue {
+                size: u32::from(setting.size),
+                vector: u32::from(setting.vector),
+                enabled: setting.enabled,
+                desc: setting.desc,
+                avail: setting.avail,
+                used: setting.used,
+                position: held
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .map(|position| saved::Position {
+                        next_avail: u32::from(position.next_avail),
+                        next_used: u32::from(position.next_used),
+                    }),
+            })
+            .collect();
+        Ok(saved::Device {
+            kind: self.label.kind.into(),
+            name: self.label.name.clone(),
+            config: self.config.bytes().to_vec(),
+            transport: Some(saved::Transport {
+                device_feature_select: self.device_feature_select,
+                driver_feature_select: self.driver_feature_select,
+                driver_features: self.driver_features,
+                config_vector: u32::from(self.config_vector),
+                status: u32::from(self.status),
+                generation: u32::from(self.generation),
+                queue_select: u32::from(self.queue_select),
+                queues,
+            }),
+            msix: Some(self.msix.save()),
+        })
+    }
+
+    pub fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()> {
+        let name = self.label.name.clone();
+        anyhow::ensure!(
+            device.kind() == self.label.kind && device.name == name,
+            "the state has the device {} where the machine has {name}",
+            device.name
+        );
+        let transport = device
+            .transport
+            .as_ref()
+            .with_context(|| format!("the state of {name} has no transport"))?;
+        anyhow::ensure!(
+            transport.queues.len() == self.settings.len(),
+            "the state of {name} has {} queues where it now has {}",
+            transport.queues.len(),
+            self.settings.len()
+        );
+        anyhow::ensure!(
+            transport.driver_features & !self.backend.features() == 0,
+            "{name} was using features {:#x} that it no longer offers",
+            transport.driver_features & !self.backend.features()
+        );
+        self.config.restore(&device.config)?;
+        self.msix.restore(
+            device
+                .msix
+                .as_ref()
+                .with_context(|| format!("the state of {name} has no interrupts"))?,
+        )?;
+        let narrow = |value: u32| u16::try_from(value).context("a saved number is out of range");
+        let byte = |value: u32| u8::try_from(value).context("a saved number is out of range");
+        self.device_feature_select = transport.device_feature_select;
+        self.driver_feature_select = transport.driver_feature_select;
+        self.driver_features = transport.driver_features;
+        self.config_vector = narrow(transport.config_vector)?;
+        self.status = byte(transport.status)?;
+        self.generation = byte(transport.generation)?;
+        self.queue_select = narrow(transport.queue_select)?;
+        let mut positions = Vec::with_capacity(transport.queues.len());
+        for (setting, queue) in self.settings.iter_mut().zip(&transport.queues) {
+            *setting = Setting {
+                size: narrow(queue.size)?,
+                vector: narrow(queue.vector)?,
+                enabled: queue.enabled,
+                desc: queue.desc,
+                avail: queue.avail,
+                used: queue.used,
+            };
+            positions.push(
+                queue
+                    .position
+                    .map(|position| {
+                        Ok::<_, anyhow::Error>(Position {
+                            next_avail: narrow(position.next_avail)?,
+                            next_used: narrow(position.next_used)?,
+                        })
+                    })
+                    .transpose()?,
+            );
+        }
+        self.place_notifications();
+        if self.running() {
+            self.activate(&positions)
+                .with_context(|| format!("{name} cannot go on"))?;
+        }
+        Ok(())
     }
 }
 
@@ -468,6 +648,22 @@ impl Function for Transport {
             TABLE..PENDING => self.msix.write_table(offset - TABLE, data),
             _ => {}
         }
+    }
+
+    fn quiesce(&mut self) -> anyhow::Result<()> {
+        Self::quiesce(self)
+    }
+
+    fn thaw(&mut self) {
+        Self::thaw(self);
+    }
+
+    fn save(&mut self) -> anyhow::Result<saved::Device> {
+        Self::save(self)
+    }
+
+    fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()> {
+        Self::restore(self, device)
     }
 }
 

@@ -6,13 +6,14 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming};
-use virtax_machine::{Machine, NoBootBlock, Phase, WrongPhase};
+use virtax_machine::{CannotStart, Machine, NoBootBlock, Phase, WrongPhase};
 use virtax_program::failure;
 
-use crate::fitting::{Fittings, Mismatch};
+use crate::fitting::{Fittings, Mismatch, Saved};
 use crate::proto::{self, vmm_server};
+use crate::storage::Storage;
 use crate::vm::bus::lock;
-use crate::vm::{Ending, Vm};
+use crate::vm::{Backing, Beginning, Ending, Setup, Vm};
 
 const CONSOLE_BACKLOG: usize = 4096;
 const TYPING_PAUSE: Duration = Duration::from_millis(2);
@@ -31,6 +32,7 @@ enum Holding {
 }
 
 struct Shared {
+    storage: Storage,
     holding: Mutex<Holding>,
     changes: watch::Sender<proto::HoldingAnswer>,
     out: mpsc::UnboundedSender<Vec<u8>>,
@@ -79,12 +81,21 @@ fn wrong_phase(phase: Phase) -> Status {
     )
 }
 
+fn cannot_start(why: String) -> Status {
+    failure(
+        Code::Unavailable,
+        format!("{}: {why}", CannotStart { why: why.clone() }),
+        "virtax.machine.CannotStart",
+        &virtax_machine::proto::CannotStart { why },
+    )
+}
+
 fn unbuilt(what: &str) -> Status {
     Status::unimplemented(format!("{what} is not built"))
 }
 
 impl Orders {
-    pub fn new() -> Self {
+    pub fn new(storage: Storage) -> Self {
         let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
         let (console, _) = broadcast::channel(CONSOLE_BACKLOG);
         let forwarding = console.clone();
@@ -100,6 +111,7 @@ impl Orders {
         let (changes, _) = watch::channel(answer(&holding));
         Self {
             shared: Arc::new(Shared {
+                storage,
                 holding: Mutex::new(holding),
                 changes,
                 out,
@@ -118,11 +130,18 @@ impl Orders {
             .await
             .map_err(|error| Status::internal(format!("an order failed: {error}")))?
     }
-}
 
-impl Default for Orders {
-    fn default() -> Self {
-        Self::new()
+    pub async fn finish(&self) {
+        let _ = self
+            .blocking(|shared| {
+                if let Holding::Busy(held) = &mut *lock(&shared.holding)
+                    && held.vm.take().is_some()
+                {
+                    tracing::info!(machine = %held.machine.id, "the vmm ends, and its machine with it");
+                }
+                Ok(())
+            })
+            .await;
     }
 }
 
@@ -136,10 +155,30 @@ impl Shared {
         });
     }
 
-    fn boot(self: &Arc<Self>, held: &mut Held) -> anyhow::Result<()> {
+    fn boot(self: &Arc<Self>, held: &mut Held, state: Option<&Saved>) -> anyhow::Result<()> {
         let run = self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let (endings, mut ended) = mpsc::unbounded_channel();
-        let vm = Vm::boot(&held.machine, &held.fittings, self.out.clone(), endings)?;
+        let memory = held
+            .fittings
+            .memory
+            .clone()
+            .map_or(Backing::Plain, Backing::Module);
+        let setup = Setup {
+            machine: &held.machine,
+            fittings: &held.fittings,
+            memory: &memory,
+            storage: &self.storage,
+            out: self.out.clone(),
+            endings,
+        };
+        let vm = match state {
+            None => Vm::start(setup, Beginning::Boot)?,
+            Some(saved) => {
+                let state = crate::saved::decode(&saved.0)
+                    .map_err(|error| anyhow::anyhow!("the state cannot be read: {error}"))?;
+                Vm::start(setup, Beginning::Carry(&state))?
+            }
+        };
         held.vm = Some(vm);
         held.run = run;
         let shared = self.clone();
@@ -165,7 +204,7 @@ impl Shared {
         match ending {
             Ending::Reset => {
                 tracing::info!(machine = %held.machine.id, "the machine restarts itself");
-                if let Err(error) = self.boot(held) {
+                if let Err(error) = self.boot(held, None) {
                     tracing::error!(
                         error = format!("{error:#}"),
                         "the machine cannot start again"
@@ -252,16 +291,6 @@ impl vmm_server::Vmm for Orders {
                 ));
             }
         }
-        if machine
-            .blocks
-            .iter()
-            .any(|block| !fittings.files.contains_key(&block.name))
-        {
-            return Err(unbuilt("taking a block from the storage server"));
-        }
-        if fittings.state.is_some() {
-            return Err(unbuilt("carrying on from a state"));
-        }
         let held = Held {
             machine,
             fittings,
@@ -292,9 +321,11 @@ impl vmm_server::Vmm for Orders {
             if matches!(held.fittings.boot, crate::fitting::Boot::Firmware { .. }) {
                 return Err(unbuilt("booting by firmware"));
             }
-            shared.boot(held).map_err(|error| {
-                Status::internal(format!("the machine cannot start: {error:#}"))
-            })?;
+            let state = held.fittings.state.take();
+            if let Err(error) = shared.boot(held, state.as_ref()) {
+                held.fittings.state = state;
+                return Err(cannot_start(format!("{error:#}")));
+            }
             held.phase = Phase::Running;
             let reply = busy(held);
             shared.publish(&holding);
@@ -362,6 +393,29 @@ impl vmm_server::Vmm for Orders {
             let reply = busy(held);
             shared.publish(&holding);
             Ok(Response::new(reply))
+        })
+        .await
+    }
+
+    async fn save(
+        &self,
+        _request: Request<proto::SaveRequest>,
+    ) -> Result<Response<proto::Saved>, Status> {
+        self.blocking(|shared| {
+            let holding = lock(&shared.holding);
+            let Holding::Busy(held) = &*holding else {
+                return Err(unoccupied());
+            };
+            let (Phase::Paused, Some(vm)) = (held.phase, &held.vm) else {
+                return Err(wrong_phase(held.phase));
+            };
+            let started = std::time::Instant::now();
+            let state = vm.save().map_err(|error| {
+                Status::internal(format!("the machine cannot be saved: {error:#}"))
+            })?;
+            let bytes = crate::saved::encode(&state);
+            tracing::info!(machine = %held.machine.id, bytes = bytes.len(), took = ?started.elapsed(), "saved the machine's state");
+            Ok(Response::new(proto::Saved { bytes }))
         })
         .await
     }

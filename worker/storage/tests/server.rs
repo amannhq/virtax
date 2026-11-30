@@ -23,29 +23,54 @@ use virtax_storage::{
 const PATIENCE: Duration = Duration::from_secs(10);
 const POOL: u64 = 4 << 30;
 
-#[derive(Default)]
 struct Record {
+    pool: String,
     next: u64,
+    until: u64,
     held: Vec<Segment>,
+}
+
+impl Default for Record {
+    fn default() -> Self {
+        Self {
+            pool: "scratch".to_owned(),
+            next: 0,
+            until: POOL,
+            held: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
 struct FakeCluster(Arc<Mutex<Record>>);
 
 impl FakeCluster {
-    fn segment(&self, layer: AnyLayer) -> Segment {
+    fn within(pool: &str, from: u64, until: u64) -> Self {
+        Self(Arc::new(Mutex::new(Record {
+            pool: pool.to_owned(),
+            next: from,
+            until,
+            held: Vec::new(),
+        })))
+    }
+
+    fn segment(&self, layer: AnyLayer) -> Option<Segment> {
         let mut record = self.0.lock().expect("the record is there");
+        let at = record.next;
+        if at + virtax_storage::engine::SEGMENT > record.until {
+            return None;
+        }
         let segment = Segment {
-            on: "scratch".to_owned(),
-            at: record.next * virtax_storage::engine::SEGMENT,
+            on: record.pool.clone(),
+            at,
             r#use: Some(segment::Use::Held(virtax_storage::Held {
                 by: "worker-test".to_owned(),
                 layer: Some(layer),
             })),
         };
-        record.next += 1;
+        record.next += virtax_storage::engine::SEGMENT;
         record.held.push(segment.clone());
-        segment
+        Some(segment)
     }
 
     fn heard(&self, told: &told::Told) {
@@ -102,9 +127,12 @@ impl FakeCluster {
         match ask {
             asked::Ask::Volume(AskVolume { volume }) => self.volume(&volume, size),
             asked::Ask::Segment(virtax_storage::AskSegment { layer }) => {
-                answered::To::Segment(SegmentAnswer {
-                    segment: Some(self.segment(layer.expect("a segment is asked for a layer"))),
-                })
+                match self.segment(layer.expect("a segment is asked for a layer")) {
+                    Some(segment) => answered::To::Segment(SegmentAnswer {
+                        segment: Some(segment),
+                    }),
+                    None => answered::To::None(virtax_storage::PoolFull {}),
+                }
             }
             asked::Ask::Layer(virtax_storage::AskLayer { layer }) => {
                 let segments = self.holding(&memory(&layer));
@@ -181,16 +209,30 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
+        let fake = FakeModule::default();
+        Self::start_with(fake.clone(), Arc::new(fake), None).await
+    }
+
+    async fn start_with(
+        module: FakeModule,
+        serving: Arc<dyn Module>,
+        pools: Option<String>,
+    ) -> Self {
         static LOGS: std::sync::Once = std::sync::Once::new();
         LOGS.call_once(virtax_program::logs);
         let directory = tempfile::tempdir().expect("the fixture works");
         let config = directory.path().join("storage.toml");
+        let pools = pools.unwrap_or_else(|| {
+            format!(
+                "[pools.scratch]\nfile = \"{}\"\nsize = {POOL}\n",
+                directory.path().join("pool").display()
+            )
+        });
         std::fs::write(
             &config,
             format!(
-                "node = \"worker-test\"\nlocal = \"{}\"\nqueues = 2\n\n[pools.scratch]\nfile = \"{}\"\nsize = {POOL}\n",
+                "node = \"worker-test\"\nlocal = \"{}\"\nqueues = 2\n\n{pools}",
                 directory.path().join("local").display(),
-                directory.path().join("pool").display()
             ),
         )
         .expect("the fixture works");
@@ -200,11 +242,9 @@ impl Server {
             link: directory.path().join("link.sock"),
         };
         let stop = CancellationToken::new();
-        let module = FakeModule::default();
         let served = tokio::spawn({
             let stop = stop.clone();
-            let module: Arc<dyn Module> = Arc::new(module.clone());
-            async move { virtax_storage::serve(config, module, &sockets, stop).await }
+            async move { virtax_storage::serve(config, serving, &sockets, stop).await }
         });
         let server = Self {
             directory,
@@ -760,5 +800,340 @@ async fn a_guest_writes_its_block_through_vhost_user_and_reads_it_back_after_boo
         }
     }
     answering.abort();
+    server.stop().await;
+}
+
+struct Mapped {
+    address: *mut u8,
+    size: usize,
+    _memory: virtax_host_module::Memory,
+}
+
+impl Mapped {
+    fn of(control: &virtax_host_module::Control, region: &virtax_host_module::Region) -> Self {
+        let name = virtax_host_module::MemoryName::try_from(format!(
+            "virtax-server-{}-{}",
+            std::process::id(),
+            region.name
+        ))
+        .expect("a memory name");
+        control
+            .map(&region.name, &name, Bytes(0))
+            .expect("the module maps")
+            .expect("the region is there");
+        let memory = virtax_host_module::Memory::take(&name)
+            .expect("the module takes")
+            .expect("the memory is there");
+        let size = usize::try_from(memory.size().0).expect("a size");
+        // SAFETY: a shared mapping of the memory's descriptor, which Mapped keeps open.
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                std::os::fd::AsRawFd::as_raw_fd(memory.file()),
+                0,
+            )
+        };
+        assert_ne!(address, libc::MAP_FAILED);
+        Self {
+            address: address.cast(),
+            size,
+            _memory: memory,
+        }
+    }
+
+    fn page(&mut self, index: usize) -> &mut [u8] {
+        assert!((index + 1) * 4096 <= self.size);
+        // SAFETY: the page lies inside the live, writable mapping.
+        unsafe { std::slice::from_raw_parts_mut(self.address.add(index * 4096), 4096) }
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        // SAFETY: the address and size are those mmap returned.
+        unsafe { libc::munmap(self.address.cast(), self.size) };
+    }
+}
+
+fn stamp(index: usize) -> u8 {
+    (index % 251) as u8 + 1
+}
+
+#[tokio::test]
+#[ignore = "needs root and the host module loaded"]
+async fn a_layer_of_memory_goes_from_the_module_to_the_pool_and_back_into_the_module() {
+    const PAGES: usize = 4096;
+    let size = Bytes((PAGES * 4096) as u64);
+    let control = virtax_host_module::Control::open().unwrap();
+    let server = Server::start_with(
+        FakeModule::default(),
+        virtax_storage::memory::module(),
+        None,
+    )
+    .await;
+    let mut worker = server.talk().await;
+
+    let region = control.create(size, &[]).unwrap().unwrap();
+    let mut mapped = Mapped::of(&control, &region);
+    for index in (0..PAGES).step_by(3) {
+        mapped.page(index).fill(stamp(index));
+    }
+    let frozen = control.freeze(&region.name).unwrap().unwrap();
+    let Some(virtax_host_module::Under::Shared(shared)) = frozen.chain.under.last().cloned() else {
+        panic!("a frozen layer is shared");
+    };
+    worker.order(ordered::Order::Save(virtax_storage::OrderSave {
+        layer: shared.as_str().to_owned(),
+    }));
+    assert_eq!(
+        worker.told().await,
+        told::Told::Whole(virtax_storage::TellWhole {
+            layer: Some(memory(shared.as_str())),
+        })
+    );
+    drop(mapped);
+    control.remove(&region.name).unwrap().unwrap();
+    control.forget(&shared).unwrap().unwrap();
+
+    control.receive(&shared, size).unwrap().unwrap();
+    worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
+        layers: vec![shared.as_str().to_owned()],
+    }));
+    assert_eq!(
+        worker.told().await,
+        told::Told::Here(virtax_storage::TellHere {
+            layer: shared.as_str().to_owned(),
+        })
+    );
+    let again = control
+        .create(size, std::slice::from_ref(&shared))
+        .unwrap()
+        .unwrap();
+    let mut mapped = Mapped::of(&control, &again);
+    for index in 0..PAGES {
+        let want = match index % 3 {
+            0 => stamp(index),
+            _ => 0,
+        };
+        assert!(
+            mapped.page(index).iter().all(|byte| *byte == want),
+            "page {index} came back"
+        );
+    }
+    drop(mapped);
+    control.remove(&again.name).unwrap().unwrap();
+    control.forget(&shared).unwrap().unwrap();
+    drop(worker);
+    server.stop().await;
+}
+
+const LIMIT_BYTES: u64 = 16 << 30;
+const LIMIT_TIME: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct Patterned {
+    size: u64,
+    received: std::sync::atomic::AtomicU64,
+    wrong: std::sync::atomic::AtomicU64,
+    finished: std::sync::atomic::AtomicBool,
+}
+
+fn patterned_byte(at: u64) -> u8 {
+    ((at / 4096).wrapping_mul(31) ^ (at % 4096)) as u8
+}
+
+struct PatternSource(Arc<Patterned>);
+
+impl PageSource for PatternSource {
+    fn pages(&self) -> Vec<Pages> {
+        vec![Pages {
+            from: Bytes(0),
+            size: Bytes(self.0.size),
+        }]
+    }
+
+    fn read(&self, from: u64, into: &mut [u8]) -> io::Result<()> {
+        for (offset, byte) in into.iter_mut().enumerate() {
+            *byte = patterned_byte(from + offset as u64);
+        }
+        Ok(())
+    }
+}
+
+struct PatternSink(Arc<Patterned>);
+
+impl PageSink for PatternSink {
+    fn write(&self, from: u64, data: &[u8]) -> io::Result<()> {
+        let wrong = data
+            .iter()
+            .enumerate()
+            .filter(|(offset, byte)| **byte != patterned_byte(from + *offset as u64))
+            .count();
+        self.0
+            .wrong
+            .fetch_add(wrong as u64, std::sync::atomic::Ordering::Relaxed);
+        self.0
+            .received
+            .fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn finish(&self) -> io::Result<()> {
+        self.0
+            .finished
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+struct PatternModule(Arc<Patterned>);
+
+impl Module for PatternModule {
+    fn outgoing(&self, _: &MemoryLayerName) -> io::Result<Box<dyn PageSource>> {
+        Ok(Box::new(PatternSource(self.0.clone())))
+    }
+
+    fn incoming(&self, _: &MemoryLayerName) -> io::Result<Box<dyn PageSink>> {
+        Ok(Box::new(PatternSink(self.0.clone())))
+    }
+}
+
+fn number(name: &str) -> Option<u64> {
+    std::env::var(name).ok().map(|value| {
+        value
+            .parse()
+            .unwrap_or_else(|_| panic!("{name} is a number"))
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "reaches the pool: run by worker/storage/try/on-pool on a worker"]
+async fn a_layer_of_memory_and_a_frozen_layer_of_a_disk_go_into_the_pool_and_memory_comes_back() {
+    let over = std::env::var_os("VIRTAX_TRY_OVER_THE_LIMIT").is_some();
+    let bytes = number("VIRTAX_TRY_BYTES").unwrap_or(256 << 20);
+    assert!(
+        over || bytes <= LIMIT_BYTES,
+        "{bytes} bytes is over the limit of {LIMIT_BYTES}; refusing without --over-the-limit"
+    );
+    let from = number("VIRTAX_TRY_POOL_FROM")
+        .expect("VIRTAX_TRY_POOL_FROM says where this test may write");
+    let until = number("VIRTAX_TRY_POOL_UNTIL")
+        .expect("VIRTAX_TRY_POOL_UNTIL says where this test must stop");
+    let paths: Vec<String> = wanted("VIRTAX_TRY_PATHS")
+        .split(',')
+        .map(|path| format!("\"{path}\""))
+        .collect();
+    let pools = format!(
+        "[target]\npaths = [{}]\nsubsystem = \"{}\"\nhost_nqn = \"{}\"\nhost_id = \"{}\"\n\n[pools.pool]\nnguid = \"{}\"\n",
+        paths.join(", "),
+        wanted("VIRTAX_TRY_SUBSYSTEM"),
+        wanted("VIRTAX_TRY_HOST_NQN"),
+        wanted("VIRTAX_TRY_HOST_ID"),
+        wanted("VIRTAX_TRY_NGUID"),
+    );
+    let patterned = Arc::new(Patterned {
+        size: bytes,
+        ..Patterned::default()
+    });
+    let server = Server::start_with(
+        FakeModule::default(),
+        Arc::new(PatternModule(patterned.clone())),
+        Some(pools),
+    )
+    .await;
+    let mut worker = server.talk().await;
+    worker.cluster = FakeCluster::within("pool", from, until);
+    let run = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    );
+    let layer = format!("server-try-{run}");
+    let volume = format!("server-try-disk-{run}");
+
+    let ran = tokio::time::timeout(
+        if over { Duration::MAX } else { LIMIT_TIME },
+        async {
+            let started = tokio::time::Instant::now();
+            worker.order(ordered::Order::Save(virtax_storage::OrderSave {
+                layer: layer.clone(),
+            }));
+            assert_eq!(
+                worker.told().await,
+                told::Told::Whole(virtax_storage::TellWhole {
+                    layer: Some(memory(&layer)),
+                })
+            );
+            let saved = started.elapsed();
+            let started = tokio::time::Instant::now();
+            worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
+                layers: vec![layer.clone()],
+            }));
+            assert_eq!(
+                worker.told().await,
+                told::Told::Here(virtax_storage::TellHere {
+                    layer: layer.clone(),
+                })
+            );
+            let brought = started.elapsed();
+            let rate = |took: Duration| bytes as f64 / took.as_secs_f64() / f64::from(1 << 20);
+            eprintln!(
+                "virtax-try: {bytes} bytes of memory saved in {saved:?} ({:.0} MiB/s) and brought in {brought:?} ({:.0} MiB/s)",
+                rate(saved),
+                rate(brought)
+            );
+
+            worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
+                volume: volume.clone(),
+            }));
+            worker.answer_volume(&volume, 1 << 30).await;
+            worker.order(ordered::Order::Freeze(virtax_storage::OrderFreeze {
+                volume: volume.clone(),
+                live: format!("{volume}-live-2"),
+            }));
+            let mut frozen = false;
+            let mut whole = false;
+            while !(frozen && whole) {
+                match worker.told().await {
+                    told::Told::Frozen(_) => frozen = true,
+                    told::Told::Whole(virtax_storage::TellWhole {
+                        layer:
+                            Some(AnyLayer {
+                                kind: Some(any_layer::Kind::Disk(done)),
+                            }),
+                    }) if done == format!("{volume}-live") => whole = true,
+                    _ => {}
+                }
+            }
+            eprintln!("virtax-try: a frozen layer of a disk is whole in the pool");
+        },
+    )
+    .await;
+    assert!(
+        ran.is_ok(),
+        "the run went over {LIMIT_TIME:?}; refusing without --over-the-limit"
+    );
+    assert!(
+        patterned
+            .finished
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+    assert_eq!(
+        patterned
+            .received
+            .load(std::sync::atomic::Ordering::Relaxed),
+        bytes
+    );
+    assert_eq!(
+        patterned.wrong.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    drop(worker);
     server.stop().await;
 }

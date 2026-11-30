@@ -9,7 +9,7 @@ publish.workspace = true
 acpi_tables.workspace = true
 anyhow.workspace = true
 clap.workspace = true
-kvm-bindings.workspace = true
+kvm-bindings = { workspace = true, features = ["serde"] }
 kvm-ioctls.workspace = true
 libc.workspace = true
 linux-loader.workspace = true
@@ -30,6 +30,7 @@ virtio-queue.workspace = true
 vm-memory.workspace = true
 vm-superio.workspace = true
 vmm-sys-util.workspace = true
+zerocopy.workspace = true
 
 [build-dependencies]
 protox.workspace = true
@@ -37,6 +38,7 @@ tonic-prost-build.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio-util.workspace = true
 virtax-program = { workspace = true, features = ["testing"] }
 
 [lints]

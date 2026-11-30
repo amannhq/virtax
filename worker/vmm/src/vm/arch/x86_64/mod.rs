@@ -3,6 +3,7 @@ mod boot;
 mod cpu;
 mod layout;
 mod legacy;
+mod state;
 
 use std::sync::{Arc, Mutex};
 
@@ -11,6 +12,11 @@ use tokio::sync::mpsc::UnboundedSender;
 use vm_memory::GuestMemoryMmap;
 
 pub use layout::{Stretch, ram};
+pub use legacy::Clock;
+pub use state::{Host, restore_chips, restore_processor, save_chips, save_processor};
+
+pub const ARCHITECTURE: crate::proto::saved::Architecture =
+    crate::proto::saved::Architecture::X8664;
 
 use crate::fitting::Boot;
 use crate::vm::Ending;
@@ -42,6 +48,7 @@ pub fn devices(
     size: u64,
     serial: Shared,
     root: &Arc<Mutex<Root>>,
+    clock: Arc<Mutex<Clock>>,
     endings: &UnboundedSender<Ending>,
 ) {
     ports.insert(u64::from(layout::SERIAL), 8, serial);
@@ -55,11 +62,7 @@ pub fn devices(
         3,
         shared(legacy::Power::new(endings.clone())),
     );
-    ports.insert(
-        u64::from(layout::CLOCK),
-        2,
-        shared(legacy::Clock::default()),
-    );
+    ports.insert(u64::from(layout::CLOCK), 2, clock);
     let (ecam, configuration) = pci::devices(root);
     ports.insert(u64::from(layout::PCI_PORTS), 8, configuration);
     memory.insert(layout::ECAM, layout::ECAM_SIZE, ecam);
