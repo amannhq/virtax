@@ -2,7 +2,7 @@
 set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
 
-tree=${1:?usage: frozen-on-worker DIRECTORY-FROM-HEADERS [HOST]}
+tree=${1:?usage: carry-on-worker DIRECTORY-FROM-HEADERS [HOST]}
 host=${2:-worker-1}
 tree=$(cd "$tree" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
@@ -19,8 +19,12 @@ lock=/run/lock/virtax-host.lock
 cd "$repository"
 export VIRTAX_KERNEL_HEADERS=$tree/linux
 cargo build --release --package virtax-vmm
-test=$(cargo test --release --package virtax-vmm --test frozen --no-run --message-format=json |
+frozen=$(cargo test --release --package virtax-vmm --test frozen --no-run --message-format=json |
     grep -o '"executable":"[^"]*/frozen-[^"]*"' | cut -d'"' -f4)
+carry=$(cargo test --release --package virtax-vmm --test carry --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/carry-[^"]*"' | cut -d'"' -f4)
+daemon=$(command -v qemu-storage-daemon)
+uring=$(ldd "$daemon" | grep -o '/[^ ]*liburing[^ ]*')
 cargo build --package virtax-host-module
 release=$(cat "$tree/linux/include/config/kernel.release")
 host_module=""
@@ -33,9 +37,10 @@ done
 test -n "$host_module" || { echo "no host module was built for $release" >&2; exit 1; }
 
 ssh "$host" "test \"\$(uname -r)\" = '$release' && test ! -e $work"
-ssh "$host" "mkdir -p $work"
-scp -q target/release/virtax-vmm "$test" "$cache/vmlinuz" "$cache/root.ext4" "$host_module" "$host:$work/"
-ssh "$host" sudo flock -w 3600 $lock bash -s -- "$(basename "$test")" <<REMOTE
+ssh "$host" "mkdir -p $work/lib"
+scp -q target/release/virtax-vmm "$frozen" "$carry" "$daemon" "$cache/vmlinuz" "$cache/root.ext4" "$host_module" "$host:$work/"
+scp -q "$uring" "$host:$work/lib/"
+ssh "$host" sudo flock -w 3600 $lock bash -s -- "$(basename "$frozen")" "$(basename "$carry")" <<REMOTE
 set -euo pipefail
 cleanup() {
     if grep -q '^virtax_host ' /proc/modules; then
@@ -88,5 +93,18 @@ VIRTAX_TRY_ADDRESS=$network.2 \
 VIRTAX_TRY_CPUS=${VIRTAX_TRY_CPUS:-4} \
 VIRTAX_TRY_MEMORY_MIB=${VIRTAX_TRY_MEMORY_MIB:-1024} \
     ./"\$1" --ignored --nocapture
+ip link set $second nomaster
+ip link set $tap master $bridge
+ip neigh flush dev $bridge
+TMPDIR=$work \
+VIRTAX_LOG=${VIRTAX_LOG:-info} \
+VIRTAX_TRY_MODULE=1 \
+VIRTAX_TRY_STORAGE_DAEMON=$work/qemu-storage-daemon \
+LD_LIBRARY_PATH=$work/lib \
+VIRTAX_TRY_KERNEL=$work/vmlinuz \
+VIRTAX_TRY_ROOT=$work/root.ext4 \
+VIRTAX_TRY_TAP=$tap \
+VIRTAX_TRY_ADDRESS=$network.2 \
+    ./"\$2" --ignored --nocapture
 dmesg | grep -iE "virtax|bug:|oops|bad page" | tail -n 10 || true
 REMOTE

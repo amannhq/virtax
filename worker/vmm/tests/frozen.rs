@@ -442,4 +442,8 @@ async fn a_second_vmm_carries_on_over_the_frozen_layer() {
         drop(vmm.console);
         assert!(vmm.running.stop().await.success());
     }
+    for region in [&second_region.name, &first_region.name] {
+        control.remove(region).unwrap().unwrap();
+    }
+    println!("virtax-try: both regions are given up");
 }

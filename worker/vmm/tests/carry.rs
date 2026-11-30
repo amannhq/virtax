@@ -80,7 +80,9 @@ impl Drop for Daemon {
 }
 
 fn serve_volume(disk: &Path, socket: &Path, queues: u16) -> Daemon {
-    let child = Command::new("qemu-storage-daemon")
+    let program =
+        optional("VIRTAX_TRY_STORAGE_DAEMON").unwrap_or_else(|| "qemu-storage-daemon".into());
+    let child = Command::new(program)
         .arg("--blockdev")
         .arg(format!(
             "driver=file,node-name=disk,filename={}",
@@ -303,7 +305,23 @@ async fn a_machine_saved_while_paused_carries_on_from_its_state() {
         files: Default::default(),
         state: None,
     };
-    let backing = Backing::File(Arc::new(memory::plain(size).unwrap()));
+    let module = optional("VIRTAX_TRY_MODULE").map(|_| {
+        let control = virtax_host_module::Control::open().expect("the host module is loaded");
+        let region = control.create(Bytes(size), &[]).unwrap().unwrap();
+        let name =
+            virtax_host_module::MemoryName::try_from(format!("virtax-try-{}", std::process::id()))
+                .unwrap();
+        control.map(&region.name, &name, Bytes(0)).unwrap().unwrap();
+        println!(
+            "virtax-try: the machine's memory is {name} in the host module, region {}",
+            region.name
+        );
+        (control, region, name)
+    });
+    let backing = match &module {
+        Some((_, _, name)) => Backing::Module(name.clone()),
+        None => Backing::File(Arc::new(memory::plain(size).unwrap())),
+    };
 
     let (mut console, out) = Console::open();
     let first = {
@@ -417,6 +435,10 @@ async fn a_machine_saved_while_paused_carries_on_from_its_state() {
     println!("\nvirtax-try: the machine went on where it was, uptime {before} then {after}");
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
     assert_eq!(ledger.lock().unwrap().detached.len(), 2);
+    if let Some((control, region, _)) = &module {
+        control.remove(&region.name).unwrap().unwrap();
+        println!("virtax-try: the region is given up");
+    }
     stop.cancel();
     serving.await.unwrap().unwrap();
 }
