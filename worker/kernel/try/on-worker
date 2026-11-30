@@ -41,7 +41,7 @@ fi
 since=\$(date '+%Y-%m-%d %H:%M:%S')
 insmod $work/virtax_host.ko
 echo "virtax-try: loaded: \$(grep '^virtax_host ' /proc/modules)"
-VIRTAX_TRY_PAGES=${VIRTAX_TRY_PAGES:-} VIRTAX_TRY_THREADS=${VIRTAX_TRY_THREADS:-} VIRTAX_TRY_DIR=$work $work/"\$1" --ignored --nocapture --test-threads 1 \$2
+VIRTAX_TRY_PAGES=${VIRTAX_TRY_PAGES:-} VIRTAX_TRY_THREADS=${VIRTAX_TRY_THREADS:-} VIRTAX_TRY_DIR=$work $work/"\$1" --ignored --nocapture --test-threads 1 \${2:-}
 echo "virtax-try: the test passed"
 journalctl -k --since "\$since" --no-pager | grep -iE "virtax|bug|warn|oops|bad page|call trace" || true
 REMOTE
