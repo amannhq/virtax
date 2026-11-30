@@ -11,6 +11,8 @@ pub const NO_SUCH_REGION: u32 = 2;
 pub const LAYER_EXISTS: u32 = 3;
 pub const NOT_SHARED: u32 = 4;
 pub const NO_SUCH_MEMORY: u32 = 5;
+pub const LAYER_IN_USE: u32 = 6;
+pub const REGION_IN_USE: u32 = 7;
 
 pub const PROVIDED: u32 = 0;
 pub const SHARED: u32 = 1;
@@ -94,6 +96,53 @@ pub struct Written {
 }
 
 #[repr(C)]
+pub struct Receive {
+    pub layer: Name,
+    pub size: u64,
+    pub failure: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+pub struct Holds {
+    pub layer: Name,
+    pub runs: u64,
+    pub capacity: u64,
+    pub count: u64,
+    pub failure: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+pub struct Remove {
+    pub region: Name,
+    pub failure: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+pub struct Forget {
+    pub layer: Name,
+    pub failure: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+pub struct Open {
+    pub layer: Name,
+    pub size: u64,
+    pub failure: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+pub struct Runs {
+    pub runs: u64,
+    pub capacity: u64,
+    pub count: u64,
+}
+
+#[repr(C)]
 pub struct Take {
     pub memory: Name,
     pub size: u64,
@@ -107,7 +156,15 @@ nix::ioctl_readwrite!(export, b'x', 3, Export);
 nix::ioctl_readwrite!(map, b'x', 4, Map);
 nix::ioctl_readwrite!(freeze, b'x', 5, Freeze);
 nix::ioctl_readwrite!(written, b'x', 6, Written);
+nix::ioctl_readwrite!(receive, b'x', 7, Receive);
+nix::ioctl_readwrite!(holds, b'x', 8, Holds);
+nix::ioctl_readwrite!(remove, b'x', 9, Remove);
+nix::ioctl_readwrite!(forget, b'x', 10, Forget);
 nix::ioctl_readwrite!(take, b'x', 1, Take);
+nix::ioctl_readwrite!(outgoing, b'x', 1, Open);
+nix::ioctl_readwrite!(incoming, b'x', 2, Open);
+nix::ioctl_readwrite!(pages, b'x', 3, Runs);
+nix::ioctl_none!(finish, b'x', 4);
 
 /// # Safety
 /// The type is made only of integers and arrays of them, so that all zeroes is a valid value.
@@ -125,4 +182,6 @@ macro_rules! plain {
     )*};
 }
 
-plain!(Import, Create, Export, Map, Freeze, Written, Take);
+plain!(
+    Import, Create, Export, Map, Freeze, Written, Receive, Holds, Remove, Forget, Open, Runs, Take
+);
