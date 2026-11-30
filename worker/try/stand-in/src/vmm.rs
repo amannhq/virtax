@@ -155,7 +155,7 @@ impl Console {
         self.typing
             .send(ConsoleRequest {
                 typed: Some(Characters {
-                    bytes: format!("{command}; echo {mark}-$((40 + 2))\n").into_bytes(),
+                    bytes: format!("{command}; echo {mark}-$((40+2))\n").into_bytes(),
                 }),
             })
             .await
@@ -163,11 +163,22 @@ impl Console {
         self.wait(&format!("{mark}-42"), patience).await?;
         let seen = self.seen.lock().expect("the console is not poisoned");
         let output = seen[begin.min(self.cursor)..self.cursor].to_owned();
-        Ok(output
+        let lines: Vec<&str> = output
             .lines()
             .map(|line| line.trim_end_matches('\r'))
+            .collect();
+        let mut echoed = String::new();
+        let typed = lines
+            .iter()
+            .position(|line| {
+                echoed.push_str(line);
+                echoed.contains("$((40+2))")
+            })
+            .map_or(0, |at| at + 1);
+        Ok(lines[typed..]
+            .iter()
             .filter(|line| !line.contains(&mark))
-            .map(str::to_owned)
+            .map(|line| (*line).to_owned())
             .collect())
     }
 }
