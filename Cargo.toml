@@ -47,6 +47,7 @@ aya-obj = "0.6"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
+crc32c = "0.6"
 hyper-util = { version = "0.1", features = ["tokio"] }
 include_dir = "0.7"
 kvm-bindings = { version = "0.14", features = ["fam-wrappers"] }
