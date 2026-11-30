@@ -159,6 +159,12 @@ pub struct CannotStart {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the machine's state cannot be taken now")]
+pub struct CannotSave {
+    pub why: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the machine cannot do this in the phase it is in")]
 pub struct WrongPhase {
     pub phase: Phase,
