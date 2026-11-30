@@ -199,11 +199,30 @@ impl PoolVolume {
             namespace,
             limits,
             config.connections,
-        );
+        )
+        .map_err(|e| PoolError::Unreachable {
+            path: target.paths[0],
+            fault: Fault::from(e),
+        })?;
         volume::start(&shared, controllers)?;
         Ok(Self {
             handle: Arc::new(Handle { shared }),
         })
+    }
+
+    #[cfg(test)]
+    fn kill_connection(&self, lane: usize) -> bool {
+        self.shared().kill_lane(lane)
+    }
+
+    #[cfg(test)]
+    fn connections_up(&self) -> usize {
+        self.shared().lanes_up()
+    }
+
+    #[cfg(test)]
+    fn largest_command(&self) -> u64 {
+        self.shared().limits.transfer
     }
 
     fn shared(&self) -> &Arc<Shared> {
@@ -255,8 +274,37 @@ impl PoolVolume {
         self.shared().submit(&op, works);
     }
 
-    /// `done` runs once, on a thread of this client; it must not wait for this volume.
+    fn later<T: Send + 'static>(
+        &self,
+        done: impl FnOnce(T) + Send + 'static,
+    ) -> impl FnOnce(T) + Send + 'static {
+        let jobs = self.shared().completions.clone();
+        move |outcome| {
+            let _ = jobs.send(Box::new(move || done(outcome)));
+        }
+    }
+
+    /// `done` runs once, on one of the volume's few completion threads, never on the caller's.
     pub fn read_then(
+        &self,
+        at: u64,
+        len: usize,
+        done: impl FnOnce(Result<Vec<u8>, PoolError>) + Send + 'static,
+    ) {
+        self.read_into(at, len, self.later(done));
+    }
+
+    /// `done` runs once, on one of the volume's few completion threads, never on the caller's.
+    pub fn write_then(
+        &self,
+        at: u64,
+        data: Arc<[u8]>,
+        done: impl FnOnce(Result<(), PoolError>) + Send + 'static,
+    ) {
+        self.write_from(at, data, self.later(done));
+    }
+
+    fn read_into(
         &self,
         at: u64,
         len: usize,
@@ -280,8 +328,7 @@ impl PoolVolume {
         self.run(works, Finish::Read(Box::new(done)));
     }
 
-    /// `done` runs once, on a thread of this client; it must not wait for this volume.
-    pub fn write_then(
+    fn write_from(
         &self,
         at: u64,
         data: Arc<[u8]>,
@@ -353,7 +400,7 @@ impl PoolVolume {
     /// `Unaligned` or `OutOfRange` for a range that is not whole blocks inside the volume; otherwise
     /// `Refused`, `TimedOut`, `Lost` or `Unavailable` for the first command that failed for good.
     pub fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolError> {
-        let data = wait(|done| self.read_then(at, into.len(), done))?;
+        let data = wait(|done| self.read_into(at, into.len(), done))?;
         into.copy_from_slice(&data);
         Ok(())
     }
@@ -362,7 +409,7 @@ impl PoolVolume {
     /// As [`PoolVolume::read`]. A write is safe only once a later [`PoolVolume::flush`] has succeeded.
     pub fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolError> {
         let data: Arc<[u8]> = Arc::from(data);
-        wait(|done| self.write_then(at, data, done))
+        wait(|done| self.write_from(at, data, done))
     }
 
     /// # Errors

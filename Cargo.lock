@@ -1711,6 +1711,7 @@ dependencies = [
  "bytes",
  "thiserror",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

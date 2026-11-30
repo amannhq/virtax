@@ -1,12 +1,12 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::Target;
-use crate::command::{Command, Op, Session, Work, lock};
+use crate::command::{Command, Job, Op, Session, Work, completions, lock};
 use crate::controller::Controller;
 use crate::error::{Fault, PoolError};
 use crate::link::{Link, Outcome};
@@ -16,13 +16,14 @@ pub(crate) const QUEUES: u16 = 2;
 pub(crate) const DEPTH: u16 = 32;
 pub(crate) const LARGEST_COMMAND: u64 = 1 << 20;
 pub(crate) const ATTEMPTS: u32 = 5;
-pub(crate) const KATO: Duration = Duration::from_secs(10);
+pub(crate) const KATO: Duration = Duration::from_secs(30);
 const KEEP_ALIVE_EVERY: Duration = Duration::from_millis(2500);
 const TICK: Duration = Duration::from_millis(50);
 const QUEUE_FAILURES: u32 = 3;
 const BACKOFF_FIRST: Duration = Duration::from_millis(100);
 const BACKOFF_MOST: Duration = Duration::from_secs(5);
 const ZEROES_MOST_BLOCKS: u64 = 1 << 16;
+const COMPLETION_THREADS: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Namespace {
@@ -56,8 +57,8 @@ impl Limits {
                 largest: floor(
                     controllers
                         .iter()
-                        .filter_map(|c| c.largest_zeroes())
-                        .fold(LARGEST_COMMAND.min(ZEROES_MOST_BLOCKS << shift), u64::min),
+                        .map(|c| c.largest_zeroes().unwrap_or(LARGEST_COMMAND))
+                        .fold(ZEROES_MOST_BLOCKS << shift, u64::min),
                 ),
             },
             false => Zeroes::Written,
@@ -126,6 +127,7 @@ pub(crate) struct Shared {
     pub namespace: Namespace,
     pub limits: Limits,
     pub zeroes: Arc<[u8]>,
+    pub completions: mpsc::Sender<Job>,
     lanes: Vec<Lane>,
     next: AtomicUsize,
     backlog: Mutex<VecDeque<Command>>,
@@ -161,17 +163,18 @@ impl Shared {
         namespace: Namespace,
         limits: Limits,
         controllers: usize,
-    ) -> Arc<Self> {
+    ) -> std::io::Result<Arc<Self>> {
         let zeroes = match limits.zeroes {
             Zeroes::Written => Arc::from(vec![0u8; limits.transfer as usize]),
             Zeroes::Command { .. } => Arc::from(Vec::new()),
         };
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             target,
             timeout,
             namespace,
             limits,
             zeroes,
+            completions: completions(controllers.max(COMPLETION_THREADS))?,
             lanes: (0..controllers * usize::from(QUEUES))
                 .map(|_| Lane {
                     link: RwLock::new(None),
@@ -184,7 +187,7 @@ impl Shared {
             closing: AtomicBool::new(false),
             wakes: (0..controllers).map(|_| Wake::default()).collect(),
             sessions: AtomicU64::new(0),
-        })
+        }))
     }
 
     pub fn is_closing(&self) -> bool {
@@ -333,6 +336,26 @@ impl Shared {
             .collect()
     }
 
+    #[cfg(test)]
+    pub fn kill_lane(&self, lane: usize) -> bool {
+        match self.lanes.get(lane).and_then(Lane::get) {
+            Some(link) if !link.is_broken() => {
+                link.kill(Fault::Closed);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn lanes_up(&self) -> usize {
+        self.lanes
+            .iter()
+            .filter_map(Lane::get)
+            .filter(|l| !l.is_broken())
+            .count()
+    }
+
     pub fn close(&self) {
         self.closing.store(true, Ordering::SeqCst);
         for lane in &self.lanes {
@@ -447,8 +470,9 @@ impl Shared {
     fn supervise(self: Arc<Self>, index: usize, mut state: State) {
         loop {
             if self.is_closing() {
-                if let State::Up(up) = &state {
-                    self.teardown(up, &Fault::Closing);
+                if let State::Up(mut up) = state {
+                    self.teardown(&up, &Fault::Closing);
+                    up.controller.shut_down();
                 }
                 return;
             }
