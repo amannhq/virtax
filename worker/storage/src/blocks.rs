@@ -1,0 +1,454 @@
+use std::collections::HashMap;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+
+use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+use tokio::io::unix::AsyncFd;
+use tonic::transport::server::UdsConnectInfo;
+use tonic::{Request, Response, Status};
+use virtax_machine::VolumeName;
+use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
+
+use crate::engine::{Disk, Engine, EngineError};
+use crate::vhost;
+
+const NAME: usize = 64;
+const SOCKET_PATH: usize = 107;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pid(i32);
+
+impl std::fmt::Display for Pid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+struct Ending {
+    stop: EventFd,
+    stopped: AtomicBool,
+    connection: Mutex<Option<UnixStream>>,
+}
+
+impl Ending {
+    fn end(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Err(error) = self.stop.write(1) {
+            tracing::error!(%error, "cannot stop serving a volume");
+        }
+        if let Some(connection) = locked(&self.connection).as_ref() {
+            let _ = connection.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+struct Attachment {
+    pid: Pid,
+    generation: u64,
+    ending: Arc<Ending>,
+    thread: Option<JoinHandle<()>>,
+    watcher: Option<tokio::task::AbortHandle>,
+}
+
+impl Attachment {
+    fn end(mut self) {
+        self.ending.end();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        if let Some(watcher) = self.watcher.take() {
+            watcher.abort();
+        }
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Inner {
+    engine: Arc<Engine>,
+    vhost: PathBuf,
+    queues: u16,
+    attached: Mutex<HashMap<VolumeName, Attachment>>,
+    generations: AtomicU64,
+    changing: tokio::sync::Mutex<()>,
+}
+
+impl Inner {
+    fn release(&self, volume: &VolumeName, generation: u64) -> Option<Attachment> {
+        let mut attached = locked(&self.attached);
+        match attached.get(volume) {
+            Some(attachment) if attachment.generation == generation => attached.remove(volume),
+            _ => None,
+        }
+    }
+}
+
+pub struct Blocks {
+    inner: Arc<Inner>,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Refused {
+    #[error(
+        "a volume served to a vmm is named with letters, digits, '.', '_' and '-', not starting with '.', in at most {NAME} bytes"
+    )]
+    Name,
+    #[error("no such volume")]
+    NoSuchVolume,
+    #[error("the vmm's process cannot be told from its connection")]
+    Unknown,
+    #[error("the storage server is stopping")]
+    Stopping,
+    #[error("cannot serve the volume")]
+    Io(#[source] std::io::Error),
+    #[error(transparent)]
+    Engine(EngineError),
+}
+
+impl Refused {
+    fn status(&self, volume: &VolumeName) -> Status {
+        match self {
+            Self::NoSuchVolume => virtax_program::failure(
+                tonic::Code::NotFound,
+                self,
+                "virtax.storage.NoSuchVolume",
+                &crate::NoSuchVolume {
+                    volume: volume.as_str().to_owned(),
+                },
+            ),
+            Self::Name => Status::invalid_argument(self.to_string()),
+            Self::Unknown => Status::permission_denied(self.to_string()),
+            Self::Stopping => Status::unavailable(self.to_string()),
+            Self::Io(error) => Status::unavailable(format!("{self}: {error}")),
+            Self::Engine(error) => Status::unavailable(error.to_string()),
+        }
+    }
+}
+
+fn peer<T>(request: &Request<T>) -> Result<Pid, Refused> {
+    request
+        .extensions()
+        .get::<UdsConnectInfo>()
+        .and_then(|info| info.peer_cred)
+        .and_then(|credentials| credentials.pid())
+        .map(Pid)
+        .ok_or(Refused::Unknown)
+}
+
+fn named(volume: &str) -> Result<VolumeName, Refused> {
+    let usable = !volume.is_empty()
+        && volume.len() <= NAME
+        && !volume.starts_with('.')
+        && volume
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    match usable {
+        true => Ok(VolumeName::from(volume)),
+        false => Err(Refused::Name),
+    }
+}
+
+pub fn socket(vhost: &Path, volume: &VolumeName) -> PathBuf {
+    vhost.join(format!("{volume}.sock"))
+}
+
+fn pidfd(pid: Pid) -> std::io::Result<OwnedFd> {
+    // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid.0, 0) };
+    match i32::try_from(fd) {
+        Ok(fd) if fd >= 0 => {
+            // SAFETY: the kernel just returned this descriptor, and nothing else owns it.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+impl Blocks {
+    pub fn new(engine: Arc<Engine>, vhost: PathBuf, queues: u16) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                engine,
+                vhost,
+                queues,
+                attached: Mutex::new(HashMap::new()),
+                generations: AtomicU64::new(0),
+                changing: tokio::sync::Mutex::new(()),
+            }),
+        }
+    }
+
+    pub fn stop(&self) {
+        let all: Vec<Attachment> = locked(&self.inner.attached)
+            .drain()
+            .map(|(_, a)| a)
+            .collect();
+        for attachment in all {
+            attachment.end();
+        }
+    }
+
+    async fn attach(&self, pid: Pid, volume: VolumeName) -> Result<(), Refused> {
+        let engine = self.inner.engine.clone();
+        let warming = volume.clone();
+        let disk = tokio::task::spawn_blocking(move || engine.warm(&warming))
+            .await
+            .map_err(|_| Refused::Stopping)?
+            .map_err(|error| match error {
+                EngineError::NoSuchVolume(_) => Refused::NoSuchVolume,
+                EngineError::Unanswered(_) | EngineError::Stopped => Refused::Stopping,
+                other => Refused::Engine(other),
+            })?;
+        let _changing = self.inner.changing.lock().await;
+        let earlier = {
+            let mut attached = locked(&self.inner.attached);
+            match attached.get(&volume) {
+                Some(attachment) if attachment.pid == pid => return Ok(()),
+                Some(_) => attached.remove(&volume),
+                None => None,
+            }
+        };
+        if let Some(earlier) = earlier {
+            tracing::info!(%volume, earlier = %earlier.pid, %pid, "another vmm takes the volume");
+            tokio::task::spawn_blocking(move || earlier.end())
+                .await
+                .map_err(|_| Refused::Stopping)?;
+        }
+        let process = pidfd(pid).map_err(Refused::Io)?;
+        let generation = self.inner.generations.fetch_add(1, Ordering::Relaxed);
+        let path = socket(&self.inner.vhost, &volume);
+        if path.as_os_str().len() > SOCKET_PATH {
+            return Err(Refused::Name);
+        }
+        std::fs::create_dir_all(&self.inner.vhost).map_err(Refused::Io)?;
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(Refused::Io(error));
+            }
+            _ => {}
+        }
+        let listener = UnixListener::bind(&path).map_err(Refused::Io)?;
+        listener.set_nonblocking(true).map_err(Refused::Io)?;
+        let ending = Arc::new(Ending {
+            stop: EventFd::new(EFD_NONBLOCK).map_err(Refused::Io)?,
+            stopped: AtomicBool::new(false),
+            connection: Mutex::new(None),
+        });
+        let serving = Serving {
+            inner: self.inner.clone(),
+            volume: volume.clone(),
+            pid,
+            generation,
+            disk,
+            listener,
+            path,
+            ending: ending.clone(),
+        };
+        let thread = std::thread::Builder::new()
+            .name("virtax-blk".into())
+            .spawn(move || serving.run())
+            .map_err(Refused::Io)?;
+        let watcher = watch(self.inner.clone(), volume.clone(), generation, process);
+        locked(&self.inner.attached).insert(
+            volume.clone(),
+            Attachment {
+                pid,
+                generation,
+                ending,
+                thread: Some(thread),
+                watcher: Some(watcher),
+            },
+        );
+        tracing::info!(%volume, %pid, "attached");
+        Ok(())
+    }
+
+    async fn detach(&self, pid: Pid, volume: VolumeName) -> Result<(), Refused> {
+        let _changing = self.inner.changing.lock().await;
+        let attachment = {
+            let mut attached = locked(&self.inner.attached);
+            match attached.get(&volume) {
+                Some(attachment) if attachment.pid == pid => attached.remove(&volume),
+                _ => None,
+            }
+        }
+        .ok_or(Refused::NoSuchVolume)?;
+        tokio::task::spawn_blocking(move || attachment.end())
+            .await
+            .map_err(|_| Refused::Stopping)?;
+        tracing::info!(%volume, %pid, "detached");
+        Ok(())
+    }
+}
+
+fn watch(
+    inner: Arc<Inner>,
+    volume: VolumeName,
+    generation: u64,
+    process: OwnedFd,
+) -> tokio::task::AbortHandle {
+    tokio::spawn(async move {
+        // SAFETY: the pidfd is owned by the AsyncFd alone and is neither replaced nor closed while
+        // it is registered.
+        match unsafe { AsyncFd::register(process) } {
+            Ok(process) => {
+                if let Err(error) = process.readable().await {
+                    tracing::warn!(%error, "cannot watch a vmm");
+                    return;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cannot watch a vmm");
+                return;
+            }
+        }
+        if let Some(attachment) = inner.release(&volume, generation) {
+            tracing::info!(%volume, pid = %attachment.pid, "the vmm is gone; the volume is let go");
+            let _ = tokio::task::spawn_blocking(move || attachment.end()).await;
+        }
+    })
+    .abort_handle()
+}
+
+struct Serving {
+    inner: Arc<Inner>,
+    volume: VolumeName,
+    pid: Pid,
+    generation: u64,
+    disk: Arc<Disk>,
+    listener: UnixListener,
+    path: PathBuf,
+    ending: Arc<Ending>,
+}
+
+impl Serving {
+    fn run(self) {
+        if let Some(stream) = self.accept() {
+            tracing::info!(volume = %self.volume, pid = %self.pid, "the vmm connected");
+            let id = vhost::id(self.volume.as_str());
+            match vhost::serve(stream, self.disk.clone(), id, self.inner.queues) {
+                Ok(()) => tracing::info!(volume = %self.volume, "the vmm disconnected"),
+                Err(error) => {
+                    tracing::warn!(volume = %self.volume, %error, "the vmm's connection ended")
+                }
+            }
+        }
+        if let Err(error) = std::fs::remove_file(&self.path) {
+            tracing::warn!(path = %self.path.display(), %error, "cannot remove a volume's socket");
+        }
+        drop(self.inner.release(&self.volume, self.generation));
+    }
+
+    fn accept(&self) -> Option<UnixStream> {
+        loop {
+            let mut polled = [
+                libc::pollfd {
+                    fd: self.listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.ending.stop.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: polled is an array of two pollfd that outlives the call.
+            let polling = unsafe { libc::poll(polled.as_mut_ptr(), 2, -1) };
+            if polling < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                tracing::error!(volume = %self.volume, "cannot wait for the vmm");
+                return None;
+            }
+            if polled[1].revents != 0 {
+                return None;
+            }
+            let stream = match self.listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(error) => {
+                    tracing::warn!(volume = %self.volume, %error, "cannot accept a connection");
+                    continue;
+                }
+            };
+            let from =
+                getsockopt(&stream, PeerCredentials).map(|credentials| Pid(credentials.pid()));
+            match from {
+                Ok(from) if from == self.pid => {}
+                Ok(from) => {
+                    tracing::warn!(volume = %self.volume, %from, attached = %self.pid, "a connection from another process is refused");
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(volume = %self.volume, %error, "a connection whose process cannot be told is refused");
+                    continue;
+                }
+            }
+            if let Err(error) = stream.set_nonblocking(false) {
+                tracing::warn!(volume = %self.volume, %error, "cannot use a connection");
+                continue;
+            }
+            let mut connection = locked(&self.ending.connection);
+            if self.ending.stopped.load(Ordering::SeqCst) {
+                return None;
+            }
+            match stream.try_clone() {
+                Ok(clone) => *connection = Some(clone),
+                Err(error) => {
+                    tracing::warn!(volume = %self.volume, %error, "cannot use a connection");
+                    continue;
+                }
+            }
+            return Some(stream);
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl crate::storage_server::Storage for Blocks {
+    async fn attach(
+        &self,
+        request: Request<crate::AttachRequest>,
+    ) -> Result<Response<crate::AttachAnswer>, Status> {
+        let volume = VolumeName::from(request.get_ref().volume.clone());
+        let attached = async {
+            let pid = peer(&request)?;
+            let volume = named(volume.as_str())?;
+            Blocks::attach(self, pid, volume).await
+        }
+        .await;
+        attached.map_err(|refused| refused.status(&volume))?;
+        Ok(Response::new(crate::AttachAnswer {
+            attached: volume.into(),
+        }))
+    }
+
+    async fn detach(
+        &self,
+        request: Request<crate::DetachRequest>,
+    ) -> Result<Response<crate::DetachAnswer>, Status> {
+        let volume = VolumeName::from(request.get_ref().volume.clone());
+        let detached = async {
+            let pid = peer(&request)?;
+            Blocks::detach(self, pid, volume.clone()).await
+        }
+        .await;
+        detached.map_err(|refused| refused.status(&volume))?;
+        Ok(Response::new(crate::DetachAnswer {
+            detached: volume.into(),
+        }))
+    }
+}

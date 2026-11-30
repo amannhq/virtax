@@ -1,0 +1,218 @@
+use virtax_host_module::MemoryLayerName;
+use virtax_machine::VolumeName;
+
+use crate::engine::{
+    AnyLayer, Chain, LayerName, NoSuchLayer, NoSuchVolume, NodeName, PoolFull, PoolName, Segment,
+    Told, Use, Volume,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the worker sent a message that cannot be read: {0}")]
+pub struct Unreadable(pub &'static str);
+
+pub fn volume_name(name: String) -> Result<VolumeName, Unreadable> {
+    match name.is_empty() {
+        true => Err(Unreadable("a volume without a name")),
+        false => Ok(VolumeName::from(name)),
+    }
+}
+
+fn node_name(name: String) -> Result<NodeName, Unreadable> {
+    match name.is_empty() {
+        true => Err(Unreadable("a worker without a name")),
+        false => Ok(NodeName::from(name)),
+    }
+}
+
+pub fn layer_name(name: String) -> Result<LayerName, Unreadable> {
+    match name.is_empty() {
+        true => Err(Unreadable("a layer without a name")),
+        false => Ok(LayerName::from(name)),
+    }
+}
+
+pub fn memory_layer_name(name: String) -> Result<MemoryLayerName, Unreadable> {
+    MemoryLayerName::try_from(name).map_err(|_| Unreadable("a layer of memory with a bad name"))
+}
+
+fn any_layer(layer: Option<crate::AnyLayer>) -> Result<AnyLayer, Unreadable> {
+    match layer.and_then(|layer| layer.kind) {
+        Some(crate::any_layer::Kind::Disk(name)) => layer_name(name).map(AnyLayer::Disk),
+        Some(crate::any_layer::Kind::Memory(name)) => memory_layer_name(name).map(AnyLayer::Memory),
+        None => Err(Unreadable("a layer that is neither a disk's nor memory")),
+    }
+}
+
+pub fn any_layer_out(layer: &AnyLayer) -> crate::AnyLayer {
+    crate::AnyLayer {
+        kind: Some(match layer {
+            AnyLayer::Disk(name) => crate::any_layer::Kind::Disk(name.as_str().to_owned()),
+            AnyLayer::Memory(name) => crate::any_layer::Kind::Memory(name.as_str().to_owned()),
+        }),
+    }
+}
+
+pub fn segment(segment: crate::Segment) -> Result<Segment, Unreadable> {
+    let used = match segment.r#use {
+        Some(crate::segment::Use::Free(_)) => Use::Free,
+        Some(crate::segment::Use::Held(held)) => Use::Held {
+            by: node_name(held.by)?,
+            layer: any_layer(held.layer)?,
+        },
+        Some(crate::segment::Use::Sealed(sealed)) => Use::Sealed {
+            layer: any_layer(sealed.layer)?,
+        },
+        None => {
+            return Err(Unreadable(
+                "a segment that is neither free, held nor sealed",
+            ));
+        }
+    };
+    if segment.on.is_empty() {
+        return Err(Unreadable("a segment on no pool volume"));
+    }
+    Ok(Segment {
+        on: PoolName::from(segment.on),
+        at: segment.at,
+        usage: used,
+    })
+}
+
+pub fn segments(segments: Vec<crate::Segment>) -> Result<Vec<Segment>, Unreadable> {
+    segments.into_iter().map(segment).collect()
+}
+
+pub fn volume(volume: crate::Volume) -> Result<Volume, Unreadable> {
+    let mut frozen = Vec::new();
+    let mut live = None;
+    for layer in volume.chain {
+        if live.is_some() {
+            return Err(Unreadable("a layer above the live layer"));
+        }
+        let name = layer_name(layer.layer)?;
+        match crate::layer::Is::try_from(layer.is) {
+            Ok(crate::layer::Is::Frozen) => frozen.push(name),
+            Ok(crate::layer::Is::Live) => live = Some(name),
+            Err(_) => return Err(Unreadable("a layer that is neither frozen nor live")),
+        }
+    }
+    Ok(Volume {
+        name: volume_name(volume.name)?,
+        size: volume.size,
+        chain: Chain { frozen, live },
+        open: volume.open.map(node_name).transpose()?,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Volume,
+    Segment,
+    Layer,
+}
+
+pub fn asked_kind(ask: &crate::asked::Ask) -> Kind {
+    match ask {
+        crate::asked::Ask::Volume(_) => Kind::Volume,
+        crate::asked::Ask::Segment(_) => Kind::Segment,
+        crate::asked::Ask::Layer(_) => Kind::Layer,
+    }
+}
+
+pub fn answered_kind(to: &crate::answered::To) -> Kind {
+    match to {
+        crate::answered::To::Volume(_) | crate::answered::To::Missing(_) => Kind::Volume,
+        crate::answered::To::Segment(_) | crate::answered::To::None(_) => Kind::Segment,
+        crate::answered::To::Layer(_) | crate::answered::To::MissingLayer(_) => Kind::Layer,
+    }
+}
+
+pub fn volume_answer(
+    to: crate::answered::To,
+) -> Result<Result<(Volume, Vec<Segment>), NoSuchVolume>, Unreadable> {
+    match to {
+        crate::answered::To::Volume(answer) => Ok(Ok((
+            volume(
+                answer
+                    .volume
+                    .ok_or(Unreadable("a volume answer without a volume"))?,
+            )?,
+            segments(answer.segments)?,
+        ))),
+        crate::answered::To::Missing(missing) => Ok(Err(NoSuchVolume {
+            volume: volume_name(missing.volume)?,
+        })),
+        _ => Err(Unreadable("not an answer about a volume")),
+    }
+}
+
+pub fn segment_answer(to: crate::answered::To) -> Result<Result<Segment, PoolFull>, Unreadable> {
+    match to {
+        crate::answered::To::Segment(answer) => {
+            Ok(Ok(segment(answer.segment.ok_or(Unreadable(
+                "a segment answer without a segment",
+            ))?)?))
+        }
+        crate::answered::To::None(_) => Ok(Err(PoolFull)),
+        _ => Err(Unreadable("not an answer about a segment")),
+    }
+}
+
+pub fn layer_answer(
+    to: crate::answered::To,
+) -> Result<Result<Vec<Segment>, NoSuchLayer>, Unreadable> {
+    match to {
+        crate::answered::To::Layer(answer) => Ok(Ok(segments(answer.segments)?)),
+        crate::answered::To::MissingLayer(missing) => Ok(Err(NoSuchLayer {
+            layer: memory_layer_name(missing.layer)?,
+        })),
+        _ => Err(Unreadable("not an answer about a layer of memory")),
+    }
+}
+
+pub fn told(told: &Told) -> crate::Told {
+    crate::Told {
+        told: Some(match told {
+            Told::Frozen { volume, live } => crate::told::Told::Frozen(crate::TellFrozen {
+                volume: volume.as_str().to_owned(),
+                live: live.as_str().to_owned(),
+            }),
+            Told::Pushed { layer, through } => crate::told::Told::Pushed(crate::TellPushed {
+                layer: layer.as_str().to_owned(),
+                through: *through,
+            }),
+            Told::Whole(layer) => crate::told::Told::Whole(crate::TellWhole {
+                layer: Some(any_layer_out(layer)),
+            }),
+            Told::Here(layer) => crate::told::Told::Here(crate::TellHere {
+                layer: layer.as_str().to_owned(),
+            }),
+        }),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Order {
+    Warm(VolumeName),
+    Freeze { volume: VolumeName, live: LayerName },
+    Save(MemoryLayerName),
+    Bring(Vec<MemoryLayerName>),
+}
+
+pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
+    match ordered.order {
+        Some(crate::ordered::Order::Warm(warm)) => volume_name(warm.volume).map(Order::Warm),
+        Some(crate::ordered::Order::Freeze(freeze)) => Ok(Order::Freeze {
+            volume: volume_name(freeze.volume)?,
+            live: layer_name(freeze.live)?,
+        }),
+        Some(crate::ordered::Order::Save(save)) => memory_layer_name(save.layer).map(Order::Save),
+        Some(crate::ordered::Order::Bring(bring)) => bring
+            .layers
+            .into_iter()
+            .map(memory_layer_name)
+            .collect::<Result<_, _>>()
+            .map(Order::Bring),
+        None => Err(Unreadable("an order of no kind")),
+    }
+}

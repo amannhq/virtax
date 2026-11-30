@@ -1,0 +1,246 @@
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::num::NonZero;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+pub const QUEUES: u16 = 4;
+pub const CONNECTIONS: usize = 4;
+pub const TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read the storage server's configuration {path}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("the storage server's configuration {path} is not valid")]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error("an NGUID or host id is 32 hexadecimal digits, with or without dashes: {0:?}")]
+    Identifier(String),
+    #[error("the pool volume {0} is an NVMe namespace, so the configuration needs a [target]")]
+    NoTarget(String),
+    #[error("a chunk is a multiple of 4096 bytes: {0}")]
+    Chunk(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Identifier(pub [u8; 16]);
+
+impl TryFrom<&str> for Identifier {
+    type Error = ConfigError;
+
+    fn try_from(text: &str) -> Result<Self, ConfigError> {
+        let digits: Vec<u8> = text.bytes().filter(|byte| *byte != b'-').collect();
+        let bad = || ConfigError::Identifier(text.to_owned());
+        let mut parsed = [0; 16];
+        if digits.len() != 32 {
+            return Err(bad());
+        }
+        for (byte, pair) in parsed.iter_mut().zip(digits.as_chunks::<2>().0) {
+            let pair = std::str::from_utf8(pair).map_err(|_| bad())?;
+            *byte = u8::from_str_radix(pair, 16).map_err(|_| bad())?;
+        }
+        Ok(Self(parsed))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub paths: Vec<SocketAddr>,
+    pub subsystem: String,
+    pub host_nqn: String,
+    pub host_id: Identifier,
+    pub connections: usize,
+    pub timeout: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PoolSource {
+    Namespace { target: Target, nguid: Identifier },
+    File { path: PathBuf, size: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub node: String,
+    pub local: PathBuf,
+    pub chunk: u64,
+    pub queues: NonZero<u16>,
+    pub pools: BTreeMap<String, PoolSource>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Written {
+    node: String,
+    local: PathBuf,
+    chunk: Option<u64>,
+    queues: Option<NonZero<u16>>,
+    target: Option<WrittenTarget>,
+    #[serde(default)]
+    pools: BTreeMap<String, WrittenPool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WrittenTarget {
+    paths: Vec<SocketAddr>,
+    subsystem: String,
+    host_nqn: String,
+    host_id: String,
+    connections: Option<NonZero<usize>>,
+    timeout_seconds: Option<NonZero<u64>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum WrittenPool {
+    Namespace { nguid: String },
+    File { file: PathBuf, size: u64 },
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_owned(),
+            source,
+        })?;
+        Self::parse(&text).map_err(|error| match error {
+            Parsed::Toml(source) => ConfigError::Parse {
+                path: path.to_owned(),
+                source,
+            },
+            Parsed::Config(error) => error,
+        })
+    }
+
+    fn parse(text: &str) -> Result<Self, Parsed> {
+        let written: Written = toml::from_str(text).map_err(Parsed::Toml)?;
+        let target = written
+            .target
+            .map(|target| {
+                Ok::<_, ConfigError>(Target {
+                    paths: target.paths,
+                    subsystem: target.subsystem,
+                    host_nqn: target.host_nqn,
+                    host_id: Identifier::try_from(target.host_id.as_str())?,
+                    connections: target.connections.map_or(CONNECTIONS, NonZero::get),
+                    timeout: target
+                        .timeout_seconds
+                        .map_or(TIMEOUT, |seconds| Duration::from_secs(seconds.get())),
+                })
+            })
+            .transpose()?;
+        let pools = written
+            .pools
+            .into_iter()
+            .map(|(name, pool)| {
+                let source = match pool {
+                    WrittenPool::File { file, size } => PoolSource::File { path: file, size },
+                    WrittenPool::Namespace { nguid } => PoolSource::Namespace {
+                        target: target
+                            .clone()
+                            .ok_or_else(|| ConfigError::NoTarget(name.clone()))?,
+                        nguid: Identifier::try_from(nguid.as_str())?,
+                    },
+                };
+                Ok((name, source))
+            })
+            .collect::<Result<_, ConfigError>>()?;
+        let chunk = written.chunk.unwrap_or(crate::engine::CHUNK);
+        if chunk == 0 || !chunk.is_multiple_of(4096) {
+            return Err(ConfigError::Chunk(chunk).into());
+        }
+        Ok(Self {
+            node: written.node,
+            local: written.local,
+            chunk,
+            queues: written
+                .queues
+                .unwrap_or(NonZero::new(QUEUES).expect("the default is not zero")),
+            pools,
+        })
+    }
+}
+
+enum Parsed {
+    Toml(toml::de::Error),
+    Config(ConfigError),
+}
+
+impl From<ConfigError> for Parsed {
+    fn from(error: ConfigError) -> Self {
+        Self::Config(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_configuration_names_the_target_once_and_each_pool_volume() {
+        let config = Config::parse(
+            r#"
+            node = "worker-0"
+            local = "/var/lib/virtax/storage"
+            chunk = 8388608
+
+            [target]
+            paths = ["10.0.0.1:4420", "10.0.0.2:4420"]
+            subsystem = "nqn.2024-01.example:pool"
+            host_nqn = "nqn.2014-08.example:host"
+            host_id = "9927973b-576a-4b2a-a9dc-46476fbd21e1"
+
+            [pools.storage-2]
+            nguid = "91cfa70d-b9f2-45d5-8c87-26d8c80e4e54"
+
+            [pools.scratch]
+            file = "/var/tmp/pool"
+            size = 1073741824
+            "#,
+        )
+        .unwrap_or_else(|_| panic!("the configuration is valid"));
+        assert_eq!(config.chunk, 8 << 20);
+        assert_eq!(config.queues.get(), QUEUES);
+        let Some(PoolSource::Namespace { target, nguid }) = config.pools.get("storage-2") else {
+            panic!("storage-2 is a namespace");
+        };
+        assert_eq!(target.paths.len(), 2);
+        assert_eq!(target.connections, CONNECTIONS);
+        assert_eq!(nguid.0[0], 0x91);
+        assert_eq!(target.host_id.0[15], 0xe1);
+        assert_eq!(
+            config.pools.get("scratch"),
+            Some(&PoolSource::File {
+                path: PathBuf::from("/var/tmp/pool"),
+                size: 1 << 30
+            })
+        );
+    }
+
+    #[test]
+    fn a_namespace_without_a_target_is_refused() {
+        let refused = Config::parse(
+            r#"
+            node = "worker-0"
+            local = "/tmp/x"
+            [pools.storage-2]
+            nguid = "91cfa70d-b9f2-45d5-8c87-26d8c80e4e54"
+            "#,
+        );
+        assert!(matches!(
+            refused,
+            Err(Parsed::Config(ConfigError::NoTarget(_)))
+        ));
+    }
+}
