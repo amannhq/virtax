@@ -1547,7 +1547,9 @@ fn freeze_holds_a_running_machine_briefly() {
     let storage = Storage::open().unwrap();
     let threads = threads();
     let sizes: Vec<u64> = std::env::var("VIRTAX_TRY_FREEZE_MIB")
-        .unwrap_or_else(|_| "512".into())
+        .ok()
+        .filter(|sizes| !sizes.is_empty())
+        .unwrap_or_else(|| "512".into())
         .split(',')
         .map(|mib| mib.parse().unwrap())
         .collect();
