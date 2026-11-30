@@ -7,11 +7,18 @@ publish.workspace = true
 
 [dependencies]
 prost.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
+tracing.workspace = true
+virtax-host-module.workspace = true
+virtax-machine.workspace = true
 virtax-program.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [build-dependencies]
 protox.workspace = true

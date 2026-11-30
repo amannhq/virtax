@@ -1,3 +1,5 @@
+pub mod engine;
+
 use std::path::PathBuf;
 
 use tokio_util::sync::CancellationToken;
