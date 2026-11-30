@@ -1,0 +1,7 @@
+#!/bin/bash
+set -euo pipefail
+demo=$(cd "$(dirname "$0")" && pwd)
+for step in boot share capture deep elsewhere hibernate give-up; do
+    echo "virtax-demo: === $step"
+    "$demo/$step"
+done

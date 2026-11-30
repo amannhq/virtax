@@ -108,6 +108,7 @@ pub enum MachineIs {
         on: NodeName,
         region: RegionName,
         under: Vec<MemoryLayerName>,
+        own: MemoryLayerName,
     },
     Hibernated {
         point: PointId,

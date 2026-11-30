@@ -118,6 +118,7 @@ impl Worker {
             Request::Import { layer, file } => self.import(layer, file).await,
             Request::Show => Ok(self.cluster.read(show)),
             Request::Module => self.module_left(),
+            Request::Memory { machine } => self.memory(&machine),
             Request::Drop => self.drop_local().await,
             Request::Quit => Ok(vec!["virtax-stand-in: quitting".into()]),
         }
@@ -193,6 +194,7 @@ impl Worker {
                         on: node.clone(),
                         region: region.name.clone(),
                         under: Vec::new(),
+                        own: region.own.clone(),
                     },
                 },
             )
@@ -344,7 +346,9 @@ impl Worker {
                 .get(id)
                 .ok_or_else(|| anyhow!("no such machine {id}"))?;
             match &found.is {
-                MachineIs::Running { on, region, under } if on == self.node() => Ok((
+                MachineIs::Running {
+                    on, region, under, ..
+                } if on == self.node() => Ok((
                     found.shape.clone(),
                     found.disks.clone(),
                     region.clone(),
@@ -455,9 +459,10 @@ impl Worker {
                     .map_err(|refused| anyhow!("{refused}"))?;
             }
             if let Some(found) = record.machines.get_mut(id)
-                && let MachineIs::Running { under, .. } = &mut found.is
+                && let MachineIs::Running { under, own, .. } = &mut found.is
             {
                 *under = layers.clone();
+                *own = frozen.own.clone();
             }
             record.points.insert(
                 point.clone(),
@@ -703,6 +708,7 @@ impl Worker {
                         on: node.clone(),
                         region: region.name.clone(),
                         under: region.under.clone(),
+                        own: region.own.clone(),
                     },
                 },
             )
@@ -936,6 +942,38 @@ impl Worker {
             ),
         }
         Ok(lines)
+    }
+
+    fn memory(&self, id: &MachineId) -> anyhow::Result<Lines> {
+        let (region, mut layers) =
+            self.cluster.read(
+                |record| match record.machines.get(id).map(|found| &found.is) {
+                    Some(MachineIs::Running {
+                        on,
+                        region,
+                        under,
+                        own,
+                    }) if on == self.node() => {
+                        let mut layers = under.clone();
+                        layers.push(own.clone());
+                        Ok((region.clone(), layers))
+                    }
+                    _ => Err(anyhow!("{id} does not run here")),
+                },
+            )?;
+        let mut held = Vec::new();
+        for layer in layers.drain(..) {
+            let bytes = match self.module.holds(&layer)? {
+                Present::Holds(bytes) => mib(bytes),
+                Present::Absent => "absent".into(),
+            };
+            held.push(format!("{layer} ({bytes})"));
+        }
+        Ok(vec![format!(
+            "virtax-stand-in: {id}'s memory is region {region}, {} layers deep, bottom to top: {}",
+            held.len(),
+            held.join(" < ")
+        )])
     }
 
     fn module_left(&self) -> anyhow::Result<Lines> {

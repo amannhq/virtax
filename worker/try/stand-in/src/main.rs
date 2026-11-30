@@ -93,6 +93,9 @@ enum Command {
     },
     Show,
     Module,
+    Memory {
+        machine: MachineId,
+    },
     Drop,
     Quit,
 }
@@ -148,6 +151,7 @@ impl Command {
             Self::Import { layer, file } => Request::Import { layer, file },
             Self::Show => Request::Show,
             Self::Module => Request::Module,
+            Self::Memory { machine } => Request::Memory { machine },
             Self::Drop => Request::Drop,
             Self::Quit => Request::Quit,
         })

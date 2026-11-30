@@ -1,0 +1,53 @@
+#!/bin/bash
+set -euo pipefail
+export PATH="$HOME/.cargo/bin:$PATH:/usr/sbin:/sbin"
+
+demo=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repository=$(cd "$demo/../../.." && pwd)
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
+tree=${VIRTAX_KERNEL_TREE:-$HOME/work/hostkernel}
+remote=/var/tmp/virtax-stand-in
+kept=/var/tmp/virtax-stand-in.record.json
+
+build() {
+    "$repository/worker/vmm/try/guest" "$cache" >/dev/null
+    cd "$repository"
+    cargo build --release --package virtax-vmm --package virtax-worker --package virtax-stand-in
+    release=$(cat "$tree/linux/include/config/kernel.release")
+    VIRTAX_KERNEL_HEADERS=$tree/linux cargo build --package virtax-host-module
+    module=""
+    for built in $(ls -t target/*/build/virtax-host-module/*/out/module/virtax_host.ko); do
+        if [ "$(modinfo -F vermagic "$built" | cut -d' ' -f1)" = "$release" ]; then
+            module=$built
+            break
+        fi
+    done
+    test -n "$module" || { echo "no host module was built for $release" >&2; exit 1; }
+}
+
+ship() {
+    local host=$1
+    ssh "$host" "test \"\$(uname -r)\" = '$release' || { echo 'the host runs another kernel than $release' >&2; exit 1; }
+        if [ -e $remote ] || grep -q '^virtax_host ' /proc/modules; then echo 'a demonstration is running there or was not cleaned up' >&2; exit 1; fi
+        mkdir -p $remote/bin"
+    scp -q target/release/virtax-vmm target/release/virtax-worker target/release/virtax-stand-in \
+        "$module" "$cache/vmlinuz" "$cache/root.ext4" "$host:$remote/bin/"
+}
+
+on() {
+    local host=$1 steps=$2
+    shift 2
+    {
+        cat "$demo/on-host"
+        declare -f "$steps"
+        printf '%q ' "$steps" "$@"
+        echo
+    } | ssh "$host" "sudo flock -w 3600 /run/lock/virtax-host.lock bash -s"
+}
+
+carry_record() {
+    local from=$1 to=$2
+    ssh "$from" "sudo cat $kept && sudo rm -f $kept" >"$cache/record.json"
+    ssh "$to" "mkdir -p $remote && cat >$remote/record.json" <"$cache/record.json"
+    rm -f "$cache/record.json"
+}

@@ -1,0 +1,24 @@
+#!/bin/bash
+. "$(dirname "$0")/common"
+host=${1:-worker-1}
+
+boot() {
+    local node=$1
+    module_up
+    worker_up "$node"
+    si "$node" import base "$bin/root.ext4"
+    si "$node" volume m1.root --size-mib 256 --over base
+    si "$node" create m1 --disk root=m1.root --address 192.168.79.2
+    si "$node" run m1 'grep " / " /proc/mounts; cat /sys/block/vda/size'
+    si "$node" run m1 'dd if=/dev/urandom of=/written bs=1M count=16 2>/dev/null && sync && sha256sum /written'
+    sleep 5
+    si "$node" show
+    served "$node" 'warm|chunk|push'
+    si "$node" remove m1
+    worker_down "$node"
+    module_down
+}
+
+build
+ship "$host"
+on "$host" boot "$host"

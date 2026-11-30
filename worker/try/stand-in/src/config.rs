@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::import::Pool;
+use crate::import::Pools;
 use crate::names::NodeName;
 use crate::record::Stretch;
 
@@ -19,7 +19,8 @@ pub struct Config {
     pub work: PathBuf,
     pub prefix: String,
     pub stretches: Vec<Stretch>,
-    pub pools: Vec<Pool>,
+    #[serde(default)]
+    pub pools: Pools,
 }
 
 impl Config {

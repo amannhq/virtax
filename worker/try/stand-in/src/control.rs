@@ -54,6 +54,9 @@ pub enum Request {
     },
     Show,
     Module,
+    Memory {
+        machine: MachineId,
+    },
     Drop,
     Quit,
 }

@@ -11,16 +11,27 @@ use crate::names::*;
 use crate::record::{AnyLayer, Change, LayerIs, Placed, Record};
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum Reach {
-    File { path: PathBuf, size: u64 },
+#[serde(deny_unknown_fields)]
+pub struct Target {
+    pub paths: Vec<std::net::SocketAddr>,
+    pub subsystem: String,
+    pub host_nqn: String,
+    pub host_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Reach {
+    Namespace { nguid: String },
+    File { file: PathBuf, size: u64 },
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Pool {
-    pub name: PoolVolumeName,
-    pub reach: Reach,
+pub struct Pools {
+    pub target: Option<Target>,
+    #[serde(default)]
+    pub volumes: std::collections::BTreeMap<PoolVolumeName, Reach>,
 }
 
 pub struct RecordCluster(pub Arc<Cluster>);
@@ -167,25 +178,30 @@ impl engine::Cluster for RecordCluster {
     }
 }
 
-pub fn pools(pools: &[Pool]) -> anyhow::Result<HashMap<engine::PoolName, Arc<dyn engine::PoolIo>>> {
+pub fn pools(pools: &Pools) -> anyhow::Result<HashMap<engine::PoolName, Arc<dyn engine::PoolIo>>> {
     pools
+        .volumes
         .iter()
-        .map(|pool| {
-            let reached: Arc<dyn engine::PoolIo> = match &pool.reach {
-                Reach::File { path, size } => {
-                    Arc::new(engine::FilePool::create(path, *size, 512).with_context(|| {
-                        format!("pool volume {} at {}", pool.name, path.display())
-                    })?)
+        .map(|(name, reach)| {
+            let reached: Arc<dyn engine::PoolIo> = match reach {
+                Reach::File { file, size } => Arc::new(
+                    engine::FilePool::create(file, *size, 512)
+                        .with_context(|| format!("pool volume {name} at {}", file.display()))?,
+                ),
+                Reach::Namespace { nguid } => {
+                    anyhow::bail!(
+                        "pool volume {name} ({nguid}) needs the pool client, which is not here yet"
+                    )
                 }
             };
-            Ok((pool.name.0.as_str().into(), reached))
+            Ok((name.0.as_str().into(), reached))
         })
         .collect()
 }
 
 pub fn import(
     cluster: &Arc<Cluster>,
-    pools: &[Pool],
+    pools: &Pools,
     local: &Path,
     layer: &LayerName,
     file: &Path,

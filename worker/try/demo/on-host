@@ -1,0 +1,222 @@
+set -euo pipefail
+export PATH="$PATH:/usr/sbin:/sbin"
+
+remote=/var/tmp/virtax-stand-in
+bin=$remote/bin
+record=$remote/record.json
+kept=/var/tmp/virtax-stand-in.record.json
+keep_record=""
+started=()
+loaded=""
+host_nqn=nqn.2014-08.sh.latitude:id:sv-ogXka9ZxM0JdB
+subsystem=nqn.2024-08.com.vastdata:67d8742a-30d3-5c08-80df-405e43fae9a3:storage-test-32715:storage-test-32715-block
+storage_1=ce523a37-6d45-4c82-8c87-26be7a23ffe0
+storage_2=91cfa70d-b9f2-45d5-8c87-26d8c80e4e54
+storage_1_size=${VIRTAX_DEMO_STORAGE_1_SIZE:-1099511627776}
+storage_2_size=${VIRTAX_DEMO_STORAGE_2_SIZE:-1099511627776}
+gib=$((1 << 30))
+mib=$((1 << 20))
+
+declare -A host_ids=(
+    [worker-0]=9927973b-576a-4b2a-a9dc-46476fbd21e1
+    [worker-1]=419f308a-1a1b-424a-87bd-fec269a259ca
+    [worker-1b]=0e47c8c3-bcbb-420d-bad5-4b68593c31a4
+)
+
+say() {
+    echo "virtax-demo: $*"
+}
+
+paths() {
+    local list="" last
+    for last in $(seq 180 195); do
+        list+="\"10.248.213.$last:4420\", "
+    done
+    echo "[${list%, }]"
+}
+
+pool_volumes() {
+    cat <<POOL
+[target]
+paths = $(paths)
+subsystem = "$subsystem"
+host_nqn = "$host_nqn"
+host_id = "${host_ids[$1]}"
+
+POOL
+}
+
+module_up() {
+    insmod $bin/virtax_host.ko
+    loaded=1
+    say "the host module is loaded: $(grep '^virtax_host ' /proc/modules)"
+}
+
+module_down() {
+    if grep -q '^virtax_host ' /proc/modules; then
+        rmmod virtax_host && say "the host module is unloaded"
+    fi
+    loaded=""
+}
+
+identity() {
+    local node=$1 directory=$remote/run/$1
+    mkdir -p "$directory/storage" "$directory/work"
+    {
+        echo "node = \"$node\""
+        echo "local = \"$directory/local\""
+        echo
+        pool_volumes "$node"
+        echo "[pools.storage-1]"
+        echo "nguid = \"$storage_1\""
+        echo
+        echo "[pools.storage-2]"
+        echo "nguid = \"$storage_2\""
+    } >"$directory/storage.toml"
+    local second_from=$((512 * gib)) second_to=$((1024 * gib))
+    [ "$second_to" -le "$storage_2_size" ] || second_to=$storage_2_size
+    {
+        echo "node = \"$node\""
+        echo "record = \"$record\""
+        echo "control = \"$directory/control.sock\""
+        echo "link = \"$directory/storage/link.sock\""
+        echo "blocks = \"$directory/storage/blocks.sock\""
+        echo "vmm = \"$bin/virtax-vmm\""
+        echo "kernel = \"$bin/vmlinuz\""
+        echo "work = \"$directory/work\""
+        echo "prefix = \"virtax-w\""
+        echo "stretches = ["
+        echo "    { on = \"storage-1\", from = 0, to = $storage_1_size },"
+        echo "    { on = \"storage-2\", from = $second_from, to = $second_to },"
+        echo "]"
+        echo
+        echo "[pools]"
+        echo
+        pool_volumes "$node" | sed 's/^\[target\]/[pools.target]/'
+        echo "[pools.volumes.storage-1]"
+        echo "nguid = \"$storage_1\""
+        echo
+        echo "[pools.volumes.storage-2]"
+        echo "nguid = \"$storage_2\""
+    } >"$directory/stand-in.toml"
+}
+
+wait_for() {
+    local socket=$1 pid=$2 log=$3
+    for _ in $(seq 300); do
+        [ -S "$socket" ] && return 0
+        if ! kill -0 "$pid" 2>/dev/null; then
+            tail -n 30 "$log" >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+    echo "nothing listens on $socket" >&2
+    return 1
+}
+
+storage_up() {
+    local node=$1 directory=$remote/run/$1
+    VIRTAX_LOG=${VIRTAX_LOG:-info} setsid "$bin/virtax-worker" storage --config "$directory/storage.toml" \
+        --blocks "$directory/storage/blocks.sock" --link "$directory/storage/link.sock" \
+        </dev/null >>"$directory/storage.log" 2>&1 &
+    echo $! >"$directory/storage.pid"
+    started+=("$directory/storage.pid")
+    wait_for "$directory/storage/link.sock" "$!" "$directory/storage.log"
+    say "the storage server of $node runs (pid $(cat "$directory/storage.pid"), host id ${host_ids[$node]})"
+}
+
+stand_in_up() {
+    local node=$1 directory=$remote/run/$1
+    VIRTAX_LOG=${VIRTAX_LOG:-info} setsid "$bin/virtax-stand-in" worker --config "$directory/stand-in.toml" \
+        </dev/null >>"$directory/stand-in.log" 2>&1 &
+    echo $! >"$directory/stand-in.pid"
+    started+=("$directory/stand-in.pid")
+    wait_for "$directory/control.sock" "$!" "$directory/stand-in.log"
+    say "the stand-in plays $node (pid $(cat "$directory/stand-in.pid"))"
+}
+
+ended() {
+    local file=$1 pid
+    [ -f "$file" ] || return 0
+    pid=$(cat "$file")
+    if kill -0 "$pid" 2>/dev/null; then
+        kill "$pid"
+        for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -9 "$pid"
+        fi
+    fi
+    rm -f "$file"
+}
+
+stand_in_down() {
+    local directory=$remote/run/$1
+    si "$1" quit >/dev/null || true
+    ended "$directory/stand-in.pid"
+    say "the stand-in of $1 has quit"
+}
+
+storage_down() {
+    ended "$remote/run/$1/storage.pid"
+    say "the storage server of $1 has stopped"
+}
+
+worker_up() {
+    identity "$1"
+    storage_up "$1"
+    stand_in_up "$1"
+}
+
+worker_down() {
+    stand_in_down "$1"
+    storage_down "$1"
+}
+
+forget_local() {
+    rm -rf "$remote/run/$1/local"
+    say "$1's local disk is empty: the storage server's directory is gone"
+}
+
+si() {
+    local node=$1
+    shift
+    "$bin/virtax-stand-in" --at "$remote/run/$node/control.sock" "$@"
+}
+
+served() {
+    local node=$1 pattern=$2
+    grep -E "$pattern" "$remote/run/$node/storage.log" | sed "s/^/virtax-demo: $node's storage server: /" || true
+}
+
+cleanup() {
+    local status=$?
+    trap - EXIT
+    set +e
+    if [ $status -ne 0 ]; then
+        for log in "$remote"/run/*/*.log; do
+            [ -f "$log" ] || continue
+            echo "--- the end of $log" >&2
+            tail -n 40 "$log" >&2
+        done
+    fi
+    for directory in "$remote"/run/*; do
+        [ -S "$directory/control.sock" ] && "$bin/virtax-stand-in" --at "$directory/control.sock" quit >/dev/null 2>&1
+    done
+    for file in "${started[@]}"; do
+        ended "$file"
+    done
+    for device in $(ip -o link show | grep -o 'virtax-w[a-z]*[0-9]*' | sort -u); do
+        ip link del "$device" 2>/dev/null
+    done
+    [ -n "$loaded" ] && module_down
+    if [ -n "$keep_record" ] && [ -f "$record" ]; then
+        cp "$record" "$kept"
+    fi
+    rm -rf "$remote"
+    say "cleaned up: $(ls -d /var/tmp/virtax* 2>/dev/null | tr '\n' ' ')$(ip -o link show | grep -c 'virtax-w') virtax-w devices, module $(grep -c '^virtax_host ' /proc/modules) loaded"
+    exit $status
+}
+
+trap cleanup EXIT
+mkdir -p "$remote/run"
