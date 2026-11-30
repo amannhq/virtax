@@ -22,11 +22,12 @@ set -- "${given[@]}"
 build() {
     "$repository/worker/vmm/try/guest" "$cache" >/dev/null
     cd "$repository"
+    export VIRTAX_KERNEL_HEADERS=$tree/linux
     cargo build --release --package virtax-vmm --package virtax-worker --package virtax-stand-in
     release=$(cat "$tree/linux/include/config/kernel.release")
-    VIRTAX_KERNEL_HEADERS=$tree/linux cargo build --package virtax-host-module
+    cargo build --package virtax-host-module
     module=""
-    for built in $(ls -t target/*/build/virtax-host-module/*/out/module/virtax_host.ko); do
+    for built in $(ls -t target/debug/build/virtax-host-module/*/out/module/virtax_host.ko); do
         if [ "$(modinfo -F vermagic "$built" | cut -d' ' -f1)" = "$release" ]; then
             module=$built
             break
