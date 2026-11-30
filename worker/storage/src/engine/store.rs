@@ -5,6 +5,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
+use std::time::{Duration, Instant};
 
 use super::format::{HAVE_BYTES, LayerState, PIECE, decode_have, encode_have};
 
@@ -82,6 +83,13 @@ pub struct LayerStore {
     have_file: Mutex<Option<File>>,
     fetching: Mutex<HashMap<u64, Arc<Fetch>>>,
     writer: Mutex<mpsc::Sender<Stored>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Came {
+    Here,
+    Fetched(Duration),
+    Joined,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,21 +308,41 @@ impl LayerStore {
             .map_err(io(format!("reading layer {} locally", self.name)))
     }
 
+    pub fn pooled_chunks(&self) -> u64 {
+        self.have.len() as u64 * 64
+    }
+
+    pub fn chunk_size(&self) -> u64 {
+        self.chunk
+    }
+
     pub fn ordinal(&self, address: u64) -> u32 {
         u32::try_from(address / self.segment).unwrap_or(u32::MAX)
     }
 
     pub fn read(self: &Arc<Self>, address: u64, into: &mut [u8]) -> Result<(), StoreError> {
+        self.read_counted(address, into, &mut |_, _| {})
+    }
+
+    pub fn read_counted(
+        self: &Arc<Self>,
+        address: u64,
+        into: &mut [u8],
+        came: &mut dyn FnMut(u64, Came),
+    ) -> Result<(), StoreError> {
         let mut done = 0;
         while done < into.len() {
             let at = address + done as u64;
             let chunk = at / self.chunk;
             let step = ((chunk + 1) * self.chunk - at).min((into.len() - done) as u64) as usize;
             let part = &mut into[done..done + step];
-            if at >= self.local_from() || self.has(chunk) {
+            if at >= self.local_from() {
                 self.read_local(at, part)?;
+            } else if self.has(chunk) {
+                self.read_local(at, part)?;
+                came(chunk, Came::Here);
             } else {
-                self.fetched(chunk, at - chunk * self.chunk, part)?;
+                came(chunk, self.fetched(chunk, at - chunk * self.chunk, part)?);
             }
             done += step;
         }
@@ -326,9 +354,11 @@ impl LayerStore {
         chunk: u64,
         within: u64,
         into: &mut [u8],
-    ) -> Result<(), StoreError> {
-        let Some(fetch) = self.fetching(chunk, within, into.len() as u64)? else {
-            return self.read_local(chunk * self.chunk + within, into);
+    ) -> Result<Came, StoreError> {
+        let asked = Instant::now();
+        let Some((fetch, started)) = self.fetching(chunk, within, into.len() as u64)? else {
+            self.read_local(chunk * self.chunk + within, into)?;
+            return Ok(Came::Here);
         };
         let first = (within / GRAIN) as usize;
         let last = ((within + into.len() as u64 - 1) / GRAIN) as usize;
@@ -345,7 +375,10 @@ impl LayerStore {
             if ready {
                 let from = within as usize;
                 into.copy_from_slice(&state.data[from..from + into.len()]);
-                return Ok(());
+                return Ok(match started {
+                    true => Came::Fetched(asked.elapsed()),
+                    false => Came::Joined,
+                });
             }
             state = fetch.arrived.wait(state).map_err(|_| StoreError::Stopped)?;
         }
@@ -356,10 +389,10 @@ impl LayerStore {
         chunk: u64,
         within: u64,
         len: u64,
-    ) -> Result<Option<Arc<Fetch>>, StoreError> {
+    ) -> Result<Option<(Arc<Fetch>, bool)>, StoreError> {
         let mut fetching = self.fetching.lock().map_err(|_| StoreError::Stopped)?;
         if let Some(fetch) = fetching.get(&chunk) {
-            return Ok(Some(Arc::clone(fetch)));
+            return Ok(Some((Arc::clone(fetch), false)));
         }
         if self.has(chunk) {
             return Ok(None);
@@ -388,7 +421,7 @@ impl LayerStore {
                 Box::new(move |read| store.arrived(&fetch_then, from, read)),
             );
         }
-        Ok(Some(fetch))
+        Ok(Some((fetch, true)))
     }
 
     fn arrived(

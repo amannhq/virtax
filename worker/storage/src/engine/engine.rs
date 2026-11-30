@@ -15,9 +15,11 @@ use super::{EngineConfig, EngineError};
 
 type Slot = Arc<Mutex<Option<Arc<Disk>>>>;
 
+const CHUNKS_EVERY: Duration = Duration::from_secs(10);
+
 pub struct Engine {
     pub(super) shared: Arc<Shared>,
-    volumes: Mutex<HashMap<VolumeName, Slot>>,
+    volumes: Arc<Mutex<HashMap<VolumeName, Slot>>>,
     layers: Mutex<HashMap<LayerName, Arc<Layer>>>,
     pushing: Mutex<Vec<Arc<Layer>>>,
 }
@@ -62,7 +64,8 @@ impl Engine {
         }
         let pools = super::place::Pools::new(node, segment, pools)?;
         let writer = super::store::chunk_writer();
-        Ok(Arc::new(Engine {
+        let volumes: Arc<Mutex<HashMap<VolumeName, Slot>>> = Arc::default();
+        let engine = Arc::new(Engine {
             shared: Arc::new(Shared::new(
                 layers_root,
                 memory_root,
@@ -71,10 +74,28 @@ impl Engine {
                 chunk,
                 writer,
             )),
-            volumes: Mutex::new(HashMap::new()),
+            volumes: Arc::clone(&volumes),
             layers: Mutex::new(HashMap::new()),
             pushing: Mutex::new(Vec::new()),
-        }))
+        });
+        let shared = Arc::clone(&engine.shared);
+        engine
+            .shared
+            .spawn("virtax-chunks-log".to_owned(), move || {
+                while !shared.pause(CHUNKS_EVERY) {
+                    let disks: Vec<Arc<Disk>> = volumes
+                        .lock()
+                        .map(|volumes| volumes.values().cloned().collect::<Vec<Slot>>())
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|slot| slot.try_lock().ok()?.clone())
+                        .collect();
+                    for disk in disks {
+                        disk.chunk_lines(true);
+                    }
+                }
+            });
+        Ok(engine)
     }
 
     fn slot(&self, volume: &VolumeName) -> Result<Slot, EngineError> {
@@ -122,7 +143,7 @@ impl Engine {
         let disk = Arc::new(Disk::new(
             volume.clone(),
             record.size,
-            Chain { live, frozen },
+            Chain::new(live, frozen),
         ));
         tracing::info!(
             %volume,
@@ -336,7 +357,9 @@ impl Engine {
                 ends.insert(last, replayed.end);
                 (end + BLOCK_U64, end + BLOCK_U64)
             }
-            Phase::Live | Phase::Sealed | Phase::Whole => (replayed.end, replayed.end),
+            Phase::Live | Phase::Sealing | Phase::Sealed | Phase::Whole => {
+                (replayed.end, replayed.end)
+            }
         };
         let log = Log {
             end: log_end,
@@ -434,10 +457,7 @@ impl Engine {
         let started = Instant::now();
         let mut frozen = chain.frozen.clone();
         frozen.push(Arc::clone(&old));
-        disk.replace(Chain {
-            live: Some(Arc::clone(&fresh)),
-            frozen,
-        });
+        disk.replace(Chain::new(Some(Arc::clone(&fresh)), frozen));
         let end = old.seal();
         let took = started.elapsed();
         self.remember(&fresh);
@@ -447,6 +467,7 @@ impl Engine {
             volume: volume.clone(),
             live,
         });
+        old.sealed();
         Ok(())
     }
 

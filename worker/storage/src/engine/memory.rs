@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread;
 use std::time::Instant;
 
 use virtax_host_module::Pages;
@@ -15,6 +16,14 @@ use super::store::escaped;
 use super::{EngineError, PageSink, PageSource};
 
 const IN_FLIGHT: usize = 16;
+const BRING_IN_FLIGHT: u64 = 1024;
+const BRING_WRITERS: usize = 4;
+
+struct Gathering {
+    data: Vec<u8>,
+    missing: usize,
+    failed: bool,
+}
 const FLUSH_EVERY: u64 = 64 << 20;
 const MAX_INDEX: u64 = 1 << 30;
 
@@ -316,73 +325,155 @@ impl Engine {
             .spans(header.data_at, runs.total)
             .last()
             .map(|span| span.0);
-        if last.is_some_and(|last| !places.contains_key(&last)) {
+        if let Some(last) = last
+            && (0..=last).any(|ordinal| !places.contains_key(&ordinal))
+        {
             return Err(not_whole());
         }
-        let (sender, receiver) = mpsc::channel::<(u64, Result<Vec<u8>, EngineError>)>();
-        let mut next = 0u64;
-        let mut in_flight = 0usize;
-        let mut arrived = 0u64;
-        while arrived < pieces {
-            while next < pieces && in_flight < IN_FLIGHT {
-                let piece = next;
-                let len = runs.piece_len(piece);
-                let spans = layout.spans(header.data_at + piece * PIECE, len);
-                let parts = Arc::new(std::sync::Mutex::new((
-                    vec![0u8; len as usize],
-                    spans.len(),
-                )));
-                let mut offset = 0usize;
-                for (ordinal, within, span) in spans {
-                    let Some(place) = places.get(&ordinal) else {
-                        return Err(not_whole());
-                    };
-                    let sender = sender.clone();
-                    let parts = Arc::clone(&parts);
-                    let at = offset;
-                    place.pool.read_then(
-                        place.at + within,
-                        span as usize,
-                        Box::new(move |read| {
-                            let outcome = match read {
-                                Ok(data) => {
-                                    let Ok(mut held) = parts.lock() else { return };
-                                    held.0[at..at + data.len()].copy_from_slice(&data);
-                                    held.1 -= 1;
-                                    if held.1 > 0 {
-                                        return;
-                                    }
-                                    Ok(std::mem::take(&mut held.0))
+        let crcs = &index.crcs;
+        let runs = &runs;
+        let places = &places;
+        let any = &any;
+        let (arrived, pending) = mpsc::channel::<(u64, Result<Vec<u8>, EngineError>)>();
+        let pending = Mutex::new(pending);
+        let (done, finished) = mpsc::channel::<Result<Vec<u8>, EngineError>>();
+        let failure = thread::scope(|scope| {
+            for _ in 0..BRING_WRITERS {
+                let done = done.clone();
+                let pending = &pending;
+                scope.spawn(move || {
+                    loop {
+                        let next = pending
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .recv();
+                        let Ok((piece, outcome)) = next else {
+                            return;
+                        };
+                        let written = outcome.and_then(|data| {
+                            if data_crc(&data) != crcs[piece as usize] {
+                                return Err(EngineError::Corrupt(
+                                    any.clone(),
+                                    format!("its piece {piece} does not match its checksum"),
+                                ));
+                            }
+                            for (from, offset, part) in runs.parts(piece * PIECE, data.len() as u64)
+                            {
+                                sink.write(from, &data[offset..offset + part]).map_err(
+                                    |source| EngineError::Io {
+                                        what: format!("handing in {part} bytes at {from} of {any}"),
+                                        source,
+                                    },
+                                )?;
+                            }
+                            Ok(data)
+                        });
+                        if done.send(written).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            drop(done);
+            let mut issued = 0u64;
+            let mut landed = 0u64;
+            let mut failure = None;
+            loop {
+                while failure.is_none() && issued < pieces && issued - landed < BRING_IN_FLIGHT {
+                    let piece = issued;
+                    let len = runs.piece_len(piece);
+                    let spans = layout.spans(header.data_at + piece * PIECE, len);
+                    if let [(ordinal, within, span)] = spans[..]
+                        && let Some(place) = places.get(&ordinal)
+                    {
+                        let arrived = arrived.clone();
+                        place.pool.read_then(
+                            place.at + within,
+                            span as usize,
+                            Box::new(move |read| {
+                                let _ = arrived.send((piece, read.map_err(EngineError::from)));
+                            }),
+                        );
+                        issued += 1;
+                        continue;
+                    }
+                    let gathering = Arc::new(Mutex::new(Gathering {
+                        data: vec![0u8; len as usize],
+                        missing: spans.len(),
+                        failed: false,
+                    }));
+                    let mut offset = 0usize;
+                    for (ordinal, within, span) in spans {
+                        let place = places.get(&ordinal).cloned();
+                        let arrived = arrived.clone();
+                        let gathering = Arc::clone(&gathering);
+                        let at = offset;
+                        let Some(place) = place else {
+                            let mut held = gathering.lock().unwrap_or_else(PoisonError::into_inner);
+                            if !held.failed {
+                                held.failed = true;
+                                drop(held);
+                                let _ =
+                                    arrived.send((piece, Err(EngineError::NotWhole(any.clone()))));
+                            }
+                            continue;
+                        };
+                        place.pool.read_then(
+                            place.at + within,
+                            span as usize,
+                            Box::new(move |read| {
+                                let mut held =
+                                    gathering.lock().unwrap_or_else(PoisonError::into_inner);
+                                if held.failed {
+                                    return;
                                 }
-                                Err(failure) => Err(failure.into()),
-                            };
-                            let _ = sender.send((piece, outcome));
-                        }),
-                    );
-                    offset += span as usize;
+                                let outcome = match read {
+                                    Ok(data) => {
+                                        held.data[at..at + data.len()].copy_from_slice(&data);
+                                        held.missing -= 1;
+                                        if held.missing > 0 {
+                                            return;
+                                        }
+                                        Ok(std::mem::take(&mut held.data))
+                                    }
+                                    Err(failure) => {
+                                        held.failed = true;
+                                        Err(failure.into())
+                                    }
+                                };
+                                drop(held);
+                                let _ = arrived.send((piece, outcome));
+                            }),
+                        );
+                        offset += span as usize;
+                    }
+                    issued += 1;
                 }
-                next += 1;
-                in_flight += 1;
+                if landed == issued {
+                    break;
+                }
+                match finished.recv() {
+                    Ok(Ok(data)) => {
+                        // The pool client allocated this buffer on this thread; glibc frees it
+                        // fastest here, and freeing on the writers held a bring to 2 GB/s.
+                        drop(data);
+                        landed += 1;
+                    }
+                    Ok(Err(error)) => {
+                        landed += 1;
+                        failure.get_or_insert(error);
+                    }
+                    Err(_) => {
+                        failure.get_or_insert(EngineError::Stopped);
+                        break;
+                    }
+                }
             }
-            let (piece, outcome) = receiver.recv().map_err(|_| EngineError::Stopped)?;
-            let data = outcome?;
-            if data_crc(&data) != index.crcs[piece as usize] {
-                return Err(EngineError::Corrupt(
-                    any.clone(),
-                    format!("its piece {piece} does not match its checksum"),
-                ));
-            }
-            for (from, offset, part) in runs.parts(piece * PIECE, data.len() as u64) {
-                sink.write(from, &data[offset..offset + part])
-                    .map_err(|source| EngineError::Io {
-                        what: format!(
-                            "handing in {part} bytes at {from} of layer of memory {layer}"
-                        ),
-                        source,
-                    })?;
-            }
-            in_flight -= 1;
-            arrived += 1;
+            drop(arrived);
+            failure
+        });
+        if let Some(failure) = failure {
+            return Err(failure);
         }
         sink.finish().map_err(|source| EngineError::Io {
             what: format!("finishing layer of memory {layer}"),

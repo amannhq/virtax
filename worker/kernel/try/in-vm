@@ -36,6 +36,7 @@ tar -xzf "$cache/alpine.tar.gz" -C "$initramfs"
 cp "$module" "$initramfs/virtax_host.ko"
 cp "$test" "$initramfs/memory-test"
 echo "${VIRTAX_TRY_FILTER:-}" >"$initramfs/filter"
+echo "VIRTAX_TRY_PAGES=${VIRTAX_TRY_PAGES:-} VIRTAX_TRY_THREADS=${VIRTAX_TRY_THREADS:-} VIRTAX_TRY_FREEZE_MIB=${VIRTAX_TRY_FREEZE_MIB:-}" >"$initramfs/environment"
 for library in $(ldd "$test" | grep -o '/[^ ]*'); do
     mkdir -p "$initramfs$(dirname "$library")"
     cp -L "$library" "$initramfs$library"
@@ -50,7 +51,7 @@ mount -t debugfs debug /sys/kernel/debug 2>/dev/null
 echo "virtax-try: running $(uname -r)"
 insmod /virtax_host.ko && echo "virtax-try: loaded: $(grep virtax /proc/modules)"
 ls -l /dev/virtax-*
-VIRTAX_TRY_QUIET=1 VIRTAX_TRY_DIR=/tmp /memory-test --ignored --nocapture --test-threads 1 $(cat /filter) && echo "virtax-try: the test passed"
+env $(cat /environment) VIRTAX_TRY_QUIET=1 VIRTAX_TRY_DIR=/tmp /memory-test --ignored --nocapture --test-threads 1 $(cat /filter) && echo "virtax-try: the test passed"
 rmmod virtax_host && echo "virtax-try: unloaded"
 if [ -e /sys/kernel/debug/kmemleak ]; then
     echo scan >/sys/kernel/debug/kmemleak

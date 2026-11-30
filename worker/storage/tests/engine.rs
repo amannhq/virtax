@@ -399,6 +399,21 @@ fn a_chain_four_deep_reads_the_same_on_another_worker() {
         read_twice,
         "a second volume did not share kept chunks"
     );
+    let fetched: u64 = copy.chunks().iter().map(|chunks| chunks.fetched).sum();
+    let pool_bytes: u64 = copy.chunks().iter().map(|chunks| chunks.pool_bytes).sum();
+    assert!(fetched > 0 && pool_bytes == fetched * place.chunk);
+    let shared = same.chunks();
+    assert!(
+        shared
+            .iter()
+            .all(|chunks| chunks.fetched == 0 && chunks.pool_bytes == 0)
+    );
+    assert_eq!(
+        shared.iter().map(|chunks| chunks.found).sum::<u64>(),
+        fetched,
+        "the second volume found every chunk the first fetched"
+    );
+    same.log_chunks();
 }
 
 #[test]
@@ -1228,5 +1243,358 @@ fn on_the_pool() {
             .get()
             .map(Instant::elapsed)
             .unwrap_or_default()
+    );
+}
+
+fn word(seed: u64, index: u64) -> u64 {
+    let mut value = seed ^ index.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+fn fill(seed: u64, from: u64, into: &mut [u8]) {
+    for (index, bytes) in into.chunks_mut(8).enumerate() {
+        let value = word(seed, from / 8 + index as u64).to_le_bytes();
+        bytes.copy_from_slice(&value[..bytes.len()]);
+    }
+}
+
+struct Made {
+    seed: u64,
+    pages: Vec<Pages>,
+}
+
+impl PageSource for Made {
+    fn pages(&self) -> Vec<Pages> {
+        self.pages.clone()
+    }
+
+    fn read(&self, from: u64, into: &mut [u8]) -> std::io::Result<()> {
+        fill(self.seed, from, into);
+        Ok(())
+    }
+}
+
+struct Nowhere;
+
+impl PageSink for Nowhere {
+    fn write(&self, _: u64, data: &[u8]) -> std::io::Result<()> {
+        std::hint::black_box(data);
+        Ok(())
+    }
+
+    fn finish(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn every(extent: u64, run: u64, stride: u64) -> Vec<Pages> {
+    (0..extent / stride)
+        .map(|index| Pages {
+            from: Bytes(index * stride),
+            size: Bytes(run),
+        })
+        .collect()
+}
+
+fn rate(bytes: u64, took: Duration) -> String {
+    format!("{:.2} GB/s", bytes as f64 / took.as_secs_f64() / 1e9)
+}
+
+#[test]
+#[ignore = "needs the pool and the host module: run by worker/storage/try/bring-on-worker"]
+fn bring_on_the_pool() {
+    let host_id = std::env::var("VIRTAX_ENGINE_HOST_ID").expect("VIRTAX_ENGINE_HOST_ID");
+    let local = std::path::PathBuf::from(
+        std::env::var("VIRTAX_ENGINE_LOCAL")
+            .unwrap_or_else(|_| "/var/tmp/virtax-engine".to_owned()),
+    );
+    let run = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock")
+        .as_secs();
+    let gib = 1u64 << 30;
+    let connections = std::env::var("VIRTAX_ENGINE_CONNECTIONS")
+        .ok()
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(8);
+    let volume = virtax_pool::PoolVolume::connect(&virtax_pool::Config {
+        target: virtax_pool::Target {
+            paths: (180..196)
+                .map(|last| std::net::SocketAddr::from(([10, 248, 213, last], 4420)))
+                .collect(),
+            subsystem: "nqn.2024-08.com.vastdata:67d8742a-30d3-5c08-80df-405e43fae9a3:storage-test-32715:storage-test-32715-block".to_owned(),
+            host_nqn: "nqn.2014-08.sh.latitude:id:sv-ogXka9ZxM0JdB".to_owned(),
+            host_id: uuid(&host_id),
+        },
+        nguid: uuid("91cfa70d-b9f2-45d5-8c87-26d8c80e4e54"),
+        connections,
+        timeout: Duration::from_secs(10),
+    })
+    .expect("storage-2");
+    let limited = Arc::new(Limited {
+        pool: volume.clone(),
+        over_the_limit: std::env::var("VIRTAX_ENGINE_OVER_THE_LIMIT")
+            .is_ok_and(|over| over == "yes"),
+        moved: AtomicU64::new(0),
+        first: std::sync::OnceLock::new(),
+        passed: AtomicBool::new(false),
+    });
+    let pool: Arc<dyn PoolIo> = Arc::clone(&limited) as Arc<dyn PoolIo>;
+    let record = Record::range("storage-2", 64 * gib, 192 * gib, 64 * MIB);
+    let worker = |node: &str| {
+        Engine::new(EngineConfig {
+            node: NodeName::from(node),
+            local: local.join(node),
+            pools: HashMap::from([(PoolName::from("storage-2"), Arc::clone(&pool))]),
+            chunk: 16 * MIB,
+            segment: 64 * MIB,
+            cluster: record.view(node),
+        })
+        .expect("an engine")
+    };
+    let extent = 2 * gib;
+    let chain = [
+        ("base", every(extent, MIB, MIB + 256 * 1024)),
+        ("one", every(extent, 64 * 1024, 320 * 1024)),
+        ("two", every(extent, 16 * 1024, 128 * 1024)),
+        ("three", every(extent, 4096, 64 * 1024)),
+    ];
+    let layers: Vec<(MemoryLayerName, Made, u64)> = chain
+        .iter()
+        .enumerate()
+        .map(|(index, (what, pages))| {
+            let name =
+                MemoryLayerName::try_from(format!("try-{run}-{what}").as_str()).expect("a name");
+            let bytes = pages.iter().map(|run| run.size.0).sum();
+            let made = Made {
+                seed: run + index as u64,
+                pages: pages.clone(),
+            };
+            (name, made, bytes)
+        })
+        .collect();
+    let total: u64 = layers.iter().map(|layer| layer.2).sum();
+    for (name, made, bytes) in &layers {
+        println!(
+            "layer {name}: {} runs, {} MiB",
+            made.pages.len(),
+            bytes / MIB
+        );
+    }
+    let saver = worker("saver");
+    let started = Instant::now();
+    thread::scope(|scope| {
+        for (name, made, _) in &layers {
+            let saver = &saver;
+            scope.spawn(move || saver.save_memory(name, made).expect("save"));
+        }
+    });
+    println!(
+        "save: {} MiB of 4 layers at once in {:?}: {}",
+        total / MIB,
+        started.elapsed(),
+        rate(total, started.elapsed())
+    );
+    let bringer = worker("bringer");
+    let control = virtax_host_module::Control::open().expect("the module's control device");
+    let module = virtax_storage::memory::module();
+    let into_module = |suffix: &str| -> Duration {
+        let names: Vec<MemoryLayerName> = layers
+            .iter()
+            .map(|(name, _, _)| {
+                let received =
+                    MemoryLayerName::try_from(format!("{name}{suffix}").as_str()).expect("a name");
+                control
+                    .receive(&received, Bytes(extent))
+                    .expect("receive")
+                    .expect("a new layer");
+                received
+            })
+            .collect();
+        let started = Instant::now();
+        thread::scope(|scope| {
+            for ((name, _, _), received) in layers.iter().zip(&names) {
+                let (bringer, module) = (&bringer, &module);
+                scope.spawn(move || {
+                    let sink = module.incoming(received).expect("incoming");
+                    bringer.bring_memory(name, sink.as_ref()).expect("bring");
+                });
+            }
+        });
+        let took = started.elapsed();
+        let storage = virtax_host_module::Storage::open().expect("the module's storage device");
+        for ((_, made, _), received) in layers.iter().zip(&names) {
+            let outgoing = storage
+                .outgoing(received)
+                .expect("outgoing")
+                .expect("a layer");
+            let mut seed = made.seed;
+            for _ in 0..32 {
+                seed = next(seed);
+                let run = made.pages[(seed >> 20) as usize % made.pages.len()];
+                let mut held = vec![0; run.size.0.min(256 * 1024) as usize];
+                outgoing.read(run.from.0, &mut held).expect("a read out");
+                let mut expected = vec![0; held.len()];
+                fill(made.seed, run.from.0, &mut expected);
+                assert!(held == expected, "{received} differs at {}", run.from.0);
+            }
+        }
+        for received in &names {
+            control
+                .forget(received)
+                .expect("forget")
+                .expect("forgotten");
+        }
+        took
+    };
+    let took = into_module("-a");
+    println!(
+        "bring: 4 layers into the module, {} MiB in {took:?}: {}",
+        total / MIB,
+        rate(total, took)
+    );
+    let started = Instant::now();
+    thread::scope(|scope| {
+        for (name, _, _) in &layers {
+            let bringer = &bringer;
+            scope.spawn(move || bringer.bring_memory(name, &Nowhere).expect("bring"));
+        }
+    });
+    let took = started.elapsed();
+    println!(
+        "bring: 4 layers into nothing (no copy), {} MiB in {took:?}: {}",
+        total / MIB,
+        rate(total, took)
+    );
+    for (name, _, bytes) in &layers {
+        let started = Instant::now();
+        bringer.bring_memory(name, &Nowhere).expect("bring");
+        let took = started.elapsed();
+        println!(
+            "bring: {name} alone into nothing, {} MiB in {took:?}: {}",
+            bytes / MIB,
+            rate(*bytes, took)
+        );
+    }
+    let segments: Vec<(u64, u64)> = {
+        let state = record.state.lock().expect("record");
+        state
+            .segments
+            .iter()
+            .filter(|segment| matches!(segment.layer(), Some(AnyLayer::Memory(_))))
+            .map(|segment| (segment.at + 4096, 64 * MIB - 4096))
+            .collect()
+    };
+    let read_bytes: u64 = segments.iter().map(|(_, len)| len).sum();
+    let started = Instant::now();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut commands = segments.iter().flat_map(|&(at, len)| {
+        (0..len)
+            .step_by(MIB as usize)
+            .map(move |offset| (at + offset, (len - offset).min(MIB)))
+    });
+    let mut in_flight = 0;
+    loop {
+        while in_flight < 256 {
+            let Some((at, len)) = commands.next() else {
+                break;
+            };
+            let sender = sender.clone();
+            volume.read_then(at, len as usize, move |read| {
+                let _ = sender.send(read.map(|data| data.len()));
+            });
+            in_flight += 1;
+        }
+        if in_flight == 0 {
+            break;
+        }
+        receiver.recv().expect("a read").expect("read");
+        in_flight -= 1;
+    }
+    let took = started.elapsed();
+    println!(
+        "pool: the layers' {} segments read whole with virtax-pool, 256 MiB in flight, {} MiB in {took:?}: {}",
+        segments.len(),
+        read_bytes / MIB,
+        rate(read_bytes, took)
+    );
+    for writers in [1usize, 8] {
+        let names: Vec<MemoryLayerName> = layers
+            .iter()
+            .map(|(name, _, _)| {
+                let received = MemoryLayerName::try_from(format!("{name}-w{writers}").as_str())
+                    .expect("a name");
+                control
+                    .receive(&received, Bytes(extent))
+                    .expect("receive")
+                    .expect("a new layer");
+                received
+            })
+            .collect();
+        let piece = vec![0x5au8; MIB as usize];
+        let sinks: Vec<Box<dyn PageSink>> = names
+            .iter()
+            .map(|received| module.incoming(received).expect("incoming"))
+            .collect();
+        let started = Instant::now();
+        thread::scope(|scope| {
+            for ((_, made, _), sink) in layers.iter().zip(&sinks) {
+                let next_run = Arc::new(AtomicU64::new(0));
+                for _ in 0..writers {
+                    let (sink, next_run, piece, made) =
+                        (sink.as_ref(), Arc::clone(&next_run), &piece, made);
+                    scope.spawn(move || {
+                        loop {
+                            let index = next_run.fetch_add(64, Ordering::Relaxed) as usize;
+                            if index >= made.pages.len() {
+                                return;
+                            }
+                            for run in &made.pages[index..(index + 64).min(made.pages.len())] {
+                                let mut done = 0;
+                                while done < run.size.0 {
+                                    let len = (run.size.0 - done).min(MIB);
+                                    sink.write(run.from.0 + done, &piece[..len as usize])
+                                        .expect("a write");
+                                    done += len;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        let took = started.elapsed();
+        println!(
+            "copy: the same pages written into the module alone, {writers} writer(s) a layer, {} MiB in {took:?}: {}",
+            total / MIB,
+            rate(total, took)
+        );
+        drop(sinks);
+        for received in &names {
+            control
+                .forget(received)
+                .expect("forget")
+                .expect("forgotten");
+        }
+    }
+    let took = into_module("-b");
+    println!(
+        "bring: 4 layers into the module again, {} MiB in {took:?}: {}",
+        total / MIB,
+        rate(total, took)
+    );
+    assert!(
+        !limited.passed.load(Ordering::Relaxed),
+        "the run passed its limit on the pool"
+    );
+    saver.stop();
+    bringer.stop();
+    drop((saver, bringer));
+    std::fs::remove_dir_all(&local).expect("the local directory removed");
+    println!(
+        "bring on the pool: done, {} MiB moved",
+        limited.moved.load(Ordering::Relaxed) / MIB
     );
 }

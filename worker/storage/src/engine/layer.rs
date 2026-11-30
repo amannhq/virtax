@@ -20,6 +20,7 @@ const PUSH_ROUND: u64 = 64 << 20;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Live,
+    Sealing,
     Sealed,
     Whole,
 }
@@ -261,12 +262,18 @@ impl Layer {
     pub fn seal(&self) -> u64 {
         let mut log = self.log();
         if log.phase == Phase::Live {
+            log.phase = Phase::Sealing;
+        }
+        log.end
+    }
+
+    pub fn sealed(&self) {
+        let mut log = self.log();
+        if matches!(log.phase, Phase::Live | Phase::Sealing) {
             log.phase = Phase::Sealed;
         }
-        let end = log.end;
         drop(log);
         self.changed.notify_all();
-        end
     }
 
     pub fn wake(&self) {
@@ -278,7 +285,7 @@ impl Layer {
         loop {
             let done = match log.phase {
                 Phase::Live => log.pushed >= log.end,
-                Phase::Sealed => false,
+                Phase::Sealing | Phase::Sealed => false,
                 Phase::Whole => true,
             };
             if done {

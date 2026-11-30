@@ -1,6 +1,6 @@
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use virtax_host_module::{
     Incoming, MemoryLayerName, NoSuchLayer, Outgoing, OutgoingFailure, Pages, Storage,
@@ -51,14 +51,14 @@ impl PageSource for Out {
 }
 
 struct In {
-    layer: Mutex<Option<Incoming>>,
+    layer: RwLock<Option<Incoming>>,
 }
 
 impl PageSink for In {
     fn write(&self, from: u64, data: &[u8]) -> io::Result<()> {
         match self
             .layer
-            .lock()
+            .read()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
         {
@@ -70,7 +70,7 @@ impl PageSink for In {
     fn finish(&self) -> io::Result<()> {
         match self
             .layer
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
         {
@@ -99,7 +99,7 @@ impl Module for HostModule {
             .incoming(layer)?
             .map_err(|failure: NoSuchLayer| refused(failure))?;
         Ok(Box::new(In {
-            layer: Mutex::new(Some(incoming)),
+            layer: RwLock::new(Some(incoming)),
         }))
     }
 }

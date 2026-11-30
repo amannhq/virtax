@@ -21,7 +21,7 @@ pub use cluster::{
     AnyLayer, Asking, Chain, Cluster, LayerName, MemoryLayerName, NoSuchLayer, NoSuchVolume,
     NodeName, PoolFull, PoolName, Segment, Told, Use, Volume, VolumeName,
 };
-pub use disk::Disk;
+pub use disk::{Chunks, Disk};
 pub use engine::Engine;
 pub use import::Imported;
 pub use pool::{FilePool, PoolFailure, PoolIo, ReadDone, WriteDone};
@@ -113,7 +113,7 @@ pub trait PageSource {
     fn read(&self, from: u64, into: &mut [u8]) -> io::Result<()>;
 }
 
-pub trait PageSink {
+pub trait PageSink: Sync {
     fn write(&self, from: u64, data: &[u8]) -> io::Result<()>;
     fn finish(&self) -> io::Result<()>;
 }

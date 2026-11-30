@@ -1538,3 +1538,75 @@ fn another_process_writes_to_memory_it_was_handed() {
     removed(&control, vec![(region, mapping)]);
     base.forgotten(&control);
 }
+
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn freeze_holds_a_running_machine_briefly() {
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let storage = Storage::open().unwrap();
+    let threads = threads();
+    let sizes: Vec<u64> = std::env::var("VIRTAX_TRY_FREEZE_MIB")
+        .unwrap_or_else(|_| "512".into())
+        .split(',')
+        .map(|mib| mib.parse().unwrap())
+        .collect();
+    for mib in sizes {
+        let total = mib << 8;
+        let (region, mapping) = mapped(&control, total, &[], &format!("brief-{mib}-{run}"));
+        let written = |index: u64| index % 512 < 128 || index.is_multiple_of(97);
+        striped(threads, &[&mapping], total, |memory, index| {
+            if written(index) {
+                memory.write(index, 0x5e);
+            } else {
+                let _ = memory.read(index);
+            }
+        });
+        let started = std::time::Instant::now();
+        let frozen = control.freeze(&region.name).unwrap().unwrap();
+        let first = started.elapsed();
+        let Some(Under::Shared(shared)) = frozen.chain.under.last().cloned() else {
+            panic!("a frozen layer is shared")
+        };
+        let held = control.holds(&shared).unwrap().unwrap();
+        striped(threads, &[&mapping], total, |memory, index| {
+            if index.is_multiple_of(4096) {
+                memory.write(index, 0x6f);
+            }
+        });
+        let started = std::time::Instant::now();
+        let again = control.freeze(&region.name).unwrap().unwrap();
+        let second = started.elapsed();
+        println!(
+            "virtax-try: freeze of {mib} MiB with every page mapped and {} MiB written took {:.2} ms; frozen again after {} more pages were written, {:.2} ms",
+            held.iter().map(|run| run.size.0).sum::<u64>() >> 20,
+            first.as_secs_f64() * 1000.0,
+            total / 4096,
+            second.as_secs_f64() * 1000.0
+        );
+        for index in [0, 1, 200, 511, 97 * 3, 4096 + 1] {
+            mapping.write(index, 0x7a);
+        }
+        assert_eq!(
+            pages(&control.holds(&again.chain.own).unwrap().unwrap()),
+            vec![(0, 2), (200, 1), (97 * 3, 1), (511, 1), (4096 + 1, 1)],
+            "after a freeze the next write to any page copies into the new own layer"
+        );
+        assert_eq!(control.holds(&shared).unwrap().unwrap(), held);
+        let outgoing = storage.outgoing(&shared).unwrap().unwrap();
+        let mut page = vec![0; PAGE as usize];
+        outgoing.read(PAGE, &mut page).unwrap();
+        assert_eq!(
+            page[100], 0x5e,
+            "the frozen layer keeps what was written before the freeze"
+        );
+        drop(outgoing);
+        let Some(Under::Shared(second_shared)) = again.chain.under.last().cloned() else {
+            panic!("a frozen layer is shared")
+        };
+        removed(&control, vec![(again, mapping)]);
+        for layer in [&second_shared, &shared] {
+            assert_eq!(control.forget(layer).unwrap(), Ok(layer.clone()));
+        }
+    }
+}
