@@ -153,6 +153,7 @@ impl PoolVolume {
                         None => {
                             first = Some(Namespace {
                                 nsid: found.nsid,
+                                nguid: found.nguid,
                                 shift: found.block_shift,
                                 size: found.bytes(),
                             });
@@ -183,15 +184,9 @@ impl PoolVolume {
                 },
             });
         };
-        let up: Vec<&Controller> = controllers.iter().flatten().collect();
-        let limits = Limits::of(&up, namespace.shift);
-        tracing::info!(
-            nsid = namespace.nsid,
-            size = namespace.size,
-            block = 1u32 << namespace.shift,
-            controllers = up.len(),
-            largest = limits.transfer,
-            "pool volume connected"
+        let limits = Limits::of(
+            &controllers.iter().flatten().collect::<Vec<_>>(),
+            namespace.shift,
         );
         let shared = Shared::new(
             target.clone(),
@@ -205,6 +200,14 @@ impl PoolVolume {
             fault: Fault::from(e),
         })?;
         volume::start(&shared, controllers)?;
+        tracing::info!(
+            nsid = namespace.nsid,
+            size = namespace.size,
+            block = 1u32 << namespace.shift,
+            connections = shared.lanes_up(),
+            largest = limits.transfer,
+            "pool volume connected"
+        );
         Ok(Self {
             handle: Arc::new(Handle { shared }),
         })
