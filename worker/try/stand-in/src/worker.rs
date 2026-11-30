@@ -38,6 +38,7 @@ pub struct Worker {
     local: Mutex<BTreeMap<MachineId, Local>>,
     saving: Mutex<BTreeSet<MemoryLayerName>>,
     taps: AtomicU32,
+    budget: crate::budget::Budget,
 }
 
 type Lines = Vec<String>;
@@ -73,7 +74,12 @@ fn status(what: &str) -> impl FnOnce(tonic::Status) -> anyhow::Error + '_ {
 }
 
 impl Worker {
-    pub fn new(config: Config, cluster: Arc<Cluster>, link: Link) -> anyhow::Result<Self> {
+    pub fn new(
+        config: Config,
+        cluster: Arc<Cluster>,
+        link: Link,
+        limit: crate::budget::Limit,
+    ) -> anyhow::Result<Self> {
         Ok(Self {
             config,
             cluster,
@@ -81,6 +87,7 @@ impl Worker {
             local: Mutex::new(BTreeMap::new()),
             saving: Mutex::new(BTreeSet::new()),
             taps: AtomicU32::new(0),
+            budget: crate::budget::Budget::new(limit),
         })
     }
 
@@ -130,6 +137,8 @@ impl Worker {
     }
 
     async fn import(&self, layer: LayerName, file: std::path::PathBuf) -> anyhow::Result<Lines> {
+        let size = std::fs::metadata(&file)?.len();
+        self.budget.spend(size, "importing a layer")?;
         let cluster = self.cluster.clone();
         let pools = self.config.pools.clone();
         let local = self.config.work.join("import");
@@ -166,6 +175,15 @@ impl Worker {
 
     async fn create(&self, id: MachineId, shape: Shape, disks: Vec<Disk>) -> anyhow::Result<Lines> {
         let node = self.node().clone();
+        let sizes: u64 = self.cluster.read(|record| {
+            disks
+                .iter()
+                .filter_map(|disk| record.volumes.get(&disk.volume))
+                .map(|volume| volume.size)
+                .sum()
+        });
+        self.budget
+            .spend(sizes, "a machine's disks, read and pushed")?;
         self.cluster.change(|record| {
             if record.machines.contains_key(&id) {
                 bail!("machine {id} exists already");
@@ -508,6 +526,10 @@ impl Worker {
                 .cloned()
                 .collect()
         });
+        self.budget.spend(
+            shape.memory * unsaved.len() as u64,
+            "saving a point's memory",
+        )?;
         {
             let mut saving = self.saving.lock().await;
             for layer in &unsaved {
@@ -627,6 +649,10 @@ impl Worker {
                 listed(layers)
             )]);
         }
+        self.budget.spend(
+            lacking.iter().map(|(_, size)| size).sum(),
+            "bringing memory from the pool",
+        )?;
         for (layer, size) in &lacking {
             self.module()?.receive(layer, *size)?;
         }
@@ -715,6 +741,15 @@ impl Worker {
         disks: Vec<Disk>,
     ) -> anyhow::Result<Lines> {
         let node = self.node().clone();
+        let sizes: u64 = self.cluster.read(|record| {
+            disks
+                .iter()
+                .filter_map(|disk| record.volumes.get(&disk.volume))
+                .map(|volume| volume.size)
+                .sum()
+        });
+        self.budget
+            .spend(sizes, "a machine's disks, read and pushed")?;
         self.warm(&disks);
         let mut lines = self.bring(&found.memory).await?;
         let region = self.module()?.create(found.shape.memory, &found.memory)?;

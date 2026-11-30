@@ -128,7 +128,9 @@ storage_up() {
 
 stand_in_up() {
     local node=$1 directory=$remote/run/$1
-    VIRTAX_LOG=${VIRTAX_LOG:-info} setsid "$bin/virtax-stand-in" worker --config "$directory/stand-in.toml" \
+    local over=()
+    [ -n "${over_the_limit:-}" ] && over=(--over-the-limit)
+    VIRTAX_LOG=${VIRTAX_LOG:-info} setsid "$bin/virtax-stand-in" worker --config "$directory/stand-in.toml" "${over[@]}" \
         </dev/null >>"$directory/stand-in.log" 2>&1 &
     echo $! >"$directory/stand-in.pid"
     started+=("$directory/stand-in.pid")
@@ -220,4 +222,5 @@ cleanup() {
 }
 
 trap cleanup EXIT
+trap 'exit 124' INT TERM
 mkdir -p "$remote/run"

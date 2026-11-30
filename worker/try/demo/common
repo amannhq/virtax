@@ -8,6 +8,16 @@ cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
 tree=${VIRTAX_KERNEL_TREE:-$HOME/work/hostkernel}
 remote=/var/tmp/virtax-stand-in
 kept=/var/tmp/virtax-stand-in.record.json
+limit_seconds=2400
+over_the_limit=""
+given=()
+for argument in "$@"; do
+    case "$argument" in
+    --over-the-limit) over_the_limit=1 ;;
+    *) given+=("$argument") ;;
+    esac
+done
+set -- "${given[@]}"
 
 build() {
     "$repository/worker/vmm/try/guest" "$cache" >/dev/null
@@ -45,12 +55,15 @@ ship() {
 on() {
     local host=$1 steps=$2
     shift 2
+    local bounded="timeout --signal=INT $limit_seconds"
+    [ -n "$over_the_limit" ] && bounded=""
     {
+        echo "over_the_limit=$over_the_limit"
         cat "$demo/on-host"
         declare -f "$steps"
         printf '%q ' "$steps" "$@"
         echo
-    } | ssh "$host" "sudo flock -w 3600 /run/lock/virtax-host.lock bash -s"
+    } | ssh "$host" "sudo flock -w 3600 /run/lock/virtax-host.lock $bounded bash -s"
 }
 
 carry_record() {

@@ -1,3 +1,4 @@
+mod budget;
 mod cluster;
 mod config;
 mod control;
@@ -41,6 +42,8 @@ enum Command {
     Worker {
         #[arg(long)]
         config: PathBuf,
+        #[arg(long)]
+        over_the_limit: bool,
     },
     Volume {
         volume: VolumeName,
@@ -162,9 +165,16 @@ impl Command {
 async fn main() -> ExitCode {
     let flags = Flags::parse();
     let failed = match flags.command {
-        Command::Worker { config } => {
+        Command::Worker {
+            config,
+            over_the_limit,
+        } => {
             virtax_program::logs();
-            work(config).await.err()
+            let limit = match over_the_limit {
+                true => budget::Limit::Over,
+                false => budget::Limit::Kept,
+            };
+            work(config, limit).await.err()
         }
         command => {
             let request = command.request().expect("only worker is not a request");
@@ -187,7 +197,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn work(config: PathBuf) -> anyhow::Result<()> {
+async fn work(config: PathBuf, limit: budget::Limit) -> anyhow::Result<()> {
     let config = config::Config::load(&config).context("the stand-in's configuration")?;
     std::fs::create_dir_all(&config.work)?;
     let record = match config.record.exists() {
@@ -204,7 +214,7 @@ async fn work(config: PathBuf) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&control_at);
     let listener = UnixListener::bind(&control_at)
         .with_context(|| format!("cannot listen on {}", control_at.display()))?;
-    let worker = Arc::new(worker::Worker::new(config, cluster, link)?);
+    let worker = Arc::new(worker::Worker::new(config, cluster, link, limit)?);
     let busy = Arc::new(Mutex::new(()));
     let stop = virtax_program::stop_on_signals()?;
     tracing::info!(at = %control_at.display(), "the stand-in listens");
