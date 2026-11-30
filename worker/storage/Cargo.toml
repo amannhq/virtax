@@ -6,6 +6,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+crc32c.workspace = true
+libc.workspace = true
 prost.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

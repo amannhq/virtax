@@ -1,0 +1,463 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
+
+use super::format::{HAVE_BYTES, LayerState, PIECE, decode_have, encode_have};
+use super::place::PoolPlace;
+use super::pool::PoolFailure;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("{what}: {source}")]
+    Io {
+        what: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error(transparent)]
+    Pool(#[from] PoolFailure),
+    #[error("no segment holds the layer's bytes at {0}")]
+    NoSegment(u64),
+    #[error("the store of fetched chunks has stopped")]
+    Stopped,
+}
+
+fn io(what: impl Into<String>) -> impl FnOnce(io::Error) -> StoreError {
+    let what = what.into();
+    move |source| StoreError::Io { what, source }
+}
+
+#[derive(Debug, Clone)]
+enum PieceState {
+    Waiting,
+    Here,
+    Failed(PoolFailure),
+}
+
+struct FetchState {
+    data: Vec<u8>,
+    pieces: Vec<PieceState>,
+}
+
+pub struct Fetch {
+    chunk: u64,
+    state: Mutex<FetchState>,
+    arrived: Condvar,
+}
+
+pub struct Stored {
+    store: Arc<LayerStore>,
+    fetch: Arc<Fetch>,
+}
+
+pub fn chunk_writer() -> mpsc::Sender<Stored> {
+    let (sender, receiver) = mpsc::channel::<Stored>();
+    std::thread::Builder::new()
+        .name("virtax-chunks".to_owned())
+        .spawn(move || {
+            for stored in receiver {
+                stored.store.keep(&stored.fetch);
+            }
+        })
+        .map_err(|error| tracing::error!(%error, "the chunk writer did not start"))
+        .ok();
+    sender
+}
+
+pub struct LayerStore {
+    name: String,
+    dir: PathBuf,
+    segment: u64,
+    chunk: u64,
+    local_from: AtomicU64,
+    files: RwLock<HashMap<u32, Arc<File>>>,
+    places: RwLock<BTreeMap<u32, PoolPlace>>,
+    have: Box<[AtomicU64]>,
+    have_file: Mutex<Option<File>>,
+    fetching: Mutex<HashMap<u64, Arc<Fetch>>>,
+    writer: Mutex<mpsc::Sender<Stored>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opening {
+    Fresh { local_from: u64 },
+    Pooled { end: u64 },
+    Recover,
+}
+
+pub fn escaped(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => out.push(char::from(byte)),
+            other => out.push_str(&format!("%{other:02x}")),
+        }
+    }
+    out
+}
+
+impl LayerStore {
+    pub fn open(
+        root: &Path,
+        name: &str,
+        segment: u64,
+        chunk: u64,
+        opening: Opening,
+        writer: mpsc::Sender<Stored>,
+    ) -> Result<Option<Arc<Self>>, StoreError> {
+        let dir = root.join(escaped(name));
+        let found = fs::read(dir.join("layer"))
+            .ok()
+            .and_then(|record| LayerState::decode(&record).ok())
+            .filter(|state| {
+                state.layer == name && state.segment == segment && state.chunk == chunk
+            });
+        let (local_from, pooled_end, keep) = match (opening, &found) {
+            (Opening::Fresh { local_from }, _) => (local_from, local_from, false),
+            (Opening::Pooled { end }, Some(state)) => (state.local_from, end, true),
+            (Opening::Pooled { end }, None) => (u64::MAX, end, false),
+            (Opening::Recover, Some(state)) => (state.local_from, state.local_from, true),
+            (Opening::Recover, None) => return Ok(None),
+        };
+        if !keep && dir.exists() {
+            fs::remove_dir_all(&dir).map_err(io(format!("clearing {}", dir.display())))?;
+        }
+        fs::create_dir_all(&dir).map_err(io(format!("creating {}", dir.display())))?;
+        let state = LayerState {
+            layer: name.to_owned(),
+            segment,
+            chunk,
+            local_from,
+        };
+        let pooled_chunks = pooled_end.min(local_from).div_ceil(chunk);
+        let have: Box<[AtomicU64]> = (0..pooled_chunks.div_ceil(64))
+            .map(|_| AtomicU64::new(0))
+            .collect();
+        let store = Arc::new(Self {
+            name: name.to_owned(),
+            dir,
+            segment,
+            chunk,
+            local_from: AtomicU64::new(local_from),
+            files: RwLock::new(HashMap::new()),
+            places: RwLock::new(BTreeMap::new()),
+            have,
+            have_file: Mutex::new(None),
+            fetching: Mutex::new(HashMap::new()),
+            writer: Mutex::new(writer),
+        });
+        if keep {
+            store.load_have()?;
+        }
+        if !keep || found.as_ref() != Some(&state) {
+            store.save_state(&state)?;
+        }
+        Ok(Some(store))
+    }
+
+    pub fn exists(root: &Path, name: &str) -> bool {
+        root.join(escaped(name)).join("layer").exists()
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn local_from(&self) -> u64 {
+        self.local_from.load(Ordering::Acquire)
+    }
+
+    fn save_state(&self, state: &LayerState) -> Result<(), StoreError> {
+        let path = self.dir.join("layer");
+        let temporary = self.dir.join("layer.new");
+        fs::write(&temporary, state.encode())
+            .map_err(io(format!("writing {}", temporary.display())))?;
+        fs::rename(&temporary, &path).map_err(io(format!("renaming {}", path.display())))
+    }
+
+    fn load_have(&self) -> Result<(), StoreError> {
+        let path = self.dir.join("have");
+        let records = match fs::read(&path) {
+            Ok(records) => records,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(io(format!("reading {}", path.display()))(error)),
+        };
+        for record in records.as_chunks::<HAVE_BYTES>().0 {
+            let Some(chunk) = decode_have(record) else {
+                break;
+            };
+            self.mark(chunk);
+        }
+        Ok(())
+    }
+
+    fn mark(&self, chunk: u64) {
+        if let Some(word) = self.have.get((chunk / 64) as usize) {
+            word.fetch_or(1 << (chunk % 64), Ordering::Release);
+        }
+    }
+
+    fn has(&self, chunk: u64) -> bool {
+        self.have
+            .get((chunk / 64) as usize)
+            .is_some_and(|word| word.load(Ordering::Acquire) & (1 << (chunk % 64)) != 0)
+    }
+
+    pub fn set_place(&self, ordinal: u32, place: PoolPlace) {
+        if let Ok(mut places) = self.places.write() {
+            places.insert(ordinal, place);
+        }
+    }
+
+    pub fn place(&self, ordinal: u32) -> Option<PoolPlace> {
+        self.places.read().ok()?.get(&ordinal).cloned()
+    }
+
+    pub fn has_ordinal(&self, ordinal: u32) -> bool {
+        let start = u64::from(ordinal) * self.segment;
+        if start >= self.local_from() {
+            self.dir.join(ordinal.to_string()).exists()
+        } else {
+            self.place(ordinal).is_some()
+        }
+    }
+
+    pub fn file(&self, ordinal: u32) -> Result<Arc<File>, StoreError> {
+        if let Some(file) = self
+            .files
+            .read()
+            .ok()
+            .and_then(|files| files.get(&ordinal).cloned())
+        {
+            return Ok(file);
+        }
+        let mut files = self.files.write().map_err(|_| StoreError::Stopped)?;
+        if let Some(file) = files.get(&ordinal) {
+            return Ok(Arc::clone(file));
+        }
+        let path = self.dir.join(ordinal.to_string());
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(io(format!("opening {}", path.display())))?;
+        if file
+            .metadata()
+            .map_err(io(format!("reading {}", path.display())))?
+            .len()
+            < self.segment
+        {
+            file.set_len(self.segment)
+                .map_err(io(format!("sizing {}", path.display())))?;
+        }
+        let file = Arc::new(file);
+        files.insert(ordinal, Arc::clone(&file));
+        Ok(file)
+    }
+
+    pub fn write_local(&self, address: u64, data: &[u8]) -> Result<(), StoreError> {
+        let ordinal = self.ordinal(address);
+        self.file(ordinal)?
+            .write_all_at(data, address % self.segment)
+            .map_err(io(format!("writing layer {} locally", self.name)))
+    }
+
+    pub fn sync(&self, ordinal: u32) -> Result<(), StoreError> {
+        self.file(ordinal)?
+            .sync_data()
+            .map_err(io(format!("syncing layer {} locally", self.name)))
+    }
+
+    pub fn read_local(&self, address: u64, into: &mut [u8]) -> Result<(), StoreError> {
+        self.file(self.ordinal(address))?
+            .read_exact_at(into, address % self.segment)
+            .map_err(io(format!("reading layer {} locally", self.name)))
+    }
+
+    pub fn ordinal(&self, address: u64) -> u32 {
+        u32::try_from(address / self.segment).unwrap_or(u32::MAX)
+    }
+
+    pub fn read(self: &Arc<Self>, address: u64, into: &mut [u8]) -> Result<(), StoreError> {
+        let mut done = 0;
+        while done < into.len() {
+            let at = address + done as u64;
+            let chunk = at / self.chunk;
+            let step = ((chunk + 1) * self.chunk - at).min((into.len() - done) as u64) as usize;
+            let part = &mut into[done..done + step];
+            if at >= self.local_from() || self.has(chunk) {
+                self.read_local(at, part)?;
+            } else {
+                self.fetched(chunk, at - chunk * self.chunk, part)?;
+            }
+            done += step;
+        }
+        Ok(())
+    }
+
+    fn fetched(
+        self: &Arc<Self>,
+        chunk: u64,
+        within: u64,
+        into: &mut [u8],
+    ) -> Result<(), StoreError> {
+        let Some(fetch) = self.fetching(chunk, within)? else {
+            return self.read_local(chunk * self.chunk + within, into);
+        };
+        let first = (within / PIECE) as usize;
+        let last = ((within + into.len() as u64 - 1) / PIECE) as usize;
+        let mut state = fetch.state.lock().map_err(|_| StoreError::Stopped)?;
+        loop {
+            let mut ready = true;
+            for piece in &state.pieces[first..=last] {
+                match piece {
+                    PieceState::Here => {}
+                    PieceState::Waiting => ready = false,
+                    PieceState::Failed(failure) => return Err(failure.clone().into()),
+                }
+            }
+            if ready {
+                let from = within as usize;
+                into.copy_from_slice(&state.data[from..from + into.len()]);
+                return Ok(());
+            }
+            state = fetch.arrived.wait(state).map_err(|_| StoreError::Stopped)?;
+        }
+    }
+
+    fn fetching(
+        self: &Arc<Self>,
+        chunk: u64,
+        within: u64,
+    ) -> Result<Option<Arc<Fetch>>, StoreError> {
+        let mut fetching = self.fetching.lock().map_err(|_| StoreError::Stopped)?;
+        if let Some(fetch) = fetching.get(&chunk) {
+            return Ok(Some(Arc::clone(fetch)));
+        }
+        if self.has(chunk) {
+            return Ok(None);
+        }
+        let address = chunk * self.chunk;
+        let ordinal = self.ordinal(address);
+        let place = self.place(ordinal).ok_or(StoreError::NoSegment(address))?;
+        let pieces = self.chunk.div_ceil(PIECE) as usize;
+        let fetch = Arc::new(Fetch {
+            chunk,
+            state: Mutex::new(FetchState {
+                data: vec![0; self.chunk as usize],
+                pieces: vec![PieceState::Waiting; pieces],
+            }),
+            arrived: Condvar::new(),
+        });
+        fetching.insert(chunk, Arc::clone(&fetch));
+        drop(fetching);
+        let first = (within / PIECE) as usize;
+        let start = place.at + address % self.segment;
+        for index in (first..pieces).chain(0..first) {
+            let store = Arc::clone(self);
+            let fetch_then = Arc::clone(&fetch);
+            let offset = index as u64 * PIECE;
+            let len = PIECE.min(self.chunk - offset);
+            place.pool.read_then(
+                start + offset,
+                len as usize,
+                Box::new(move |read| store.arrived(&fetch_then, index, read)),
+            );
+        }
+        Ok(Some(fetch))
+    }
+
+    fn arrived(
+        self: &Arc<Self>,
+        fetch: &Arc<Fetch>,
+        index: usize,
+        read: Result<Vec<u8>, PoolFailure>,
+    ) {
+        let Ok(mut state) = fetch.state.lock() else {
+            return;
+        };
+        let whole = match read {
+            Ok(data) => {
+                let from = index * PIECE as usize;
+                let len = data.len().min(state.data.len() - from);
+                state.data[from..from + len].copy_from_slice(&data[..len]);
+                state.pieces[index] = PieceState::Here;
+                state
+                    .pieces
+                    .iter()
+                    .all(|piece| matches!(piece, PieceState::Here))
+            }
+            Err(failure) => {
+                tracing::warn!(layer = self.name, chunk = fetch.chunk, %failure, "a piece of a chunk did not come");
+                state.pieces[index] = PieceState::Failed(failure);
+                if let Ok(mut fetching) = self.fetching.lock() {
+                    fetching.remove(&fetch.chunk);
+                }
+                false
+            }
+        };
+        drop(state);
+        fetch.arrived.notify_all();
+        if whole {
+            let stored = Stored {
+                store: Arc::clone(self),
+                fetch: Arc::clone(fetch),
+            };
+            let sent = self.writer.lock().map(|writer| writer.send(stored).is_ok());
+            if !matches!(sent, Ok(true))
+                && let Ok(mut fetching) = self.fetching.lock()
+            {
+                fetching.remove(&fetch.chunk);
+            }
+        }
+    }
+
+    fn keep(&self, fetch: &Fetch) {
+        let kept = self.keep_chunk(fetch);
+        if let Err(error) = &kept {
+            tracing::warn!(layer = self.name, chunk = fetch.chunk, %error, "a fetched chunk was not kept");
+        }
+        if let Ok(mut fetching) = self.fetching.lock() {
+            fetching.remove(&fetch.chunk);
+        }
+    }
+
+    fn keep_chunk(&self, fetch: &Fetch) -> Result<(), StoreError> {
+        let address = fetch.chunk * self.chunk;
+        {
+            let state = fetch.state.lock().map_err(|_| StoreError::Stopped)?;
+            self.write_local(address, &state.data)?;
+        }
+        self.sync(self.ordinal(address))?;
+        let mut have = self.have_file.lock().map_err(|_| StoreError::Stopped)?;
+        if have.is_none() {
+            let path = self.dir.join("have");
+            *have = Some(
+                OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(&path)
+                    .map_err(io(format!("opening {}", path.display())))?,
+            );
+        }
+        if let Some(file) = have.as_mut() {
+            file.write_all(&encode_have(fetch.chunk))
+                .map_err(io(format!(
+                    "recording chunk {} of {}",
+                    fetch.chunk, self.name
+                )))?;
+        }
+        self.mark(fetch.chunk);
+        Ok(())
+    }
+
+    pub fn segment_size(&self) -> u64 {
+        self.segment
+    }
+}

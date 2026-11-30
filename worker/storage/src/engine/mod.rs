@@ -1,15 +1,29 @@
 mod cluster;
+mod disk;
+#[allow(clippy::module_inception)]
+mod engine;
+mod extents;
+mod format;
+mod import;
+mod layer;
+mod memory;
+mod place;
 mod pool;
+mod shared;
+mod store;
 
 use std::collections::HashMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use cluster::{
     AnyLayer, Asking, Chain, Cluster, LayerName, MemoryLayerName, NoSuchLayer, NoSuchVolume,
     NodeName, PoolFull, PoolName, Segment, Told, Use, Volume, VolumeName,
 };
+pub use disk::Disk;
+pub use engine::Engine;
+pub use import::Imported;
 pub use pool::{FilePool, PoolFailure, PoolIo, ReadDone, WriteDone};
 pub use virtax_host_module::Pages;
 
@@ -102,88 +116,4 @@ pub trait PageSource {
 pub trait PageSink {
     fn write(&self, from: u64, data: &[u8]) -> io::Result<()>;
     fn finish(&self) -> io::Result<()>;
-}
-
-pub struct Disk {
-    volume: VolumeName,
-    size: u64,
-}
-
-impl Disk {
-    pub fn volume(&self) -> &VolumeName {
-        &self.volume
-    }
-
-    pub fn size(&self) -> u64 {
-        self.size
-    }
-
-    pub fn read(&self, at: u64, into: &mut [u8]) -> Result<(), DiskError> {
-        todo!("{at} {}", into.len())
-    }
-
-    pub fn write(&self, at: u64, data: &[u8]) -> Result<(), DiskError> {
-        todo!("{at} {}", data.len())
-    }
-
-    pub fn write_zeroes(&self, at: u64, len: u64) -> Result<(), DiskError> {
-        todo!("{at} {len}")
-    }
-
-    pub fn discard(&self, at: u64, len: u64) -> Result<(), DiskError> {
-        self.write_zeroes(at, len)
-    }
-
-    pub fn flush(&self) -> Result<(), DiskError> {
-        todo!()
-    }
-}
-
-pub struct Imported {
-    pub layer: LayerName,
-    pub size: u64,
-}
-
-pub struct Engine {
-    config: EngineConfig,
-}
-
-impl Engine {
-    pub fn new(config: EngineConfig) -> Result<Arc<Engine>, EngineError> {
-        Ok(Arc::new(Engine { config }))
-    }
-
-    pub fn warm(&self, volume: &VolumeName) -> Result<Arc<Disk>, EngineError> {
-        todo!("{volume} {}", self.config.node)
-    }
-
-    pub fn disk(&self, volume: &VolumeName) -> Option<Arc<Disk>> {
-        todo!("{volume}")
-    }
-
-    pub fn freeze(&self, volume: &VolumeName, live: LayerName) -> Result<(), EngineError> {
-        todo!("{volume} {live}")
-    }
-
-    pub fn save_memory(
-        &self,
-        layer: &MemoryLayerName,
-        source: &dyn PageSource,
-    ) -> Result<(), EngineError> {
-        todo!("{layer} {}", source.pages().len())
-    }
-
-    pub fn bring_memory(
-        &self,
-        layer: &MemoryLayerName,
-        sink: &dyn PageSink,
-    ) -> Result<(), EngineError> {
-        todo!("{layer} {}", sink.finish().is_ok())
-    }
-
-    pub fn import(&self, layer: &LayerName, file: &Path) -> Result<Imported, EngineError> {
-        todo!("{layer} {}", file.display())
-    }
-
-    pub fn settle(&self) {}
 }
