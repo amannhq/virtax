@@ -35,7 +35,6 @@ pub struct Worker {
     config: Config,
     cluster: Arc<Cluster>,
     link: Link,
-    module: Module,
     local: Mutex<BTreeMap<MachineId, Local>>,
     taps: AtomicU32,
 }
@@ -75,13 +74,16 @@ fn status(what: &str) -> impl FnOnce(tonic::Status) -> anyhow::Error + '_ {
 impl Worker {
     pub fn new(config: Config, cluster: Arc<Cluster>, link: Link) -> anyhow::Result<Self> {
         Ok(Self {
-            module: Module::open()?,
             config,
             cluster,
             link,
             local: Mutex::new(BTreeMap::new()),
             taps: AtomicU32::new(0),
         })
+    }
+
+    fn module(&self) -> anyhow::Result<Module> {
+        Module::open()
     }
 
     fn node(&self) -> &NodeName {
@@ -131,7 +133,7 @@ impl Worker {
         let local = self.config.work.join("import");
         let since = Instant::now();
         let named = layer.clone();
-        let size = tokio::task::spawn_blocking(move || {
+        let (size, data) = tokio::task::spawn_blocking(move || {
             crate::import::import(&cluster, &pools, &local, &named, &file)
         })
         .await??;
@@ -142,8 +144,9 @@ impl Worker {
                 .map_or(0, |found| found.segments.len())
         });
         Ok(vec![format!(
-            "virtax-stand-in: imported frozen layer {layer} of {} into the pool in {}, in {segments} segments",
+            "virtax-stand-in: imported frozen layer {layer} of {} ({} of data) into the pool in {}, in {segments} segments",
             mib(size),
+            mib(data),
             ms(since.elapsed())
         )])
     }
@@ -183,8 +186,8 @@ impl Worker {
             }
             Ok(())
         })??;
-        let region = self.module.create(shape.memory, &[])?;
-        self.module.map(&region.name, &memory_name(&id))?;
+        let region = self.module()?.create(shape.memory, &[])?;
+        self.module()?.map(&region.name, &memory_name(&id))?;
         self.cluster.change(|record| {
             record.machines.insert(
                 id.clone(),
@@ -382,7 +385,7 @@ impl Worker {
             .map_err(status("save"))?
             .into_inner();
         let save = since.elapsed() - paused;
-        let frozen = self.module.freeze(&region)?;
+        let frozen = self.module()?.freeze(&region)?;
         let freeze = since.elapsed() - paused - save;
         for (volume, live) in &lives {
             self.link.order(Order::Freeze {
@@ -516,7 +519,7 @@ impl Worker {
             frozen.own
         ));
         for layer in &layers {
-            if let Present::Holds(bytes) = self.module.holds(layer)? {
+            if let Present::Holds(bytes) = self.module()?.holds(layer)? {
                 lines.push(format!(
                     "virtax-stand-in: memory layer {layer} holds {} of its own",
                     mib(bytes)
@@ -601,7 +604,7 @@ impl Worker {
             )]);
         }
         for (layer, size) in &lacking {
-            self.module.receive(layer, *size)?;
+            self.module()?.receive(layer, *size)?;
         }
         let names: Vec<MemoryLayerName> = lacking.iter().map(|(layer, _)| layer.clone()).collect();
         let since = Instant::now();
@@ -627,7 +630,7 @@ impl Worker {
         let bytes: u64 = lacking.iter().map(|(_, size)| size).sum();
         let mut held = 0;
         for layer in &names {
-            if let Present::Holds(own) = self.module.holds(layer)? {
+            if let Present::Holds(own) = self.module()?.holds(layer)? {
                 held += own;
             }
         }
@@ -689,8 +692,8 @@ impl Worker {
     ) -> anyhow::Result<Lines> {
         let node = self.node().clone();
         let mut lines = self.bring(&found.memory).await?;
-        let region = self.module.create(found.shape.memory, &found.memory)?;
-        self.module.map(&region.name, &memory_name(id))?;
+        let region = self.module()?.create(found.shape.memory, &found.memory)?;
+        self.module()?.map(&region.name, &memory_name(id))?;
         lines.push(format!(
             "virtax-stand-in: machine {id}: region {} of {}, {} layers deep: {} < {}",
             region.name,
@@ -835,10 +838,10 @@ impl Worker {
             );
         if let Some(region) = region {
             let since = Instant::now();
-            let mut outcome = self.module.remove(&region)?;
+            let mut outcome = self.module()?.remove(&region)?;
             while outcome == Outcome::InUse && since.elapsed() < LETTING_GO {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                outcome = self.module.remove(&region)?;
+                outcome = self.module()?.remove(&region)?;
             }
             lines.push(format!(
                 "virtax-stand-in: region {region} given up: {outcome:?}"
@@ -898,7 +901,7 @@ impl Worker {
         });
         let mut lines = Vec::new();
         for layer in forgettable {
-            let outcome = self.module.forget(&layer)?;
+            let outcome = self.module()?.forget(&layer)?;
             lines.push(format!(
                 "virtax-stand-in: memory layer {layer} given up: {outcome:?}"
             ));
@@ -969,7 +972,7 @@ impl Worker {
             )?;
         let mut held = Vec::new();
         for layer in layers.drain(..) {
-            let bytes = match self.module.holds(&layer)? {
+            let bytes = match self.module()?.holds(&layer)? {
                 Present::Holds(bytes) => mib(bytes),
                 Present::Absent => "absent".into(),
             };
@@ -989,14 +992,14 @@ impl Worker {
         names.extend((1..=256).map(|index| MemoryLayerName::from(format!("own-{index}"))));
         let mut held = Vec::new();
         for name in &names {
-            if let Present::Holds(bytes) = self.module.holds(name)? {
+            if let Present::Holds(bytes) = self.module()?.holds(name)? {
                 held.push(format!("{name} ({})", mib(bytes)));
             }
         }
         let mut regions = Vec::new();
         for index in 1..=256 {
             let region = RegionName::from(format!("region-{index}"));
-            match self.module.remove(&region)? {
+            match self.module()?.remove(&region)? {
                 Outcome::Missing => {}
                 outcome => regions.push(format!("{region} ({outcome:?})")),
             }

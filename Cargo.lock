@@ -1783,6 +1783,7 @@ dependencies = [
  "tracing",
  "virtax-host-module",
  "virtax-machine",
+ "virtax-pool",
  "virtax-program",
  "virtax-storage",
  "virtax-vmm",

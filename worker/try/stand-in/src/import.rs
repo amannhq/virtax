@@ -36,6 +36,66 @@ pub struct Pools {
 
 pub struct RecordCluster(pub Arc<Cluster>);
 
+const CONNECTIONS: usize = 4;
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn identifier(text: &str) -> anyhow::Result<[u8; 16]> {
+    let digits: Vec<u8> = text.bytes().filter(|byte| *byte != b'-').collect();
+    let pairs = digits.as_chunks::<2>();
+    let mut parsed = [0; 16];
+    match (pairs.0.len(), pairs.1.is_empty()) {
+        (16, true) => {
+            for (byte, pair) in parsed.iter_mut().zip(pairs.0) {
+                *byte = u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
+            }
+            Ok(parsed)
+        }
+        _ => anyhow::bail!("an NGUID or host id is 32 hexadecimal digits: {text:?}"),
+    }
+}
+
+struct Reached(virtax_pool::PoolVolume);
+
+fn failure(error: virtax_pool::PoolError) -> engine::PoolFailure {
+    engine::PoolFailure(error.to_string())
+}
+
+impl engine::PoolIo for Reached {
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+
+    fn block(&self) -> u32 {
+        self.0.block()
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), engine::PoolFailure> {
+        self.0.read(at, into).map_err(failure)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), engine::PoolFailure> {
+        self.0.write(at, data).map_err(failure)
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), engine::PoolFailure> {
+        self.0.write_zeroes(at, len).map_err(failure)
+    }
+
+    fn flush(&self) -> Result<(), engine::PoolFailure> {
+        self.0.flush().map_err(failure)
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: engine::ReadDone) {
+        self.0
+            .read_then(at, len, move |read| done(read.map_err(failure)));
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: engine::WriteDone) {
+        self.0
+            .write_then(at, data, move |written| done(written.map_err(failure)));
+    }
+}
+
 fn disk_layer(layer: &engine::AnyLayer) -> AnyLayer {
     match layer {
         engine::AnyLayer::Disk(name) => AnyLayer::Disk(name.as_str().into()),
@@ -189,9 +249,24 @@ pub fn pools(pools: &Pools) -> anyhow::Result<HashMap<engine::PoolName, Arc<dyn 
                         .with_context(|| format!("pool volume {name} at {}", file.display()))?,
                 ),
                 Reach::Namespace { nguid } => {
-                    anyhow::bail!(
-                        "pool volume {name} ({nguid}) needs the pool client, which is not here yet"
-                    )
+                    let target = pools
+                        .target
+                        .as_ref()
+                        .with_context(|| format!("pool volume {name} needs a [pools.target]"))?;
+                    Arc::new(Reached(
+                        virtax_pool::PoolVolume::connect(&virtax_pool::Config {
+                            target: virtax_pool::Target {
+                                paths: target.paths.clone(),
+                                subsystem: target.subsystem.clone(),
+                                host_nqn: target.host_nqn.clone(),
+                                host_id: identifier(&target.host_id)?,
+                            },
+                            nguid: identifier(nguid)?,
+                            connections: CONNECTIONS,
+                            timeout: TIMEOUT,
+                        })
+                        .with_context(|| format!("pool volume {name} does not connect"))?,
+                    ))
                 }
             };
             Ok((name.0.as_str().into(), reached))
@@ -205,7 +280,7 @@ pub fn import(
     local: &Path,
     layer: &LayerName,
     file: &Path,
-) -> anyhow::Result<u64> {
+) -> anyhow::Result<(u64, u64)> {
     cluster.change(|record| record.add_frozen(layer.clone()))??;
     std::fs::create_dir_all(local)?;
     let engine = engine::Engine::new(engine::EngineConfig {
@@ -216,12 +291,109 @@ pub fn import(
         segment: engine::SEGMENT,
         cluster: Arc::new(RecordCluster(cluster.clone())),
     })?;
-    let imported = engine.import(&layer.0.as_str().into(), file)?;
-    engine.settle();
+    let imported = engine.import(&layer.0.as_str().into(), file);
+    engine.stop();
+    let imported = imported?;
     cluster.change(|record| {
         if let Some(found) = record.layers.get_mut(layer) {
             found.is = LayerIs::Frozen { whole: true };
         }
     })?;
-    Ok(imported.size)
+    Ok((imported.size, imported.data))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::record::{Record, Stretch};
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn an_imported_layer_is_whole_in_the_pool_and_a_volume_over_it_reads_it_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = directory.path().join("storage-1");
+        let pools = Pools {
+            target: None,
+            volumes: [(
+                PoolVolumeName::from("storage-1"),
+                Reach::File {
+                    file: pool.clone(),
+                    size: 1 << 30,
+                },
+            )]
+            .into(),
+        };
+        let record = Record::new(
+            engine::SEGMENT,
+            vec![Stretch {
+                on: "storage-1".into(),
+                from: 0,
+                to: 1 << 30,
+            }],
+        );
+        let cluster = Arc::new(
+            Cluster::new(
+                "worker-1".into(),
+                directory.path().join("record.json"),
+                record,
+            )
+            .unwrap(),
+        );
+        let image: Vec<u8> = (0..8 * MIB).map(|at| (at / 4096 % 251) as u8).collect();
+        let file = directory.path().join("root.ext4");
+        std::fs::write(&file, &image).unwrap();
+
+        let (size, data) = import(
+            &cluster,
+            &pools,
+            &directory.path().join("import"),
+            &"base".into(),
+            &file,
+        )
+        .unwrap();
+        assert_eq!(size, 8 * MIB);
+        assert!(data > 0);
+        let live = cluster
+            .change(|record| {
+                assert!(record.layers[&LayerName::from("base")].is_whole());
+                assert!(!record.layers[&LayerName::from("base")].segments.is_empty());
+                let live = record
+                    .add_volume("root".into(), 8 * MIB, &["base".into()])
+                    .unwrap();
+                record
+                    .volumes
+                    .get_mut(&VolumeName::from("root"))
+                    .unwrap()
+                    .open = Some("worker-1".into());
+                live
+            })
+            .unwrap();
+
+        let engine = engine::Engine::new(engine::EngineConfig {
+            node: "worker-1".into(),
+            local: directory.path().join("local"),
+            pools: self::pools(&pools).unwrap(),
+            chunk: engine::CHUNK,
+            segment: engine::SEGMENT,
+            cluster: Arc::new(RecordCluster(cluster.clone())),
+        })
+        .unwrap();
+        let disk = engine.warm(&"root".into()).unwrap();
+        let mut read = vec![0; MIB as usize];
+        disk.read(3 * MIB, &mut read).unwrap();
+        assert_eq!(read, image[3 * MIB as usize..4 * MIB as usize]);
+        disk.write(0, &[7; 4096]).unwrap();
+        disk.flush().unwrap();
+        engine.freeze(&"root".into(), "root.next".into()).unwrap();
+        assert!(engine.settle(Duration::from_secs(10)));
+        cluster.read(|record| {
+            let root = &record.volumes[&VolumeName::from("root")];
+            assert_eq!(root.live, Some("root.next".into()));
+            assert_eq!(root.frozen, vec!["base".into(), live.clone()]);
+        });
+        engine.stop();
+    }
 }
