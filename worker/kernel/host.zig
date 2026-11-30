@@ -18,6 +18,7 @@ const bucket_bits = 8;
 const buckets = 1 << bucket_bits;
 const chunk_shift = 6;
 
+extern fn virtax_parallel(work: *const fn (*anyopaque, u32, u32) callconv(.c) void, context: *anyopaque, parts: u32) void;
 extern fn virtax_alloc(size: usize) ?*anyopaque;
 extern fn virtax_free(pointer: ?*anyopaque) void;
 extern fn virtax_lock() void;
@@ -79,6 +80,7 @@ const Region = struct {
     pages: u64,
     chain: *Chain,
     written: [*]u64,
+    writable: [*]u64,
     words: u64,
     table: *anyopaque,
     memory: ?*Memory,
@@ -299,7 +301,9 @@ fn served(region: *Region, index: u64, fault: *anyopaque, write: bool, current: 
         return virtax_insert(fault, page, false);
     }
     const own = try owned(chain, index);
-    _ = @atomicRmw(u64, &region.written[index / 64], .Or, @as(u64, 1) << @intCast(index % 64), .monotonic);
+    const bit = @as(u64, 1) << @intCast(index % 64);
+    _ = @atomicRmw(u64, &region.written[index / 64], .Or, bit, .monotonic);
+    _ = @atomicRmw(u64, &region.writable[index / 64], .Or, bit, .monotonic);
     const stale = if (current) |mapped|
         mapped != own.page
     else if (own.displaced) |displaced|
@@ -371,7 +375,7 @@ fn createRegion(argument: *abi.Create) c_int {
     const pages = argument.size / page_size;
     const words = (pages + 63) / 64;
     const chain = make(Chain) orelse return -ENOMEM;
-    const written: [*]u64 = @ptrCast(@alignCast(virtax_alloc(words * 8) orelse {
+    const written: [*]u64 = @ptrCast(@alignCast(virtax_alloc(2 * words * 8) orelse {
         virtax_free(chain);
         return -ENOMEM;
     }));
@@ -405,6 +409,7 @@ fn createRegion(argument: *abi.Create) c_int {
         .pages = pages,
         .chain = chain,
         .written = written,
+        .writable = written + words,
         .words = words,
         .table = table,
         .memory = null,
@@ -458,6 +463,51 @@ fn mapRegion(argument: *abi.Map) c_int {
     return 0;
 }
 
+const slice_words = 64;
+const most_parts = 16;
+
+fn protectPart(context: *anyopaque, part: u32, parts: u32) callconv(.c) void {
+    const region: *Region = @ptrCast(@alignCast(context));
+    const first = region.words * part / parts;
+    const last = region.words * (part + 1) / parts;
+    protect(region, first, last);
+}
+
+fn protectAll(region: *Region) void {
+    const parts: u32 = @intCast(@max(1, @min(most_parts, region.words / slice_words)));
+    if (parts > 1) {
+        virtax_parallel(&protectPart, region, parts);
+    } else {
+        protect(region, 0, region.words);
+    }
+}
+
+fn protect(region: *Region, from: u64, to: u64) void {
+    var start: u64 = 0;
+    var end: u64 = 0;
+    var word: u64 = from;
+    while (word < to) : (word += 1) {
+        if (@atomicLoad(u64, &region.writable[word], .monotonic) == 0) continue;
+        const bucket = bucketOf(word * 64);
+        virtax_bucket_lock(region.table, bucket);
+        var bits = @atomicRmw(u64, &region.writable[word], .Xchg, 0, .monotonic);
+        virtax_bucket_unlock(region.table, bucket);
+        while (bits != 0) {
+            const first = word * 64 + @ctz(bits);
+            const ones: u64 = @ctz(~(bits >> @intCast(@ctz(bits))));
+            bits = if (@ctz(bits) + ones >= 64) 0 else bits & ~(((@as(u64, 1) << @intCast(ones)) - 1) << @intCast(@ctz(bits)));
+            if (end != start and first == end) {
+                end = first + ones;
+                continue;
+            }
+            if (end != start) zapRegion(region, start, end - start);
+            start = first;
+            end = first + ones;
+        }
+    }
+    if (end != start) zapRegion(region, start, end - start);
+}
+
 fn freezeRegion(argument: *abi.Freeze) c_int {
     const region = findRegion(&argument.region.name) orelse {
         argument.failure = .no_such_region;
@@ -483,7 +533,7 @@ fn freezeRegion(argument: *abi.Freeze) c_int {
         virtax_bucket_unlock(region.table, bucket);
     }
     virtax_free(old);
-    zapRegion(region, 0, region.pages);
+    protectAll(region);
     describe(region, &argument.region);
     argument.failure = .none;
     return 0;
@@ -542,6 +592,8 @@ fn writtenPages(argument: *abi.Written) c_int {
             const low: u64 = @ctz(bits);
             const high: u64 = 63 - @as(u64, @clz(bits));
             zapRegion(region, word * 64 + low, high - low + 1);
+            const span = if (high - low == 63) ~@as(u64, 0) else ((@as(u64, 1) << @intCast(high - low + 1)) - 1) << @intCast(low);
+            _ = @atomicRmw(u64, &region.writable[word], .And, ~span, .monotonic);
         }
         virtax_bucket_unlock(region.table, bucket);
     }
