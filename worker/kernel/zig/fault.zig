@@ -42,8 +42,10 @@ fn needed(region: *Region, index: u64, write: bool) u64 {
 export fn virtax_fault(memory: *Memory, offset: u64, fault: *kernel.VmFault, write: bool, current: ?*kernel.Page) callconv(.c) c_int {
     var index: u64 = 0;
     const region = memory.locate(offset, &index) orelse return -E.FAULT;
-    const need = needed(region, index, write);
-    if (need != 0 and Away.room(need) != 0) return -E.INTR;
+    if (Away.limited()) {
+        const need = needed(region, index, write);
+        if (need != 0 and Away.room(need) != 0) return -E.INTR;
+    }
     const bucket = Region.bucketOf(index);
     kernel.lock.holdBucket(region.table, bucket);
     defer kernel.lock.releaseBucket(region.table, bucket);
