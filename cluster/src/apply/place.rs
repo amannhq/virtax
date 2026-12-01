@@ -180,6 +180,10 @@ pub fn capacity(state: &mut proto::State, change: proto::Capacity) -> Applied {
     if change.memory_reclaimable.is_some() {
         member.memory_reclaimable = change.memory_reclaimable;
     }
+    if change.memory_put_away.is_some() || change.put_away_room.is_some() {
+        member.memory_put_away = change.memory_put_away;
+        member.put_away_room = change.put_away_room;
+    }
     let answer = Answer::of(&*member);
     if !change.pool.is_empty() {
         state.pools.insert(

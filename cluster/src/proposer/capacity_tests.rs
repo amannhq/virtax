@@ -137,3 +137,29 @@ fn a_worker_s_stretches_of_the_pool_are_recorded_when_they_change() {
     };
     assert!(capacity_told(&member(None), Some(&kept), "w", &told).is_none());
 }
+
+#[test]
+fn memory_put_away_and_its_room_are_recorded_together_when_either_moves() {
+    let recorded = crate::proto::Member {
+        memory_put_away: Some(10 * GIB),
+        put_away_room: Some(100 * GIB),
+        ..member(Some(GIB))
+    };
+    let told = |away: u64, room: u64| crate::proto::Usage {
+        memory_put_away: Some(away),
+        put_away_room: Some(room),
+        ..usage(Some(GIB))
+    };
+    assert!(capacity_told(&recorded, None, "w", &told(10 * GIB, 100 * GIB)).is_none());
+    let moved = capacity_told(&recorded, None, "w", &told(10 * GIB, 90 * GIB)).unwrap();
+    assert_eq!(
+        (moved.memory_put_away, moved.put_away_room),
+        (Some(10 * GIB), Some(90 * GIB))
+    );
+    let first = capacity_told(&member(Some(GIB)), None, "w", &told(0, 200 * GIB)).unwrap();
+    assert_eq!(
+        (first.memory_put_away, first.put_away_room),
+        (Some(0), Some(200 * GIB)),
+        "first said"
+    );
+}
