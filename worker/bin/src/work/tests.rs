@@ -631,7 +631,6 @@ fn nets() -> crate::inside::Nets {
     crate::inside::Nets {
         gateway: "10.64.0.1".parse().unwrap(),
         largest: 1450,
-        name_servers: vec!["9.9.9.9".parse().unwrap()],
     }
 }
 
@@ -1360,7 +1359,7 @@ fn settings(address: &str) -> Vec<init::NetSettings> {
         address: address.into(),
         gateway: "10.64.0.1".into(),
         largest: 1450,
-        name_servers: vec!["9.9.9.9".into()],
+        name_servers: vec!["10.64.0.1".into()],
     }]
 }
 
