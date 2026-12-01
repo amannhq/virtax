@@ -456,3 +456,27 @@ async fn a_stop_is_acted_on_at_once_while_a_hibernation_waits_for_its_memory() {
     );
     bench.end().await;
 }
+
+#[tokio::test]
+async fn a_vmm_that_said_its_machine_stopped_is_given_a_short_while_to_exit() {
+    let bench = Bench::new().await;
+    bench.create("m-ended", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-ended", Phase::Running)).await;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-ended".into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    want(&bench.local, phase_of("m-ended", Phase::Stopped)).await;
+    assert_eq!(
+        bench.processes.ended_within.lock().unwrap().as_slice(),
+        [crate::vmm::STOPPED],
+        "the vmm that answered the stop is killed after {:?} at most, not {:?}",
+        crate::vmm::STOPPED,
+        crate::vmm::ENDING
+    );
+    bench.end().await;
+}

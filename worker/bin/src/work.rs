@@ -1490,7 +1490,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             return;
         };
         if let Some(socket) = &expected.vmm
-            && let Err(error) = self.parts.processes.end(socket).await
+            && let Err(error) = self.parts.processes.end(socket, crate::vmm::ENDING).await
         {
             tracing::warn!(socket = %socket.display(), "the vmm held for a machine that is not coming does not end: {error:#}");
         }
@@ -2019,7 +2019,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 library_checked: Arc::default(),
             }),
             Err(error) => {
-                self.parts.processes.end(&socket).await?;
+                self.parts
+                    .processes
+                    .end(&socket, crate::vmm::ENDING)
+                    .await?;
                 Err(error)
             }
         }
@@ -2808,7 +2811,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         if let Some(running) = self.running.take() {
             self.sockets_remove(id);
-            self.parts.processes.end(&running.socket).await?;
+            let within = match running.phase {
+                Phase::Stopped => crate::vmm::STOPPED,
+                Phase::Running | Phase::Paused | Phase::Hibernated => crate::vmm::ENDING,
+            };
+            self.parts.processes.end(&running.socket, within).await?;
         }
         let found = lock(&self.held).0.get(id).cloned();
         let Some(held) = found else {
