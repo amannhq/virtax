@@ -19,6 +19,12 @@ macro_rules! name {
             }
         }
 
+        impl From<String> for $name {
+            fn from(name: String) -> Self {
+                Self(name)
+            }
+        }
+
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(&self.0)
@@ -192,6 +198,8 @@ pub struct Common {
     pub controls: Vec<Control>,
     #[serde(default)]
     pub ranges: Vec<RangeConfig>,
+    #[serde(default = "machine_addresses")]
+    pub addresses: AddressBlock,
     pub kek: Option<SecretKey>,
     pub node_key: Option<NodeKey>,
     #[serde(default)]
@@ -268,6 +276,10 @@ pub struct Own {
     pub spare: Option<u32>,
     #[serde(default = "kept_in")]
     pub keep: PathBuf,
+}
+
+fn machine_addresses() -> AddressBlock {
+    AddressBlock::from("10.64.0.0/10".to_owned())
 }
 
 fn kept_in() -> PathBuf {

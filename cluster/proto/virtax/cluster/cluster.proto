@@ -168,6 +168,7 @@ message Placed {
   map<string, string> labels = 11;
   repeated string tags = 12;
   google.protobuf.Timestamp made = 13;
+  optional string from = 14;
 }
 
 message Wanted {
@@ -236,6 +237,24 @@ message ReadyDisk {
   virtax.machine.ImageSays says = 3;
 }
 
+message TakenHere {
+  string point = 1;
+  Taken of = 2;
+}
+
+message Regions {
+  string machine = 1;
+  repeated MemoryRegion are = 2;
+}
+
+message Ended {
+  string machine = 1;
+  oneof how {
+    int32 code = 2;
+    string signal = 3;
+  }
+}
+
 message Reported {
   message Granted {
     Segment granted = 1;
@@ -268,5 +287,8 @@ message Reported {
     string kept = 7;
     ReadyDisk ready = 8;
     Failed failed = 9;
+    TakenHere taken = 10;
+    Regions regions = 11;
+    Ended ended = 12;
   }
 }

@@ -21,6 +21,7 @@ mod gateway;
 mod health;
 mod host;
 mod issuer;
+mod limits;
 mod machine;
 mod network;
 mod point;

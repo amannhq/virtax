@@ -61,7 +61,7 @@ message TakenDisk {
 }
 
 message Taken {
-  bytes state = 1;
+  reserved 1;
   repeated MemoryRegion memory = 2;
   repeated TakenDisk disks = 3;
 }

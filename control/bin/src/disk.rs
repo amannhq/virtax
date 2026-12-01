@@ -11,7 +11,7 @@ use virtax_control_api::disk::{
 };
 use virtax_machine::proto::{Disk, NoSuchDisk};
 
-use crate::api::{Api, new_id, now};
+use crate::api::{Api, Kind, new_id, now};
 use crate::failure;
 use crate::things::matches;
 
@@ -40,11 +40,12 @@ impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
         self.propose(Change::CreateDisk(CreateDisk {
-            id: new_id("disk"),
+            id: new_id(Kind::Disk),
             made: Some(now()),
             size: request.size,
             described: request.described,
-            live: new_id("layer"),
+            live: new_id(Kind::Layer),
+            base: new_id(Kind::Layer),
         }))
         .await
         .map(Response::new)
@@ -74,13 +75,13 @@ impl Service for Api {
             })
             .transpose()?;
         self.propose(Change::DiskFromImage(DiskFromImage {
-            id: new_id("disk"),
+            id: new_id(Kind::Disk),
             made: Some(now()),
             image_layer: image_layer(&request.image),
             image: request.image,
             credentials,
             described: request.described,
-            live: new_id("layer"),
+            live: new_id(Kind::Layer),
         }))
         .await
         .map(Response::new)
@@ -89,11 +90,12 @@ impl Service for Api {
     async fn from_url(&self, request: Request<FromUrlRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
         self.propose(Change::DiskFromUrl(DiskFromUrl {
-            id: new_id("disk"),
+            id: new_id(Kind::Disk),
             made: Some(now()),
             url: request.url,
             described: request.described,
-            live: new_id("layer"),
+            live: new_id(Kind::Layer),
+            base: new_id(Kind::Layer),
         }))
         .await
         .map(Response::new)
@@ -102,12 +104,12 @@ impl Service for Api {
     async fn copy(&self, request: Request<CopyRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
         self.propose(Change::CopyDisk(CopyDisk {
-            id: new_id("disk"),
+            id: new_id(Kind::Disk),
             made: Some(now()),
             disk: request.disk,
             described: request.described,
-            live: new_id("layer"),
-            source_live: new_id("layer"),
+            live: new_id(Kind::Layer),
+            source_live: new_id(Kind::Layer),
         }))
         .await
         .map(Response::new)

@@ -13,7 +13,7 @@ use virtax_control_api::gateway::{
 };
 use virtax_machine::proto::Described;
 
-use crate::api::{Api, new_id, now};
+use crate::api::{Api, Kind, new_id, now};
 use crate::failure::refused;
 use crate::range::{config, seed};
 use crate::things::matches;
@@ -38,7 +38,7 @@ fn new_key(
 ) -> Result<NewSshKey, Status> {
     let Parsed { key, fingerprint } = parsed(text)?;
     Ok(NewSshKey {
-        id: new_id("key"),
+        id: new_id(Kind::SshKey),
         made: Some(now()),
         key,
         fingerprint,
@@ -89,7 +89,7 @@ impl Service for Api {
             .collect::<Result<Vec<_>, _>>()?;
         let (host_key, sealed_host_key) = self.host_key()?;
         self.propose(Change::CreateGateway(CreateGateway {
-            id: new_id("gw"),
+            id: new_id(Kind::Gateway),
             made: Some(now()),
             ask: Some(Allocation {
                 range: Some(range),

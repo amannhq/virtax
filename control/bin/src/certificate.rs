@@ -14,7 +14,7 @@ use virtax_machine::proto::{NoSuchSecret, SecretRef};
 use x509_parser::extensions::GeneralName;
 use x509_parser::pem::parse_x509_pem;
 
-use crate::api::{Api, new_id, now};
+use crate::api::{Api, Kind, new_id, now};
 use crate::failure::refused;
 use crate::things::matches;
 
@@ -99,7 +99,7 @@ impl Service for Api {
             })
         })?;
         self.propose(Change::GivenCertificate(GivenCertificate {
-            id: new_id("cert"),
+            id: new_id(Kind::Certificate),
             made: Some(now()),
             certificate: Some(certificate),
             key: Some(key),
@@ -118,7 +118,7 @@ impl Service for Api {
         let request = request.into_inner();
         let issuer = self.chosen(&request.issuer)?;
         self.propose(Change::IssueCertificate(IssueCertificate {
-            id: new_id("cert"),
+            id: new_id(Kind::Certificate),
             made: Some(now()),
             hostnames: request.hostnames,
             issuer: Some(issuer),

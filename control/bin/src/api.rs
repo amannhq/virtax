@@ -60,23 +60,66 @@ pub fn now() -> prost_types::Timestamp {
     prost_types::Timestamp::from(SystemTime::now())
 }
 
-pub fn new_id(kind: &str) -> String {
-    let mut bytes = [0u8; 10];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Network,
+    Disk,
+    Machine,
+    Point,
+    Port,
+    Host,
+    Gateway,
+    SshKey,
+    Certificate,
+    Zone,
+    Store,
+    Key,
+    Layer,
+    Attempt,
+    Nonce,
+    Pairing,
+}
+
+impl Kind {
+    const fn starts(self) -> &'static str {
+        match self {
+            Self::Network => "net",
+            Self::Disk => "dsk",
+            Self::Machine => "mch",
+            Self::Point => "pnt",
+            Self::Port => "prt",
+            Self::Host => "hst",
+            Self::Gateway => "gtw",
+            Self::SshKey => "shk",
+            Self::Certificate => "crt",
+            Self::Zone => "zon",
+            Self::Store => "sto",
+            Self::Key => "key",
+            Self::Layer => "lyr",
+            Self::Attempt => "att",
+            Self::Nonce => "non",
+            Self::Pairing => "par",
+        }
+    }
+}
+
+pub fn random_hex(bytes: usize) -> String {
+    let mut random = vec![0u8; bytes];
     // SAFETY: the buffer is valid for writes of its whole length for the duration of the call.
-    let filled = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
-    if usize::try_from(filled).ok() != Some(bytes.len()) {
+    let filled = unsafe { libc::getrandom(random.as_mut_ptr().cast(), random.len(), 0) };
+    if usize::try_from(filled).ok() != Some(random.len()) {
         let nanos = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos());
-        bytes.copy_from_slice(&nanos.to_le_bytes()[..10]);
+        for (at, byte) in random.iter_mut().enumerate() {
+            *byte = nanos.to_le_bytes()[at % 16] ^ u8::try_from(at % 256).unwrap_or(0);
+        }
     }
-    let mut id = String::with_capacity(kind.len() + 1 + bytes.len() * 2);
-    id.push_str(kind);
-    id.push('-');
-    for byte in bytes {
-        id.push_str(&format!("{byte:02x}"));
-    }
-    id
+    random.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub fn new_id(kind: Kind) -> String {
+    format!("{}_{}", kind.starts(), random_hex(10))
 }
 
 impl Api {

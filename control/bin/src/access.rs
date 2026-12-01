@@ -17,7 +17,7 @@ use virtax_control_api::access::{
     RevokeKeyRequest, Session, SignOutAnswer, SignOutRequest, UpdateKeyRequest, me_answer,
 };
 
-use crate::api::{Api, new_id, now};
+use crate::api::{Api, Kind, new_id, now, random_hex};
 use crate::failure;
 use crate::gate::{self, Caller, With};
 use crate::things::matches;
@@ -63,8 +63,7 @@ fn no_such_key(key: &str) -> Status {
 }
 
 fn secret(kind: &str) -> String {
-    let id = new_id(kind);
-    format!("{id}{}", &new_id("")[1..])
+    format!("{kind}_{}", random_hex(32))
 }
 
 fn person_caller(caller: &Caller) -> Result<&str, Status> {
@@ -207,8 +206,8 @@ impl Service for Api {
             (None, true) => String::new(),
             (None, false) => return Err(no_provider()),
         };
-        let pairing = new_id("pairing");
-        let code = new_id("")[1..9].to_uppercase();
+        let pairing = new_id(Kind::Pairing);
+        let code = random_hex(4).to_uppercase();
         let at = format!("{}/approve?code={code}", console.trim_end_matches('/'));
         let (state, _) = watch::channel(Waiting::Asked);
         if let Ok(mut pairings) = self.pairings.0.lock() {
@@ -331,7 +330,7 @@ impl Service for Api {
         let secret = secret("vxk");
         let key: ApiKey = self
             .propose(Change::CreateKey(CreateKey {
-                id: new_id("key"),
+                id: new_id(Kind::Key),
                 of: person,
                 made: Some(now()),
                 expires: request.expires,

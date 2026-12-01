@@ -19,7 +19,7 @@ use virtax_control_api::machine::{
 };
 use virtax_machine::proto::{Device, NoRoom, NoSuchMachine, Point, device, start};
 
-use crate::api::{Api, new_id, now};
+use crate::api::{Api, Kind, new_id, now};
 use crate::failure;
 use crate::things::matches;
 
@@ -58,7 +58,22 @@ fn takes_machines(member: &Member) -> bool {
         && member.health() == virtax_cluster::proto::Health::Alive
 }
 
-const ADDRESSES: (Ipv4Addr, u32) = (Ipv4Addr::new(10, 64, 0, 2), 1 << 22);
+fn addresses(block: &str) -> Result<(Ipv4Addr, u32), Status> {
+    let unreadable = || {
+        Status::failed_precondition(format!(
+            "the configuration's addresses are not an IPv4 block: {block}"
+        ))
+    };
+    let (address, prefix) = block.split_once('/').ok_or_else(unreadable)?;
+    let address: Ipv4Addr = address.parse().map_err(|_| unreadable())?;
+    let prefix: u32 = prefix.parse().map_err(|_| unreadable())?;
+    let size = 1u32.checked_shl(32 - prefix.min(32)).unwrap_or(0);
+    if !(1..=30).contains(&prefix) {
+        return Err(unreadable());
+    }
+    let first = u32::from(address) & !(size - 1);
+    Ok((Ipv4Addr::from(first + 2), size - 3))
+}
 
 fn taken_addresses(state: &State) -> BTreeSet<String> {
     state
@@ -105,7 +120,7 @@ impl Api {
 
     fn new_devices(&self, state: &State, devices: Vec<Device>) -> Result<Vec<NewDevice>, Status> {
         let mut taken = taken_addresses(state);
-        let (first, count) = ADDRESSES;
+        let (first, count) = addresses(self.cluster.common().addresses.as_str())?;
         let mut next = (0..count).map(move |offset| Ipv4Addr::from(u32::from(first) + offset));
         devices
             .into_iter()
@@ -162,9 +177,10 @@ impl Service for Api {
             Some(on) => on,
             None => self.place(&state, point)?,
         };
+        crate::limits::devices(&request.devices)?;
         let devices = self.new_devices(&state, request.devices)?;
         self.propose(Change::CreateMachine(CreateMachine {
-            id: new_id("machine"),
+            id: new_id(Kind::Machine),
             made: Some(now()),
             start: request.start,
             described: request.described,
@@ -303,15 +319,15 @@ impl Service for Api {
             .filter_map(|device| match &device.kind {
                 Some(device::Kind::Block(block)) => Some(CapturedDisk {
                     name: block.name.clone(),
-                    disk: new_id("disk"),
-                    live: new_id("layer"),
+                    disk: new_id(Kind::Disk),
+                    live: new_id(Kind::Layer),
                 }),
                 _ => None,
             })
             .collect();
         self.propose(Change::CaptureMachine(CaptureMachine {
             machine: request.machine,
-            point: new_id("point"),
+            point: new_id(Kind::Point),
             made: Some(now()),
             described: request.described,
             disks,
@@ -350,6 +366,7 @@ impl Service for Api {
 
     async fn plug(&self, request: Request<PlugRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
+        crate::limits::devices(&request.device)?;
         let state = self.state();
         let device = self
             .new_devices(&state, request.device.into_iter().collect())?
@@ -374,6 +391,7 @@ impl Service for Api {
 
     async fn egress(&self, request: Request<EgressRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
+        crate::limits::rules(request.egress.as_ref())?;
         self.propose(Change::SetEgress(SetEgress {
             machine: request.machine,
             net: request.net,

@@ -6,7 +6,7 @@ use virtax_control_api::network::{
 };
 use virtax_machine::proto::{Network, NoSuchNetwork};
 
-use crate::api::{Api, new_id, now};
+use crate::api::{Api, Kind, new_id, now};
 use crate::failure;
 use crate::things::matching;
 
@@ -26,7 +26,7 @@ impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Network>, Status> {
         let request = request.into_inner();
         self.propose(Change::CreateNetwork(CreateNetwork {
-            id: new_id("net"),
+            id: new_id(Kind::Network),
             made: Some(now()),
             described: request.described,
         }))
