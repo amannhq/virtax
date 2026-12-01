@@ -272,6 +272,10 @@ async fn a_running_machine_grows_and_shrinks_and_carries_on_at_its_size() {
 
     machine.cpus = size.cpus;
     machine.memory = Bytes(size.memory);
+    machine.most = Most {
+        cpus: 8,
+        memory: Bytes(8 * GIB),
+    };
     let (mut console, out) = Console::open();
     let vm = {
         let (machine, fittings, backing, storage) = (
@@ -287,6 +291,13 @@ async fn a_running_machine_grows_and_shrinks_and_carries_on_at_its_size() {
         .unwrap()
     };
     let vm = Arc::new(vm);
+    let reach = vm.reach();
+    println!(
+        "virtax-try: carried on with most 8 and 8 GiB named, the machine reaches {} processors and {} MiB, as its state allows",
+        reach.cpus,
+        reach.memory >> 20
+    );
+    assert_eq!((reach.cpus, reach.memory), (4, 4 * GIB));
     show(&mut console, &vm, &held, "carried on", "3 processors").await;
 
     let took = resize(&vm, 1, GIB).await;
