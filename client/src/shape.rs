@@ -1206,6 +1206,7 @@ mod tests {
             labels: HashMap::from([("team".into(), "web".into())]),
             tags: vec!["db".into()],
             made: Some(at()),
+            ..Default::default()
         };
         let shaped = answer(&disk, "virtax.machine.Disk");
         assert_eq!(

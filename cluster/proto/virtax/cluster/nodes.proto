@@ -36,6 +36,8 @@ message Usage {
   // Bytes of the memory not in use that the kernel would have to reclaim,
   // page cache above all, to hand out; absent means not said.
   optional uint64 memory_reclaimable = 8;
+  repeated PoolStretch pool = 9;
+  uint64 segment = 10;
 }
 
 message UsageRequest {

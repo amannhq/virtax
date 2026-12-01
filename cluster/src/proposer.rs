@@ -323,6 +323,8 @@ pub(crate) fn capacity_told(
         memory_in_use: in_use,
         overcommit,
         memory_reclaimable: reclaimable,
+        pool: Vec::new(),
+        segment: 0,
     })
 }
 

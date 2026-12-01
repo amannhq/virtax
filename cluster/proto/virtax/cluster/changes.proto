@@ -677,6 +677,14 @@ message Capacity {
   optional uint64 memory_in_use = 4;
   Overcommit overcommit = 5;
   optional uint64 memory_reclaimable = 6;
+  repeated PoolStretch pool = 7;
+  uint64 segment = 8;
+}
+
+message PoolStretch {
+  string pool = 1;
+  uint64 from = 2;
+  uint64 to = 3;
 }
 
 message Overcommit {

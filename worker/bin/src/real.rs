@@ -121,6 +121,8 @@ fn usage_request(
             memory_in_use: usage.memory_in_use,
             memory_reclaimable: usage.memory_reclaimable,
             overcommit: Some(overcommit.proto()),
+            pool: Vec::new(),
+            segment: 0,
         }),
         build: virtax_cluster::BUILD.to_owned(),
     }
