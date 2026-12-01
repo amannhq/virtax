@@ -382,6 +382,11 @@ message NotWorker {
   string node = 1;
 }
 
+message NotItsWorker {
+  string machine = 1;
+  string node = 2;
+}
+
 message NoSuchKey {
   string key = 1;
 }
