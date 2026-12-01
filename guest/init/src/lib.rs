@@ -11,8 +11,8 @@ mod log;
 mod machine;
 #[allow(dead_code)]
 mod mount;
+mod nets;
 mod services;
-mod settle;
 mod spawn;
 mod tunnel;
 mod users;

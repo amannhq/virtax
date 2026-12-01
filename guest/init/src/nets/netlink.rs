@@ -1,0 +1,367 @@
+use std::io;
+use std::net::Ipv4Addr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+const RTM_NEWLINK: u16 = 16;
+const RTM_NEWADDR: u16 = 20;
+const RTM_DELADDR: u16 = 21;
+const RTM_GETADDR: u16 = 22;
+const RTM_NEWROUTE: u16 = 24;
+
+const NLM_F_REQUEST: u16 = 0x1;
+const NLM_F_ACK: u16 = 0x4;
+const NLM_F_REPLACE: u16 = 0x100;
+const NLM_F_CREATE: u16 = 0x400;
+const NLM_F_DUMP: u16 = 0x300;
+
+const NLMSG_ERROR: u16 = 2;
+const NLMSG_DONE: u16 = 3;
+
+const IFLA_ADDRESS: u16 = 1;
+const IFLA_MTU: u16 = 4;
+const IFA_ADDRESS: u16 = 1;
+const IFA_LOCAL: u16 = 2;
+const RTA_DST: u16 = 1;
+const RTA_OIF: u16 = 4;
+const RTA_GATEWAY: u16 = 5;
+
+const RT_TABLE_MAIN: u8 = 254;
+const RTPROT_STATIC: u8 = 4;
+const RT_SCOPE_UNIVERSE: u8 = 0;
+const RT_SCOPE_LINK: u8 = 253;
+const RTN_UNICAST: u8 = 1;
+const RTNH_F_ONLINK: u32 = 4;
+
+const HEADER: usize = 16;
+
+pub struct Netlink {
+    socket: OwnedFd,
+    sequence: u32,
+}
+
+struct Message {
+    bytes: Vec<u8>,
+}
+
+impl Message {
+    fn new(kind: u16, flags: u16, body: &[u8]) -> Self {
+        let mut bytes = vec![0; HEADER];
+        bytes[4..6].copy_from_slice(&kind.to_ne_bytes());
+        bytes[6..8].copy_from_slice(&flags.to_ne_bytes());
+        bytes.extend_from_slice(body);
+        Self { bytes }
+    }
+
+    fn attribute(mut self, kind: u16, value: &[u8]) -> Self {
+        let length = 4 + value.len();
+        self.bytes
+            .extend_from_slice(&u16::try_from(length).unwrap_or(u16::MAX).to_ne_bytes());
+        self.bytes.extend_from_slice(&kind.to_ne_bytes());
+        self.bytes.extend_from_slice(value);
+        self.bytes.resize(self.bytes.len().next_multiple_of(4), 0);
+        self
+    }
+
+    fn sealed(mut self, sequence: u32) -> Vec<u8> {
+        let length = u32::try_from(self.bytes.len()).unwrap_or(u32::MAX);
+        self.bytes[0..4].copy_from_slice(&length.to_ne_bytes());
+        self.bytes[8..12].copy_from_slice(&sequence.to_ne_bytes());
+        self.bytes
+    }
+}
+
+fn link_body(index: u32, flags: u32, change: u32) -> Vec<u8> {
+    let mut body = vec![0; 16];
+    body[0] = u8::try_from(libc::AF_UNSPEC).unwrap_or(0);
+    body[4..8].copy_from_slice(&index.to_ne_bytes());
+    body[8..12].copy_from_slice(&flags.to_ne_bytes());
+    body[12..16].copy_from_slice(&change.to_ne_bytes());
+    body
+}
+
+fn address_body(index: u32, prefix: u8) -> Vec<u8> {
+    let mut body = vec![0; 8];
+    body[0] = u8::try_from(libc::AF_INET).unwrap_or(2);
+    body[1] = prefix;
+    body[3] = RT_SCOPE_UNIVERSE;
+    body[4..8].copy_from_slice(&index.to_ne_bytes());
+    body
+}
+
+fn route_body(destination: u8, scope: u8, flags: u32) -> Vec<u8> {
+    let mut body = vec![0; 12];
+    body[0] = u8::try_from(libc::AF_INET).unwrap_or(2);
+    body[1] = destination;
+    body[4] = RT_TABLE_MAIN;
+    body[5] = RTPROT_STATIC;
+    body[6] = scope;
+    body[7] = RTN_UNICAST;
+    body[8..12].copy_from_slice(&flags.to_ne_bytes());
+    body
+}
+
+fn read_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_ne_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_ne_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn read_i32(bytes: &[u8], at: usize) -> Option<i32> {
+    Some(i32::from_ne_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn messages(mut bytes: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    std::iter::from_fn(move || {
+        let length = usize::try_from(read_u32(bytes, 0)?).ok()?;
+        let kind = read_u16(bytes, 4)?;
+        if length < HEADER || length > bytes.len() {
+            return None;
+        }
+        let body = &bytes[HEADER..length];
+        bytes = bytes.get(length.next_multiple_of(4)..).unwrap_or_default();
+        Some((kind, body))
+    })
+}
+
+fn attributes(mut bytes: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    std::iter::from_fn(move || {
+        let length = usize::from(read_u16(bytes, 0)?);
+        let kind = read_u16(bytes, 2)?;
+        if length < 4 || length > bytes.len() {
+            return None;
+        }
+        let value = &bytes[4..length];
+        bytes = bytes.get(length.next_multiple_of(4)..).unwrap_or_default();
+        Some((kind, value))
+    })
+}
+
+impl Netlink {
+    pub fn open() -> io::Result<Self> {
+        // SAFETY: socket takes no pointers.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                libc::NETLINK_ROUTE,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: socket returned a new descriptor that nothing else owns.
+        let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+        Ok(Self {
+            socket,
+            sequence: 0,
+        })
+    }
+
+    fn send(&mut self, message: Message) -> io::Result<u32> {
+        self.sequence = self.sequence.wrapping_add(1);
+        let bytes = message.sealed(self.sequence);
+        // SAFETY: the buffer is valid for its length; the kernel is the destination by default.
+        let sent = unsafe {
+            libc::send(
+                self.socket.as_raw_fd(),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                0,
+            )
+        };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(self.sequence)
+    }
+
+    fn receive(&self) -> io::Result<Vec<u8>> {
+        let mut buffer = vec![0u8; 64 << 10];
+        // SAFETY: the buffer is valid and writable for its length.
+        let received = unsafe {
+            libc::recv(
+                self.socket.as_raw_fd(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                0,
+            )
+        };
+        if received < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        buffer.truncate(usize::try_from(received).unwrap_or(0));
+        Ok(buffer)
+    }
+
+    fn ask(&mut self, message: Message) -> io::Result<()> {
+        let sequence = self.send(message)?;
+        loop {
+            let bytes = self.receive()?;
+            for (kind, body) in messages(&bytes) {
+                if kind == NLMSG_ERROR {
+                    let code = read_i32(body, 0).unwrap_or(0);
+                    let answered = read_u32(body, 12).unwrap_or(sequence);
+                    if answered != sequence {
+                        continue;
+                    }
+                    return match code {
+                        0 => Ok(()),
+                        code => Err(io::Error::from_raw_os_error(-code)),
+                    };
+                }
+            }
+        }
+    }
+
+    pub fn link(&mut self, index: u32, up: bool) -> io::Result<()> {
+        let flags = if up { libc::IFF_UP as u32 } else { 0 };
+        self.ask(Message::new(
+            RTM_NEWLINK,
+            NLM_F_REQUEST | NLM_F_ACK,
+            &link_body(index, flags, libc::IFF_UP as u32),
+        ))
+    }
+
+    pub fn hardware(&mut self, index: u32, mac: [u8; 6]) -> io::Result<()> {
+        self.ask(
+            Message::new(
+                RTM_NEWLINK,
+                NLM_F_REQUEST | NLM_F_ACK,
+                &link_body(index, 0, 0),
+            )
+            .attribute(IFLA_ADDRESS, &mac),
+        )
+    }
+
+    pub fn largest(&mut self, index: u32, bytes: u32) -> io::Result<()> {
+        self.ask(
+            Message::new(
+                RTM_NEWLINK,
+                NLM_F_REQUEST | NLM_F_ACK,
+                &link_body(index, 0, 0),
+            )
+            .attribute(IFLA_MTU, &bytes.to_ne_bytes()),
+        )
+    }
+
+    pub fn addresses(&mut self, index: u32) -> io::Result<Vec<(Ipv4Addr, u8)>> {
+        let sequence = self.send(Message::new(
+            RTM_GETADDR,
+            NLM_F_REQUEST | NLM_F_DUMP,
+            &address_body(0, 0),
+        ))?;
+        let mut found = Vec::new();
+        loop {
+            let bytes = self.receive()?;
+            for (kind, body) in messages(&bytes) {
+                match kind {
+                    NLMSG_DONE => return Ok(found),
+                    NLMSG_ERROR => {
+                        let code = read_i32(body, 0).unwrap_or(0);
+                        if code != 0 && read_u32(body, 12) == Some(sequence) {
+                            return Err(io::Error::from_raw_os_error(-code));
+                        }
+                    }
+                    RTM_NEWADDR => {
+                        let family = body.first().copied();
+                        let prefix = body.get(1).copied().unwrap_or(0);
+                        if family != u8::try_from(libc::AF_INET).ok()
+                            || read_u32(body, 4) != Some(index)
+                        {
+                            continue;
+                        }
+                        let local = attributes(body.get(8..).unwrap_or_default())
+                            .find(|(kind, value)| *kind == IFA_LOCAL && value.len() == 4)
+                            .and_then(|(_, value)| <[u8; 4]>::try_from(value).ok());
+                        if let Some(octets) = local {
+                            found.push((Ipv4Addr::from(octets), prefix));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub fn forget(&mut self, index: u32, address: Ipv4Addr, prefix: u8) -> io::Result<()> {
+        self.ask(
+            Message::new(
+                RTM_DELADDR,
+                NLM_F_REQUEST | NLM_F_ACK,
+                &address_body(index, prefix),
+            )
+            .attribute(IFA_LOCAL, &address.octets())
+            .attribute(IFA_ADDRESS, &address.octets()),
+        )
+    }
+
+    pub fn alone(&mut self, index: u32, address: Ipv4Addr) -> io::Result<()> {
+        self.ask(
+            Message::new(
+                RTM_NEWADDR,
+                NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+                &address_body(index, 32),
+            )
+            .attribute(IFA_LOCAL, &address.octets())
+            .attribute(IFA_ADDRESS, &address.octets()),
+        )
+    }
+
+    pub fn on_link(&mut self, index: u32, gateway: Ipv4Addr) -> io::Result<()> {
+        self.ask(
+            Message::new(
+                RTM_NEWROUTE,
+                NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+                &route_body(32, RT_SCOPE_LINK, 0),
+            )
+            .attribute(RTA_DST, &gateway.octets())
+            .attribute(RTA_OIF, &index.to_ne_bytes()),
+        )
+    }
+
+    pub fn through(&mut self, index: u32, gateway: Ipv4Addr) -> io::Result<()> {
+        self.ask(
+            Message::new(
+                RTM_NEWROUTE,
+                NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+                &route_body(0, RT_SCOPE_UNIVERSE, RTNH_F_ONLINK),
+            )
+            .attribute(RTA_GATEWAY, &gateway.octets())
+            .attribute(RTA_OIF, &index.to_ne_bytes()),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_is_sealed_with_its_length_and_sequence() {
+        let bytes = Message::new(RTM_NEWADDR, NLM_F_REQUEST, &address_body(3, 32))
+            .attribute(IFA_LOCAL, &[10, 0, 0, 2])
+            .sealed(7);
+        assert_eq!(
+            read_u32(&bytes, 0),
+            Some(u32::try_from(bytes.len()).unwrap())
+        );
+        assert_eq!(read_u16(&bytes, 4), Some(RTM_NEWADDR));
+        assert_eq!(read_u32(&bytes, 8), Some(7));
+        let body = &bytes[HEADER..];
+        assert_eq!(body[1], 32);
+        assert_eq!(read_u32(body, 4), Some(3));
+        let found: Vec<_> = attributes(&body[8..]).collect();
+        assert_eq!(found, vec![(IFA_LOCAL, &[10u8, 0, 0, 2][..])]);
+    }
+
+    #[test]
+    fn messages_are_read_one_after_another() {
+        let first = Message::new(RTM_NEWADDR, 0, &[1, 2, 3, 4]).sealed(1);
+        let second = Message::new(NLMSG_DONE, 0, &[0; 4]).sealed(2);
+        let both = [first, second].concat();
+        let kinds: Vec<u16> = messages(&both).map(|(kind, _)| kind).collect();
+        assert_eq!(kinds, vec![RTM_NEWADDR, NLMSG_DONE]);
+    }
+}
