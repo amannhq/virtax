@@ -2,9 +2,11 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::Ipv4Addr;
 
-use virtax_network_maps::{self as maps, MOST_RULES};
+use virtax_network_maps::{self as maps, MOST_BLOCKS, MOST_RULES};
 
-use crate::{Action, Egress, Error, NetworkId, Position, Protocol, Rule};
+use crate::{
+    Action, Block, Egress, Error, NetworkId, Position, Protocol, PublicRoute, Rule, Transport,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Located {
@@ -45,11 +47,13 @@ pub(crate) fn replaces(new: &maps::Net, old: &maps::Net) -> bool {
     new.at >= old.at && (old.moved == 0 || caught_up)
 }
 
+const NO_BLOCK: maps::Block = maps::Block {
+    address: [0; 4],
+    mask: [0; 4],
+};
+
 const NO_RULE: maps::Rule = maps::Rule {
-    block: maps::Block {
-        address: [0; 4],
-        mask: [0; 4],
-    },
+    block: NO_BLOCK,
     first: 0,
     last: 0,
     protocol: maps::protocol::ANY,
@@ -84,12 +88,96 @@ pub(crate) fn egress(address: Ipv4Addr, egress: &Egress) -> Result<maps::Egress,
     Ok(entry)
 }
 
-fn flatten(rule: &Rule) -> Vec<maps::Rule> {
-    let mask = rule.to.mask();
-    let block = maps::Block {
-        address: (rule.to.address() & mask).octets(),
+fn block(block: Block) -> maps::Block {
+    let mask = block.mask();
+    maps::Block {
+        address: (block.address() & mask).octets(),
         mask: mask.octets(),
+    }
+}
+
+pub(crate) fn protocol(transport: Transport) -> u8 {
+    match transport {
+        Transport::Tcp => maps::protocol::TCP,
+        Transport::Udp => maps::protocol::UDP,
+    }
+}
+
+pub(crate) fn port_key(address: Ipv4Addr, port: u16, transport: Transport) -> maps::PortKey {
+    maps::PortKey {
+        address: address.octets(),
+        port: port.to_be_bytes(),
+        protocol: protocol(transport),
+        _pad: 0,
+    }
+}
+
+pub(crate) fn public(route: &PublicRoute) -> Result<maps::Public, Error> {
+    let mut entry = maps::Public {
+        address: route.to.address.octets(),
+        port: route.to.port.to_be_bytes(),
+        everyone: 1,
+        count: 0,
+        from: [NO_BLOCK; MOST_BLOCKS],
     };
+    if let Some(blocks) = &route.from {
+        let count = u8::try_from(blocks.len())
+            .ok()
+            .filter(|_| blocks.len() <= MOST_BLOCKS)
+            .ok_or(Error::Blocks {
+                address: route.address,
+                port: route.port,
+                protocol: route.protocol,
+                blocks: blocks.len(),
+            })?;
+        entry.everyone = 0;
+        entry.count = count;
+        for (slot, given) in entry.from.iter_mut().zip(blocks) {
+            *slot = block(*given);
+        }
+    }
+    Ok(entry)
+}
+
+pub(crate) fn back(route: &PublicRoute) -> maps::Back {
+    maps::Back {
+        address: route.address.octets(),
+        port: route.port.to_be_bytes(),
+        _pad: [0; 2],
+    }
+}
+
+pub(crate) type PublicPorts = (
+    HashMap<maps::PortKey, maps::Public>,
+    HashMap<maps::PortKey, maps::Back>,
+);
+
+pub(crate) fn public_ports(routes: &[PublicRoute]) -> Result<PublicPorts, Error> {
+    let mut public = HashMap::with_capacity(routes.len());
+    let mut back = HashMap::with_capacity(routes.len());
+    for route in routes {
+        let outside = port_key(route.address, route.port, route.protocol);
+        if public.insert(outside, self::public(route)?).is_some() {
+            return Err(Error::PublicTwice {
+                address: route.address,
+                port: route.port,
+                protocol: route.protocol,
+            });
+        }
+        let machine = port_key(route.to.address, route.to.port, route.protocol);
+        if back.insert(machine, self::back(route)).is_some() {
+            return Err(Error::TargetTwice {
+                address: route.to.address,
+                port: route.to.port,
+                protocol: route.protocol,
+            });
+        }
+    }
+    Ok((public, back))
+}
+
+fn flatten(rule: &Rule) -> Vec<maps::Rule> {
+    let block = block(rule.to);
     let protocol = match rule.protocol {
         None => maps::protocol::ANY,
         Some(Protocol::Icmp) => maps::protocol::ICMP,

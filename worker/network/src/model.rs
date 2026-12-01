@@ -14,10 +14,16 @@ pub struct Settings {
     pub underlay: Ipv4Addr,
     pub pins: PathBuf,
     pub outside: Option<Outside>,
+    pub edge: Option<Edge>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outside {
+    pub card: CardName,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edge {
     pub card: CardName,
 }
 
@@ -110,6 +116,7 @@ pub struct Routes {
     pub hosts: Vec<HostRoute>,
     pub services: Vec<Ipv4Addr>,
     pub replies: Vec<ReplyRoute>,
+    pub public: Vec<PublicRoute>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -234,8 +241,23 @@ pub struct ReplyRoute {
     pub ingress: Ipv4Addr,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Transport {
     Tcp,
     Udp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicRoute {
+    pub address: Ipv4Addr,
+    pub port: u16,
+    pub protocol: Transport,
+    pub to: Target,
+    pub from: Option<Vec<Block>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Target {
+    pub address: Ipv4Addr,
+    pub port: u16,
 }

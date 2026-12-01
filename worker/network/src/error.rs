@@ -2,9 +2,9 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
-use virtax_network_maps::{MOST_NAME_SERVERS, MOST_RULES};
+use virtax_network_maps::{MOST_BLOCKS, MOST_NAME_SERVERS, MOST_RULES};
 
-use crate::TapName;
+use crate::{TapName, Transport};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -20,6 +20,31 @@ pub enum Error {
     NameServers(usize),
     #[error("the egress rules of {address} make {entries} entries, at most {MOST_RULES}")]
     Rules { address: Ipv4Addr, entries: usize },
+    #[error("public ports are carried only where the settings have an edge")]
+    NoEdge,
+    #[error(
+        "public port {address}:{port} ({protocol:?}) lets in {blocks} blocks, at most {MOST_BLOCKS}"
+    )]
+    Blocks {
+        address: Ipv4Addr,
+        port: u16,
+        protocol: Transport,
+        blocks: usize,
+    },
+    #[error("public port {address}:{port} ({protocol:?}) is given twice")]
+    PublicTwice {
+        address: Ipv4Addr,
+        port: u16,
+        protocol: Transport,
+    },
+    #[error(
+        "two public ports point at {address}:{port} ({protocol:?}): what it sends back goes out under one only"
+    )]
+    TargetTwice {
+        address: Ipv4Addr,
+        port: u16,
+        protocol: Transport,
+    },
     #[error("there is no tap {0}")]
     NoTap(TapName),
     #[error("there is no net {0} to move")]

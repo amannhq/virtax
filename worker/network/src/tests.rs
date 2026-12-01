@@ -1,3 +1,5 @@
+mod edge;
+
 use std::ffi::CString;
 use std::io;
 use std::net::Ipv4Addr;
@@ -79,6 +81,7 @@ fn isolated<T: Send>(name: &str, test: impl FnOnce(Settings) -> T + Send) -> T {
         underlay: THIS,
         pins: pins.0.clone(),
         outside: None,
+        edge: None,
     };
     std::thread::scope(|scope| {
         scope
@@ -349,6 +352,7 @@ fn routes(first: &TapName) -> Routes {
             port: 8080,
             ingress: INGRESS,
         }],
+        public: vec![],
     }
 }
 
