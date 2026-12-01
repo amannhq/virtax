@@ -41,7 +41,9 @@ jobs:
 
   build-linux:
     needs: version
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    # The largest Linux size: the guest kernel and the release crates both
+    # build in parallel, and a release is run by hand and waited on.
+    runs-on: blacksmith-32vcpu-ubuntu-2404
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -117,7 +119,7 @@ jobs:
     needs: version
     # Blacksmith's Apple Silicon runner, as in boxd: GitHub's own macOS arm64
     # runners have gone unacquired for 15 minutes at a time.
-    runs-on: blacksmith-6vcpu-macos-latest
+    runs-on: blacksmith-12vcpu-macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
