@@ -43,6 +43,60 @@ fn no_room() -> Status {
     )
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Need {
+    pub cpus: u32,
+    pub memory: u64,
+}
+
+impl Need {
+    pub fn of_shape(shape: Option<&virtax_machine::proto::Shape>) -> Self {
+        shape.map_or_else(Self::default, |shape| Self {
+            cpus: shape.cpus,
+            memory: shape.memory,
+        })
+    }
+
+    fn of_start(start: Option<&virtax_machine::proto::Start>, point: Option<&Point>) -> Self {
+        let size = |size: Option<&virtax_machine::proto::Size>| {
+            size.map_or_else(Self::default, |size| Self {
+                cpus: size.cpus,
+                memory: size.memory,
+            })
+        };
+        match start.and_then(|start| start.from.as_ref()) {
+            Some(start::From::Oci(oci)) => size(oci.size.as_ref()),
+            Some(start::From::Efi(efi)) => size(efi.size.as_ref()),
+            Some(start::From::Point(_)) => {
+                Self::of_shape(point.and_then(|point| point.shape.as_ref()))
+            }
+            None => Self::default(),
+        }
+    }
+}
+
+fn fits(state: &State, usage: Option<&virtax_cluster::Usage>, worker: &str, need: Need) -> bool {
+    let Some(usage) = usage else {
+        return true;
+    };
+    let given: u64 = state
+        .machines
+        .iter()
+        .filter(|machine| machine.on.as_deref() == Some(worker))
+        .filter(|machine| {
+            matches!(
+                virtax_machine::proto::Phase::try_from(machine.wanted),
+                Ok(virtax_machine::proto::Phase::Running | virtax_machine::proto::Phase::Paused)
+            )
+        })
+        .filter_map(|machine| machine.shape.as_ref())
+        .map(|shape| shape.memory)
+        .sum();
+    let cpus = usage.cpus == 0 || need.cpus <= usage.cpus;
+    let memory = usage.memory_total == 0 || given.saturating_add(need.memory) <= usage.memory_total;
+    cpus && memory
+}
+
 fn worker_name(member: &Member) -> Option<&str> {
     match member.node.as_ref()?.kind.as_ref()? {
         learner::Kind::Worker(worker) => Some(&worker.name),
@@ -89,7 +143,12 @@ fn taken_addresses(state: &State) -> BTreeSet<String> {
 }
 
 impl Api {
-    fn place(&self, state: &State, point: Option<&Point>) -> Result<String, Status> {
+    pub fn place(
+        &self,
+        state: &State,
+        point: Option<&Point>,
+        need: Need,
+    ) -> Result<String, Status> {
         if let Some(point) = point.filter(|point| !point.ready)
             && let Some(on) = state
                 .machines
@@ -110,6 +169,7 @@ impl Api {
             .iter()
             .filter(|member| takes_machines(member))
             .filter_map(worker_name)
+            .filter(|name| fits(state, usage.get(*name), name, need))
             .min_by(|a, b| {
                 let load = |name: &str| usage.get(name).map_or(f64::MAX, |usage| usage.load);
                 load(a).total_cmp(&load(b))
@@ -118,6 +178,22 @@ impl Api {
             .ok_or_else(no_room)
     }
 
+    pub fn takes(&self, state: &State, worker: &str, need: Need) -> Result<(), Status> {
+        let usage = self
+            .cluster
+            .usage()
+            .lock()
+            .map(|usage| usage.get(worker).copied())
+            .unwrap_or_default();
+        let taking = state
+            .members
+            .iter()
+            .any(|member| worker_name(member) == Some(worker) && takes_machines(member));
+        match taking && fits(state, usage.as_ref(), worker, need) {
+            true => Ok(()),
+            false => Err(no_room()),
+        }
+    }
     fn new_devices(&self, state: &State, devices: Vec<Device>) -> Result<Vec<NewDevice>, Status> {
         let mut taken = taken_addresses(state);
         let (first, count) = addresses(self.cluster.common().addresses.as_str())?;
@@ -185,9 +261,13 @@ impl Service for Api {
             }
             _ => None,
         };
+        let need = Need::of_start(request.start.as_ref(), point);
         let on = match request.on {
-            Some(on) => on,
-            None => self.place(&state, point)?,
+            Some(on) => {
+                self.takes(&state, &on, need)?;
+                on
+            }
+            None => self.place(&state, point, need)?,
         };
         crate::limits::devices(&request.devices)?;
         idle_built(request.idle.as_ref())?;
@@ -306,7 +386,8 @@ impl Service for Api {
     async fn wake(&self, request: Request<WakeRequest>) -> Result<Response<Wanted>, Status> {
         let machine = request.into_inner().machine;
         let state = self.state();
-        let on = self.place(&state, None)?;
+        let need = Need::of_shape(self.machine(&machine)?.shape.as_ref());
+        let on = self.place(&state, None, need)?;
         self.propose(Change::WakeMachine(WakeMachine { machine, on }))
             .await
             .map(Response::new)
@@ -354,14 +435,20 @@ impl Service for Api {
         let request = request.into_inner();
         let machine = self.machine(&request.machine)?;
         let state = self.state();
+        let need = Need::of_shape(machine.shape.as_ref());
         let to = match request.to {
-            Some(to) => to,
+            Some(to) => {
+                self.takes(&state, &to, need)?;
+                to
+            }
             None => state
                 .members
                 .iter()
                 .filter(|member| takes_machines(member))
                 .filter_map(worker_name)
-                .find(|name| machine.on.as_deref() != Some(*name))
+                .find(|name| {
+                    machine.on.as_deref() != Some(*name) && self.takes(&state, name, need).is_ok()
+                })
                 .map(str::to_owned)
                 .ok_or_else(no_room)?,
         };

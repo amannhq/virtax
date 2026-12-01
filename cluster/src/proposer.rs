@@ -27,6 +27,8 @@ pub struct Usage {
     pub load: f64,
     pub cpu: f64,
     pub memory: f64,
+    pub cpus: u32,
+    pub memory_total: u64,
 }
 
 type Up = NodesClient<InterceptedService<Channel, Carry>>;
@@ -248,6 +250,8 @@ impl nodes_server::Nodes for Nodes {
                     load: usage.load,
                     cpu: usage.cpu,
                     memory: usage.memory,
+                    cpus: usage.cpus,
+                    memory_total: usage.memory_total,
                 },
             );
         }

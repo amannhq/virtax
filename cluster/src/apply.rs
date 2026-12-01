@@ -1489,6 +1489,17 @@ fn lines_up(point: &model::Point, ours: &[model::device::Kind]) -> Result<(), Re
     Ok(())
 }
 
+fn takes_machines(member: &proto::Member) -> bool {
+    member.membership() == proto::Membership::Serving
+        && member.health() == proto::Health::Alive
+        && member
+            .placement
+            .is_none_or(|placement| placement == proto::Placement::Included as i32)
+}
+
+#[cfg(test)]
+mod placement_tests;
+
 fn create_machine(state: &mut proto::State, change: proto::CreateMachine) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
@@ -1516,7 +1527,10 @@ fn create_machine(state: &mut proto::State, change: proto::CreateMachine) -> App
     if let Some(point) = &start.from {
         lines_up(point, &devices)?;
     }
-    worker_at(state, &change.on)?;
+    let worker = worker_at(state, &change.on)?;
+    if !takes_machines(&state.members[worker]) {
+        return Err(model::NoRoom {}.into());
+    }
     let boot = model::device::Kind::Block(model::BlockDevice {
         name: String::from(BOOT_BLOCK),
         disk: start.disk,
