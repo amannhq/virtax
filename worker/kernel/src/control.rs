@@ -248,4 +248,46 @@ impl Control {
             other => return Err(unknown(other)),
         })
     }
+
+    pub fn put_away(
+        &self,
+        into: Option<&HostFile>,
+        keep: Option<Bytes>,
+    ) -> Result<Keeping, Error<Unencodable>> {
+        let mut argument = abi::PutAway::zeroed();
+        if let Some(file) = into {
+            argument.into = path(file).map_err(Error::Failed)?;
+        }
+        argument.keep = keep.map_or(u64::MAX, |keep| keep.0);
+        // SAFETY: the argument is the struct this ioctl takes, and lives through the call.
+        unsafe { abi::put_away(self.0.as_raw_fd(), &mut *argument) }.map_err(io::Error::from)?;
+        Ok(Keeping {
+            keeping: (argument.keeping != u64::MAX).then_some(Bytes(argument.keeping)),
+            room: Bytes(argument.room),
+        })
+    }
+
+    pub fn held(&self) -> io::Result<Held> {
+        let mut argument = abi::Held::zeroed();
+        // SAFETY: the argument is the struct this ioctl takes, and lives through the call.
+        unsafe { abi::held(self.0.as_raw_fd(), &mut *argument) }?;
+        Ok(Held {
+            in_memory: Bytes(argument.in_memory),
+            put_away: Bytes(argument.put_away),
+            room: Bytes(argument.room),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keeping {
+    pub keeping: Option<Bytes>,
+    pub room: Bytes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Held {
+    pub in_memory: Bytes,
+    pub put_away: Bytes,
+    pub room: Bytes,
 }

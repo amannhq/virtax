@@ -2,6 +2,7 @@ const abi = @import("abi.zig");
 const kernel = @import("kernel.zig");
 const names = @import("names.zig");
 const runs = @import("runs.zig");
+const Away = @import("Away.zig");
 const Layer = @import("Layer.zig");
 
 const E = kernel.E;
@@ -35,7 +36,7 @@ export fn virtax_storage_runs(layer: *Layer, to: u64, capacity: u64, count: *u64
 
 export fn virtax_storage_page(layer: *Layer, index: u64, bounce: *kernel.Page) callconv(.c) ?*kernel.Page {
     if (index >= layer.pages) return null;
-    if (kernel.store.get(layer.store, index)) |page| return page;
+    if (kernel.store.read(layer.store, index, bounce)) |page| return page;
     const file = layer.file orelse return null;
     if (kernel.store.isAbsent(layer.store, index)) return null;
     return if (kernel.file.readPage(file, index, bounce) > 0) bounce else null;
@@ -47,6 +48,7 @@ export fn virtax_storage_fill(layer: *Layer, index: u64, page: *?*kernel.Page) c
         page.* = found;
         return 0;
     }
+    if (Away.room(1) != 0) return -E.INTR;
     const fresh = kernel.page.new() orelse return -E.NOMEM;
     page.* = (layer.keep(index, fresh) catch return -E.NOMEM) orelse return -E.NOMEM;
     return 0;

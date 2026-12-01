@@ -1,6 +1,7 @@
 const abi = @import("abi.zig");
 const kernel = @import("kernel.zig");
 const list = @import("list.zig");
+const Away = @import("Away.zig");
 
 const Layer = @This();
 
@@ -15,6 +16,8 @@ file: ?*kernel.File,
 pages: u64,
 whole: bool,
 filling: bool,
+listed: bool,
+touched: [*]u64,
 under: u32,
 refs: u32,
 next: ?*Layer,
@@ -27,11 +30,16 @@ pub fn find(wanted: *const abi.Name) ?*Layer {
 
 pub fn create(name: abi.Name, is: abi.Is, origin: Origin, pages: u64) ?*Layer {
     const layer = kernel.heap.make(Layer) orelse return null;
+    const touched = kernel.heap.words(@max(1, (pages + 63) / 64)) orelse {
+        kernel.heap.free(layer);
+        return null;
+    };
     layer.* = .{
         .name = name,
         .is = is,
         .origin = origin,
         .store = kernel.store.new() orelse {
+            kernel.heap.free(touched);
             kernel.heap.free(layer);
             return null;
         },
@@ -39,6 +47,8 @@ pub fn create(name: abi.Name, is: abi.Is, origin: Origin, pages: u64) ?*Layer {
         .pages = pages,
         .whole = origin != .received,
         .filling = false,
+        .listed = true,
+        .touched = touched,
         .under = 0,
         .refs = 1,
         .next = all,
@@ -55,12 +65,32 @@ pub fn put(layer: *Layer) void {
     if (@atomicRmw(u32, &layer.refs, .Sub, 1, .acq_rel) != 1) return;
     kernel.store.free(layer.store);
     if (layer.file) |file| kernel.file.close(file);
+    kernel.heap.free(layer.touched);
     kernel.heap.free(layer);
 }
 
 pub fn unlist(layer: *Layer) void {
     list.unlink(Layer, "next", &all, layer);
+    @atomicStore(bool, &layer.listed, false, .release);
+    Away.unlisted(layer);
     layer.put();
+}
+
+pub fn isListed(layer: *const Layer) bool {
+    return @atomicLoad(bool, &layer.listed, .acquire);
+}
+
+pub fn touch(layer: *Layer, index: u64) void {
+    if (index >= layer.pages) return;
+    const bit = @as(u64, 1) << @intCast(index % 64);
+    if (@atomicLoad(u64, &layer.touched[index / 64], .monotonic) & bit != 0) return;
+    _ = @atomicRmw(u64, &layer.touched[index / 64], .Or, bit, .monotonic);
+}
+
+pub fn untouch(layer: *Layer, index: u64) bool {
+    if (index >= layer.pages) return false;
+    const bit = @as(u64, 1) << @intCast(index % 64);
+    return @atomicRmw(u64, &layer.touched[index / 64], .And, ~bit, .monotonic) & bit != 0;
 }
 
 pub fn isWhole(layer: *const Layer) bool {
@@ -76,14 +106,24 @@ pub fn keep(layer: *Layer, index: u64, page: *kernel.Page) Error!?*kernel.Page {
     const found = kernel.store.offer(layer.store, index, page, &failed);
     if (found != page) kernel.page.put(page);
     if (failed != 0) return error.OutOfMemory;
+    layer.touch(index);
     return found;
 }
 
 pub fn lookup(layer: *Layer, index: u64) Error!?*kernel.Page {
-    return switch (layer.origin) {
-        .file => layer.fromFile(index),
-        .received, .kept => kernel.store.get(layer.store, index),
+    const found = switch (layer.origin) {
+        .file => try layer.fromFile(index),
+        .received, .kept => try layer.fromStore(index),
     };
+    if (found != null) layer.touch(index);
+    return found;
+}
+
+fn fromStore(layer: *Layer, index: u64) Error!?*kernel.Page {
+    if (kernel.store.get(layer.store, index)) |page| return page;
+    const slot = kernel.store.slot(layer.store, index);
+    if (slot == 0) return null;
+    return Away.bring(layer, index, slot - 1);
 }
 
 fn fromFile(layer: *Layer, index: u64) Error!?*kernel.Page {

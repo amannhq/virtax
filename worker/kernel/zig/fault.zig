@@ -1,4 +1,5 @@
 const kernel = @import("kernel.zig");
+const Away = @import("Away.zig");
 const Chain = @import("Chain.zig");
 const Layer = @import("Layer.zig");
 const Memory = @import("Memory.zig");
@@ -24,9 +25,25 @@ fn served(region: *Region, index: u64, fault: *kernel.VmFault, write: bool, curr
     return kernel.page.insert(fault, own.page, true);
 }
 
+fn needed(region: *Region, index: u64, write: bool) u64 {
+    const chain = @atomicLoad(*Chain, &region.chain, .acquire);
+    var level = chain.depth;
+    var first = true;
+    while (level > 0) {
+        level -= 1;
+        const layer = chain.layers[level];
+        if (kernel.store.get(layer.store, index) != null) return if (write and !first) 1 else 0;
+        if (kernel.store.slot(layer.store, index) != 0) return if (write and !first) 2 else 1;
+        first = false;
+    }
+    return 1;
+}
+
 export fn virtax_fault(memory: *Memory, offset: u64, fault: *kernel.VmFault, write: bool, current: ?*kernel.Page) callconv(.c) c_int {
     var index: u64 = 0;
     const region = memory.locate(offset, &index) orelse return -E.FAULT;
+    const need = needed(region, index, write);
+    if (need != 0 and Away.room(need) != 0) return -E.INTR;
     const bucket = Region.bucketOf(index);
     kernel.lock.holdBucket(region.table, bucket);
     defer kernel.lock.releaseBucket(region.table, bucket);
