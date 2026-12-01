@@ -133,6 +133,7 @@ fn usage_request(
                 })
                 .collect(),
             segment: virtax_storage::engine::SEGMENT,
+            volumes: Vec::new(),
         }),
         build: virtax_cluster::BUILD.to_owned(),
     }

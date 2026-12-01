@@ -180,6 +180,7 @@ failures! {
     proto::NoSuchNode => "virtax.cluster.NoSuchNode", Missing, "no such node";
     proto::NotDrained => "virtax.cluster.NotDrained", Conflict, "the worker still has machines on it";
     proto::NotWorker => "virtax.cluster.NotWorker", Invalid, "the node is not a worker";
+    proto::PoolFull => "virtax.cluster.PoolFull", Exhausted, "the pool has no room left to hand out";
     proto::NotItsWorker => "virtax.cluster.NotItsWorker", Forbidden, "only the worker the machine is on, or is moving to, reports of it";
     proto::NoSuchKey => "virtax.cluster.NoSuchKey", Missing, "no such API key";
     proto::Malformed => "virtax.cluster.Malformed", Invalid, "the change does not carry what applying it needs";
@@ -2470,6 +2471,9 @@ fn noted() -> Applied {
 fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
     match reported.reported {
         Some(Reported::DiskWaiting(report)) => disk_waiting(state, report),
+        Some(Reported::RoomWanted(_) | Reported::RoomGiven(_)) => {
+            Err(malformed("a report this build does not apply yet"))
+        }
         Some(Reported::Transition(transition)) => transitioned(state, transition),
         Some(Reported::Granted(granted)) => {
             let (Some(segment), Some(layer)) = (granted.granted, granted.to) else {
