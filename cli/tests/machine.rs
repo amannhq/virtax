@@ -458,7 +458,9 @@ When it ends: restart
     let output = vx(api, &["machine", "get", "m-1", "--json"], b"").await;
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["id"], "m-1");
-    assert_eq!(json["wanted"], "PHASE_RUNNING");
+    assert_eq!(json["wanted"], "running");
+    assert_eq!(json["shape"]["kind"], "oci");
+    assert_eq!(json["shape"]["devices"][0]["kind"], "block");
     assert_eq!(json["shape"]["most"]["cpus"], 4);
 }
 

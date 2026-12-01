@@ -106,7 +106,11 @@ async fn events_are_lines_as_they_arrive() {
         .map(|line| serde_json::from_str(line).expect("a line of JSON"))
         .collect();
     assert_eq!(lines.len(), 2);
-    assert_eq!(lines[1]["diskReady"]["disk"], "d-1");
+    assert_eq!(lines[0]["what"], "machine-phase");
+    assert_eq!(lines[0]["from"], "stopped");
+    assert_eq!(lines[0]["to"], "running");
+    assert_eq!(lines[1]["what"], "disk-ready");
+    assert_eq!(lines[1]["disk"], "d-1");
 }
 
 #[tokio::test(flavor = "multi_thread")]

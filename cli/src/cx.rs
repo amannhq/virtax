@@ -107,7 +107,7 @@ mod tests {
             .into_inner();
         assert_eq!(
             json::of(&me, "virtax.control.access.MeAnswer"),
-            serde_json::json!({"person": {"id": "p-1", "email": "a@example.com"}, "key": "k"})
+            serde_json::json!({"person": {"id": "p-1", "email": "a@example.com"}, "with": "k"})
         );
 
         let mut unproven = reach(&api, None).await.expect("the API");

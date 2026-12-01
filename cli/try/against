@@ -25,7 +25,7 @@ run() {
 
 phase() {
     for _ in $(seq 1 120); do
-        "$vx" --json machine get "$1" 2>/dev/null | grep -q "\"phase\": \"PHASE_$2\"" && return 0
+        "$vx" --json machine get "$1" 2>/dev/null | grep -q "\"phase\": \"$2\"" && return 0
         sleep 1
     done
     echo "(the machine $1 did not become $2)"
@@ -38,6 +38,11 @@ field() {
 }
 
 run node list
+key=$("$vx" --json key create --name try-against 2>/dev/null | sed -n 's/^    "id": "\(.*\)",\{0,1\}$/\1/p' | head -n 1)
+[ -n "$key" ] || failed=$((failed + 1))
+caller=$("$vx" --json whoami 2>/dev/null | sed -n 's/^  "with": "\(.*\)",\{0,1\}$/\1/p' | head -n 1)
+run whoami
+run key list
 timeout 3 "$vx" cluster leader
 echo
 
@@ -62,7 +67,7 @@ run disk wait "$image"
 run machine list
 machine=$(field machine create "$image" --name try-machine --net "eth0=$network" --block "data=$disk:/data" -- sh -c 'echo hello from virtax; sleep 600')
 [ -n "$machine" ] || failed=$((failed + 1))
-phase "$machine" RUNNING
+phase "$machine" running
 run machine get "$machine"
 run machine list --network "$network"
 run machine pause "$machine"
@@ -74,12 +79,15 @@ run point wait "$point"
 run point list --machine "$machine"
 
 run machine stop "$machine" --grace 5s
-phase "$machine" STOPPED
+phase "$machine" stopped
 run point remove "$point"
 run machine remove "$machine"
 run disk remove "$image"
 run disk remove "$disk"
 run network remove "$network"
+if [ -n "$key" ] && [ "$key" != "$caller" ]; then
+    run key revoke "$key"
+fi
 
 echo "$failed commands failed"
 [ "$failed" -eq 0 ]
