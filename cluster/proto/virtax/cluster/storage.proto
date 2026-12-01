@@ -71,6 +71,7 @@ message PointTaken {
   string point = 1;
   Taken taken = 2;
   bool kept = 3;
+  string machine = 4;
 }
 
 message MachineRegion {

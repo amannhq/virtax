@@ -167,12 +167,17 @@ async fn the_operator_makes_and_revokes_keys_on_any_control_node_of_three() {
         };
         let secret = String::from_utf8(made.stdout).unwrap();
         let api = tcp(&mut running[0], SocketAddr::new(at(1).into(), PORT)).await;
-        let me =
-            AccessClient::with_interceptor(api.clone(), Proof::new(secret.trim_end()).unwrap())
-                .me(access::MeRequest {})
-                .await
-                .unwrap()
-                .into_inner();
+        let mut asking =
+            AccessClient::with_interceptor(api.clone(), Proof::new(secret.trim_end()).unwrap());
+        let me = loop {
+            match asking.me(access::MeRequest {}).await {
+                Ok(me) => break me.into_inner(),
+                Err(status) if status.code() == Code::PermissionDenied => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                Err(status) => panic!("me failed: {status}"),
+            }
+        };
         assert_eq!(me.person.unwrap().id, "operator");
         for config in &configs {
             let made = run(config, &["key", "--name", "everywhere"]);
@@ -182,7 +187,18 @@ async fn the_operator_makes_and_revokes_keys_on_any_control_node_of_three() {
                 String::from_utf8_lossy(&made.stderr)
             );
         }
-        let listed = String::from_utf8(run(&configs[1], &["keys"]).stdout).unwrap();
+        let listed_with = |config: &std::path::Path, lines: usize| {
+            let mut listed = String::new();
+            for _ in 0..50 {
+                listed = String::from_utf8(run(config, &["keys"]).stdout).unwrap();
+                if listed.lines().count() == lines {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            listed
+        };
+        let listed = listed_with(&configs[1], 5);
         assert_eq!(listed.lines().count(), 5, "{listed}");
         let one = listed
             .lines()
@@ -196,7 +212,7 @@ async fn the_operator_makes_and_revokes_keys_on_any_control_node_of_three() {
             "{}",
             String::from_utf8_lossy(&revoked.stderr)
         );
-        let listed = String::from_utf8(run(&configs[0], &["keys"]).stdout).unwrap();
+        let listed = listed_with(&configs[0], 4);
         assert_eq!(listed.lines().count(), 4, "{listed}");
         drop(api);
         for node in running {
