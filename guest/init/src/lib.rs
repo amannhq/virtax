@@ -18,6 +18,7 @@ mod mount;
 mod nets;
 mod processors;
 mod services;
+mod signals;
 mod spawn;
 mod tunnel;
 mod users;
