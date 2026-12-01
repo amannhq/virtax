@@ -14,6 +14,13 @@ struct Control(mpsc::Sender<HereRequest>);
 #[tonic::async_trait]
 impl Nodes for Control {
     async fn here(&self, request: Request<HereRequest>) -> Result<Response<HereAnswer>, Status> {
+        if request
+            .metadata()
+            .get("authorization")
+            .is_none_or(|proof| proof != "Bearer node key")
+        {
+            return Err(Status::permission_denied("no node key"));
+        }
         self.0
             .send(request.into_inner())
             .await
@@ -54,7 +61,9 @@ async fn tells_the_control_nodes_what_its_configuration_says() {
             listen = "{address}"
             addresses = ["198.51.100.0/28"]
             dns = {{ address = "198.51.100.1", name = "ns1.example.test" }}
-            "#
+            keep = "{keep}"
+            "#,
+            keep = directory.path().join("keep").display()
         ),
     )
     .unwrap();
@@ -103,7 +112,9 @@ async fn does_not_start_when_it_holds_an_address_in_no_range() {
             at = "{address}"
             listen = "{address}"
             addresses = ["198.51.100.16/28"]
-            "#
+            keep = "{keep}"
+            "#,
+            keep = directory.path().join("keep").display()
         ),
     )
     .unwrap();
