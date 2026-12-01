@@ -61,7 +61,7 @@ message NetSettings {
 
 message BeginRequest {
   Run run = 1;
-  map<string, string> env = 2;
+  map<string, bytes> env = 2;
   repeated File files = 3;
   repeated Mount mounts = 4;
   repeated UsesService services = 5;
@@ -72,6 +72,7 @@ message BeginRequest {
 
 message BeginAnswer {
   string began = 1;
+  repeated string unset = 2;
 }
 
 message Terminal {

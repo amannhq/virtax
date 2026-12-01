@@ -339,7 +339,11 @@ async fn reaches_inside_a_machine_through_its_vmm() {
             args: vec![TICKING.into()],
             ..Default::default()
         }),
-        env: HashMap::from([("GREETING".to_owned(), "hello from virtax".to_owned())]),
+        env: HashMap::from([
+            ("GREETING".to_owned(), b"hello from virtax".to_vec()),
+            ("RAW".to_owned(), vec![0xff, 0xfe, b'x']),
+            ("BROKEN".to_owned(), b"a\0b".to_vec()),
+        ]),
         files: vec![init::File {
             path: "/etc/virtax-greeting".into(),
             bytes: b"written by begin\n".to_vec(),
@@ -361,7 +365,28 @@ async fn reaches_inside_a_machine_through_its_vmm() {
     let began = one::<init::BeginAnswer>(&mut vmm, "/virtax.init.Init/Begin", &begun(data()))
         .await
         .expect("the machine begins");
-    println!("virtax-try: began {}", began.began);
+    println!(
+        "virtax-try: began {}; not set: {:?}",
+        began.began, began.unset
+    );
+    assert_eq!(
+        began.unset,
+        vec!["BROKEN: the value has a zero byte".to_owned()]
+    );
+    let raw = exec(
+        &mut vmm,
+        command(&["sh", "-c", "printf %s \"$RAW\" | od -An -tx1"]),
+        &[],
+    )
+    .await;
+    println!(
+        "virtax-try: a value that is not UTF-8 reaches the command as bytes: {}",
+        raw.output.trim()
+    );
+    assert_eq!(
+        raw.output.split_whitespace().collect::<Vec<_>>(),
+        ["ff", "fe", "78"]
+    );
 
     let uname = exec(&mut vmm, command(&["uname", "-a"]), &[]).await;
     println!("virtax-try: uname -a: {}", uname.output.trim());

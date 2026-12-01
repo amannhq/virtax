@@ -134,6 +134,7 @@ impl Vmm for ServicesVmm {
                     .map_err(|error| Status::invalid_argument(error.to_string()))?;
                 let answer = init::BeginAnswer {
                     began: begun.machine.clone(),
+                    unset: Vec::new(),
                 };
                 self.1.lock().unwrap().push(begun);
                 Ok(Self::answer(answer.encode_to_vec()))

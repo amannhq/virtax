@@ -361,6 +361,7 @@ impl Vmm for FakeVmm {
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let answer = init::BeginAnswer {
             began: begun.machine.clone(),
+            unset: Vec::new(),
         };
         self.0.lock().unwrap().did.push(Did::Began {
             nets: begun.nets.iter().map(|net| net.net.clone()).collect(),

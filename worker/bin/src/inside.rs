@@ -39,10 +39,6 @@ pub trait Secrets {
     fn store(&self, store: &str) -> Vec<(String, Vec<u8>)>;
 }
 
-fn text(bytes: Vec<u8>) -> Option<String> {
-    String::from_utf8(bytes).ok()
-}
-
 pub fn begin(
     machine: &str,
     name: &str,
@@ -54,15 +50,16 @@ pub fn begin(
     let from_stores = environment
         .into_iter()
         .flat_map(|environment| &environment.env_from)
-        .flat_map(|store| secrets.store(store))
-        .filter_map(|(key, value)| Some((key, text(value)?)));
+        .flat_map(|store| secrets.store(store));
     let given = environment
         .into_iter()
         .flat_map(|environment| &environment.env)
         .filter_map(|(key, value)| match value.env_value.as_ref()? {
-            model::env_value::EnvValue::Value(value) => Some((key.clone(), value.clone())),
+            model::env_value::EnvValue::Value(value) => {
+                Some((key.clone(), value.clone().into_bytes()))
+            }
             model::env_value::EnvValue::Secret(secret) => {
-                Some((key.clone(), text(secrets.secret(secret)?)?))
+                Some((key.clone(), secrets.secret(secret)?))
             }
         });
     let env = from_stores.chain(given).collect();
@@ -257,8 +254,11 @@ mod tests {
         assert_eq!(unnamed.name, None);
         assert_eq!(told.run.expect("a run").command, vec!["/bin/sh".to_owned()]);
         assert_eq!(told.env.len(), 2);
-        assert_eq!(told.env.get("PLAIN").map(String::as_str), Some("yes"));
-        assert_eq!(told.env.get("HIDDEN").map(String::as_str), Some("hidden"));
+        assert_eq!(told.env.get("PLAIN").map(Vec::as_slice), Some(&b"yes"[..]));
+        assert_eq!(
+            told.env.get("HIDDEN").map(Vec::as_slice),
+            Some(&b"hidden"[..])
+        );
         assert_eq!(told.mounts, mounts);
     }
 
