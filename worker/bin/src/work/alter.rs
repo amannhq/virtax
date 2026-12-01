@@ -7,7 +7,7 @@ use virtax_init_proto::init;
 use virtax_machine::proto as machine;
 use virtax_vmm as vmm;
 
-use super::{STILL_AFTER, Worker, phase, refused};
+use super::{Hand, STILL_AFTER, lock, phase, refused};
 use crate::cluster::Cluster;
 use crate::link::Order;
 use crate::names::*;
@@ -82,7 +82,7 @@ impl Told {
     }
 }
 
-impl<C: Cluster, P: Processes> Worker<C, P> {
+impl<C: Cluster, P: Processes> Hand<C, P> {
     pub(super) async fn alter(&mut self, state: &State, id: &MachineId, wanted: &Machine) {
         match self.change(state, id, wanted).await {
             Ok(()) => waiting::over(id, Source::Devices),
@@ -99,7 +99,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         id: &MachineId,
         wanted: &Machine,
     ) -> anyhow::Result<()> {
-        let Some(running) = self.running.get(id) else {
+        let Some(running) = self.running.as_ref() else {
             return Ok(());
         };
         if running.phase != Phase::Running {
@@ -117,7 +117,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .await
                 .with_context(|| format!("net {} cannot be taken away", net.name))?;
         }
-        let told = self.answered(id, wanted);
+        let told = self.answered(wanted);
         for disk in had
             .blocks
             .iter()
@@ -130,7 +130,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         .await
                         .with_context(|| format!("disk {} cannot be taken away", disk.name))?;
                 }
-                false if self.telling_for(id) > STILL_AFTER => in_use.push(disk.name.0.clone()),
+                false if self.telling_for() > STILL_AFTER => in_use.push(disk.name.0.clone()),
                 false => {
                     tracing::info!(%id, block = %disk.name, "the block leaves once init has let go of it");
                 }
@@ -147,7 +147,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 ),
             ),
         }
-        let has = self.has(id);
+        let has = self.has();
         for net in wanted
             .shape
             .nets
@@ -200,7 +200,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     }
 
     async fn resize(&mut self, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
-        let Some(running) = self.running.get_mut(id) else {
+        let Some(running) = self.running.as_mut() else {
             return Ok(());
         };
         let size = (wanted.shape.cpus, wanted.shape.memory);
@@ -232,15 +232,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         Ok(())
     }
 
-    fn telling_for(&self, id: &MachineId) -> Duration {
+    fn telling_for(&self) -> Duration {
         self.running
-            .get(id)
+            .as_ref()
             .and_then(|running| running.telling.as_ref())
             .map_or(Duration::ZERO, |telling| telling.since.elapsed())
     }
 
     fn grow(&mut self, state: &State, id: &MachineId) {
-        let Some(running) = self.running.get_mut(id) else {
+        let Some(running) = self.running.as_mut() else {
             return;
         };
         for disk in &running.has.blocks {
@@ -251,7 +251,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 continue;
             }
             tracing::info!(%id, volume = %disk.volume, size = volume.size, "the volume is served at its size");
-            self.parts.link.order(Order::Grow {
+            self.shared.parts.link.order(Order::Grow {
                 volume: disk.volume.clone(),
                 size: volume.size,
             });
@@ -262,13 +262,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         }
     }
 
-    pub(super) fn told(
-        &self,
-        id: &MachineId,
-        wanted: &Machine,
-    ) -> Option<anyhow::Result<init::BeginRequest>> {
+    pub(super) fn told(&self, wanted: &Machine) -> Option<anyhow::Result<init::BeginRequest>> {
         let begin = wanted.begin.as_ref()?;
-        let has = &self.running.get(id)?.has;
+        let has = &self.running.as_ref()?.has;
         let nets: Vec<Net> = wanted
             .shape
             .nets
@@ -289,11 +285,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     pub(super) fn tap(&mut self, id: &MachineId, net: &Net) -> anyhow::Result<String> {
         let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
-        let entry = self.held.0.entry(id.clone()).or_default();
-        if entry.taps.contains(&tap) {
-            return Ok(tap);
+        {
+            let mut held = lock(&self.held);
+            let entry = held.0.entry(id.clone()).or_default();
+            if entry.taps.contains(&tap) {
+                return Ok(tap);
+            }
+            entry.taps.push(tap.clone());
         }
-        entry.taps.push(tap.clone());
         match &self.parts.network {
             Some(network) => {
                 let address = net
@@ -327,13 +326,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         }
     }
 
-    fn answered(&self, id: &MachineId, wanted: &Machine) -> Told {
+    fn answered(&self, wanted: &Machine) -> Told {
         if wanted.begin.is_none() {
             return Told::Nothing;
         }
         match self
             .running
-            .get(id)
+            .as_ref()
             .and_then(|running| running.telling.as_ref())
         {
             Some(telling) if telling.answered.load(Ordering::Acquire) => {
@@ -343,15 +342,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         }
     }
 
-    fn has(&self, id: &MachineId) -> Has {
+    fn has(&self) -> Has {
         self.running
-            .get(id)
+            .as_ref()
             .map(|running| running.has.clone())
             .unwrap_or_default()
     }
 
     fn untap_left(&mut self, id: &MachineId, wanted: &Machine, told: &Told) {
-        let has = self.has(id);
+        let has = self.has();
         let prefix = self.parts.paths.taps.clone();
         let staying: Vec<String> = wanted
             .shape
@@ -360,11 +359,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .chain(&has.nets)
             .map(|net| crate::vmm::tap_name(&prefix, &id.0, &net.name.0))
             .collect();
-        let Some(entry) = self.held.0.get(id) else {
+        let Some(taps) = lock(&self.held).0.get(id).map(|entry| entry.taps.clone()) else {
             return;
         };
-        let left: Vec<String> = entry
-            .taps
+        let left: Vec<String> = taps
             .iter()
             .filter(|tap| !staying.contains(tap) && !self.routed_to(tap))
             .cloned()
@@ -387,7 +385,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             tracing::info!(%id, %tap, "the tap of a net that left is taken away");
             self.untap(tap);
         }
-        if let Some(entry) = self.held.0.get_mut(id) {
+        if let Some(entry) = lock(&self.held).0.get_mut(id) {
             entry.taps.retain(|tap| !left.contains(tap));
         }
         self.keep_held();
@@ -397,7 +395,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let Ok(tap) = tap.parse::<virtax_network::TapName>() else {
             return false;
         };
-        self.routed.as_ref().is_some_and(|routes| {
+        lock(&self.routed).as_ref().is_some_and(|routes| {
             routes
                 .nets
                 .iter()
@@ -406,18 +404,19 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     }
 
     fn remember_volumes(&mut self, id: &MachineId, wanted: &Machine) {
-        let has = self.has(id);
-        let Some(entry) = self.held.0.get_mut(id) else {
-            return;
-        };
+        let has = self.has();
         let mut volumes: Vec<VolumeName> = Vec::new();
         for disk in wanted.disks.iter().chain(&has.blocks) {
             if !volumes.contains(&disk.volume) {
                 volumes.push(disk.volume.clone());
             }
         }
-        if entry.volumes != volumes {
+        let changed = lock(&self.held).0.get_mut(id).is_some_and(|entry| {
+            let changed = entry.volumes != volumes;
             entry.volumes = volumes;
+            changed
+        });
+        if changed {
             self.keep_held();
         }
     }
@@ -443,7 +442,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         };
         let running = self
             .running
-            .get_mut(id)
+            .as_mut()
             .ok_or_else(|| anyhow!("{id} has no vmm here"))?;
         let busy = running
             .orders
@@ -465,7 +464,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         };
         let running = self
             .running
-            .get_mut(id)
+            .as_mut()
             .ok_or_else(|| anyhow!("{id} has no vmm here"))?;
         let busy = running
             .orders

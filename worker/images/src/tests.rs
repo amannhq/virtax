@@ -565,3 +565,24 @@ fn alpine_unpacks_into_a_directory_with_its_files_and_what_it_says_to_run() {
     );
     assert!(!into.join("dev/null").exists());
 }
+
+#[test]
+fn an_image_s_stop_signal_is_said_in_the_api_s_form_when_its_config_names_one() {
+    let said = |json: &str| {
+        serde_json::from_str::<Said>(json)
+            .unwrap()
+            .of(ImageName::new("docker.io/library/debian:12"))
+    };
+    let with = |signal: &str| {
+        said(&format!(
+            r#"{{"command":[],"args":["/sbin/init"],"env":{{}},"workdir":"","user":"","stop_signal":"{signal}"}}"#
+        ))
+        .stop_signal
+    };
+    assert_eq!(with("SIGRTMIN+3").as_deref(), Some("RTMIN+3"));
+    assert_eq!(with("sigterm").as_deref(), Some("TERM"));
+    assert_eq!(with("15").as_deref(), Some("15"));
+    assert_eq!(with(""), None);
+    let before = said(r#"{"command":[],"args":[],"env":{},"workdir":"","user":""}"#);
+    assert_eq!(before.stop_signal, None);
+}

@@ -369,8 +369,8 @@ function seedWorld(): World {
   world.gateways = gateways;
 
   world.issuers = [
-    { name: "letsencrypt", kind: "acme", directory: "https://acme-v02.api.letsencrypt.org/directory", email: "ops@acme.dev", challenge: "http-01" },
-    { name: "letsencrypt-dns", kind: "acme", directory: "https://acme-v02.api.letsencrypt.org/directory", email: "ops@acme.dev", challenge: "dns-01", account: { keyId: "acct-2208113" } },
+    { name: "letsencrypt", kind: "acme", directory: "https://acme-v02.api.letsencrypt.org/directory", email: "ops@acme.dev", challenges: ["http-01", "dns-01"] },
+    { name: "letsencrypt-dns", kind: "acme", directory: "https://acme-v02.api.letsencrypt.org/directory", email: "ops@acme.dev", challenges: ["dns-01"], account: { keyId: "acct-2208113" } },
     {
       name: "acme-internal",
       kind: "ca",

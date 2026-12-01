@@ -176,6 +176,28 @@ fn grounds(state: &State, hostnames: &[String], challenge: configuration::Challe
     }
 }
 
+fn way(
+    state: &State,
+    hostnames: &[String],
+    acme: &configuration::Acme,
+) -> configuration::Challenge {
+    use configuration::Challenge::{Dns01, Http01};
+    if !acme.proves(Http01) {
+        return Dns01;
+    }
+    if !acme.proves(Dns01) {
+        return Http01;
+    }
+    let handed = hostnames.iter().all(|name| {
+        state
+            .zones
+            .iter()
+            .any(|zone| zone.delegated && under(name, &zone.domain))
+    });
+    let wildcard = hostnames.iter().any(|name| name.starts_with("*."));
+    if handed || wildcard { Dns01 } else { Http01 }
+}
+
 fn due(asked: bool, again: bool, since: Option<Duration>, changed: bool) -> bool {
     asked || (again && (changed || since.is_none_or(|since| since >= AGAIN)))
 }
@@ -236,6 +258,7 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
                     }),
                 },
                 Some(configuration::Issuer::Acme(acme)) => {
+                    let challenge = way(&whole, &hostnames, &acme);
                     {
                         let mut asking = asking
                             .lock()
@@ -243,7 +266,7 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
                         if asking.busy.contains(&id) {
                             continue;
                         }
-                        let now_grounds = grounds(&whole, &hostnames, acme.challenge);
+                        let now_grounds = grounds(&whole, &hostnames, challenge);
                         if failed && !asking.renewed.contains_key(&id) {
                             asking.renewed.insert(id.clone(), Instant::now());
                             asking.grounds.insert(id.clone(), now_grounds);
@@ -256,7 +279,7 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
                                 .get(&id)
                                 .is_some_and(|then| *then != now_grounds);
                         if !due(asked, running_out || failed, since, changed)
-                            || !provable(&whole, &hostnames, acme.challenge)
+                            || !provable(&whole, &hostnames, challenge)
                         {
                             continue;
                         }
@@ -271,7 +294,9 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
                             issuer = acme.name.as_str(),
                             "asking the ACME authority for a certificate"
                         );
-                        let change = match acme::obtain(&api, &acme, &id, &hostnames).await {
+                        let change = match acme::obtain(&api, &acme, &id, &hostnames, challenge)
+                            .await
+                        {
                             Ok(got) => issued_change(&api, &id, got.chain, &got.key),
                             Err(why) => {
                                 tracing::warn!(certificate = id, %why, "the ACME authority gave no certificate");

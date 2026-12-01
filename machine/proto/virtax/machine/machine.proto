@@ -73,6 +73,10 @@ message NotAStep {
   optional uint64 above = 2;
 }
 
+message NotASignal {
+  string signal = 1;
+}
+
 message OverMost {
   Most most = 1;
 }

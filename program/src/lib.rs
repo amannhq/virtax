@@ -134,14 +134,25 @@ fn bind_unix(at: &Path) -> io::Result<UnixListener> {
     }
 }
 
+pub const STREAM_WINDOW: u32 = 8 << 20;
+pub const CONNECTION_WINDOW: u32 = 16 << 20;
+
 pub fn server() -> Server {
-    Server::builder().http2_adaptive_window(Some(true))
+    Server::builder()
+        .initial_stream_window_size(Some(STREAM_WINDOW))
+        .initial_connection_window_size(Some(CONNECTION_WINDOW))
+}
+
+pub fn wide(endpoint: Endpoint) -> Endpoint {
+    endpoint
+        .initial_stream_window_size(Some(STREAM_WINDOW))
+        .initial_connection_window_size(Some(CONNECTION_WINDOW))
 }
 
 pub fn tcp_channel(host: &str, port: u16) -> Result<Channel, Error> {
     let uri = format!("http://{}:{port}", bracketed(host));
     Endpoint::from_shared(uri.clone())
-        .map(|endpoint| endpoint.http2_adaptive_window(true).connect_lazy())
+        .map(|endpoint| wide(endpoint).connect_lazy())
         .map_err(|_| Error::Address(uri))
 }
 

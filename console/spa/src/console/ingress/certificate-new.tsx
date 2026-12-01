@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { IssuerName } from "@/api/types/certificates";
+import { proves } from "@/api/types/certificates";
 import type { Described, SecretRef } from "@/api/types/model";
 import { failed, type Failure } from "@/kit/failure";
 import { Form } from "@/ui/form";
@@ -102,9 +103,11 @@ export function NewCertificate() {
                         says:
                           one.kind === "ca"
                             ? "Signs at once, for names the outside need not trust"
-                            : one.challenge === "http-01"
-                              ? "ACME, proved over HTTP: each name must already reach the cluster, and no wildcards"
-                              : "ACME, proved over DNS: each name must be in one of the cluster's zones, handed to it",
+                            : {
+                              http: "ACME, proved over HTTP: each name must already reach the cluster, and no wildcards",
+                              dns: "ACME, proved over DNS: each name must be in one of the cluster's zones, handed to it",
+                              both: "ACME, proved over DNS for names in the cluster's zones and over HTTP for any other name",
+                            }[proves(one)],
                       }))}
                       chosen={issuer}
                       choose={touch(setIssuer)}

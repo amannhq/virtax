@@ -484,6 +484,7 @@ enum Proof {
   PROOF_SIGNED = 0;
   PROOF_HTTP_01 = 1;
   PROOF_DNS_01 = 2;
+  PROOF_EITHER = 3;
 }
 
 message IssuerChosen {

@@ -281,6 +281,7 @@ message Acme {
   optional string email = 3;
   Account account = 4;
   Challenge challenge = 5;
+  repeated Challenge challenges = 6;
 }
 
 message Issuer {
@@ -307,6 +308,7 @@ message IssuerSeen {
     optional string email = 3;
     Account account = 4;
     Challenge challenge = 5;
+    repeated Challenge challenges = 6;
   }
 
   oneof kind {

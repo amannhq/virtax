@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
-import { Button } from "@/ui/button";
+import { AddButton, RemoveButton } from "@/ui/button";
 import { Under } from "@/ui/list-field";
-import { Inline, TextField, labelled } from "@/ui/text-field";
+import { FieldLabel, Inline, TextField } from "@/ui/text-field";
 
 export type Lay = "line" | "stacked";
 
@@ -54,14 +54,12 @@ export function PairsField<Value>({
   );
   const change = (at: number) => (next: Value) => set(holds.map((pair, here) => (here === at ? [pair[0], next] : pair)));
   const remove = (at: number) => (
-    <Button emphasis="quiet" size="small" does={() => set(holds.filter((_, here) => here !== at))}>
-      Remove
-    </Button>
+    <RemoveButton does={() => set(holds.filter((_, here) => here !== at))} />
   );
 
   return (
     <div className="flex min-w-0 flex-col gap-xs">
-      <span className="text-small text-muted">{labelled(label, optional)}</span>
+      <FieldLabel label={label} optional={optional} />
       {lay === "line" ? (
         <Inline.Provider value={true}>
           <div className="flex flex-col gap-xs">
@@ -90,10 +88,8 @@ export function PairsField<Value>({
           </div>
         )
       )}
-      <div className="-ml-m">
-        <Button emphasis="quiet" size="small" does={() => set([...holds, ["", blank]])}>
-          {add}
-        </Button>
+      <div>
+        <AddButton does={() => set([...holds, ["", blank]])}>{add}</AddButton>
       </div>
       <Under problem={problem} hint={hint} />
     </div>

@@ -9,12 +9,15 @@ use virtax_init_proto::init;
 use virtax_machine::proto as model;
 use virtax_vmm as vmm;
 
+use crate::names::MachineId;
 use crate::state::Net;
+use crate::waiting;
 
 const BEGIN: &str = "/virtax.init.Init/Begin";
 const STOP: &str = "/virtax.init.Init/Stop";
 const PATIENCE: Duration = Duration::from_secs(120);
 const AGAIN: Duration = Duration::from_secs(1);
+const FIRST_PAUSE: Duration = Duration::from_millis(50);
 const LONGEST: Duration = Duration::from_secs(60);
 
 fn run(run: &model::Run) -> init::Run {
@@ -29,7 +32,7 @@ fn run(run: &model::Run) -> init::Run {
             model::WhenItEnds::RestartOnFailure => init::WhenItEnds::RestartOnFailure,
         }
         .into(),
-        stop_signal: None,
+        stop_signal: run.stop_signal.clone(),
     }
 }
 
@@ -164,7 +167,7 @@ pub async fn stop(socket: &PathBuf, grace: Duration) -> anyhow::Result<()> {
 pub async fn tell(machine: String, socket: PathBuf, told: init::BeginRequest) {
     let begin = told.encode_to_vec();
     let started = Instant::now();
-    let mut pause = AGAIN;
+    let mut pause = FIRST_PAUSE;
     let mut warned = false;
     let mut tries: u32 = 0;
     loop {
@@ -172,6 +175,11 @@ pub async fn tell(machine: String, socket: PathBuf, told: init::BeginRequest) {
         match once(&socket, &begin).await {
             Ok(answer) => {
                 tracing::info!(%machine, began = answer.began, tries, took_ms = started.elapsed().as_millis(), "init began what the machine runs");
+                let id = MachineId::from(machine.as_str());
+                match unset(&answer.unset) {
+                    Some(why) => waiting::says(&id, waiting::Source::Variables, why),
+                    None => waiting::over(&id, waiting::Source::Variables),
+                }
                 return;
             }
             Err(error) if tries == 1 => {
@@ -188,6 +196,19 @@ pub async fn tell(machine: String, socket: PathBuf, told: init::BeginRequest) {
         tokio::time::sleep(pause).await;
         pause = longer(pause);
     }
+}
+
+/// Why the machine waits for the variables init could not set, each of
+/// which it names as `NAME: why`; none when it set them all.
+fn unset(unset: &[String]) -> Option<String> {
+    let said: Vec<String> = unset
+        .iter()
+        .map(|variable| match variable.split_once(": ") {
+            Some((name, why)) => format!("variable {name} is not set: {why}"),
+            None => format!("variable {variable} is not set"),
+        })
+        .collect();
+    (!said.is_empty()).then(|| said.join("; "))
 }
 
 fn longer(pause: Duration) -> Duration {
@@ -208,6 +229,25 @@ mod tests {
         fn store(&self, _: &str) -> Vec<(String, Vec<u8>)> {
             Vec::new()
         }
+    }
+
+    #[test]
+    fn each_variable_init_could_not_set_is_a_reason_the_machine_waits() {
+        assert_eq!(unset(&[]), None);
+        assert_eq!(
+            unset(&[
+                "PATH=: the name holds =".to_owned(),
+                "EMPTY: the name is empty".to_owned(),
+            ]),
+            Some(
+                "variable PATH= is not set: the name holds =; variable EMPTY is not set: the name is empty"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            unset(&["ODD".to_owned()]),
+            Some("variable ODD is not set".to_owned())
+        );
     }
 
     #[test]
@@ -267,12 +307,29 @@ mod tests {
     }
 
     #[test]
-    fn begin_is_tried_again_with_a_pause_that_grows_to_a_minute() {
-        let pauses: Vec<u64> = std::iter::successors(Some(AGAIN), |pause| Some(longer(*pause)))
-            .take(9)
-            .map(|pause| pause.as_secs())
-            .collect();
-        assert_eq!(pauses, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+    fn init_is_told_the_stop_signal_the_machine_s_run_has() {
+        let named = model::Run {
+            args: vec!["/sbin/init".into()],
+            stop_signal: Some("RTMIN+3".into()),
+            ..Default::default()
+        };
+        assert_eq!(run(&named).stop_signal.as_deref(), Some("RTMIN+3"));
+        assert_eq!(run(&model::Run::default()).stop_signal, None);
+    }
+
+    #[test]
+    fn begin_is_tried_again_soon_and_then_with_a_pause_that_grows_to_a_minute() {
+        let pauses: Vec<u128> =
+            std::iter::successors(Some(FIRST_PAUSE), |pause| Some(longer(*pause)))
+                .take(13)
+                .map(|pause| pause.as_millis())
+                .collect();
+        assert_eq!(
+            pauses,
+            [
+                50, 100, 200, 400, 800, 1_600, 3_200, 6_400, 12_800, 25_600, 51_200, 60_000, 60_000
+            ]
+        );
     }
 
     #[test]

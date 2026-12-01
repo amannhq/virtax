@@ -205,6 +205,7 @@ pub async fn obtain(
     issuer: &Acme,
     certificate: &str,
     hostnames: &[String],
+    challenge: Challenge,
 ) -> Result<Got, String> {
     let account = account(api, issuer).await?;
     let identifiers: Vec<Identifier> = hostnames
@@ -215,7 +216,7 @@ pub async fn obtain(
         .new_order(&NewOrder::new(&identifiers))
         .await
         .map_err(words)?;
-    let mut prove = proofs(&mut order, issuer.challenge).await?;
+    let mut prove = proofs(&mut order, challenge).await?;
     let proving = !prove.dns.is_empty() || !prove.http.is_empty();
     if proving {
         prove.certificate = certificate.to_owned();
@@ -224,7 +225,7 @@ pub async fn obtain(
             .map_err(|status| format!("the proof cannot be put in place: {}", status.message()))?;
         tokio::time::sleep(SETTLE).await;
     }
-    let got = finish(&mut order, issuer.challenge).await;
+    let got = finish(&mut order, challenge).await;
     if proving
         && let Err(status) = api
             .propose::<Certificate>(Change::Proved(Proved {
