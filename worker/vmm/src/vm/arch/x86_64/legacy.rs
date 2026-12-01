@@ -1,4 +1,4 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -65,6 +65,44 @@ impl Device for Keyboard {
             let _ = self.endings.send(Ending::Reset);
         }
     }
+}
+
+pub const ACPI_TIMER_HZ: u128 = 3_579_545;
+const ACPI_TIMER_MASK: u128 = (1 << 24) - 1;
+
+pub struct AcpiTimer {
+    since: Instant,
+}
+
+impl Default for AcpiTimer {
+    fn default() -> Self {
+        Self {
+            since: Instant::now(),
+        }
+    }
+}
+
+impl AcpiTimer {
+    fn count(elapsed: Duration) -> u32 {
+        let ticks = elapsed.as_nanos() * ACPI_TIMER_HZ / 1_000_000_000;
+        u32::try_from(ticks & ACPI_TIMER_MASK).unwrap_or(0)
+    }
+}
+
+impl Device for AcpiTimer {
+    fn read(&mut self, offset: u64, data: &mut [u8]) {
+        let count = Self::count(self.since.elapsed()).to_le_bytes();
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = start
+                .checked_add(index)
+                .and_then(|at| count.get(at))
+                .copied()
+                .unwrap_or(0);
+        }
+    }
+
+    fn write(&mut self, _offset: u64, _data: &[u8]) {}
 }
 
 #[derive(Default)]
@@ -153,6 +191,25 @@ mod tests {
         assert_eq!(civil(0), (1970, 1, 1));
         assert_eq!(civil(20_787), (2026, 11, 30));
         assert_eq!(civil(11_016), (2000, 2, 29));
+    }
+
+    #[test]
+    fn the_acpi_timer_counts_at_its_frequency_in_24_bits() {
+        assert_eq!(AcpiTimer::count(Duration::ZERO), 0);
+        assert_eq!(AcpiTimer::count(Duration::from_millis(1)), 3579);
+        assert_eq!(AcpiTimer::count(Duration::from_secs(1)), 3_579_545);
+        assert_eq!(
+            AcpiTimer::count(Duration::from_secs(5)),
+            u32::try_from((5 * ACPI_TIMER_HZ) & ACPI_TIMER_MASK).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_acpi_timer_reads_in_parts() {
+        let mut timer = AcpiTimer::default();
+        let mut high = [0xff; 2];
+        timer.read(2, &mut high);
+        assert_eq!(high[1], 0);
     }
 
     #[test]
