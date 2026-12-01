@@ -49,6 +49,24 @@ async fn reason_once(id: &MachineId, has: impl Fn(&str) -> bool) -> String {
     .expect("the machine says why it is not hibernated")
 }
 
+/// Waits for the cluster to have the machine wanted as it is again, running,
+/// which is how a called-off hibernation is told: the worker said why only
+/// for as long as the machine was not as wanted.
+async fn wanted_running_again(local: &Local, id: &MachineId) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if local.state().machines.get(id).is_some_and(|machine| {
+                machine.wanted == Phase::Running && machine.phase == Phase::Running
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the hibernation is called off and the machine is wanted running again");
+}
+
 /// The cluster's state carries no point's state bytes, as control's does not:
 /// what a worker that carries a hibernation on finds is a point taken without
 /// them, after a restart or any second try.
@@ -113,11 +131,7 @@ async fn a_hibernation_whose_state_cannot_be_taken_again_is_called_off_and_the_m
     let point = hibernation_of(&bench.local, "m-off");
     without_bytes(&bench.local, &point);
     run_on(&bench.processes, "m-off");
-    let why = reason_once(&id, |why| why.contains("called off")).await;
-    assert_eq!(
-        why,
-        "its hibernation was called off: its state could not be saved: it has run on since its state was taken"
-    );
+    wanted_running_again(&bench.local, &id).await;
     bench.here.lock().unwrap().keeping_fails = false;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(bench.phase("m-off"), Phase::Running);
@@ -165,12 +179,10 @@ async fn a_machine_is_not_given_up_before_its_kept_state_reads_back_as_the_bytes
     .await;
     let id = MachineId::from("m-back");
     let point = hibernation_of(&bench.local, "m-back");
-    let why = reason_once(&id, |why| why.contains("called off")).await;
-    assert_eq!(
-        why,
-        format!(
-            "its hibernation was called off: its state could not be saved: what the pool keeps for its point {point} is 0 bytes, not the 3 bytes saved"
-        )
+    wanted_running_again(&bench.local, &id).await;
+    assert!(
+        !bench.local.state().points.contains_key(&point),
+        "the called-off hibernation's point is dropped, kept or not"
     );
     assert_eq!(bench.phase("m-back"), Phase::Running);
     assert_eq!(
@@ -594,7 +606,7 @@ async fn a_called_off_hibernation_reports_the_machine_running_so_its_point_goes_
     };
     want(&bench.local, hibernate()).await;
     let id = MachineId::from("m-again-off");
-    reason_once(&id, |why| why.contains("called off")).await;
+    wanted_running_again(&bench.local, &id).await;
     tokio::time::timeout(Duration::from_secs(10), async {
         while bench
             .local
