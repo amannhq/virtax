@@ -24,6 +24,28 @@ export function wire(value: unknown): string {
   return JSON.stringify(value ?? {}, (_, item: unknown) => (item instanceof Uint8Array ? base64(item) : item));
 }
 
+function unbase64(text: string): Uint8Array {
+  const raw = atob(text);
+  const bytes = new Uint8Array(raw.length);
+  for (let at = 0; at < raw.length; at++) bytes[at] = raw.charCodeAt(at);
+  return bytes;
+}
+
+const bytesEverywhere = new Set(["bytes", "output", "errors"]);
+const bytesInFiles = new Set(["bytes", "name", "path", "symlink", "removed"]);
+
+export function unwired(area: string, value: unknown): unknown {
+  const names = area === "fs" ? bytesInFiles : bytesEverywhere;
+  const walk = (item: unknown): unknown => {
+    if (Array.isArray(item)) return item.map(walk);
+    if (item === null || typeof item !== "object") return item;
+    const out: Record<string, unknown> = {};
+    for (const [name, inner] of Object.entries(item)) out[name] = typeof inner === "string" && names.has(name) ? unbase64(inner) : walk(inner);
+    return out;
+  };
+  return walk(value);
+}
+
 async function drained(request: unknown): Promise<unknown> {
   if (typeof request !== "object" || request === null) return request;
   const out: Record<string, unknown> = {};
@@ -90,7 +112,7 @@ export const asked = {
     }
     return post("signOut", {});
   },
-  ask: async (request: { area: string; operation: string; request: unknown }): Promise<unknown> => post("ask", { ...request, request: await drained(request.request) }),
+  ask: async (request: { area: string; operation: string; request: unknown }): Promise<unknown> => unwired(request.area, await post("ask", { ...request, request: await drained(request.request) })),
 };
 
 function follow<Item, Input>(area: string, operation: string, request: unknown): Stream<Item, Input> {
@@ -111,7 +133,7 @@ function follow<Item, Input>(area: string, operation: string, request: unknown):
         waiting = [];
       };
       socket.onmessage = (message) => {
-        const item: unknown = JSON.parse(String(message.data));
+        const item: unknown = unwired(area, JSON.parse(String(message.data)));
         if (typeof item === "object" && item !== null && "failure" in item && "reason" in item) end({ failure: item as Failure });
         else on.item(item as Item);
       };
