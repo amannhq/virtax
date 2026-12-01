@@ -2671,6 +2671,8 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     Ok(answer)
 }
 
+#[cfg(test)]
+mod collect_tests;
 mod images;
 mod order;
 #[cfg(test)]
@@ -3549,18 +3551,18 @@ mod tests {
             ));
         }
         assert_eq!(held(&state), Vec::<String>::new());
-        assert!(!state.images[0].made && state.images[0].maker.is_empty());
-        assert_ne!(
-            state.images[0].layer, ALPINE_LAYER,
-            "a name is never used twice"
-        );
+        assert!(state.images.is_empty());
         assert!(state.taken.is_empty());
         assert!(state.layers.iter().all(|layer| !layer.here.is_empty()));
         from_image(&mut state, "d7");
         let made_again: model::Disk = done(resolve(&mut state, "d7", ALPINE));
         assert!(!made_again.ready);
         assert_eq!(state.images[0].maker, "d7");
-        assert_ne!(chain(&state, "d7")[0].0, ALPINE_LAYER);
+        assert_ne!(
+            chain(&state, "d7")[0].0,
+            ALPINE_LAYER,
+            "a name is never used twice"
+        );
     }
 
     #[test]
@@ -4221,16 +4223,14 @@ mod tests {
                 .is_some_and(|why| why.ends_with("the registry went away"))
         );
         assert!(state.making.is_empty());
-        assert_eq!(state.images[0].generation, 2);
-        assert_eq!(state.images[0].layer, "image-0123456789abcdef01234567-n2");
-        assert!(state.images[0].maker.is_empty());
+        assert!(state.images.is_empty());
 
         from_image(&mut state, "d3");
         done::<model::Disk>(resolve(&mut state, "d3", ALPINE));
         assert_eq!(state.images[0].maker, "d3");
         assert_eq!(
             chain(&state, "d3")[0].0,
-            "image-0123456789abcdef01234567-n2"
+            "image-0123456789abcdef01234567-n3"
         );
     }
 
@@ -4270,8 +4270,7 @@ mod tests {
         assert_eq!(disk(&state, "d1").failed, None);
         let refusal = refused(apply(&mut state, efi_machine("m1", "d2", "10.1.0.2")));
         assert_eq!(refusal.detail_type, "virtax.machine.NeverReady");
-        assert_eq!(state.images[0].generation, 2);
-        assert!(!state.images[0].made);
+        assert!(state.images.is_empty());
 
         let before = state.clone();
         done::<proto::Noted>(report(
@@ -4289,7 +4288,7 @@ mod tests {
         assert_eq!(state.images[0].maker, "d4");
         assert_eq!(
             chain(&state, "d4")[0].0,
-            "image-0123456789abcdef01234567-n2"
+            "image-0123456789abcdef01234567-n3"
         );
     }
 

@@ -1,0 +1,123 @@
+use super::*;
+use proto::segment::Use;
+use proto::stored_layer_name::Name;
+
+fn layer(name: Name) -> proto::StoredLayerName {
+    proto::StoredLayerName { name: Some(name) }
+}
+
+fn held(at: u64, by: &str, name: Name) -> proto::Segment {
+    proto::Segment {
+        on: String::from("pool-a"),
+        at,
+        r#use: Some(Use::Held(proto::segment::Held {
+            by: String::from(by),
+            layer: Some(layer(name)),
+        })),
+    }
+}
+
+fn worker(name: &str) -> proto::Member {
+    proto::Member {
+        node: Some(proto::Learner {
+            kind: Some(proto::learner::Kind::Worker(proto::Worker {
+                name: String::from(name),
+                ..Default::default()
+            })),
+        }),
+        ..Default::default()
+    }
+}
+
+fn image(digest: &str, layer: &str, made: bool) -> proto::ImageLayer {
+    proto::ImageLayer {
+        digest: String::from(digest),
+        layer: String::from(layer),
+        made,
+        ..Default::default()
+    }
+}
+
+fn collected(mut state: proto::State) -> proto::State {
+    let noop = proto::Change {
+        change: Some(Change::LeaderElected(Default::default())),
+    };
+    assert!(matches!(apply(&mut state, noop), Outcome::Done(_)));
+    state
+}
+
+fn is_free(state: &proto::State, at: u64) -> bool {
+    state
+        .segments
+        .iter()
+        .find(|segment| segment.at == at)
+        .is_some_and(|segment| matches!(segment.r#use, Some(Use::Free(_))))
+}
+
+#[test]
+fn a_live_worker_s_segment_of_a_disk_layer_nothing_names_is_given_back() {
+    let state = collected(proto::State {
+        members: vec![worker("w1")],
+        segments: vec![
+            held(0, "w1", Name::Disk(String::from("lyr_gone"))),
+            held(1, "w1", Name::State(String::from("pnt_gone"))),
+            held(2, "w1", Name::Memory(String::from("mem_coming"))),
+            held(3, "w1", Name::Disk(String::from("lyr_kept"))),
+        ],
+        volumes: vec![proto::Volume {
+            name: String::from("dsk_1"),
+            chain: vec![chain_layer("lyr_kept", proto::chain_layer::Is::Live)],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    assert!(is_free(&state, 0));
+    assert!(
+        !is_free(&state, 1),
+        "a removed point's state is given back once it is whole"
+    );
+    assert!(
+        !is_free(&state, 2),
+        "a memory layer is written before it is named"
+    );
+    assert!(!is_free(&state, 3));
+}
+
+#[test]
+fn an_image_that_is_not_made_and_that_no_disk_makes_or_names_is_forgotten() {
+    let state = collected(proto::State {
+        images: vec![
+            image("sha256:aa", "image-aa-n9", false),
+            image("sha256:bb", "image-bb-n10", false),
+            image("sha256:cc", "image-cc-n11", true),
+            image("sha256:dd", "image-dd-n12", false),
+        ],
+        making: vec![proto::Making {
+            disk: String::from("dsk_2"),
+            digest: String::from("sha256:bb"),
+            ..Default::default()
+        }],
+        volumes: vec![
+            proto::Volume {
+                name: String::from("dsk_2"),
+                chain: vec![chain_layer("image-bb-n10", proto::chain_layer::Is::Frozen)],
+                ..Default::default()
+            },
+            proto::Volume {
+                name: String::from("dsk_3"),
+                chain: vec![
+                    chain_layer("image-cc-n11", proto::chain_layer::Is::Frozen),
+                    chain_layer("image-dd-n12", proto::chain_layer::Is::Frozen),
+                ],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    let left: Vec<&str> = state
+        .images
+        .iter()
+        .map(|image| image.digest.as_str())
+        .collect();
+    assert_eq!(left, ["sha256:bb", "sha256:cc", "sha256:dd"]);
+}

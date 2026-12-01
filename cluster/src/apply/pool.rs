@@ -152,6 +152,10 @@ fn members(state: &proto::State) -> HashSet<&str> {
         .collect()
 }
 
+fn named_first(layer: &proto::StoredLayerName) -> bool {
+    matches!(layer.name, Some(Name::Disk(_)))
+}
+
 pub fn collect(state: &mut proto::State) {
     let points: HashSet<String> = state.points.iter().map(|point| point.id.clone()).collect();
     let machines: HashSet<String> = state
@@ -173,6 +177,7 @@ pub fn collect(state: &mut proto::State) {
                 .any(|machine| machine.from.as_deref() == Some(taken.point.as_str()))
     });
     super::images::settle(state);
+    super::images::forget_unmade(state);
     let referenced = Referenced::of(state);
     let members: HashSet<String> = members(state).into_iter().map(String::from).collect();
     for segment in &mut state.segments {
@@ -181,13 +186,9 @@ pub fn collect(state: &mut proto::State) {
                 .layer
                 .as_ref()
                 .is_some_and(|layer| !referenced.holds(layer)),
-            Some(Use::Held(held)) => {
-                !members.contains(&held.by)
-                    && held
-                        .layer
-                        .as_ref()
-                        .is_some_and(|layer| !referenced.holds(layer))
-            }
+            Some(Use::Held(held)) => held.layer.as_ref().is_some_and(|layer| {
+                !referenced.holds(layer) && (!members.contains(&held.by) || named_first(layer))
+            }),
             Some(Use::Free(_)) | None => false,
         };
         if free {
