@@ -36,7 +36,8 @@ export function Overview({ machine }: { machine: Placed }) {
             Phase: (it) => <PhaseMark machine={it} />,
             Kind: (it) => it.shape.kind,
             Made: (it) => <Moment at={new Date(it.made)} form="date" />,
-            Worker: (it) => (it.on ? <CopyText value={it.on} /> : "None while it is hibernated"),
+            "Waiting for": (it) => it.waiting,
+            Worker: (it) => (it.on ? <CopyText value={it.on} /> : "None while it is stopped or hibernated"),
             "Last ended": (it) => it.ended && ("code" in it.ended ? `Its command exited with code ${it.ended.code}` : `Its command was ended by signal ${it.ended.signal}`),
           }}
         />

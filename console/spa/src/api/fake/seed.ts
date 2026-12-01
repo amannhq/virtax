@@ -56,6 +56,7 @@ type Plan = {
   on?: string;
   phase: Placed["phase"];
   wanted?: Placed["phase"];
+  waiting?: string;
   network: string;
   labels?: Record<string, string>;
   tags?: string[];
@@ -162,7 +163,7 @@ function seedWorld(): World {
       tags: ["runner"],
       age: 86400 * 6,
     },
-    { name: "build-runner-3", image: "ghcr.io/acme/build-runner:4.2", cpus: 8, memory: 16 * GiB, on: "wrk-0", phase: "stopped", wanted: "running", network: "build", labels: { team: "ci" }, tags: ["runner"], age: 86400 * 2 },
+    { name: "build-runner-3", image: "ghcr.io/acme/build-runner:4.2", cpus: 8, memory: 16 * GiB, phase: "stopped", wanted: "running", waiting: "a worker with room for 8 processors and 16 GiB", network: "build", labels: { team: "ci" }, tags: ["runner"], age: 86400 * 2 },
     {
       name: "worker-queue",
       image: "python:3.13-slim",
@@ -222,6 +223,7 @@ function seedWorld(): World {
       shape: { cpus: plan.cpus, memory: plan.memory, most: { cpus: plan.cpus * 2, memory: plan.memory * 2 }, kind: plan.efi ? "efi" : "oci", devices },
       phase: plan.phase,
       wanted: plan.wanted ?? plan.phase,
+      ...(plan.waiting ? { waiting: plan.waiting } : {}),
       made: ago(plan.age),
     };
     if (plan.labels) machine.labels = { ...plan.labels };
