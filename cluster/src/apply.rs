@@ -359,6 +359,7 @@ pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
     match applied {
         Ok(answer) => {
             public::settle_hosts(state);
+            settle_copies(state);
             pool::collect(state);
             Outcome::Done(answer)
         }
@@ -1121,6 +1122,47 @@ fn never_ready(disk: &model::Disk) -> Result<(), Refusal> {
     }
 }
 
+fn settle_copies(state: &mut proto::State) {
+    let whole: HashSet<String> = state
+        .layers
+        .iter()
+        .filter(|known| known.whole)
+        .filter_map(|known| match known.layer.as_ref()?.name.as_ref()? {
+            proto::stored_layer_name::Name::Disk(name) => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let making: HashSet<String> = state
+        .making
+        .iter()
+        .map(|making| making.disk.clone())
+        .collect();
+    let ready: Vec<String> = state
+        .disks
+        .iter()
+        .filter(|disk| !disk.ready && disk.failed.is_none() && !making.contains(&disk.id))
+        .filter(|disk| {
+            volume_at(state, &disk.id).is_some_and(|at| {
+                state.volumes[at]
+                    .chain
+                    .iter()
+                    .rev()
+                    .find(|layer| layer.is() == Is::Frozen)
+                    .is_none_or(|layer| whole.contains(&layer.layer))
+            })
+        })
+        .map(|disk| disk.id.clone())
+        .collect();
+    for disk in &mut state.disks {
+        if ready.contains(&disk.id) {
+            disk.ready = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod copy_tests;
+
 fn copy_disk(state: &mut proto::State, change: proto::CopyDisk) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
@@ -1138,12 +1180,13 @@ fn copy_disk(state: &mut proto::State, change: proto::CopyDisk) -> Applied {
     if !source.frozen {
         given(&change.source_live, "the disk's new live layer")?;
     }
+    let open = volume_at(state, &source.id).is_some_and(|at| state.volumes[at].open.is_some());
     let mut chain = frozen_layers(state, &source.id, &change.source_live);
     chain.push(chain_layer(&change.live, Is::Live));
     let disk = model::Disk {
         id: change.id,
         size: source.size,
-        ready: true,
+        ready: !open,
         says: source.says.clone(),
         made: change.made,
         ..Default::default()
