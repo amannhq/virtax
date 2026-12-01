@@ -2479,6 +2479,7 @@ fn why_a_machine_waits_is_said_once_and_again_when_it_changes() {
     assert!(waits.says(&m, "the volume does not warm"));
     assert!(!waits.says(&m, "the volume does not warm"));
     assert!(waits.says(&m, "this worker has no room"));
-    waits.over(&m);
+    assert!(waits.over(&m), "what was said is over");
+    assert!(!waits.over(&m), "and is said over once");
     assert!(waits.says(&m, "this worker has no room"));
 }

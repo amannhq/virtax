@@ -128,8 +128,8 @@ impl Waits {
         }
     }
 
-    fn over(&mut self, id: &MachineId) {
-        self.0.remove(id);
+    fn over(&mut self, id: &MachineId) -> bool {
+        self.0.remove(id).is_some()
     }
 }
 
@@ -573,8 +573,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         .get(id)
                         .map_or(Phase::Stopped, |running| running.phase)
                         == wanted.wanted
+                        && self.waits.over(id)
                     {
-                        self.waits.over(id);
+                        self.parts.cluster.register(Change::Waiting {
+                            machine: id.clone(),
+                            why: None,
+                        });
                     }
                 }
                 Err(error) => {
@@ -583,7 +587,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     if self.waits.says(id, &why) {
                         self.parts.cluster.register(Change::Waiting {
                             machine: id.clone(),
-                            why,
+                            why: Some(why),
                         });
                     }
                 }

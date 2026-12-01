@@ -540,7 +540,7 @@ async fn serve<C: cluster::Cluster>(
         services::said::report_with(move |machine, why| {
             cluster.register(state::Change::Waiting {
                 machine: machine.clone(),
-                why: why.to_owned(),
+                why: (!why.is_empty()).then(|| why.to_owned()),
             });
         });
     }

@@ -387,7 +387,7 @@ pub enum Change {
     },
     Waiting {
         machine: MachineId,
-        why: String,
+        why: Option<String>,
     },
 }
 
