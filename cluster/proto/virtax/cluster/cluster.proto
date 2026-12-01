@@ -186,11 +186,13 @@ message Placed {
   optional string from = 14;
   optional string waiting = 17;
   optional string moving = 15;
+  optional uint64 gently = 16;
 }
 
 message Wanted {
   string machine = 1;
   virtax.machine.Phase wanted = 2;
+  optional uint64 gently = 3;
 }
 
 message Transition {
@@ -338,7 +340,7 @@ message Reported {
   }
   message Waiting {
     string machine = 1;
-    string why = 2;
+    optional string why = 2;
   }
   oneof reported {
     Transition transition = 1;

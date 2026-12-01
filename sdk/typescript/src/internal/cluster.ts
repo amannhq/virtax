@@ -1,4 +1,4 @@
-import type { Bytes, Cancel, Described, KeyId, MachineId, Matching, NodeName, Ref, ServiceName } from "../common.js";
+import type { Cancel, Described, KeyId, MachineId, Matching, NodeName, Ref, ServiceName } from "../common.js";
 import type { Machine } from "../machine.js";
 import type { Cluster, Health, Membership, Node, NodeKind, Nodes } from "../node.js";
 import type { ClusterEvent, Events } from "../events.js";
@@ -114,9 +114,6 @@ export class Cluster$ implements Cluster {
     return controlOut(leader, answer["leader"]);
   }
 
-  totals(): Promise<{ workers: number; machines: number; cpus: number; memory: Bytes; memoryUsed: Bytes; pool: Bytes; poolUsed: Bytes }> {
-    return Promise.reject(notInApi("cluster.totals"));
-  }
 }
 
 export function eventOut(wire: W): ClusterEvent | undefined {
