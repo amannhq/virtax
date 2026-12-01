@@ -9,7 +9,14 @@ fi
 
 cargo build -q -p virtax-cli || exit 1
 vx=${CARGO_TARGET_DIR:-target}/debug/vx
-failed=0
+image=${TRY_IMAGE:-docker.io/library/busybox:1.37}
+patience=${TRY_WAIT:-300}
+ledger=$(mktemp)
+failures=$(mktemp)
+
+failure() {
+    echo x >> "$failures"
+}
 
 run() {
     echo "\$ vx $*"
@@ -17,77 +24,153 @@ run() {
     code=$?
     if [ "$code" -ne 0 ]; then
         echo "(exit $code)"
-        failed=$((failed + 1))
+        failure
     fi
     echo
     return "$code"
 }
 
+waited() {
+    echo "\$ vx $*"
+    timeout "$patience" "$vx" "$@"
+    code=$?
+    if [ "$code" -ne 0 ]; then
+        echo "(exit $code)"
+        failure
+    fi
+    echo
+    return "$code"
+}
+
+make() {
+    kind=$1
+    shift
+    echo "\$ vx $*" >&2
+    answer=$("$vx" --json "$@")
+    code=$?
+    id=$(printf '%s\n' "$answer" | sed -n 's/^  "id": "\(.*\)",\{0,1\}$/\1/p' | head -n 1)
+    if [ "$code" -ne 0 ] || [ -z "$id" ]; then
+        echo "(exit $code)" >&2
+        failure
+        return 1
+    fi
+    echo "made $id" >&2
+    echo >&2
+    echo "$kind $id" >> "$ledger"
+    echo "$id"
+}
+
 phase() {
-    for _ in $(seq 1 120); do
-        "$vx" --json machine get "$1" 2>/dev/null | grep -q "\"phase\": \"$2\"" && return 0
+    deadline=$(($(date +%s) + patience))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if "$vx" --json machine get "$1" 2>/dev/null | grep -q "\"phase\": \"$2\""; then
+            "$vx" --json machine get "$1" 2>/dev/null | grep -q "\"wanted\": \"$2\"" && return 0
+        fi
         sleep 1
     done
     echo "(the machine $1 did not become $2)"
-    failed=$((failed + 1))
+    failure
     return 1
 }
 
-field() {
-    "$vx" --json "$@" 2>/dev/null | sed -n 's/^  "id": "\(.*\)",\{0,1\}$/\1/p' | head -n 1
+clean() {
+    trap - EXIT INT TERM
+    tac "$ledger" | while read -r kind id; do
+        case $kind in
+            machine)
+                "$vx" machine stop "$id" --force >/dev/null 2>&1
+                deadline=$(($(date +%s) + 120))
+                until "$vx" machine remove "$id" >/dev/null 2>&1; do
+                    [ "$(date +%s)" -ge "$deadline" ] && { echo "left behind: the machine $id"; break; }
+                    sleep 1
+                done
+                ;;
+            point) "$vx" point remove "$id" >/dev/null 2>&1 || echo "left behind: the point $id" ;;
+            disk) "$vx" disk remove "$id" >/dev/null 2>&1 || echo "left behind: the disk $id" ;;
+            network) "$vx" network remove "$id" >/dev/null 2>&1 || echo "left behind: the network $id" ;;
+            store) "$vx" secret store remove "$id" >/dev/null 2>&1 || echo "left behind: the store $id" ;;
+            port) "$vx" port release "$id" >/dev/null 2>&1 || echo "left behind: the port $id" ;;
+        esac
+    done
+    count=$(wc -l < "$failures")
+    rm -f "$ledger" "$failures" /tmp/try-against-file
+    echo "$count commands failed"
+    [ "$count" -eq 0 ] && exit 0
+    exit 1
 }
+trap clean EXIT
+trap 'exit 130' INT TERM
 
 run node list
-key=$("$vx" --json key create --name try-against 2>/dev/null | sed -n 's/^    "id": "\(.*\)",\{0,1\}$/\1/p' | head -n 1)
-[ -n "$key" ] || failed=$((failed + 1))
-caller=$("$vx" --json whoami 2>/dev/null | sed -n 's/^  "with": "\(.*\)",\{0,1\}$/\1/p' | head -n 1)
 run whoami
-run key list
 timeout 3 "$vx" cluster leader
 echo
 
-run network list
-network=$(field network create --name try-network --label try=yes)
-[ -n "$network" ] || failed=$((failed + 1))
-run network get "$network"
-run network update "$network" --name try-network-renamed --tag try
+network=$(make network network create --name try-network --label try=yes)
+run network update "$network" --name try-network --tag try
 run network list --tag try
+run network get "$network"
 
-run disk list
-disk=$(field disk create 1G --name try-disk)
-[ -n "$disk" ] || failed=$((failed + 1))
-run disk wait "$disk"
-run disk get "$disk"
-run disk grow "$disk" 2G
-
-image=$(field disk from-image "${TRY_IMAGE:-docker.io/library/busybox:1.37}" --name try-image)
-[ -n "$image" ] || failed=$((failed + 1))
-run disk wait "$image"
-
-run machine list
-machine=$(field machine create "$image" --name try-machine --net "eth0=$network" --block "data=$disk:/data" -- sh -c 'echo hello from virtax; sleep 600')
-[ -n "$machine" ] || failed=$((failed + 1))
-phase "$machine" running
-run machine get "$machine"
-run machine list --network "$network"
-run machine pause "$machine"
-run machine resume "$machine"
-
-point=$(field machine capture "$machine" --name try-point)
-[ -n "$point" ] || failed=$((failed + 1))
-run point wait "$point"
-run point list --machine "$machine"
-
-run machine stop "$machine" --grace 5s
-phase "$machine" stopped
-run point remove "$point"
-run machine remove "$machine"
-run disk remove "$image"
-run disk remove "$disk"
-run network remove "$network"
-if [ -n "$key" ] && [ "$key" != "$caller" ]; then
-    run key revoke "$key"
+disk=$(make disk disk create 1G --name try-disk)
+block=""
+if waited disk wait "$disk"; then
+    block="data=$disk:/data"
+    run disk grow "$disk" 2G
 fi
 
-echo "$failed commands failed"
-[ "$failed" -eq 0 ]
+boot=$(make disk disk from-image "$image" --name try-boot)
+waited disk wait "$boot"
+run disk get "$boot"
+
+machine=$(make machine machine create "$boot" --name try-machine --net "eth0=$network" ${block:+--block "$block"} -- sh -c 'echo hello from virtax; sleep 3600')
+if [ -n "$machine" ] && phase "$machine" running; then
+    run machine get "$machine"
+    run machine list --network "$network"
+    run machine exec "$machine" -- uname -a
+    echo "\$ vx machine exec $machine -- sh -c 'echo to the errors >&2; exit 3'"
+    "$vx" machine exec "$machine" -- sh -c 'echo to the errors >&2; exit 3'
+    code=$?
+    echo "(exit $code, the command's own)"
+    [ "$code" -eq 3 ] || failure
+    echo
+    run machine logs "$machine" --tail 5
+    printf 'written by vx\n' > /tmp/try-against-file
+    run machine fs write "$machine" /tmp/try --input /tmp/try-against-file
+    run machine fs read "$machine" /tmp/try
+    run machine fs stat "$machine" /tmp/try
+    run machine fs list "$machine" /tmp
+
+    run machine pause "$machine"
+    phase "$machine" paused
+    run machine resume "$machine"
+    phase "$machine" running
+
+    point=$(make point machine capture "$machine" --name try-point)
+    if [ -n "$point" ] && waited point wait "$point"; then
+        frozen=$("$vx" --json point get "$point" | sed -n 's/^ *"disk": "\(.*\)",\{0,1\}$/\1/p' | head -n 1)
+        copy=$(make disk disk copy "$frozen" --name try-copy)
+        again=$(make machine machine create "$copy" --point "$point" --name try-from-point --net "eth0=$network")
+        [ -n "$again" ] && phase "$again" running && run machine exec "$again" -- cat /tmp/try
+    fi
+
+    run machine hibernate "$machine"
+    phase "$machine" hibernated
+    run machine wake "$machine"
+    phase "$machine" running
+    run machine exec "$machine" -- cat /tmp/try
+
+    run machine stop "$machine" --grace 5s
+    phase "$machine" stopped
+fi
+
+store=$(make store secret store create --name try-store)
+if [ -n "$store" ]; then
+    printf 'not a real password' > /tmp/try-against-file
+    run secret set "$store/password" --file /tmp/try-against-file
+    run secret store get "$store"
+    run secret remove "$store/password"
+fi
+
+run range list
+port=$(make port port allocate "${TRY_RANGE:-ports}" tcp ${machine:+--to "$machine:eth0:80"} --name try-port)
+[ -n "$port" ] && run port get "$port"
