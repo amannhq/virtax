@@ -1018,20 +1018,93 @@ async fn a_hibernation_called_off_leaves_the_machine_running_and_a_later_one_goe
                     && *phase == i32::from(machine::Phase::Running))),
         "the machine runs again"
     );
+    assert_eq!(
+        staged.placed("mch-off").map(|placed| placed.wanted()),
+        Some(model::Phase::Running),
+        "the wish goes back to what the machine does"
+    );
     staged.between.refusing.store(0, Ordering::SeqCst);
     staged.states.saves_left("mch-off", usize::MAX);
-    staged.wake("mch-off").await;
     tokio::time::timeout(PATIENCE, async {
         while crate::waiting::holds(&id, crate::waiting::Source::Worker) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("the worker takes the wake: the machine is as wanted");
+    .expect("the machine is as wanted again: its worker no longer says why it waits");
     staged.hibernate("mch-off").await;
     staged
         .until_phase("mch-off", model::Phase::Hibernated)
         .await;
     staged.wake_and_compare("mch-off").await;
+    staged.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hibernation_called_off_after_its_state_was_kept_leaves_no_point_and_a_later_one_goes_through()
+ {
+    let mut staged = Staged::up(8).await;
+    staged.machine("mch-kept-off", SMALL).await;
+    staged.memories.holding_saves.store(true, Ordering::SeqCst);
+    staged.hibernate("mch-kept-off").await;
+    tokio::time::timeout(PATIENCE, async {
+        while !staged
+            .control
+            .repository()
+            .agreed()
+            .1
+            .taken
+            .iter()
+            .any(|taken| taken.machine == "mch-kept-off" && taken.kept)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the hibernation's state is kept while its memory is being saved");
+    staged.states.saves_left("mch-kept-off", 0);
+    staged.restart_worker().await;
+    staged.memories.holding_saves.store(false, Ordering::SeqCst);
+    tokio::time::timeout(PATIENCE, async {
+        while !worker_says("mch-kept-off").is_some_and(|why| why.contains("called off")) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the hibernation is called off: after the restart the state cannot be had again");
+    tokio::time::timeout(PATIENCE, async {
+        while staged
+            .control
+            .repository()
+            .agreed()
+            .1
+            .taken
+            .iter()
+            .any(|taken| taken.machine == "mch-kept-off")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the cluster drops the called-off hibernation's point, kept as it was");
+    assert_eq!(
+        staged.placed("mch-kept-off").map(|placed| placed.wanted()),
+        Some(model::Phase::Running),
+        "the wish goes back to what the machine does"
+    );
+    staged.states.saves_left("mch-kept-off", usize::MAX);
+    let id = MachineId::from("mch-kept-off");
+    tokio::time::timeout(PATIENCE, async {
+        while crate::waiting::holds(&id, crate::waiting::Source::Worker) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine is as wanted again: its worker no longer says why it waits");
+    staged.hibernate("mch-kept-off").await;
+    staged
+        .until_phase("mch-kept-off", model::Phase::Hibernated)
+        .await;
+    staged.wake_and_compare("mch-kept-off").await;
     staged.down().await;
 }
