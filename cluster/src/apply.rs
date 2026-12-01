@@ -2822,6 +2822,239 @@ mod tests {
         assert_eq!(copy.says, Some(says));
     }
 
+    const ALPINE: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const ALPINE_LAYER: &str = "image-0123456789abcdef01234567-1";
+
+    fn from_image(state: &mut proto::State, id: &str) -> model::Disk {
+        done(apply(
+            state,
+            change(Change::DiskFromImage(proto::DiskFromImage {
+                id: String::from(id),
+                made: None,
+                image: String::from("alpine:3.20"),
+                credentials: None,
+                described: None,
+                live: format!("{id}-live"),
+            })),
+        ))
+    }
+
+    fn resolve(state: &mut proto::State, disk: &str, digest: &str) -> Outcome {
+        report(
+            state,
+            Reported::Resolved(proto::reported::Resolved {
+                disk: String::from(disk),
+                digest: String::from(digest),
+            }),
+        )
+    }
+
+    fn made(state: &mut proto::State, disk: &str, says: &model::ImageSays) -> model::Disk {
+        done(report(
+            state,
+            Reported::Ready(proto::ReadyDisk {
+                disk: String::from(disk),
+                size: 4096,
+                says: Some(says.clone()),
+            }),
+        ))
+    }
+
+    fn failed_to_make(state: &mut proto::State, disk: &str) -> model::Disk {
+        done(report(
+            state,
+            Reported::Failed(proto::reported::Failed {
+                failed: String::from(disk),
+                why: String::from("the registry went away"),
+            }),
+        ))
+    }
+
+    fn disk<'a>(state: &'a proto::State, id: &str) -> &'a model::Disk {
+        &state.disks[disk_at(state, id).unwrap()]
+    }
+
+    fn chain(state: &proto::State, id: &str) -> Vec<(String, Is)> {
+        state.volumes[volume_at(state, id).unwrap()]
+            .chain
+            .iter()
+            .map(|layer| (layer.layer.clone(), layer.is()))
+            .collect()
+    }
+
+    fn alpine_says() -> model::ImageSays {
+        model::ImageSays {
+            image: String::from("alpine:3.20"),
+            command: vec![String::from("/bin/sh")],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_image_layer_is_named_by_the_digest_and_made_once_for_every_disk_of_it() {
+        let mut state = proto::State::default();
+        let first = from_image(&mut state, "d1");
+        assert!(!first.ready);
+        assert_eq!(chain(&state, "d1"), [(String::from("d1-live"), Is::Live)]);
+        from_image(&mut state, "d2");
+        done::<model::Disk>(resolve(&mut state, "d1", ALPINE));
+        done::<model::Disk>(resolve(&mut state, "d2", ALPINE));
+        assert_eq!(
+            chain(&state, "d2"),
+            [
+                (String::from(ALPINE_LAYER), Is::Frozen),
+                (String::from("d2-live"), Is::Live)
+            ]
+        );
+        assert_eq!(state.images.len(), 1);
+        assert_eq!(state.images[0].layer, ALPINE_LAYER);
+        assert_eq!(state.images[0].maker, "d1");
+        assert_eq!(state.making[1].digest, ALPINE);
+
+        let says = alpine_says();
+        assert!(made(&mut state, "d1", &says).ready);
+        assert!(state.making.is_empty());
+        let waited = disk(&state, "d2");
+        assert!(waited.ready);
+        assert_eq!(waited.size, 4096);
+        assert_eq!(waited.says, Some(says.clone()));
+        assert!(state.images[0].made);
+        assert!(state.images[0].maker.is_empty());
+
+        from_image(&mut state, "d3");
+        let later: model::Disk = done(resolve(&mut state, "d3", ALPINE));
+        assert!(later.ready);
+        assert_eq!(later.size, 4096);
+        assert_eq!(later.says, Some(says));
+        assert!(state.making.is_empty());
+        assert_eq!(state.volumes[2].size, 4096);
+    }
+
+    #[test]
+    fn a_resolved_report_is_taken_once_and_a_bad_or_other_digest_is_refused() {
+        let mut state = proto::State::default();
+        from_image(&mut state, "d1");
+        let refusal = refused(resolve(&mut state, "d1", "sha256:abc"));
+        assert_eq!(refusal.detail_type, "virtax.cluster.Malformed");
+        let refusal = refused(resolve(&mut state, "d1", &ALPINE.to_uppercase()));
+        assert_eq!(refusal.detail_type, "virtax.cluster.Malformed");
+        done::<model::Disk>(resolve(&mut state, "d1", ALPINE));
+        let before = state.clone();
+        done::<model::Disk>(resolve(&mut state, "d1", ALPINE));
+        assert_eq!(state, before);
+        let other = ALPINE.replace("0123", "4567");
+        let refusal = refused(resolve(&mut state, "d1", &other));
+        assert_eq!(refusal.detail_type, "virtax.cluster.Malformed");
+        made(&mut state, "d1", &alpine_says());
+        let before = state.clone();
+        done::<model::Disk>(resolve(&mut state, "d1", ALPINE));
+        assert_eq!(state, before);
+        refused(resolve(&mut state, "d1", &other));
+    }
+
+    #[test]
+    fn a_maker_that_fails_gives_the_layer_up_and_the_next_disk_makes_a_new_one() {
+        let mut state = proto::State::default();
+        from_image(&mut state, "d1");
+        from_image(&mut state, "d2");
+        done::<model::Disk>(resolve(&mut state, "d1", ALPINE));
+        done::<model::Disk>(resolve(&mut state, "d2", ALPINE));
+        let failed = failed_to_make(&mut state, "d1");
+        assert_eq!(failed.failed.as_deref(), Some("the registry went away"));
+        let waited = disk(&state, "d2");
+        assert!(!waited.ready);
+        assert!(
+            waited
+                .failed
+                .as_deref()
+                .is_some_and(|why| why.ends_with("the registry went away"))
+        );
+        assert!(state.making.is_empty());
+        assert_eq!(state.images[0].generation, 2);
+        assert_eq!(state.images[0].layer, "image-0123456789abcdef01234567-2");
+        assert!(state.images[0].maker.is_empty());
+
+        from_image(&mut state, "d3");
+        done::<model::Disk>(resolve(&mut state, "d3", ALPINE));
+        assert_eq!(state.images[0].maker, "d3");
+        assert_eq!(chain(&state, "d3")[0].0, "image-0123456789abcdef01234567-2");
+    }
+
+    #[test]
+    fn an_unreadable_layer_is_made_again_and_its_disks_say_to_be_made_again() {
+        let mut state = cluster();
+        from_image(&mut state, "d2");
+        done::<model::Disk>(resolve(&mut state, "d2", ALPINE));
+        made(&mut state, "d2", &alpine_says());
+        done::<model::Disk>(apply(
+            &mut state,
+            change(Change::CopyDisk(proto::CopyDisk {
+                id: String::from("d3"),
+                made: None,
+                disk: String::from("d2"),
+                described: None,
+                live: String::from("d3-live"),
+                source_live: String::from("d2-live-2"),
+            })),
+        ));
+        done::<proto::Noted>(report(
+            &mut state,
+            Reported::Unreadable(proto::reported::Unreadable {
+                layer: String::from(ALPINE_LAYER),
+                why: String::from("two first segments"),
+            }),
+        ));
+        for broken in ["d2", "d3"] {
+            assert!(
+                disk(&state, broken)
+                    .failed
+                    .as_deref()
+                    .is_some_and(|why| why.contains("remove the disk and make it again")),
+                "{broken}"
+            );
+        }
+        assert_eq!(disk(&state, "d1").failed, None);
+        let refusal = refused(apply(&mut state, efi_machine("m1", "d2", "10.1.0.2")));
+        assert_eq!(refusal.detail_type, "virtax.machine.NeverReady");
+        assert_eq!(state.images[0].generation, 2);
+        assert!(!state.images[0].made);
+
+        let before = state.clone();
+        done::<proto::Noted>(report(
+            &mut state,
+            Reported::Unreadable(proto::reported::Unreadable {
+                layer: String::from(ALPINE_LAYER),
+                why: String::from("two first segments"),
+            }),
+        ));
+        assert_eq!(state, before);
+
+        from_image(&mut state, "d4");
+        let new: model::Disk = done(resolve(&mut state, "d4", ALPINE));
+        assert!(!new.ready);
+        assert_eq!(state.images[0].maker, "d4");
+        assert_eq!(chain(&state, "d4")[0].0, "image-0123456789abcdef01234567-2");
+    }
+
+    #[test]
+    fn removing_the_disk_that_makes_a_layer_hands_the_making_to_one_that_waits() {
+        let mut state = proto::State::default();
+        from_image(&mut state, "d1");
+        from_image(&mut state, "d2");
+        done::<model::Disk>(resolve(&mut state, "d1", ALPINE));
+        done::<model::Disk>(resolve(&mut state, "d2", ALPINE));
+        done::<proto::Removed>(apply(
+            &mut state,
+            change(Change::RemoveDisk(proto::RemoveDisk {
+                disk: String::from("d1"),
+            })),
+        ));
+        assert_eq!(state.images[0].maker, "d2");
+        made(&mut state, "d2", &alpine_says());
+        assert!(disk(&state, "d2").ready);
+        assert!(state.images[0].made);
+    }
+
     #[test]
     fn a_session_is_kept_until_it_signs_out() {
         let mut state = proto::State::default();
