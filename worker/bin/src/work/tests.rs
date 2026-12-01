@@ -428,6 +428,7 @@ struct Here {
     local: Vec<wire::AnyLayer>,
     forgotten: Vec<wire::AnyLayer>,
     dropped: Vec<String>,
+    grown: Vec<(String, u64)>,
 }
 
 type Told = Result<wire::TalkAnswer, Status>;
@@ -507,7 +508,14 @@ impl FakeStorage {
                 vec![]
             }
             O::Local(wire::OrderLocal {}) => vec![self.local()],
-            O::Grow(_) => vec![],
+            O::Grow(grow) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .grown
+                    .push((grow.volume, grow.size));
+                vec![]
+            }
         }
     }
 
@@ -1798,6 +1806,7 @@ async fn a_layer_absent_twice_while_the_cluster_moves_on_is_ordered_forgotten() 
         local: vec![disk("a"), disk("b"), memory.clone()],
         forgotten: Vec::new(),
         dropped: Vec::new(),
+        grown: Vec::new(),
     }));
     let storage = FakeStorage {
         cluster: Arc::new(
