@@ -68,7 +68,8 @@ test("try/examples runs every example, says how each ended, names what it makes 
     expect(output).toContain("ok    fork.forkAll\n");
     expect(output).toContain("fail  efi.windows at client.machine.addMemory -> Machine.Resize: invalid over-most: more than the machine can be grown to");
     expect(output).toContain("ok    ingress.website\n");
-    expect(output).toMatch(/\nfail  operate at client\.machine\.\w+ -> /);
+    expect(output).toContain("ok    operate\n");
+    expect(output).toContain("ok    ids.byId\n");
     expect(output).toContain("ok    template.bake\n");
     expect(output).toMatch(/\n\d+ of \d+ ran to the end\n/);
     expect(output).not.toContain("left behind");

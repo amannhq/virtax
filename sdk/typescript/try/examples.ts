@@ -180,8 +180,7 @@ await attempt("host-service.metadataService", () => hosted.metadataService(sdk))
 await attempt("host-service.whoIsCalling", () => hosted.whoIsCalling("10.232.0.2"));
 
 const { byId } = await import("../examples/ids.js");
-if (worker === "worker-1") await attempt("ids.byId", () => byId(sdk));
-else skip("ids.byId", "it drains worker-1; set VIRTAX_TRY_OPERATE=worker-1 to run it");
+if (needs("ids.byId", network)) await attempt("ids.byId", () => byId(sdk, network!));
 
 const ingress = await import("../examples/ingress.js");
 const ranges = await attempt("ingress.ranges", () => ingress.ranges(sdk));
@@ -203,8 +202,8 @@ const { lookInside } = await import("../examples/inside.js");
 if (needs("inside.lookInside", source)) await attempt("inside.lookInside", () => lookInside(sdk, source!));
 
 const { operate } = await import("../examples/operate.js");
-if (worker) await attempt("operate", () => operate(sdk, worker));
-else skip("operate", "it drains a worker and has it leave; set VIRTAX_TRY_OPERATE=<worker> to run it on that worker");
+if (worker && needs("operate", network)) await attempt("operate", () => operate(sdk, worker, network!, { image, leave: process.env["VIRTAX_TRY_LEAVE"] === "1" }));
+else if (!worker) skip("operate", "it drains a worker and undrains it; set VIRTAX_TRY_OPERATE=<worker> to run it on that worker, and VIRTAX_TRY_LEAVE=1 to have the worker leave in place of the undrain");
 
 const { rollback } = await import("../examples/rollback.js");
 const current = await machine("rollback");
