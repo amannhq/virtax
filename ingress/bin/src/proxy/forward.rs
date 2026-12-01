@@ -165,7 +165,9 @@ where
         let forwarding = Arc::clone(&forwarding);
         async move { Ok::<_, Infallible>(forwarding.pass(request).await) }
     });
-    if let Err(error) = auto::Builder::new(TokioExecutor::new())
+    let mut server = auto::Builder::new(TokioExecutor::new());
+    server.http2().adaptive_window(true);
+    if let Err(error) = server
         .serve_connection_with_upgrades(TokioIo::new(outside), service)
         .await
     {
@@ -225,7 +227,14 @@ async fn join(downstream: hyper::upgrade::OnUpgrade, upstream: hyper::upgrade::O
     };
     let mut outside = TokioIo::new(outside);
     let mut machine = TokioIo::new(machine);
-    if let Err(error) = tokio::io::copy_bidirectional(&mut outside, &mut machine).await {
+    if let Err(error) = tokio::io::copy_bidirectional_with_sizes(
+        &mut outside,
+        &mut machine,
+        super::BUFFER,
+        super::BUFFER,
+    )
+    .await
+    {
         tracing::debug!(%error, "an upgraded connection broke");
     }
 }
