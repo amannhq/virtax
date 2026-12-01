@@ -1,0 +1,63 @@
+#!/bin/bash
+set -euo pipefail
+
+first=${VIRTAX_TRY_FIRST:-ctl-0}
+second=${VIRTAX_TRY_SECOND:-worker-1}
+first_address=10.20.63.10
+second_address=10.20.63.21
+here=$(cd "$(dirname "$0")" && pwd)
+work=/var/tmp/virtax-net
+
+"$here/bundle" "$first" "$second"
+
+on() {
+    local host=$1
+    shift
+    ssh "$host" "sudo $(printf '%q ' "$@")"
+}
+say() { printf '\n== %s\n' "$*"; }
+
+hostjson() {
+    cat <<JSON
+{
+  "gateway": "10.240.0.1", "this": "$1", "underlay": "$1", "mtu": 1450, "name_servers": ["1.1.1.1"],
+  "nets": [
+    {"address": "10.240.1.1", "network": "blue", $2, "at": 1},
+    {"address": "10.240.1.4", "network": "blue", $3, "at": 1}
+  ],
+  "hosts": [{"address": "$4", "underlay": "$4", "kind": "worker"}]
+}
+JSON
+}
+hostjson $first_address '"here": "virtax-net-a"' "\"on\": \"$second_address\"" $second_address | ssh "$first" "cat >$work/host.json"
+hostjson $second_address "\"on\": \"$first_address\"" '"here": "virtax-net-d"' $first_address | ssh "$second" "cat >$work/host.json"
+on "$first" "$work/virtax-network-try" --host "$work/host.json" tap virtax-net-a 10.240.1.1
+on "$second" "$work/virtax-network-try" --host "$work/host.json" tap virtax-net-d 10.240.1.4
+for host in "$first" "$second"; do on "$host" "$work/virtax-network-try" --host "$work/host.json" apply; done
+
+say "on $second only virtax's own devices are made, and the programs are attached to them alone"
+ssh "$second" 'ip -br link | grep virtax-net'
+on "$second" "$work/virtax-network-try" --host "$work/host.json" attached
+
+say "a machine on each host, on one network"
+on "$first" "$work/machine" start a virtax-net-a 10.240.1.1
+on "$second" "$work/machine" start d virtax-net-d 10.240.1.4
+
+say "they reach each other through the wrapping, with packets as large as the net carries"
+on "$first" "$work/machine" type a ping -c 3 -W 2 10.240.1.4
+on "$second" "$work/machine" type d ping -c 3 -W 2 -s 1422 10.240.1.1
+
+say "what d sends in large pieces stays large on its way: bytes per packet out of its tap and through the tunnel, while it sends 256 MiB to a"
+on "$first" "$work/machine" type a '(nc -l -p 5001 >/dev/null &)'
+counters() { ssh "$second" "cat /sys/class/net/virtax-net-d/statistics/rx_packets /sys/class/net/virtax-net-d/statistics/rx_bytes /sys/class/net/virtax-net-tun/statistics/tx_packets /sys/class/net/virtax-net-tun/statistics/tx_bytes" | tr '\n' ' '; }
+before=$(counters)
+on "$second" "$work/machine" type d 'time sh -c "dd if=/dev/zero bs=1M count=256 2>/dev/null | timeout 30 nc 10.240.1.1 5001"'
+after=$(counters)
+read -r tap_packets tap_bytes tunnel_packets tunnel_bytes <<<"$before"
+read -r tap_packets2 tap_bytes2 tunnel_packets2 tunnel_bytes2 <<<"$after"
+echo "d's tap: $((tap_packets2 - tap_packets)) packets, $(((tap_bytes2 - tap_bytes) / (tap_packets2 - tap_packets + 1))) bytes each on average"
+echo "the tunnel: $((tunnel_packets2 - tunnel_packets)) packets, $(((tunnel_bytes2 - tunnel_bytes) / (tunnel_packets2 - tunnel_packets + 1))) bytes each on average"
+
+say "nothing is left"
+"$here/down" "$second"
+"$here/down" "$first"

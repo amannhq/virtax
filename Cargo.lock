@@ -2558,6 +2558,7 @@ name = "virtax-network-try"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "aya",
  "clap",
  "serde",
  "serde_json",

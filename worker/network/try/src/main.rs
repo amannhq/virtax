@@ -2,6 +2,7 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use anyhow::Context;
+use aya::programs::{SchedClassifier, TcAttachType};
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
 use virtax_network::{
@@ -24,6 +25,7 @@ enum Command {
     Apply,
     Seen,
     Remove,
+    Attached,
 }
 
 #[derive(Deserialize)]
@@ -235,6 +237,9 @@ fn main() -> anyhow::Result<()> {
         &std::fs::read(&arguments.host)
             .with_context(|| format!("reading {}", arguments.host.display()))?,
     )?;
+    if matches!(arguments.command, Command::Attached) {
+        return attached();
+    }
     let mut network = Network::open(settings(&host)?)?;
     match arguments.command {
         Command::Tap { name, address } => {
@@ -249,6 +254,29 @@ fn main() -> anyhow::Result<()> {
             }
         }
         Command::Remove => network.remove()?,
+        Command::Attached => {}
+    }
+    Ok(())
+}
+
+fn attached() -> anyhow::Result<()> {
+    let mut devices = std::fs::read_dir("/sys/class/net")?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    devices.sort();
+    for device in devices {
+        let name = std::ffi::CString::new(device.clone())?;
+        for (side, kind) in [
+            ("ingress", TcAttachType::Ingress),
+            ("egress", TcAttachType::Egress),
+        ] {
+            let Ok((_, programs)) = SchedClassifier::query_tcx(name.as_c_str(), kind) else {
+                continue;
+            };
+            for program in programs {
+                println!("{device} {side}: {}", program.name_as_str().unwrap_or("?"));
+            }
+        }
     }
     Ok(())
 }

@@ -36,7 +36,7 @@ type)
     before=$(wc -c <"$place/console.log")
     echo "$* ; echo virtax-net-done-\$?" >"$place/console.in"
     for _ in $(seq 600); do tail -c +$((before + 1)) "$place/console.log" | grep -q "^virtax-net-done-" && break; sleep 0.1; done
-    tail -c +$((before + 1)) "$place/console.log" | tr -d '\r' | grep -v 'virtax-net-done-\|^~ # ' | sed "s/^/$name: /"
+    tail -c +$((before + 1)) "$place/console.log" | tr -d '\r' | { grep -v 'virtax-net-done-\|^~ # ' || true; } | sed "s/^/$name: /"
     tail -c +$((before + 1)) "$place/console.log" | tr -d '\r' | grep -o "^virtax-net-done-[0-9]*" | tail -1 | grep -q "^virtax-net-done-0$"
     ;;
 console)
