@@ -100,6 +100,29 @@ pub struct Real {
     granting: tokio::sync::Mutex<()>,
     granted: Mutex<BTreeSet<(PoolVolumeName, u64)>>,
     usage: Mutex<BTreeMap<String, Nodes>>,
+    overcommit: std::sync::OnceLock<virtax_cluster::Overcommit>,
+}
+
+/// What a worker tells the control nodes of itself: its usage, its size, how
+/// far its memory may be promised, and its build.
+fn usage_request(
+    node: &NodeName,
+    usage: &Usage,
+    overcommit: virtax_cluster::Overcommit,
+) -> cluster::UsageRequest {
+    cluster::UsageRequest {
+        from: node.0.clone(),
+        usage: Some(cluster::Usage {
+            load: usage.load,
+            cpu: usage.cpu,
+            memory: usage.memory,
+            cpus: usage.cpus,
+            memory_total: usage.memory_total,
+            memory_in_use: usage.memory_in_use,
+            overcommit: Some(overcommit.proto()),
+        }),
+        build: virtax_cluster::BUILD.to_owned(),
+    }
 }
 
 type Nodes = virtax_cluster::proto::nodes_client::NodesClient<
@@ -110,6 +133,16 @@ type Nodes = virtax_cluster::proto::nodes_client::NodesClient<
 >;
 
 impl Real {
+    /// How far this worker lets placement promise its memory, which it says
+    /// with every usage report; set once, from its own configuration.
+    pub fn overcommits(&self, overcommit: virtax_cluster::Overcommit) {
+        let _ = self.overcommit.set(overcommit);
+    }
+
+    fn overcommit(&self) -> virtax_cluster::Overcommit {
+        self.overcommit.get().copied().unwrap_or_default()
+    }
+
     pub async fn start(
         node: virtax_cluster::Node,
         common: Common,
@@ -141,6 +174,7 @@ impl Real {
             granting: tokio::sync::Mutex::new(()),
             granted: Mutex::new(BTreeSet::new()),
             usage: Mutex::new(BTreeMap::new()),
+            overcommit: std::sync::OnceLock::new(),
             proof: proof.clone(),
         });
         if let Some(mut agreed) = real.cluster.repository().subscribe() {
@@ -479,19 +513,7 @@ impl Cluster for Real {
     }
 
     async fn usage(&self, usage: Usage) {
-        let request = cluster::UsageRequest {
-            from: self.node.0.clone(),
-            usage: Some(cluster::Usage {
-                load: usage.load,
-                cpu: usage.cpu,
-                memory: usage.memory,
-                cpus: usage.cpus,
-                memory_total: usage.memory_total,
-                memory_in_use: usage.memory_in_use,
-                overcommit: None,
-            }),
-            build: virtax_cluster::BUILD.to_owned(),
-        };
+        let request = usage_request(&self.node, &usage, self.overcommit());
         let Some(control) = self
             .cluster
             .leader()
@@ -1600,6 +1622,59 @@ mod tests {
             why: "gone".into(),
         }));
         assert_eq!(after_refusal(&failed, Some(&refused)), None);
+    }
+
+    #[test]
+    fn a_worker_says_the_overcommit_ratio_its_own_configuration_gives_and_two_unless_given() {
+        let own = |line: &str| -> anyhow::Result<virtax_cluster::Overcommit> {
+            let configuration: virtax_cluster::Configuration = toml::from_str(&format!(
+                r#"
+                [common]
+                controls = [{{ name = "ctl-0", at = "127.0.0.1" }}]
+                kek = "a test kek"
+                node_key = "a test node key"
+
+                [own]
+                name = "worker-0"
+                at = "127.0.0.1"
+                {line}
+                "#
+            ))?;
+            Ok(configuration.own.overcommit)
+        };
+        let said = |overcommit| {
+            usage_request(
+                &NodeName::from("worker-0"),
+                &Usage {
+                    load: 0.0,
+                    cpu: 0.0,
+                    memory: 0.0,
+                    cpus: 8,
+                    memory_total: 32 << 30,
+                    memory_in_use: None,
+                },
+                overcommit,
+            )
+            .usage
+            .and_then(|usage| usage.overcommit)
+            .and_then(|overcommit| overcommit.most)
+        };
+        use cluster::overcommit::Most;
+        assert_eq!(
+            said(own("overcommit = 4.0").unwrap()),
+            Some(Most::Times(4.0))
+        );
+        assert_eq!(said(own("overcommit = 4").unwrap()), Some(Most::Times(4.0)));
+        assert_eq!(said(own("").unwrap()), Some(Most::Times(2.0)));
+        assert_eq!(
+            said(own("overcommit = \"disabled\"").unwrap()),
+            Some(Most::Disabled(true))
+        );
+        assert!(own("overcommit = 0.5").is_err(), "below 1 refuses to start");
+        assert!(
+            own("overcommit = \"off\"").is_err(),
+            "another word refuses to start"
+        );
     }
 
     #[tokio::test]
