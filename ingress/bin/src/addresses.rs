@@ -34,6 +34,14 @@ impl AddressBlock {
         }
     }
 
+    pub fn network(&self) -> IpAddr {
+        self.network
+    }
+
+    pub fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
     pub fn within(&self, other: &AddressBlock) -> bool {
         other.prefix <= self.prefix && other.contains(self.network)
     }

@@ -12,16 +12,24 @@ use virtax_machine::{MachineId, Phase};
 use crate::addresses::AddressBlock;
 use crate::state::{
     Certificate, CertificateId, Challenge, DnsName, DnsRecord, Gateway, GatewayId, Held, Host,
-    HostId, HostName, HostTarget, Learned, Machine, Mode, Range, RangeName, RangeUse, RecordKind,
-    SshKey, SshKeyId, View, Worker, Zone, ZoneId,
+    HostId, HostName, HostTarget, Learned, Machine, Mode, Net, PortTarget, Protocol, PublicPort,
+    Range, RangeName, RangeUse, RecordKind, SshKey, SshKeyId, View, Worker, Zone, ZoneId,
 };
+
+fn current(repository: &Repository, kek: Option<&SecretKey>) -> View {
+    let (at, _) = repository.agreed();
+    View {
+        at: at.0,
+        ..view(&repository.state(), kek)
+    }
+}
 
 pub fn learn(
     repository: Arc<Repository>,
     kek: Option<SecretKey>,
     stop: CancellationToken,
 ) -> Learned {
-    let (send, learned) = watch::channel(Arc::new(view(&repository.state(), kek.as_ref())));
+    let (send, learned) = watch::channel(Arc::new(current(&repository, kek.as_ref())));
     let Some(mut agreed) = repository.subscribe() else {
         return learned;
     };
@@ -35,10 +43,9 @@ pub fn learn(
                 },
             }
             while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) = agreed.try_recv() {}
-            let (at, _) = repository.agreed();
-            let view = view(&repository.state(), kek.as_ref());
+            let view = current(&repository, kek.as_ref());
             tracing::info!(
-                at = at.0,
+                at = view.at,
                 hosts = view.hosts.len(),
                 gateways = view.gateways.len(),
                 zones = view.zones.len(),
@@ -76,7 +83,47 @@ pub fn view(state: &proto::State, kek: Option<&SecretKey>) -> View {
                 answer: challenge.answer.clone(),
             })
             .collect(),
+        ports: state.ports.iter().filter_map(port).collect(),
+        ingresses: state.members.iter().filter_map(ingress).collect(),
+        at: 0,
     }
+}
+
+fn ingress(member: &proto::Member) -> Option<Worker> {
+    match member.node.as_ref()?.kind.as_ref()? {
+        learner::Kind::Ingress(ingress) => Some(Worker {
+            name: NodeName::from(ingress.name.clone()),
+            at: NodeAddress::from(ingress.at.clone()),
+        }),
+        learner::Kind::Worker(_) => None,
+    }
+}
+
+fn port(port: &proto::PublicPort) -> Option<PublicPort> {
+    let read = (|| {
+        Ok::<_, String>(PublicPort {
+            address: address(&port.address)?,
+            port: u16::try_from(port.port).map_err(|_| format!("not a port: {}", port.port))?,
+            protocol: match port.protocol() {
+                proto::Protocol::Tcp => Protocol::Tcp,
+                proto::Protocol::Udp => Protocol::Udp,
+            },
+            to: port
+                .to
+                .as_ref()
+                .map(|to| {
+                    Ok::<_, String>(PortTarget {
+                        machine: MachineId::from(to.machine.as_str()),
+                        net: to.net.clone(),
+                        port: u16::try_from(to.port)
+                            .map_err(|_| format!("not a port: {}", to.port))?,
+                    })
+                })
+                .transpose()?,
+            from: from(&port.from).map_err(|error| error.to_string())?,
+        })
+    })();
+    skipped("public port", &port.id, read)
 }
 
 fn skipped<T, E: std::fmt::Display>(what: &str, id: &str, read: Result<T, E>) -> Option<T> {
@@ -136,12 +183,16 @@ fn worker(member: &proto::Member) -> Option<Worker> {
 }
 
 fn machine(placed: &proto::Placed) -> Machine {
-    let first = placed.shape.as_ref().and_then(|shape| {
-        shape.devices.iter().find_map(|device| match &device.kind {
+    let nets: Vec<&virtax_machine::proto::NetDevice> = placed
+        .shape
+        .iter()
+        .flat_map(|shape| &shape.devices)
+        .filter_map(|device| match &device.kind {
             Some(device::Kind::Net(net)) => Some(net),
             _ => None,
         })
-    });
+        .collect();
+    let first = nets.first();
     Machine {
         id: MachineId::from(placed.id.as_str()),
         address: first
@@ -154,6 +205,17 @@ fn machine(placed: &proto::Placed) -> Machine {
             virtax_machine::proto::Phase::Paused => Phase::Paused,
             virtax_machine::proto::Phase::Hibernated => Phase::Hibernated,
         },
+        nets: nets
+            .iter()
+            .map(|net| Net {
+                name: net.name.clone(),
+                network: net.network.clone(),
+                address: net
+                    .address
+                    .as_deref()
+                    .and_then(|written| written.parse().ok()),
+            })
+            .collect(),
     }
 }
 
