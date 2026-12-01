@@ -230,6 +230,7 @@ fn a_machine_from_a_point_not_ready_yet_goes_on_the_worker_the_point_was_taken_o
             node: String::from("w2"),
             cpus: 64,
             memory_total: 1 << 40,
+            ..Default::default()
         })),
     ));
     assert!(!state.points[0].ready);
