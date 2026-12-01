@@ -51,6 +51,7 @@ pub struct Layer {
     readers: RwLock<()>,
     given_back: Mutex<BTreeSet<u32>>,
     last_read: std::sync::atomic::AtomicU64,
+    written: std::sync::atomic::AtomicU64,
 }
 
 fn now_ms() -> u64 {
@@ -175,6 +176,7 @@ impl Layer {
             readers: RwLock::new(()),
             given_back: Mutex::new(BTreeSet::new()),
             last_read: std::sync::atomic::AtomicU64::new(now_ms()),
+            written: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -347,7 +349,12 @@ impl Layer {
         if log.phase != Phase::Live {
             return Err(AppendError::Sealed);
         }
+        let before = log.end;
         self.append_locked(&mut log, writes)?;
+        self.written.fetch_add(
+            log.end.saturating_sub(before),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         drop(log);
         self.changed.notify_all();
         Ok(())
@@ -818,6 +825,7 @@ fn write_checkpoint(
 
 pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
     let segment = shared.segment;
+    let mut told_at = Instant::now();
     let mut wait = Duration::from_millis(50);
     loop {
         let range = {
@@ -865,12 +873,12 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     },
                     started,
                 );
-                res.map(|()| Some((from, to)))
+                res.map(|()| Some(to))
             }
             None => finish(shared, layer).map(|()| None),
         };
         match done {
-            Ok(Some((from_pushed, to))) => {
+            Ok(Some(to)) => {
                 wait = Duration::from_millis(50);
                 let marker = Pushed {
                     tag: layer.tag,
@@ -895,7 +903,24 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 layer.changed.notify_all();
                 checkpoint(shared, layer, to);
                 give_back(shared, layer);
-                clean(shared, layer, (to - from_pushed).max(CLEAN_FLOOR));
+                clean(
+                    shared,
+                    layer,
+                    layer.written.swap(0, std::sync::atomic::Ordering::Relaxed),
+                );
+                if told_at.elapsed() >= Duration::from_secs(60) {
+                    told_at = Instant::now();
+                    let stats = layer.stats();
+                    tracing::info!(
+                        layer = %layer.name,
+                        log_end = stats.end,
+                        segments_reached = stats.live.len(),
+                        bytes_reached = stats.live.values().sum::<u64>(),
+                        given_back = stats.given_back.len(),
+                        checkpoint = stats.checkpoint,
+                        "the layer's log"
+                    );
+                }
             }
             Ok(None) => return,
             Err(EngineError::Stopped) => return,
@@ -911,8 +936,15 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
     }
 }
 
-/// What a cleaning pass may copy at least, when the guest writes little.
-const CLEAN_FLOOR: u64 = 4 << 20;
+/// How large the log may grow next to what its map reaches, as a fraction:
+/// beyond it, mostly live segments are cleaned too, whatever it costs.
+const LOG_BOUND: (u64, u64) = (5, 4);
+/// The most a cleaning pass copies for each byte written, over the bound.
+const CLEAN_MOST: u64 = 8;
+/// What a pass may take as written over the bound, as a share of a segment,
+/// when the guest wrote less: a log left over its bound by a restart, or by
+/// writes that stopped, comes back within it.
+const CLEAN_FLOOR: u64 = 16;
 /// The most a cleaning pass reads at once.
 const CLEAN_READ: u64 = 4 << 20;
 
@@ -934,7 +966,7 @@ fn referenced(extents: &[Extent], segment: u64) -> BTreeSet<u32> {
 /// with the fewest live bytes, once it is less than half live, or less than
 /// nine tenths live while the segments holding live bytes come to more than
 /// a quarter over what the map reaches.
-fn victim(shared: &Shared, layer: &Layer) -> Option<u32> {
+fn victim(shared: &Shared, layer: &Layer) -> Option<Victim> {
     let log = layer.log();
     if log.phase != Phase::Live || log.dropped {
         return None;
@@ -949,7 +981,7 @@ fn victim(shared: &Shared, layer: &Layer) -> Option<u32> {
     let live = map.live();
     let reached: u64 = live.values().sum();
     let holding = live.len() as u64 * shared.segment;
-    let over = holding > reached + reached / 4 + 4 * shared.segment;
+    let over = holding > reached / LOG_BOUND.1 * LOG_BOUND.0 + 4 * shared.segment;
     let most = match over {
         true => shared.segment / 10 * 9,
         false => shared.segment / 2,
@@ -957,20 +989,53 @@ fn victim(shared: &Shared, layer: &Layer) -> Option<u32> {
     live.range(..pushed.min(tail))
         .min_by_key(|(_, bytes)| **bytes)
         .filter(|(_, bytes)| **bytes < most)
-        .map(|(ordinal, _)| *ordinal)
+        .map(|(ordinal, bytes)| Victim {
+            ordinal: *ordinal,
+            live: *bytes,
+            over,
+        })
+}
+
+struct Victim {
+    ordinal: u32,
+    live: u64,
+    over: bool,
+}
+
+/// What cleaning may copy for `written` bytes the guest appended since the
+/// last pass (never for its own copies, so that within its bound cleaning
+/// cannot feed itself): as much while the log is within its bound; over it,
+/// what freeing `victim` costs for each byte it frees, at most
+/// [`CLEAN_MOST`] times as much, and at least for [`CLEAN_FLOOR`].
+fn allowance(written: u64, segment: u64, victim: &Victim) -> u64 {
+    if !victim.over {
+        return written;
+    }
+    let freed = segment.saturating_sub(victim.live).max(1);
+    let cost = victim.live.div_ceil(freed).clamp(1, CLEAN_MOST);
+    written.max(segment / CLEAN_FLOOR) * cost
 }
 
 /// Copies what a read can still reach in mostly dead segments to the log's
-/// end, about as many bytes as `allowance`, so that the segments hold nothing
-/// a read needs and can be given back behind a checkpoint.
-fn clean(shared: &Arc<Shared>, layer: &Arc<Layer>, allowance: u64) {
-    let mut budget = allowance;
-    while budget > 0 && !shared.is_stopped() {
-        let Some(ordinal) = victim(shared, layer) else {
+/// end, for the `written` bytes the guest wrote since the last pass (see
+/// [`allowance`]), so that the segments hold nothing a read needs and can be
+/// given back behind a checkpoint.
+fn clean(shared: &Arc<Shared>, layer: &Arc<Layer>, written: u64) {
+    let mut budget = None;
+    loop {
+        if shared.is_stopped() {
+            return;
+        }
+        let Some(chosen) = victim(shared, layer) else {
             return;
         };
+        let left = budget.get_or_insert_with(|| allowance(written, shared.segment, &chosen));
+        if *left == 0 {
+            return;
+        }
+        let ordinal = chosen.ordinal;
         let started = Instant::now();
-        match clean_segment(shared, layer, ordinal, &mut budget) {
+        match clean_segment(shared, layer, ordinal, left) {
             Ok(moved) => {
                 tracing::debug!(layer = %layer.name, ordinal, moved, took = ?started.elapsed(), "a segment of the log is cleaned");
             }
@@ -1011,7 +1076,12 @@ fn clean_segment(
             let sectors = (run.sectors - done).min(CLEAN_READ / 512);
             let offset = data.len();
             data.resize(offset + (sectors * 512) as usize, 0);
-            layer.store.read(place + done * 512, &mut data[offset..])?;
+            {
+                let _reading = layer.reading();
+                layer
+                    .store
+                    .read_through(place + done * 512, &mut data[offset..])?;
+            }
             moving.push(Moving {
                 sector: run.sector + done,
                 sectors,
@@ -1198,6 +1268,48 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn over_its_bound_cleaning_copies_what_freeing_a_segment_costs_and_no_more_than_eight_times() {
+        let segment = 64 << 20;
+        let victim = |live: u64, over: bool| Victim {
+            ordinal: 0,
+            live,
+            over,
+        };
+        let written = 32 << 20;
+        assert_eq!(
+            allowance(written, segment, &victim(48 << 20, false)),
+            written
+        );
+        assert_eq!(
+            allowance(written, segment, &victim(32 << 20, true)),
+            written
+        );
+        assert_eq!(
+            allowance(written, segment, &victim(48 << 20, true)),
+            3 * written
+        );
+        assert_eq!(
+            allowance(written, segment, &victim(51 << 20, true)),
+            4 * written,
+            "a segment four fifths live costs four bytes copied for each byte freed"
+        );
+        assert_eq!(
+            allowance(written, segment, &victim(63 << 20, true)),
+            8 * written
+        );
+        assert_eq!(
+            allowance(0, segment, &victim(48 << 20, false)),
+            0,
+            "within its bound nothing is cleaned for a layer nothing is written to"
+        );
+        assert_eq!(
+            allowance(0, segment, &victim(48 << 20, true)),
+            3 * (4 << 20),
+            "over its bound a layer nothing is written to is still cleaned"
+        );
+    }
 
     fn extents(count: u64) -> Vec<Extent> {
         (0..count)
