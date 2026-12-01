@@ -1,0 +1,64 @@
+#!/bin/bash
+set -euo pipefail
+export PATH="$PATH:/usr/sbin:/sbin"
+
+root_url=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-minirootfs-3.24.4-x86_64.tar.gz
+root_sha256=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
+
+host=${1:-worker-1}
+kernel=${2:-/var/tmp/virtax-inside/linux/bzImage}
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../.." && pwd)
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-inside}
+work=/var/tmp/virtax-inside/try
+
+mkdir -p "$cache"
+if ! echo "$root_sha256  $cache/alpine.tar.gz" | sha256sum --check --status 2>/dev/null; then
+    curl -fsSL --retry 3 -o "$cache/alpine.tar.gz" "$root_url"
+    echo "$root_sha256  $cache/alpine.tar.gz" | sha256sum --check --quiet
+fi
+tree=$(mktemp -d)
+trap 'rm -rf "$tree"' EXIT
+tar -xzf "$cache/alpine.tar.gz" -C "$tree" 2>/dev/null || true
+rm -f "$cache/boot.ext4"
+mkfs.ext4 -q -F -L virtax-boot -d "$tree" "$cache/boot.ext4" 512M
+
+rm -rf "$cache/assets"
+library=$("$repository/guest/init/try/assets" "$cache/assets" | tail -1)
+first="$cache/assets/init/$library"
+test -f "$first"
+second="$tree/second.so"
+echo "a second build of init's library, made $(date -u +%FT%TZ)" >"$tree/stamp"
+objcopy --add-section .virtax.build="$tree/stamp" "$first" "$second"
+next=$(sha256sum "$second" | cut -d' ' -f1)
+cp "$second" "$cache/assets/init/$next"
+echo "virtax-try: init's library $library, and a second build of it $next"
+
+cd "$repository"
+cargo build --release --package virtax-vmm
+built=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/release
+test=$(cargo test --release --package virtax-vmm --test inside --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/inside-[^"]*"' | cut -d'"' -f4)
+
+ssh "$host" "test -f $kernel || { echo 'no guest kernel at $kernel on $host' >&2; exit 1; }; rm -rf $work && mkdir -p $work"
+tar -C "$cache" -czf - assets | ssh "$host" "tar -C $work -xzf -"
+scp -q "$built/virtax-vmm" "$test" "$cache/boot.ext4" "$host:$work/"
+ssh "$host" sudo bash -s -- "$(basename "$test")" <<REMOTE
+set -euo pipefail
+cleanup() {
+    rm -rf $work
+}
+trap cleanup EXIT
+cd $work
+VIRTAX_LOG=\${VIRTAX_LOG:-info} \
+VIRTAX_TRY_VMM=$work/virtax-vmm \
+VIRTAX_TRY_KERNEL=$kernel \
+VIRTAX_TRY_BOOT=$work/boot.ext4 \
+VIRTAX_TRY_ASSETS=$work/assets \
+VIRTAX_TRY_ASSETS_CACHE=$work/assets-cache \
+VIRTAX_TRY_LIBRARY=$library \
+VIRTAX_TRY_NEXT_LIBRARY=$next \
+VIRTAX_TRY_WORK=$work \
+VIRTAX_TRY_GUEST_LOG=${VIRTAX_TRY_GUEST_LOG:-} \
+    ./"\$1" --ignored --nocapture
+REMOTE
