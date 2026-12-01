@@ -142,6 +142,7 @@ impl Cluster for Answers {
             found.cpus = Some(8);
             found.memory_total = Some(32 << 30);
             found.memory_in_use = Some(10 << 30);
+            found.memory_reclaimable = Some(3 << 30);
             found.memory_given = Some(40 << 30);
             found.overcommit = Some(Overcommit {
                 most: Some(overcommit::Most::Times(1.5)),

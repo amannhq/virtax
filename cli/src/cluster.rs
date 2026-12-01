@@ -67,6 +67,7 @@ struct Row {
     cpus: Option<u32>,
     memory: Option<u64>,
     memory_in_use: Option<u64>,
+    memory_reclaimable: Option<u64>,
     memory_given: Option<u64>,
     overcommit: Option<String>,
 }
@@ -105,6 +106,7 @@ fn control_row(control: &model::Control) -> Row {
         cpus: None,
         memory: None,
         memory_in_use: None,
+        memory_reclaimable: None,
         memory_given: None,
         overcommit: None,
     }
@@ -131,6 +133,7 @@ fn member_row(member: &model::Member) -> Row {
         cpus: member.cpus.filter(|_| kind == Kind::Worker),
         memory: member.memory_total.filter(|_| kind == Kind::Worker),
         memory_in_use: member.memory_in_use.filter(|_| kind == Kind::Worker),
+        memory_reclaimable: member.memory_reclaimable.filter(|_| kind == Kind::Worker),
         memory_given: member.memory_given.filter(|_| kind == Kind::Worker),
         overcommit: overcommit(member).filter(|_| kind == Kind::Worker),
     }
@@ -202,6 +205,10 @@ fn node_item(node: &Row) -> View {
             ("Processors", node.cpus.map(|cpus| cpus.to_string()).into()),
             ("Memory", node.memory.map(shown::bytes).into()),
             ("Memory in use", node.memory_in_use.map(shown::bytes).into()),
+            (
+                "Memory reclaimable",
+                node.memory_reclaimable.map(shown::bytes).into(),
+            ),
             ("Memory given", node.memory_given.map(shown::bytes).into()),
             ("Overcommit", node.overcommit.clone().into()),
             ("Build", build(node)),
