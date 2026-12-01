@@ -48,6 +48,7 @@ impl<C: Cluster> Hooks for ClusterHooks<C> {
 }
 
 const ROOM: u64 = 1 << 30;
+const LEAST: u64 = 10 << 30;
 const MIB: u64 = 1 << 20;
 
 pub struct Images {
@@ -125,7 +126,7 @@ impl Maker for Images {
                         } => virtax_images::Source::Image {
                             image,
                             credentials,
-                            size: (needs + ROOM).next_multiple_of(MIB),
+                            size: (needs + ROOM).max(LEAST).next_multiple_of(MIB),
                         },
                         other => other,
                     };

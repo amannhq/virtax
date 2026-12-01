@@ -111,6 +111,7 @@ pub struct Worker<C, P> {
     making: Arc<Mutex<BTreeSet<VolumeName>>>,
     unmade: BTreeSet<VolumeName>,
     routed: Option<virtax_network::Routes>,
+    captured: BTreeSet<PointId>,
 }
 
 fn fresh(of: &str) -> String {
@@ -177,6 +178,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             making: Arc::default(),
             unmade: BTreeSet::new(),
             routed: None,
+            captured: BTreeSet::new(),
         })
     }
 
@@ -311,16 +313,20 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let captures: Vec<(PointId, Point)> = state
             .points
             .iter()
-            .filter(|(_, point)| {
+            .filter(|(id, point)| {
                 point.taken.is_none()
                     && point.kept == Kept::ForCallers
+                    && !self.captured.contains(*id)
                     && self.running.contains_key(&point.of)
             })
             .map(|(id, point)| (id.clone(), point.clone()))
             .collect();
         for (id, point) in captures {
             match self.capture(&id, &point).await {
-                Ok(_) => tracing::info!(point = %id, machine = %point.of, "captured"),
+                Ok(_) => {
+                    tracing::info!(point = %id, machine = %point.of, "captured");
+                    self.captured.insert(id);
+                }
                 Err(error) => tracing::error!(point = %id, "{error:#}"),
             }
         }
