@@ -60,6 +60,7 @@ clap = { version = "4", features = ["derive"] }
 clap_complete = { version = "4", features = ["unstable-dynamic"] }
 crc32c = "0.6"
 fjall = "3"
+getrandom = "0.4"
 hickory-proto = { version = "0.26", default-features = false, features = ["std"] }
 http = "1"
 http-body = "1"
@@ -83,6 +84,7 @@ prost = "0.14"
 prost-reflect = "0.16"
 prost-types = "0.14"
 rusqlite = { version = "0.37", features = ["bundled"] }
+prost-reflect = { version = "0.16", features = ["serde"] }
 protox = "0.10"
 pty-process = { version = "0.5", features = ["async"] }
 rcgen = "0.14"

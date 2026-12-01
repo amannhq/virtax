@@ -77,6 +77,10 @@ impl Services {
     pub fn leading(&self) -> Option<Control> {
         self.route.leading()
     }
+
+    pub fn route(&self) -> Route {
+        self.route.clone()
+    }
 }
 
 pub async fn reach(api: &ApiName, proof: Option<Proof>) -> Result<Services, Unreachable> {
