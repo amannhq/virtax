@@ -153,14 +153,17 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
     let gate = gate::Gate::new(api.clone());
     let api_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
         virtax_program::telemetry::grpc::GrpcTrust::AuthenticatedOnly,
+        virtax_control_api::METHODS,
         virtax_program::telemetry::grpc::control_trace_mode,
     );
     let nodes_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
         virtax_program::telemetry::grpc::GrpcTrust::Internal,
+        virtax_cluster::proto::METHODS,
         virtax_program::telemetry::grpc::nodes_trace_mode,
     );
     let replica_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
         virtax_program::telemetry::grpc::GrpcTrust::Excluded,
+        virtax_cluster::proto::METHODS,
         virtax_program::telemetry::grpc::metrics_only,
     );
     let stop = virtax_program::stop_on_signals()?;

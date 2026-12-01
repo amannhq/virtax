@@ -99,7 +99,11 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         stop.clone(),
     ));
 
-    let replica_layer = GrpcServerLayer::new(GrpcTrust::Excluded, metrics_only);
+    let replica_layer = GrpcServerLayer::new(
+        GrpcTrust::Excluded,
+        virtax_cluster::proto::METHODS,
+        metrics_only,
+    );
     virtax_program::serve_tcp(
         Server::builder().add_service(replica_layer.layer(cluster.replica())),
         SocketAddr::new(own.listen, ports::REPLICA),

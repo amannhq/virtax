@@ -24,6 +24,7 @@ use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
 use opentelemetry_sdk::trace::{SpanData, SpanExporter};
 use prost::Message;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
@@ -249,6 +250,19 @@ pub struct VmmForwarder {
     sender: mpsc::Sender<VmmBatch>,
     traces: bool,
     logs: bool,
+    closing: CancellationToken,
+}
+
+pub(crate) struct Forwarding {
+    closing: CancellationToken,
+    ended: std::sync::mpsc::Receiver<()>,
+}
+
+impl Forwarding {
+    pub(crate) fn close(self, within: Duration) {
+        self.closing.cancel();
+        let _ = self.ended.recv_timeout(within);
+    }
 }
 
 impl VmmForwarder {
@@ -256,7 +270,7 @@ impl VmmForwarder {
         settings: &ExportSettings,
         node: Option<&str>,
         gate: WarnGate,
-    ) -> Result<Self, opentelemetry_otlp::ExporterBuildError> {
+    ) -> Result<(Self, Forwarding), opentelemetry_otlp::ExporterBuildError> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let (sender, mut receiver) = mpsc::channel::<VmmBatch>(VMM_QUEUE_CAPACITY);
         let extra = stamp_attributes(node, &settings.resource);
@@ -274,18 +288,38 @@ impl VmmForwarder {
         };
         let traces = settings.traces;
         let logs = settings.logs;
+        let closing = CancellationToken::new();
+        let (done, ended) = std::sync::mpsc::channel();
+        let closed = closing.clone();
         tokio::spawn(async move {
-            while let Some(batch) = receiver.recv().await {
+            loop {
+                let batch = tokio::select! {
+                    batch = receiver.recv() => batch,
+                    () = closed.cancelled() => {
+                        receiver.close();
+                        receiver.recv().await
+                    }
+                };
+                let Some(batch) = batch else { break };
                 if let Err(error) = forward_one(&transport, &extra, batch).await {
                     gate.warn("vmm", error);
                 }
             }
+            let _ = done.send(());
         });
-        Ok(Self {
-            sender,
-            traces,
-            logs,
-        })
+        Ok((
+            Self {
+                sender,
+                traces,
+                logs,
+                closing: closing.clone(),
+            },
+            Forwarding { closing, ended },
+        ))
+    }
+
+    pub fn closing(&self) -> CancellationToken {
+        self.closing.clone()
     }
 
     pub fn traces(&self) -> bool {
@@ -337,17 +371,12 @@ fn proto_string_kv(key: &str, value: &str) -> ProtoKeyValue {
     }
 }
 
-fn apply_stamp(target: &mut Option<ProtoResource>, extra: &[ProtoKeyValue]) {
+pub(crate) fn apply_stamp(target: &mut Option<ProtoResource>, extra: &[ProtoKeyValue]) {
     let resource = target.get_or_insert_with(ProtoResource::default);
-    for kv in extra {
-        if !resource
-            .attributes
-            .iter()
-            .any(|existing| existing.key == kv.key)
-        {
-            resource.attributes.push(kv.clone());
-        }
-    }
+    resource
+        .attributes
+        .retain(|existing| extra.iter().all(|kv| kv.key != existing.key));
+    resource.attributes.extend_from_slice(extra);
 }
 
 async fn forward_one(

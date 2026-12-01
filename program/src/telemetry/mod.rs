@@ -1,334 +1,30 @@
-#[cfg(feature = "otel")]
+#[cfg(feature = "config")]
 pub mod config;
 #[cfg(feature = "otel")]
 pub mod export;
+#[cfg(feature = "otel-vmm")]
 pub mod grpc;
+#[cfg(feature = "otel-vmm")]
 pub mod http;
 pub mod metrics;
+#[cfg(feature = "otel-vmm")]
 pub mod propagate;
+#[cfg(feature = "otel-vmm")]
+mod setup;
+#[cfg(feature = "otel-vmm")]
 pub mod vmm;
 
-use std::io;
-#[cfg(feature = "otel")]
-use std::time::Duration;
-
-use opentelemetry::KeyValue;
-use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
-use opentelemetry_sdk::Resource;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
-
-#[cfg(feature = "otel")]
-use opentelemetry::global;
-#[cfg(feature = "otel")]
-use opentelemetry::trace::TracerProvider as _;
-#[cfg(feature = "otel")]
-use opentelemetry_sdk::logs::SdkLoggerProvider;
-#[cfg(feature = "otel")]
-use opentelemetry_sdk::logs::log_processor_with_async_runtime::BatchLogProcessor;
-#[cfg(feature = "otel")]
-use opentelemetry_sdk::metrics::SdkMeterProvider;
-#[cfg(feature = "otel")]
-use opentelemetry_sdk::metrics::periodic_reader_with_async_runtime::PeriodicReader;
-#[cfg(feature = "otel")]
-use opentelemetry_sdk::runtime::Tokio;
-#[cfg(feature = "otel")]
-use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
-#[cfg(feature = "otel")]
-use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
-
-#[cfg(feature = "otel")]
+#[cfg(feature = "config")]
 pub use config::{
     ConfigError, ExportSettings, Protocol, Resolved, SampleRatio, SamplerChoice, SecretValue,
     TelemetryConfig,
 };
 #[cfg(feature = "otel")]
 pub use export::VmmForwarder;
+#[cfg(feature = "otel-vmm")]
+pub use setup::*;
+#[cfg(feature = "otel-vmm")]
 pub use vmm::{BatchKind, VmmBatch, VmmSink, VmmTelemetry};
-
-#[cfg(feature = "otel")]
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
-
-const EXPORTER_SILENCE_DIRECTIVES: [&str; 8] = [
-    "opentelemetry=off",
-    "opentelemetry_sdk=off",
-    "opentelemetry_otlp=off",
-    "tonic=off",
-    "h2=off",
-    "hyper=off",
-    "hyper_util=off",
-    "reqwest=off",
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Service {
-    Control,
-    Worker,
-    Storage,
-    Vmm,
-    Ingress,
-    Console,
-}
-
-impl Service {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Control => "virtax-control",
-            Self::Worker => "virtax-worker",
-            Self::Storage => "virtax-storage",
-            Self::Vmm => "virtax-vmm",
-            Self::Ingress => "virtax-ingress",
-            Self::Console => "virtax-console",
-        }
-    }
-}
-
-fn generate_instance_id() -> String {
-    let mut bytes = [0u8; 16];
-    let _ = getrandom::fill(&mut bytes);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15],
-    )
-}
-
-fn virtax_log_filter() -> EnvFilter {
-    EnvFilter::try_from_env("VIRTAX_LOG").unwrap_or_else(|_| EnvFilter::new("info"))
-}
-
-fn otlp_log_filter() -> EnvFilter {
-    let mut filter = virtax_log_filter();
-    for directive in EXPORTER_SILENCE_DIRECTIVES {
-        if let Ok(parsed) = directive.parse() {
-            filter = filter.add_directive(parsed);
-        }
-    }
-    filter
-}
-
-fn trace_span_filter() -> EnvFilter {
-    let mut filter = EnvFilter::new("info");
-    for directive in EXPORTER_SILENCE_DIRECTIVES {
-        if let Ok(parsed) = directive.parse() {
-            filter = filter.add_directive(parsed);
-        }
-    }
-    filter
-}
-
-pub fn init_vmm() -> VmmTelemetry {
-    use opentelemetry::trace::TracerProvider as _;
-    use tracing_subscriber::Layer;
-
-    let resource = Resource::builder_empty()
-        .with_attributes([
-            KeyValue::new("service.name", Service::Vmm.as_str()),
-            KeyValue::new("service.version", crate::BUILD),
-            KeyValue::new("service.instance.id", generate_instance_id()),
-        ])
-        .build();
-    let (handle, tracer_provider, logger_provider) = VmmTelemetry::build(resource);
-    let tracer = tracer_provider.tracer(Service::Vmm.as_str());
-
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_writer(io::stderr)
-        .with_filter(virtax_log_filter());
-    let trace_layer = tracing_opentelemetry::layer()
-        .with_tracer(tracer)
-        .with_filter(trace_span_filter());
-    let log_layer =
-        OpenTelemetryTracingBridge::new(&logger_provider).with_filter(otlp_log_filter());
-
-    tracing_subscriber::registry()
-        .with(fmt_layer)
-        .with(trace_layer)
-        .with(log_layer)
-        .init();
-
-    handle
-}
-
-#[cfg(feature = "otel")]
-#[derive(Debug, thiserror::Error)]
-pub enum InitError {
-    #[error(transparent)]
-    Config(#[from] ConfigError),
-    #[error("cannot build telemetry exporter: {0}")]
-    Exporter(#[from] opentelemetry_otlp::ExporterBuildError),
-}
-
-#[cfg(feature = "otel")]
-pub struct Telemetry {
-    tracer_provider: Option<SdkTracerProvider>,
-    meter_provider: Option<SdkMeterProvider>,
-    logger_provider: Option<SdkLoggerProvider>,
-    vmm_forwarder: Option<VmmForwarder>,
-}
-
-#[cfg(feature = "otel")]
-impl Telemetry {
-    pub fn vmm_forwarder(&self) -> Option<VmmForwarder> {
-        self.vmm_forwarder.clone()
-    }
-
-    pub fn shutdown(self) {
-        if let Some(provider) = self.tracer_provider {
-            let _ = provider.force_flush();
-            let _ = provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT);
-        }
-        if let Some(provider) = self.meter_provider {
-            let _ = provider.force_flush();
-            let _ = provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT);
-        }
-        if let Some(provider) = self.logger_provider {
-            let _ = provider.force_flush();
-            let _ = provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT);
-        }
-    }
-}
-
-#[cfg(feature = "otel")]
-fn to_sdk_sampler(choice: SamplerChoice) -> Sampler {
-    match choice {
-        SamplerChoice::AlwaysOn => Sampler::AlwaysOn,
-        SamplerChoice::AlwaysOff => Sampler::AlwaysOff,
-        SamplerChoice::TraceIdRatio(ratio) => Sampler::TraceIdRatioBased(ratio),
-        SamplerChoice::ParentBasedAlwaysOn => Sampler::ParentBased(Box::new(Sampler::AlwaysOn)),
-        SamplerChoice::ParentBasedAlwaysOff => Sampler::ParentBased(Box::new(Sampler::AlwaysOff)),
-        SamplerChoice::ParentBasedTraceIdRatio(ratio) => {
-            Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(ratio)))
-        }
-    }
-}
-
-#[cfg(feature = "otel")]
-pub fn init(
-    service: Service,
-    node: Option<&str>,
-    config: Option<&TelemetryConfig>,
-) -> Result<Telemetry, InitError> {
-    use tracing_subscriber::Layer;
-
-    let resolved = config::resolve(config)?;
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_writer(io::stderr)
-        .with_filter(virtax_log_filter());
-
-    let Resolved::Enabled(settings) = resolved else {
-        tracing_subscriber::registry().with(fmt_layer).init();
-        return Ok(Telemetry {
-            tracer_provider: None,
-            meter_provider: None,
-            logger_provider: None,
-            vmm_forwarder: None,
-        });
-    };
-
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let mut attrs = vec![
-        KeyValue::new("service.name", service.as_str()),
-        KeyValue::new("service.version", crate::BUILD),
-        KeyValue::new("service.instance.id", generate_instance_id()),
-    ];
-    if let Some(node) = node {
-        attrs.push(KeyValue::new("virtax.node.name", node.to_owned()));
-    }
-    for (key, value) in &settings.resource {
-        attrs.push(KeyValue::new(key.clone(), value.clone()));
-    }
-    let resource = Resource::builder_empty().with_attributes(attrs).build();
-
-    let gate = export::WarnGate::default();
-
-    let tracer_provider = if settings.traces {
-        let exporter = export::build_span_exporter(&settings, gate.clone())?;
-        let sampler = propagate::VirtaxSampler::new(to_sdk_sampler(settings.sampler));
-        let provider = SdkTracerProvider::builder()
-            .with_resource(resource.clone())
-            .with_sampler(sampler)
-            .with_span_processor(BatchSpanProcessor::builder(exporter, Tokio).build())
-            .build();
-        global::set_tracer_provider(provider.clone());
-        Some(provider)
-    } else {
-        None
-    };
-
-    let meter_provider = if settings.metrics {
-        let exporter = export::build_metric_exporter(&settings, gate.clone())?;
-        let reader = PeriodicReader::builder(exporter, Tokio)
-            .with_interval(settings.metrics_interval)
-            .build();
-        let provider = SdkMeterProvider::builder()
-            .with_resource(resource.clone())
-            .with_reader(reader)
-            .build();
-        global::set_meter_provider(provider.clone());
-        Some(provider)
-    } else {
-        None
-    };
-
-    let logger_provider = if settings.logs {
-        let exporter = export::build_log_exporter(&settings, gate.clone())?;
-        let provider = SdkLoggerProvider::builder()
-            .with_resource(resource)
-            .with_log_processor(BatchLogProcessor::builder(exporter, Tokio).build())
-            .build();
-        Some(provider)
-    } else {
-        None
-    };
-
-    let vmm_forwarder = if service == Service::Worker && (settings.traces || settings.logs) {
-        Some(VmmForwarder::start(&settings, node, gate)?)
-    } else {
-        None
-    };
-
-    let trace_layer = tracer_provider.as_ref().map(|provider| {
-        let tracer = provider.tracer(service.as_str());
-        tracing_opentelemetry::layer()
-            .with_tracer(tracer)
-            .with_filter(trace_span_filter())
-    });
-
-    let log_layer = logger_provider
-        .as_ref()
-        .map(|provider| OpenTelemetryTracingBridge::new(provider).with_filter(otlp_log_filter()));
-
-    tracing_subscriber::registry()
-        .with(fmt_layer)
-        .with(trace_layer)
-        .with(log_layer)
-        .init();
-
-    Ok(Telemetry {
-        tracer_provider,
-        meter_provider,
-        logger_provider,
-        vmm_forwarder,
-    })
-}
 
 #[cfg(all(test, feature = "otel"))]
 mod tests {
@@ -475,6 +171,63 @@ mod tests {
     }
 
     #[test]
+    fn header_problems_never_show_the_value() {
+        let secret = "s3cret-t0ken";
+        for headers in [
+            format!("Bearer {secret}"),
+            format!("authorization=Bearer%2{secret}"),
+            format!("authorization=Bearer%ZZ{secret}"),
+            format!("authorization=%FF{secret}"),
+            format!("authorization=Bearer%0A{secret}"),
+            format!("=Bearer {secret}"),
+            format!("bad header=Bearer {secret}"),
+        ] {
+            let error = resolve_with(None, |k| match k {
+                "OTEL_EXPORTER_OTLP_ENDPOINT" => Some("http://collector:4317".to_owned()),
+                "OTEL_EXPORTER_OTLP_HEADERS" => Some(headers.clone()),
+                _ => None,
+            })
+            .expect_err(&headers);
+            assert!(
+                matches!(error, ConfigError::Header { .. }),
+                "{headers}: {error}"
+            );
+            assert!(!error.to_string().contains(secret), "{error}");
+            assert!(!format!("{error:?}").contains(secret), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_config_header_refuses_to_start_without_showing_the_value() {
+        let mut config = sample_config();
+        config.headers.insert(
+            "authorization".to_owned(),
+            SecretValue::new("Bearer s3cret\r\nx: y".to_owned()),
+        );
+        let error = resolve_with(Some(&config), |_| None).expect_err("bad value");
+        assert!(matches!(error, ConfigError::Header { .. }));
+        assert!(!error.to_string().contains("s3cret"));
+
+        let mut config = sample_config();
+        config
+            .headers
+            .insert("bad name".to_owned(), SecretValue::new("fine".to_owned()));
+        assert!(matches!(
+            resolve_with(Some(&config), |_| None),
+            Err(ConfigError::Header { .. })
+        ));
+    }
+
+    #[test]
+    fn unparsed_names_the_line_but_not_the_text() {
+        let text = "a = 1\nheaders = { authorization = \"Bearer s3cret\", x = 5 }\n";
+        let at = text.find("x =").expect("x");
+        let unparsed = super::config::Unparsed::new("invalid type", Some(at..at + 1), text);
+        assert_eq!(unparsed.to_string(), "invalid type at line 2");
+        assert!(!format!("{unparsed:?}").contains("s3cret"));
+    }
+
+    #[test]
     fn virtax_sampler_aligns_root_links_to_avoid_sample_squared() {
         let sampler = VirtaxSampler::new(Sampler::ParentBased(Box::new(Sampler::AlwaysOff)));
         let sampled_sc = SpanContext::new(
@@ -520,6 +273,30 @@ mod tests {
         assert!(!FailureClass::Conflict.server_span_is_error());
         assert!(!FailureClass::Exhausted.server_span_is_error());
         assert!(FailureClass::Unavailable.server_span_is_error());
+    }
+
+    #[test]
+    fn only_known_methods_keep_their_names() {
+        use super::grpc::{OTHER, Rpc};
+        const KNOWN: super::grpc::Methods = &[("virtax.cluster.Nodes", &["Propose", "Usage"])];
+        assert_eq!(
+            Rpc::recognise(KNOWN, "/virtax.cluster.Nodes/Propose"),
+            Rpc::Known {
+                service: "virtax.cluster.Nodes",
+                method: "Propose"
+            }
+        );
+        for minted in [
+            "/virtax.cluster.Nodes/Anything-123",
+            "/virtax.cluster.Other/Propose",
+            "/",
+            "",
+            "/virtax.cluster.Nodes/Propose/extra",
+        ] {
+            let rpc = Rpc::recognise(KNOWN, minted);
+            assert_eq!(rpc, Rpc::Unknown, "{minted}");
+            assert_eq!((rpc.service(), rpc.method()), (OTHER, OTHER));
+        }
     }
 
     #[test]

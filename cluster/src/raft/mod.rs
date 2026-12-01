@@ -1,6 +1,19 @@
 mod log;
 mod machine;
+#[cfg(feature = "telemetry")]
 pub mod metrics;
+#[cfg(not(feature = "telemetry"))]
+pub mod metrics {
+    use std::sync::Arc;
+
+    use crate::{Control, Repository};
+
+    pub struct MetricsGuard;
+
+    pub fn observe(_: &super::Raft, _: &[Control], _: Arc<Repository>) -> MetricsGuard {
+        MetricsGuard
+    }
+}
 mod network;
 
 use std::fmt;

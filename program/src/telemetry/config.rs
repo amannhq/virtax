@@ -14,9 +14,32 @@ pub const RESERVED_RESOURCE_KEYS: [&str; 4] = [
     "virtax.node.name",
 ];
 
-#[derive(Clone, PartialEq, Eq, Deserialize)]
-#[serde(transparent)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SecretValue(String);
+
+impl<'de> Deserialize<'de> for SecretValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Text;
+        impl serde::de::Visitor<'_> for Text {
+            type Value = SecretValue;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a header value as a string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<SecretValue, E> {
+                Ok(SecretValue(value.to_owned()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<SecretValue, E> {
+                Ok(SecretValue(value))
+            }
+        }
+        deserializer
+            .deserialize_string(Text)
+            .map_err(|_| serde::de::Error::custom("a header value must be a string"))
+    }
+}
 
 impl SecretValue {
     pub fn new(value: String) -> Self {
@@ -120,6 +143,59 @@ pub enum ConfigError {
     Sample(f64),
     #[error("invalid {variable}: {why}")]
     Env { variable: &'static str, why: String },
+    #[error("invalid {at}: {problem}")]
+    Header { at: HeadersFrom, problem: Unusable },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadersFrom {
+    Config,
+    Environment,
+}
+
+impl fmt::Display for HeadersFrom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Config => "telemetry headers",
+            Self::Environment => "OTEL_EXPORTER_OTLP_HEADERS",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Unusable {
+    #[error("an item is not a key=value pair")]
+    NotAPair,
+    #[error("an item has an empty key")]
+    EmptyKey,
+    #[error("the value of {0:?} has an incomplete or invalid percent escape")]
+    Escape(String),
+    #[error("the value of {0:?} is not UTF-8 once decoded")]
+    NotUtf8(String),
+    #[error("{0:?} is not a valid header name")]
+    Name(String),
+    #[error("the value of {0:?} is not a valid header value")]
+    Value(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message} at line {line}")]
+pub struct Unparsed {
+    message: String,
+    line: usize,
+}
+
+impl Unparsed {
+    pub fn new(message: &str, span: Option<std::ops::Range<usize>>, text: &str) -> Self {
+        let line = span.map_or(0, |span| {
+            text.get(..span.start)
+                .map_or(0, |before| before.matches('\n').count() + 1)
+        });
+        Self {
+            message: message.trim_end().to_owned(),
+            line,
+        }
+    }
 }
 
 pub fn resolve(config: Option<&TelemetryConfig>) -> Result<Resolved, ConfigError> {
@@ -137,10 +213,17 @@ pub fn resolve_with(
     let disabled = parse_disabled(env("OTEL_SDK_DISABLED").as_deref())?;
     let env_endpoint = env("OTEL_EXPORTER_OTLP_ENDPOINT");
     let env_protocol = parse_env_protocol(env("OTEL_EXPORTER_OTLP_PROTOCOL").as_deref())?;
-    let env_headers = parse_env_pairs(
-        "OTEL_EXPORTER_OTLP_HEADERS",
-        env("OTEL_EXPORTER_OTLP_HEADERS").as_deref(),
-    )?;
+    let env_headers = parse_pairs(env("OTEL_EXPORTER_OTLP_HEADERS").as_deref())
+        .and_then(|pairs| {
+            pairs
+                .iter()
+                .try_for_each(|(key, value)| validate_header(key, value))
+                .map(|()| pairs)
+        })
+        .map_err(|problem| ConfigError::Header {
+            at: HeadersFrom::Environment,
+            problem,
+        })?;
     let env_traces = parse_exporter_toggle(
         "OTEL_TRACES_EXPORTER",
         env("OTEL_TRACES_EXPORTER").as_deref(),
@@ -156,10 +239,13 @@ pub fn resolve_with(
         env("OTEL_TRACES_SAMPLER_ARG").as_deref(),
     )?;
     let env_interval = parse_env_interval(env("OTEL_METRIC_EXPORT_INTERVAL").as_deref())?;
-    let env_resource = parse_env_pairs(
-        "OTEL_RESOURCE_ATTRIBUTES",
-        env("OTEL_RESOURCE_ATTRIBUTES").as_deref(),
-    )?;
+    let env_resource =
+        parse_pairs(env("OTEL_RESOURCE_ATTRIBUTES").as_deref()).map_err(|problem| {
+            ConfigError::Env {
+                variable: "OTEL_RESOURCE_ATTRIBUTES",
+                why: problem.to_string(),
+            }
+        })?;
 
     let endpoint_str = match env_endpoint.as_deref() {
         Some(value) => Some(value),
@@ -244,6 +330,19 @@ pub fn validate_config(config: &TelemetryConfig) -> Result<(), ConfigError> {
     if let Some(sample) = config.sample {
         validate_ratio(sample.get())?;
     }
+    for (key, value) in &config.headers {
+        validate_header(key, value.expose()).map_err(|problem| ConfigError::Header {
+            at: HeadersFrom::Config,
+            problem,
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_header(key: &str, value: &str) -> Result<(), Unusable> {
+    let lowered = key.to_ascii_lowercase();
+    http::HeaderName::from_bytes(lowered.as_bytes()).map_err(|_| Unusable::Name(key.to_owned()))?;
+    http::HeaderValue::from_str(value).map_err(|_| Unusable::Value(key.to_owned()))?;
     Ok(())
 }
 
@@ -375,10 +474,7 @@ fn parse_env_interval(raw: Option<&str>) -> Result<Option<Duration>, ConfigError
     Ok(Some(Duration::from_millis(millis)))
 }
 
-fn parse_env_pairs(
-    variable: &'static str,
-    raw: Option<&str>,
-) -> Result<Vec<(String, String)>, ConfigError> {
+fn parse_pairs(raw: Option<&str>) -> Result<Vec<(String, String)>, Unusable> {
     let Some(raw) = raw else {
         return Ok(Vec::new());
     };
@@ -388,40 +484,36 @@ fn parse_env_pairs(
     }
     let mut pairs = Vec::new();
     for item in trimmed.split(',') {
-        let item = item.trim();
-        let Some((key, value)) = item.split_once('=') else {
-            return Err(ConfigError::Env {
-                variable,
-                why: format!("expected key=value pair, got {item:?}"),
-            });
-        };
+        let (key, value) = item.trim().split_once('=').ok_or(Unusable::NotAPair)?;
         let key = key.trim();
         if key.is_empty() {
-            return Err(ConfigError::Env {
-                variable,
-                why: "key cannot be empty".to_owned(),
-            });
+            return Err(Unusable::EmptyKey);
         }
-        let decoded =
-            percent_decode(value.trim()).map_err(|why| ConfigError::Env { variable, why })?;
+        let decoded = percent_decode(value.trim()).map_err(|bad| match bad {
+            Undecodable::Escape => Unusable::Escape(key.to_owned()),
+            Undecodable::NotUtf8 => Unusable::NotUtf8(key.to_owned()),
+        })?;
         pairs.push((key.to_owned(), decoded));
     }
     Ok(pairs)
 }
 
-fn percent_decode(input: &str) -> Result<String, String> {
+enum Undecodable {
+    Escape,
+    NotUtf8,
+}
+
+fn percent_decode(input: &str) -> Result<String, Undecodable> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err(format!("incomplete percent escape in {input:?}"));
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| format!("invalid percent escape in {input:?}"))?;
-            let byte = u8::from_str_radix(hex, 16)
-                .map_err(|_| format!("invalid hex escape %{hex} in {input:?}"))?;
+            let byte = bytes
+                .get(i + 1..i + 3)
+                .and_then(|hex| std::str::from_utf8(hex).ok())
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                .ok_or(Undecodable::Escape)?;
             out.push(byte);
             i += 3;
         } else {
@@ -429,7 +521,7 @@ fn percent_decode(input: &str) -> Result<String, String> {
             i += 1;
         }
     }
-    String::from_utf8(out).map_err(|_| "decoded value is not valid UTF-8".to_owned())
+    String::from_utf8(out).map_err(|_| Undecodable::NotUtf8)
 }
 
 pub fn http_signal_url(base: &Url, path: &str) -> String {

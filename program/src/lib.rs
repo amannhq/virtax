@@ -230,7 +230,7 @@ pub fn failure_detail<T: prost::Message + Default>(
         .and_then(|detail| T::decode(detail.value.as_slice()).ok())
 }
 
-#[cfg(feature = "otel-vmm")]
+#[cfg(any(feature = "config", feature = "otel-vmm"))]
 pub mod telemetry;
 
 #[cfg(feature = "testing")]

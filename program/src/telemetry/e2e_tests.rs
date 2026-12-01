@@ -47,14 +47,20 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::{EnvFilter, Layer as _};
 
 use crate::TraceContext;
+use crate::telemetry::Service;
 use crate::telemetry::config::{ExportSettings, Protocol, SamplerChoice, SecretValue};
 use crate::telemetry::export::{
     VmmForwarder, WarnGate, build_log_exporter, build_metric_exporter, build_span_exporter,
 };
-use crate::telemetry::grpc::{GrpcServerLayer, GrpcTrust, TrustedTrace, always_traced};
+use crate::telemetry::grpc::{GrpcServerLayer, GrpcTrust, Methods, TrustedTrace, always_traced};
 use crate::telemetry::propagate::{VirtaxSampler, extract_http, link_span};
+use crate::telemetry::setup::{generate_instance_id, trace_span_filter};
 use crate::telemetry::vmm::{VmmBatch, VmmTelemetry};
-use crate::telemetry::{Service, generate_instance_id, trace_span_filter};
+
+const TEST_METHODS: Methods = &[(
+    "virtax.test.Svc",
+    &["Exhausted", "Unavailable", "Streaming"],
+)];
 
 fn test_resource(
     service: Service,
@@ -601,10 +607,17 @@ async fn raft_linked_span_aligns_sampling_with_link_even_when_local_sample_is_ze
 async fn vmm_sink_and_forwarder_stamp_node_and_attach_machine_id_to_spans_and_logs() {
     let (addr, captured, stop) = start_grpc_collector().await;
     let settings = settings_for(format!("http://{addr}"), Protocol::Grpc);
-    let forwarder =
+    let (forwarder, forwarding) =
         VmmForwarder::start(&settings, Some("worker-9"), WarnGate::default()).expect("forwarder");
 
-    let resource = test_resource(Service::Vmm, None, &BTreeMap::new());
+    let resource = test_resource(
+        Service::Vmm,
+        Some("claimed-by-vmm"),
+        &BTreeMap::from([(
+            "deployment.environment.name".to_owned(),
+            "claimed-by-vmm".to_owned(),
+        )]),
+    );
     let (vmm_telemetry, tracer_provider, logger_provider) = VmmTelemetry::build(resource);
     let mut rx = vmm_telemetry.sink().subscribe(true, true);
     vmm_telemetry.set_machine(Some("mch_42".to_owned()));
@@ -657,14 +670,9 @@ async fn vmm_sink_and_forwarder_stamp_node_and_attach_machine_id_to_spans_and_lo
         });
     }
 
-    for _ in 0..50 {
-        let have_traces = !captured.traces.lock().expect("t").is_empty();
-        let have_logs = !captured.logs.lock().expect("l").is_empty();
-        if have_traces && have_logs {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    tokio::task::spawn_blocking(move || forwarding.close(Duration::from_secs(5)))
+        .await
+        .expect("closed");
 
     let traces = captured.traces.lock().expect("traces").clone();
     assert!(!traces.is_empty(), "expected forwarded vmm trace batch");
@@ -681,6 +689,13 @@ async fn vmm_sink_and_forwarder_stamp_node_and_attach_machine_id_to_spans_and_lo
     assert_eq!(
         find_proto_str(rattrs, "deployment.environment.name").as_deref(),
         Some("test")
+    );
+    assert_eq!(
+        rattrs
+            .iter()
+            .filter(|kv| kv.key == "virtax.node.name")
+            .count(),
+        1
     );
     let spans: Vec<_> = rspan.scope_spans.iter().flat_map(|ss| &ss.spans).collect();
     assert_eq!(spans.len(), 1, "unparented vmm span must be dropped");
@@ -735,20 +750,25 @@ async fn grpc_server_layer_enforces_trust_boundary_and_failure_span_status() {
 
     let inner = tower::service_fn(|req: http::Request<tonic::body::Body>| async move {
         let code = match req.uri().path() {
-            "/virtax.test.Svc/Exhausted" => "8",
-            "/virtax.test.Svc/Unavailable" => "14",
-            _ => "0",
+            "/virtax.test.Svc/Exhausted" => Some("8"),
+            "/virtax.test.Svc/Unavailable" => Some("14"),
+            "/virtax.test.Svc/Streaming" => None,
+            _ => Some("12"),
         };
-        let resp = http::Response::builder()
-            .status(200)
-            .header("grpc-status", code)
-            .header("grpc-message", "test%20failure")
-            .body(tonic::body::Body::empty())
-            .expect("response");
+        let resp = match code {
+            Some(code) => http::Response::builder()
+                .status(200)
+                .header("grpc-status", code)
+                .header("grpc-message", "test%20failure"),
+            None => http::Response::builder().status(200),
+        }
+        .body(tonic::body::Body::empty())
+        .expect("response");
         Ok::<_, std::convert::Infallible>(resp)
     });
 
-    let mut svc = GrpcServerLayer::new(GrpcTrust::AuthenticatedOnly, always_traced).layer(inner);
+    let mut svc = GrpcServerLayer::new(GrpcTrust::AuthenticatedOnly, TEST_METHODS, always_traced)
+        .layer(inner);
 
     let remote_trace_hex = "4bf92f3577b34da6a3ce929d0e0e4736";
     let traceparent = format!("00-{remote_trace_hex}-00f067aa0ba902b7-01");
@@ -772,6 +792,19 @@ async fn grpc_server_layer_enforces_trust_boundary_and_failure_span_status() {
         req2.extensions_mut().insert(TrustedTrace);
         let resp2 = svc.call(req2).await.expect("resp2");
         drop(resp2);
+
+        let mut minted = http::Request::builder()
+            .uri("/virtax.test.Svc/Minted-0123456789")
+            .body(tonic::body::Body::empty())
+            .expect("minted");
+        minted.extensions_mut().insert(TrustedTrace);
+        drop(svc.call(minted).await.expect("minted answer"));
+
+        let streaming = http::Request::builder()
+            .uri("/virtax.test.Svc/Streaming")
+            .body(tonic::body::Body::empty())
+            .expect("streaming");
+        drop(svc.call(streaming).await.expect("streaming answer"));
     };
 
     tracing::instrument::WithSubscriber::with_subscriber(run, subscriber).await;
@@ -789,7 +822,22 @@ async fn grpc_server_layer_enforces_trust_boundary_and_failure_span_status() {
         .flat_map(|ss| &ss.spans)
         .cloned()
         .collect();
-    assert_eq!(spans.len(), 2);
+    assert_eq!(spans.len(), 3, "an unknown method opens no span");
+    assert!(spans.iter().all(|s| !s.name.contains("Minted")));
+    let streaming = spans
+        .iter()
+        .find(|s| s.name == "virtax.test.Svc/Streaming")
+        .expect("streaming span");
+    assert_eq!(
+        streaming
+            .attributes
+            .iter()
+            .find(|kv| kv.key == "rpc.grpc.status_code")
+            .and_then(|kv| kv.value.as_ref())
+            .and_then(|v| v.value.as_ref()),
+        Some(&ProtoVal::IntValue(1)),
+        "a call dropped before it ended is cancelled"
+    );
 
     let exhausted = spans
         .iter()

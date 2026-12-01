@@ -26,6 +26,7 @@ pub type Orders = VmmClient<GrpcClientService<Channel>>;
 pub fn orders(socket: &Path) -> Orders {
     VmmClient::new(measured_channel(
         virtax_program::unix_channel(socket),
+        virtax_vmm::proto::METHODS,
         orders_trace_mode,
     ))
 }

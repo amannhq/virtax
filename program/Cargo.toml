@@ -33,6 +33,7 @@ url = { workspace = true, optional = true }
 
 [features]
 testing = ["dep:nix", "nix/signal"]
+config = ["dep:http", "dep:serde", "dep:url"]
 otel-vmm = [
     "dep:getrandom",
     "dep:http",
@@ -44,12 +45,11 @@ otel-vmm = [
     "dep:tracing-opentelemetry",
 ]
 otel = [
+    "config",
     "otel-vmm",
     "dep:opentelemetry-otlp",
     "dep:reqwest",
     "dep:rustls",
-    "dep:serde",
-    "dep:url",
 ]
 
 [lints]

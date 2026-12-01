@@ -37,6 +37,13 @@ impl Console {
             Proving::Tried(key) => Some(key.clone()),
         }
     }
+
+    fn authenticated(&self, headers: &HeaderMap) -> bool {
+        match &self.proving {
+            Proving::Sessions(_) => self.sessions.token(headers).is_some(),
+            Proving::Tried(_) => false,
+        }
+    }
 }
 
 pub fn console(api: Api, proving: Proving) -> Router {
@@ -69,39 +76,62 @@ pub fn console(api: Api, proving: Proving) -> Router {
         )
         .route("/live/follow", get(live::follow).fallback(page::page))
         .fallback(page::page)
-        .layer(axum::middleware::from_fn(outside::same_origin))
         .layer(axum::middleware::from_fn_with_state(
             console.clone(),
-            observe_http,
+            trace_http,
         ))
+        .layer(axum::middleware::from_fn(outside::same_origin))
+        .layer(axum::middleware::from_fn(measure_http))
         .with_state(console)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConsoleRoute {
     Question(&'static str),
     Live,
     Spa,
 }
 
-fn classify_console_route(method: &axum::http::Method, path: &str) -> ConsoleRoute {
-    match (method, path) {
-        (&axum::http::Method::POST, "/console/signIn") => ConsoleRoute::Question("/console/signIn"),
-        (&axum::http::Method::POST, "/console/signedIn") => {
-            ConsoleRoute::Question("/console/signedIn")
+impl ConsoleRoute {
+    fn of(method: &axum::http::Method, path: &str) -> Self {
+        match (method, path) {
+            (&axum::http::Method::POST, "/console/signIn") => Self::Question("/console/signIn"),
+            (&axum::http::Method::POST, "/console/signedIn") => Self::Question("/console/signedIn"),
+            (&axum::http::Method::POST, "/console/signOut") => Self::Question("/console/signOut"),
+            (&axum::http::Method::POST, "/console/ask") => Self::Question("/console/ask"),
+            (&axum::http::Method::POST, "/console/proving") => Self::Question("/console/proving"),
+            (&axum::http::Method::GET, "/live/follow") => Self::Live,
+            _ => Self::Spa,
         }
-        (&axum::http::Method::POST, "/console/signOut") => {
-            ConsoleRoute::Question("/console/signOut")
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Question(route) => route,
+            Self::Live => "/live/follow",
+            Self::Spa => "spa",
         }
-        (&axum::http::Method::POST, "/console/ask") => ConsoleRoute::Question("/console/ask"),
-        (&axum::http::Method::POST, "/console/proving") => {
-            ConsoleRoute::Question("/console/proving")
-        }
-        (&axum::http::Method::GET, "/live/follow") => ConsoleRoute::Live,
-        _ => ConsoleRoute::Spa,
     }
 }
 
-async fn observe_http(
+async fn measure_http(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let started = std::time::Instant::now();
+    let method = virtax_program::telemetry::http::method_name(request.method());
+    let route = ConsoleRoute::of(request.method(), request.uri().path());
+    let response = next.run(request).await;
+    virtax_program::telemetry::http::record_http_server_metrics(
+        method,
+        route.label(),
+        response.status().as_u16(),
+        started.elapsed().as_secs_f64(),
+    );
+    response
+}
+
+async fn trace_http(
     axum::extract::State(console): axum::extract::State<Console>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
@@ -109,53 +139,31 @@ async fn observe_http(
     use tracing::Instrument;
     use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-    let started = std::time::Instant::now();
-    let method = request.method().as_str().to_owned();
-    let route = classify_console_route(request.method(), request.uri().path());
-    let route_label = match route {
-        ConsoleRoute::Question(r) => r,
-        ConsoleRoute::Live => "/live/follow",
-        ConsoleRoute::Spa => "spa",
+    let ConsoleRoute::Question(matched) = ConsoleRoute::of(request.method(), request.uri().path())
+    else {
+        return next.run(request).await;
     };
-
-    let span = match route {
-        ConsoleRoute::Question(matched) => {
-            let name = format!("{method} {matched}");
-            let span = tracing::info_span!(
-                parent: None,
-                "http.server",
-                otel.name = %name,
-                otel.kind = "server",
-                http.request.method = %method,
-                http.route = matched,
-            );
-            if console.proof(request.headers()).is_some() {
-                let parent = virtax_program::telemetry::propagate::extract_http(request.headers());
-                let _ = span.set_parent(parent);
-            }
-            Some(span)
-        }
-        ConsoleRoute::Live | ConsoleRoute::Spa => None,
-    };
-
-    let response = match &span {
-        Some(span) => next.run(request).instrument(span.clone()).await,
-        None => next.run(request).await,
-    };
-
-    let status = response.status().as_u16();
+    let span = tracing::info_span!(
+        parent: None,
+        "http.server",
+        otel.name = format_args!("POST {matched}"),
+        otel.kind = "server",
+        http.request.method = "POST",
+        http.route = matched,
+    );
+    if console.authenticated(request.headers()) {
+        let parent = virtax_program::telemetry::propagate::extract_http(request.headers());
+        let _ = span.set_parent(parent);
+    }
+    let response = next.run(request).instrument(span.clone()).await;
     let reason = response
         .extensions()
         .get::<failure::FailureReason>()
         .map(|r| r.0.as_str());
-    virtax_program::telemetry::http::record_http_server_metrics(
-        &method,
-        route_label,
-        status,
-        started.elapsed().as_secs_f64(),
+    virtax_program::telemetry::http::finish_http_server_span(
+        &span,
+        response.status().as_u16(),
+        reason,
     );
-    if let Some(span) = &span {
-        virtax_program::telemetry::http::finish_http_server_span(span, status, reason);
-    }
     response
 }

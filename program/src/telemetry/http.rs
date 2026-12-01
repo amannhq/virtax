@@ -1,3 +1,6 @@
+use std::sync::LazyLock;
+
+use opentelemetry::metrics::{Counter, Histogram};
 use opentelemetry::trace::Status as OtelStatus;
 use opentelemetry::{KeyValue, global};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -5,11 +8,49 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use super::grpc::FailureClass;
 use super::metrics::rpc;
 
-pub fn record_http_server_metrics(method: &str, route: &str, status: u16, duration_secs: f64) {
+struct HttpInstruments {
+    duration: Histogram<f64>,
+    requests: Counter<u64>,
+}
+
+static SERVER: LazyLock<HttpInstruments> = LazyLock::new(|| {
     let meter = global::meter("virtax-program");
+    HttpInstruments {
+        duration: meter
+            .f64_histogram(rpc::HTTP_SERVER_DURATION)
+            .with_unit("s")
+            .build(),
+        requests: meter
+            .u64_counter(rpc::HTTP_SERVER_COUNT)
+            .with_unit("{request}")
+            .build(),
+    }
+});
+
+pub fn method_name(method: &http::Method) -> &'static str {
+    match *method {
+        http::Method::GET => "GET",
+        http::Method::HEAD => "HEAD",
+        http::Method::POST => "POST",
+        http::Method::PUT => "PUT",
+        http::Method::DELETE => "DELETE",
+        http::Method::CONNECT => "CONNECT",
+        http::Method::OPTIONS => "OPTIONS",
+        http::Method::TRACE => "TRACE",
+        http::Method::PATCH => "PATCH",
+        _ => super::grpc::OTHER,
+    }
+}
+
+pub fn record_http_server_metrics(
+    method: &'static str,
+    route: &'static str,
+    status: u16,
+    duration_secs: f64,
+) {
     let mut attrs = Vec::with_capacity(4);
-    attrs.push(KeyValue::new("http.request.method", method.to_owned()));
-    attrs.push(KeyValue::new("http.route", route.to_owned()));
+    attrs.push(KeyValue::new("http.request.method", method));
+    attrs.push(KeyValue::new("http.route", route));
     attrs.push(KeyValue::new(
         "http.response.status_code",
         i64::from(status),
@@ -17,16 +58,8 @@ pub fn record_http_server_metrics(method: &str, route: &str, status: u16, durati
     if let Some(class) = FailureClass::from_http_status(status) {
         attrs.push(KeyValue::new("virtax.failure.class", class.as_str()));
     }
-    meter
-        .f64_histogram(rpc::HTTP_SERVER_DURATION)
-        .with_unit("s")
-        .build()
-        .record(duration_secs, &attrs);
-    meter
-        .u64_counter(rpc::HTTP_SERVER_COUNT)
-        .with_unit("{request}")
-        .build()
-        .add(1, &attrs);
+    SERVER.duration.record(duration_secs, &attrs);
+    SERVER.requests.add(1, &attrs);
 }
 
 pub fn finish_http_server_span(span: &tracing::Span, status: u16, reason: Option<&str>) {

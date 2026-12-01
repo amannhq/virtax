@@ -22,7 +22,7 @@ pub enum ConfigError {
     Parse {
         path: PathBuf,
         #[source]
-        source: toml::de::Error,
+        source: virtax_program::telemetry::config::Unparsed,
     },
     #[error("an NGUID or host id is 32 hexadecimal digits, with or without dashes: {0:?}")]
     Identifier(String),
@@ -128,7 +128,13 @@ impl Config {
     }
 
     fn parse(text: &str) -> Result<Self, Parsed> {
-        let written: Written = toml::from_str(text).map_err(Parsed::Toml)?;
+        let written: Written = toml::from_str(text).map_err(|error| {
+            Parsed::Toml(virtax_program::telemetry::config::Unparsed::new(
+                error.message(),
+                error.span(),
+                text,
+            ))
+        })?;
         let target = written
             .target
             .map(|target| {
@@ -182,7 +188,7 @@ impl Config {
 }
 
 enum Parsed {
-    Toml(toml::de::Error),
+    Toml(virtax_program::telemetry::config::Unparsed),
     Config(ConfigError),
 }
 

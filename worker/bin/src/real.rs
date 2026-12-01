@@ -556,6 +556,7 @@ impl Cluster for Real {
             virtax_program::tcp_channel(&at.to_string(), virtax_cluster::ports::WORKERS).ok()?;
         let traced = virtax_program::telemetry::grpc::traced_channel(
             channel,
+            crate::proto::METHODS,
             virtax_program::telemetry::grpc::always_traced,
         );
         Some(

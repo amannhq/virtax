@@ -4,7 +4,6 @@ use std::sync::{Arc, Mutex};
 
 use prost::Message;
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
 use tonic::{Request, Response, Status};
 
 use crate::apply::Outcome;
@@ -96,8 +95,7 @@ pub struct Usage {
     pub put_away_room: Option<u64>,
 }
 
-type TracedChannel = virtax_program::telemetry::grpc::GrpcClientService<Channel>;
-type Up = NodesClient<InterceptedService<TracedChannel, Carry>>;
+type Up = NodesClient<InterceptedService<crate::traced::Up, Carry>>;
 
 pub struct Proposer {
     from: NodeName,
@@ -117,10 +115,7 @@ impl Proposer {
             .iter()
             .map(|control| {
                 virtax_program::tcp_channel(control.at.as_str(), ports::NODES).map(|channel| {
-                    let channel = virtax_program::telemetry::grpc::traced_channel(
-                        channel,
-                        virtax_program::telemetry::grpc::nodes_trace_mode,
-                    );
+                    let channel = crate::traced::up(channel);
                     (
                         id(&control.name),
                         NodesClient::with_interceptor(channel, proof.carry()),
@@ -147,7 +142,7 @@ impl Proposer {
         from: &str,
         change: Change,
     ) -> Result<(Position, Option<Outcome>), NotProposed> {
-        let trace = virtax_program::telemetry::propagate::current_trace_context();
+        let trace = crate::traced::current();
         self.propose_from_traced(from, change, trace).await
     }
 
@@ -517,7 +512,7 @@ impl nodes_server::Nodes for Nodes {
                         traceparent: t.traceparent,
                         tracestate: t.tracestate,
                     })
-                    .or_else(virtax_program::telemetry::propagate::current_trace_context);
+                    .or_else(crate::traced::current);
                 self.proposer
                     .propose_from_traced(&request.from, change, trace)
                     .await

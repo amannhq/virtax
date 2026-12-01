@@ -29,7 +29,7 @@ tokio-util.workspace = true
 tower.workspace = true
 url.workspace = true
 tracing.workspace = true
-virtax-cluster.workspace = true
+virtax-cluster = { workspace = true, features = ["telemetry"] }
 virtax-control-api.workspace = true
 virtax-init-proto.workspace = true
 virtax-machine.workspace = true

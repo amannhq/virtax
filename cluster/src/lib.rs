@@ -10,6 +10,7 @@ pub mod proposer;
 pub mod raft;
 pub mod replica;
 pub mod repository;
+mod traced;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -27,6 +28,8 @@ use crate::raft::Raft;
 
 pub mod proto {
     tonic::include_proto!("virtax.cluster");
+
+    pub const METHODS: &[(&str, &[&str])] = include!(concat!(env!("OUT_DIR"), "/methods.rs"));
 }
 
 pub mod ports {

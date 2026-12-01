@@ -157,11 +157,11 @@ where
             }
             None if open => {}
             None => {
-                let (service, method) =
-                    virtax_program::telemetry::grpc::split_grpc_path(request.uri().path());
                 virtax_program::telemetry::grpc::record_server_metrics(
-                    service,
-                    method,
+                    virtax_program::telemetry::grpc::Rpc::recognise(
+                        virtax_control_api::METHODS,
+                        request.uri().path(),
+                    ),
                     tonic::Code::PermissionDenied as i32,
                     0.0,
                 );

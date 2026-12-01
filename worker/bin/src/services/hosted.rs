@@ -135,6 +135,7 @@ pub async fn serve(answering: Answering, at: PathBuf, stop: CancellationToken) {
     use tower::Layer;
     let hosted_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
         virtax_program::telemetry::grpc::GrpcTrust::Excluded,
+        virtax_cluster::proto::METHODS,
         virtax_program::telemetry::grpc::metrics_only,
     );
     let served = virtax_program::serve_unix(

@@ -564,7 +564,7 @@ pub enum Unreadable {
     Parse {
         path: PathBuf,
         #[source]
-        source: toml::de::Error,
+        source: virtax_program::telemetry::config::Unparsed,
     },
     #[error("cannot use {}", path.display())]
     Unusable {
@@ -617,16 +617,66 @@ fn overlap(ours: &[AddressBlock], theirs: &[AddressBlock]) -> bool {
         .any(|ours| theirs.iter().any(|theirs| ours.overlaps(theirs)))
 }
 
+fn parse<T: serde::de::DeserializeOwned>(path: &Path, text: &str) -> Result<T, Unreadable> {
+    toml::from_str(text).map_err(|error| Unreadable::Parse {
+        path: path.to_owned(),
+        source: virtax_program::telemetry::config::Unparsed::new(
+            error.message(),
+            error.span(),
+            text,
+        ),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelemetryOnly {
+    pub node: NodeName,
+    pub telemetry: Option<virtax_program::telemetry::TelemetryConfig>,
+}
+
+#[derive(Deserialize)]
+struct TelemetryView {
+    common: TelemetryCommon,
+    own: TelemetryOwn,
+}
+
+#[derive(Deserialize)]
+struct TelemetryCommon {
+    telemetry: Option<virtax_program::telemetry::TelemetryConfig>,
+}
+
+#[derive(Deserialize)]
+struct TelemetryOwn {
+    name: NodeName,
+}
+
 impl Configuration {
+    pub fn telemetry_only(path: &Path) -> Result<TelemetryOnly, Unreadable> {
+        let text = std::fs::read_to_string(path).map_err(|source| Unreadable::Read {
+            path: path.to_owned(),
+            source,
+        })?;
+        let view: TelemetryView = parse(path, &text)?;
+        if let Some(telemetry) = &view.common.telemetry {
+            virtax_program::telemetry::config::validate_config(telemetry).map_err(|source| {
+                Unreadable::Telemetry {
+                    path: path.to_owned(),
+                    source,
+                }
+            })?;
+        }
+        Ok(TelemetryOnly {
+            node: view.own.name,
+            telemetry: view.common.telemetry,
+        })
+    }
+
     pub fn load(path: &Path) -> Result<Self, Unreadable> {
         let text = std::fs::read_to_string(path).map_err(|source| Unreadable::Read {
             path: path.to_owned(),
             source,
         })?;
-        let configuration: Self = toml::from_str(&text).map_err(|source| Unreadable::Parse {
-            path: path.to_owned(),
-            source,
-        })?;
+        let configuration: Self = parse(path, &text)?;
         if let Some(telemetry) = &configuration.common.telemetry {
             virtax_program::telemetry::config::validate_config(telemetry).map_err(|source| {
                 Unreadable::Telemetry {
@@ -705,6 +755,55 @@ mod overcommit_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn written(text: &str) -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), text).unwrap();
+        file
+    }
+
+    fn chain(error: &dyn std::error::Error) -> String {
+        let mut said = format!("{error} {error:?}");
+        let mut source = error.source();
+        while let Some(inner) = source {
+            said.push_str(&format!(" {inner} {inner:?}"));
+            source = inner.source();
+        }
+        said
+    }
+
+    #[test]
+    fn a_configuration_that_cannot_be_read_never_shows_a_header_value() {
+        const BASE: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\n";
+        const OWN: &str = "\n[own]\nname = \"ctl-0\"\nat = \"10.0.0.1\"\n";
+        for telemetry in [
+            "telemetry = { endpoint = \"http://c:4317\", headers = { authorization = \"Bearer s3cret\", x = 5 } }",
+            "telemetry = { endpoint = \"http://c:4317\", headers = { authorization = 7357s3cret } }",
+            "telemetry = { endpoint = \"http://c:4317\", headers = { authorization = \"Bearer s3cret\" }, nope = 1 }",
+            "telemetry = { endpoint = \"http://c:4317\", headers = { authorization = \"Bearer s3cret\" ",
+            "telemetry = { endpoint = \"http://c:4317\", headers = { authorization = \"Bearer s3cret\\nx\" } }",
+        ] {
+            let file = written(&format!("{BASE}{telemetry}\n{OWN}"));
+            let error = Configuration::load(file.path()).expect_err(telemetry);
+            assert!(!chain(&error).contains("s3cret"), "{}", chain(&error));
+            let error = Configuration::telemetry_only(file.path()).expect_err(telemetry);
+            assert!(!chain(&error).contains("s3cret"), "{}", chain(&error));
+        }
+    }
+
+    #[test]
+    fn telemetry_only_reads_past_the_rest_of_the_configuration() {
+        let file = written(
+            "[common]\nunknown = 1\ntelemetry = { endpoint = \"http://c:4317\" }\n\n[own]\nname = \"ctl-0\"\n",
+        );
+        assert!(Configuration::load(file.path()).is_err());
+        let only = Configuration::telemetry_only(file.path()).unwrap();
+        assert_eq!(only.node.as_str(), "ctl-0");
+        assert_eq!(
+            only.telemetry.map(|telemetry| telemetry.endpoint),
+            Some("http://c:4317".to_owned())
+        );
+    }
 
     #[test]
     fn reads_the_common_part_and_the_own_part() {

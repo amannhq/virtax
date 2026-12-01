@@ -72,6 +72,7 @@ impl Storage {
             let _entered = runtime.enter();
             StorageClient::new(traced_channel(
                 virtax_program::unix_channel(blocks),
+                virtax_storage::METHODS,
                 always_traced,
             ))
         };

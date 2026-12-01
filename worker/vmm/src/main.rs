@@ -37,7 +37,12 @@ async fn run(flags: Flags, sink: virtax_program::telemetry::VmmSink) -> anyhow::
     let storage = Storage::new(&flags.storage, tokio::runtime::Handle::current());
     let stop = virtax_program::stop_on_signals()?;
     let orders = Orders::with_telemetry(storage, flags.assets, stop.clone(), Some(sink));
-    let layer = GrpcServerLayer::new(GrpcTrust::Internal, orders_trace_mode).without_metrics();
+    let layer = GrpcServerLayer::new(
+        GrpcTrust::Internal,
+        virtax_vmm::proto::METHODS,
+        orders_trace_mode,
+    )
+    .without_metrics();
     let served = virtax_program::serve_unix(
         Server::builder().add_service(layer.layer(VmmServer::new(orders.clone()))),
         &flags.orders,

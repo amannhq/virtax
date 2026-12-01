@@ -34,6 +34,8 @@ use virtax_cluster::{Configuration, Learner, Node, Worker, ports};
 
 mod proto {
     tonic::include_proto!("virtax.worker");
+
+    pub const METHODS: &[(&str, &[&str])] = include!(concat!(env!("OUT_DIR"), "/methods.rs"));
 }
 
 use proto::workers_server::WorkersServer;
@@ -629,6 +631,7 @@ async fn serve<C: cluster::Cluster>(
     );
     let replica_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
         virtax_program::telemetry::grpc::GrpcTrust::Excluded,
+        virtax_cluster::proto::METHODS,
         virtax_program::telemetry::grpc::metrics_only,
     );
     let replica = tokio::spawn(virtax_program::serve_tcp(
@@ -704,10 +707,12 @@ async fn serve<C: cluster::Cluster>(
         async {
             let peers_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
                 virtax_program::telemetry::grpc::GrpcTrust::Internal,
+                proto::METHODS,
                 virtax_program::telemetry::grpc::always_traced,
             );
             let reach_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
                 virtax_program::telemetry::grpc::GrpcTrust::Internal,
+                proto::METHODS,
                 virtax_program::telemetry::grpc::metrics_only,
             );
             virtax_program::serve_tcp(

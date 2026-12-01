@@ -1,10 +1,12 @@
 use std::pin::Pin;
+use std::sync::LazyLock;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
 use http::{HeaderMap, Request, Response};
 use http_body::{Body, Frame};
 use opentelemetry::KeyValue;
+use opentelemetry::metrics::{Counter, Histogram};
 use opentelemetry::trace::Status as OtelStatus;
 use opentelemetry::{Context as OtelContext, global};
 use tower::{Layer, Service};
@@ -84,8 +86,10 @@ impl FailureClass {
     }
 }
 
+pub const CANCELLED: i32 = 1;
+
 fn server_status_is_error(code: i32) -> bool {
-    if code == 0 {
+    if code == 0 || code == CANCELLED {
         return false;
     }
     match FailureClass::from_grpc_code(code) {
@@ -116,6 +120,56 @@ pub fn classify_guest_method(method: &str) -> GuestCallKind {
 pub fn split_grpc_path(path: &str) -> (&str, &str) {
     let trimmed = path.trim_start_matches('/');
     trimmed.split_once('/').unwrap_or((trimmed, ""))
+}
+
+pub type Methods = &'static [(&'static str, &'static [&'static str])];
+
+pub const OTHER: &str = "_OTHER";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rpc {
+    Known {
+        service: &'static str,
+        method: &'static str,
+    },
+    Unknown,
+}
+
+impl Rpc {
+    pub fn recognise(methods: Methods, path: &str) -> Self {
+        let (service, method) = split_grpc_path(path);
+        methods
+            .iter()
+            .find(|(known, _)| *known == service)
+            .and_then(|(service, operations)| {
+                operations
+                    .iter()
+                    .find(|known| **known == method)
+                    .map(|method| Self::Known { service, method })
+            })
+            .unwrap_or(Self::Unknown)
+    }
+
+    pub const fn service(self) -> &'static str {
+        match self {
+            Self::Known { service, .. } => service,
+            Self::Unknown => OTHER,
+        }
+    }
+
+    pub const fn method(self) -> &'static str {
+        match self {
+            Self::Known { method, .. } => method,
+            Self::Unknown => OTHER,
+        }
+    }
+
+    fn mode(self, classify: fn(&str, &str) -> RpcTraceMode) -> RpcTraceMode {
+        match self {
+            Self::Known { service, method } => classify(service, method),
+            Self::Unknown => RpcTraceMode::MetricsOnly,
+        }
+    }
 }
 
 pub fn control_trace_mode(service: &str, method: &str) -> RpcTraceMode {
@@ -158,48 +212,61 @@ pub fn metrics_only(_service: &str, _method: &str) -> RpcTraceMode {
     RpcTraceMode::MetricsOnly
 }
 
-pub fn record_server_metrics(service: &str, method: &str, code: i32, duration_secs: f64) {
-    let meter = global::meter("virtax-program");
-    let mut attrs = Vec::with_capacity(5);
-    attrs.push(KeyValue::new("rpc.system", "grpc"));
-    attrs.push(KeyValue::new("rpc.service", service.to_owned()));
-    attrs.push(KeyValue::new("rpc.method", method.to_owned()));
-    attrs.push(KeyValue::new("rpc.grpc.status_code", i64::from(code)));
-    if let Some(class) = FailureClass::from_grpc_code(code) {
-        attrs.push(KeyValue::new("virtax.failure.class", class.as_str()));
-    }
-    meter
-        .f64_histogram(rpc::SERVER_DURATION)
-        .with_unit("s")
-        .build()
-        .record(duration_secs, &attrs);
-    meter
-        .u64_counter(rpc::SERVER_CALL_COUNT)
-        .with_unit("{call}")
-        .build()
-        .add(1, &attrs);
+struct RpcInstruments {
+    duration: Histogram<f64>,
+    calls: Counter<u64>,
 }
 
-pub fn record_client_metrics(service: &str, method: &str, code: i32, duration_secs: f64) {
+static SERVER: LazyLock<RpcInstruments> = LazyLock::new(|| {
     let meter = global::meter("virtax-program");
+    RpcInstruments {
+        duration: meter
+            .f64_histogram(rpc::SERVER_DURATION)
+            .with_unit("s")
+            .build(),
+        calls: meter
+            .u64_counter(rpc::SERVER_CALL_COUNT)
+            .with_unit("{call}")
+            .build(),
+    }
+});
+
+static CLIENT: LazyLock<RpcInstruments> = LazyLock::new(|| {
+    let meter = global::meter("virtax-program");
+    RpcInstruments {
+        duration: meter
+            .f64_histogram(rpc::CLIENT_DURATION)
+            .with_unit("s")
+            .build(),
+        calls: meter
+            .u64_counter(rpc::CLIENT_CALL_COUNT)
+            .with_unit("{call}")
+            .build(),
+    }
+});
+
+fn rpc_attributes(rpc: Rpc, code: i32) -> Vec<KeyValue> {
     let mut attrs = Vec::with_capacity(5);
     attrs.push(KeyValue::new("rpc.system", "grpc"));
-    attrs.push(KeyValue::new("rpc.service", service.to_owned()));
-    attrs.push(KeyValue::new("rpc.method", method.to_owned()));
+    attrs.push(KeyValue::new("rpc.service", rpc.service()));
+    attrs.push(KeyValue::new("rpc.method", rpc.method()));
     attrs.push(KeyValue::new("rpc.grpc.status_code", i64::from(code)));
     if let Some(class) = FailureClass::from_grpc_code(code) {
         attrs.push(KeyValue::new("virtax.failure.class", class.as_str()));
     }
-    meter
-        .f64_histogram(rpc::CLIENT_DURATION)
-        .with_unit("s")
-        .build()
-        .record(duration_secs, &attrs);
-    meter
-        .u64_counter(rpc::CLIENT_CALL_COUNT)
-        .with_unit("{call}")
-        .build()
-        .add(1, &attrs);
+    attrs
+}
+
+pub fn record_server_metrics(rpc: Rpc, code: i32, duration_secs: f64) {
+    let attrs = rpc_attributes(rpc, code);
+    SERVER.duration.record(duration_secs, &attrs);
+    SERVER.calls.add(1, &attrs);
+}
+
+pub fn record_client_metrics(rpc: Rpc, code: i32, duration_secs: f64) {
+    let attrs = rpc_attributes(rpc, code);
+    CLIENT.duration.record(duration_secs, &attrs);
+    CLIENT.calls.add(1, &attrs);
 }
 
 fn grpc_status_from_headers(headers: &HeaderMap) -> Option<(i32, Option<String>)> {
@@ -259,14 +326,20 @@ pub fn finish_grpc_span(span: &tracing::Span, code: i32, reason: Option<&str>, i
 #[derive(Clone, Copy)]
 pub struct GrpcServerLayer {
     trust: GrpcTrust,
+    methods: Methods,
     classify: fn(&str, &str) -> RpcTraceMode,
     record_metrics: bool,
 }
 
 impl GrpcServerLayer {
-    pub fn new(trust: GrpcTrust, classify: fn(&str, &str) -> RpcTraceMode) -> Self {
+    pub fn new(
+        trust: GrpcTrust,
+        methods: Methods,
+        classify: fn(&str, &str) -> RpcTraceMode,
+    ) -> Self {
         Self {
             trust,
+            methods,
             classify,
             record_metrics: true,
         }
@@ -320,8 +393,7 @@ impl<B: Default> Default for MeasuredBody<B> {
 }
 
 struct MeasureState {
-    service: String,
-    method: String,
+    rpc: Rpc,
     started: Instant,
     span: Option<tracing::Span>,
     header_status: Option<(i32, Option<String>)>,
@@ -335,9 +407,9 @@ impl MeasureState {
         let duration = self.started.elapsed().as_secs_f64();
         if self.record_metrics {
             if self.is_server {
-                record_server_metrics(&self.service, &self.method, code, duration);
+                record_server_metrics(self.rpc, code, duration);
             } else {
-                record_client_metrics(&self.service, &self.method, code, duration);
+                record_client_metrics(self.rpc, code, duration);
             }
         }
         if let Some(span) = &self.span {
@@ -349,7 +421,11 @@ impl MeasureState {
 impl<B> Drop for MeasuredBody<B> {
     fn drop(&mut self) {
         if let Some(state) = self.state.take() {
-            state.complete(None);
+            let cancelled = state
+                .header_status
+                .clone()
+                .unwrap_or((CANCELLED, Some("the call was cancelled".to_owned())));
+            state.complete(Some(cancelled));
         }
     }
 }
@@ -419,10 +495,8 @@ where
 
     fn call(&mut self, mut request: Request<ReqBody>) -> Self::Future {
         let started = Instant::now();
-        let (service, method) = split_grpc_path(request.uri().path());
-        let service = service.to_owned();
-        let method = method.to_owned();
-        let mode = (self.layer.classify)(&service, &method);
+        let rpc = Rpc::recognise(self.layer.methods, request.uri().path());
+        let mode = rpc.mode(self.layer.classify);
 
         let should_extract = match self.layer.trust {
             GrpcTrust::Internal => true,
@@ -436,15 +510,14 @@ where
 
         let span = match mode {
             RpcTraceMode::Traced => {
-                let name = format!("{service}/{method}");
                 let span = tracing::info_span!(
                     parent: None,
                     "grpc.server",
-                    otel.name = %name,
+                    otel.name = format_args!("{}/{}", rpc.service(), rpc.method()),
                     otel.kind = "server",
                     rpc.system = "grpc",
-                    rpc.service = %service,
-                    rpc.method = %method,
+                    rpc.service = rpc.service(),
+                    rpc.method = rpc.method(),
                 );
                 if let Some(parent_cx) = parent_cx {
                     let _ = span.set_parent(parent_cx);
@@ -474,8 +547,7 @@ where
             let measured = MeasuredBody {
                 inner: body,
                 state: Some(MeasureState {
-                    service,
-                    method,
+                    rpc,
                     started,
                     span,
                     header_status,
@@ -492,14 +564,16 @@ where
 
 #[derive(Clone, Copy)]
 pub struct GrpcClientLayer {
+    methods: Methods,
     classify: fn(&str, &str) -> RpcTraceMode,
     record_metrics: bool,
     inject: bool,
 }
 
 impl GrpcClientLayer {
-    pub fn new(classify: fn(&str, &str) -> RpcTraceMode) -> Self {
+    pub fn new(methods: Methods, classify: fn(&str, &str) -> RpcTraceMode) -> Self {
         Self {
+            methods,
             classify,
             record_metrics: false,
             inject: true,
@@ -552,23 +626,18 @@ where
 
     fn call(&mut self, mut request: Request<ReqBody>) -> Self::Future {
         let started = Instant::now();
-        let (service, method) = split_grpc_path(request.uri().path());
-        let service = service.to_owned();
-        let method = method.to_owned();
-        let mode = (self.layer.classify)(&service, &method);
+        let rpc = Rpc::recognise(self.layer.methods, request.uri().path());
+        let mode = rpc.mode(self.layer.classify);
 
         let span = match mode {
-            RpcTraceMode::Traced => {
-                let name = format!("{service}/{method}");
-                Some(tracing::info_span!(
-                    "grpc.client",
-                    otel.name = %name,
-                    otel.kind = "client",
-                    rpc.system = "grpc",
-                    rpc.service = %service,
-                    rpc.method = %method,
-                ))
-            }
+            RpcTraceMode::Traced => Some(tracing::info_span!(
+                "grpc.client",
+                otel.name = format_args!("{}/{}", rpc.service(), rpc.method()),
+                otel.kind = "client",
+                rpc.system = "grpc",
+                rpc.service = rpc.service(),
+                rpc.method = rpc.method(),
+            )),
             RpcTraceMode::MetricsOnly => None,
         };
 
@@ -595,8 +664,7 @@ where
                     let measured = MeasuredBody {
                         inner: body,
                         state: Some(MeasureState {
-                            service,
-                            method,
+                            rpc,
                             started,
                             span,
                             header_status,
@@ -609,7 +677,7 @@ where
                 Err(error) => {
                     let duration = started.elapsed().as_secs_f64();
                     if record_metrics {
-                        record_client_metrics(&service, &method, 14, duration);
+                        record_client_metrics(rpc, 14, duration);
                     }
                     if let Some(span) = &span {
                         let reason = error.to_string();
@@ -624,14 +692,18 @@ where
 
 pub fn traced_channel(
     channel: tonic::transport::Channel,
+    methods: Methods,
     classify: fn(&str, &str) -> RpcTraceMode,
 ) -> GrpcClientService<tonic::transport::Channel> {
-    GrpcClientLayer::new(classify).layer(channel)
+    GrpcClientLayer::new(methods, classify).layer(channel)
 }
 
 pub fn measured_channel(
     channel: tonic::transport::Channel,
+    methods: Methods,
     classify: fn(&str, &str) -> RpcTraceMode,
 ) -> GrpcClientService<tonic::transport::Channel> {
-    GrpcClientLayer::new(classify).with_metrics().layer(channel)
+    GrpcClientLayer::new(methods, classify)
+        .with_metrics()
+        .layer(channel)
 }

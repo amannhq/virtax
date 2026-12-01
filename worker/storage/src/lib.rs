@@ -22,6 +22,8 @@ pub use config::Config;
 
 tonic::include_proto!("virtax.storage");
 
+pub const METHODS: &[(&str, &[&str])] = include!(concat!(env!("OUT_DIR"), "/methods.rs"));
+
 pub const BLOCKS: &str = "/run/virtax/storage/blocks.sock";
 pub const LINK: &str = "/run/virtax/storage/link.sock";
 
@@ -164,8 +166,8 @@ pub async fn serve(
             link.stop();
         }
     });
-    let blocks_layer = GrpcServerLayer::new(GrpcTrust::Internal, always_traced);
-    let link_layer = GrpcServerLayer::new(GrpcTrust::Internal, metrics_only);
+    let blocks_layer = GrpcServerLayer::new(GrpcTrust::Internal, METHODS, always_traced);
+    let link_layer = GrpcServerLayer::new(GrpcTrust::Internal, METHODS, metrics_only);
     let served = tokio::try_join!(
         virtax_program::serve_unix(
             Server::builder().add_service(
