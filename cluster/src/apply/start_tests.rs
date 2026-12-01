@@ -82,7 +82,6 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
             })),
         }],
         on: String::from("w1"),
-        idle: None,
     }))
 }
 

@@ -427,6 +427,8 @@ impl Cluster for Real {
                 load: usage.load,
                 cpu: usage.cpu,
                 memory: usage.memory,
+                cpus: usage.cpus,
+                memory_total: usage.memory_total,
             }),
             build: virtax_cluster::BUILD.to_owned(),
         };
@@ -1535,6 +1537,8 @@ mod tests {
             load: 0.5,
             cpu: 0.25,
             memory: 0.75,
+            cpus: 8,
+            memory_total: 32 << 30,
         })
         .await;
         let sent = usages.lock().unwrap().get("worker-0").copied();
@@ -1543,7 +1547,9 @@ mod tests {
             Some(Usage {
                 load: 0.5,
                 cpu: 0.25,
-                memory: 0.75
+                memory: 0.75,
+                cpus: 8,
+                memory_total: 32 << 30,
             })
         );
         stop.cancel();

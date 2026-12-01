@@ -58,8 +58,17 @@ pub async fn drain(api: Api, stop: CancellationToken) {
         }
         let state = api.state();
         for (machine, from) in wanted_moves(&state) {
-            let to = match api.place(&state, None) {
-                Ok(to) => to,
+            match api
+                .propose::<Placed>(Change::MoveMachine(MoveMachine {
+                    machine: machine.clone(),
+                    to: String::new(),
+                }))
+                .await
+            {
+                Ok(placed) => {
+                    let to = placed.moving.unwrap_or_default();
+                    tracing::info!(machine, from, to, "moving a machine off a draining worker");
+                }
                 Err(status) => {
                     tracing::info!(
                         machine,
@@ -67,21 +76,6 @@ pub async fn drain(api: Api, stop: CancellationToken) {
                         why = status.message(),
                         "a draining worker's machine stays for now"
                     );
-                    continue;
-                }
-            };
-            match api
-                .propose::<Placed>(Change::MoveMachine(MoveMachine {
-                    machine: machine.clone(),
-                    to: to.clone(),
-                }))
-                .await
-            {
-                Ok(_) => {
-                    tracing::info!(machine, from, to, "moving a machine off a draining worker")
-                }
-                Err(status) => {
-                    tracing::warn!(machine, from, to, %status, "a draining worker's machine is not moved yet");
                 }
             }
         }

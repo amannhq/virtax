@@ -61,9 +61,13 @@ message Member {
   Membership membership = 2;
   optional Placement placement = 3;
   Health health = 4;
+  uint32 cpus = 5;
+  uint64 memory_total = 6;
 }
 
 message Change {
+  reserved 29;
+  reserved "idle_machine";
   oneof change {
     Reported reported = 1;
     JoinNode join = 2;
@@ -93,7 +97,6 @@ message Change {
     ResumeMachine resume_machine = 26;
     HibernateMachine hibernate_machine = 27;
     WakeMachine wake_machine = 28;
-    IdleMachine idle_machine = 29;
     CaptureMachine capture_machine = 30;
     MoveMachine move_machine = 31;
     ResizeMachine resize_machine = 32;
@@ -147,6 +150,7 @@ message Change {
     ApprovePairing approve_pairing = 102;
     TakePairing take_pairing = 103;
     SetNames set_names = 104;
+    Capacity capacity = 105;
     SetOwnNames set_own_names = 97;
     GivenCertificate given_certificate = 84;
     IssueCertificate issue_certificate = 85;
@@ -175,7 +179,8 @@ message Placed {
     int32 code = 4;
     string signal = 5;
   }
-  virtax.machine.Idle idle = 6;
+  reserved 6;
+  reserved "idle";
   optional string on = 7;
   virtax.machine.Phase phase = 8;
   virtax.machine.Phase wanted = 9;

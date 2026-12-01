@@ -88,6 +88,8 @@ pub struct Usage {
     pub load: f64,
     pub cpu: f64,
     pub memory: f64,
+    pub cpus: u32,
+    pub memory_total: u64,
 }
 
 type Up = NodesClient<InterceptedService<Channel, Carry>>;
@@ -337,13 +339,44 @@ impl nodes_server::Nodes for Nodes {
         let usage = request.usage.unwrap_or_default();
         if let Ok(mut known) = self.usage.lock() {
             known.insert(
-                request.from,
+                request.from.clone(),
                 Usage {
                     load: usage.load,
                     cpu: usage.cpu,
                     memory: usage.memory,
+                    cpus: usage.cpus,
+                    memory_total: usage.memory_total,
                 },
             );
+        }
+        let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
+        let told = (usage.cpus, usage.memory_total);
+        let recorded = self
+            .repository
+            .agreed()
+            .1
+            .members
+            .iter()
+            .find(|member| {
+                matches!(
+                    member.node.as_ref().and_then(|node| node.kind.as_ref()),
+                    Some(crate::proto::learner::Kind::Worker(worker)) if worker.name == request.from
+                )
+            })
+            .map(|member| (member.cpus, member.memory_total));
+        if leading && told != (0, 0) && recorded.is_some_and(|recorded| recorded != told) {
+            let change = Change {
+                change: Some(crate::proto::change::Change::Capacity(
+                    crate::proto::Capacity {
+                        node: request.from.clone(),
+                        cpus: usage.cpus,
+                        memory_total: usage.memory_total,
+                    },
+                )),
+            };
+            if let Err(error) = self.proposer.propose(change).await {
+                tracing::warn!(%error, node = request.from, "the worker's size is not recorded");
+            }
         }
         Ok(Response::new(UsageAnswer {}))
     }

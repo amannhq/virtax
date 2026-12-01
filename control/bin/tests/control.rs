@@ -311,7 +311,6 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
                 })),
             }],
             on: None,
-            idle: None,
         };
         let mut machines = MachineClient::with_interceptor(api.clone(), proof.clone());
         let placed = machines
