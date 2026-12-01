@@ -150,6 +150,15 @@ impl Backend for Vsock {
         Ok(positions)
     }
 
+    fn save_more(&self, device: &mut crate::proto::saved::Device) {
+        device.next_port = lock(&self.shared.connections).next_port();
+    }
+
+    fn restore_more(&mut self, device: &crate::proto::saved::Device) -> anyhow::Result<()> {
+        lock(&self.shared.connections).continue_from(device.next_port);
+        Ok(())
+    }
+
     fn reset(&mut self) {
         if let Err(error) = self.halt() {
             tracing::warn!(
@@ -171,7 +180,13 @@ impl Drop for Vsock {
 enum Announce {
     Nothing,
     TransportReset,
+    Awaiting {
+        since: std::time::Instant,
+        refilled: std::num::Wrapping<u16>,
+    },
 }
+
+const HANDLED_PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
 
 struct Device {
     memory: GuestMemoryMmap,
@@ -212,8 +227,12 @@ impl Device {
                     .map(|active| pollfd(&active.kick)),
             );
             let count = libc::nfds_t::try_from(polled.len()).unwrap_or(2);
+            let wait = match self.announce {
+                Announce::Nothing => -1,
+                Announce::TransportReset | Announce::Awaiting { .. } => 50,
+            };
             // SAFETY: polled is a valid array of count pollfd that outlives the call.
-            let ready = unsafe { libc::poll(polled.as_mut_ptr(), count, -1) };
+            let ready = unsafe { libc::poll(polled.as_mut_ptr(), count, wait) };
             if ready < 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
@@ -241,17 +260,46 @@ impl Device {
         {
             interrupt(memory, tx);
         }
-        if let Some(rx) = &mut self.rx
+        if self.announce == Announce::TransportReset
+            && let Some(event) = &mut self.event
+        {
+            let before = event
+                .queue
+                .avail_idx(memory, std::sync::atomic::Ordering::Acquire)?;
+            if announced(memory, &mut event.queue)? {
+                self.announce = Announce::Awaiting {
+                    since: std::time::Instant::now(),
+                    refilled: before,
+                };
+                event.interrupt.trigger();
+            }
+        }
+        if let Announce::Awaiting { since, refilled } = self.announce {
+            let now = match &self.event {
+                Some(event) => event
+                    .queue
+                    .avail_idx(memory, std::sync::atomic::Ordering::Acquire)?,
+                None => refilled + std::num::Wrapping(1),
+            };
+            if now != refilled {
+                tracing::debug!(took = ?since.elapsed(), "the machine has dropped its connections from before");
+                self.announce = Announce::Nothing;
+            } else if since.elapsed() < HANDLED_PATIENCE {
+                if let Some(event) = &self.event {
+                    event.interrupt.trigger();
+                }
+            } else {
+                tracing::warn!(
+                    "the machine did not say it dropped its connections from before; going on"
+                );
+                self.announce = Announce::Nothing;
+            }
+        }
+        if self.announce == Announce::Nothing
+            && let Some(rx) = &mut self.rx
             && received(memory, &mut rx.queue, &self.shared.connections)?
         {
             interrupt(memory, rx);
-        }
-        if self.announce == Announce::TransportReset
-            && let Some(event) = &mut self.event
-            && announced(memory, &mut event.queue)?
-        {
-            self.announce = Announce::Nothing;
-            interrupt(memory, event);
         }
         Ok(())
     }

@@ -81,6 +81,7 @@ message Device {
   uint32 slot = 6;
   bytes device_config = 7;
   Plugged plugged = 8;
+  uint32 next_port = 9;
 }
 
 message Plugged {
