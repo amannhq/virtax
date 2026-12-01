@@ -166,7 +166,16 @@ pub async fn exec(
         .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
     match joined {
         Ok(joined) => {
-            tokio::spawn(session(io, joined, first.typed, requests, timeout, send));
+            let keep = first.keep.unwrap_or(false);
+            tokio::spawn(session(
+                io,
+                joined,
+                first.typed,
+                requests,
+                timeout,
+                send,
+                keep,
+            ));
         }
         Err(error) => {
             let said = format!("cannot run {}: {error}\n", first.command.join(" ")).into_bytes();
@@ -253,6 +262,7 @@ async fn session(
     requests: Streaming<ExecRequest>,
     timeout: Option<Duration>,
     send: Answers,
+    keep: bool,
 ) {
     const GONE_GRACE: Duration = Duration::from_secs(3);
     let pid = joined.pid;
@@ -287,7 +297,7 @@ async fn session(
     let mut gone: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
     let ended = loop {
         tokio::select! {
-            () = send.closed(), if gone.is_none() => {
+            () = send.closed(), if gone.is_none() && !keep => {
                 tracing::info!(pid, "the caller of a command run inside went away; it is asked to end");
                 signal(pid, Signal::Term);
                 gone = Some(Box::pin(tokio::time::sleep(GONE_GRACE)));
@@ -300,7 +310,7 @@ async fn session(
                 0 => output_open = false,
                 read => {
                     let bytes = output_buffer.get(..read).unwrap_or_default().to_vec();
-                    if send.send(Ok(written(written::Written::Output(bytes)))).await.is_err() {
+                    if send.send(Ok(written(written::Written::Output(bytes)))).await.is_err() && !keep {
                         signal(pid, Signal::Kill);
                     }
                 }
@@ -309,7 +319,7 @@ async fn session(
                 0 => errors_open = false,
                 read => {
                     let bytes = errors_buffer.get(..read).unwrap_or_default().to_vec();
-                    if send.send(Ok(written(written::Written::Errors(bytes)))).await.is_err() {
+                    if send.send(Ok(written(written::Written::Errors(bytes)))).await.is_err() && !keep {
                         signal(pid, Signal::Kill);
                     }
                 }
