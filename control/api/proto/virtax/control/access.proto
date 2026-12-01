@@ -139,6 +139,10 @@ message NoProvider {}
 
 message NoSuchAttempt {}
 
+message NotAdmitted {
+  string email = 1;
+}
+
 message NoSuchPairing {}
 
 message NoSuchKey {
