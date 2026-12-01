@@ -138,6 +138,13 @@ pub struct Worker<C, P> {
     routed: Option<virtax_network::Routes>,
     captured: BTreeSet<PointId>,
     asked_local: Instant,
+    absent: Option<Absent>,
+}
+
+struct Absent {
+    seen: Instant,
+    position: u64,
+    layers: BTreeSet<LocalLayer>,
 }
 
 fn fresh(of: &str) -> String {
@@ -206,6 +213,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             routed: None,
             captured: BTreeSet::new(),
             asked_local: Instant::now(),
+            absent: None,
         })
     }
 
@@ -1426,7 +1434,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .flat_map(|region| region.under.iter().chain(std::iter::once(&region.own)))
             .chain(&self.saving)
             .collect();
-        let forgotten: Vec<LocalLayer> = local
+        let absent: BTreeSet<LocalLayer> = local
             .into_iter()
             .filter(|layer| match layer {
                 LocalLayer::Disk(name) => !state.has_disk_layer(name),
@@ -1437,9 +1445,30 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 }
             })
             .collect();
-        if !forgotten.is_empty() {
-            self.parts.link.order(Order::Forget(forgotten));
+        let position = self.parts.cluster.position();
+        let before = match self.absent.take() {
+            Some(before) if before.seen.elapsed() < LOCAL_EVERY => {
+                self.absent = Some(Absent {
+                    layers: before.layers.intersection(&absent).cloned().collect(),
+                    ..before
+                });
+                return;
+            }
+            before => before,
+        };
+        if let Some(before) = before
+            && position > before.position
+        {
+            let forgotten: Vec<LocalLayer> = before.layers.intersection(&absent).cloned().collect();
+            if !forgotten.is_empty() {
+                self.parts.link.order(Order::Forget(forgotten));
+            }
         }
+        self.absent = Some(Absent {
+            seen: Instant::now(),
+            position,
+            layers: absent,
+        });
     }
 
     async fn stock(&mut self) -> anyhow::Result<()> {

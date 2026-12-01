@@ -929,6 +929,10 @@ impl Cluster for Recorded {
         self.local.changes()
     }
 
+    fn position(&self) -> u64 {
+        self.local.position()
+    }
+
     fn register(&self, change: Change) {
         self.registered.lock().unwrap().push(change.clone());
         self.local.register(change);
@@ -1654,7 +1658,7 @@ fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
 }
 
 #[tokio::test]
-async fn the_layers_the_storage_server_keeps_and_the_cluster_does_not_are_ordered_forgotten() {
+async fn a_layer_absent_twice_while_the_cluster_moves_on_is_ordered_forgotten() {
     let directory = tempfile::tempdir().unwrap();
     let cluster = recorded(directory.path());
     cluster
@@ -1707,39 +1711,41 @@ async fn the_layers_the_storage_server_keeps_and_the_cluster_does_not_are_ordere
     let maker = Arc::new(CountingMaker::default());
     let mut worker = maker_worker(directory.path(), cluster.clone(), maker);
     worker.parts.link = Link::open(at, cluster.clone());
-    let heard = |worker: &Worker<Recorded, FakeProcesses>| {
-        worker.parts.link.heard.read(|heard| heard.local.is_some())
-    };
     let forgotten = || here.lock().unwrap().forgotten.clone();
+    async fn told_local(worker: &mut Worker<Recorded, FakeProcesses>, cluster: &Recorded) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !worker.parts.link.heard.read(|heard| heard.local.is_some()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the storage server tells what it keeps");
+        worker.forget_layers(&cluster.state());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    fn a_minute_on(worker: &mut Worker<Recorded, FakeProcesses>, cluster: &Recorded) {
+        let ago = Instant::now() - LOCAL_EVERY;
+        worker.asked_local = ago;
+        if let Some(absent) = worker.absent.as_mut() {
+            absent.seen = ago;
+        }
+        worker.forget_layers(&cluster.state());
+    }
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !heard(&worker) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the storage server tells what it keeps when the two start to talk");
-    worker.forget_layers(&cluster.state());
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while forgotten().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the worker orders the layers forgotten");
+    told_local(&mut worker, &cluster).await;
+    assert_eq!(forgotten(), vec![], "absent once, nothing is forgotten");
+
+    a_minute_on(&mut worker, &cluster);
+    told_local(&mut worker, &cluster).await;
+    assert_eq!(
+        forgotten(),
+        vec![],
+        "absent twice while the cluster stood still, nothing is forgotten"
+    );
+
+    cluster.local.change(|state| state.counter += 1).unwrap();
+    a_minute_on(&mut worker, &cluster);
+    told_local(&mut worker, &cluster).await;
     assert_eq!(forgotten(), vec![disk("b"), memory]);
-
-    worker.asked_local = Instant::now() - LOCAL_EVERY;
-    worker.forget_layers(&cluster.state());
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !heard(&worker) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the worker asks again what is kept, once a minute");
-    worker.forget_layers(&cluster.state());
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(forgotten().len(), 2);
     stop.cancel();
 }

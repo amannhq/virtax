@@ -255,6 +255,10 @@ impl Cluster for Real {
         self.changed.subscribe()
     }
 
+    fn position(&self) -> u64 {
+        self.cluster.repository().agreed().0.0
+    }
+
     fn register(&self, change: Change) {
         match reported::reporting(&change) {
             Reporting::Reported(reported) => self.propose(reported),
