@@ -1304,6 +1304,7 @@ fn free_address(
     state: &proto::State,
     block: &str,
     claimed: &HashSet<String>,
+    kept: &[String],
 ) -> Result<String, Refusal> {
     let unreadable = || malformed("an IPv4 block of addresses for machines");
     let (address, prefix) = block.split_once('/').ok_or_else(unreadable)?;
@@ -1322,7 +1323,11 @@ fn free_address(
         .collect();
     (0..size - 3)
         .map(|offset| std::net::Ipv4Addr::from(first + offset).to_string())
-        .find(|candidate| !taken.contains(candidate.as_str()) && !claimed.contains(candidate))
+        .find(|candidate| {
+            !taken.contains(candidate.as_str())
+                && !claimed.contains(candidate)
+                && !kept.contains(candidate)
+        })
         .ok_or_else(|| {
             proto::NoAddressFree {
                 block: String::from(block),
@@ -1335,11 +1340,13 @@ fn usable_address(
     state: &proto::State,
     address: &str,
     claimed: &mut HashSet<String>,
+    kept: &[String],
 ) -> Result<(), Refusal> {
     given(address, "the net's address")?;
-    let taken = state.machines.iter().any(|machine| {
-        nets(machine.shape.as_ref()).any(|net| net.address.as_deref() == Some(address))
-    });
+    let taken = kept.iter().any(|kept| kept == address)
+        || state.machines.iter().any(|machine| {
+            nets(machine.shape.as_ref()).any(|net| net.address.as_deref() == Some(address))
+        });
     if taken || !claimed.insert(String::from(address)) {
         return Err(model::AddressTaken {
             address: String::from(address),
@@ -1364,10 +1371,10 @@ fn placed_device(
         Some(proto::new_device::Kind::Net(net)) => {
             network_at(state, &net.network)?;
             let address = match net.address.as_str() {
-                "" => free_address(state, &net.pick_from, addresses)?,
+                "" => free_address(state, &net.pick_from, addresses, &net.kept)?,
                 given => String::from(given),
             };
-            usable_address(state, &address, addresses)?;
+            usable_address(state, &address, addresses, &net.kept)?;
             Ok(model::device::Kind::Net(model::NetDevice {
                 name: net.name,
                 network: net.network,
@@ -2737,6 +2744,7 @@ mod tests {
                     egress: None,
                     names: vec![String::from("db.backend.internal")],
                     pick_from: String::new(),
+                    kept: Vec::new(),
                 })),
             }],
             on: String::from("w1"),
