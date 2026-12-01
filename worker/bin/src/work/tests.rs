@@ -122,7 +122,9 @@ struct Held {
 type Begun = Arc<Mutex<Vec<init::BeginRequest>>>;
 
 #[derive(Clone, Default)]
-struct FakeVmm(Arc<Mutex<Held>>, Begun, Silent);
+struct FakeVmm(Arc<Mutex<Held>>, Begun, Silent, Stops);
+
+type Stops = Arc<Mutex<Vec<f64>>>;
 
 type Silent = Arc<std::sync::atomic::AtomicBool>;
 
@@ -236,6 +238,19 @@ impl Vmm for FakeVmm {
             .into_inner()
             .message()
             .await?
+            .ok_or_else(|| Status::invalid_argument("init is asked nothing"))?;
+        if said.method == "/virtax.init.Init/Stop" {
+            let stop = init::StopRequest::decode(said.said.unwrap_or_default().bytes.as_slice())
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            self.3.lock().unwrap().push(stop.grace);
+            let answer = init::StopAnswer { stopped: true };
+            return Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
+                vmm::Characters {
+                    bytes: answer.encode_to_vec(),
+                },
+            )]))));
+        }
+        let said = Some(said)
             .filter(|said| said.method == "/virtax.init.Init/Begin")
             .and_then(|said| said.said)
             .ok_or_else(|| Status::invalid_argument("init is asked nothing it knows"))?;
@@ -258,6 +273,7 @@ struct FakeProcesses {
     running: Arc<Mutex<BTreeMap<PathBuf, (CancellationToken, FakeVmm)>>>,
     begun: Begun,
     silent: Silent,
+    stops: Stops,
 }
 
 impl FakeProcesses {
@@ -284,7 +300,12 @@ impl Processes for FakeProcesses {
 
     fn spawn(&self, socket: &Path) -> anyhow::Result<()> {
         let stop = CancellationToken::new();
-        let vmm = FakeVmm(Arc::default(), self.begun.clone(), self.silent.clone());
+        let vmm = FakeVmm(
+            Arc::default(),
+            self.begun.clone(),
+            self.silent.clone(),
+            self.stops.clone(),
+        );
         self.running
             .lock()
             .unwrap()
@@ -1913,6 +1934,120 @@ async fn a_machine_moving_away_is_held_put_in_the_pool_handed_over_and_let_go_on
     })
     .await
     .expect("the worker lets the machine go once it runs on the other worker");
+
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let _ = serving.await;
+}
+
+#[tokio::test]
+async fn an_oci_machine_is_shut_down_through_init_before_its_vmm_is_stopped() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let serving = {
+        let (at, stop, storage) = (
+            link_at.clone(),
+            stop.clone(),
+            FakeStorage {
+                cluster: local.clone(),
+                kept: Arc::default(),
+                here: Arc::default(),
+            },
+        );
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        })
+    };
+    let processes = Arc::new(FakeProcesses::default());
+    want(
+        &local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: eth0("10.64.0.3"),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+        },
+    )
+    .await;
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.begin = Some(begin_of("m", &[]));
+            }
+        })
+        .unwrap();
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(link_at, local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let working = tokio::spawn(worker.work(stop.clone()));
+
+    want(&local, phase_of("m", Phase::Running)).await;
+    assert!(processes.stops.lock().unwrap().is_empty());
+    want(
+        &local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    want(&local, phase_of("m", Phase::Stopped)).await;
+    assert_eq!(
+        processes.stops.lock().unwrap().as_slice(),
+        [crate::inside::GRACE.as_secs_f64()],
+        "init is asked to shut the machine down, with the grace, before it is ended"
+    );
 
     stop.cancel();
     working.await.unwrap().unwrap();
