@@ -20,11 +20,11 @@ guest = []
 http-body.workspace = true
 libc.workspace = true
 libloading.workspace = true
-nix = { workspace = true, features = ["dir", "user"] }
+nix = { workspace = true, features = ["dir", "signal", "term", "process", "user"] }
 prost.workspace = true
 prost-types.workspace = true
 signal-hook.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "io-util"] }
 tokio-stream.workspace = true
 tonic.workspace = true
 tracing.workspace = true

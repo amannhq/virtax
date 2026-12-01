@@ -28,6 +28,8 @@ pub struct Command {
     pub output: i32,
     #[prost(int32, tag = "4")]
     pub errors: i32,
+    #[prost(int32, optional, tag = "5")]
+    pub ended: Option<i32>,
 }
 
 #[cfg(test)]
@@ -55,6 +57,7 @@ mod tests {
                 pidfd: 7,
                 output: 8,
                 errors: 9,
+                ended: Some(256),
             }),
             lines: vec![Line {
                 at: None,

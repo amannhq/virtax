@@ -1,12 +1,18 @@
 #[allow(dead_code)]
 mod abi;
 mod channel;
+mod children;
+mod disks;
+mod exec;
 pub mod files;
 mod handoff;
 mod library;
+mod log;
 mod machine;
 #[allow(dead_code)]
 mod mount;
+mod spawn;
+mod users;
 
 use std::ffi::c_uint;
 use std::panic::AssertUnwindSafe;
