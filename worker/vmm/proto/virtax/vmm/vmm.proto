@@ -30,8 +30,9 @@ message TelemetryRequest {
 
 message TelemetryBatch {
   enum Kind {
-    KIND_TRACES = 0;
-    KIND_LOGS = 1;
+    KIND_UNSPECIFIED = 0;
+    KIND_TRACES = 1;
+    KIND_LOGS = 2;
   }
   Kind kind = 1;
   bytes bytes = 2;

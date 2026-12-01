@@ -53,55 +53,7 @@ impl Reached {
     }
 }
 
-struct TracedChunks {
-    inner: Streaming<vmm::Characters>,
-    span: Option<tracing::Span>,
-}
-
-impl Stream for TracedChunks {
-    type Item = Result<Chunk, Status>;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        match std::pin::Pin::new(&mut self.inner).poll_next(cx) {
-            std::task::Poll::Ready(Some(Ok(characters))) => {
-                std::task::Poll::Ready(Some(Ok(Chunk {
-                    bytes: characters.bytes,
-                })))
-            }
-            std::task::Poll::Ready(Some(Err(status))) => {
-                if let Some(span) = self.span.take() {
-                    virtax_program::telemetry::grpc::finish_grpc_span(
-                        &span,
-                        status.code() as i32,
-                        Some(status.message()),
-                        true,
-                    );
-                }
-                std::task::Poll::Ready(Some(Err(status)))
-            }
-            std::task::Poll::Ready(None) => {
-                if let Some(span) = self.span.take() {
-                    virtax_program::telemetry::grpc::finish_grpc_span(&span, 0, None, true);
-                }
-                std::task::Poll::Ready(None)
-            }
-            std::task::Poll::Pending => std::task::Poll::Pending,
-        }
-    }
-}
-
-impl Drop for TracedChunks {
-    fn drop(&mut self) {
-        if let Some(span) = self.span.take() {
-            virtax_program::telemetry::grpc::finish_grpc_span(&span, 0, None, true);
-        }
-    }
-}
-
-fn chunks(answer: Streaming<vmm::Characters>) -> Chunks {
+fn chunks(answer: impl Stream<Item = Result<vmm::Characters, Status>> + Send + 'static) -> Chunks {
     Box::pin(answer.map(|characters| {
         characters.map(|characters| Chunk {
             bytes: characters.bytes,
@@ -217,10 +169,9 @@ impl Reach for Reached {
             }
         };
         match span {
-            Some(span) => Ok(Response::new(Box::pin(TracedChunks {
-                inner: answer,
-                span: Some(span),
-            }))),
+            Some(span) => Ok(Response::new(chunks(
+                virtax_program::telemetry::grpc::TracedStream::new(answer, span),
+            ))),
             None => Ok(Response::new(chunks(answer))),
         }
     }

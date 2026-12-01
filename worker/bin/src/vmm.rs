@@ -56,9 +56,13 @@ pub fn spawn_telemetry_pump(
                 loop {
                     match stream.message().await {
                         Ok(Some(batch)) => {
-                            let kind = match batch.kind() {
-                                virtax_vmm::telemetry_batch::Kind::Traces => BatchKind::Traces,
-                                virtax_vmm::telemetry_batch::Kind::Logs => BatchKind::Logs,
+                            let kind = match virtax_vmm::telemetry_batch::Kind::try_from(batch.kind)
+                            {
+                                Ok(virtax_vmm::telemetry_batch::Kind::Traces) => BatchKind::Traces,
+                                Ok(virtax_vmm::telemetry_batch::Kind::Logs) => BatchKind::Logs,
+                                Ok(virtax_vmm::telemetry_batch::Kind::Unspecified) | Err(_) => {
+                                    continue;
+                                }
                             };
                             forwarder.submit(VmmBatch {
                                 kind,

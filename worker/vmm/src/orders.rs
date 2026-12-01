@@ -783,7 +783,7 @@ impl vmm_server::Vmm for Orders {
                 bytes: batch.bytes,
             })
         });
-        Ok(Response::new(until_stopped(stream, &self.stopping)))
+        Ok(Response::new(Box::pin(stream)))
     }
 
     async fn gain(

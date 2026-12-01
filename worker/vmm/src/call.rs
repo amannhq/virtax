@@ -93,7 +93,7 @@ pub async fn call_with_parent(
     use tracing::Instrument;
     use tracing_opentelemetry::OpenTelemetrySpanExt;
     use virtax_program::telemetry::grpc::{
-        GuestCallKind, classify_guest_method, finish_grpc_span, split_grpc_path,
+        GuestCallKind, TracedStream, classify_guest_method, finish_grpc_span, split_grpc_path,
     };
 
     let mut said = Box::pin(said);
@@ -139,30 +139,35 @@ pub async fn call_with_parent(
             .streaming(tonic::Request::new(messages), path, Raw)
             .await?
             .into_parts();
-        let answers: Answers = Box::pin(answers.map(|answer| {
-            answer.map(|bytes| Characters {
-                bytes: bytes.to_vec(),
-            })
-        }));
-        Ok(Response::from_parts(
-            metadata,
-            answers,
-            tonic::Extensions::default(),
-        ))
+        Ok::<_, Status>((metadata, answers))
     };
-    let result: Result<Response<Answers>, Status> = match &span {
+    let called = match &span {
         Some(span) => run.instrument(span.clone()).await,
         None => run.await,
     };
-    if let Some(span) = &span {
-        match &result {
-            Ok(_) => finish_grpc_span(span, 0, None, true),
-            Err(status) => {
-                finish_grpc_span(span, status.code() as i32, Some(status.message()), true)
+    let (metadata, answers) = match called {
+        Ok(called) => called,
+        Err(status) => {
+            if let Some(span) = &span {
+                finish_grpc_span(span, status.code() as i32, Some(status.message()), true);
             }
+            return Err(status);
         }
-    }
-    result
+    };
+    let answers = answers.map(|answer| {
+        answer.map(|bytes| Characters {
+            bytes: bytes.to_vec(),
+        })
+    });
+    let answers: Answers = match span {
+        Some(span) => Box::pin(TracedStream::new(answers, span)),
+        None => Box::pin(answers),
+    };
+    Ok(Response::from_parts(
+        metadata,
+        answers,
+        tonic::Extensions::default(),
+    ))
 }
 
 #[cfg(test)]

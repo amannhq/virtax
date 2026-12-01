@@ -707,3 +707,50 @@ pub fn measured_channel(
         .with_metrics()
         .layer(channel)
 }
+
+pub struct TracedStream<S> {
+    inner: S,
+    span: Option<tracing::Span>,
+}
+
+impl<S> TracedStream<S> {
+    pub fn new(inner: S, span: tracing::Span) -> Self {
+        Self {
+            inner,
+            span: Some(span),
+        }
+    }
+}
+
+impl<S, T> tokio_stream::Stream for TracedStream<S>
+where
+    S: tokio_stream::Stream<Item = Result<T, tonic::Status>> + Unpin,
+{
+    type Item = Result<T, tonic::Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let polled = Pin::new(&mut self.inner).poll_next(cx);
+        match &polled {
+            Poll::Ready(Some(Err(status))) => {
+                if let Some(span) = self.span.take() {
+                    finish_grpc_span(&span, status.code() as i32, Some(status.message()), true);
+                }
+            }
+            Poll::Ready(None) => {
+                if let Some(span) = self.span.take() {
+                    finish_grpc_span(&span, 0, None, true);
+                }
+            }
+            Poll::Ready(Some(Ok(_))) | Poll::Pending => {}
+        }
+        polled
+    }
+}
+
+impl<S> Drop for TracedStream<S> {
+    fn drop(&mut self) {
+        if let Some(span) = self.span.take() {
+            finish_grpc_span(&span, CANCELLED, Some("the call was cancelled"), true);
+        }
+    }
+}

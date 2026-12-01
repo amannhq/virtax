@@ -620,7 +620,6 @@ async fn vmm_sink_and_forwarder_stamp_node_and_attach_machine_id_to_spans_and_lo
     );
     let (vmm_telemetry, tracer_provider, logger_provider) = VmmTelemetry::build(resource);
     let mut rx = vmm_telemetry.sink().subscribe(true, true);
-    vmm_telemetry.set_machine(Some("mch_42".to_owned()));
 
     let dispatch = tracing::Dispatch::new(
         tracing_subscriber::registry()
@@ -647,6 +646,14 @@ async fn vmm_sink_and_forwarder_stamp_node_and_attach_machine_id_to_spans_and_lo
         {
             let unparented = tracing::info_span!(parent: None, "vmm.dropped");
             let _e = unparented.enter();
+        }
+        {
+            let before =
+                tracing::info_span!(parent: None, "vmm.hold", otel.name = "virtax.vmm.Vmm/Hold");
+            let _ = before.set_parent(parent_cx.clone());
+            let _e = before.enter();
+            tracing::warn!("vmm holds no machine yet");
+            vmm_telemetry.set_machine(Some("mch_42".to_owned()));
         }
         {
             let parented =
@@ -697,11 +704,34 @@ async fn vmm_sink_and_forwarder_stamp_node_and_attach_machine_id_to_spans_and_lo
             .count(),
         1
     );
-    let spans: Vec<_> = rspan.scope_spans.iter().flat_map(|ss| &ss.spans).collect();
-    assert_eq!(spans.len(), 1, "unparented vmm span must be dropped");
+    let spans: Vec<_> = traces
+        .iter()
+        .flat_map(|(_, request)| &request.resource_spans)
+        .flat_map(|rs| &rs.scope_spans)
+        .flat_map(|ss| &ss.spans)
+        .collect();
+    assert_eq!(spans.len(), 2, "unparented vmm span must be dropped");
+    let named = |name: &str| {
+        spans
+            .iter()
+            .find(|span| span.name == name)
+            .unwrap_or_else(|| panic!("{name}"))
+    };
     assert_eq!(
-        find_proto_str(&spans[0].attributes, "virtax.machine.id").as_deref(),
+        find_proto_str(
+            &named("virtax.vmm.Vmm/Take").attributes,
+            "virtax.machine.id"
+        )
+        .as_deref(),
         Some("mch_42")
+    );
+    assert_eq!(
+        find_proto_str(
+            &named("virtax.vmm.Vmm/Hold").attributes,
+            "virtax.machine.id"
+        ),
+        None,
+        "a span started before take carries no machine"
     );
 
     let logs = captured.logs.lock().expect("logs").clone();
@@ -712,11 +742,17 @@ async fn vmm_sink_and_forwarder_stamp_node_and_attach_machine_id_to_spans_and_lo
         find_proto_str(lrattrs, "virtax.node.name").as_deref(),
         Some("worker-9")
     );
-    let record = &rlog.scope_logs[0].log_records[0];
-    assert_eq!(
-        find_proto_str(&record.attributes, "virtax.machine.id").as_deref(),
-        Some("mch_42")
-    );
+    let records: Vec<_> = logs
+        .iter()
+        .flat_map(|(_, request)| &request.resource_logs)
+        .flat_map(|rl| &rl.scope_logs)
+        .flat_map(|sl| &sl.log_records)
+        .collect();
+    let machines: Vec<_> = records
+        .iter()
+        .map(|record| find_proto_str(&record.attributes, "virtax.machine.id"))
+        .collect();
+    assert_eq!(machines, [None, Some("mch_42".to_owned())]);
 
     stop.cancel();
 }
