@@ -20,6 +20,7 @@ use crate::users;
 
 const DRAIN: Duration = Duration::from_millis(20);
 const END_OF_TEXT: u8 = 0x04;
+const CHUNK: usize = 128 * 1024;
 
 type Answers = mpsc::Sender<Result<Written, Status>>;
 
@@ -279,8 +280,8 @@ async fn session(
     };
     tokio::pin!(deadline);
     let (mut output_open, mut errors_open) = (true, errors.is_some());
-    let mut output_buffer = vec![0u8; 16 * 1024];
-    let mut errors_buffer = vec![0u8; 16 * 1024];
+    let mut output_buffer = vec![0u8; CHUNK];
+    let mut errors_buffer = vec![0u8; CHUNK];
     let mut status = [0u8; 4];
     let mut killed = false;
     let ended = loop {
@@ -321,7 +322,7 @@ async fn session(
         let Some(from) = from.filter(|_| open) else {
             continue;
         };
-        let mut buffer = vec![0u8; 16 * 1024];
+        let mut buffer = vec![0u8; CHUNK];
         while let Ok(read) = tokio::time::timeout(DRAIN, read_some(from, &mut buffer)).await {
             if read == 0 {
                 break;

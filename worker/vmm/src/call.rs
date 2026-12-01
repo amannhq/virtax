@@ -12,6 +12,7 @@ use crate::proto::{CallRequest, Characters};
 use crate::vm::virtio::vsock::Connector;
 
 pub const PORT: u32 = 7410;
+const FRAME: u32 = 256 * 1024;
 
 pub type Answers = Pin<Box<dyn Stream<Item = Result<Characters, Status>> + Send>>;
 
@@ -53,12 +54,12 @@ impl Decoder for Raw {
 }
 
 pub fn channel(connector: Connector) -> Channel {
-    Endpoint::from_static("http://machine").connect_with_connector_lazy(tower::service_fn(
-        move |_: Uri| {
+    Endpoint::from_static("http://machine")
+        .max_frame_size(FRAME)
+        .connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
             let connector = connector.clone();
             async move { connector.connect(PORT).await.map(TokioIo::new) }
-        },
-    ))
+        }))
 }
 
 fn method(named: &str) -> Result<PathAndQuery, Status> {

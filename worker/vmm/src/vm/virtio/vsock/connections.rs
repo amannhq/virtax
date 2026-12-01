@@ -345,7 +345,12 @@ impl Connections {
             .iter_mut()
             .find(|(_, connection)| connection.sending() && connection.credit() > 0)?;
         let length = room.min(connection.credit()).min(connection.outgoing.len());
-        let payload: Vec<u8> = connection.outgoing.drain(..length).collect();
+        let mut payload = Vec::with_capacity(length);
+        let (front, back) = connection.outgoing.as_slices();
+        let first = front.len().min(length);
+        payload.extend_from_slice(&front[..first]);
+        payload.extend_from_slice(&back[..length - first]);
+        connection.outgoing.drain(..length);
         connection.sent = connection
             .sent
             .wrapping_add(u32::try_from(length).unwrap_or(u32::MAX));

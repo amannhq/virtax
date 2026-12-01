@@ -12,7 +12,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use virtio_queue::desc::split::Descriptor;
 use virtio_queue::{Queue, QueueOwnedT, QueueT};
-use vm_memory::{Bytes, GuestMemory, GuestMemoryMmap};
+use vm_memory::{Address, Bytes, GuestMemory, GuestMemoryMmap};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use super::{Activated, Activation, Active, Backend, Position, Positions, VERSION_1};
@@ -305,52 +305,67 @@ impl Device {
     }
 }
 
-fn gather<M: GuestMemory>(memory: &M, descriptors: &[Descriptor], most: usize) -> Vec<u8> {
-    let mut bytes = Vec::new();
+fn gather<'a, M: GuestMemory>(
+    memory: &M,
+    descriptors: &[Descriptor],
+    into: &'a mut [u8],
+) -> &'a [u8] {
+    let mut got = 0;
     for descriptor in descriptors
         .iter()
         .filter(|descriptor| !descriptor.is_write_only())
     {
         let length = usize::try_from(descriptor.len())
             .unwrap_or(usize::MAX)
-            .min(most - bytes.len());
-        let at = bytes.len();
-        bytes.resize(at + length, 0);
+            .min(into.len() - got);
         if memory
-            .read_slice(&mut bytes[at..], descriptor.addr())
+            .read_slice(&mut into[got..got + length], descriptor.addr())
             .is_err()
         {
-            bytes.truncate(at);
             break;
         }
-        if bytes.len() == most {
+        got += length;
+        if got == into.len() {
             break;
         }
     }
-    bytes
+    &into[..got]
 }
 
-fn scatter<M: GuestMemory>(memory: &M, descriptors: &[Descriptor], bytes: &[u8]) -> usize {
-    let mut rest = bytes;
+fn scatter<M: GuestMemory>(memory: &M, descriptors: &[Descriptor], parts: &[&[u8]]) -> usize {
+    let mut parts = parts.iter().copied().filter(|part| !part.is_empty());
+    let mut rest = parts.next().unwrap_or_default();
+    let mut written = 0;
     for descriptor in descriptors
         .iter()
         .filter(|descriptor| descriptor.is_write_only())
     {
+        let mut at = descriptor.addr();
+        let mut room = usize::try_from(descriptor.len()).unwrap_or(usize::MAX);
+        while room > 0 && !rest.is_empty() {
+            let length = room.min(rest.len());
+            if memory.write_slice(&rest[..length], at).is_err() {
+                return written;
+            }
+            written += length;
+            room -= length;
+            rest = &rest[length..];
+            let Some(next) = u64::try_from(length)
+                .ok()
+                .and_then(|length| at.checked_add(length))
+            else {
+                return written;
+            };
+            at = next;
+            if rest.is_empty() {
+                rest = parts.next().unwrap_or_default();
+            }
+        }
         if rest.is_empty() {
             break;
         }
-        let length = usize::try_from(descriptor.len())
-            .unwrap_or(usize::MAX)
-            .min(rest.len());
-        if memory
-            .write_slice(&rest[..length], descriptor.addr())
-            .is_err()
-        {
-            break;
-        }
-        rest = &rest[length..];
     }
-    bytes.len() - rest.len()
+    written
 }
 
 fn room(descriptors: &[Descriptor]) -> usize {
@@ -367,11 +382,15 @@ fn transmitted<M: GuestMemory>(
     connections: &Mutex<Connections>,
 ) -> Result<bool, virtio_queue::Error> {
     let mut used = false;
+    let mut buffer = Vec::new();
     while let Some(chain) = queue.pop_descriptor_chain(memory) {
         let head = chain.head_index();
         let descriptors: Vec<_> = chain.collect();
-        let bytes = gather(memory, &descriptors, HEADER + MOST_PAYLOAD);
-        match Header::parse(&bytes) {
+        if buffer.is_empty() {
+            buffer = vec![0; HEADER + MOST_PAYLOAD];
+        }
+        let bytes = gather(memory, &descriptors, &mut buffer);
+        match Header::parse(bytes) {
             Some(header) => {
                 let length = usize::try_from(header.len).unwrap_or(usize::MAX);
                 let payload = &bytes[HEADER..];
@@ -406,10 +425,7 @@ fn received<M: GuestMemory>(
             queue.go_to_previous_position();
             break;
         };
-        let mut bytes = Vec::with_capacity(HEADER + payload.len());
-        bytes.extend_from_slice(&header.bytes());
-        bytes.extend_from_slice(&payload);
-        let written = scatter(memory, &descriptors, &bytes);
+        let written = scatter(memory, &descriptors, &[&header.bytes(), &payload]);
         queue.add_used(memory, head, u32::try_from(written).unwrap_or(u32::MAX))?;
         used = true;
     }
@@ -422,7 +438,7 @@ fn announced<M: GuestMemory>(memory: &M, queue: &mut Queue) -> Result<bool, virt
     };
     let head = chain.head_index();
     let descriptors: Vec<_> = chain.collect();
-    let written = scatter(memory, &descriptors, &TRANSPORT_RESET.to_le_bytes());
+    let written = scatter(memory, &descriptors, &[&TRANSPORT_RESET.to_le_bytes()]);
     queue.add_used(memory, head, u32::try_from(written).unwrap_or(0))?;
     Ok(true)
 }
