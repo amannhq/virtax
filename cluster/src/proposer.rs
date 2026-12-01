@@ -372,6 +372,7 @@ pub(crate) fn capacity_told(
         put_away_room: room,
         pool: if pool { usage.pool.clone() } else { Vec::new() },
         segment: if pool { usage.segment } else { 0 },
+        volumes: Vec::new(),
     })
 }
 

@@ -686,7 +686,19 @@ message Capacity {
   optional uint64 put_away_room = 8;
   repeated PoolStretch pool = 9;
   uint64 segment = 10;
+  repeated PoolSeen volumes = 11;
 }
+
+message PoolSeen {
+  string pool = 1;
+  uint64 size = 2;
+}
+
+message RoomHanded {
+  PoolStretch piece = 1;
+}
+
+message PoolFull {}
 
 message PoolStretch {
   string pool = 1;

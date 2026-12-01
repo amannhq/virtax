@@ -264,6 +264,7 @@ message State {
   reserved 33;
   repeated KeptCredential credentials = 34;
   map<string, WorkerPool> pools = 35;
+  map<string, uint64> pool_sizes = 36;
 }
 
 message Listener {
@@ -372,6 +373,13 @@ message Reported {
     string machine = 1;
     string why = 2;
   }
+  message RoomWanted {
+    string node = 1;
+  }
+  message RoomGiven {
+    string node = 1;
+    PoolStretch piece = 2;
+  }
   message DiskWaiting {
     string disk = 1;
     optional string why = 2;
@@ -400,6 +408,8 @@ message Reported {
     string empty = 17;
     Waiting waiting = 18;
     DiskWaiting disk_waiting = 19;
+    RoomWanted room_wanted = 20;
+    RoomGiven room_given = 21;
   }
   string by = 100;
   uint64 incarnation = 101;
