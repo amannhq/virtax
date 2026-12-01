@@ -33,12 +33,25 @@ export function Labelled({
 }) {
   return (
     <div className={cn("flex min-w-0 flex-col gap-xs", className)}>
-      <Label htmlFor={id} className="text-small font-regular leading-[16px] text-muted">
-        {label}
+      <Label htmlFor={id} className="text-small leading-[16px]">
+        <FieldLabel label={label} />
       </Label>
       {children}
       {under && <p className={cn("text-small", wrong ? "text-danger" : "text-faint")}>{under}</p>}
     </div>
+  );
+}
+
+const optionalMark = " (optional)";
+
+export function FieldLabel({ label, optional }: { label: string; optional?: boolean }) {
+  const own = label.endsWith(optionalMark) ? label.slice(0, -optionalMark.length) : label;
+  const marked = optional || label.endsWith(optionalMark);
+  return (
+    <span className="text-small font-medium text-text">
+      {own}
+      {marked && <span className="font-regular text-faint">{optionalMark}</span>}
+    </span>
   );
 }
 

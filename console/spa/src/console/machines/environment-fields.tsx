@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { Environment, SecretRef, SecretStore, StoreId } from "@/api/types/model";
-import { Button } from "@/ui/button";
+import { AddButton, RemoveButton } from "@/ui/button";
 import { PairsField } from "@/ui/pairs-field";
 import { Section } from "@/ui/section";
 import { SelectField } from "@/ui/select-field";
@@ -83,11 +83,11 @@ export function EnvironmentFields({ holds, set }: { holds: Environment; set: (ne
   const chosen = holds.envFrom ?? [];
   const file = (at: number, next: File) => set({ ...holds, files: files.map((one, here) => (here === at ? next : one)) });
   return (
-    <div className="flex flex-col gap-xl">
-      <Section title="Variables" says="For the command and for everything started inside later, over the image's own. A variable can take its value from a secret, which is never shown here.">
+    <div className="flex flex-col gap-l">
+      <Section level="part" title="Variables" says="For the command and for everything started inside later, over the image's own. A variable can take its value from a secret, which is never shown here.">
         <VariablesField holds={holds.env} set={(env) => set({ ...holds, env })} />
       </Section>
-      <Section title="Every secret of a store" says="Each secret of each store chosen here becomes a variable of the secret's own name.">
+      <Section level="part" title="Every secret of a store" says="Each secret of each store chosen here becomes a variable of the secret's own name.">
         <div className="flex flex-col gap-s">
           <SelectField<StoreId>
             label="Add a store"
@@ -104,9 +104,7 @@ export function EnvironmentFields({ holds, set }: { holds: Environment; set: (ne
                 return (
                   <li key={store} className="flex min-h-control items-center justify-between gap-m">
                     <span className="truncate text-body text-text">{known ? called(known, store) : store}</span>
-                    <Button emphasis="quiet" size="small" does={() => set({ ...holds, envFrom: chosen.filter((one) => one !== store) })}>
-                      Remove
-                    </Button>
+                    <RemoveButton does={() => set({ ...holds, envFrom: chosen.filter((one) => one !== store) })} />
                   </li>
                 );
               })}
@@ -114,7 +112,7 @@ export function EnvironmentFields({ holds, set }: { holds: Environment; set: (ne
           )}
         </div>
       </Section>
-      <Section title="Secret files" says="Secrets written as files inside the machine.">
+      <Section level="part" title="Secret files" says="Secrets written as files inside the machine.">
         <div className="flex flex-col gap-l">
           {files.length > 0 && (
             <ul className="flex flex-col gap-xl">
@@ -127,18 +125,16 @@ export function EnvironmentFields({ holds, set }: { holds: Environment; set: (ne
                   <ModeField holds={one.mode} set={(mode) => file(at, { ...one, mode })} />
                   <TextField label="Owner" holds={one.user ?? ""} set={(user) => file(at, { ...one, user: user || undefined })} example="root" optional mono className="flex-1" />
                   <div className="box-content flex h-control items-center self-start pt-5">
-                    <Button emphasis="quiet" size="small" does={() => set({ ...holds, files: files.filter((_, here) => here !== at) })}>
-                      Remove
-                    </Button>
+                    <RemoveButton does={() => set({ ...holds, files: files.filter((_, here) => here !== at) })} />
                   </div>
                 </li>
               ))}
             </ul>
           )}
           <div>
-            <Button size="small" does={() => set({ ...holds, files: [...files, { path: "", secret: unchosen }] })}>
+            <AddButton does={() => set({ ...holds, files: [...files, { path: "", secret: unchosen }] })}>
               Add a secret file
-            </Button>
+            </AddButton>
           </div>
         </div>
       </Section>
