@@ -149,6 +149,21 @@ pub fn reporting(change: &Change) -> Reporting {
             machine: machine.0.clone(),
             are: regions.iter().map(memory_region).collect(),
         }),
+        Change::GivenBack {
+            layer: given,
+            segments,
+            by,
+        } => R::GivenBack(cluster::reported::GivenBack {
+            layer: layer(&AnyLayer::Disk(given.clone())),
+            segments: segments
+                .iter()
+                .map(|(on, at)| cluster::SegmentAt {
+                    on: on.0.clone(),
+                    at: *at,
+                })
+                .collect(),
+            node: by.0.clone(),
+        }),
         Change::Pushed { .. } => return Reporting::Unreported,
     };
     Reporting::Reported(cluster::Reported {
@@ -182,6 +197,29 @@ mod tests {
             (taken.point.as_str(), taken.machine.as_str()),
             ("m.sleep", "m")
         );
+    }
+
+    #[test]
+    fn segments_given_back_are_reported_with_the_node_that_held_them() {
+        let Reporting::Reported(reported) = reporting(&Change::GivenBack {
+            layer: "v-0".into(),
+            segments: vec![("storage-1".into(), 64 << 20)],
+            by: "worker-0".into(),
+        }) else {
+            panic!("segments given back are reported");
+        };
+        let Some(cluster::reported::Reported::GivenBack(given)) = reported.reported else {
+            panic!("as given back");
+        };
+        assert_eq!(given.node, "worker-0");
+        assert_eq!(
+            given.segments,
+            vec![cluster::SegmentAt {
+                on: "storage-1".into(),
+                at: 64 << 20
+            }]
+        );
+        assert_eq!(given.layer, layer(&AnyLayer::Disk("v-0".into())));
     }
 
     #[test]
