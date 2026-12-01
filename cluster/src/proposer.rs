@@ -130,6 +130,7 @@ pub struct Nodes {
     seen: Seen,
     ranges: Vec<crate::configuration::RangeConfig>,
     repository: Arc<crate::Repository>,
+    builds: Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 fn parse_v4(text: &str) -> Option<(u32, u32)> {
@@ -199,6 +200,28 @@ impl Nodes {
 }
 
 impl Nodes {
+    fn built(&self, from: &str, build: &str) {
+        if build == crate::BUILD {
+            return;
+        }
+        let first = self
+            .builds
+            .lock()
+            .is_ok_and(|mut seen| seen.insert((from.to_owned(), build.to_owned())));
+        if first {
+            tracing::error!(
+                node = from,
+                theirs = if build.is_empty() {
+                    "none (an older build)"
+                } else {
+                    build
+                },
+                ours = crate::BUILD,
+                "a node applies the cluster's changes with another build than this one: its copy of the state can differ"
+            );
+        }
+    }
+
     fn saw(&self, from: &str) {
         if let Ok(mut seen) = self.seen.lock() {
             seen.insert(from.to_owned(), std::time::Instant::now());
@@ -240,6 +263,7 @@ impl nodes_server::Nodes for Nodes {
     async fn usage(&self, request: Request<UsageRequest>) -> Result<Response<UsageAnswer>, Status> {
         let request = request.into_inner();
         self.saw(&request.from);
+        self.built(&request.from, &request.build);
         let usage = request.usage.unwrap_or_default();
         if let Ok(mut known) = self.usage.lock() {
             known.insert(
@@ -274,6 +298,7 @@ impl nodes_server::Nodes for Nodes {
     async fn here(&self, request: Request<HereRequest>) -> Result<Response<HereAnswer>, Status> {
         let request = request.into_inner();
         self.saw(&request.from);
+        self.built(&request.from, &request.build);
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
         let config = request.config.unwrap_or_default();
         let held = self.held(&config.addresses);
@@ -316,5 +341,6 @@ pub(crate) fn nodes(
         seen,
         ranges,
         repository,
+        builds: Mutex::default(),
     }
 }

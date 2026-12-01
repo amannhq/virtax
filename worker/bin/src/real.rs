@@ -398,6 +398,7 @@ impl Cluster for Real {
                 cpu: usage.cpu,
                 memory: usage.memory,
             }),
+            build: virtax_cluster::BUILD.to_owned(),
         };
         match self.usage.clone().usage(request).await {
             Ok(_) => tracing::debug!(?usage, "the usage was taken"),

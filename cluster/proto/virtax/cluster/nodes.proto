@@ -32,6 +32,7 @@ message Usage {
 message UsageRequest {
   string from = 1;
   Usage usage = 2;
+  string build = 3;
 }
 
 message UsageAnswer {}
@@ -39,6 +40,7 @@ message UsageAnswer {}
 message HereRequest {
   string from = 1;
   IngressConfig config = 2;
+  string build = 3;
 }
 
 message HereAnswer {}
