@@ -512,6 +512,7 @@ mod tests {
                 token: "t".to_owned(),
                 answer: "t.print".to_owned(),
                 hostname: "a.example.test".to_owned(),
+                certificate: String::new(),
             }],
             ..Default::default()
         }

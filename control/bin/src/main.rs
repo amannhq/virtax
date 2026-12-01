@@ -11,6 +11,7 @@ use virtax_cluster::{Cluster, Configuration, Control, Node, ports};
 use crate::api::Api;
 
 mod access;
+mod acme;
 mod api;
 mod certificate;
 mod cluster;

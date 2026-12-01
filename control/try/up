@@ -51,13 +51,14 @@ controls = [\${controls%, }]
 kek = "\$(cat kek)"
 node_key = "\$(cat node-key)"
 ranges = [\${VIRTAX_CONTROL_RANGES:-}]
-default_issuer = "try"
+default_issuer = "${VIRTAX_CONTROL_DEFAULT_ISSUER:-try}"
 
 [[common.issuers]]
 kind = "ca"
 name = "try"
 certificate = '''\$(cat ca.pem)'''
 key = '''\$(cat ca-key.pem)'''
+\$(cat issuers.toml 2>/dev/null || true)
 
 [own]
 name = "ctl-\$n"
@@ -77,5 +78,6 @@ for n in \$(seq 0 \$((count - 1))); do
     ss -ltn | grep -q "\$address:7400 " || { echo "ctl-\$n did not start; see $work/ctl-\$n.log" >&2; exit 1; }
     echo "ctl-\$n answers at \$address:7400"
 done
+[ -e issuers.toml ] && echo "issuers.toml on $host added its issuers; the default issuer is ${VIRTAX_CONTROL_DEFAULT_ISSUER:-try}"
 echo "the node key is in $host:$work/node-key; on $host, ./virtax-control --config ctl-0.toml key --name NAME in $work makes an API key"
 REMOTE

@@ -66,6 +66,7 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 hyper = "1"
+instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 include_dir = "0.7"
 jiff = "1"

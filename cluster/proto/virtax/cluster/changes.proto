@@ -598,3 +598,13 @@ message CertificateFailed {
   string certificate = 1;
   string why = 2;
 }
+
+message Prove {
+  string certificate = 1;
+  repeated DnsProof dns = 2;
+  repeated Http01 http = 3;
+}
+
+message Proved {
+  string certificate = 1;
+}

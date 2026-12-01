@@ -147,6 +147,9 @@ message Change {
     HoldAddresses hold_addresses = 90;
     CertificateIssued certificate_issued = 91;
     CertificateFailed certificate_failed = 92;
+    AcmeAccount acme_account = 93;
+    Prove prove = 94;
+    Proved proved = 95;
   }
 }
 
@@ -199,6 +202,7 @@ message State {
   repeated KeptStore stores = 12;
   repeated KeptKey keys = 13;
   repeated Http01 challenges = 14;
+  repeated AcmeAccount accounts = 24;
   repeated Volume volumes = 15;
   repeated Segment segments = 16;
   repeated StoredLayer layers = 17;
