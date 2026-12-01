@@ -1,0 +1,56 @@
+#!/bin/bash
+set -euo pipefail
+export PATH="$PATH:/usr/sbin:/sbin"
+
+host=${1:-worker-0}
+kernel=${2:-$HOME/wt/guestlinux/bzImage}
+image=${VIRTAX_TRY_IMAGE:-docker.io/jrei/systemd-ubuntu:24.04}
+stop_signal=${VIRTAX_TRY_STOP_SIGNAL-SIGRTMIN+3}
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../.." && pwd)
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-inside-systemd}
+work=/var/tmp/virtax-inside/systemd
+
+test -f "$kernel" || { echo "no guest kernel at $kernel" >&2; exit 1; }
+mkdir -p "$cache"
+docker pull -q "$image" >/dev/null
+command=$(docker inspect "$image" --format '{{range .Config.Entrypoint}}{{.}} {{end}}{{range .Config.Cmd}}{{.}} {{end}}')
+said=$(docker inspect "$image" --format '{{.Config.StopSignal}}')
+echo "virtax-try: $image runs '$command', names the stop signal '${said:-}', the run names '${stop_signal:-}'"
+stop_signal=${stop_signal:-$said}
+tree=$(mktemp -d)
+container=$(docker create "$image")
+trap 'docker rm "$container" >/dev/null; sudo rm -rf "$tree"' EXIT
+docker export "$container" | sudo tar -C "$tree" -xf -
+sudo rm -f "$cache/boot.ext4"
+sudo mkfs.ext4 -q -F -L virtax-boot -d "$tree" "$cache/boot.ext4" 2G
+sudo chown "$(id -u):$(id -g)" "$cache/boot.ext4"
+
+rm -rf "$cache/assets"
+library=$("$repository/guest/init/try/assets" "$cache/assets" | tail -1)
+
+cd "$repository"
+cargo build --release --package virtax-vmm
+built=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/release
+test=$(cargo test --release --package virtax-init --test systemd --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/systemd-[^"]*"' | cut -d'"' -f4)
+
+ssh "$host" "if [ -e $work ]; then echo '$work is in use' >&2; exit 1; fi; mkdir -p $work"
+tar -C "$cache" -czf - assets | ssh "$host" "tar -C $work -xzf -"
+scp -q "$built/virtax-vmm" "$test" "$cache/boot.ext4" "$host:$work/"
+scp -q "$kernel" "$host:$work/bzImage"
+ssh "$host" sudo bash -s -- "$(basename "$test")" <<REMOTE
+set -euo pipefail
+trap 'rm -rf $work' EXIT
+cd $work
+VIRTAX_LOG=\${VIRTAX_LOG:-info} \
+VIRTAX_TRY_VMM=$work/virtax-vmm \
+VIRTAX_TRY_KERNEL=$work/bzImage \
+VIRTAX_TRY_BOOT=$work/boot.ext4 \
+VIRTAX_TRY_ASSETS=$work/assets \
+VIRTAX_TRY_LIBRARY=$library \
+VIRTAX_TRY_WORK=$work \
+VIRTAX_TRY_COMMAND="$command" \
+VIRTAX_TRY_STOP_SIGNAL="$stop_signal" \
+    ./"\$1" --ignored --nocapture || { tail -60 $work/console.log; exit 1; }
+REMOTE
