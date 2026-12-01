@@ -220,6 +220,20 @@ message Placed {
   optional uint64 gently = 16;
 }
 
+// What a worker was doing for a machine when it called it off.
+enum Doing {
+  DOING_MOVE = 0;
+  DOING_HIBERNATION = 1;
+}
+
+// The last move or hibernation of a machine that was called off, and why;
+// times counts them, so that each one is told.
+message CalledOff {
+  Doing doing = 1;
+  string why = 2;
+  uint64 times = 3;
+}
+
 message Wanted {
   string machine = 1;
   virtax.machine.Phase wanted = 2;
@@ -269,6 +283,9 @@ message State {
   repeated KeptCredential credentials = 34;
   map<string, WorkerPool> pools = 35;
   map<string, uint64> pool_sizes = 36;
+  // The last move or hibernation of each machine that was called off, by
+  // machine id: the cluster's own record, from which the events tell it.
+  map<string, CalledOff> called_off = 37;
 }
 
 message Listener {
@@ -376,6 +393,7 @@ message Reported {
   message Stayed {
     string machine = 1;
     string why = 2;
+    Doing doing = 3;
   }
   message GivenBack {
     StoredLayerName layer = 1;

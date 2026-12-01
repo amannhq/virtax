@@ -19,4 +19,5 @@ export const about = {
   zone: [{ changed: "zone" }],
   certificate: [{ changed: "certificate" }],
   store: [{ changed: "store" }],
+  credential: [{ changed: "credential" }],
 } as const satisfies Record<string, readonly About[]>;

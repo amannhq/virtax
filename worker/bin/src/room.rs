@@ -1,0 +1,162 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use crate::cluster::Cluster;
+
+/// How often the worker looks at its room in the pool when nothing changes.
+const LOOK: Duration = Duration::from_secs(5);
+/// How long the worker waits before it asks again when the pool had nothing.
+const FULL: Duration = Duration::from_secs(30);
+
+/// Keeps this worker's room in the pool: asks the cluster for a piece before
+/// the worker runs dry, and gives back a piece it holds nothing in while it
+/// has more than it needs.
+pub async fn tend<C: Cluster>(cluster: Arc<C>, stop: CancellationToken) {
+    let mut changes = cluster.changes();
+    let mut again: Option<Instant> = None;
+    loop {
+        let node = cluster.node().clone();
+        let state = cluster.state();
+        let may_ask = again.is_none_or(|at| Instant::now() >= at);
+        if state.room_wanted(&node) && may_ask {
+            match cluster.room().await {
+                Ok(()) => {
+                    again = None;
+                    continue;
+                }
+                Err(why) => {
+                    tracing::warn!(%why, "the cluster hands no room of the pool now; asking again later");
+                    again = Some(Instant::now() + FULL);
+                }
+            }
+        } else if let Some(piece) = state.spare(&node) {
+            match cluster.give_back(piece.clone()).await {
+                Ok(()) => {
+                    tracing::info!(on = %piece.on, from = piece.from, to = piece.to, "a piece of the pool this worker does not use is given back");
+                    continue;
+                }
+                Err(why) => {
+                    tracing::warn!(on = %piece.on, from = piece.from, to = piece.to, %why, "a piece of the pool cannot be given back")
+                }
+            }
+        }
+        tokio::select! {
+            () = stop.cancelled() => return,
+            _ = changes.changed() => {}
+            () = tokio::time::sleep(LOOK) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::cluster::Local;
+    use crate::names::{MemoryLayerName, NodeName};
+    use crate::state::{AnyLayer, MemoryLayer, PIECE, State};
+
+    const GIB: u64 = 1 << 30;
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn pieces(cluster: &Local) -> u64 {
+        let state = cluster.state();
+        state
+            .pieces_of(cluster.node())
+            .iter()
+            .map(|piece| (piece.to - piece.from) / PIECE)
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn two_workers_on_one_pool_take_room_as_they_write_and_give_back_what_they_do_not_use() {
+        let directory = tempfile::tempdir().unwrap();
+        let a = Arc::new(
+            Local::open(
+                NodeName::from("worker-a"),
+                directory.path().join("record.json"),
+                || {
+                    let mut state = State::new(GIB, Vec::new());
+                    state.sizes.insert("pool".into(), 6 * PIECE);
+                    state
+                },
+            )
+            .unwrap(),
+        );
+        let b = Arc::new(a.beside(NodeName::from("worker-b")));
+        let stop = CancellationToken::new();
+        tokio::spawn(tend(a.clone(), stop.clone()));
+        tokio::spawn(tend(b.clone(), stop.clone()));
+        until("each worker is handed a piece", || {
+            pieces(&a) == 1 && pieces(&b) == 1
+        })
+        .await;
+
+        let memory = MemoryLayerName::from("mem_a");
+        a.change(|state| {
+            state.memory.insert(
+                memory.clone(),
+                MemoryLayer {
+                    size: 0,
+                    segments: Vec::new(),
+                    whole: false,
+                    here: BTreeSet::new(),
+                },
+            );
+        })
+        .unwrap();
+        for _ in 0..60 {
+            a.grant(&AnyLayer::Memory(memory.clone())).await.unwrap();
+        }
+        until(
+            "a worker that writes is handed more before it runs dry",
+            || pieces(&a) == 2,
+        )
+        .await;
+        for _ in 0..60 {
+            a.grant(&AnyLayer::Memory(memory.clone())).await.unwrap();
+        }
+        until("and more", || pieces(&a) == 3).await;
+
+        b.room().await.unwrap();
+        b.room().await.unwrap();
+        until(
+            "a worker that does not write gives back what it does not use",
+            || pieces(&b) == 1,
+        )
+        .await;
+        assert_eq!(
+            a.state().unhanded(),
+            2 * PIECE / GIB,
+            "and the cluster has it to hand out again"
+        );
+        let state = a.state();
+        let handed: Vec<_> = state.handed.values().flatten().collect();
+        for (index, one) in handed.iter().enumerate() {
+            for other in &handed[index + 1..] {
+                assert!(
+                    one.on != other.on || one.to <= other.from || other.to <= one.from,
+                    "{one:?} and {other:?} overlap"
+                );
+            }
+        }
+        let a_placed = state.memory[&memory].segments.clone();
+        assert!(a_placed.iter().all(|placed| {
+            state.pieces_of(a.node()).iter().any(|piece| {
+                piece.on == placed.on && piece.from <= placed.at && placed.at < piece.to
+            })
+        }));
+        stop.cancel();
+    }
+}

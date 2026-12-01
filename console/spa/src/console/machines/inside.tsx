@@ -68,7 +68,7 @@ export function Inside({ machine }: { machine: Placed }) {
         <Details<Runs>
           of={inside}
           fields={{
-            Command: (it) => it.command && <CopyText value={it.command.join(" ")} />,
+            Command: (it) => it.command && it.command.length > 0 && <CopyText value={it.command.join(" ")} />,
             Arguments: (it) => it.args && it.args.length > 0 && <CopyText value={it.args.join(" ")} />,
             "Working directory": (it) => it.workdir,
             User: (it) => it.user,

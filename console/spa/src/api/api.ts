@@ -52,6 +52,7 @@ import type {
   DiskId,
   DiskInUse,
   Egress,
+  CredentialId,
   Environment,
   InternalName,
   Kind,
@@ -63,6 +64,7 @@ import type {
   NetworkInUse,
   NoInit,
   NoRoom,
+  NoSuchCredential,
   NoSuchDisk,
   NoSuchNetwork,
   NoSuchPoint,
@@ -71,8 +73,11 @@ import type {
   NothingToRun,
   NotReady,
   NotSmaller,
+  OtherRegistry,
   OverLimit,
   Point,
+  RegistryCredential,
+  RegistryName,
   PointId,
   SecretInUse,
   SecretName,
@@ -140,7 +145,9 @@ export type Api = {
 
   disk: {
     create(request: { size: Bytes } & Described): Answer<Disk | NoLeader>;
-    fromImage(request: { image: ImageName; credentials?: { username: string; password: string | SecretRef } } & Described): Answer<Disk | NoSuchSecret | NoLeader>;
+    fromImage(
+      request: { image: ImageName; credentials?: CredentialId | { username: string; password: string | SecretRef } } & Described,
+    ): Answer<Disk | NoSuchSecret | NoSuchCredential | OtherRegistry | NoLeader>;
     fromUrl(request: { url: string } & Described): Answer<Disk | NoLeader>;
     copy(request: { disk: DiskId } & Described): Answer<Disk | NoSuchDisk | NotReady | NoLeader>;
     grow(request: { disk: DiskId; size: Bytes }): Answer<Disk | NoSuchDisk | NotSmaller | DiskFrozen | NoLeader>;
@@ -301,6 +308,14 @@ export type Api = {
     setAll(request: { store: StoreId; secrets: Record<SecretName, Uint8Array> }): Answer<SecretStore | NoSuchStore | SecretInUse | NoLeader>;
     remove(request: { secret: SecretRef }): Answer<SecretStore | NoSuchSecret | SecretInUse | NoLeader>;
     removeStore(request: { store: StoreId }): Answer<{ removed: StoreId } | NoSuchStore | StoreInUse | NoLeader>;
+  };
+
+  registryCredential: {
+    create(request: { registry: RegistryName; username: string; password: string | SecretRef } & Described): Answer<RegistryCredential | NoSuchSecret | NoLeader>;
+    get(request: { credential: CredentialId }): Answer<RegistryCredential | NoSuchCredential>;
+    list(request: Matching & { registry?: RegistryName }): Answer<{ credentials: RegistryCredential[] }>;
+    update(request: { credential: CredentialId; username?: string; password?: string | SecretRef } & Described): Answer<RegistryCredential | NoSuchCredential | NoSuchSecret | NoLeader>;
+    remove(request: { credential: CredentialId }): Answer<{ removed: CredentialId } | NoSuchCredential | NoLeader>;
   };
 
   access: {

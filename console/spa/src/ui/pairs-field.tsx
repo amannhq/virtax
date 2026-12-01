@@ -1,5 +1,5 @@
-import type { ReactNode } from "react";
-import { AddButton, RemoveButton } from "@/ui/button";
+import { useState, type ReactNode } from "react";
+import { AddButton, Button, RemoveButton } from "@/ui/button";
 import { Under } from "@/ui/list-field";
 import { FieldLabel, Inline, TextField } from "@/ui/text-field";
 
@@ -18,6 +18,7 @@ export function PairsField<Value>({
   optional,
   lay = "line",
   beside,
+  paste,
 }: {
   label: string;
   holds: [string, Value][];
@@ -31,7 +32,27 @@ export function PairsField<Value>({
   optional?: boolean;
   lay?: Lay;
   beside?: (now: Value, set: (next: Value) => void) => ReactNode;
+  paste?: (line: string) => [string, Value] | undefined;
 }) {
+  const [pasting, setPasting] = useState(false);
+  const [pasted, setPasted] = useState("");
+  const [left, setLeft] = useState<number | undefined>(undefined);
+  const addPasted = () => {
+    if (!paste) return;
+    const lines = pasted.split(/\r?\n/).filter((line) => line.trim() !== "" && !line.trim().startsWith("#"));
+    const pairs = lines.map(paste);
+    const made = pairs.filter((pair): pair is [string, Value] => pair !== undefined);
+    const next = [...holds.filter(([name]) => name !== "")];
+    for (const [name, value] of made) {
+      const at = next.findIndex(([held]) => held === name);
+      if (at >= 0) next[at] = [name, value];
+      else next.push([name, value]);
+    }
+    set(next);
+    setLeft(lines.length - made.length);
+    setPasted("");
+    setPasting(false);
+  };
   const key = (name: string, at: number) => (
     <TextField
       label={named}
@@ -88,9 +109,43 @@ export function PairsField<Value>({
           </div>
         )
       )}
-      <div>
-        <AddButton does={() => set([...holds, ["", blank]])}>{add}</AddButton>
-      </div>
+      {pasting ? (
+        <div className="flex flex-col gap-s">
+          <TextField label="One to a line" holds={pasted} set={setPasted} example="KEY=value" lines="many" mono />
+          <div className="flex items-center gap-s">
+            <Button
+              emphasis="plain"
+              size="small"
+              does={() => {
+                setPasting(false);
+                setPasted("");
+              }}
+            >
+              Cancel
+            </Button>
+            <Button emphasis="plain" size="small" does={addPasted}>
+              Add
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-center gap-s">
+          <AddButton does={() => set([...holds, ["", blank]])}>{add}</AddButton>
+          {paste && (
+            <Button
+              emphasis="plain"
+              size="small"
+              does={() => {
+                setLeft(undefined);
+                setPasting(true);
+              }}
+            >
+              Paste several
+            </Button>
+          )}
+        </div>
+      )}
+      {left !== undefined && left > 0 && <p className="text-small text-faint">{left === 1 ? "1 line was not KEY=value and was left out." : `${left} lines were not KEY=value and were left out.`}</p>}
       <Under problem={problem} hint={hint} />
     </div>
   );

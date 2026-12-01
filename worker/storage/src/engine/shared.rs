@@ -21,6 +21,7 @@ pub struct Shared {
     pub pieces: Pieces,
     stopped: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    whole: Mutex<std::collections::BTreeSet<super::cluster::LayerName>>,
 }
 
 impl Shared {
@@ -44,6 +45,7 @@ impl Shared {
             pieces,
             stopped: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
+            whole: Mutex::new(std::collections::BTreeSet::new()),
         }
     }
 
@@ -88,9 +90,20 @@ impl Shared {
     }
 
     pub fn tell(&self, told: Told) {
+        if let Told::Whole(AnyLayer::Disk(layer)) = &told
+            && let Ok(mut whole) = self.whole.lock()
+        {
+            whole.insert(layer.clone());
+        }
         if !self.is_stopped() {
             self.cluster.tell(told);
         }
+    }
+
+    /// Whether this engine has told the cluster that the layer is whole in
+    /// the pool.
+    pub fn told_whole(&self, layer: &super::cluster::LayerName) -> bool {
+        self.whole.lock().is_ok_and(|whole| whole.contains(layer))
     }
 
     pub fn segment_waiting(&self, layer: &AnyLayer) -> Result<Segment, EngineError> {

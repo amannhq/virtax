@@ -101,6 +101,7 @@ pub struct Real {
     granted: Mutex<BTreeSet<(PoolVolumeName, u64)>>,
     usage: Mutex<BTreeMap<String, Nodes>>,
     overcommit: std::sync::OnceLock<virtax_cluster::Overcommit>,
+    flag_ignored: std::sync::atomic::AtomicBool,
 }
 
 /// What a worker tells the control nodes of itself: its usage, its size, how
@@ -133,7 +134,10 @@ fn usage_request(
                 })
                 .collect(),
             segment: virtax_storage::engine::SEGMENT,
-            volumes: Vec::new(),
+            volumes: crate::link::pool_sizes()
+                .into_iter()
+                .map(|(pool, size)| cluster::PoolSeen { pool, size })
+                .collect(),
             disk: usage.disk,
             disk_used: usage.disk_used,
             disk_unpushed: usage.disk_unpushed,
@@ -194,6 +198,7 @@ impl Real {
             granted: Mutex::new(BTreeSet::new()),
             usage: Mutex::new(BTreeMap::new()),
             overcommit: std::sync::OnceLock::new(),
+            flag_ignored: std::sync::atomic::AtomicBool::new(false),
             proof: proof.clone(),
         });
         if let Some(mut moves) = real.cluster.repository().moves() {
@@ -214,7 +219,17 @@ impl Real {
     /// The worker's view of `agreed`, a state of the cluster.
     fn view(&self, agreed: &cluster::State) -> State {
         let mut state = from_cluster(agreed, &self.fitted);
-        state.pools.clone_from(&self.stretches);
+        state.pools = started_with(&self.stretches, &state, &self.node);
+        if state.handed.contains_key(&self.node)
+            && !self.stretches.is_empty()
+            && !self
+                .flag_ignored
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::info!(
+                "the cluster records this worker's pieces of the pool; the stretches it was started with are not used"
+            );
+        }
         let maker = agreed
             .members
             .iter()
@@ -366,11 +381,9 @@ fn after_refusal(
     })
 }
 
-impl Cluster for Real {
-    async fn decide(&self, change: Change) -> Result<(), String> {
-        let Reporting::Reported(reported) = reported::reporting(&change) else {
-            return Err(format!("the cluster has no change for {change:?}"));
-        };
+impl Real {
+    /// Proposes `reported` and waits until the cluster has taken or refused it.
+    async fn report_and_wait(&self, reported: cluster::Reported) -> Result<(), String> {
         let (done, decided) = tokio::sync::oneshot::channel();
         self.reports
             .send(Queued {
@@ -382,6 +395,44 @@ impl Cluster for Real {
         decided
             .await
             .map_err(|_| String::from("the worker's reports stopped before this one was decided"))?
+    }
+}
+
+impl Cluster for Real {
+    async fn decide(&self, change: Change) -> Result<(), String> {
+        let Reporting::Reported(reported) = reported::reporting(&change) else {
+            return Err(format!("the cluster has no change for {change:?}"));
+        };
+        self.report_and_wait(reported).await
+    }
+
+    async fn room(&self) -> Result<(), String> {
+        self.report_and_wait(cluster::Reported {
+            reported: Some(cluster::reported::Reported::RoomWanted(
+                cluster::reported::RoomWanted {
+                    node: self.node.0.clone(),
+                },
+            )),
+            ..Default::default()
+        })
+        .await
+    }
+
+    async fn give_back(&self, piece: Stretch) -> Result<(), String> {
+        self.report_and_wait(cluster::Reported {
+            reported: Some(cluster::reported::Reported::RoomGiven(
+                cluster::reported::RoomGiven {
+                    node: self.node.0.clone(),
+                    piece: Some(cluster::PoolStretch {
+                        pool: piece.on.0.clone(),
+                        from: piece.from,
+                        to: piece.to,
+                    }),
+                },
+            )),
+            ..Default::default()
+        })
+        .await
     }
 
     fn node(&self) -> &NodeName {
@@ -777,8 +828,50 @@ fn begin(placed: &cluster::Placed, secrets: &Stores<'_>) -> Option<Vec<u8>> {
     ))
 }
 
+/// The stretches a worker was started with, to grant in before the cluster
+/// records any pieces for it, without any place the cluster has handed to
+/// another worker.
+fn started_with(stretches: &[Stretch], state: &State, node: &NodeName) -> Vec<Stretch> {
+    stretches
+        .iter()
+        .filter(|stretch| {
+            !state
+                .handed
+                .iter()
+                .filter(|(other, _)| *other != node)
+                .flat_map(|(_, pieces)| pieces)
+                .any(|piece| {
+                    piece.on == stretch.on && piece.from < stretch.to && stretch.from < piece.to
+                })
+        })
+        .cloned()
+        .collect()
+}
+
 pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
     let mut state = State::new(virtax_storage::engine::SEGMENT, Vec::new());
+    state.handed = agreed
+        .pools
+        .iter()
+        .map(|(node, pool)| {
+            (
+                NodeName::from(node.as_str()),
+                pool.stretches
+                    .iter()
+                    .map(|stretch| Stretch {
+                        on: PoolVolumeName::from(stretch.pool.as_str()),
+                        from: stretch.from,
+                        to: stretch.to,
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    state.sizes = agreed
+        .pool_sizes
+        .iter()
+        .map(|(pool, size)| (PoolVolumeName::from(pool.as_str()), *size))
+        .collect();
     let secrets = Stores {
         kek: fitted.kek.as_ref(),
         stores: &agreed.stores,
@@ -1090,6 +1183,59 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worker_uses_its_started_stretches_only_where_the_cluster_handed_no_one_else_room() {
+        let piece = crate::state::PIECE;
+        let stretch = |from: u64, to: u64| cluster::PoolStretch {
+            pool: "pool".into(),
+            from,
+            to,
+        };
+        let mut agreed = cluster::State::default();
+        agreed.pools.insert(
+            "worker-b".into(),
+            cluster::WorkerPool {
+                stretches: vec![stretch(0, piece)],
+                segment: virtax_storage::engine::SEGMENT,
+            },
+        );
+        agreed.pool_sizes.insert("pool".into(), 4 * piece);
+        let state = from_cluster(&agreed, &fitted());
+        assert_eq!(state.sizes[&PoolVolumeName::from("pool")], 4 * piece);
+        assert_eq!(
+            state.unhanded(),
+            3 * piece / virtax_storage::engine::SEGMENT
+        );
+        let worker_a = NodeName::from("worker-a");
+        let started = [
+            Stretch {
+                on: "pool".into(),
+                from: 0,
+                to: 2 * piece,
+            },
+            Stretch {
+                on: "pool".into(),
+                from: 2 * piece,
+                to: 4 * piece,
+            },
+        ];
+        assert_eq!(
+            started_with(&started, &state, &worker_a),
+            [started[1].clone()],
+            "a stale stretch never claims room handed to another worker"
+        );
+        let mut recorded = state.clone();
+        recorded.pools = started_with(&started, &state, &worker_a);
+        recorded
+            .handed
+            .insert(worker_a.clone(), vec![started[1].clone()]);
+        assert_eq!(
+            recorded.pieces_of(&worker_a),
+            [started[1].clone()],
+            "once the cluster records its pieces, they are what it uses"
+        );
+    }
 
     fn disk_name(name: &str) -> Option<cluster::StoredLayerName> {
         Some(cluster::StoredLayerName {

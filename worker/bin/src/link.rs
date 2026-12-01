@@ -459,6 +459,20 @@ async fn send_again(
     true
 }
 
+static POOL_SIZES: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn pool_sizes_held() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, u64>> {
+    POOL_SIZES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// How large each pool volume is, as the storage server last said.
+pub fn pool_sizes() -> std::collections::BTreeMap<String, u64> {
+    pool_sizes_held().clone()
+}
+
 async fn hear<C: Cluster>(
     cluster: &C,
     heard: &Hearing,
@@ -527,6 +541,14 @@ async fn hear<C: Cluster>(
                             .fetched
                             .insert(fetched.point.into(), Saved(fetched.state));
                     });
+                }
+                T::Sizes(sizes) => {
+                    tracing::info!(?sizes, "told the pool volumes' sizes");
+                    let mut known = pool_sizes_held();
+                    for seen in sizes.pools {
+                        let size = known.entry(seen.pool).or_insert(0);
+                        *size = (*size).max(seen.size);
+                    }
                 }
                 T::Disk(disk) => heard.told_disk(Disk {
                     size: disk.size,
@@ -629,7 +651,13 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
                 .collect(),
             by: node.clone(),
         },
-        T::Failed(_) | T::Warm(_) | T::Dropped(_) | T::Fetched(_) | T::Local(_) | T::Disk(_) => {
+        T::Failed(_)
+        | T::Warm(_)
+        | T::Dropped(_)
+        | T::Fetched(_)
+        | T::Local(_)
+        | T::Sizes(_)
+        | T::Disk(_) => {
             return None;
         }
     })

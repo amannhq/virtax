@@ -1,10 +1,10 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
-import { CheckIcon, ChevronDownIcon } from "lucide-react";
+import { CheckIcon, ChevronDownIcon, PlusIcon } from "lucide-react";
 import { cn } from "@/ui/lib/utils";
-import { Command, CommandInput, CommandItem, CommandList } from "@/ui/shadcn/command";
+import { Command, CommandInput, CommandItem, CommandList, CommandSeparator } from "@/ui/shadcn/command";
 import { Popover, PopoverContent, PopoverTrigger } from "@/ui/shadcn/popover";
 import { RadioGroup, RadioGroupItem } from "@/ui/shadcn/radio-group";
-import { Select, SelectContent, SelectItem, SelectTrigger } from "@/ui/shadcn/select";
+import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger } from "@/ui/shadcn/select";
 import { ToggleGroup, ToggleGroupItem } from "@/ui/shadcn/toggle-group";
 import { FieldLabel, fieldBox, labelled } from "@/ui/text-field";
 
@@ -37,6 +37,8 @@ function Heading({ id, label, htmlFor }: { id?: string; label: string; htmlFor?:
   );
 }
 
+const making = "__make__";
+
 function keyOf<T>(options: Offered<T>[], chosen: T | undefined): string {
   if (chosen === undefined) return nothing;
   const at = options.findIndex((option) => option.value === chosen);
@@ -59,6 +61,7 @@ export function SelectField<T>({
   bare,
   className,
   triggerClassName,
+  make,
 }: {
   label: string;
   shape: Shape;
@@ -71,17 +74,18 @@ export function SelectField<T>({
   bare?: boolean;
   className?: string;
   triggerClassName?: string;
+  make?: { label: string; does: () => void };
 }) {
   const id = useId();
   const named = labelled(label, optional);
   const key = keyOf(options, chosen);
-  const pick = (next: string) => choose(valueOf(options, next));
+  const pick = (next: string) => (next === making ? make?.does() : choose(valueOf(options, next)));
   const naming: Naming = bare ? { "aria-label": named } : { "aria-labelledby": `${id}-label` };
 
   const control =
     shape === "menu" ? (
       options.length > 8 ? (
-        <Found id={id} named={named} bare={bare} options={options} chosen={key} pick={pick} none={none} className={triggerClassName} />
+        <Found id={id} named={named} bare={bare} options={options} chosen={key} pick={pick} none={none} make={make?.label} className={triggerClassName} />
       ) : (
         <Select value={key === nothing && none === undefined ? "" : key} onValueChange={pick}>
           <SelectTrigger id={id} aria-label={bare ? named : undefined} className={cn(fieldBox, "h-control w-full gap-s px-s py-0 text-body data-[size=default]:h-control [&_svg:not([class*='text-'])]:text-faint", triggerClassName)}>
@@ -98,6 +102,17 @@ export function SelectField<T>({
                 <Words label={option.label} says={option.says} />
               </SelectItem>
             ))}
+            {make && (
+              <>
+                <SelectSeparator className="mx-[-4px] my-xs bg-line" />
+                <SelectItem value={making} className={menuLine}>
+                  <span className="inline-flex items-center gap-xs">
+                    <PlusIcon className="size-3" aria-hidden />
+                    {make.label}
+                  </span>
+                </SelectItem>
+              </>
+            )}
           </SelectContent>
         </Select>
       )
@@ -128,6 +143,7 @@ function Found<T>({
   chosen,
   pick,
   none,
+  make,
   className,
 }: {
   id: string;
@@ -137,6 +153,7 @@ function Found<T>({
   chosen: string;
   pick: (key: string) => void;
   none?: string;
+  make?: string;
   className?: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -178,6 +195,12 @@ function Found<T>({
           <CommandList className="max-h-[288px] p-xs">
             {none !== undefined && line(nothing, none)}
             {options.map((option, at) => line(String(at), option.label, option.says, option.off))}
+            {make !== undefined && (
+              <>
+                <CommandSeparator className="mx-[-4px] my-xs bg-line" />
+                {line(making, `+ ${make}`)}
+              </>
+            )}
           </CommandList>
         </Command>
       </PopoverContent>

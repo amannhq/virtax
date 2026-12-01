@@ -1,3 +1,5 @@
+import { registryOf } from "@/console/registries/words";
+import { noSuchCredential } from "./registry";
 import type { Api } from "../api";
 import type { Disk, DiskFrozen, DiskId, NoSuchDisk, NoSuchSecret, SecretRef } from "../types/model";
 import { read, until, write, type Ctx } from "./answer";
@@ -45,9 +47,16 @@ export function diskArea(ctx: Ctx): Api["disk"] {
       }),
     fromImage: (request) =>
       write(ctx, (world) => {
-        const password = request.credentials?.password;
-        if (password && typeof password !== "string") {
-          const missing = secretMissing(world, password);
+        const credentials = request.credentials;
+        if (typeof credentials === "string") {
+          const credential = world.credentials.find((each) => each.id === credentials);
+          if (!credential) return noSuchCredential(credentials);
+          const registry = registryOf(request.image);
+          if (registry !== undefined && credential.registry !== registry) {
+            return { failure: "invalid" as const, reason: "the credential is for another registry than the image's" as const, credential: credential.id, registry: credential.registry, image: request.image };
+          }
+        } else if (credentials && typeof credentials.password !== "string") {
+          const missing = secretMissing(world, credentials.password);
           if (missing) return missing;
         }
         const disk: Disk = { id: id("dsk"), size: 10 * GiB, ready: false, frozen: false, says: says(request.image), ...described(request), made: now() };

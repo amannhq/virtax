@@ -24,6 +24,7 @@ const changedAbout: Record<Extract<Event, { what: "changed" }>["of"], About> = {
   point: "points",
   network: "networks",
   port: "outside",
+  credential: "secrets",
   gateway: "outside",
   host: "outside",
   zone: "outside",

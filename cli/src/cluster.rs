@@ -412,6 +412,7 @@ fn what(event: &What) -> &'static str {
         What::NodePlacement(_) => "node-placement",
         What::LeaderElected(_) => "leader-elected",
         What::Changed(_) => "changed",
+        What::MachineCalledOff(_) => "machine-called-off",
     }
 }
 
@@ -427,6 +428,13 @@ fn told(event: &What) -> String {
         }
         What::MachineMoved(moved) => {
             return format!("{} {} → {}", moved.machine, moved.from, moved.to);
+        }
+        What::MachineCalledOff(off) => {
+            let doing = match off.doing() {
+                api::machine_called_off::Doing::Move => "move",
+                api::machine_called_off::Doing::Hibernation => "hibernation",
+            };
+            return format!("{} {doing} called off: {}", off.machine, off.why);
         }
         What::MachineCreated(event) => &event.machine,
         What::MachineRemoved(event) => &event.machine,

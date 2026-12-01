@@ -6,7 +6,7 @@ import type { Gateway } from "../types/gateways";
 import type { PublicPort, Range } from "../types/ingress";
 import type { Line } from "../types/init";
 import type { MachineId, Phase } from "../types/machine";
-import type { Described, Disk, Matching, Network, Point, SecretName, SecretStore, StoreId } from "../types/model";
+import type { Described, Disk, Matching, Network, Point, SecretName, SecretStore, StoreId, RegistryCredential } from "../types/model";
 import type { Host, HostId, Zone } from "../types/names";
 import type { GuestService, HostService } from "../types/services";
 import type { Tree } from "./tree";
@@ -30,6 +30,7 @@ export type World = {
   defaultIssuer?: IssuerName;
   certificates: Certificate[];
   stores: SecretStore[];
+  credentials: RegistryCredential[];
   values: Map<StoreId, Map<SecretName, Uint8Array>>;
   keys: ApiKey[];
   hostServices: HostService[];
@@ -65,6 +66,7 @@ export function emptyWorld(person: Person): World {
     issuers: [],
     certificates: [],
     stores: [],
+    credentials: [],
     values: new Map(),
     keys: [],
     hostServices: [],
