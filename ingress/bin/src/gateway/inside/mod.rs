@@ -1,5 +1,5 @@
 mod fake;
-mod reach;
+pub mod reach;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

@@ -43,6 +43,7 @@ protox.workspace = true
 tonic-prost-build.workspace = true
 
 [dev-dependencies]
+prost-types.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true
 virtax-program = { workspace = true, features = ["testing"] }

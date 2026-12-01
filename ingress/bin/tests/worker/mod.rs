@@ -1,0 +1,518 @@
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::time::UNIX_EPOCH;
+
+use bytes::{Buf, BufMut, Bytes};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tokio_stream::{Stream, StreamExt};
+use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
+use tonic::codegen::http::uri::PathAndQuery;
+use tonic::transport::{Endpoint, Server};
+use tonic::{Request, Response, Status, Streaming};
+use virtax_ingress::gateway::inside::reach::proto as worker;
+use virtax_ingress::gateway::inside::{
+    AcceptFailed, Backend, ConnectionId, Entry, EntryType, Exec, ExecFailed, Exited, FileFailed,
+    Init, ListenFailed, Place, Signal, Size, TunnelFailed, Typed, Written,
+};
+use virtax_init_proto::files as wire_files;
+use virtax_init_proto::init as wire;
+use virtax_machine::MachineId;
+
+type Answers<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+const WAITING: usize = 64;
+const PIECE: usize = 32 * 1024;
+
+pub async fn start(address: IpAddr, root: PathBuf) -> SocketAddr {
+    let init = Backend::fake(root).init(&MachineId::from("m1"));
+    let inside = TcpListener::bind(SocketAddr::new(address, 0))
+        .await
+        .unwrap();
+    let init_at = inside.local_addr().unwrap();
+    tokio::spawn(
+        Server::builder()
+            .add_service(wire::init_server::InitServer::new(FakeInit(init.clone())))
+            .add_service(wire_files::files_server::FilesServer::new(FakeFiles(init)))
+            .serve_with_incoming(TcpListenerStream::new(inside)),
+    );
+    let reach_at = SocketAddr::new(address, virtax_cluster::ports::WORKERS);
+    let reach = TcpListener::bind(reach_at).await.unwrap();
+    tokio::spawn(
+        Server::builder()
+            .add_service(worker::reach_server::ReachServer::new(FakeWorker {
+                init_at,
+            }))
+            .serve_with_incoming(TcpListenerStream::new(reach)),
+    );
+    reach_at
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Raw;
+
+impl Codec for Raw {
+    type Encode = Bytes;
+    type Decode = Bytes;
+    type Encoder = Raw;
+    type Decoder = Raw;
+
+    fn encoder(&mut self) -> Raw {
+        Raw
+    }
+
+    fn decoder(&mut self) -> Raw {
+        Raw
+    }
+}
+
+impl Encoder for Raw {
+    type Item = Bytes;
+    type Error = Status;
+
+    fn encode(&mut self, item: Bytes, dst: &mut EncodeBuf<'_>) -> Result<(), Status> {
+        dst.put(item);
+        Ok(())
+    }
+}
+
+impl Decoder for Raw {
+    type Item = Bytes;
+    type Error = Status;
+
+    fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Bytes>, Status> {
+        let remaining = src.remaining();
+        Ok(Some(src.copy_to_bytes(remaining)))
+    }
+}
+
+struct FakeWorker {
+    init_at: SocketAddr,
+}
+
+#[tonic::async_trait]
+impl worker::reach_server::Reach for FakeWorker {
+    async fn call(
+        &self,
+        request: Request<Streaming<worker::CallRequest>>,
+    ) -> Result<Response<Answers<worker::Chunk>>, Status> {
+        let mut said = request.into_inner();
+        let Some(worker::CallRequest {
+            request: Some(worker::call_request::Request::Start(start)),
+        }) = said.message().await?
+        else {
+            return Err(Status::invalid_argument(
+                "a call starts with its machine and method",
+            ));
+        };
+        if start.machine != "m1" {
+            return Err(Status::not_found("no such machine"));
+        }
+        let path = PathAndQuery::try_from(start.method)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let chunks = said.filter_map(|said| match said {
+            Ok(worker::CallRequest {
+                request: Some(worker::call_request::Request::Chunk(chunk)),
+            }) => Some(Bytes::from(chunk.bytes)),
+            _ => None,
+        });
+        let channel = Endpoint::from_shared(format!("http://{}", self.init_at))
+            .map_err(|error| Status::internal(error.to_string()))?
+            .connect()
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let mut grpc = tonic::client::Grpc::new(channel);
+        grpc.ready()
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let answers = grpc
+            .streaming(Request::new(chunks), path, Raw)
+            .await?
+            .into_inner()
+            .map(|answer| {
+                answer.map(|bytes| worker::Chunk {
+                    bytes: bytes.to_vec(),
+                })
+            });
+        Ok(Response::new(Box::pin(answers)))
+    }
+}
+
+struct FakeInit(Init);
+
+fn exec_status(failed: ExecFailed) -> Status {
+    match failed {
+        ExecFailed::NoSuchUser(_) => Status::invalid_argument("the machine has no such user"),
+        ExecFailed::Unreachable(reason) => Status::unavailable(reason.to_string()),
+    }
+}
+
+fn pipe<M: Send + 'static>(
+    connection: virtax_ingress::gateway::inside::Connection,
+    mut sent: Streaming<M>,
+    bytes_of: fn(M) -> Option<Vec<u8>>,
+) -> Answers<wire::Chunk> {
+    let (mut reading, mut writing) = tokio::io::split(connection);
+    tokio::spawn(async move {
+        while let Ok(Some(said)) = sent.message().await {
+            if let Some(bytes) = bytes_of(said)
+                && writing.write_all(&bytes).await.is_err()
+            {
+                return;
+            }
+        }
+        let _ = writing.shutdown().await;
+    });
+    let (answer, answers) = mpsc::channel(WAITING);
+    tokio::spawn(async move {
+        let mut buffer = vec![0; PIECE];
+        loop {
+            match reading.read(&mut buffer).await {
+                Ok(0) | Err(_) => return,
+                Ok(read) => {
+                    let chunk = wire::Chunk {
+                        bytes: buffer[..read].to_vec(),
+                    };
+                    if answer.send(Ok(chunk)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    Box::pin(ReceiverStream::new(answers))
+}
+
+fn place(place: Option<wire::Place>) -> Result<Place, Status> {
+    match place.and_then(|place| place.at) {
+        Some(wire::place::At::Port(port)) => Ok(Place::Port {
+            port: u16::try_from(port.port).map_err(|_| Status::invalid_argument("no such port"))?,
+            address: port.address,
+        }),
+        Some(wire::place::At::Socket(path)) => Ok(Place::Socket(path)),
+        None => Err(Status::invalid_argument("no place")),
+    }
+}
+
+#[tonic::async_trait]
+impl wire::init_server::Init for FakeInit {
+    async fn exec(
+        &self,
+        request: Request<Streaming<wire::ExecRequest>>,
+    ) -> Result<Response<Answers<wire::Written>>, Status> {
+        let mut said = request.into_inner();
+        let first = said
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("no command"))?;
+        let exec = Exec {
+            command: first.command,
+            cwd: first.cwd,
+            env: first.env.into_iter().collect(),
+            user: first.user,
+            terminal: first.terminal.map(|terminal| Size {
+                columns: terminal.columns,
+                rows: terminal.rows,
+            }),
+            timeout: first.timeout.map(std::time::Duration::from_secs_f64),
+        };
+        let (typing, typed) = mpsc::channel(WAITING);
+        tokio::spawn(async move {
+            while let Ok(Some(said)) = said.message().await {
+                let Some(typed) = said.typed.and_then(|typed| typed.typed) else {
+                    continue;
+                };
+                let typed = match typed {
+                    wire::typed::Typed::Chunk(chunk) => Typed::Chunk(chunk.bytes.into()),
+                    wire::typed::Typed::Resize(size) => Typed::Resize(Size {
+                        columns: size.columns,
+                        rows: size.rows,
+                    }),
+                    wire::typed::Typed::Signal(signal) => match wire::Signal::try_from(signal) {
+                        Ok(wire::Signal::Int) => Typed::Signal(Signal::Int),
+                        Ok(wire::Signal::Term) => Typed::Signal(Signal::Term),
+                        Ok(wire::Signal::Kill) => Typed::Signal(Signal::Kill),
+                        Ok(wire::Signal::Hup) => Typed::Signal(Signal::Hup),
+                        Err(_) => continue,
+                    },
+                    wire::typed::Typed::End(_) => Typed::End,
+                };
+                if typing.send(typed).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let written = self.0.exec(exec, typed).await.map_err(exec_status)?;
+        let answers = ReceiverStream::new(written).map(|written| {
+            Ok(wire::Written {
+                written: Some(match written {
+                    Written::Output(bytes) => wire::written::Written::Output(bytes.to_vec()),
+                    Written::Errors(bytes) => wire::written::Written::Errors(bytes.to_vec()),
+                    Written::Exited(exited) => wire::written::Written::Exited(wire::Exited {
+                        exited: Some(match exited {
+                            Exited::Code(code) => wire::exited::Exited::Code(code),
+                            Exited::Signal(signal) => wire::exited::Exited::Signal(signal),
+                        }),
+                    }),
+                }),
+            })
+        });
+        Ok(Response::new(Box::pin(answers)))
+    }
+
+    async fn tunnel(
+        &self,
+        request: Request<Streaming<wire::TunnelRequest>>,
+    ) -> Result<Response<Answers<wire::Chunk>>, Status> {
+        let mut said = request.into_inner();
+        let first = said
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("no place"))?;
+        let connection = self
+            .0
+            .tunnel(place(first.to)?)
+            .await
+            .map_err(|failed| match failed {
+                TunnelFailed::NothingListens => {
+                    Status::not_found("nothing listens there inside the machine")
+                }
+                TunnelFailed::Unreachable(reason) => Status::unavailable(reason.to_string()),
+            })?;
+        Ok(Response::new(pipe(connection, said, |said| {
+            said.sent.map(|chunk| chunk.bytes)
+        })))
+    }
+
+    async fn listen(
+        &self,
+        request: Request<wire::ListenRequest>,
+    ) -> Result<Response<Answers<wire::ListenAnswer>>, Status> {
+        let at = place(request.into_inner().at)?;
+        let arrivals = self.0.listen(at).await.map_err(|failed| match failed {
+            ListenFailed::InUse => {
+                Status::failed_precondition("something inside the machine listens there already")
+            }
+            ListenFailed::Unreachable(reason) => Status::unavailable(reason.to_string()),
+        })?;
+        let answers = ReceiverStream::new(arrivals).map(|arrived| {
+            Ok(wire::ListenAnswer {
+                connection: arrived.connection.0,
+                from: arrived.from,
+            })
+        });
+        Ok(Response::new(Box::pin(answers)))
+    }
+
+    async fn accept(
+        &self,
+        request: Request<Streaming<wire::AcceptRequest>>,
+    ) -> Result<Response<Answers<wire::Chunk>>, Status> {
+        let mut said = request.into_inner();
+        let first = said
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("no connection"))?;
+        let connection = self
+            .0
+            .accept(ConnectionId(first.connection))
+            .await
+            .map_err(|failed| match failed {
+                AcceptFailed::NoSuchConnection(_) => {
+                    Status::not_found("no such connection waits to be taken")
+                }
+                AcceptFailed::Unreachable(reason) => Status::unavailable(reason.to_string()),
+            })?;
+        Ok(Response::new(pipe(connection, said, |said| {
+            said.sent.map(|chunk| chunk.bytes)
+        })))
+    }
+}
+
+struct FakeFiles(Init);
+
+fn file_status(failed: FileFailed) -> Status {
+    let reason = failed.to_string();
+    match failed {
+        FileFailed::NotFound(_) => Status::not_found(reason),
+        FileFailed::Denied(_) => Status::permission_denied(reason),
+        FileFailed::Exists(_)
+        | FileFailed::IsDirectory(_)
+        | FileFailed::NotDirectory(_)
+        | FileFailed::NotEmpty(_)
+        | FileFailed::NotRegular(_)
+        | FileFailed::Busy(_)
+        | FileFailed::CrossDevice(_)
+        | FileFailed::ReadOnly(_) => Status::failed_precondition(reason),
+        FileFailed::Loop(_)
+        | FileFailed::TooLong(_)
+        | FileFailed::BadPath
+        | FileFailed::SizeMismatch { .. } => Status::invalid_argument(reason),
+        FileFailed::NoSpace(_) => Status::resource_exhausted(reason),
+        FileFailed::IoError(_) | FileFailed::Unreachable(_) => Status::unavailable(reason),
+    }
+}
+
+fn kind(kind: EntryType) -> wire_files::EntryType {
+    match kind {
+        EntryType::File => wire_files::EntryType::File,
+        EntryType::Directory => wire_files::EntryType::Directory,
+        EntryType::Symlink => wire_files::EntryType::Symlink,
+        EntryType::Other => wire_files::EntryType::Other,
+    }
+}
+
+fn entry(entry: Entry) -> wire_files::Entry {
+    let since = entry
+        .modified
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    wire_files::Entry {
+        name: entry.name,
+        path: entry.path,
+        r#type: kind(entry.kind) as i32,
+        target: entry.target.map(|target| kind(target) as i32),
+        size: entry.size,
+        mode: entry.mode,
+        modified: Some(prost_types::Timestamp {
+            seconds: i64::try_from(since.as_secs()).unwrap_or(i64::MAX),
+            nanos: i32::try_from(since.subsec_nanos()).unwrap_or(0),
+        }),
+        uid: entry.uid,
+        gid: entry.gid,
+        symlink: entry.symlink,
+    }
+}
+
+#[tonic::async_trait]
+impl wire_files::files_server::Files for FakeFiles {
+    async fn read(
+        &self,
+        request: Request<wire_files::ReadRequest>,
+    ) -> Result<Response<Answers<wire_files::Read>>, Status> {
+        let request = request.into_inner();
+        let contents = self
+            .0
+            .read(request.path, request.offset, request.length)
+            .await
+            .map_err(file_status)?;
+        let sent = contents.bytes.len() as u64;
+        let mut said = vec![Ok(wire_files::Read {
+            read: Some(wire_files::read::Read::Entry(entry(contents.entry))),
+        })];
+        said.extend(contents.bytes.chunks(PIECE).map(|piece| {
+            Ok(wire_files::Read {
+                read: Some(wire_files::read::Read::Chunk(wire_files::Chunk {
+                    bytes: piece.to_vec(),
+                })),
+            })
+        }));
+        said.push(Ok(wire_files::Read {
+            read: Some(wire_files::read::Read::End(wire_files::End { sent })),
+        }));
+        Ok(Response::new(Box::pin(tokio_stream::iter(said))))
+    }
+
+    async fn write(
+        &self,
+        request: Request<Streaming<wire_files::WriteRequest>>,
+    ) -> Result<Response<wire_files::Entry>, Status> {
+        let mut said = request.into_inner();
+        let first = said
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("no path"))?;
+        let (sending, bytes) = mpsc::channel(WAITING);
+        if let Some(chunk) = first.bytes {
+            let _ = sending.send(Bytes::from(chunk.bytes)).await;
+        }
+        tokio::spawn(async move {
+            while let Ok(Some(said)) = said.message().await {
+                if let Some(chunk) = said.bytes
+                    && sending.send(Bytes::from(chunk.bytes)).await.is_err()
+                {
+                    return;
+                }
+            }
+        });
+        self.0
+            .write(first.path, first.mode, first.size, bytes)
+            .await
+            .map(|written| Response::new(entry(written)))
+            .map_err(file_status)
+    }
+
+    async fn stat(
+        &self,
+        request: Request<wire_files::StatRequest>,
+    ) -> Result<Response<wire_files::Entry>, Status> {
+        self.0
+            .stat(request.into_inner().path)
+            .await
+            .map(|found| Response::new(entry(found)))
+            .map_err(file_status)
+    }
+
+    async fn list(
+        &self,
+        request: Request<wire_files::ListRequest>,
+    ) -> Result<Response<Answers<wire_files::Entry>>, Status> {
+        let entries = self
+            .0
+            .list(request.into_inner().path)
+            .await
+            .map_err(file_status)?;
+        let entries: Vec<_> = entries.into_iter().map(|found| Ok(entry(found))).collect();
+        Ok(Response::new(Box::pin(tokio_stream::iter(entries))))
+    }
+
+    async fn mkdir(
+        &self,
+        request: Request<wire_files::MkdirRequest>,
+    ) -> Result<Response<wire_files::Entry>, Status> {
+        let request = request.into_inner();
+        self.0
+            .mkdir(request.path, request.mode)
+            .await
+            .map(|made| Response::new(entry(made)))
+            .map_err(file_status)
+    }
+
+    async fn remove(
+        &self,
+        request: Request<wire_files::RemoveRequest>,
+    ) -> Result<Response<wire_files::RemoveAnswer>, Status> {
+        let request = request.into_inner();
+        self.0
+            .remove(request.path, request.recursive.unwrap_or(false))
+            .await
+            .map(|removed| Response::new(wire_files::RemoveAnswer { removed }))
+            .map_err(file_status)
+    }
+
+    async fn rename(
+        &self,
+        request: Request<wire_files::RenameRequest>,
+    ) -> Result<Response<wire_files::Entry>, Status> {
+        let request = request.into_inner();
+        self.0
+            .rename(request.from, request.to, request.overwrite.unwrap_or(true))
+            .await
+            .map(|renamed| Response::new(entry(renamed)))
+            .map_err(file_status)
+    }
+
+    async fn realpath(
+        &self,
+        request: Request<wire_files::RealpathRequest>,
+    ) -> Result<Response<wire_files::RealpathAnswer>, Status> {
+        self.0
+            .realpath(request.into_inner().path)
+            .await
+            .map(|path| Response::new(wire_files::RealpathAnswer { path }))
+            .map_err(file_status)
+    }
+}

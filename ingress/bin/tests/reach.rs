@@ -1,0 +1,249 @@
+#![allow(clippy::unwrap_used)]
+
+mod worker;
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use russh::ChannelMsg;
+use russh::client::{self, Handle};
+use russh::keys::ssh_key::LineEnding;
+use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
+use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use virtax_program::testing::{Running, loopback};
+
+fn key(seed: u8) -> PrivateKey {
+    PrivateKey::new(
+        KeypairData::Ed25519(Ed25519Keypair::from_seed(&[seed; 32])),
+        "",
+    )
+    .unwrap()
+}
+
+struct Client(russh::keys::PublicKey);
+
+impl client::Handler for Client {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        Ok(match key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key.key_data() == self.0.key_data(),
+            PublicKeyOrCertificate::Certificate(_) => false,
+        })
+    }
+}
+
+async fn run(handle: &Handle<Client>, command: &str) -> (Vec<u8>, Option<u32>) {
+    let mut channel = handle.channel_open_session().await.unwrap();
+    channel.exec(true, command).await.unwrap();
+    let mut output = Vec::new();
+    let mut status = None;
+    while let Some(message) = channel.wait().await {
+        match message {
+            ChannelMsg::Data { data } => output.extend_from_slice(&data),
+            ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    (output, status)
+}
+
+#[tokio::test]
+async fn reaches_init_through_the_worker_the_machine_is_on() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("inside");
+    std::fs::create_dir(&root).unwrap();
+    let address = IpAddr::V4(loopback());
+    let on_worker = IpAddr::V4(loopback());
+    worker::start(on_worker, root.clone()).await;
+
+    let port = std::net::TcpListener::bind(SocketAddr::new(address, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let host = key(1);
+    let known = key(2);
+    let config = directory.path().join("ingress.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+            [common]
+            controls = [{{ name = "ctl-0", at = "127.0.0.1" }}]
+            kek = "kek"
+            node_key = "node key"
+
+            [own]
+            name = "ingress-0"
+            at = "{address}"
+            listen = "{address}"
+            addresses = []
+            "#
+        ),
+    )
+    .unwrap();
+    let state = directory.path().join("state.toml");
+    std::fs::write(
+        &state,
+        format!(
+            r#"
+            [[ranges]]
+            name = "ports"
+            use = "ports"
+            blocks = ["{address}/32"]
+            held = [{{ address = "{address}", by = "ingress-0" }}]
+
+            [[workers]]
+            name = "worker-0"
+            at = "{on_worker}"
+
+            [[machines]]
+            id = "m1"
+            on = "worker-0"
+            phase = "running"
+
+            [[gateways]]
+            id = "through-reach"
+            address = "{address}"
+            port = {port}
+            to = "m1"
+            host-key = """{}"""
+            keys = [{{ id = "known", key = "{}" }}]
+            "#,
+            host.to_openssh(LineEnding::LF).unwrap().as_str(),
+            known.public_key().to_openssh().unwrap()
+        ),
+    )
+    .unwrap();
+    let running = Running::start(
+        env!("CARGO_BIN_EXE_virtax-ingress"),
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "--state",
+            state.to_str().unwrap(),
+        ],
+    );
+    let at = SocketAddr::new(address, port);
+    for _ in 0..100 {
+        if TcpStream::connect(at).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let mut handle = client::connect(
+        Arc::new(client::Config::default()),
+        at,
+        Client(host.public_key().clone()),
+    )
+    .await
+    .unwrap();
+    let signed = handle
+        .authenticate_publickey("anyone", PrivateKeyWithHashAlg::new(Arc::new(known), None))
+        .await
+        .unwrap();
+    assert!(signed.success());
+
+    let (output, status) = run(&handle, "echo hi; printf %s \"$USER\" >&2; exit 3").await;
+    assert_eq!(output, b"hi\n");
+    assert_eq!(status, Some(3));
+    let mut channel = handle.channel_open_session().await.unwrap();
+    channel.exec(true, "tr a-z A-Z").await.unwrap();
+    channel.data(&b"typed in"[..]).await.unwrap();
+    channel.eof().await.unwrap();
+    let mut output = Vec::new();
+    let mut status = None;
+    while let Some(message) = channel.wait().await {
+        match message {
+            ChannelMsg::Data { data } => output.extend_from_slice(&data),
+            ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    assert_eq!(output, b"TYPED IN");
+    assert_eq!(status, Some(0));
+
+    let channel = handle.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
+        .await
+        .unwrap();
+    let mut file = sftp.create("/notes/hello.txt").await.unwrap();
+    file.write_all(b"hello through reach").await.unwrap();
+    file.shutdown().await.unwrap();
+    drop(file);
+    assert_eq!(
+        std::fs::read(root.join("notes/hello.txt")).unwrap(),
+        b"hello through reach"
+    );
+    std::fs::write(root.join("inside.txt"), b"made inside").unwrap();
+    let mut file = sftp.open("/inside.txt").await.unwrap();
+    let mut read = Vec::new();
+    file.read_to_end(&mut read).await.unwrap();
+    assert_eq!(read, b"made inside");
+    drop(file);
+    let listed: Vec<String> = sftp
+        .read_dir("/notes")
+        .await
+        .unwrap()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(listed, ["hello.txt"]);
+    assert!(sftp.metadata("/nothing-here").await.is_err());
+    drop(sftp);
+
+    let inside = TcpListener::bind(SocketAddr::new(on_worker, 0))
+        .await
+        .unwrap();
+    let served = inside.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = inside.accept().await.unwrap();
+        let mut asked = [0; 4];
+        socket.read_exact(&mut asked).await.unwrap();
+        socket.write_all(b"pong").await.unwrap();
+    });
+    let channel = handle
+        .channel_open_direct_tcpip(
+            served.ip().to_string(),
+            u32::from(served.port()),
+            "127.0.0.1",
+            1,
+        )
+        .await
+        .unwrap();
+    let mut stream = channel.into_stream();
+    stream.write_all(b"ping").await.unwrap();
+    let mut answer = [0; 4];
+    stream.read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"pong");
+
+    let closed = std::net::TcpListener::bind(SocketAddr::new(on_worker, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    assert!(
+        handle
+            .channel_open_direct_tcpip(
+                closed.ip().to_string(),
+                u32::from(closed.port()),
+                "127.0.0.1",
+                1
+            )
+            .await
+            .is_err()
+    );
+
+    drop(stream);
+    drop(handle);
+    assert!(running.stop().await.success());
+}

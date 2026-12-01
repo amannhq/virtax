@@ -20,7 +20,7 @@ use super::{
 };
 use crate::state::Learned;
 
-mod proto {
+pub mod proto {
     tonic::include_proto!("virtax.worker");
 }
 
