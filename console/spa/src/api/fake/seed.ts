@@ -312,7 +312,7 @@ function seedWorld(): World {
       held: [16, 17, 18, 19, 20, 21, 22, 23].map((last, index) => ({ address: `203.0.113.${last}`, by: index < 4 ? "ing-0" : "ing-1" })),
     },
     { name: "web", use: "hosts", blocks: ["203.0.113.8/30"], held: [8, 9, 10, 11].map((last, index) => ({ address: `203.0.113.${last}`, by: index < 2 ? "ing-0" : "ing-1" })) },
-    { name: "office", use: "ports", blocks: ["198.51.100.40/31"], held: [{ address: "198.51.100.40", by: "ing-1" }] },
+    { name: "office", use: "ports", blocks: ["198.51.100.40/31"], only: [{ from: 3389, to: 3389 }, { from: 40000, to: 40999 }], held: [{ address: "198.51.100.40", by: "ing-1" }] },
   ];
   world.ranges = ranges;
   const hostAddresses = ranges[1].held.map((held) => held.address);
