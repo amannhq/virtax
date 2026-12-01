@@ -16,6 +16,7 @@ pub const EVENTS: u64 = 0xc;
 pub enum Event {
     Generation = 1,
     Slots = 2,
+    Processors = 4,
 }
 
 #[derive(Default)]

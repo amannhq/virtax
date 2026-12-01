@@ -30,6 +30,7 @@ pub trait Function: Send {
     fn thaw(&mut self);
     fn save(&mut self) -> anyhow::Result<saved::Device>;
     fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()>;
+    fn config_changed(&mut self) {}
 }
 
 pub struct Config {
@@ -207,6 +208,12 @@ impl Root {
                 function.stale().then(|| (slot, function.label().clone()))
             })
             .collect()
+    }
+
+    pub fn config_changed(&mut self, slot: usize) {
+        if let Some(Some(function)) = self.functions.get_mut(slot) {
+            function.config_changed();
+        }
     }
 
     pub fn functions(&mut self) -> impl Iterator<Item = &mut Box<dyn Function>> {
