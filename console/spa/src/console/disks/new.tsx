@@ -21,7 +21,7 @@ type Origin = "empty" | "image" | "url" | "copy";
 
 const gib = 1024 ** 3;
 
-export function NewDisk({ from }: { from?: { copy: DiskId } }) {
+export function NewDisk({ from, made, close: leave = close }: { from?: { copy: DiskId }; made?: (disk: Disk) => void; close?: () => void }) {
   const [origin, setOrigin] = useState<Origin>(from ? "copy" : "empty");
   const [size, setSize] = useState<number | undefined>(10 * gib);
   const [image, setImage] = useState("");
@@ -81,13 +81,14 @@ export function NewDisk({ from }: { from?: { copy: DiskId } }) {
       return;
     }
     tell({ tone: "done", says: `Created the disk ${called(answer, answer.id)}` });
-    go({ at: "disks", open: answer.id, narrowed: here().narrowed });
+    if (made) made(answer);
+    else go({ at: "disks", open: answer.id, narrowed: here().narrowed });
     settled(() => api.disk.ready({ disk: answer.id }));
   }
 
   return (
-    <Sheet title="New disk" breadth="narrow" unsaved={unsaved} close={close}>
-      <Form submit="Create disk" does={create} cancel={close} failure={failure} ready={ready}>
+    <Sheet title="New disk" breadth="narrow" unsaved={unsaved} close={leave}>
+      <Form submit="Create disk" does={create} cancel={leave} failure={failure} ready={ready}>
         <Section title="What it holds">
           <SelectField<Origin>
             label="Start from"
