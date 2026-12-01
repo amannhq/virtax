@@ -16,10 +16,12 @@ mod certificate;
 mod cluster;
 mod disk;
 mod failure;
+mod fs;
 mod gate;
 mod gateway;
 mod health;
 mod host;
+mod inside;
 mod issuer;
 mod limits;
 mod machine;
@@ -28,6 +30,7 @@ mod operator;
 mod point;
 mod port;
 mod range;
+mod reach;
 mod secret;
 mod services;
 mod signing;
@@ -37,12 +40,12 @@ use virtax_control_api::access::access_server::AccessServer;
 use virtax_control_api::certificate::certificate_server::CertificateServer;
 use virtax_control_api::cluster::cluster_server::ClusterServer;
 use virtax_control_api::disk::disk_server::DiskServer;
-use virtax_control_api::fs::fs_server::{self, FsServer};
+use virtax_control_api::fs::fs_server::FsServer;
 use virtax_control_api::gateway::gateway_server::GatewayServer;
 use virtax_control_api::guest_service::guest_service_server::GuestServiceServer;
 use virtax_control_api::host::host_server::HostServer;
 use virtax_control_api::host_service::host_service_server::HostServiceServer;
-use virtax_control_api::inside::inside_server::{self, InsideServer};
+use virtax_control_api::inside::inside_server::InsideServer;
 use virtax_control_api::issuer::issuer_server::IssuerServer;
 use virtax_control_api::machine::machine_server::MachineServer;
 use virtax_control_api::network::network_server::NetworkServer;
@@ -69,9 +72,6 @@ enum Command {
         name: Option<String>,
     },
 }
-
-impl inside_server::Inside for Api {}
-impl fs_server::Fs for Api {}
 
 #[tokio::main]
 async fn main() -> ExitCode {

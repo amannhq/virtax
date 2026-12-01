@@ -48,3 +48,24 @@ pub fn no_leader() -> Status {
 pub fn refused<F: virtax_cluster::apply::Failure>(failure: &F) -> Status {
     self::failure(F::CLASS.code(), F::REASON, F::NAME, failure)
 }
+
+fn decoded(status: &Status) -> Option<RpcStatus> {
+    RpcStatus::decode(status.details()).ok()
+}
+
+pub fn detail_name(status: &Status) -> Option<String> {
+    let decoded = decoded(status)?;
+    let detail = decoded.details.first()?;
+    detail
+        .type_url
+        .strip_prefix("type.googleapis.com/")
+        .map(str::to_owned)
+}
+
+pub fn renamed(status: &Status, name: &str) -> Status {
+    let detail = decoded(status)
+        .and_then(|decoded| decoded.details.into_iter().next())
+        .map(|detail| detail.value)
+        .unwrap_or_default();
+    encoded(status.code(), status.message(), name, detail)
+}

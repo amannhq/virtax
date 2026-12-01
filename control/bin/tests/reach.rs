@@ -1,0 +1,307 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::time::Duration;
+
+use prost::Message;
+use tokio_stream::{Stream, StreamExt};
+use tonic::transport::Server;
+use tonic::{Code, Request, Response, Status, Streaming};
+use virtax_cluster::proto::nodes_client::NodesClient;
+use virtax_cluster::proto::{
+    Change, Learner, ProposeRequest, ReadyDisk, Reported, Transition, Worker, change, learner,
+    reported,
+};
+use virtax_cluster::{configuration::NodeKey, ports, proof::NodeProof};
+use virtax_control_api::PORT;
+use virtax_control_api::cluster::cluster_client::ClusterClient;
+use virtax_control_api::disk::disk_client::DiskClient;
+use virtax_control_api::fs::fs_client::FsClient;
+use virtax_control_api::machine::machine_client::MachineClient;
+use virtax_control_api::{cluster, disk, fs, machine};
+use virtax_init_proto::files;
+use virtax_machine::proto::{FromOci, Inside, Phase, Run, Size, Start, start};
+use virtax_program::testing::{Running, tcp};
+
+mod worker {
+    tonic::include_proto!("virtax.worker");
+}
+
+use worker::reach_server::{Reach, ReachServer};
+use worker::{CallRequest, Chunk, ConsoleRequest, call_request, console_request};
+
+type Pieces = Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
+
+struct Fake;
+
+fn not_found(path: &[u8]) -> Status {
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct Any {
+        #[prost(string, tag = "1")]
+        type_url: String,
+        #[prost(bytes = "vec", tag = "2")]
+        value: Vec<u8>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct RpcStatus {
+        #[prost(int32, tag = "1")]
+        code: i32,
+        #[prost(string, tag = "2")]
+        message: String,
+        #[prost(message, repeated, tag = "3")]
+        details: Vec<Any>,
+    }
+    let detail = files::NotFound {
+        path: path.to_vec(),
+    };
+    let details = RpcStatus {
+        code: Code::NotFound as i32,
+        message: "nothing is at the path".to_owned(),
+        details: vec![Any {
+            type_url: "type.googleapis.com/virtax.files.NotFound".to_owned(),
+            value: detail.encode_to_vec(),
+        }],
+    };
+    Status::with_details(
+        Code::NotFound,
+        "nothing is at the path",
+        details.encode_to_vec().into(),
+    )
+}
+
+#[tonic::async_trait]
+impl Reach for Fake {
+    type ConsoleStream = Pieces;
+    type CallStream = Pieces;
+
+    async fn console(
+        &self,
+        request: Request<Streaming<ConsoleRequest>>,
+    ) -> Result<Response<Pieces>, Status> {
+        let mut typed = request.into_inner();
+        let Some(console_request::Request::Start(_)) =
+            typed.message().await?.and_then(|first| first.request)
+        else {
+            return Err(Status::invalid_argument("no start"));
+        };
+        Ok(Response::new(Box::pin(typed.filter_map(
+            |piece| match piece {
+                Ok(ConsoleRequest {
+                    request: Some(console_request::Request::Chunk(chunk)),
+                }) => Some(Ok(chunk)),
+                _ => None,
+            },
+        ))))
+    }
+
+    async fn call(
+        &self,
+        request: Request<Streaming<CallRequest>>,
+    ) -> Result<Response<Pieces>, Status> {
+        let proven = request
+            .metadata()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            == Some("Bearer node-key");
+        if !proven {
+            return Err(Status::permission_denied("no node key"));
+        }
+        let mut said = request.into_inner();
+        let Some(call_request::Request::Start(start)) =
+            said.message().await?.and_then(|first| first.request)
+        else {
+            return Err(Status::invalid_argument("no start"));
+        };
+        let Some(call_request::Request::Chunk(asked)) =
+            said.message().await?.and_then(|next| next.request)
+        else {
+            return Err(Status::invalid_argument("no request"));
+        };
+        assert_eq!(start.method, "/virtax.files.Files/Stat");
+        let asked = files::StatRequest::decode(asked.bytes.as_slice())
+            .expect("the control node sends a stat request");
+        if asked.path != b"/etc/hostname" {
+            return Err(not_found(&asked.path));
+        }
+        let entry = files::Entry {
+            name: b"hostname".to_vec(),
+            path: asked.path,
+            size: 7,
+            mode: 0o644,
+            ..Default::default()
+        };
+        Ok(Response::new(Box::pin(tokio_stream::iter([Ok(Chunk {
+            bytes: entry.encode_to_vec(),
+        })]))))
+    }
+}
+
+#[tokio::test]
+async fn files_and_the_console_reach_a_machine_through_its_worker() {
+    let directory = tempfile::tempdir().unwrap();
+    let [_, b, c, _] = virtax_program::testing::loopback().octets();
+    let control = Ipv4Addr::new(127, b, c, 10);
+    let worker = Ipv4Addr::new(127, b, c, 21);
+    tokio::spawn(
+        Server::builder()
+            .add_service(ReachServer::new(Fake))
+            .serve(SocketAddr::new(IpAddr::V4(worker), ports::WORKERS)),
+    );
+    let config = directory.path().join("control.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+            [common]
+            controls = [{{ name = "ctl-0", at = "{control}" }}]
+            kek = "kek"
+            node_key = "node-key"
+
+            [own]
+            name = "ctl-0"
+            at = "{control}"
+            listen = "{control}"
+            keep = "{keep}"
+            "#,
+            keep = directory.path().join("keep").display()
+        ),
+    )
+    .unwrap();
+    let mut running = Running::start(
+        env!("CARGO_BIN_EXE_virtax-control"),
+        &["--config", config.to_str().unwrap(), "--open"],
+    );
+    let api = tcp(&mut running, SocketAddr::new(control.into(), PORT)).await;
+    let key: NodeKey = toml::Value::String("node-key".to_owned())
+        .try_into()
+        .unwrap();
+    let nodes_at = tcp(&mut running, SocketAddr::new(control.into(), ports::NODES)).await;
+    let mut up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
+    let mut report = async |what: reported::Reported| {
+        up.propose(ProposeRequest {
+            from: "worker-0".to_owned(),
+            change: Some(Change {
+                change: Some(change::Change::Reported(Reported {
+                    reported: Some(what),
+                })),
+            }),
+        })
+        .await
+        .unwrap();
+    };
+
+    let mut cluster = ClusterClient::new(api.clone());
+    loop {
+        let joined = cluster
+            .join(cluster::JoinRequest {
+                node: Some(Learner {
+                    kind: Some(learner::Kind::Worker(Worker {
+                        name: "worker-0".to_owned(),
+                        at: worker.to_string(),
+                    })),
+                }),
+            })
+            .await;
+        if joined.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let made = DiskClient::new(api.clone())
+        .create(disk::CreateRequest {
+            size: 1 << 30,
+            described: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    report(reported::Reported::Ready(ReadyDisk {
+        disk: made.id.clone(),
+        size: 0,
+        says: None,
+    }))
+    .await;
+    let mut machines = MachineClient::new(api.clone());
+    let placed = machines
+        .create(machine::CreateRequest {
+            start: Some(Start {
+                from: Some(start::From::Oci(Box::new(FromOci {
+                    disk: made.id.clone(),
+                    size: Some(Size {
+                        cpus: 1,
+                        memory: 1 << 30,
+                        most: None,
+                    }),
+                    inside: Some(Inside {
+                        run: Some(Run {
+                            command: vec!["sleep".to_owned()],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                }))),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    let mut fs = FsClient::new(api.clone());
+    let early = fs
+        .stat(fs::StatRequest {
+            machine: placed.id.clone(),
+            path: b"/etc/hostname".to_vec(),
+            user: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(early.code(), Code::FailedPrecondition);
+
+    report(reported::Reported::Transition(Transition {
+        machine: placed.id.clone(),
+        to: Phase::Running as i32,
+    }))
+    .await;
+    let entry = fs
+        .stat(fs::StatRequest {
+            machine: placed.id.clone(),
+            path: b"/etc/hostname".to_vec(),
+            user: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(entry.name, b"hostname");
+    assert_eq!(entry.size, 7);
+    let missing = fs
+        .stat(fs::StatRequest {
+            machine: placed.id.clone(),
+            path: b"/nowhere".to_vec(),
+            user: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), Code::NotFound);
+    let detail: fs::NotFound =
+        virtax_program::failure_detail(&missing, "virtax.control.fs.NotFound").unwrap();
+    assert_eq!(detail.path, b"/nowhere");
+
+    let typed = tokio_stream::iter([
+        machine::ConsoleRequest {
+            request: Some(machine::console_request::Request::Machine(
+                placed.id.clone(),
+            )),
+        },
+        machine::ConsoleRequest {
+            request: Some(machine::console_request::Request::Typed(machine::Chunk {
+                bytes: b"echo".to_vec(),
+            })),
+        },
+    ]);
+    let mut written = machines.console(typed).await.unwrap().into_inner();
+    let echoed = written.next().await.unwrap().unwrap();
+    assert_eq!(echoed.bytes, b"echo");
+
+    drop((fs, machines, cluster, written, api));
+    assert!(running.stop().await.success());
+}

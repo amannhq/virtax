@@ -222,6 +222,7 @@ impl Read {
             path: self.file.clone().into_bytes(),
             offset: self.offset,
             length: self.length,
+            user: None,
         };
         let mut interrupt = listen_for(SignalKind::interrupt())?;
         let mut answers = cx.control().await?.fs.read(request).await?.into_inner();
@@ -417,6 +418,7 @@ impl Write {
                 path: self.file.into_bytes(),
                 mode: self.mode,
                 size,
+                user: None,
             })),
         };
         let (sender, receiver) = mpsc::channel(16);
@@ -467,6 +469,7 @@ impl Stat {
         let request = api::StatRequest {
             machine: self.machine,
             path: self.at.into_bytes(),
+            user: None,
         };
         let entry = cx.control().await?.fs.stat(request).await?.into_inner();
         cx.out.answer(json::of(&entry, ENTRY), entry_item(&entry));
@@ -487,6 +490,7 @@ impl List {
         let request = api::ListRequest {
             machine: self.machine,
             path: self.directory.into_bytes(),
+            user: None,
         };
         let mut interrupt = listen_for(SignalKind::interrupt())?;
         let mut listed = cx.control().await?.fs.list(request).await?.into_inner();
@@ -525,6 +529,7 @@ impl Mkdir {
             machine: self.machine,
             path: self.directory.into_bytes(),
             mode: self.mode,
+            user: None,
         };
         let entry = cx.control().await?.fs.mkdir(request).await?.into_inner();
         let view = View::Text(format!("Made {}.", written(&entry.path)));
@@ -549,6 +554,7 @@ impl Remove {
             machine: self.machine,
             path: self.at.into_bytes(),
             recursive: self.recursive.then_some(true),
+            user: None,
         };
         let answer = cx.control().await?.fs.remove(request).await?.into_inner();
         let view = View::Text(format!("Removed {}.", written(&answer.removed)));
@@ -580,6 +586,7 @@ impl Rename {
             from: self.from.into_bytes(),
             to: self.to.into_bytes(),
             overwrite: Some(!self.keep),
+            user: None,
         };
         let entry = cx.control().await?.fs.rename(request).await?.into_inner();
         let view = View::Text(format!("Moved to {}.", written(&entry.path)));
@@ -601,6 +608,7 @@ impl Realpath {
         let request = api::RealpathRequest {
             machine: self.machine,
             path: self.at.into_bytes(),
+            user: None,
         };
         let answer = cx.control().await?.fs.realpath(request).await?.into_inner();
         let view = View::Text(written(&answer.path));
