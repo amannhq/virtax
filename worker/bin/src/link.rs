@@ -124,6 +124,7 @@ pub struct Heard {
     pub fetched: BTreeMap<PointId, Saved>,
     pub frozen: BTreeMap<VolumeName, LayerName>,
     pub local: Option<Vec<LocalLayer>>,
+    pub kept: BTreeSet<PointId>,
 }
 
 #[derive(Default)]
@@ -337,6 +338,13 @@ async fn hear<C: Cluster>(
                         heard.frozen.insert(volume.clone(), live.clone());
                     });
                     cluster.register(Change::Frozen { volume, live });
+                }
+                T::Kept(kept) => {
+                    let point = PointId::from(kept.point);
+                    heard.change(|heard| {
+                        heard.kept.insert(point.clone());
+                    });
+                    cluster.register(Change::Kept(point));
                 }
                 told => match change(told, cluster.node()) {
                     Some(change) => cluster.register(change),

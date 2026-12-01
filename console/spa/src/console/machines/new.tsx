@@ -10,7 +10,6 @@ import { SelectField } from "@/ui/select-field";
 import { Sheet } from "@/ui/sheet";
 import { SizeField } from "@/ui/size-field";
 import { StatusMark } from "@/ui/status";
-import { SwitchField } from "@/ui/switch-field";
 import { api } from "../console";
 import { Describing } from "../describe";
 import { close, go } from "../places";
@@ -110,43 +109,15 @@ export function NewMachine({ from }: { from?: { point: PointId } | { disk: DiskI
           </Section>
         )}
         <DeviceFields draft={draft} set={set} />
-        <Section title="Where and when idle">
-          <div className="flex flex-col gap-l">
-            <SelectField<NodeName>
-              label="Worker"
-              shape="menu"
-              none="The worker the cluster picks"
-              options={workers.map((worker) => ({ value: worker, label: worker }))}
-              chosen={draft.on}
-              choose={(on) => set({ ...draft, on })}
-            />
-            <div className="grid grid-cols-2 items-start gap-m">
-              <NumberField
-                label="Pause after idle"
-                unit="seconds"
-                holds={draft.idle.pauseAfter}
-                set={(pauseAfter) => set({ ...draft, idle: { ...draft.idle, pauseAfter } })}
-                least={1}
-                optional
-                hint="Never, when empty. The next packet for it resumes it."
-              />
-              <NumberField
-                label="Hibernate after idle"
-                unit="seconds"
-                holds={draft.idle.hibernateAfter}
-                set={(hibernateAfter) => set({ ...draft, idle: { ...draft.idle, hibernateAfter } })}
-                least={1}
-                optional
-                hint="Never, when empty."
-              />
-            </div>
-            <SwitchField
-              label="Wake on a connection"
-              on={draft.idle.wakeOnConnection ?? false}
-              set={(wakeOnConnection) => set({ ...draft, idle: { ...draft.idle, wakeOnConnection } })}
-              says="Wake it from hibernation when a connection arrives for it through a public port or a host."
-            />
-          </div>
+        <Section title="Where">
+          <SelectField<NodeName>
+            label="Worker"
+            shape="menu"
+            none="The worker the cluster picks"
+            options={workers.map((worker) => ({ value: worker, label: worker }))}
+            chosen={draft.on}
+            choose={(on) => set({ ...draft, on })}
+          />
         </Section>
         <Describing described={draft.described} set={(described) => set({ ...draft, described })} />
         {steps.length > 0 && (

@@ -439,6 +439,7 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::PlugDevice(change) => plug(state, change),
         Change::UnplugDevice(change) => unplug(state, change),
         Change::SetEgress(change) => egress(state, change),
+        Change::SetNames(change) => set_names(state, change),
         Change::SetEnvironment(change) => environment(state, change),
         Change::SetServices(change) => services(state, change),
         Change::UpdatePoint(change) => {
@@ -1001,8 +1002,17 @@ fn frozen_layers(state: &mut proto::State, disk: &str, live: &str) -> Vec<proto:
     let Some(at) = volume_at(state, disk) else {
         return Vec::new();
     };
+    let empty = state.volumes[at].open.is_none()
+        && state.volumes[at]
+            .chain
+            .last()
+            .filter(|top| top.is() == Is::Live)
+            .is_some_and(|top| !pool::has_segments(state, &disk_layer(&top.layer)));
     let volume = &mut state.volumes[at];
-    freeze(volume, live);
+    match volume.chain.last_mut() {
+        Some(top) if empty => top.layer = String::from(live),
+        _ => freeze(volume, live),
+    }
     let chain: Vec<_> = volume
         .chain
         .iter()
@@ -1011,6 +1021,31 @@ fn frozen_layers(state: &mut proto::State, disk: &str, live: &str) -> Vec<proto:
         .collect();
     stored(state, disk_layer(live));
     chain
+}
+
+fn empty(state: &mut proto::State, layer: &str) -> Applied {
+    given(layer, "the empty layer")?;
+    let name = disk_layer(layer);
+    let named = state
+        .volumes
+        .iter()
+        .filter(|volume| volume.chain.iter().any(|known| known.layer == layer));
+    let mut frozen = false;
+    for volume in named {
+        if volume.open.is_some() {
+            return Err(malformed("a layer that no open volume has"));
+        }
+        frozen |= volume
+            .chain
+            .iter()
+            .any(|known| known.layer == layer && known.is() == Is::Frozen);
+    }
+    if !frozen || pool::has_segments(state, &name) {
+        return Err(malformed("a frozen layer that nothing was ever written to"));
+    }
+    stored(state, name).whole = true;
+    settle_points(state);
+    noted()
 }
 
 fn hold_addresses(state: &mut proto::State, hold: proto::HoldAddresses) -> Applied {
@@ -1240,6 +1275,7 @@ fn placed_device(
                 egress: Some(net.egress.unwrap_or(model::Egress {
                     egress: Some(model::egress::Egress::Everything(true)),
                 })),
+                names: net.names,
             }))
         }
         None => Err(malformed("the device's kind")),
@@ -1731,6 +1767,24 @@ fn egress(state: &mut proto::State, change: proto::SetEgress) -> Applied {
     Ok(Answer::of(machine))
 }
 
+fn set_names(state: &mut proto::State, change: proto::SetNames) -> Applied {
+    let at = machine_at(state, &change.machine)?;
+    let machine = &mut state.machines[at];
+    let net = machine
+        .shape
+        .iter_mut()
+        .flat_map(|shape| shape.devices.iter_mut())
+        .find_map(|device| match device.kind.as_mut() {
+            Some(model::device::Kind::Net(net)) if net.name == change.net => Some(net),
+            _ => None,
+        });
+    let Some(net) = net else {
+        return Err(model::NoSuchDevice { name: change.net }.into());
+    };
+    net.names = change.names;
+    Ok(Answer::of(machine))
+}
+
 fn inside_of(state: &proto::State, at: usize) -> Result<(), Refusal> {
     let machine = &state.machines[at];
     if machine.shape.as_ref().map(model::Shape::kind) == Some(Kind::Efi) {
@@ -2186,6 +2240,7 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
         Some(Reported::Unreadable(unreadable)) => images::unreadable(state, unreadable),
         Some(Reported::Moved(report)) => moved(state, report),
         Some(Reported::Stayed(report)) => stayed(state, report),
+        Some(Reported::Empty(layer)) => empty(state, &layer),
         Some(Reported::Taken(taken)) => {
             given(&taken.point, "the point that was taken")?;
             let of = taken
@@ -2479,6 +2534,7 @@ mod tests {
                     network: String::from("n1"),
                     address: String::from(address),
                     egress: None,
+                    names: vec![String::from("db.backend.internal")],
                 })),
             }],
             on: String::from("w1"),
@@ -2701,6 +2757,7 @@ mod tests {
                 }),
             })),
         );
+        grant(&mut state, 0, &disk_layer("l1"));
         let copy: model::Disk = done(apply(
             &mut state,
             change(Change::CopyDisk(proto::CopyDisk {
@@ -3293,6 +3350,85 @@ mod tests {
         assert_eq!(refusal.detail_type, "virtax.machine.NoSuchPoint");
     }
 
+    fn whole(state: &proto::State, layer: &str) -> bool {
+        state
+            .layers
+            .iter()
+            .any(|known| known.layer == Some(disk_layer(layer)) && known.whole)
+    }
+
+    #[test]
+    fn a_copy_of_a_disk_never_written_has_no_empty_frozen_layer_and_its_machine_can_start() {
+        let mut state = cluster();
+        let mut at = 0;
+        from_image(&mut state, "d5");
+        done::<model::Disk>(resolve(&mut state, "d5", ALPINE));
+        written(&mut state, &mut at, &disk_layer(ALPINE_LAYER));
+        made(&mut state, "d5", &alpine_says());
+        done::<model::Disk>(apply(
+            &mut state,
+            change(Change::CopyDisk(proto::CopyDisk {
+                id: String::from("d6"),
+                made: None,
+                disk: String::from("d5"),
+                described: None,
+                live: String::from("d6-live"),
+                source_live: String::from("d5-live-2"),
+            })),
+        ));
+        assert_eq!(
+            chain(&state, "d6"),
+            [
+                (String::from(ALPINE_LAYER), Is::Frozen),
+                (String::from("d6-live"), Is::Live)
+            ]
+        );
+        assert_eq!(
+            chain(&state, "d5"),
+            [
+                (String::from(ALPINE_LAYER), Is::Frozen),
+                (String::from("d5-live-2"), Is::Live)
+            ]
+        );
+        for (layer, is) in chain(&state, "d6") {
+            if is == Is::Frozen {
+                assert!(whole(&state, &layer), "{layer} is whole");
+            }
+        }
+        let placed: proto::Placed = done(apply(&mut state, efi_machine("m9", "d6", "10.1.0.9")));
+        assert_eq!(placed.id, "m9");
+    }
+
+    #[test]
+    fn a_frozen_layer_nothing_was_written_to_is_recorded_empty_and_whole() {
+        let mut state = cluster();
+        let mut at = 0;
+        from_image(&mut state, "d5");
+        done::<model::Disk>(resolve(&mut state, "d5", ALPINE));
+        written(&mut state, &mut at, &disk_layer(ALPINE_LAYER));
+        made(&mut state, "d5", &alpine_says());
+        let volume = volume_at(&state, "d5").unwrap();
+        state.volumes[volume]
+            .chain
+            .last_mut()
+            .unwrap()
+            .set_is(Is::Frozen);
+        state.volumes[volume]
+            .chain
+            .push(chain_layer("d5-live-2", Is::Live));
+        let empty = |layer: &str| Reported::Empty(String::from(layer));
+        assert_eq!(
+            refused(report(&mut state, empty(ALPINE_LAYER))).detail_type,
+            "virtax.cluster.Malformed"
+        );
+        assert_eq!(
+            refused(report(&mut state, empty("d5-live-2"))).detail_type,
+            "virtax.cluster.Malformed"
+        );
+        done::<proto::Noted>(report(&mut state, empty("d5-live")));
+        assert!(whole(&state, "d5-live"));
+    }
+
     #[test]
     fn a_machine_moves_only_when_its_worker_says_so() {
         let mut state = cluster();
@@ -3385,6 +3521,33 @@ mod tests {
         assert_eq!(running.from, None);
         assert_eq!(running.on.as_deref(), Some(other));
         assert!(state.taken.iter().all(|known| known.point != "m1.move.1"));
+    }
+
+    #[test]
+    fn a_nets_names_are_kept_in_its_shape_and_replaced_whole() {
+        let mut state = cluster();
+        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        let names_of = |state: &proto::State| -> Vec<String> {
+            nets(state.machines[0].shape.as_ref())
+                .flat_map(|net| net.names.clone())
+                .collect()
+        };
+        assert_eq!(names_of(&state), ["db.backend.internal"]);
+        let set = |net: &str, names: &[&str]| {
+            change(Change::SetNames(proto::SetNames {
+                machine: String::from("m1"),
+                net: String::from(net),
+                names: names.iter().map(|name| String::from(*name)).collect(),
+            }))
+        };
+        done::<proto::Placed>(apply(&mut state, set("eth0", &["db", "primary.db"])));
+        assert_eq!(names_of(&state), ["db", "primary.db"]);
+        assert_eq!(
+            refused(apply(&mut state, set("eth9", &["db"]))).detail_type,
+            "virtax.machine.NoSuchDevice"
+        );
+        done::<proto::Placed>(apply(&mut state, set("eth0", &[])));
+        assert!(names_of(&state).is_empty());
     }
 
     #[test]

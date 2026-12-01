@@ -146,6 +146,7 @@ message Change {
     Pair pair = 101;
     ApprovePairing approve_pairing = 102;
     TakePairing take_pairing = 103;
+    SetNames set_names = 104;
     SetOwnNames set_own_names = 97;
     GivenCertificate given_certificate = 84;
     IssueCertificate issue_certificate = 85;
@@ -350,5 +351,6 @@ message Reported {
     Unreadable unreadable = 14;
     Moved moved = 15;
     Stayed stayed = 16;
+    string empty = 17;
   }
 }
