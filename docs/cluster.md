@@ -1,0 +1,73 @@
+# The cluster
+
+A cluster is control nodes, workers and ingress nodes. Each runs one program: `virtax-control`, `virtax-worker` or `virtax-ingress`. Each is given a configuration file when it starts. One part of the configuration is common and the same on every node: the control nodes, the ranges of outside addresses, the issuers of certificates, the pool. The rest is the node's own.
+
+```text
+$ vx node list
+NAME       KIND     ADDRESS    MEMBERSHIP  PLACEMENT  HEALTH  BUILD
+control-1  control  10.0.0.1                                  4c1d07e9a2b35f86
+control-2  control  10.0.0.2                                  4c1d07e9a2b35f86
+control-3  control  10.0.0.3                                  4c1d07e9a2b35f86
+ingress-1  ingress  10.0.0.21  serving                alive   4c1d07e9a2b35f86
+worker-1   worker   10.0.0.11  serving     included   alive   4c1d07e9a2b35f86
+worker-2   worker   10.0.0.12  serving     included   alive   4c1d07e9a2b35f86
+```
+
+## Control nodes
+
+The control nodes are listed in the common configuration and do not change while the cluster runs. They elect a leader, which puts every change in order, and a change counts once more than half of them have agreed to it. With three control nodes the cluster keeps working while one is down. With five, while two are.
+
+While a new leader is being elected, which takes a few seconds, changes are refused with `no control node is leading right now` and can be tried again. Reads go on: every node answers from its own copy of the state.
+
+Every control node serves the API, and a console runs beside each one. `vx cluster leader` shows which node leads, and each new leader as it is elected.
+
+## Workers and ingress nodes
+
+A worker or an ingress node becomes a member when the cluster is told where to reach it:
+
+```text
+$ vx node join worker-3 worker 10.0.0.13
+```
+
+From then on the leader sends it every change, and it reports back what happens on it. A member that sends nothing for 30 seconds, or what its configuration says, is marked `dead`, and `alive` again as soon as it sends. Nothing is moved off a dead node: its machines are where it last said they were until it comes back.
+
+Every node works out its copy of the state from the changes with the program it runs, so all of them must run the same build. `vx cluster version` says which build the cluster runs and names any node that runs another.
+
+## Placement
+
+A machine goes on a worker when it is made, started or woken, and when it moves. The cluster picks one of the workers that are serving, included and alive, and that have:
+
+- at least as many processors as the machine,
+- room for the machine's memory beside what is really in use on the worker now,
+- room within the worker's ratio: the memory of all its machines, this one too, is no more than its memory times the ratio.
+
+The ratio is how far a worker is overcommitted, because machines seldom use all the memory they are given. Each worker's configuration sets its own, and it is 2 until the worker says otherwise. Of the workers that can take the machine, it goes on the one that has been given the least for its size, so machines made at the same moment spread out. When none can take it, the request is refused with `no worker has room for the machine`.
+
+`--on` on `vx machine create` and `--to` on `vx machine move` pick the worker yourself.
+
+A stopped or hibernated machine is on no worker and uses nothing of any.
+
+## Taking a worker out of service
+
+```text
+$ vx node exclude worker-2
+$ vx node drain worker-2
+Worker worker-2 is draining.
+```
+
+`exclude` stops new machines from being placed on the worker. The ones it has stay and keep running. `include` undoes it.
+
+`drain` does that and also moves every running or paused machine off the worker, a few at a time, without stopping them. The worker is `drained` once no machine is on it. `undrain` lets it serve again. A drained worker can leave the cluster with `vx node leave`, and so can an ingress node at any time. An ingress node that leaves cuts the connections through it.
+
+## Following what happens
+
+`vx cluster events` shows every change as the cluster agrees on it, each with its place in the cluster's history:
+
+```text
+$ vx cluster events --machine mch_4e2d81f6a09c4b37d512
+2026-12-01 16:12:31Z  1043  machine-created  mch_4e2d81f6a09c4b37d512
+2026-12-01 16:12:35Z  1047  machine-phase  mch_4e2d81f6a09c4b37d512 stopped → running
+2026-12-01 16:14:41Z  1102  point-captured  pnt_6f2b9c0e4a7d4183b5e9
+```
+
+It runs until you interrupt it. `--after` starts from an earlier place, to catch up on what you missed.
