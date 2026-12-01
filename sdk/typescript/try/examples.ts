@@ -72,6 +72,7 @@ function quiet<T>(run: () => Promise<T>): Promise<T> {
 
 async function attempt<T>(name: string, run: () => Promise<T>, limit = seconds): Promise<T | undefined> {
   const before = new Set(calls.pending.keys());
+  calls.answered = undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const outcome = await Promise.race([
     quiet(run).then(
@@ -97,7 +98,7 @@ async function attempt<T>(name: string, run: () => Promise<T>, limit = seconds):
   const error = (outcome as { error?: unknown }).error;
   const at = error && typeof error === "object" ? sdkCall.get(error) : undefined;
   const operation = error instanceof VirtaxError ? calls.failedAt.get(error) : undefined;
-  const where = [at, operation ?? (error instanceof VirtaxError ? "no call made" : undefined)].filter(Boolean).join(" -> ");
+  const where = [at, operation ?? (error instanceof VirtaxError ? (calls.answered ? `after ${calls.answered} answered` : "no call made") : undefined)].filter(Boolean).join(" -> ");
   say(`fail  ${name}${where ? ` at ${where}` : ""}: ${describeFailure(error)}`);
   results.push({ name, ok: false });
   return undefined;
