@@ -713,3 +713,51 @@ async fn a_hibernation_whose_first_wait_fails_after_its_state_was_kept_completes
     );
     bench.end().await;
 }
+
+#[tokio::test]
+async fn a_machine_that_starts_paused_is_told_to_begin_only_once_it_is_resumed() {
+    let bench = Bench::new().await;
+    bench.create("m-paused", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-paused", Phase::Running)).await;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-paused".into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    want(&bench.local, phase_of("m-paused", Phase::Stopped)).await;
+    let before = begun_of(&bench.processes.begun, "m-paused").len();
+    bench
+        .local
+        .change(|state| {
+            if let Some(machine) = state.machines.get_mut(&MachineId::from("m-paused")) {
+                machine.begin = Some(begin_of("m-paused", &[]));
+                machine.wanted = Phase::Paused;
+            }
+        })
+        .unwrap();
+    want(&bench.local, phase_of("m-paused", Phase::Paused)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        begun_of(&bench.processes.begun, "m-paused").len(),
+        before,
+        "a paused machine has not begun"
+    );
+    assert_eq!(
+        bench.processes.called_not_running("m-paused"),
+        0,
+        "a paused machine is not told to begin: its init cannot answer"
+    );
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-paused".into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+    told_times(&bench.processes.begun, "m-paused", before + 1).await;
+    bench.end().await;
+}
