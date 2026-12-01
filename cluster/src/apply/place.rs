@@ -128,6 +128,30 @@ pub fn check(state: &proto::State, worker: &str, need: Need) -> Result<(), Refus
     }
 }
 
+pub fn where_open<'a>(
+    state: &proto::State,
+    disks: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    let disks: Vec<&str> = disks.into_iter().collect();
+    state
+        .volumes
+        .iter()
+        .filter(|volume| disks.contains(&volume.name.as_str()))
+        .find_map(|volume| volume.open.clone())
+}
+
+pub fn near(
+    state: &proto::State,
+    given: &str,
+    need: Need,
+    open: Option<String>,
+) -> Result<String, Refusal> {
+    match open {
+        Some(open) if given.is_empty() && check(state, &open, need).is_ok() => Ok(open),
+        _ => on(state, given, need, None),
+    }
+}
+
 pub fn on(
     state: &proto::State,
     given: &str,
@@ -156,5 +180,15 @@ pub fn capacity(state: &mut proto::State, change: proto::Capacity) -> Applied {
     if change.memory_reclaimable.is_some() {
         member.memory_reclaimable = change.memory_reclaimable;
     }
-    Ok(Answer::of(&*member))
+    let answer = Answer::of(&*member);
+    if !change.pool.is_empty() {
+        state.pools.insert(
+            change.node,
+            proto::WorkerPool {
+                stretches: change.pool,
+                segment: change.segment,
+            },
+        );
+    }
+    Ok(answer)
 }

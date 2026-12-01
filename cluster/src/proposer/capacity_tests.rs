@@ -23,13 +23,14 @@ fn member(in_use: Option<u64>) -> crate::proto::Member {
 #[test]
 fn memory_in_use_is_recorded_only_when_it_moves_by_more_than_a_little() {
     assert!(
-        capacity_told(&member(None), "w", &usage(Some(GIB))).is_some(),
+        capacity_told(&member(None), None, "w", &usage(Some(GIB))).is_some(),
         "first said"
     );
     let little = 512 * GIB / 100;
     assert!(
         capacity_told(
             &member(Some(100 * GIB)),
+            None,
             "w",
             &usage(Some(100 * GIB + little))
         )
@@ -37,13 +38,14 @@ fn memory_in_use_is_recorded_only_when_it_moves_by_more_than_a_little() {
     );
     let told = capacity_told(
         &member(Some(100 * GIB)),
+        None,
         "w",
         &usage(Some(100 * GIB + little + 1)),
     )
     .unwrap();
     assert_eq!(told.memory_in_use, Some(100 * GIB + little + 1));
     assert!(
-        capacity_told(&member(Some(GIB)), "w", &usage(None)).is_none(),
+        capacity_told(&member(Some(GIB)), None, "w", &usage(None)).is_none(),
         "nothing said"
     );
     let small = crate::proto::Member {
@@ -57,7 +59,7 @@ fn memory_in_use_is_recorded_only_when_it_moves_by_more_than_a_little() {
         ..usage(None)
     };
     assert!(
-        capacity_told(&small, "w", &small_usage).is_none(),
+        capacity_told(&small, None, "w", &small_usage).is_none(),
         "1 GiB at the least"
     );
 }
@@ -71,13 +73,13 @@ fn a_worker_s_ratio_is_recorded_when_it_says_another() {
         overcommit: Some(four),
         ..usage(None)
     };
-    let recorded = capacity_told(&member(None), "w", &told).unwrap();
+    let recorded = capacity_told(&member(None), None, "w", &told).unwrap();
     assert_eq!(recorded.overcommit, Some(four));
     let same = crate::proto::Member {
         overcommit: Some(four),
         ..member(None)
     };
-    assert!(capacity_told(&same, "w", &told).is_none());
+    assert!(capacity_told(&same, None, "w", &told).is_none());
 }
 
 #[test]
@@ -91,14 +93,47 @@ fn memory_reclaimable_is_recorded_together_with_memory_in_use() {
         memory_reclaimable: Some(reclaimable),
         ..usage(Some(in_use))
     };
-    assert!(capacity_told(&recorded, "w", &told(100 * GIB, 50 * GIB + little)).is_none());
-    let moved = capacity_told(&recorded, "w", &told(100 * GIB + 1, 50 * GIB + little + 1)).unwrap();
+    assert!(capacity_told(&recorded, None, "w", &told(100 * GIB, 50 * GIB + little)).is_none());
+    let moved = capacity_told(
+        &recorded,
+        None,
+        "w",
+        &told(100 * GIB + 1, 50 * GIB + little + 1),
+    )
+    .unwrap();
     assert_eq!(
         moved.memory_in_use,
         Some(100 * GIB + 1),
         "both are recorded"
     );
     assert_eq!(moved.memory_reclaimable, Some(50 * GIB + little + 1));
-    let first = capacity_told(&member(Some(100 * GIB)), "w", &told(100 * GIB, 7 * GIB)).unwrap();
+    let first = capacity_told(
+        &member(Some(100 * GIB)),
+        None,
+        "w",
+        &told(100 * GIB, 7 * GIB),
+    )
+    .unwrap();
     assert_eq!(first.memory_reclaimable, Some(7 * GIB), "first said");
+}
+
+#[test]
+fn a_worker_s_stretches_of_the_pool_are_recorded_when_they_change() {
+    let stretch = crate::proto::PoolStretch {
+        pool: String::from("pool-a"),
+        from: 0,
+        to: 1 << 40,
+    };
+    let told = crate::proto::Usage {
+        pool: vec![stretch.clone()],
+        segment: 64 << 20,
+        ..usage(None)
+    };
+    let recorded = capacity_told(&member(None), None, "w", &told).unwrap();
+    assert_eq!((recorded.pool.len(), recorded.segment), (1, 64 << 20));
+    let kept = crate::proto::WorkerPool {
+        stretches: vec![stretch],
+        segment: 64 << 20,
+    };
+    assert!(capacity_told(&member(None), Some(&kept), "w", &told).is_none());
 }

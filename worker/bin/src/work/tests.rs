@@ -21,6 +21,7 @@ use crate::memory::Made;
 use crate::state::{Boot, Net, Shape, Source, Step, Stretch, Wanted};
 
 mod alter;
+mod disks;
 mod machines;
 mod services;
 
@@ -552,6 +553,7 @@ struct Here {
     keeping_fails: bool,
     keeping_nothing: bool,
     refused_keeps: usize,
+    unanswered_keeps: usize,
 }
 
 type Told = Result<wire::TalkAnswer, Status>;
@@ -607,6 +609,10 @@ impl FakeStorage {
                 vec![told(wire::told::Told::Dropped(wire::TellDropped {
                     volume: drop.volume,
                 }))]
+            }
+            O::Keep(_) if self.here.lock().unwrap().unanswered_keeps > 0 => {
+                self.here.lock().unwrap().unanswered_keeps -= 1;
+                Vec::new()
             }
             O::Keep(keep) if self.here.lock().unwrap().keeping_fails => {
                 vec![told(wire::told::Told::Failed(wire::TellFailed {
@@ -1171,6 +1177,7 @@ struct CountingMaker {
     resolved: std::sync::atomic::AtomicUsize,
     made: Mutex<Vec<(Source, LayerName)>>,
     unreadable: Option<String>,
+    patient: bool,
 }
 
 impl CountingMaker {
@@ -1200,7 +1207,17 @@ impl Maker for CountingMaker {
             .lock()
             .unwrap()
             .push((source.clone(), layer.clone()));
-        hooks.grant(layer)?;
+        loop {
+            match hooks.grant(layer) {
+                Err(crate::state::Refused::PoolFull) if self.patient => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                granted => {
+                    granted?;
+                    break;
+                }
+            }
+        }
         hooks.whole(layer);
         Ok(MadeDisk {
             size: 1 << 30,
@@ -1223,6 +1240,7 @@ impl Maker for CountingMaker {
 struct Recorded {
     local: Local,
     registered: Mutex<Vec<Change>>,
+    full: std::sync::atomic::AtomicBool,
 }
 
 impl Cluster for Recorded {
@@ -1256,6 +1274,9 @@ impl Cluster for Recorded {
         &self,
         layer: &crate::state::AnyLayer,
     ) -> Result<crate::state::Placed, crate::state::Refused> {
+        if self.full.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::state::Refused::PoolFull);
+        }
         self.local.grant(layer).await
     }
 
@@ -1278,6 +1299,7 @@ fn recorded(directory: &Path) -> Arc<Recorded> {
         })
         .unwrap(),
         registered: Mutex::new(Vec::new()),
+        full: std::sync::atomic::AtomicBool::new(false),
     })
 }
 

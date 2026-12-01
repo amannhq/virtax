@@ -334,6 +334,7 @@ fn in_use_moved(recorded: Option<u64>, told: u64, total: u64) -> bool {
 
 pub(crate) fn capacity_told(
     member: &crate::proto::Member,
+    kept: Option<&crate::proto::WorkerPool>,
     from: &str,
     usage: &crate::proto::Usage,
 ) -> Option<crate::proto::Capacity> {
@@ -352,7 +353,9 @@ pub(crate) fn capacity_told(
     let overcommit = usage
         .overcommit
         .filter(|told| member.overcommit.as_ref() != Some(told));
-    (sized || memory || overcommit.is_some()).then(|| crate::proto::Capacity {
+    let pool = !usage.pool.is_empty()
+        && kept.is_none_or(|kept| kept.stretches != usage.pool || kept.segment != usage.segment);
+    (sized || memory || overcommit.is_some() || pool).then(|| crate::proto::Capacity {
         node: from.to_owned(),
         cpus: usage.cpus,
         memory_total: usage.memory_total,
@@ -361,8 +364,8 @@ pub(crate) fn capacity_told(
         memory_reclaimable: reclaimable,
         memory_put_away: None,
         put_away_room: None,
-        pool: Vec::new(),
-        segment: 0,
+        pool: if pool { usage.pool.clone() } else { Vec::new() },
+        segment: if pool { usage.segment } else { 0 },
     })
 }
 
@@ -515,10 +518,9 @@ impl nodes_server::Nodes for Nodes {
             );
         }
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
-        let recorded = self
-            .repository
-            .agreed()
-            .1
+        let agreed = self.repository.agreed().1;
+        let kept = agreed.pools.get(&request.from).cloned();
+        let recorded = agreed
             .members
             .iter()
             .find(|member| {
@@ -530,7 +532,7 @@ impl nodes_server::Nodes for Nodes {
             .cloned();
         if leading
             && let Some(member) = recorded
-            && let Some(capacity) = capacity_told(&member, &request.from, &usage)
+            && let Some(capacity) = capacity_told(&member, kept.as_ref(), &request.from, &usage)
         {
             let change = Change {
                 change: Some(crate::proto::change::Change::Capacity(capacity)),

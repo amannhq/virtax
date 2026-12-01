@@ -6,6 +6,9 @@ use virtax_storage as wire;
 
 use crate::names::*;
 
+/// The least of a worker's pool kept for what is new.
+const RESERVE: u64 = 64 << 30;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stretch {
     pub on: PoolVolumeName,
@@ -222,6 +225,8 @@ pub struct State {
     #[serde(default)]
     pub failed: BTreeMap<VolumeName, String>,
     #[serde(default)]
+    pub disks_waiting: BTreeMap<VolumeName, String>,
+    #[serde(default)]
     pub images: BTreeSet<LayerName>,
     #[serde(default)]
     pub occupied: BTreeSet<(PoolVolumeName, u64)>,
@@ -326,6 +331,10 @@ pub enum Refused {
     Exists(String),
     #[error("the pool has no free segment")]
     PoolFull,
+    #[error(
+        "the pool has {free} segments free and keeps {kept} for what is new: a disk that exists already waits for room"
+    )]
+    Reserved { free: u64, kept: u64 },
     #[error("{0}")]
     Wrong(String),
 }
@@ -373,6 +382,11 @@ pub enum Change {
         disk: VolumeName,
         why: String,
     },
+    /// Why a disk being made waits, in words; none once it no longer does.
+    DiskWaiting {
+        disk: VolumeName,
+        why: Option<String>,
+    },
     Resolved {
         disk: VolumeName,
         digest: ImageDigest,
@@ -409,6 +423,7 @@ impl State {
             machines: BTreeMap::new(),
             making: BTreeMap::new(),
             failed: BTreeMap::new(),
+            disks_waiting: BTreeMap::new(),
             images: BTreeSet::new(),
             occupied: BTreeSet::new(),
         }
@@ -539,6 +554,57 @@ impl State {
         })
     }
 
+    /// How many of this worker's segments are kept for what is new: 5% of its
+    /// stretches of the pool, and at least 64 GiB of them, but never more than
+    /// half of them.
+    pub fn kept(&self) -> u64 {
+        let segments: u64 = self
+            .pools
+            .iter()
+            .map(|stretch| {
+                let first = stretch.from.next_multiple_of(self.segment);
+                stretch.to.saturating_sub(first) / self.segment
+            })
+            .sum();
+        (segments / 20)
+            .max(RESERVE.div_ceil(self.segment))
+            .min(segments / 2)
+    }
+
+    fn free_count(&self, also: &BTreeSet<(PoolVolumeName, u64)>) -> u64 {
+        let mut used = self.used();
+        used.extend(also.iter().map(|(on, at)| (on, *at)));
+        self.pools
+            .iter()
+            .map(|stretch| {
+                let first = stretch.from.next_multiple_of(self.segment);
+                (0..)
+                    .map(|index| first + index * self.segment)
+                    .take_while(|at| at + self.segment <= stretch.to)
+                    .filter(|at| !used.contains(&(&stretch.on, *at)))
+                    .count() as u64
+            })
+            .sum()
+    }
+
+    /// Whether a layer is what a disk that exists already writes to: its writes
+    /// wait while the pool is down to what is kept for what is new.
+    fn writes_of_an_existing_disk(&self, layer: &AnyLayer) -> bool {
+        let AnyLayer::Disk(name) = layer else {
+            return false;
+        };
+        let made = self
+            .making
+            .values()
+            .any(|making| matches!(&making.step, Step::Make { layer: made, .. } if made == name));
+        !made
+            && !self.images.contains(name)
+            && self
+                .volumes
+                .values()
+                .any(|volume| volume.live.as_ref() == Some(name))
+    }
+
     pub fn grant(&mut self, layer: &AnyLayer, by: &NodeName) -> Result<Placed, Refused> {
         self.grant_avoiding(layer, by, &BTreeSet::new())
     }
@@ -549,6 +615,12 @@ impl State {
         by: &NodeName,
         also: &BTreeSet<(PoolVolumeName, u64)>,
     ) -> Result<Placed, Refused> {
+        if self.writes_of_an_existing_disk(layer) {
+            let (free, kept) = (self.free_count(also), self.kept());
+            if free <= kept {
+                return Err(Refused::Reserved { free, kept });
+            }
+        }
         let (on, at) = self.free(also).ok_or(Refused::PoolFull)?;
         let placed = Placed {
             on,
@@ -794,6 +866,13 @@ impl State {
                 Ok(())
             }
             Change::Unreadable { .. } => Ok(()),
+            Change::DiskWaiting { disk, why } => {
+                match why {
+                    Some(why) => self.disks_waiting.insert(disk.clone(), why.clone()),
+                    None => self.disks_waiting.remove(disk),
+                };
+                Ok(())
+            }
             Change::Moved { machine, to, from } => {
                 let found = self
                     .machines
@@ -839,6 +918,9 @@ impl State {
         machine.phase = to;
         let disks = machine.disks.clone();
         let mut forgotten = None;
+        let called_off = matches!(to, Phase::Running | Phase::Paused)
+            && was != Phase::Hibernated
+            && machine.wanted == Phase::Hibernated;
         let open = match to {
             Phase::Running | Phase::Paused => {
                 forgotten = machine.from.take().filter(|_| was == Phase::Hibernated);
@@ -861,11 +943,24 @@ impl State {
                 volume.open = open.clone();
             }
         }
-        if let Some(point) = forgotten
-            && let Some(gone) = self.points.remove(&point)
-        {
-            for disk in gone.taken.into_iter().flat_map(|taken| taken.disks) {
-                self.volumes.remove(&disk.volume);
+        let mut gone: Vec<PointId> = forgotten.into_iter().collect();
+        if called_off {
+            gone.extend(
+                self.points
+                    .iter()
+                    .filter(|(_, point)| {
+                        point.of == *id
+                            && point.kept == Kept::ForTheMachineAlone
+                            && point.taken.is_some()
+                    })
+                    .map(|(point, _)| point.clone()),
+            );
+        }
+        for point in gone {
+            if let Some(gone) = self.points.remove(&point) {
+                for disk in gone.taken.into_iter().flat_map(|taken| taken.disks) {
+                    self.volumes.remove(&disk.volume);
+                }
             }
         }
         Ok(())
@@ -1042,6 +1137,99 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn an_existing_disk_s_writes_stop_taking_the_pool_at_what_is_kept_for_what_is_new() {
+        let mut state = State::new(
+            GIB,
+            vec![Stretch {
+                on: "pool".into(),
+                from: 0,
+                to: 200 * GIB,
+            }],
+        );
+        assert_eq!(state.kept(), 64, "64 GiB, more than 5% of 200 GiB");
+        let live = LayerName::from("lyr_live");
+        state.volumes.insert(
+            VolumeName::from("dsk_old"),
+            Volume {
+                size: 10 * GIB,
+                frozen: Vec::new(),
+                live: Some(live.clone()),
+                open: None,
+            },
+        );
+        state.layers.insert(
+            live.clone(),
+            Layer {
+                is: LayerIs::Live { pushed: 0 },
+                segments: Vec::new(),
+            },
+        );
+        let existing = AnyLayer::Disk(live.clone());
+        let mut granted = 0;
+        let refused = loop {
+            match state.grant(&existing, &node()) {
+                Ok(_) => granted += 1,
+                Err(refused) => break refused,
+            }
+        };
+        assert_eq!(granted, 136);
+        assert_eq!(refused, Refused::Reserved { free: 64, kept: 64 });
+
+        let made = LayerName::from("lyr_made");
+        state.making.insert(
+            VolumeName::from("dsk_new"),
+            Making {
+                on: node(),
+                step: Step::Make {
+                    source: Source::Empty { size: GIB },
+                    layer: made.clone(),
+                    before: Before::Nothing,
+                },
+            },
+        );
+        state.layers.insert(
+            made.clone(),
+            Layer {
+                is: LayerIs::Live { pushed: 0 },
+                segments: Vec::new(),
+            },
+        );
+        assert!(state.grant(&AnyLayer::Disk(made), &node()).is_ok());
+        let memory = MemoryLayerName::from("mem_put_away");
+        state.memory.insert(
+            memory.clone(),
+            MemoryLayer {
+                size: GIB,
+                segments: Vec::new(),
+                whole: false,
+                here: BTreeSet::new(),
+            },
+        );
+        assert!(state.grant(&AnyLayer::Memory(memory), &node()).is_ok());
+        assert!(matches!(
+            state.grant(&existing, &node()),
+            Err(Refused::Reserved { free: 62, kept: 64 })
+        ));
+
+        state.layers.get_mut(&live).unwrap().segments.truncate(100);
+        assert!(state.grant(&existing, &node()).is_ok(), "room is back");
+    }
+
+    #[test]
+    fn a_small_pool_keeps_no_more_than_half_of_itself() {
+        let state = State::new(
+            GIB,
+            vec![Stretch {
+                on: "pool".into(),
+                from: 0,
+                to: 20 * GIB,
+            }],
+        );
+        assert_eq!(state.kept(), 10);
+    }
 
     fn state() -> State {
         State::new(

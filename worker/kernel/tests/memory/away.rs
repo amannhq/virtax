@@ -289,3 +289,60 @@ fn a_layer_saved_while_its_pages_are_put_away_is_whole_and_stays_put_away() {
     assert_eq!(held(&control).put_away, Bytes(0));
     stop_putting_away(&control);
 }
+
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn freezing_again_and_again_while_threads_fault_with_a_keep_ordered_reads_no_chain_that_is_gone() {
+    const REGION: u64 = 16 * MIB / PAGE;
+    const DEEPEST: u32 = 60;
+    let seconds: u64 = std::env::var("VIRTAX_TRY_FREEZE_SECONDS")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+        .unwrap_or(180);
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("freezing", 256 * MIB);
+    let _away = put_away(&control, &file, 512 * MIB);
+    let threads = 4 * crate::common::threads().max(2);
+    let stop = AtomicBool::new(false);
+    let started = Instant::now();
+    let mut freezes = 0u64;
+    let mut round = 0u64;
+    while started.elapsed() < Duration::from_secs(seconds) {
+        round += 1;
+        let (region, mapping) = mapped(&control, REGION, &[], &format!("freezing-{round}-{run}"));
+        stop.store(false, Ordering::Release);
+        let mut region = region;
+        let mut shared = Vec::new();
+        std::thread::scope(|scope| {
+            for thread in 0..threads {
+                let address = mapping.address();
+                let stop = &stop;
+                scope.spawn(move || {
+                    let mut pass = 0u8;
+                    while !stop.load(Ordering::Acquire) {
+                        pass = pass.wrapping_add(1);
+                        let mut index = thread as u64;
+                        while index < REGION {
+                            address.write(index, pass);
+                            index += threads as u64;
+                        }
+                    }
+                });
+            }
+            for _ in 0..DEEPEST {
+                region = freeze(&control, &region);
+                shared.push(frozen_layer(&region));
+                freezes += 1;
+            }
+            stop.store(true, Ordering::Release);
+        });
+        removed(&control, vec![(region, mapping)]);
+        forgotten(&control, shared.iter().rev());
+    }
+    println!(
+        "virtax-try: {freezes} freezes in {round} regions over {}s while {threads} threads faulted, with a keep ordered",
+        started.elapsed().as_secs()
+    );
+    stop_putting_away(&control);
+}

@@ -109,6 +109,7 @@ fn usage_request(
     node: &NodeName,
     usage: &Usage,
     overcommit: virtax_cluster::Overcommit,
+    stretches: &[Stretch],
 ) -> cluster::UsageRequest {
     cluster::UsageRequest {
         from: node.0.clone(),
@@ -123,8 +124,15 @@ fn usage_request(
             overcommit: Some(overcommit.proto()),
             memory_put_away: usage.memory_put_away,
             put_away_room: usage.put_away_room,
-            pool: Vec::new(),
-            segment: 0,
+            pool: stretches
+                .iter()
+                .map(|stretch| cluster::PoolStretch {
+                    pool: stretch.on.0.clone(),
+                    from: stretch.from,
+                    to: stretch.to,
+                })
+                .collect(),
+            segment: virtax_storage::engine::SEGMENT,
         }),
         build: virtax_cluster::BUILD.to_owned(),
     }
@@ -526,7 +534,7 @@ impl Cluster for Real {
     }
 
     async fn usage(&self, usage: Usage) {
-        let request = usage_request(&self.node, &usage, self.overcommit());
+        let request = usage_request(&self.node, &usage, self.overcommit(), &self.stretches);
         let Some(control) = self
             .cluster
             .leader()
@@ -1670,6 +1678,7 @@ mod tests {
                     put_away_room: None,
                 },
                 overcommit,
+                &[],
             )
             .usage
             .and_then(|usage| usage.overcommit)
@@ -1691,6 +1700,41 @@ mod tests {
             own("overcommit = \"off\"").is_err(),
             "another word refuses to start"
         );
+    }
+
+    #[test]
+    fn every_usage_report_carries_the_workers_stretches_of_the_pool_and_the_segment_size() {
+        let usage = usage_request(
+            &NodeName::from("worker-0"),
+            &Usage {
+                load: 0.0,
+                cpu: 0.0,
+                memory: 0.0,
+                cpus: 8,
+                memory_total: 32 << 30,
+                memory_in_use: None,
+                memory_reclaimable: None,
+                memory_put_away: None,
+                put_away_room: None,
+            },
+            virtax_cluster::Overcommit::default(),
+            &[Stretch {
+                on: "storage-2".into(),
+                from: 0,
+                to: 4 << 40,
+            }],
+        )
+        .usage
+        .expect("a usage");
+        assert_eq!(
+            usage.pool,
+            [cluster::PoolStretch {
+                pool: "storage-2".into(),
+                from: 0,
+                to: 4 << 40,
+            }]
+        );
+        assert_eq!(usage.segment, virtax_storage::engine::SEGMENT);
     }
 
     #[tokio::test]

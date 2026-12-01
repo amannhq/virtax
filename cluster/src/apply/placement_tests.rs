@@ -483,3 +483,50 @@ fn a_worker_that_has_not_said_a_ratio_counts_as_two() {
     );
     no_room(make(&mut state, 1).remove(0));
 }
+
+#[test]
+fn a_start_goes_to_the_worker_that_still_has_a_disk_of_the_machine_open() {
+    let mut state = proto::State::default();
+    worker(&mut state, "roomy", 64, 100 << 30);
+    worker(&mut state, "near", 64, 10 << 30);
+    disk(&mut state, "d0");
+    let placed: proto::Placed = done(apply(&mut state, bare_machine("m0", "d0", "roomy")));
+    assert_eq!(placed.on.as_deref(), Some("roomy"));
+    state.machines[0].set_wanted(Phase::Stopped);
+    state.machines[0].set_phase(Phase::Stopped);
+    state.machines[0].on = None;
+    state
+        .volumes
+        .iter_mut()
+        .find(|volume| volume.name == "d0")
+        .unwrap()
+        .open = Some(String::from("near"));
+    let started: proto::Wanted = done(apply(
+        &mut state,
+        change(Change::StartMachine(proto::StartMachine {
+            machine: String::from("m0"),
+            on: String::new(),
+        })),
+    ));
+    assert_eq!(started.wanted(), Phase::Running);
+    assert_eq!(
+        state.machines[0].on.as_deref(),
+        Some("near"),
+        "where its disk still is"
+    );
+    state.machines[0].set_wanted(Phase::Stopped);
+    state.machines[0].on = None;
+    in_use(&mut state, "near", 64, 10 << 30, 10 << 30);
+    done::<proto::Wanted>(apply(
+        &mut state,
+        change(Change::StartMachine(proto::StartMachine {
+            machine: String::from("m0"),
+            on: String::new(),
+        })),
+    ));
+    assert_eq!(
+        state.machines[0].on.as_deref(),
+        Some("roomy"),
+        "elsewhere when that worker cannot take it"
+    );
+}

@@ -75,11 +75,30 @@ build() {
     build_s=$(since "$started")
 }
 
+only_kept_layers() {
+    local remote=$1 entry node
+    for entry in "$remote"/* "$remote"/.[!.]*; do
+        [ -e "$entry" ] || continue
+        [ "$entry" = "$remote/run" ] && [ -d "$entry" ] || return 1
+    done
+    for node in "$remote"/run/* "$remote"/run/.[!.]*; do
+        [ -e "$node" ] || continue
+        [ -d "$node" ] || return 1
+        for entry in "$node"/* "$node"/.[!.]*; do
+            [ -e "$entry" ] || continue
+            [ "$entry" = "$node/local" ] && [ -d "$entry" ] || return 1
+        done
+    done
+}
+
 ship() {
     local host=$1 started
     started=$(date +%s.%N)
     ssh "$host" "test \"\$(uname -r)\" = '$release' || { echo 'the host runs another kernel than $release' >&2; exit 1; }
-        if [ -e $remote ] || grep -q '^virtax_host ' /proc/modules; then echo 'a demonstration is running there or was not cleaned up' >&2; exit 1; fi
+        $(declare -f only_kept_layers)
+        if grep -q '^virtax_host ' /proc/modules; then echo 'a demonstration is running there or was not cleaned up' >&2; exit 1; fi
+        if [ -e $remote ] && ! only_kept_layers $remote; then echo 'a demonstration is running there or was not cleaned up' >&2; exit 1; fi
+        [ -e $remote ] && echo 'kept local layers from before stay in $remote/run' >&2
         mkdir -p $remote/bin"
     scp -q target/release/virtax-vmm target/release/virtax-worker target/release/virtax-stand-in \
         "$module" "$cache/vmlinuz" "$host:$remote/bin/"

@@ -36,7 +36,7 @@ tar -xzf "$cache/alpine.tar.gz" -C "$initramfs"
 cp "$module" "$initramfs/virtax_host.ko"
 cp "$test" "$initramfs/memory-test"
 echo "${VIRTAX_TRY_FILTER:-}" >"$initramfs/filter"
-echo "VIRTAX_TRY_PAGES=${VIRTAX_TRY_PAGES:-} VIRTAX_TRY_THREADS=${VIRTAX_TRY_THREADS:-} VIRTAX_TRY_FREEZE_MIB=${VIRTAX_TRY_FREEZE_MIB:-}" >"$initramfs/environment"
+echo "VIRTAX_TRY_PAGES=${VIRTAX_TRY_PAGES:-} VIRTAX_TRY_THREADS=${VIRTAX_TRY_THREADS:-} VIRTAX_TRY_FREEZE_MIB=${VIRTAX_TRY_FREEZE_MIB:-} VIRTAX_TRY_FREEZE_SECONDS=${VIRTAX_TRY_FREEZE_SECONDS:-}" >"$initramfs/environment"
 for library in $(ldd "$test" | grep -o '/[^ ]*'); do
     mkdir -p "$initramfs$(dirname "$library")"
     cp -L "$library" "$initramfs$library"

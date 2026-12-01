@@ -29,11 +29,40 @@ pub struct Got {
     pub key: String,
 }
 
+fn way(challenge: Challenge) -> &'static str {
+    match challenge {
+        Challenge::Dns01 => "DNS (dns-01)",
+        Challenge::Http01 => "HTTP (http-01)",
+    }
+}
+
+fn kind_said(kind: &str) -> String {
+    let kind = kind.rsplit(':').next().unwrap_or(kind);
+    let words = match kind {
+        "rateLimited" => "too many certificates were asked for these names lately",
+        "dns" => "the authority could not look the name up",
+        "connection" => "the authority could not reach the name to prove it",
+        "unauthorized" => "the proof was not accepted",
+        "incorrectResponse" => "the answer to the proof was not the one expected",
+        "caa" => "the name's CAA record does not let this authority issue for it",
+        "rejectedIdentifier" => "the authority does not issue for this name",
+        "malformed" => "the authority could not read what was asked",
+        "serverInternal" => "the authority had a fault of its own",
+        "badNonce" | "badSignatureAlgorithm" | "badPublicKey" => {
+            "the authority did not accept how the request was signed"
+        }
+        "accountDoesNotExist" => "the authority does not know the account",
+        "externalAccountRequired" => "the authority needs an external account for this",
+        _ => return format!("the authority refused it ({kind})"),
+    };
+    String::from(words)
+}
+
 fn said(problem: &Problem) -> String {
     let mut words = problem
         .detail
         .clone()
-        .or_else(|| problem.r#type.clone())
+        .or_else(|| problem.r#type.as_deref().map(kind_said))
         .unwrap_or_else(|| String::from("the authority gave no reason"));
     for sub in &problem.subproblems {
         if let Some(detail) = &sub.detail {
@@ -140,10 +169,27 @@ async fn proofs(order: &mut Order, challenge: Challenge) -> Result<Prove, String
         match authorization.status {
             AuthorizationStatus::Pending => {}
             AuthorizationStatus::Valid => continue,
-            other => return Err(format!("the authority says an authorization is {other:?}")),
+            AuthorizationStatus::Invalid => {
+                return Err(String::from(
+                    "the authority refused to let the name be proven",
+                ));
+            }
+            AuthorizationStatus::Expired => {
+                return Err(String::from(
+                    "the authority's leave to prove the name ran out",
+                ));
+            }
+            AuthorizationStatus::Revoked | AuthorizationStatus::Deactivated => {
+                return Err(String::from(
+                    "the authority took back its leave to prove the name",
+                ));
+            }
         }
         let Some(handle) = authorization.challenge(kind(challenge)) else {
-            return Err(format!("the authority offers no {challenge:?} challenge"));
+            return Err(format!(
+                "the authority does not let names be proven over {}",
+                way(challenge)
+            ));
         };
         let name = handle.identifier().to_string();
         let answer = handle.key_authorization();
@@ -193,7 +239,7 @@ async fn finish(order: &mut Order, challenge: Challenge) -> Result<Got, String> 
     match order.poll_ready(&READY).await.map_err(words)? {
         OrderStatus::Ready => {}
         OrderStatus::Invalid => return Err(why_invalid(order).await),
-        other => return Err(format!("the order is {other:?} where it should be ready")),
+        _ => return Err(String::from("the authority did not get the order ready")),
     }
     let key = order.finalize().await.map_err(words)?;
     let chain = order.poll_certificate(&ISSUED).await.map_err(words)?;
@@ -236,4 +282,27 @@ pub async fn obtain(
         tracing::warn!(%status, certificate, "the proof is left in place");
     }
     got
+}
+
+#[cfg(test)]
+mod words_tests {
+    use super::*;
+
+    #[test]
+    fn what_the_authority_says_is_given_in_words_and_never_as_its_inner_form() {
+        assert_eq!(
+            kind_said("urn:ietf:params:acme:error:rateLimited"),
+            "too many certificates were asked for these names lately"
+        );
+        assert_eq!(
+            kind_said("urn:ietf:params:acme:error:dns"),
+            "the authority could not look the name up"
+        );
+        assert_eq!(
+            kind_said("urn:ietf:params:acme:error:somethingNew"),
+            "the authority refused it (somethingNew)"
+        );
+        assert_eq!(way(Challenge::Dns01), "DNS (dns-01)");
+        assert!(!kind_said("urn:ietf:params:acme:error:caa").contains("urn:"));
+    }
 }

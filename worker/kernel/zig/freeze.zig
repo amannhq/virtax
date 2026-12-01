@@ -20,8 +20,14 @@ pub fn region(frozen: *Region, name: abi.Name) Error!void {
     old.top().is = .shared;
     @atomicStore(*Chain, &frozen.chain, chain, .release);
     waitForFaults(frozen);
-    kernel.heap.free(old);
+    retire(old);
     protectAll(frozen);
+}
+
+fn retire(chain: *Chain) void {
+    chain.depth = abi.most_layers;
+    for (&chain.layers) |*layer| layer.* = @ptrFromInt(0xdead_0000_0000_0000);
+    kernel.heap.free(chain);
 }
 
 fn waitForFaults(frozen: *Region) void {

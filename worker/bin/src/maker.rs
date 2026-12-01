@@ -7,7 +7,7 @@ use virtax_storage::engine;
 use tokio::runtime::Handle;
 
 use crate::cluster::Cluster;
-use crate::names::{ImageDigest, LayerName, NodeName};
+use crate::names::{ImageDigest, LayerName, NodeName, VolumeName};
 use crate::state::{AnyLayer, Change, Image, Placed, Refused, Source};
 
 pub trait Hooks: Send + Sync {
@@ -39,12 +39,71 @@ pub trait Maker: Send + Sync + 'static {
 pub struct ClusterHooks<C> {
     pub cluster: Arc<C>,
     pub runtime: Handle,
+    /// The disk being made, and why it waits while nothing else holds it up:
+    /// its image being fetched, or nothing.
+    pub disk: VolumeName,
+    pub meanwhile: Option<String>,
+    pub short: std::sync::atomic::AtomicBool,
+}
+
+impl<C: Cluster> ClusterHooks<C> {
+    /// Takes away what was said of the disk's waiting, once it is made or
+    /// cannot be.
+    pub fn done(&self) {
+        if self.meanwhile.is_some() || self.short.load(std::sync::atomic::Ordering::Acquire) {
+            self.waiting(None);
+        }
+    }
+
+    /// Says why the disk waits, or that it no longer does.
+    pub fn waiting(&self, why: Option<String>) {
+        self.cluster.register(Change::DiskWaiting {
+            disk: self.disk.clone(),
+            why,
+        });
+    }
+}
+
+/// Why a disk made from `source` waits while it is made: the image is
+/// fetched from its registry as it is written.
+pub fn meanwhile(source: &Source) -> Option<String> {
+    match source {
+        Source::Image { image, .. } => Some(format!(
+            "fetching its image from {}",
+            registry(&image.image)
+        )),
+        Source::Empty { .. } | Source::Url { .. } => None,
+    }
+}
+
+/// The registry an image reference names, as a container runtime reads it:
+/// the first part of the name when it has a dot or a port or is
+/// `localhost`, Docker Hub otherwise.
+pub fn registry(image: &str) -> &str {
+    match image.split_once('/') {
+        Some((first, _)) if first.contains('.') || first.contains(':') || first == "localhost" => {
+            first
+        }
+        Some(_) | None => "docker.io",
+    }
 }
 
 impl<C: Cluster> Hooks for ClusterHooks<C> {
     fn grant(&self, layer: &LayerName) -> Result<Placed, Refused> {
-        self.runtime
-            .block_on(self.cluster.grant(&AnyLayer::Disk(layer.clone())))
+        use std::sync::atomic::Ordering;
+        let granted = self
+            .runtime
+            .block_on(self.cluster.grant(&AnyLayer::Disk(layer.clone())));
+        match &granted {
+            Err(Refused::PoolFull) if !self.short.swap(true, Ordering::AcqRel) => {
+                self.waiting(Some("the pool has no room for it".into()));
+            }
+            Ok(_) if self.short.swap(false, Ordering::AcqRel) => {
+                self.waiting(self.meanwhile.clone());
+            }
+            _ => {}
+        }
+        granted
     }
 
     fn whole(&self, layer: &LayerName) {

@@ -369,6 +369,9 @@ pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
         Ok(answer) => {
             public::settle_hosts(state);
             settle_copies(state);
+            for disk in state.disks.iter_mut().filter(|disk| disk.ready) {
+                disk.waiting = None;
+            }
             pool::collect(state);
             Outcome::Done(answer)
         }
@@ -1067,6 +1070,16 @@ fn waiting(state: &mut proto::State, report: proto::reported::Waiting) -> Applie
 #[cfg(test)]
 mod waiting_tests;
 
+fn disk_waiting(state: &mut proto::State, report: proto::reported::DiskWaiting) -> Applied {
+    let at = disk_at(state, &report.disk)?;
+    let disk = &mut state.disks[at];
+    disk.waiting = report.why.filter(|why| !why.is_empty() && !disk.ready);
+    Ok(Answer::of(&*disk))
+}
+
+#[cfg(test)]
+mod disk_waiting_tests;
+
 fn empty(state: &mut proto::State, layer: &str) -> Applied {
     given(layer, "the empty layer")?;
     let name = disk_layer(layer);
@@ -1743,9 +1756,18 @@ fn create_machine(state: &mut proto::State, change: proto::CreateMachine) -> App
                     .and_then(|at| state.machines[at].on.clone())
             })
         });
+    let open = place::where_open(
+        state,
+        std::iter::once(start.disk.as_str()).chain(devices.iter().filter_map(
+            |device| match device {
+                model::device::Kind::Block(block) => Some(block.disk.as_str()),
+                _ => None,
+            },
+        )),
+    );
     let on = match unready {
         Some(theirs) if change.on.is_empty() => place::on(state, &theirs, need, None)?,
-        _ => place::on(state, &change.on, need, None)?,
+        _ => place::near(state, &change.on, need, open)?,
     };
     let boot = model::device::Kind::Block(model::BlockDevice {
         name: String::from(BOOT_BLOCK),
@@ -1855,9 +1877,13 @@ fn start(state: &mut proto::State, change: proto::StartMachine) -> Applied {
         return Err(wrong_phase(state.machines[at].wanted()));
     }
     let need = place::Need::of(state.machines[at].shape.as_ref());
+    let open = place::where_open(
+        state,
+        blocks(state.machines[at].shape.as_ref()).map(|block| block.disk.as_str()),
+    );
     let on = match (&state.machines[at].on, change.on.is_empty()) {
         (Some(on), true) => on.clone(),
-        _ => place::on(state, &change.on, need, None)?,
+        _ => place::near(state, &change.on, need, open)?,
     };
     let machine = &mut state.machines[at];
     machine.set_wanted(Phase::Running);
@@ -1877,7 +1903,11 @@ fn wake(state: &mut proto::State, change: proto::WakeMachine) -> Applied {
         return Err(wrong_phase(state.machines[at].wanted()));
     }
     let need = place::Need::of(state.machines[at].shape.as_ref());
-    let on = place::on(state, &change.on, need, None)?;
+    let open = place::where_open(
+        state,
+        blocks(state.machines[at].shape.as_ref()).map(|block| block.disk.as_str()),
+    );
+    let on = place::near(state, &change.on, need, open)?;
     let machine = &mut state.machines[at];
     machine.set_wanted(Phase::Running);
     machine.on = Some(on);
@@ -2439,7 +2469,7 @@ fn noted() -> Applied {
 
 fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
     match reported.reported {
-        Some(Reported::DiskWaiting(_)) => Err(malformed("a report this build does not apply yet")),
+        Some(Reported::DiskWaiting(report)) => disk_waiting(state, report),
         Some(Reported::Transition(transition)) => transitioned(state, transition),
         Some(Reported::Granted(granted)) => {
             let (Some(segment), Some(layer)) = (granted.granted, granted.to) else {
@@ -2751,6 +2781,9 @@ fn stop_hibernated(state: &mut proto::State, machine: String) -> Applied {
 #[cfg(test)]
 mod hibernated_stop_tests;
 
+#[cfg(test)]
+mod hibernation_called_off_tests;
+
 fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Applied {
     let at = machine_at(state, &transition.machine)?;
     let to = transition.to();
@@ -2772,6 +2805,8 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     if matches!(to, Phase::Running | Phase::Paused) && !transition.on.is_empty() {
         machine.on = Some(transition.on.clone());
     }
+    let called_off =
+        matches!(to, Phase::Running | Phase::Paused) && machine.wanted() == Phase::Hibernated;
     let arrived = to == Phase::Running && machine.moving.is_some() && machine.moving == machine.on;
     let carried = machine.from.clone();
     if arrived {
@@ -2804,6 +2839,30 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
             .taken
             .retain(|known| known.machine != transition.machine || carried.contains(&known.point));
     }
+    if called_off {
+        let named: HashSet<String> = state
+            .points
+            .iter()
+            .map(|point| point.id.clone())
+            .chain(state.carried.values().cloned())
+            .collect();
+        let dropped: HashSet<String> = state
+            .taken
+            .iter()
+            .filter(|known| {
+                known.machine == transition.machine && !known.kept && !named.contains(&known.point)
+            })
+            .map(|known| known.point.clone())
+            .collect();
+        state.taken.retain(|known| !dropped.contains(&known.point));
+        if state.machines[at]
+            .from
+            .as_ref()
+            .is_some_and(|from| dropped.contains(from))
+        {
+            state.machines[at].from = None;
+        }
+    }
     if arrived && let Some(point) = carried {
         state
             .taken
@@ -2828,7 +2887,33 @@ mod registries_tests;
 pub fn memory_given(state: &proto::State, worker: &str) -> u64 {
     place::given_to(state, worker)
 }
+
+pub fn pool_of(state: &proto::State, worker: &str) -> Option<(u64, u64)> {
+    let pool = state.pools.get(worker)?;
+    let total: u64 = pool
+        .stretches
+        .iter()
+        .map(|stretch| stretch.to.saturating_sub(stretch.from))
+        .fold(0, u64::saturating_add);
+    let held = state
+        .segments
+        .iter()
+        .filter(|segment| {
+            matches!(
+                segment.r#use,
+                Some(proto::segment::Use::Held(_) | proto::segment::Use::Sealed(_))
+            ) && pool.stretches.iter().any(|stretch| {
+                stretch.pool == segment.on && (stretch.from..stretch.to).contains(&segment.at)
+            })
+        })
+        .count();
+    let used = (held as u64).saturating_mul(pool.segment);
+    Some((total, total.saturating_sub(used)))
+}
+
 mod pool;
+#[cfg(test)]
+mod pool_tests;
 pub(crate) mod public;
 mod waiting;
 
