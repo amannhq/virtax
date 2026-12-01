@@ -20,7 +20,7 @@ guest = []
 http-body.workspace = true
 libc.workspace = true
 libloading.workspace = true
-nix = { workspace = true, features = ["dir", "signal", "term", "process", "user"] }
+nix = { workspace = true, features = ["dir", "mount", "signal", "term", "process", "user"] }
 prost.workspace = true
 prost-types.workspace = true
 signal-hook.workspace = true

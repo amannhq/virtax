@@ -286,6 +286,10 @@ pub fn mount_at(devices: &Devices, block: &str, at: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub fn unmount(at: &Path) -> io::Result<()> {
+    nix::mount::umount2(at, nix::mount::MntFlags::MNT_DETACH).map_err(io::Error::from)
+}
+
 pub fn let_go(at: &Path) -> io::Result<()> {
     let at = CString::new(at.as_os_str().as_bytes())
         .map_err(|_| other(format!("{} is not a path", at.display())))?;
