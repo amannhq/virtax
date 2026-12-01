@@ -750,3 +750,110 @@ async fn a_restarted_worker_finds_its_machines_and_spare_vmms_again() {
     serving_stop.cancel();
     let _ = serving.await;
 }
+
+struct CountingMaker(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Maker for CountingMaker {
+    fn make(
+        &self,
+        _: &Source,
+        layer: &LayerName,
+        hooks: Arc<dyn Hooks>,
+    ) -> anyhow::Result<MadeDisk> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        hooks.grant(layer)?;
+        Ok(MadeDisk {
+            size: 1 << 30,
+            says: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_disk_made_here_is_neither_made_again_nor_judged_half_made_while_it_is_listed() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || {
+                State::new(
+                    64 * MIB,
+                    vec![Stretch {
+                        on: "pool".into(),
+                        from: 0,
+                        to: 1 << 30,
+                    }],
+                )
+            },
+        )
+        .unwrap(),
+    );
+    let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(directory.path().join("nobody.sock"), local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: Arc::new(FakeProcesses::default()),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 0,
+        sockets: Sockets::default(),
+        maker: Some(Arc::new(CountingMaker(made.clone()))),
+        network: None,
+    })
+    .unwrap();
+    let layer = local
+        .change(|state| {
+            state.make(
+                "dsk_a".into(),
+                Source::Image {
+                    image: "alpine".into(),
+                    size: 0,
+                    credentials: None,
+                },
+                "worker-0".into(),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let listed = local.state();
+    worker.make_disks(&listed);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while local
+            .state()
+            .making
+            .contains_key(&VolumeName::from("dsk_a"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the disk is reported ready");
+    let mut still = listed.clone();
+    if let Some(making) = still.making.get_mut(&VolumeName::from("dsk_a")) {
+        making.before = Before::Half;
+    }
+    still
+        .layers
+        .get_mut(&layer)
+        .expect("the layer")
+        .segments
+        .push(crate::state::Placed {
+            on: "pool".into(),
+            at: 0,
+            by: "worker-0".into(),
+        });
+    worker.make_disks(&still);
+    worker.make_disks(&still);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let state = local.state();
+    assert!(state.failed.is_empty());
+    assert!(state.volumes.contains_key(&VolumeName::from("dsk_a")));
+}
