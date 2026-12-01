@@ -30,7 +30,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
     let Configuration {
         cluster: virtax_cluster::Configuration { common, own },
         ingress,
-        ..
+        ranges,
     } = Configuration::load(&flags.config)?;
     let this = own.at.to_string();
     let node = Node::Learner(Learner::Ingress(Ingress {
@@ -49,7 +49,8 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         ),
         None => {
             let cluster = Cluster::start(node, common, &own.keep.join("ingress")).await?;
-            let learned = cluster::learn(Arc::clone(cluster.repository()), kek, stop.clone());
+            let learned =
+                cluster::learn(Arc::clone(cluster.repository()), kek, ranges, stop.clone());
             (cluster, learned)
         }
     };
