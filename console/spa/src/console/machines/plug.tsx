@@ -6,14 +6,16 @@ import { bytes } from "@/ui/byte-count";
 import { Form } from "@/ui/form";
 import { tell } from "@/ui/notice";
 import { SelectField } from "@/ui/select-field";
+import { ListField } from "@/ui/list-field";
 import { Sheet } from "@/ui/sheet";
 import { TextField } from "@/ui/text-field";
 import { api } from "../console";
 import { called } from "../words";
 import { EgressField } from "./egress-field";
+import { namesHint } from "./names";
 import { useFreeDisks, useNetworks } from "./draft";
 
-type Filled = { name: string; disk?: DiskId; mountAt?: string; network?: NetworkId; address?: string; egress?: Egress };
+type Filled = { name: string; disk?: DiskId; mountAt?: string; network?: NetworkId; address?: string; egress?: Egress; names?: string[] };
 
 export function Plug({ machine, back }: { machine: Placed; back: () => void }) {
   const name = called(machine, machine.id);
@@ -26,7 +28,7 @@ export function Plug({ machine, back }: { machine: Placed; back: () => void }) {
   const plugged: Device =
     kind === "block"
       ? { kind: "block", name: device.name, disk: device.disk ?? "", ...(device.mountAt ? { mountAt: device.mountAt } : {}) }
-      : { kind: "net", name: device.name, network: device.network ?? "", ...(device.address ? { address: device.address } : {}), ...(device.egress !== undefined ? { egress: device.egress } : {}) };
+      : { kind: "net", name: device.name, network: device.network ?? "", ...(device.address ? { address: device.address } : {}), ...(device.egress !== undefined ? { egress: device.egress } : {}), ...(device.names?.length ? { names: device.names } : {}) };
   return (
     <Sheet title={`Plug into ${name}`} breadth="narrow" close={back}>
       <Form
@@ -85,6 +87,7 @@ export function Plug({ machine, back }: { machine: Placed; back: () => void }) {
               mono
             />
             <EgressField holds={device.egress} set={(next) => fill({ egress: next })} />
+            <ListField label="Names on its network" holds={device.names ?? []} set={(next) => fill({ names: next })} add="Add a name" example="db" hint={namesHint} optional mono />
           </div>
         )}
       </Form>

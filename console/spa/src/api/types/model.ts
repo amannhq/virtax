@@ -19,7 +19,7 @@ export type Matching = { name?: string; labels?: Labels; tags?: string[] };
 
 export const limits = { name: 128, labels: 64, key: 63, value: 255, tags: 64, tag: 63 } as const;
 
-export type OverLimit = Invalid<"a name, a label or a tag is longer than it may be, or there are too many", { what: "name" | "labels" | "key" | "value" | "tags" | "tag" }>;
+export type OverLimit = Invalid<"a name, a label or a tag is longer than it may be, or there are too many", { what: "name" | "labels" | "key" | "value" | "tags" | "tag" | "names" }>;
 
 export type NetworkId = string;
 export type DiskId = VolumeName;
@@ -69,7 +69,10 @@ export type NetDevice = {
   network: NetworkId;
   address?: MachineAddress;
   egress?: Egress;
+  names?: InternalName[];
 };
+
+export type InternalName = string;
 
 export type Device = BlockDevice | NetDevice;
 

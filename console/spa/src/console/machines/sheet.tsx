@@ -19,6 +19,7 @@ import { Capture } from "./capture";
 import { SerialConsole } from "./console";
 import { Devices } from "./devices";
 import { Egress } from "./egress";
+import { Names } from "./names";
 import { EnvironmentForm } from "./environment";
 import { MachineEvents } from "./events";
 import { FileEntry } from "./file-entry";
@@ -137,6 +138,7 @@ export function MachineSheet({ id, tab, doing, path }: { id: string; tab: Machin
       {doing === "idle" && <Idle machine={it} back={back} />}
       {doing === "plug" && <Plug machine={it} back={back} />}
       {typeof doing === "object" && "egress" in doing && <Egress machine={it} net={doing.egress} back={back} />}
+      {typeof doing === "object" && "names" in doing && <Names machine={it} net={doing.names} back={back} />}
       {typeof doing === "object" && "entry" in doing && oci && <FileEntry machine={it} path={doing.entry} back={back} />}
       {typeof doing === "object" && "rename" in doing && oci && <FileRename machine={it} path={doing.rename} back={back} />}
       {doing === "mkdir" && oci && <MakeDirectory machine={it} where={path} back={back} />}
