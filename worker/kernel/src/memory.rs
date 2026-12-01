@@ -45,4 +45,15 @@ impl Memory {
     pub fn file(&self) -> &File {
         &self.file
     }
+
+    pub fn release(&self, first: u64, count: u64) -> io::Result<u64> {
+        let mut argument = abi::Release {
+            first,
+            count,
+            released: 0,
+        };
+        // SAFETY: the argument is the struct this ioctl takes, and lives through the call.
+        unsafe { abi::release(self.file.as_raw_fd(), &mut argument) }?;
+        Ok(argument.released)
+    }
 }

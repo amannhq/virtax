@@ -15,6 +15,7 @@ int virtax_control_ioctl(unsigned int command, void *argument);
 void *virtax_memory_take(const char *name, u64 *size, void **inode);
 void virtax_memory_give(void *memory);
 int virtax_fault(void *memory, u64 offset, struct vm_fault *vmf, bool write, struct page *current_page);
+u64 virtax_release(void *memory, u64 first, u64 count);
 int virtax_storage_open(const char *name, bool incoming, void **layer, u64 *size);
 void virtax_storage_close(void *layer, bool incoming);
 int virtax_storage_runs(void *layer, u64 to, u64 capacity, u64 *count);

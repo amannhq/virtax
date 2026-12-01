@@ -146,6 +146,13 @@ pub struct Runs {
 }
 
 #[repr(C)]
+pub struct Release {
+    pub first: u64,
+    pub count: u64,
+    pub released: u64,
+}
+
+#[repr(C)]
 pub struct Take {
     pub memory: Name,
     pub size: u64,
@@ -164,6 +171,7 @@ nix::ioctl_readwrite!(holds, b'x', 8, Holds);
 nix::ioctl_readwrite!(remove, b'x', 9, Remove);
 nix::ioctl_readwrite!(forget, b'x', 10, Forget);
 nix::ioctl_readwrite!(take, b'x', 1, Take);
+nix::ioctl_readwrite!(release, b'x', 2, Release);
 nix::ioctl_readwrite!(outgoing, b'x', 1, Open);
 nix::ioctl_readwrite!(incoming, b'x', 2, Open);
 nix::ioctl_readwrite!(pages, b'x', 3, Runs);

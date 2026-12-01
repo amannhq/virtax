@@ -52,6 +52,13 @@ struct page *virtax_store_offer(struct xarray *store, u64 index, struct page *pa
 	return xa_is_value(old) ? NULL : old;
 }
 
+struct page *virtax_store_take(struct xarray *store, u64 index)
+{
+	void *entry = xa_erase(store, index);
+
+	return xa_is_value(entry) ? NULL : entry;
+}
+
 void virtax_store_mark_absent(struct xarray *store, u64 index)
 {
 	xa_cmpxchg(store, index, NULL, xa_mk_value(0), GFP_KERNEL);
