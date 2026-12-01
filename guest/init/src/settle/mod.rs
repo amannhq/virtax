@@ -56,6 +56,10 @@ impl From<io::Error> for Unsettled {
 }
 
 pub async fn run(place: impl Fn() -> Option<Place>) {
+    match net::loopback() {
+        Ok(()) => tracing::info!("the loopback is up"),
+        Err(error) => tracing::warn!(%error, "cannot bring the loopback up"),
+    }
     let mut asked = BTreeMap::<Net, Asked>::new();
     let mut asking = JoinSet::new();
     let mut written = None::<Vec<Ipv4Addr>>;
@@ -210,6 +214,33 @@ fn resolve(place: &Place, servers: &[Ipv4Addr]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "run inside a net namespace of its own by the_loopback_comes_up_in_a_namespace_of_its_own"]
+    fn inside_the_loopback_is_up() {
+        net::loopback().expect("the loopback comes up");
+        for at in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = std::net::TcpListener::bind(at).expect("the loopback has its address");
+            std::net::TcpStream::connect(listener.local_addr().expect("an address"))
+                .expect("the loopback answers");
+        }
+    }
+
+    #[test]
+    fn the_loopback_comes_up_in_a_namespace_of_its_own() {
+        let status = std::process::Command::new("unshare")
+            .args(["--map-root-user", "--net"])
+            .arg(std::env::current_exe().expect("the test's own program"))
+            .args([
+                "--exact",
+                "settle::tests::inside_the_loopback_is_up",
+                "--ignored",
+                "--quiet",
+            ])
+            .status()
+            .expect("unshare runs");
+        assert!(status.success(), "inside a namespace of its own: {status}");
+    }
 
     #[tokio::test]
     #[ignore = "needs root and a namespace whose one net has a DHCP server on it"]
