@@ -309,7 +309,7 @@ async fn reaches_inside_a_machine_through_its_vmm() {
     })
     .await
     .expect("the vmm takes the machine");
-    vmm.start(StartRequest {})
+    vmm.start(StartRequest { paused: None })
         .await
         .expect("the machine starts");
 
