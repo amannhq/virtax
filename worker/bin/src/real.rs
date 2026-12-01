@@ -13,7 +13,7 @@ use crate::names::*;
 use crate::reported::{self, Reporting};
 use crate::state::{
     self, AnyLayer, Boot, Change, Disk, Kept, Layer, LayerIs, Machine, MemoryLayer, Net, Phase,
-    Placed, Point, Refused, Region, Shape, Source, State, Stretch, Taken, Volume,
+    Placed, Point, Refused, Region, Shape, Source, State, Step, Stretch, Taken, Volume,
 };
 
 const AGAIN: Duration = Duration::from_secs(1);
@@ -161,6 +161,7 @@ impl Real {
         let proposer = Arc::clone(self.cluster.proposer());
         let changed = self.changed.clone();
         tokio::spawn(async move {
+            let mut change = change;
             loop {
                 match proposer.propose(change.clone()).await {
                     Ok((at, outcome)) => {
@@ -168,7 +169,15 @@ impl Real {
                         repository.reached(at).await;
                         repository.forget(&change);
                         changed.send_modify(|generation| *generation += 1);
-                        return;
+                        match after_refusal(&change, outcome.as_ref()) {
+                            Some(next) => {
+                                tracing::warn!(refused = ?change, then = ?next, "the cluster refused a change");
+                                repository.register(next.clone());
+                                changed.send_modify(|generation| *generation += 1);
+                                change = next;
+                            }
+                            None => return,
+                        }
                     }
                     Err(error) => {
                         tracing::debug!(%error, "proposing again");
@@ -178,6 +187,33 @@ impl Real {
             }
         });
     }
+}
+
+fn after_refusal(
+    change: &cluster::Change,
+    outcome: Option<&virtax_cluster::apply::Outcome>,
+) -> Option<cluster::Change> {
+    use cluster::reported::Reported as R;
+    let Some(virtax_cluster::apply::Outcome::Refused(refusal)) = outcome else {
+        return None;
+    };
+    let Some(cluster::change::Change::Reported(cluster::Reported {
+        reported: Some(R::Resolved(resolved)),
+    })) = &change.change
+    else {
+        return None;
+    };
+    Some(cluster::Change {
+        change: Some(cluster::change::Change::Reported(cluster::Reported {
+            reported: Some(R::Failed(cluster::reported::Failed {
+                failed: resolved.disk.clone(),
+                why: format!(
+                    "the cluster refused the image's digest {}: {}",
+                    resolved.digest, refusal.reason
+                ),
+            })),
+        })),
+    })
 }
 
 impl Cluster for Real {
@@ -376,33 +412,51 @@ fn region(region: &cluster::MemoryRegion) -> Region {
     }
 }
 
-fn before(
-    agreed: &cluster::State,
-    state: &State,
-    layer: &LayerName,
-    disk: &VolumeName,
-) -> state::Before {
+fn before(state: &State, layer: &LayerName, image: Option<&cluster::ImageLayer>) -> state::Before {
     use prost::Message;
     let Some(found) = state.layers.get(layer) else {
         return state::Before::Nothing;
     };
-    match (found.is_whole(), found.segments.is_empty()) {
-        (false, true) => state::Before::Nothing,
-        (false, false) => state::Before::Half,
-        (true, _) => agreed
-            .disks
-            .iter()
-            .filter(|known| known.ready && known.id != disk.0)
-            .find(|known| {
-                state
-                    .volumes
-                    .get(&VolumeName::from(known.id.as_str()))
-                    .is_some_and(|volume| volume.frozen.first() == Some(layer))
-            })
-            .map_or(state::Before::Unknown, |known| state::Before::Whole {
-                size: known.size,
-                says: known.says.as_ref().map(Message::encode_to_vec),
-            }),
+    match (
+        found.is_whole(),
+        found.segments.is_empty(),
+        image.filter(|image| image.made),
+    ) {
+        (false, true, _) => state::Before::Nothing,
+        (false, false, _) => state::Before::Half,
+        (true, _, Some(image)) => state::Before::Whole {
+            size: image.size,
+            says: image.says.as_ref().map(Message::encode_to_vec),
+        },
+        (true, _, None) => state::Before::Unsized,
+    }
+}
+
+fn image_step(
+    agreed: &cluster::State,
+    state: &State,
+    making: &cluster::Making,
+    image: state::Image,
+) -> Step {
+    if making.digest.is_empty() {
+        return Step::Resolve(image);
+    }
+    let Some(found) = agreed
+        .images
+        .iter()
+        .find(|found| found.digest == making.digest)
+        .filter(|found| found.maker == making.disk)
+    else {
+        return Step::Wait;
+    };
+    let layer = LayerName::from(found.layer.as_str());
+    Step::Make {
+        before: before(state, &layer, Some(found)),
+        source: Source::Image {
+            image,
+            digest: making.digest.as_str().into(),
+        },
+        layer,
     }
 }
 
@@ -679,45 +733,58 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
             found.segments.push(placed);
         }
     }
+    state.images = agreed
+        .images
+        .iter()
+        .map(|image| image.layer.as_str().into())
+        .collect();
     for making in &agreed.making {
         let Some(from) = &making.from else {
             continue;
         };
-        let size = agreed
-            .disks
-            .iter()
-            .find(|disk| disk.id == making.disk)
-            .map_or(0, |disk| disk.size);
-        let source = match from {
-            cluster::making::From::Image(image) => Source::Image {
-                image: image.clone(),
-                size,
-                credentials: making
-                    .credentials
-                    .as_ref()
-                    .and_then(|credentials| credentials_of(credentials, &secrets)),
-            },
-            cluster::making::From::Url(url) => Source::Url { url: url.clone() },
-            cluster::making::From::Empty(size) => Source::Empty { size: *size },
-        };
         let volume = VolumeName::from(making.disk.as_str());
-        let Some(layer) = state
-            .volumes
-            .get(&volume)
-            .and_then(|found| found.frozen.first().or(found.live.as_ref()).cloned())
-        else {
-            continue;
-        };
-        let before = before(agreed, &state, &layer, &volume);
-        state.making.insert(
-            volume,
-            state::Making {
+        let made_of = |source: Source| {
+            let layer = state
+                .volumes
+                .get(&volume)
+                .and_then(|found| found.frozen.first().or(found.live.as_ref()))?
+                .clone();
+            Some(Step::Make {
+                before: before(&state, &layer, None),
                 source,
-                on: NodeName::from(""),
                 layer,
-                before,
-            },
-        );
+            })
+        };
+        let step = match from {
+            cluster::making::From::Image(image) => Some(image_step(
+                agreed,
+                &state,
+                making,
+                state::Image {
+                    image: image.clone(),
+                    size: agreed
+                        .disks
+                        .iter()
+                        .find(|disk| disk.id == making.disk)
+                        .map_or(0, |disk| disk.size),
+                    credentials: making
+                        .credentials
+                        .as_ref()
+                        .and_then(|credentials| credentials_of(credentials, &secrets)),
+                },
+            )),
+            cluster::making::From::Url(url) => made_of(Source::Url { url: url.clone() }),
+            cluster::making::From::Empty(size) => made_of(Source::Empty { size: *size }),
+        };
+        if let Some(step) = step {
+            state.making.insert(
+                volume,
+                state::Making {
+                    on: NodeName::from(""),
+                    step,
+                },
+            );
+        }
     }
     state
 }
@@ -803,6 +870,7 @@ mod tests {
                 disk: "dsk_a".into(),
                 from: Some(cluster::making::From::Image("alpine".into())),
                 credentials: None,
+                digest: String::new(),
             }],
             ..Default::default()
         };
@@ -833,15 +901,13 @@ mod tests {
         assert!(machine.boot.command_line.ends_with("--library init-1"));
         assert_eq!(machine.boot.assets, Some(PathBuf::from("/assets")));
         assert!(machine.begin.is_some());
-        let making = &state.making[&VolumeName::from("dsk_a")];
-        assert_eq!(making.layer, LayerName::from("image"));
         assert_eq!(
-            making.source,
-            Source::Image {
+            state.making[&VolumeName::from("dsk_a")].step,
+            Step::Resolve(state::Image {
                 image: "alpine".into(),
                 size: 0,
                 credentials: None,
-            }
+            })
         );
     }
 
@@ -941,56 +1007,195 @@ mod tests {
         assert_eq!(segments.len(), 2);
     }
 
-    #[test]
-    fn a_layer_made_before_is_not_made_again() {
-        let made = |disk: &str, from: &str| cluster::Making {
+    const DIGEST: &str = "sha256:a3ed95caeb02ffe68cdd9fd84406680ae93d633cb16422d00e8a7c22955b46d4";
+
+    fn from_image(disk: &str, digest: &str) -> cluster::Making {
+        cluster::Making {
             disk: disk.into(),
-            from: Some(cluster::making::From::Image(from.into())),
+            from: Some(cluster::making::From::Image("alpine".into())),
             credentials: None,
+            digest: digest.into(),
+        }
+    }
+
+    fn image_layer(layer: &str, maker: &str) -> cluster::ImageLayer {
+        cluster::ImageLayer {
+            digest: DIGEST.into(),
+            generation: 1,
+            layer: layer.into(),
+            maker: maker.into(),
+            ..Default::default()
+        }
+    }
+
+    fn only_live(name: &str) -> cluster::Volume {
+        cluster::Volume {
+            name: name.into(),
+            size: 0,
+            chain: vec![ChainLayer {
+                layer: format!("{name}-live"),
+                is: chain_layer::Is::Live.into(),
+            }],
+            open: None,
+        }
+    }
+
+    fn alpine() -> state::Image {
+        state::Image {
+            image: "alpine".into(),
+            size: 0,
+            credentials: None,
+        }
+    }
+
+    #[test]
+    fn an_unresolved_disk_is_resolved_the_maker_makes_by_the_digest_and_the_others_wait() {
+        let agreed = cluster::State {
+            volumes: vec![
+                only_live("dsk_new"),
+                image_volume("dsk_maker", "image-a3ed-1"),
+                image_volume("dsk_waiting", "image-a3ed-1"),
+            ],
+            images: vec![image_layer("image-a3ed-1", "dsk_maker")],
+            making: vec![
+                from_image("dsk_new", ""),
+                from_image("dsk_maker", DIGEST),
+                from_image("dsk_waiting", DIGEST),
+            ],
+            ..Default::default()
+        };
+
+        let state = from_cluster(&agreed, &fitted());
+
+        let step = |disk: &str| state.making[&VolumeName::from(disk)].step.clone();
+        assert_eq!(step("dsk_new"), Step::Resolve(alpine()));
+        assert_eq!(
+            step("dsk_maker"),
+            Step::Make {
+                source: Source::Image {
+                    image: alpine(),
+                    digest: DIGEST.into(),
+                },
+                layer: "image-a3ed-1".into(),
+                before: state::Before::Nothing,
+            }
+        );
+        assert_eq!(step("dsk_waiting"), Step::Wait);
+        assert_eq!(state.images, [LayerName::from("image-a3ed-1")].into());
+    }
+
+    #[test]
+    fn what_was_made_before_is_read_from_the_image_layers_in_the_state() {
+        let says = model::ImageSays {
+            image: "alpine".into(),
+            args: vec!["/bin/sh".into()],
+            ..Default::default()
+        };
+        let made = cluster::ImageLayer {
+            made: true,
+            size: 11 << 30,
+            says: Some(says.clone()),
+            ..image_layer("image-made-1", "dsk_made")
+        };
+        let held = |at: u64, layer: &str| cluster::Segment {
+            on: "storage-1".into(),
+            at,
+            r#use: Some(segment::Use::Held(segment::Held {
+                by: "worker-0".into(),
+                layer: disk_name(layer),
+            })),
+        };
+        let whole = |layer: &str| cluster::StoredLayer {
+            layer: disk_name(layer),
+            whole: true,
+            here: Vec::new(),
         };
         let agreed = cluster::State {
             volumes: vec![
-                image_volume("dsk_old", "image"),
-                image_volume("dsk_new", "image"),
-                image_volume("dsk_half", "half"),
+                image_volume("dsk_made", "image-made-1"),
+                image_volume("dsk_unsized", "image-unsized-1"),
+                image_volume("dsk_half", "image-half-1"),
             ],
             segments: vec![
-                sealed(0, "image"),
-                cluster::Segment {
-                    on: "storage-1".into(),
-                    at: 64,
-                    r#use: Some(segment::Use::Held(segment::Held {
-                        by: "worker-0".into(),
-                        layer: disk_name("half"),
-                    })),
+                sealed(0, "image-made-1"),
+                sealed(64, "image-unsized-1"),
+                held(128, "image-half-1"),
+            ],
+            layers: vec![whole("image-made-1"), whole("image-unsized-1")],
+            images: vec![
+                made,
+                cluster::ImageLayer {
+                    digest: "sha256:unsized".into(),
+                    ..image_layer("image-unsized-1", "dsk_unsized")
+                },
+                cluster::ImageLayer {
+                    digest: "sha256:half".into(),
+                    ..image_layer("image-half-1", "dsk_half")
                 },
             ],
-            layers: vec![cluster::StoredLayer {
-                layer: disk_name("image"),
-                whole: true,
-                here: Vec::new(),
-            }],
-            disks: vec![model::Disk {
-                id: "dsk_old".into(),
-                size: 11 << 30,
-                ready: true,
-                ..Default::default()
-            }],
-            making: vec![made("dsk_new", "alpine"), made("dsk_half", "alpine")],
+            making: vec![
+                from_image("dsk_made", DIGEST),
+                from_image("dsk_unsized", "sha256:unsized"),
+                from_image("dsk_half", "sha256:half"),
+            ],
             ..Default::default()
         };
+
         let state = from_cluster(&agreed, &fitted());
+
+        let before = |disk: &str| match &state.making[&VolumeName::from(disk)].step {
+            Step::Make { before, .. } => before.clone(),
+            other => panic!("{disk} is {other:?}"),
+        };
         assert_eq!(
-            state.making[&VolumeName::from("dsk_new")].before,
+            before("dsk_made"),
             state::Before::Whole {
                 size: 11 << 30,
-                says: None
+                says: Some(prost::Message::encode_to_vec(&says)),
             }
         );
+        assert_eq!(before("dsk_unsized"), state::Before::Unsized);
+        assert_eq!(before("dsk_half"), state::Before::Half);
+    }
+
+    #[test]
+    fn a_refused_digest_fails_its_disk_with_the_refusal_and_nothing_else_is_followed_up() {
+        use cluster::reported::Reported as R;
+        use virtax_cluster::apply::{Answer, Outcome, Refusal};
+        let reported = |reported: R| cluster::Change {
+            change: Some(cluster::change::Change::Reported(cluster::Reported {
+                reported: Some(reported),
+            })),
+        };
+        let resolved = reported(R::Resolved(cluster::reported::Resolved {
+            disk: "dsk_a".into(),
+            digest: "sha256:ab".into(),
+        }));
+        let refused = Outcome::Refused(Refusal {
+            code: tonic::Code::InvalidArgument as i32,
+            reason: "malformed: an image digest, such as sha256:<64 hex digits>".into(),
+            detail_type: String::new(),
+            detail: Vec::new(),
+        });
+        let done = Outcome::Done(Answer {
+            type_name: String::new(),
+            bytes: Vec::new(),
+        });
+
         assert_eq!(
-            state.making[&VolumeName::from("dsk_half")].before,
-            state::Before::Half
+            after_refusal(&resolved, Some(&refused)),
+            Some(reported(R::Failed(cluster::reported::Failed {
+                failed: "dsk_a".into(),
+                why: "the cluster refused the image's digest sha256:ab: malformed: an image digest, such as sha256:<64 hex digits>".into(),
+            })))
         );
+        assert_eq!(after_refusal(&resolved, Some(&done)), None);
+        assert_eq!(after_refusal(&resolved, None), None);
+        let failed = reported(R::Failed(cluster::reported::Failed {
+            failed: "dsk_a".into(),
+            why: "gone".into(),
+        }));
+        assert_eq!(after_refusal(&failed, Some(&refused)), None);
     }
 
     #[tokio::test]

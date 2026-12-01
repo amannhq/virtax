@@ -206,6 +206,17 @@ message State {
   repeated MachineRegion regions = 19;
   repeated KeptSession sessions = 20;
   repeated Making making = 21;
+  repeated ImageLayer images = 22;
+}
+
+message ImageLayer {
+  string digest = 1;
+  uint32 generation = 2;
+  string layer = 3;
+  bool made = 4;
+  uint64 size = 5;
+  virtax.machine.ImageSays says = 6;
+  string maker = 7;
 }
 
 message KeptStore {
@@ -232,6 +243,7 @@ message Making {
     uint64 empty = 5;
   }
   ImageCredentials credentials = 4;
+  string digest = 6;
 }
 
 message ReadyDisk {
@@ -280,6 +292,14 @@ message Reported {
     string failed = 1;
     string why = 2;
   }
+  message Resolved {
+    string disk = 1;
+    string digest = 2;
+  }
+  message Unreadable {
+    string layer = 1;
+    string why = 2;
+  }
   oneof reported {
     Transition transition = 1;
     Granted granted = 2;
@@ -293,5 +313,7 @@ message Reported {
     TakenHere taken = 10;
     Regions regions = 11;
     Ended ended = 12;
+    Resolved resolved = 13;
+    Unreadable unreadable = 14;
   }
 }

@@ -95,6 +95,14 @@ pub fn reporting(change: &Change) -> Reporting {
             failed: disk.0.clone(),
             why: why.clone(),
         }),
+        Change::Resolved { disk, digest } => R::Resolved(cluster::reported::Resolved {
+            disk: disk.0.clone(),
+            digest: digest.0.clone(),
+        }),
+        Change::Unreadable { layer, why } => R::Unreadable(cluster::reported::Unreadable {
+            layer: layer.0.clone(),
+            why: why.clone(),
+        }),
         Change::Taken { point, taken } => R::Taken(cluster::TakenHere {
             point: point.0.clone(),
             of: Some(cluster::Taken {
@@ -158,6 +166,24 @@ mod tests {
             Reporting::Reported(cluster::Reported {
                 reported: Some(cluster::reported::Reported::Regions(_))
             })
+        ));
+        assert!(matches!(
+            reporting(&Change::Resolved {
+                disk: "dsk_a".into(),
+                digest: "sha256:ab".into(),
+            }),
+            Reporting::Reported(cluster::Reported {
+                reported: Some(cluster::reported::Reported::Resolved(cluster::reported::Resolved { disk, digest }))
+            }) if disk == "dsk_a" && digest == "sha256:ab"
+        ));
+        assert!(matches!(
+            reporting(&Change::Unreadable {
+                layer: "image-ab-1".into(),
+                why: "two segments are its Map segment 0".into(),
+            }),
+            Reporting::Reported(cluster::Reported {
+                reported: Some(cluster::reported::Reported::Unreadable(cluster::reported::Unreadable { layer, why }))
+            }) if layer == "image-ab-1" && why == "two segments are its Map segment 0"
         ));
         let segment = Placed {
             on: "pool".into(),

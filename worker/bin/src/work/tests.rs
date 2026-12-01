@@ -16,7 +16,7 @@ use crate::cluster::Local;
 use crate::control::{Awaited, Request as Want};
 use crate::maker::{Hooks, Made as MadeDisk, Maker};
 use crate::memory::Made;
-use crate::state::{Boot, Net, Shape, Source, Stretch};
+use crate::state::{Boot, Net, Shape, Source, Step, Stretch, Wanted};
 
 const MIB: u64 = 1 << 20;
 
@@ -364,6 +364,18 @@ impl StorageLink for FakeStorage {
 struct FakeMaker;
 
 impl Maker for FakeMaker {
+    fn resolve(&self, _: &Image) -> anyhow::Result<ImageDigest> {
+        bail!("no such image")
+    }
+
+    fn readability(
+        &self,
+        _: &LayerName,
+        _: &[crate::state::Placed],
+    ) -> anyhow::Result<Readability> {
+        Ok(Readability::Readable)
+    }
+
     fn make(
         &self,
         source: &Source,
@@ -467,7 +479,7 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
         &local,
         Want::Make {
             volume: "base".into(),
-            source: Source::Url {
+            wanted: Wanted::Url {
                 url: "https://nowhere".into(),
             },
         },
@@ -485,7 +497,7 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
         &local,
         Want::Make {
             volume: "m.root".into(),
-            source: Source::Empty { size: 64 * MIB },
+            wanted: Wanted::Empty { size: 64 * MIB },
         },
     )
     .await;
@@ -751,136 +763,322 @@ async fn a_restarted_worker_finds_its_machines_and_spare_vmms_again() {
     let _ = serving.await;
 }
 
-struct CountingMaker(Arc<std::sync::atomic::AtomicUsize>);
+const DIGEST: &str = "sha256:a3ed95caeb02ffe68cdd9fd84406680ae93d633cb16422d00e8a7c22955b46d4";
+
+#[derive(Default)]
+struct CountingMaker {
+    resolved: std::sync::atomic::AtomicUsize,
+    made: Mutex<Vec<(Source, LayerName)>>,
+    unreadable: Option<String>,
+}
+
+impl CountingMaker {
+    fn resolved(&self) -> usize {
+        self.resolved.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn made(&self) -> Vec<(Source, LayerName)> {
+        self.made.lock().unwrap().clone()
+    }
+}
 
 impl Maker for CountingMaker {
+    fn resolve(&self, _: &Image) -> anyhow::Result<ImageDigest> {
+        self.resolved
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(DIGEST.into())
+    }
+
     fn make(
         &self,
-        _: &Source,
+        source: &Source,
         layer: &LayerName,
         hooks: Arc<dyn Hooks>,
     ) -> anyhow::Result<MadeDisk> {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.made
+            .lock()
+            .unwrap()
+            .push((source.clone(), layer.clone()));
         hooks.grant(layer)?;
+        hooks.whole(layer);
         Ok(MadeDisk {
             size: 1 << 30,
             says: None,
         })
     }
+
+    fn readability(
+        &self,
+        _: &LayerName,
+        _: &[crate::state::Placed],
+    ) -> anyhow::Result<Readability> {
+        Ok(match &self.unreadable {
+            Some(why) => Readability::Unreadable { why: why.clone() },
+            None => Readability::Readable,
+        })
+    }
 }
 
-#[tokio::test]
-async fn a_disk_made_here_is_made_once_and_a_second_disk_of_its_layer_takes_its_size() {
-    let directory = tempfile::tempdir().unwrap();
-    let local = Arc::new(
-        Local::open(
-            "worker-0".into(),
-            directory.path().join("record.json"),
-            || {
-                State::new(
-                    64 * MIB,
-                    vec![Stretch {
-                        on: "pool".into(),
-                        from: 0,
-                        to: 1 << 30,
-                    }],
-                )
-            },
-        )
+struct Recorded {
+    local: Local,
+    registered: Mutex<Vec<Change>>,
+}
+
+impl Cluster for Recorded {
+    fn node(&self) -> &NodeName {
+        self.local.node()
+    }
+
+    fn state(&self) -> State {
+        self.local.state()
+    }
+
+    fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.local.changes()
+    }
+
+    fn register(&self, change: Change) {
+        self.registered.lock().unwrap().push(change.clone());
+        self.local.register(change);
+    }
+
+    async fn grant(
+        &self,
+        layer: &crate::state::AnyLayer,
+    ) -> Result<crate::state::Placed, crate::state::Refused> {
+        self.local.grant(layer).await
+    }
+
+    async fn usage(&self, usage: virtax_cluster::Usage) {
+        self.local.usage(usage).await;
+    }
+}
+
+fn recorded(directory: &Path) -> Arc<Recorded> {
+    Arc::new(Recorded {
+        local: Local::open("worker-0".into(), directory.join("record.json"), || {
+            State::new(
+                64 * MIB,
+                vec![Stretch {
+                    on: "pool".into(),
+                    from: 0,
+                    to: 1 << 30,
+                }],
+            )
+        })
         .unwrap(),
-    );
-    let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut worker = Worker::new(Parts {
-        cluster: local.clone(),
-        link: Link::open(directory.path().join("nobody.sock"), local.clone()),
+        registered: Mutex::new(Vec::new()),
+    })
+}
+
+fn maker_worker(
+    directory: &Path,
+    cluster: Arc<Recorded>,
+    maker: Arc<CountingMaker>,
+) -> Worker<Recorded, FakeProcesses> {
+    Worker::new(Parts {
+        cluster: cluster.clone(),
+        link: Link::open(directory.join("nobody.sock"), cluster),
         memory: Arc::new(FakeMemory::default()),
         processes: Arc::new(FakeProcesses::default()),
         paths: Paths {
             vmm: "virtax-vmm".into(),
-            vmms: directory.path().join("vmm"),
-            blocks: directory.path().join("blocks.sock"),
-            held: directory.path().join("held.json"),
+            vmms: directory.join("vmm"),
+            blocks: directory.join("blocks.sock"),
+            held: directory.join("held.json"),
             taps: "vx".into(),
         },
         spare: 0,
         sockets: Sockets::default(),
-        maker: Some(Arc::new(CountingMaker(made.clone()))),
+        maker: Some(maker),
         network: None,
     })
-    .unwrap();
-    let layer = local
-        .change(|state| {
-            state.make(
-                "dsk_a".into(),
-                Source::Image {
-                    image: "alpine".into(),
-                    size: 0,
-                    credentials: None,
-                },
-                "worker-0".into(),
-            )
-        })
-        .unwrap()
-        .unwrap();
-    let listed = local.state();
-    worker.make_disks(&listed);
+    .unwrap()
+}
+
+async fn until_state(cluster: &Recorded, done: impl Fn(&State) -> bool) {
     tokio::time::timeout(Duration::from_secs(5), async {
-        while local
-            .state()
-            .making
-            .contains_key(&VolumeName::from("dsk_a"))
-        {
+        while !done(&cluster.state()) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the disk is reported ready");
-    let mut still = listed.clone();
-    if let Some(making) = still.making.get_mut(&VolumeName::from("dsk_a")) {
-        making.before = Before::Half;
-    }
-    still
-        .layers
-        .get_mut(&layer)
-        .expect("the layer")
-        .segments
-        .push(crate::state::Placed {
-            on: "pool".into(),
-            at: 0,
-            by: "worker-0".into(),
-        });
-    worker.make_disks(&still);
-    worker.make_disks(&still);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1);
-    let state = local.state();
-    assert!(state.failed.is_empty());
-    assert!(state.volumes.contains_key(&VolumeName::from("dsk_a")));
+    .expect("the state changes");
+}
 
-    local
-        .change(|state| {
-            state.making.insert(
-                "dsk_b".into(),
-                crate::state::Making {
+fn alpine() -> Image {
+    Image {
+        image: "alpine".into(),
+        size: 0,
+        credentials: None,
+    }
+}
+
+#[tokio::test]
+async fn an_image_is_resolved_first_and_made_from_its_digest_once_the_state_says_so() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    let maker = Arc::new(CountingMaker::default());
+    let mut worker = maker_worker(directory.path(), cluster.clone(), maker.clone());
+    let disk = VolumeName::from("dsk_a");
+    cluster
+        .local
+        .change(|state| state.make(disk.clone(), Wanted::Image(alpine()), "worker-0".into()))
+        .unwrap()
+        .unwrap();
+    let unresolved = cluster.state();
+
+    worker.make_disks(&unresolved);
+    until_state(&cluster, |state| {
+        matches!(&state.making[&disk].step, Step::Make { .. })
+    })
+    .await;
+    worker.make_disks(&unresolved);
+
+    assert_eq!(maker.resolved(), 1);
+    assert!(maker.made().is_empty());
+    assert_eq!(
+        cluster.registered.lock().unwrap().as_slice(),
+        [Change::Resolved {
+            disk: disk.clone(),
+            digest: DIGEST.into(),
+        }]
+    );
+
+    let resolved = cluster.state();
+    let Step::Make { layer, .. } = &resolved.making[&disk].step else {
+        panic!("the disk is made once it is resolved");
+    };
+    worker.make_disks(&resolved);
+    until_state(&cluster, |state| state.volumes.contains_key(&disk)).await;
+    worker.make_disks(&resolved);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert_eq!(maker.resolved(), 1);
+    assert_eq!(
+        maker.made(),
+        [(
+            Source::Image {
+                image: alpine(),
+                digest: DIGEST.into(),
+            },
+            layer.clone()
+        )]
+    );
+    assert_eq!(
+        cluster.state().volumes[&disk].frozen,
+        std::slice::from_ref(layer)
+    );
+    assert_eq!(cluster.state().volumes[&disk].size, 1 << 30);
+}
+
+#[tokio::test]
+async fn a_disk_that_waits_for_another_to_make_its_layer_is_neither_resolved_nor_made() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    let maker = Arc::new(CountingMaker::default());
+    let mut worker = maker_worker(directory.path(), cluster.clone(), maker.clone());
+    let mut state = cluster.state();
+    state.making.insert(
+        "dsk_b".into(),
+        crate::state::Making {
+            on: "worker-0".into(),
+            step: Step::Wait,
+        },
+    );
+
+    worker.make_disks(&state);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert_eq!(maker.resolved(), 0);
+    assert!(maker.made().is_empty());
+    assert!(cluster.registered.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_layer_left_half_made_or_whole_without_a_size_fails_its_disk_and_is_not_made_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    let maker = Arc::new(CountingMaker::default());
+    let mut worker = maker_worker(directory.path(), cluster.clone(), maker.clone());
+    let mut state = cluster.state();
+    for (disk, before) in [("dsk_half", Before::Half), ("dsk_whole", Before::Unsized)] {
+        state.making.insert(
+            disk.into(),
+            crate::state::Making {
+                on: "worker-0".into(),
+                step: Step::Make {
                     source: Source::Image {
-                        image: "alpine".into(),
-                        size: 0,
-                        credentials: None,
+                        image: alpine(),
+                        digest: DIGEST.into(),
                     },
-                    on: "worker-0".into(),
-                    layer: layer.clone(),
-                    before: Before::Unknown,
+                    layer: format!("image-{disk}-1").as_str().into(),
+                    before,
                 },
-            )
+            },
+        );
+    }
+
+    worker.make_disks(&state);
+    worker.make_disks(&state);
+
+    assert!(maker.made().is_empty());
+    let failed: Vec<VolumeName> = cluster
+        .registered
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|change| match change {
+            Change::DiskFailed { disk, .. } => disk.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(failed, [VolumeName::from("dsk_half"), "dsk_whole".into()]);
+}
+
+#[tokio::test]
+async fn an_image_layer_the_pool_cannot_read_is_reported_unreadable_and_others_are_not() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    let maker = Arc::new(CountingMaker {
+        unreadable: Some("two segments are its Map segment 0".into()),
+        ..Default::default()
+    });
+    let worker = maker_worker(directory.path(), cluster.clone(), maker);
+    cluster
+        .local
+        .change(|state| {
+            for (layer, whole) in [("image-a-1", true), ("image-b-1", false), ("base", true)] {
+                state.layers.insert(
+                    layer.into(),
+                    crate::state::Layer {
+                        is: crate::state::LayerIs::Frozen { whole },
+                        segments: Vec::new(),
+                    },
+                );
+            }
+            state.images = ["image-a-1".into(), "image-b-1".into()].into();
+            for (volume, over) in [
+                ("dsk_a", "image-a-1"),
+                ("dsk_b", "image-b-1"),
+                ("dsk_c", "base"),
+            ] {
+                state
+                    .add_volume(volume.into(), 1 << 30, &[over.into()])
+                    .unwrap();
+            }
         })
         .unwrap();
-    worker.make_disks(&local.state());
-    let state = local.state();
-    assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(state.failed.is_empty());
+
+    worker
+        .find_unreadable(&["dsk_a".into(), "dsk_b".into(), "dsk_c".into()])
+        .await;
+
     assert_eq!(
-        state.volumes[&VolumeName::from("dsk_b")].frozen,
-        vec![layer.clone()]
+        cluster.registered.lock().unwrap().as_slice(),
+        [Change::Unreadable {
+            layer: "image-a-1".into(),
+            why: "two segments are its Map segment 0".into(),
+        }]
     );
-    assert_eq!(state.volumes[&VolumeName::from("dsk_b")].size, 1 << 30);
 }

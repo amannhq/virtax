@@ -116,19 +116,26 @@ func fileSystem(from io.Reader, into *sink) error {
 	return tar2ext4.ConvertTarToExt4(from, into, tar2ext4.MaximumDiskSize(-1))
 }
 
-func fetch(image, username, password string) (v1.Image, error) {
+func authenticator(username, password string) authn.Authenticator {
+	if username != "" || password != "" {
+		return &authn.Basic{Username: username, Password: password}
+	}
+	return authn.Anonymous
+}
+
+func fetch(reference name.Reference, username, password string) (v1.Image, error) {
+	return remote.Image(reference,
+		remote.WithAuth(authenticator(username, password)),
+		remote.WithPlatform(v1.Platform{OS: "linux", Architecture: runtime.GOARCH}),
+	)
+}
+
+func pinned(image, digest string) (name.Reference, error) {
 	reference, err := name.ParseReference(image)
 	if err != nil {
 		return nil, err
 	}
-	auth := authn.Anonymous
-	if username != "" || password != "" {
-		auth = &authn.Basic{Username: username, Password: password}
-	}
-	return remote.Image(reference,
-		remote.WithAuth(auth),
-		remote.WithPlatform(v1.Platform{OS: "linux", Architecture: runtime.GOARCH}),
-	)
+	return name.NewDigest(reference.Context().Name() + "@" + digest)
 }
 
 func said(img v1.Image) ([]byte, error) {
@@ -151,10 +158,35 @@ func said(img v1.Image) ([]byte, error) {
 	})
 }
 
+//export virtax_images_resolve
+func virtax_images_resolve(image, username, password *C.char, digest, reason **C.char) C.int {
+	reference, err := name.ParseReference(C.GoString(image))
+	if err != nil {
+		*reason = C.CString(err.Error())
+		return unusable
+	}
+	img, err := fetch(reference, C.GoString(username), C.GoString(password))
+	if err != nil {
+		*reason = C.CString(err.Error())
+		return unusable
+	}
+	resolved, err := img.Digest()
+	if err != nil {
+		*reason = C.CString(err.Error())
+		return unusable
+	}
+	*digest = C.CString(resolved.String())
+	return done
+}
+
 //export virtax_images_from_image
-func virtax_images_from_image(image, username, password *C.char, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) C.int {
+func virtax_images_from_image(image, digest, username, password *C.char, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) C.int {
 	into := &sink{write: write, context: context}
-	img, err := fetch(C.GoString(image), C.GoString(username), C.GoString(password))
+	reference, err := pinned(C.GoString(image), C.GoString(digest))
+	if err != nil {
+		return into.failed(err, reason)
+	}
+	img, err := fetch(reference, C.GoString(username), C.GoString(password))
 	if err != nil {
 		return into.failed(err, reason)
 	}

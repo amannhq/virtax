@@ -191,23 +191,32 @@ pub struct State {
     pub making: BTreeMap<VolumeName, Making>,
     #[serde(default)]
     pub failed: BTreeMap<VolumeName, String>,
+    #[serde(default)]
+    pub images: BTreeSet<LayerName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Image {
+    pub image: String,
+    pub size: u64,
+    #[serde(default)]
+    pub credentials: Option<Credentials>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Wanted {
+    Empty { size: u64 },
+    Image(Image),
+    Url { url: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
-    Empty {
-        size: u64,
-    },
-    Image {
-        image: String,
-        size: u64,
-        #[serde(default)]
-        credentials: Option<Credentials>,
-    },
-    Url {
-        url: String,
-    },
+    Empty { size: u64 },
+    Image { image: Image, digest: ImageDigest },
+    Url { url: String },
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,24 +235,29 @@ impl std::fmt::Debug for Credentials {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Making {
-    pub source: Source,
     pub on: NodeName,
-    pub layer: LayerName,
-    #[serde(default)]
-    pub before: Before,
+    pub step: Step,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Step {
+    Resolve(Image),
+    Wait,
+    Make {
+        source: Source,
+        layer: LayerName,
+        before: Before,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Before {
-    #[default]
     Nothing,
-    Whole {
-        size: u64,
-        says: Option<Vec<u8>>,
-    },
-    Unknown,
+    Whole { size: u64, says: Option<Vec<u8>> },
     Half,
+    Unsized,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -325,6 +339,14 @@ pub enum Change {
         disk: VolumeName,
         why: String,
     },
+    Resolved {
+        disk: VolumeName,
+        digest: ImageDigest,
+    },
+    Unreadable {
+        layer: LayerName,
+        why: String,
+    },
 }
 
 impl State {
@@ -340,6 +362,7 @@ impl State {
             machines: BTreeMap::new(),
             making: BTreeMap::new(),
             failed: BTreeMap::new(),
+            images: BTreeSet::new(),
         }
     }
 
@@ -348,15 +371,21 @@ impl State {
         LayerName(format!("{of}.{}", self.counter))
     }
 
-    pub fn make(
-        &mut self,
-        disk: VolumeName,
-        source: Source,
-        on: NodeName,
-    ) -> Result<LayerName, Refused> {
+    pub fn make(&mut self, disk: VolumeName, wanted: Wanted, on: NodeName) -> Result<(), Refused> {
         if self.volumes.contains_key(&disk) || self.making.contains_key(&disk) {
             return Err(Refused::Exists(format!("volume {disk}")));
         }
+        let step = match wanted {
+            Wanted::Image(image) => Step::Resolve(image),
+            Wanted::Empty { size } => self.made_from(&disk, Source::Empty { size }),
+            Wanted::Url { url } => self.made_from(&disk, Source::Url { url }),
+        };
+        self.failed.remove(&disk);
+        self.making.insert(disk, Making { on, step });
+        Ok(())
+    }
+
+    fn made_from(&mut self, disk: &VolumeName, source: Source) -> Step {
         let layer = self.fresh_layer(&disk.0);
         self.layers.insert(
             layer.clone(),
@@ -365,17 +394,11 @@ impl State {
                 segments: Vec::new(),
             },
         );
-        self.failed.remove(&disk);
-        self.making.insert(
-            disk,
-            Making {
-                source,
-                on,
-                layer: layer.clone(),
-                before: Before::Nothing,
-            },
-        );
-        Ok(layer)
+        Step::Make {
+            source,
+            layer,
+            before: Before::Nothing,
+        }
     }
 
     pub fn add_volume(
@@ -673,11 +696,9 @@ impl State {
                 Ok(())
             }
             Change::DiskReady { disk, size, .. } => {
-                let making = self
-                    .making
-                    .remove(disk)
-                    .ok_or_else(|| Refused::NoSuchVolume(disk.clone()))?;
-                self.add_volume(disk.clone(), *size, &[making.layer])?;
+                let layer = self.made_into(disk)?;
+                self.making.remove(disk);
+                self.add_volume(disk.clone(), *size, &[layer])?;
                 Ok(())
             }
             Change::DiskFailed { disk, why } => {
@@ -685,10 +706,43 @@ impl State {
                     .making
                     .remove(disk)
                     .ok_or_else(|| Refused::NoSuchVolume(disk.clone()))?;
-                self.layers.remove(&making.layer);
+                if let Step::Make { layer, .. } = making.step {
+                    self.layers.remove(&layer);
+                }
                 self.failed.insert(disk.clone(), why.clone());
                 Ok(())
             }
+            Change::Resolved { disk, digest } => {
+                let making = self
+                    .making
+                    .get(disk)
+                    .ok_or_else(|| Refused::NoSuchVolume(disk.clone()))?;
+                let Step::Resolve(image) = &making.step else {
+                    return Err(Refused::Wrong(format!(
+                        "volume {disk} is not waiting for its image to be resolved"
+                    )));
+                };
+                let source = Source::Image {
+                    image: image.clone(),
+                    digest: digest.clone(),
+                };
+                let step = self.made_from(disk, source);
+                if let Some(making) = self.making.get_mut(disk) {
+                    making.step = step;
+                }
+                Ok(())
+            }
+            Change::Unreadable { .. } => Ok(()),
+        }
+    }
+
+    fn made_into(&self, disk: &VolumeName) -> Result<LayerName, Refused> {
+        match self.making.get(disk).map(|making| &making.step) {
+            Some(Step::Make { layer, .. }) => Ok(layer.clone()),
+            Some(Step::Resolve(_) | Step::Wait) => Err(Refused::Wrong(format!(
+                "volume {disk} has no layer being made yet"
+            ))),
+            None => Err(Refused::NoSuchVolume(disk.clone())),
         }
     }
 

@@ -14,8 +14,16 @@ type Write = unsafe extern "C" fn(
 ) -> c_int;
 
 unsafe extern "C" {
+    fn virtax_images_resolve(
+        image: *const c_char,
+        username: *const c_char,
+        password: *const c_char,
+        digest: *mut *mut c_char,
+        reason: *mut *mut c_char,
+    ) -> c_int;
     fn virtax_images_from_image(
         image: *const c_char,
+        digest: *const c_char,
         username: *const c_char,
         password: *const c_char,
         write: Write,
@@ -136,24 +144,59 @@ fn run(sink: &mut dyn Sink, go: impl FnOnce(*mut c_void, &mut Out) -> c_int) -> 
     }
 }
 
-fn text(word: &str) -> Result<CString, Outcome> {
-    CString::new(word).map_err(|_| Outcome::Unusable(format!("{word:?} holds a NUL byte")))
+fn words<const N: usize>(words: [&str; N]) -> Result<[CString; N], String> {
+    if let Some(word) = words.iter().find(|word| word.contains('\0')) {
+        return Err(format!("{word:?} holds a NUL byte"));
+    }
+    Ok(words.map(|word| CString::new(word).expect("a word without a NUL byte")))
+}
+
+fn secret(credentials: Option<&Credentials>) -> (&str, &str) {
+    credentials.map_or(("", ""), |given| {
+        (given.username.as_str(), given.password.as_str())
+    })
+}
+
+pub(crate) enum Resolved {
+    Digest(String),
+    Unusable(String),
+}
+
+pub(crate) fn resolve(image: &str, credentials: Option<&Credentials>) -> Resolved {
+    let (username, password) = secret(credentials);
+    let [image, username, password] = match words([image, username, password]) {
+        Ok(words) => words,
+        Err(reason) => return Resolved::Unusable(reason),
+    };
+    let mut digest = GoText(ptr::null_mut());
+    let mut reason = GoText(ptr::null_mut());
+    // SAFETY: every pointer is alive for the call; Go reads the strings and writes
+    // the outputs before it returns.
+    let code = unsafe {
+        virtax_images_resolve(
+            image.as_ptr(),
+            username.as_ptr(),
+            password.as_ptr(),
+            &raw mut digest.0,
+            &raw mut reason.0,
+        )
+    };
+    match code {
+        DONE => Resolved::Digest(digest.read()),
+        _ => Resolved::Unusable(reason.read()),
+    }
 }
 
 pub(crate) fn from_image(
     image: &str,
+    digest: &str,
     credentials: Option<&Credentials>,
     sink: &mut dyn Sink,
 ) -> Outcome {
-    let words = (|| {
-        let (username, password) = credentials.map_or(("", ""), |given| {
-            (given.username.as_str(), given.password.as_str())
-        });
-        Ok((text(image)?, text(username)?, text(password)?))
-    })();
-    let (image, username, password) = match words {
+    let (username, password) = secret(credentials);
+    let [image, digest, username, password] = match words([image, digest, username, password]) {
         Ok(words) => words,
-        Err(outcome) => return outcome,
+        Err(reason) => return Outcome::Unusable(reason),
     };
     run(sink, |context, out| {
         // SAFETY: every pointer is alive for the call; Go reads the strings, writes
@@ -161,6 +204,7 @@ pub(crate) fn from_image(
         unsafe {
             virtax_images_from_image(
                 image.as_ptr(),
+                digest.as_ptr(),
                 username.as_ptr(),
                 password.as_ptr(),
                 write,
@@ -182,9 +226,9 @@ pub(crate) fn empty(sink: &mut dyn Sink) -> Outcome {
 }
 
 pub(crate) fn from_url(url: &str, sink: &mut dyn Sink) -> Outcome {
-    let url = match text(url) {
-        Ok(url) => url,
-        Err(outcome) => return outcome,
+    let [url] = match words([url]) {
+        Ok(words) => words,
+        Err(reason) => return Outcome::Unusable(reason),
     };
     run(sink, |context, out| {
         // SAFETY: every pointer is alive for the call; Go reads the string, writes

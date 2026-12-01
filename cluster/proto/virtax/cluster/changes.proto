@@ -90,7 +90,8 @@ message DiskFromImage {
   string image = 3;
   ImageCredentials credentials = 4;
   virtax.machine.Described described = 5;
-  string image_layer = 6;
+  reserved 6;
+  reserved "image_layer";
   string live = 7;
 }
 
