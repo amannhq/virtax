@@ -17,6 +17,7 @@ use crate::state::{
 };
 
 const AGAIN: Duration = Duration::from_secs(1);
+const DECIDING: Duration = Duration::from_secs(10);
 const BOOT: &str = "boot";
 
 #[derive(Debug, Clone)]
@@ -221,6 +222,36 @@ fn after_refusal(
 }
 
 impl Cluster for Real {
+    async fn decide(&self, change: Change) -> Result<(), String> {
+        let Reporting::Reported(reported) = reported::reporting(&change) else {
+            return Err(format!("the cluster has no change for {change:?}"));
+        };
+        let change = cluster::Change {
+            change: Some(cluster::change::Change::Reported(reported)),
+        };
+        let proposer = Arc::clone(self.cluster.proposer());
+        let started = std::time::Instant::now();
+        loop {
+            match proposer.propose(change.clone()).await {
+                Ok((at, outcome)) => {
+                    self.cluster.repository().reached(at).await;
+                    self.changed.send_modify(|generation| *generation += 1);
+                    return match outcome {
+                        Some(virtax_cluster::apply::Outcome::Refused(refusal)) => {
+                            Err(refusal.reason)
+                        }
+                        Some(virtax_cluster::apply::Outcome::Done(_)) | None => Ok(()),
+                    };
+                }
+                Err(error) if started.elapsed() < DECIDING => {
+                    tracing::debug!(%error, "proposing again");
+                    tokio::time::sleep(AGAIN).await;
+                }
+                Err(error) => return Err(format!("the cluster could not be reached: {error}")),
+            }
+        }
+    }
+
     fn node(&self) -> &NodeName {
         &self.node
     }
@@ -652,6 +683,7 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                 phase: phase(placed.phase),
                 wanted: phase(placed.wanted),
                 from: placed.from.as_deref().map(PointId::from),
+                moving: placed.moving.as_deref().map(NodeName::from),
                 begin: begin(placed, &secrets),
                 regions: agreed
                     .regions

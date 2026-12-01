@@ -179,6 +179,8 @@ pub struct Machine {
     pub regions: Vec<Region>,
     #[serde(default)]
     pub begin: Option<Vec<u8>>,
+    #[serde(default)]
+    pub moving: Option<NodeName>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,6 +355,15 @@ pub enum Change {
     },
     Unreadable {
         layer: LayerName,
+        why: String,
+    },
+    Moved {
+        machine: MachineId,
+        to: NodeName,
+        from: PointId,
+    },
+    Stayed {
+        machine: MachineId,
         why: String,
     },
 }
@@ -743,6 +754,24 @@ impl State {
                 Ok(())
             }
             Change::Unreadable { .. } => Ok(()),
+            Change::Moved { machine, to, from } => {
+                let found = self
+                    .machines
+                    .get_mut(machine)
+                    .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?;
+                found.on = Some(to.clone());
+                found.from = Some(from.clone());
+                found.moving = None;
+                found.phase = Phase::Stopped;
+                Ok(())
+            }
+            Change::Stayed { machine, .. } => {
+                self.machines
+                    .get_mut(machine)
+                    .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?
+                    .moving = None;
+                Ok(())
+            }
         }
     }
 
@@ -798,6 +827,25 @@ impl State {
     }
 
     fn taken(&mut self, id: &PointId, taken: &Taken) -> Result<(), Refused> {
+        if !self.points.contains_key(id)
+            && let Some((of, moving)) = self
+                .machines
+                .iter()
+                .find(|(_, machine)| machine.moving.is_some())
+        {
+            let point = Point {
+                of: of.clone(),
+                kept: Kept::ForTheMachineAlone,
+                shape: moving.shape.clone(),
+                boot: moving.boot.clone(),
+                taken: None,
+                kept_in_pool: false,
+                segments: Vec::new(),
+                disks: Vec::new(),
+                ready: false,
+            };
+            self.points.insert(id.clone(), point);
+        }
         let point = self
             .points
             .get(id)
@@ -991,6 +1039,7 @@ mod tests {
             wanted: Phase::Running,
             from: None,
             regions: Vec::new(),
+            moving: None,
             begin: None,
         }
     }
