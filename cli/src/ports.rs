@@ -334,6 +334,11 @@ fn range_seen(range: &cluster::Range) -> RangeSeen {
         }
         .to_owned(),
         blocks: range.blocks.clone(),
+        given: range
+            .only
+            .iter()
+            .map(|span| format!("{}-{}", span.from, span.to))
+            .collect(),
         held: range
             .held
             .iter()
@@ -377,6 +382,7 @@ pub struct RangeSeen {
     pub name: String,
     pub used_for: String,
     pub blocks: Vec<String>,
+    pub given: Vec<String>,
     pub held: Vec<Held>,
 }
 
@@ -407,6 +413,7 @@ pub fn range_item(range: &RangeSeen) -> View {
             ("Name", range.name.clone().into()),
             ("Use", range.used_for.clone().into()),
             ("Blocks", range.blocks.clone().into()),
+            ("Ports given out", range.given.clone().into()),
             ("Held", held(range).into()),
         ],
     })
@@ -414,7 +421,7 @@ pub fn range_item(range: &RangeSeen) -> View {
 
 pub fn range_table(ranges: &[RangeSeen]) -> View {
     View::Table(Table {
-        headings: vec!["NAME", "USE", "BLOCKS", "HELD"],
+        headings: vec!["NAME", "USE", "BLOCKS", "PORTS", "HELD"],
         rows: ranges
             .iter()
             .map(|range| {
@@ -422,6 +429,7 @@ pub fn range_table(ranges: &[RangeSeen]) -> View {
                     range.name.clone().into(),
                     range.used_for.clone().into(),
                     range.blocks.clone().into(),
+                    range.given.clone().into(),
                     range.held.len().to_string().into(),
                 ]
             })
@@ -490,3 +498,6 @@ pub fn allowed(port: &PortSeen) -> View {
 pub fn released(id: &str) -> View {
     View::Text(format!("Released the port {id}."))
 }
+
+#[cfg(test)]
+mod range_tests;

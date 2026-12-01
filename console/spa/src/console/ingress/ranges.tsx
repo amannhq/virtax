@@ -31,6 +31,7 @@ export function Ranges({ place }: { place: Extract<Place, { at: "ranges" }> }) {
           { heading: "Name", shows: (range) => range.name, sorts: (range) => range.name, waits: "word", mono: true },
           { heading: "Used for", shows: (range) => uses[range.use === "ports" ? "ports" : "hosts"], sorts: (range) => range.use, waits: "line" },
           { heading: "Addresses", shows: (range) => range.blocks.join(", "), waits: "id", mono: true },
+          { heading: "Ports given out", shows: (range) => range.only?.map((span) => `${span.from}-${span.to}`).join(", "), waits: "id", mono: true },
           { heading: "Held by a node", shows: (range) => range.held.length, sorts: (range) => range.held.length, waits: "number", align: "end" },
         ]}
         order={order}
