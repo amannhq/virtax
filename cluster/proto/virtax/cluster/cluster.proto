@@ -184,6 +184,7 @@ message Placed {
   repeated string tags = 12;
   google.protobuf.Timestamp made = 13;
   optional string from = 14;
+  optional string waiting = 17;
   optional string moving = 15;
 }
 
@@ -333,6 +334,10 @@ message Reported {
     string machine = 1;
     string why = 2;
   }
+  message Waiting {
+    string machine = 1;
+    string why = 2;
+  }
   oneof reported {
     Transition transition = 1;
     Granted granted = 2;
@@ -351,5 +356,6 @@ message Reported {
     Moved moved = 15;
     Stayed stayed = 16;
     string empty = 17;
+    Waiting waiting = 18;
   }
 }
