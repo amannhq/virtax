@@ -15,6 +15,7 @@ mod acme;
 mod api;
 mod certificate;
 mod cluster;
+mod delegation;
 mod disk;
 mod failure;
 mod fs;
@@ -110,6 +111,7 @@ async fn run(config: PathBuf) -> anyhow::Result<()> {
     let stop = virtax_program::stop_on_signals()?;
     tokio::spawn(health::check(api.clone(), stop.clone()));
     tokio::spawn(issue::obtain(api.clone(), stop.clone()));
+    tokio::spawn(delegation::watch(api.clone(), stop.clone()));
     tokio::try_join!(
         virtax_program::serve_tcp(
             Server::builder()
