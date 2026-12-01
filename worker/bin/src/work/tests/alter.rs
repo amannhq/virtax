@@ -171,6 +171,30 @@ async fn blocks_and_nets_come_and_go_while_the_machine_runs_and_init_lets_go_of_
     let mounted = began(&["eth0"], &["data"]);
     until_did(&processes, "m", |did| after(did, &plugged, &mounted)).await;
 
+    local
+        .change(|state| {
+            if let Some(volume) = state.volumes.get_mut(&VolumeName::from("m.data")) {
+                volume.size = 128 * MIB;
+            }
+        })
+        .unwrap();
+    let grown = ("m.data".to_owned(), 128 * MIB);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !here.lock().unwrap().grown.contains(&grown) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the grown volume is ordered served at its new size");
+    change(&|_| {});
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let orders = here.lock().unwrap().grown.clone();
+    assert_eq!(
+        orders.iter().filter(|order| **order == grown).count(),
+        1,
+        "{orders:?}"
+    );
+
     change(&|m| {
         m.shape.nets.push(Net {
             name: "eth1".into(),

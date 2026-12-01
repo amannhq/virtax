@@ -1,14 +1,16 @@
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use virtax_init_proto::init;
 use virtax_machine::proto as machine;
 use virtax_vmm as vmm;
 
-use super::{Worker, phase, refused};
+use super::{STILL_AFTER, Worker, phase, refused};
 use crate::cluster::Cluster;
+use crate::link::Order;
 use crate::names::*;
-use crate::state::{Disk, Machine, Net, Phase};
+use crate::state::{Disk, Machine, Net, Phase, State};
 use crate::vmm::Processes;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -69,19 +71,41 @@ impl Told {
 }
 
 impl<C: Cluster, P: Processes> Worker<C, P> {
-    pub(super) async fn alter(&mut self, id: &MachineId, wanted: &Machine) {
-        if let Err(error) = self.change(id, wanted).await {
-            tracing::warn!(%id, "the machine is not changed yet: {error:#}");
-        }
+    pub(super) async fn alter(&mut self, state: &State, id: &MachineId, wanted: &Machine) {
+        let why = match self.change(state, id, wanted).await {
+            Ok(why) => why,
+            Err(error) => Some(format!("{error:#}")),
+        };
+        self.waiting(id, why);
     }
 
-    async fn change(&mut self, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
+    fn waiting(&mut self, id: &MachineId, why: Option<String>) {
+        let Some(running) = self.running.get_mut(id) else {
+            return;
+        };
+        if running.waiting == why {
+            return;
+        }
+        match &why {
+            Some(why) => tracing::warn!(%id, %why, "the machine is not changed yet"),
+            None => tracing::info!(%id, "the machine is changed as it is wanted"),
+        }
+        running.waiting = why;
+    }
+
+    async fn change(
+        &mut self,
+        state: &State,
+        id: &MachineId,
+        wanted: &Machine,
+    ) -> anyhow::Result<Option<String>> {
         let Some(running) = self.running.get(id) else {
-            return Ok(());
+            return Ok(None);
         };
         if running.phase != Phase::Running {
-            return Ok(());
+            return Ok(None);
         }
+        let mut why = None;
         let had = running.has.clone();
         for net in had
             .nets
@@ -89,7 +113,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .filter(|net| !wanted.shape.nets.contains(net))
         {
             tracing::info!(%id, net = %net.name, "the net leaves the machine");
-            self.unplug(id, &Device::Net(net)).await?;
+            self.unplug(id, &Device::Net(net))
+                .await
+                .with_context(|| format!("net {} cannot be taken away", net.name))?;
         }
         let told = self.answered(id, wanted);
         for disk in had
@@ -100,7 +126,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             match told.without(&Device::Block(disk)) {
                 true => {
                     tracing::info!(%id, block = %disk.name, "the block leaves the machine");
-                    self.unplug(id, &Device::Block(disk)).await?;
+                    self.unplug(id, &Device::Block(disk))
+                        .await
+                        .with_context(|| format!("disk {} cannot be taken away", disk.name))?;
+                }
+                false if self.telling_for(id) > STILL_AFTER => {
+                    why = Some(format!(
+                        "disk {} is still in use inside the machine and cannot be taken away",
+                        disk.name
+                    ));
                 }
                 false => {
                     tracing::info!(%id, block = %disk.name, "the block leaves once init has let go of it");
@@ -115,9 +149,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .filter(|net| !has.nets.iter().any(|held| held.name == net.name))
         {
             tracing::info!(%id, net = %net.name, "the net comes to the machine");
-            let tap = self.tap(id, net)?;
-            self.keep_held();
-            self.plug(id, Plug::Net { net, tap }).await?;
+            let added = async {
+                let tap = self.tap(id, net)?;
+                self.keep_held();
+                self.plug(id, Plug::Net { net, tap }).await
+            };
+            added
+                .await
+                .with_context(|| format!("net {} cannot be added", net.name))?;
         }
         let coming: Vec<Disk> = wanted
             .disks
@@ -130,15 +169,48 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .collect();
         if !coming.is_empty() {
             self.remember_volumes(id, wanted);
-            self.warm(&coming).await?;
+            let names: Vec<String> = coming.iter().map(|disk| disk.name.0.clone()).collect();
+            self.warm(&coming)
+                .await
+                .with_context(|| format!("disk {} cannot be added", names.join(", ")))?;
             for disk in &coming {
                 tracing::info!(%id, block = %disk.name, "the block comes to the machine");
-                self.plug(id, Plug::Block(disk)).await?;
+                self.plug(id, Plug::Block(disk))
+                    .await
+                    .with_context(|| format!("disk {} cannot be added", disk.name))?;
             }
         }
         self.untap_left(id, wanted, &told);
         self.remember_volumes(id, wanted);
-        Ok(())
+        self.grow(state, id);
+        Ok(why)
+    }
+
+    fn telling_for(&self, id: &MachineId) -> Duration {
+        self.running
+            .get(id)
+            .and_then(|running| running.telling.as_ref())
+            .map_or(Duration::ZERO, |telling| telling.since.elapsed())
+    }
+
+    fn grow(&mut self, state: &State, id: &MachineId) {
+        let Some(running) = self.running.get_mut(id) else {
+            return;
+        };
+        for disk in &running.has.blocks {
+            let Some(volume) = state.volumes.get(&disk.volume) else {
+                continue;
+            };
+            if running.sizes.get(&disk.volume) == Some(&volume.size) {
+                continue;
+            }
+            tracing::info!(%id, volume = %disk.volume, size = volume.size, "the volume is served at its size");
+            self.parts.link.order(Order::Grow {
+                volume: disk.volume.clone(),
+                size: volume.size,
+            });
+            running.sizes.insert(disk.volume.clone(), volume.size);
+        }
     }
 
     pub(super) fn told(

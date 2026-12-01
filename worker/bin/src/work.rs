@@ -96,6 +96,8 @@ struct Running {
     orders: Orders,
     phase: Phase,
     has: alter::Has,
+    sizes: BTreeMap<VolumeName, u64>,
+    waiting: Option<String>,
     telling: Option<Telling>,
     begun: Arc<AtomicBool>,
     given: Given,
@@ -121,6 +123,7 @@ struct Handed {
 struct Telling {
     told: virtax_init_proto::init::BeginRequest,
     answered: Arc<AtomicBool>,
+    since: Instant,
     task: tokio::task::AbortHandle,
 }
 
@@ -305,6 +308,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                             orders,
                             phase,
                             has,
+                            sizes: BTreeMap::new(),
+                            waiting: None,
                             telling: None,
                             begun: Arc::new(AtomicBool::new(true)),
                             given: Given::default(),
@@ -489,7 +494,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             (Some(Phase::Paused), Phase::Running) => {
                 self.order(id, Steer::Resume).await?;
-                self.alter(id, wanted).await;
+                self.alter(state, id, wanted).await;
                 self.tell(id, wanted);
                 if self.reached(id, wanted) {
                     self.report(id, Phase::Running);
@@ -503,7 +508,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             (Some(phase @ (Phase::Running | Phase::Paused)), _) => {
                 if phase == Phase::Running {
-                    self.alter(id, wanted).await;
+                    self.alter(state, id, wanted).await;
                     self.tell(id, wanted);
                 }
                 if wanted.phase != phase && (phase == Phase::Paused || self.reached(id, wanted)) {
@@ -624,6 +629,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         running.telling = Some(Telling {
             told,
             answered,
+            since: Instant::now(),
             task,
         });
     }
@@ -986,6 +992,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 orders,
                 phase,
                 has,
+                sizes: BTreeMap::new(),
+                waiting: None,
                 telling: None,
                 begun: Arc::new(AtomicBool::new(false)),
                 given: Arc::new(Mutex::new(
