@@ -289,6 +289,7 @@ impl From<Want> for Request {
                 source: Source::Image {
                     image,
                     size: size_mib * MIB,
+                    credentials: None,
                 },
             },
             Want::MakeUrl { volume, url } => Request::Make {

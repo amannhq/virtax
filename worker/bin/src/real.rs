@@ -377,6 +377,23 @@ fn region(region: &cluster::MemoryRegion) -> Region {
     }
 }
 
+fn credentials_of(
+    credentials: &cluster::ImageCredentials,
+    secrets: &Stores<'_>,
+) -> Option<state::Credentials> {
+    use crate::inside::Secrets;
+    let password = match credentials.password.as_ref()? {
+        cluster::image_credentials::Password::Sealed(sealed) => {
+            virtax_cluster::kek::open(secrets.kek?, sealed).ok()?
+        }
+        cluster::image_credentials::Password::Secret(secret) => secrets.secret(secret)?,
+    };
+    Some(state::Credentials {
+        username: credentials.username.clone(),
+        password: String::from_utf8(password).ok()?,
+    })
+}
+
 fn begin(placed: &cluster::Placed, secrets: &Stores<'_>) -> Option<Vec<u8>> {
     let shape = placed.shape.as_ref()?;
     if model::Kind::try_from(shape.kind) != Ok(model::Kind::Oci) {
@@ -403,6 +420,10 @@ fn begin(placed: &cluster::Placed, secrets: &Stores<'_>) -> Option<Vec<u8>> {
 
 pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
     let mut state = State::new(virtax_storage::engine::SEGMENT, Vec::new());
+    let secrets = Stores {
+        kek: fitted.kek.as_ref(),
+        stores: &agreed.stores,
+    };
     for volume in &agreed.volumes {
         let (frozen, live) = chain(&volume.chain);
         for layer in &frozen {
@@ -527,13 +548,7 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                 phase: phase(placed.phase),
                 wanted: phase(placed.wanted),
                 from: None,
-                begin: begin(
-                    placed,
-                    &Stores {
-                        kek: fitted.kek.as_ref(),
-                        stores: &agreed.stores,
-                    },
-                ),
+                begin: begin(placed, &secrets),
                 regions: agreed
                     .regions
                     .iter()
@@ -600,6 +615,10 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
             cluster::making::From::Image(image) => Source::Image {
                 image: image.clone(),
                 size,
+                credentials: making
+                    .credentials
+                    .as_ref()
+                    .and_then(|credentials| credentials_of(credentials, &secrets)),
             },
             cluster::making::From::Url(url) => Source::Url { url: url.clone() },
             cluster::making::From::Empty(size) => Source::Empty { size: *size },
@@ -741,7 +760,8 @@ mod tests {
             making.source,
             Source::Image {
                 image: "alpine".into(),
-                size: 0
+                size: 0,
+                credentials: None,
             }
         );
     }

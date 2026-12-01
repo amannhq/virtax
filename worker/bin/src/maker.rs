@@ -98,9 +98,18 @@ impl Maker for Images {
     ) -> anyhow::Result<Made> {
         let source = match source {
             Source::Empty { size } => virtax_images::Source::Empty { size: *size },
-            Source::Image { image, size } => virtax_images::Source::Image {
+            Source::Image {
+                image,
+                size,
+                credentials,
+            } => virtax_images::Source::Image {
                 image: virtax_images::ImageName::new(image.as_str()),
-                credentials: None,
+                credentials: credentials
+                    .as_ref()
+                    .map(|credentials| virtax_images::Credentials {
+                        username: credentials.username.clone(),
+                        password: credentials.password.clone(),
+                    }),
                 size: *size,
             },
             Source::Url { url } => virtax_images::Source::Url { url: url.clone() },
