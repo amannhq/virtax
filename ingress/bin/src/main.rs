@@ -11,6 +11,8 @@ struct Flags {
     state: Option<PathBuf>,
     #[arg(long)]
     fake_init: Option<PathBuf>,
+    #[arg(long)]
+    edge: Option<String>,
 }
 
 #[tokio::main]
@@ -20,11 +22,13 @@ async fn main() -> ExitCode {
         config,
         state,
         fake_init,
+        edge,
     } = Flags::parse();
     match virtax_ingress::run(virtax_ingress::Flags {
         config,
         state,
         fake_init,
+        edge,
     })
     .await
     {

@@ -36,6 +36,7 @@ tracing.workspace = true
 virtax-cluster.workspace = true
 virtax-init-proto.workspace = true
 virtax-machine.workspace = true
+virtax-network.workspace = true
 virtax-program.workspace = true
 
 [build-dependencies]
