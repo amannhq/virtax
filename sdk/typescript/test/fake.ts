@@ -52,14 +52,19 @@ export class Failed extends Error {
     const type = this.type ?? detailFor(this.reason);
     if (type === undefined) return Object.assign(new Error(this.reason), { code: codes[this.cls], details: this.reason, metadata });
     const { root } = protos();
-    const detail = root.lookupType(type);
+    let detail: protobuf.Type | undefined;
+    try {
+      detail = root.lookupType(type);
+    } catch {
+      detail = undefined;
+    }
     const status = statusRoot.lookupType("google.rpc.Status");
     const bytes = status
       .encode(
         status.fromObject({
           code: codes[this.cls],
           message: this.reason,
-          details: [{ type_url: `type.googleapis.com/${type}`, value: detail.encode(detail.fromObject(this.fields)).finish() }],
+          details: [{ type_url: `type.googleapis.com/${type}`, value: detail === undefined ? new Uint8Array() : detail.encode(detail.fromObject(this.fields)).finish() }],
         }),
       )
       .finish();

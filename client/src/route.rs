@@ -19,13 +19,17 @@ use crate::api;
 use crate::api::cluster::cluster_client::ClusterClient;
 use crate::api::cluster::{LeadershipAnswer, LeadershipRequest};
 use crate::proof::Carry;
+use crate::wait::{self, Waits};
 
 pub(crate) const CONNECT_WITHIN: Duration = Duration::from_secs(5);
 const FIRST_PAUSE: Duration = Duration::from_millis(250);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
-pub struct Route(Reaching);
+pub struct Route {
+    reaching: Reaching,
+    waits: Arc<Waits>,
+}
 
 #[derive(Clone)]
 enum Reaching {
@@ -41,6 +45,7 @@ struct Following {
 
 struct Shared {
     known: Vec<SocketAddr>,
+    silent: String,
     state: Mutex<State>,
     way: watch::Sender<Way>,
 }
@@ -58,6 +63,7 @@ enum Node {
 
 struct Leading {
     leader: Control,
+    at: SocketAddr,
     channel: Channel,
 }
 
@@ -72,23 +78,34 @@ enum Way {
 struct Followers(Vec<AbortHandle>);
 
 impl Route {
-    pub(crate) fn follow(known: Vec<SocketAddr>, carry: &Carry) -> Self {
-        Self(Reaching::Following(Following::new(known, carry)))
+    pub(crate) fn follow(known: Vec<SocketAddr>, silent: String, carry: &Carry) -> Self {
+        Self::over(Reaching::Following(Following::new(known, silent, carry)))
     }
 
     pub(crate) fn outside(api: OutsideApi, channel: Channel) -> Self {
-        Self(Reaching::Outside(api, channel))
+        Self::over(Reaching::Outside(api, channel))
+    }
+
+    fn over(reaching: Reaching) -> Self {
+        Self {
+            reaching,
+            waits: Arc::default(),
+        }
+    }
+
+    pub(crate) fn waiting_for_leader(&self) -> watch::Receiver<bool> {
+        self.waits.watch()
     }
 
     pub(crate) fn known(&self) -> &[SocketAddr] {
-        match &self.0 {
+        match &self.reaching {
             Reaching::Following(following) => &following.shared.known,
             Reaching::Outside(..) => &[],
         }
     }
 
     pub(crate) fn leading(&self) -> Option<Control> {
-        match &self.0 {
+        match &self.reaching {
             Reaching::Following(following) => following.leading(),
             Reaching::Outside(..) => None,
         }
@@ -96,7 +113,7 @@ impl Route {
 }
 
 impl Following {
-    fn new(known: Vec<SocketAddr>, carry: &Carry) -> Self {
+    fn new(known: Vec<SocketAddr>, silent: String, carry: &Carry) -> Self {
         let state = State {
             nodes: known.iter().map(|&at| (at, Node::Trying)).collect(),
             leading: None,
@@ -104,6 +121,7 @@ impl Following {
         let (way, _) = watch::channel(state.way());
         let shared = Arc::new(Shared {
             known,
+            silent,
             state: Mutex::new(state),
             way,
         });
@@ -137,32 +155,35 @@ impl Service<Request<Body>> for Route {
     }
 
     fn call(&mut self, request: Request<Body>) -> Self::Future {
-        let following = match &self.0 {
-            Reaching::Following(following) => following,
-            Reaching::Outside(_, channel) => {
-                let mut channel = channel.clone();
-                return Box::pin(async move {
-                    poll_fn(|cx| channel.poll_ready(cx)).await?;
-                    Ok(channel.call(request).await?)
-                });
-            }
-        };
-        let mut way = following.shared.way.subscribe();
-        Box::pin(async move {
-            let mut channel = way
+        let reaching = self.reaching.clone();
+        let waits = Arc::clone(&self.waits);
+        Box::pin(
+            async move { wait::through(&waits, request, |request| reaching.once(request)).await },
+        )
+    }
+}
+
+impl Reaching {
+    async fn once(&self, request: Request<Body>) -> Result<Response<Body>, StdError> {
+        let mut channel = match self {
+            Self::Outside(_, channel) => channel.clone(),
+            Self::Following(following) => following
+                .shared
+                .way
+                .subscribe()
                 .wait_for(|way| !matches!(way, Way::Searching))
                 .await?
                 .channel()
-                .ok_or_else(|| Status::unavailable("no control node of the API answers"))?;
-            poll_fn(|cx| channel.poll_ready(cx)).await?;
-            Ok(channel.call(request).await?)
-        })
+                .ok_or_else(|| Status::unavailable(following.shared.silent.clone()))?,
+        };
+        poll_fn(|cx| channel.poll_ready(cx)).await?;
+        Ok(channel.call(request).await?)
     }
 }
 
 impl fmt::Debug for Route {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.0 {
+        match &self.reaching {
             Reaching::Following(following) => f
                 .debug_struct("Route")
                 .field("known", &following.shared.known)
@@ -205,6 +226,14 @@ impl State {
     }
 
     fn node(&mut self, at: SocketAddr, now: Node) {
+        if !matches!(now, Node::Answering(_))
+            && self
+                .leading
+                .as_ref()
+                .is_some_and(|leading| leading.at == at)
+        {
+            self.leading = None;
+        }
         if let Some((_, node)) = self.nodes.iter_mut().find(|(known, _)| *known == at) {
             *node = now;
         }
@@ -224,7 +253,11 @@ impl State {
             .find(|(known, _)| *known == at)
             .and_then(|(_, node)| node.answering())
             .unwrap_or_else(|| endpoint(at).connect_lazy());
-        self.leading = Some(Leading { leader, channel });
+        self.leading = Some(Leading {
+            leader,
+            at,
+            channel,
+        });
     }
 }
 
@@ -270,6 +303,7 @@ async fn follow(shared: Arc<Shared>, at: SocketAddr, carry: Carry) {
             Ok(channel) => {
                 shared.change(|state| state.node(at, Node::Answering(channel.clone())));
                 listen(&shared, channel, carry.clone(), &mut pause).await;
+                shared.change(|state| state.node(at, Node::Trying));
             }
             Err(error) => {
                 tracing::debug!(%at, %error, "control node does not answer");

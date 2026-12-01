@@ -2,7 +2,7 @@ use virtax_client::{Api, Proof};
 
 use crate::api;
 use crate::failure::Failure;
-use crate::out::Out;
+use crate::out::{Out, Status};
 
 pub type Control = virtax_client::Services;
 
@@ -22,15 +22,30 @@ impl Cx {
             None => {
                 let name = api::api()?;
                 let proof = api::proof(&name)?;
-                reach(&name, Some(proof)).await?
+                let control = reach(&name, Some(proof)).await?;
+                say_when_waiting(&control, self.out);
+                control
             }
         };
         Ok(self.control.insert(control))
     }
 
     pub async fn unproven(&self, api: &Api) -> Result<Control, Failure> {
-        reach(api, None).await
+        let control = reach(api, None).await?;
+        say_when_waiting(&control, self.out);
+        Ok(control)
     }
+}
+
+fn say_when_waiting(control: &Control, out: Out) {
+    let mut waiting = control.waiting_for_leader();
+    tokio::spawn(async move {
+        while waiting.changed().await.is_ok() {
+            if *waiting.borrow_and_update() {
+                out.status(Status::Doing, "Waiting for a leader…");
+            }
+        }
+    });
 }
 
 async fn reach(api: &Api, proof: Option<Proof>) -> Result<Control, Failure> {
