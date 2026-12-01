@@ -39,7 +39,7 @@ const MACHINE_PORT: u16 = 8080;
 const PUBLIC: Address = [203, 0, 113, 10];
 const GUARDED_PORT: u16 = 443;
 const OPEN_PORT: u16 = 80;
-const CLOSED_PORT: u16 = 22;
+const CLOSED_PORT: u16 = 2323;
 const LOCAL_PORT: u16 = 8443;
 const SAME_TARGET_PORT: u16 = 8000;
 
@@ -733,5 +733,57 @@ fn what_is_not_marked_as_an_answer_goes_to_the_next_program_even_from_a_target()
             assert_eq!(run.action, NEXT);
             assert_eq!(run.packet, packet);
         }
+    }
+}
+
+fn to_the_address(protocol: u8, segment: &[u8]) -> Vec<u8> {
+    let length = u16::try_from(20 + segment.len()).expect("a packet size");
+    let mut ip = vec![0x45, 0];
+    ip.extend_from_slice(&length.to_be_bytes());
+    ip.extend_from_slice(&[0, 1, 0x40, 0, 64, protocol, 0, 0]);
+    ip.extend_from_slice(&CALLER);
+    ip.extend_from_slice(&PUBLIC);
+    let checksum = !fold(sum(&ip));
+    ip[10..12].copy_from_slice(&checksum.to_be_bytes());
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&CARD_HARDWARE);
+    frame.extend_from_slice(&CALLER_HARDWARE);
+    frame.extend_from_slice(&0x0800u16.to_be_bytes());
+    frame.extend_from_slice(&ip);
+    frame.extend_from_slice(segment);
+    frame
+}
+
+fn later_fragment(mut frame: Vec<u8>) -> Vec<u8> {
+    frame[20..22].copy_from_slice(&[0x00, 0x10]);
+    frame[24..26].copy_from_slice(&[0, 0]);
+    let checksum = !fold(sum(&frame[14..34]));
+    frame[24..26].copy_from_slice(&checksum.to_be_bytes());
+    frame
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn at_an_address_with_public_ports_every_port_not_given_out_is_left_to_the_host() {
+    let mut kernel = Kernel::new();
+    assert_wrapped_to_the_worker(&kernel.at_the_edge(&inward(
+        Transport::Tcp,
+        CALLER,
+        GUARDED_PORT,
+    )));
+    let echo = [8, 0, 0xf7, 0xfe, 0, 1, 0, 0];
+    for packet in [
+        inward(Transport::Tcp, CALLER, 22),
+        inward(Transport::Tcp, OTHER_CALLER, 22),
+        inward(Transport::Tcp, CALLER, 25),
+        inward(Transport::Udp { checksummed: true }, CALLER, 53),
+        inward(Transport::Udp { checksummed: true }, CALLER, OPEN_PORT),
+        inward(Transport::Udp { checksummed: true }, CALLER, LOCAL_PORT),
+        to_the_address(protocol::ICMP, &echo),
+        later_fragment(inward(Transport::Tcp, CALLER, GUARDED_PORT)),
+    ] {
+        let run = kernel.at_the_edge(&packet);
+        assert_eq!(run.action, PASSED);
+        assert_eq!(run.packet, packet);
     }
 }
