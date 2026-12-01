@@ -373,6 +373,11 @@ message Reported {
     string machine = 1;
     string why = 2;
   }
+  message GivenBack {
+    StoredLayerName layer = 1;
+    repeated SegmentAt segments = 2;
+    string node = 3;
+  }
   message RoomWanted {
     string node = 1;
   }
@@ -410,6 +415,7 @@ message Reported {
     DiskWaiting disk_waiting = 19;
     RoomWanted room_wanted = 20;
     RoomGiven room_given = 21;
+    GivenBack given_back = 22;
   }
   string by = 100;
   uint64 incarnation = 101;

@@ -2549,6 +2549,7 @@ fn noted() -> Applied {
 fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
     match reported.reported {
         Some(Reported::DiskWaiting(report)) => disk_waiting(state, report),
+        Some(Reported::GivenBack(report)) => pool::given_back(state, &report),
         Some(Reported::RoomWanted(_) | Reported::RoomGiven(_)) => {
             Err(malformed("a report this build does not apply yet"))
         }
