@@ -69,7 +69,8 @@ fn alpine(size: u64) -> (tempfile::TempDir, std::path::PathBuf, Converted) {
     let path = directory.path().join("disk");
     let mut file = File::create_new(&path).expect("a new file");
     let image = ImageName::new("docker.io/library/alpine:3.20");
-    let converted = convert(&image, None, &mut file).expect("alpine converts");
+    let digest = resolve(&image, None).expect("alpine resolves");
+    let converted = convert(&image, &digest, None, &mut file).expect("alpine converts");
     drop(file);
     finish(&path, size).expect("finished");
     (directory, path, converted)
@@ -116,19 +117,73 @@ fn alpine_grown_to_twenty_gib_has_as_many_inodes_as_mke2fs_gives() {
 #[test]
 #[ignore = "asks Docker Hub"]
 fn an_image_that_does_not_exist_is_no_such_image() {
-    let mut file = tempfile::tempfile().expect("a temporary file");
     let image = ImageName::new("docker.io/library/virtax-no-such-image:never");
-    let failed = convert(&image, None, &mut file);
+    let failed = resolve(&image, None);
     assert!(
         matches!(&failed, Err(ImageError::NoSuchImage { image: named, .. }) if *named == image),
         "{failed:?}"
     );
 }
 
+const SOME_DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
 #[test]
 fn a_name_that_is_not_an_image_name_is_no_such_image() {
     let mut file = tempfile::tempfile().expect("a temporary file");
-    let failed = convert(&ImageName::new("Not An Image!"), None, &mut file);
+    let image = ImageName::new("Not An Image!");
+    let failed = convert(&image, &ImageDigest::new(SOME_DIGEST), None, &mut file);
+    assert!(
+        matches!(failed, Err(ImageError::NoSuchImage { .. })),
+        "{failed:?}"
+    );
+    let failed = resolve(&image, None);
+    assert!(
+        matches!(failed, Err(ImageError::NoSuchImage { .. })),
+        "{failed:?}"
+    );
+}
+
+#[test]
+fn a_digest_that_is_not_a_digest_is_no_such_image_and_nothing_is_fetched() {
+    let mut file = tempfile::tempfile().expect("a temporary file");
+    let image = ImageName::new("registry.invalid/library/alpine:3.20");
+    for digest in ["latest", "sha256:abc", "md5:0000"] {
+        let failed = convert(&image, &ImageDigest::new(digest), None, &mut file);
+        assert!(
+            matches!(&failed, Err(ImageError::NoSuchImage { reason, .. }) if !reason.contains("registry.invalid")),
+            "{digest}: {failed:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "asks Docker Hub"]
+fn alpine_resolves_to_the_digest_of_its_manifest_for_this_architecture() {
+    let digest =
+        resolve(&ImageName::new("docker.io/library/alpine:3.20"), None).expect("alpine resolves");
+    let hex = digest
+        .as_str()
+        .strip_prefix("sha256:")
+        .unwrap_or_else(|| panic!("{digest}"));
+    assert!(
+        hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{digest}"
+    );
+    let again = resolve(&ImageName::new(format!("alpine@{digest}")), None)
+        .expect("alpine resolves by its digest");
+    assert_eq!(again, digest);
+}
+
+#[test]
+#[ignore = "asks Docker Hub"]
+fn a_digest_from_another_image_is_not_fetched_under_this_name() {
+    let mut file = tempfile::tempfile().expect("a temporary file");
+    let failed = convert(
+        &ImageName::new("docker.io/library/alpine:3.20"),
+        &ImageDigest::new(SOME_DIGEST),
+        None,
+        &mut file,
+    );
     assert!(
         matches!(failed, Err(ImageError::NoSuchImage { .. })),
         "{failed:?}"
@@ -443,8 +498,10 @@ mod made {
     #[test]
     #[ignore = "fetches alpine from Docker Hub"]
     fn alpine_is_a_whole_frozen_layer_with_its_files_and_what_it_says_to_run() {
+        let image = ImageName::new("docker.io/library/alpine:3.20");
         let made = made(&Source::Image {
-            image: ImageName::new("docker.io/library/alpine:3.20"),
+            digest: resolve(&image, None).expect("alpine resolves"),
+            image,
             credentials: None,
             size: GIB,
         });

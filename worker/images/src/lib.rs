@@ -53,6 +53,26 @@ impl fmt::Display for ImageName {
     }
 }
 
+/// What a registry names one image manifest by, as `sha256:<hex>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ImageDigest(String);
+
+impl ImageDigest {
+    pub fn new(digest: impl Into<String>) -> Self {
+        Self(digest.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ImageDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
     pub username: String,
@@ -137,10 +157,27 @@ pub enum EmptyError {
     Sink(#[source] io::Error),
 }
 
-/// Fetches the image for this host's architecture, without credentials unless
-/// they are given, and writes its files into `sink` as one ext4 file system.
+/// The digest of the manifest `image` stands for on this host's architecture,
+/// asked of the registry without fetching any of the image's layers.
+pub fn resolve(
+    image: &ImageName,
+    credentials: Option<&Credentials>,
+) -> Result<ImageDigest, ImageError> {
+    match go::resolve(image.as_str(), credentials) {
+        go::Resolved::Digest(digest) => Ok(ImageDigest(digest)),
+        go::Resolved::Unusable(reason) => Err(ImageError::NoSuchImage {
+            image: image.clone(),
+            reason,
+        }),
+    }
+}
+
+/// Fetches the manifest `digest` from the repository of `image`, without
+/// credentials unless they are given, and writes its files into `sink` as one
+/// ext4 file system. What it says to run names `image`.
 pub fn convert(
     image: &ImageName,
+    digest: &ImageDigest,
     credentials: Option<&Credentials>,
     sink: &mut dyn Sink,
 ) -> Result<Converted, ImageError> {
@@ -148,7 +185,7 @@ pub fn convert(
         image: image.clone(),
         reason,
     };
-    match go::from_image(image.as_str(), credentials, sink) {
+    match go::from_image(image.as_str(), digest.as_str(), credentials, sink) {
         go::Outcome::Done { bytes, text } => {
             let said: Said =
                 serde_json::from_str(&text).map_err(|error| no_such(error.to_string()))?;

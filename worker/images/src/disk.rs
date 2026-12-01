@@ -12,8 +12,8 @@ use virtax_storage::engine::{
 };
 
 use crate::{
-    Credentials, EmptyError, FinishError, ImageError, ImageName, ImageSays, UrlError, convert,
-    empty, finish, from_url,
+    Credentials, EmptyError, FinishError, ImageDigest, ImageError, ImageName, ImageSays, UrlError,
+    convert, empty, finish, from_url,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +23,7 @@ pub enum Source {
     },
     Image {
         image: ImageName,
+        digest: ImageDigest,
         credentials: Option<Credentials>,
         size: u64,
     },
@@ -149,10 +150,11 @@ fn write(source: &Source, path: &Path) -> Result<(Option<ImageSays>, u64), MakeE
         }
         Source::Image {
             image,
+            digest,
             credentials,
             size,
         } => {
-            let converted = convert(image, credentials.as_ref(), &mut file)?;
+            let converted = convert(image, digest, credentials.as_ref(), &mut file)?;
             drop(file);
             finish(path, *size)?;
             Ok((Some(converted.says), length(path)?))
