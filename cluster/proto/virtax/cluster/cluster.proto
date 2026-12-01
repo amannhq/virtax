@@ -240,6 +240,7 @@ message State {
   repeated Listener listeners = 23;
   map<string, string> control_builds = 30;
   repeated ReportsUpTo reported = 29;
+  map<string, string> carried = 31;
 }
 
 message Listener {
