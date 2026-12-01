@@ -4585,6 +4585,7 @@ dependencies = [
  "linux-loader",
  "prost",
  "protox",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
