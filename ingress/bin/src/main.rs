@@ -26,7 +26,7 @@ async fn main() -> ExitCode {
     let loaded = match virtax_ingress::configuration::Configuration::load(&config) {
         Ok(loaded) => loaded,
         Err(error) => {
-            eprintln!("error: {error:#}");
+            eprintln!("error: {:#}", anyhow::Error::from(error));
             return ExitCode::FAILURE;
         }
     };
@@ -37,7 +37,7 @@ async fn main() -> ExitCode {
     ) {
         Ok(telemetry) => telemetry,
         Err(error) => {
-            eprintln!("error: {error:#}");
+            eprintln!("error: {:#}", anyhow::Error::from(error));
             return ExitCode::FAILURE;
         }
     };
@@ -48,12 +48,5 @@ async fn main() -> ExitCode {
         edge,
     })
     .await;
-    telemetry.shutdown();
-    match ran {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            tracing::error!("{error:#}");
-            ExitCode::FAILURE
-        }
-    }
+    telemetry.ended(ran)
 }

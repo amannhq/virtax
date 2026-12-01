@@ -116,16 +116,15 @@ async fn main() -> ExitCode {
                 ) {
                     Ok(telemetry) => telemetry,
                     Err(error) => {
-                        eprintln!("error: {error:#}");
+                        eprintln!("error: {:#}", anyhow::Error::from(error));
                         return ExitCode::FAILURE;
                     }
                 };
-                let result = run(loaded).await;
-                telemetry.shutdown();
-                result
+                let ran = run(loaded).await;
+                return telemetry.ended(ran);
             }
             Err(error) => {
-                eprintln!("error: {error:#}");
+                eprintln!("error: {:#}", anyhow::Error::from(error));
                 return ExitCode::FAILURE;
             }
         },

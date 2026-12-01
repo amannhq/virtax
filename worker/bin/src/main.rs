@@ -351,7 +351,7 @@ impl From<Want> for Request {
 async fn main() -> ExitCode {
     let flags = Flags::parse();
     let ran = match (flags.started, flags.node) {
-        (Some(Started::Storage(storage)), _) => storage_server(storage).await,
+        (Some(Started::Storage(storage)), _) => return storage_server(storage).await,
         (Some(Started::Want(want)), _) => {
             virtax_program::logs();
             if let Err(error) = ending::within(ending::STOPPING_AT_MOST) {
@@ -368,7 +368,7 @@ async fn main() -> ExitCode {
             }
             typed(flags).await
         }
-        (None, node) => run(node).await,
+        (None, node) => return run(node).await,
     };
     match ran {
         Ok(()) => ExitCode::SUCCESS,
@@ -398,25 +398,37 @@ async fn typed(flags: TypeFlags) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn storage_server(flags: StorageFlags) -> anyhow::Result<()> {
-    let config = virtax_storage::Config::load(&flags.config)?;
-    let telemetry = virtax_program::telemetry::init(
+fn refused(error: impl std::fmt::Display) -> ExitCode {
+    eprintln!("error: {error:#}");
+    ExitCode::FAILURE
+}
+
+async fn storage_server(flags: StorageFlags) -> ExitCode {
+    let config = match virtax_storage::Config::load(&flags.config) {
+        Ok(config) => config,
+        Err(error) => return refused(anyhow::Error::from(error)),
+    };
+    let telemetry = match virtax_program::telemetry::init(
         virtax_program::telemetry::Service::Storage,
         Some(config.node.as_str()),
         config.telemetry.as_ref(),
-    )?;
-    ending::within(ending::STOPPING_AT_MOST)
-        .map_err(|error| anyhow::anyhow!("listening for the signals to stop: {error}"))?;
-    let stop = virtax_program::stop_on_signals()?;
-    let sockets = virtax_storage::Sockets {
-        blocks: flags.blocks,
-        link: flags.link,
+    ) {
+        Ok(telemetry) => telemetry,
+        Err(error) => return refused(anyhow::Error::from(error)),
     };
-    let served =
-        virtax_storage::serve(config, virtax_storage::memory::module(), &sockets, stop).await;
-    telemetry.shutdown();
-    served?;
-    Ok(())
+    let ran = async {
+        ending::within(ending::STOPPING_AT_MOST)
+            .map_err(|error| anyhow::anyhow!("listening for the signals to stop: {error}"))?;
+        let stop = virtax_program::stop_on_signals()?;
+        let sockets = virtax_storage::Sockets {
+            blocks: flags.blocks,
+            link: flags.link,
+        };
+        virtax_storage::serve(config, virtax_storage::memory::module(), &sockets, stop).await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    telemetry.ended(ran)
 }
 
 async fn ask(flags: WantFlags) -> anyhow::Result<()> {
@@ -492,22 +504,34 @@ const GUEST_SERVICES: &str = "services/guest";
 const HOST_SERVICES: &str = "services/host";
 const HOST_SERVICE_PIDS: &str = "services/host-pids";
 
-async fn run(flags: NodeFlags) -> anyhow::Result<()> {
-    let config = flags.config.clone().context("the node's configuration")?;
-    let Configuration { common, own } = Configuration::load(&config)?;
-    let telemetry = virtax_program::telemetry::init(
+async fn run(flags: NodeFlags) -> ExitCode {
+    let loaded = flags
+        .config
+        .clone()
+        .context("the node's configuration")
+        .and_then(|config| Ok(Configuration::load(&config)?));
+    let Configuration { common, own } = match loaded {
+        Ok(loaded) => loaded,
+        Err(error) => return refused(error),
+    };
+    let telemetry = match virtax_program::telemetry::init(
         virtax_program::telemetry::Service::Worker,
         Some(own.name.as_str()),
         common.telemetry.as_ref(),
-    )?;
-    ending::within(ending::STOPPING_AT_MOST)
-        .map_err(|error| anyhow::anyhow!("listening for the signals to stop: {error}"))?;
-    tracing::debug!(go = %virtax_images::go_version(), "image converter linked in");
+    ) {
+        Ok(telemetry) => telemetry,
+        Err(error) => return refused(anyhow::Error::from(error)),
+    };
     let vmm_telemetry = telemetry.vmm_forwarder();
-    let stop = virtax_program::stop_on_signals()?;
-    let result = run_loaded(flags, common, own, vmm_telemetry, stop).await;
-    telemetry.shutdown();
-    result
+    let ran = async {
+        ending::within(ending::STOPPING_AT_MOST)
+            .map_err(|error| anyhow::anyhow!("listening for the signals to stop: {error}"))?;
+        tracing::debug!(go = %virtax_images::go_version(), "image converter linked in");
+        let stop = virtax_program::stop_on_signals()?;
+        run_loaded(flags, common, own, vmm_telemetry, stop).await
+    }
+    .await;
+    telemetry.ended(ran)
 }
 
 async fn run_loaded(

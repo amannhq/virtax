@@ -71,20 +71,12 @@ async fn main() -> ExitCode {
     ) {
         Ok(telemetry) => telemetry,
         Err(error) => {
-            eprintln!("error: {error:#}");
+            eprintln!("error: {:#}", anyhow::Error::from(error));
             return ExitCode::FAILURE;
         }
     };
     let ran = run(flags, tried, read).await;
-    let code = match ran {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            tracing::error!("{error:#}");
-            ExitCode::FAILURE
-        }
-    };
-    telemetry.shutdown();
-    code
+    telemetry.ended(ran)
 }
 
 const TRY_KEY: &str = "VIRTAX_CONSOLE_TRY_KEY";
