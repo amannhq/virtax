@@ -22,6 +22,7 @@ use virtax_init_proto::init::{CallRequest, Hook, ToldAnswer, ToldRequest};
 
 use crate::children::Children;
 use crate::disks::{self, Devices};
+use crate::environment;
 use crate::files;
 use crate::handoff::{self, Handoff};
 use crate::log::{self, Log};
@@ -30,7 +31,6 @@ use crate::spawn::{self, Ending, Plan, Stdio};
 use crate::tunnel::Waiting;
 use crate::users::{self, User};
 
-const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const AGAIN: Duration = Duration::from_secs(1);
 const FIT: Duration = Duration::from_secs(2);
 
@@ -158,28 +158,6 @@ pub fn settable(given: impl IntoIterator<Item = (String, Vec<u8>)>) -> (Variable
     (set, unset)
 }
 
-pub fn environment(
-    machine: &Variables,
-    user: &User,
-    over: impl IntoIterator<Item = (String, String)>,
-) -> Variables {
-    let mut variables = Variables::from([
-        ("PATH".to_owned(), DEFAULT_PATH.as_bytes().to_vec()),
-        ("HOME".to_owned(), user.home.as_os_str().as_bytes().to_vec()),
-        ("USER".to_owned(), user.name.clone().into_bytes()),
-    ]);
-    variables.extend(
-        machine
-            .iter()
-            .map(|(name, value)| (name.clone(), value.clone())),
-    );
-    variables.extend(
-        over.into_iter()
-            .map(|(name, value)| (name, value.into_bytes())),
-    );
-    variables
-}
-
 pub fn program(name: &str, variables: &Variables) -> PathBuf {
     if name.contains('/') {
         return PathBuf::from(name);
@@ -188,7 +166,7 @@ pub fn program(name: &str, variables: &Variables) -> PathBuf {
         .get("PATH")
         .map(|path| String::from_utf8_lossy(path).into_owned());
     path.as_deref()
-        .unwrap_or(DEFAULT_PATH)
+        .unwrap_or(environment::STANDARD_PATH)
         .split(':')
         .map(|directory| Path::new(directory).join(name))
         .find(|candidate| {
@@ -229,6 +207,13 @@ pub fn plan(
         identity: user.identity,
         stdio,
     })
+}
+
+fn runtime_directory(user: &User) -> io::Result<()> {
+    let directory = PathBuf::from(format!("/run/user/{}", user.identity.uid));
+    std::fs::create_dir_all(&directory)?;
+    std::os::unix::fs::chown(&directory, Some(user.identity.uid), Some(user.identity.gid))?;
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
 }
 
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
@@ -608,7 +593,11 @@ impl Machine {
             |users::NoSuchUser(user)| io::Error::other(format!("the machine has no user {user}")),
         )?;
         let (machine, _) = settable(begun.env.clone());
-        let variables = environment(&machine, &user, []);
+        let host = crate::hostname::chosen(begun.name.as_deref(), &begun.machine);
+        let variables = environment::of_the_command(&machine, &user, host);
+        if user.identity.uid != 0 {
+            runtime_directory(&user)?;
+        }
         let command: Vec<String> = run.command.iter().chain(&run.args).cloned().collect();
         let cwd = PathBuf::from(run.workdir.as_deref().unwrap_or("/"));
         let (output, output_end) = pipe()?;

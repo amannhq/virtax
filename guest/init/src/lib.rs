@@ -5,6 +5,7 @@ mod channel;
 mod children;
 mod comeback;
 mod disks;
+mod environment;
 mod exec;
 pub mod files;
 mod handoff;
