@@ -10,6 +10,7 @@ use virtax_vmm::vmm_client::VmmClient;
 
 const STARTING: Duration = Duration::from_secs(20);
 const ENDING: Duration = Duration::from_secs(10);
+const DEVICE_NAME: usize = 15;
 
 pub type Orders = VmmClient<Channel>;
 
@@ -122,13 +123,12 @@ pub fn tap_name(prefix: &str, machine: &str, net: &str) -> String {
         .fold(0x811c_9dc5_u32, |hash, byte| {
             (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
         });
-    format!("{prefix}{hash:08x}")
+    let mut name = format!("{prefix}{hash:08x}");
+    name.truncate(DEVICE_NAME);
+    name
 }
 
 pub fn make_tap(name: &str) -> anyhow::Result<()> {
-    if name.len() > 15 {
-        bail!("{name} is longer than a device name may be");
-    }
     let _ = ip(&["link", "del", name]);
     ip(&[
         "tuntap",
@@ -159,5 +159,6 @@ mod tests {
         assert_eq!(one, tap_name("vx", "m1", "eth0"));
         assert_ne!(one, tap_name("vx", "m2", "eth0"));
         assert_eq!(one.len(), 10);
+        assert_eq!(tap_name("virtax-x", "m1", "eth0").len(), 15);
     }
 }
