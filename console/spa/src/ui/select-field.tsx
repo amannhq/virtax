@@ -6,7 +6,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/ui/shadcn/popover";
 import { RadioGroup, RadioGroupItem } from "@/ui/shadcn/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/ui/shadcn/select";
 import { ToggleGroup, ToggleGroupItem } from "@/ui/shadcn/toggle-group";
-import { fieldBox, labelled } from "@/ui/text-field";
+import { FieldLabel, fieldBox, labelled } from "@/ui/text-field";
 
 export type Shape = "menu" | "segments" | "cards";
 
@@ -31,8 +31,8 @@ function Words({ label, says }: { label: string; says?: string }) {
 
 function Heading({ id, label, htmlFor }: { id?: string; label: string; htmlFor?: string }) {
   return (
-    <label id={id} htmlFor={htmlFor} className="text-small text-muted">
-      {label}
+    <label id={id} htmlFor={htmlFor} className="text-small leading-[16px]">
+      <FieldLabel label={label} />
     </label>
   );
 }

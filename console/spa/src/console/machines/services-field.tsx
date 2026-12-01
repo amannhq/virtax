@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { UsesService } from "@/api/types/model";
 import type { GuestService, Json, ServiceName } from "@/api/types/services";
-import { Button } from "@/ui/button";
+import { RemoveButton } from "@/ui/button";
 import { SelectField } from "@/ui/select-field";
 import { TextField } from "@/ui/text-field";
 import { api } from "../console";
@@ -55,9 +55,7 @@ export function ServicesField({ holds, set }: { holds: UsesService[]; set: (next
             <div key={uses.service} className="flex flex-col gap-s">
               <div className="flex min-h-control items-center justify-between gap-m">
                 <span className="truncate font-mono text-body text-text">{uses.service}</span>
-                <Button emphasis="quiet" size="small" does={() => set(holds.filter((_, here) => here !== at))}>
-                  Remove
-                </Button>
+                <RemoveButton does={() => set(holds.filter((_, here) => here !== at))} />
               </div>
               <ConfigField holds={uses.config} set={(config) => set(holds.map((one, here) => (here === at ? { service: one.service, ...(config === undefined ? {} : { config }) } : one)))} />
             </div>
