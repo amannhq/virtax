@@ -1124,9 +1124,23 @@ fn remove_disk(state: &mut proto::State, change: proto::RemoveDisk) -> Applied {
         .into());
     }
     images::removed_disk(state, &change.disk);
+    let release = match state.making.iter().any(|making| making.disk == change.disk) {
+        true => pool::Release::Sealed,
+        false => pool::Release::HeldToo,
+    };
+    let layers: Vec<proto::StoredLayerName> = volume_at(state, &change.disk)
+        .map(|volume| {
+            state.volumes[volume]
+                .chain
+                .iter()
+                .map(|layer| disk_layer(&layer.layer))
+                .collect()
+        })
+        .unwrap_or_default();
     state.disks.remove(at);
     state.volumes.retain(|volume| volume.name != change.disk);
     state.making.retain(|making| making.disk != change.disk);
+    pool::release(state, &layers, release);
     Ok(removed(change.disk))
 }
 
@@ -1760,6 +1774,24 @@ fn capture(state: &mut proto::State, change: proto::CaptureMachine) -> Applied {
 fn remove_point(state: &mut proto::State, change: proto::RemovePoint) -> Applied {
     let at = point_at(state, &change.point)?;
     let point = state.points.remove(at);
+    let mut layers = vec![proto::StoredLayerName {
+        name: Some(proto::stored_layer_name::Name::State(point.id.clone())),
+    }];
+    for taken in state.taken.iter().filter(|taken| taken.point == point.id) {
+        for region in taken.taken.iter().flat_map(|made| &made.memory) {
+            layers.extend(region.layers.iter().map(|layer| memory_layer(layer)));
+        }
+    }
+    for disk in &point.disks {
+        if let Some(volume) = volume_at(state, &disk.disk) {
+            layers.extend(
+                state.volumes[volume]
+                    .chain
+                    .iter()
+                    .map(|layer| disk_layer(&layer.layer)),
+            );
+        }
+    }
     let frozen: HashSet<&str> = point.disks.iter().map(|disk| disk.disk.as_str()).collect();
     state
         .disks
@@ -1768,6 +1800,7 @@ fn remove_point(state: &mut proto::State, change: proto::RemovePoint) -> Applied
         .volumes
         .retain(|volume| !frozen.contains(volume.name.as_str()));
     state.taken.retain(|taken| taken.point != point.id);
+    pool::release(state, &layers, pool::Release::Sealed);
     Ok(removed(point.id))
 }
 
@@ -1978,6 +2011,14 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
             {
                 return Err(segment_taken(known));
             }
+            if let Some(point) = point_state(&layer)
+                && !pool::point_known(state, point)
+            {
+                return Err(model::NoSuchPoint {
+                    point: String::from(point),
+                }
+                .into());
+            }
             let held = proto::segment::Use::Held(proto::segment::Held {
                 by: granted.by,
                 layer: Some(layer.clone()),
@@ -1999,18 +2040,24 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
             noted()
         }
         Some(Reported::Whole(layer)) => {
-            match point_state(&layer) {
-                Some(point)
-                    if !state.taken.iter().any(|taken| taken.point == point)
-                        && !state.points.iter().any(|known| known.id == point) =>
-                {
+            let segments = pool::has_segments(state, &layer);
+            if let Some(point) = point_state(&layer)
+                && !pool::point_known(state, point)
+            {
+                if !segments {
                     return Err(model::NoSuchPoint {
                         point: String::from(point),
                     }
                     .into());
                 }
-                Some(_) => {}
-                None => stored(state, layer.clone()).whole = true,
+                pool::free(state, &layer, pool::Release::HeldToo);
+                return noted();
+            }
+            if !segments {
+                return Err(malformed("a layer that has segments granted to it"));
+            }
+            if point_state(&layer).is_none() {
+                stored(state, layer.clone()).whole = true;
             }
             for segment in &mut state.segments {
                 if let Some(proto::segment::Use::Held(held)) = &segment.r#use
@@ -2134,12 +2181,17 @@ fn segment_taken(segment: &proto::Segment) -> Refusal {
 }
 
 fn kept(state: &mut proto::State, point: String) -> Applied {
-    let taken = state.taken.iter_mut().find(|taken| taken.point == point);
-    let known = state.points.iter().any(|known| known.id == point);
-    match taken {
-        Some(taken) => taken.kept = true,
-        None if known => {}
-        None => return Err(model::NoSuchPoint { point }.into()),
+    if !pool::point_known(state, &point) {
+        return Err(model::NoSuchPoint { point }.into());
+    }
+    let layer = proto::StoredLayerName {
+        name: Some(proto::stored_layer_name::Name::State(point.clone())),
+    };
+    if !pool::has_segments(state, &layer) {
+        return Err(malformed("a point whose state has segments granted to it"));
+    }
+    if let Some(taken) = state.taken.iter_mut().find(|taken| taken.point == point) {
+        taken.kept = true;
     }
     if let Some(known) = state.points.iter_mut().find(|known| known.id == point) {
         known.ready = true;
@@ -2215,6 +2267,7 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
 }
 
 mod images;
+mod pool;
 mod public;
 
 pub use public::{Block, covers, dns_name, under};
@@ -2602,16 +2655,22 @@ mod tests {
             })),
         ));
         assert_eq!(refusal.detail_type, "virtax.machine.DiskHeld");
-        done::<proto::Noted>(apply(
-            &mut state,
-            change(Change::Reported(proto::Reported {
-                reported: Some(Reported::Kept(String::from("p1"))),
-            })),
-        ));
-        assert!(state.points[0].ready);
         let p1 = proto::StoredLayerName {
             name: Some(proto::stored_layer_name::Name::State(String::from("p1"))),
         };
+        for unbacked in [
+            Reported::Kept(String::from("p1")),
+            Reported::Whole(p1.clone()),
+        ] {
+            let refusal = refused(apply(
+                &mut state,
+                change(Change::Reported(proto::Reported {
+                    reported: Some(unbacked),
+                })),
+            ));
+            assert_eq!(refusal.detail_type, "virtax.cluster.Malformed");
+            assert!(!state.points[0].ready);
+        }
         done::<proto::Noted>(apply(
             &mut state,
             change(Change::Reported(proto::Reported {
@@ -2632,6 +2691,7 @@ mod tests {
                 reported: Some(Reported::Whole(p1.clone())),
             })),
         ));
+        assert!(state.points[0].ready);
         assert_eq!(
             state.segments[0].r#use,
             Some(proto::segment::Use::Sealed(proto::segment::Sealed {
@@ -2651,6 +2711,153 @@ mod tests {
             })),
         ));
         assert!(disk_at(&state, "d9").is_err());
+        assert_eq!(
+            state.segments[0].r#use,
+            Some(proto::segment::Use::Free(proto::segment::Free {}))
+        );
+        let refusal = refused(apply(
+            &mut state,
+            change(Change::Reported(proto::Reported {
+                reported: Some(Reported::Granted(proto::reported::Granted {
+                    granted: Some(proto::Segment {
+                        on: String::from("pool-a"),
+                        at: 1,
+                        r#use: None,
+                    }),
+                    to: Some(p1.clone()),
+                    by: String::from("worker-0"),
+                })),
+            })),
+        ));
+        assert_eq!(refusal.detail_type, "virtax.machine.NoSuchPoint");
+    }
+
+    fn segment(at: u64) -> proto::Segment {
+        proto::Segment {
+            on: String::from("pool-a"),
+            at,
+            r#use: None,
+        }
+    }
+
+    fn grant(state: &mut proto::State, at: u64, to: &proto::StoredLayerName) {
+        done::<proto::Noted>(report(
+            state,
+            Reported::Granted(proto::reported::Granted {
+                granted: Some(segment(at)),
+                to: Some(to.clone()),
+                by: String::from("worker-0"),
+            }),
+        ));
+    }
+
+    fn use_of(state: &proto::State, at: u64) -> Option<proto::segment::Use> {
+        state
+            .segments
+            .iter()
+            .find(|known| known.at == at)
+            .and_then(|known| known.r#use.clone())
+    }
+
+    fn is_free(state: &proto::State, at: u64) -> bool {
+        matches!(use_of(state, at), Some(proto::segment::Use::Free(_)))
+    }
+
+    #[test]
+    fn a_layer_with_no_segment_is_never_whole() {
+        let mut state = cluster();
+        let refusal = refused(report(&mut state, Reported::Whole(disk_layer("base"))));
+        assert_eq!(refusal.detail_type, "virtax.cluster.Malformed");
+        assert!(
+            state
+                .layers
+                .iter()
+                .any(|layer| layer.layer == Some(disk_layer("base")) && !layer.whole)
+        );
+        grant(&mut state, 0, &disk_layer("base"));
+        done::<proto::Noted>(report(&mut state, Reported::Whole(disk_layer("base"))));
+        assert!(matches!(
+            use_of(&state, 0),
+            Some(proto::segment::Use::Sealed(_))
+        ));
+    }
+
+    #[test]
+    fn removing_a_disk_frees_the_segments_of_the_layers_only_it_had() {
+        let mut state = cluster();
+        grant(&mut state, 0, &disk_layer("base"));
+        done::<proto::Noted>(report(&mut state, Reported::Whole(disk_layer("base"))));
+        grant(&mut state, 1, &disk_layer("l1"));
+        done::<model::Disk>(apply(
+            &mut state,
+            change(Change::CopyDisk(proto::CopyDisk {
+                id: String::from("d2"),
+                made: None,
+                disk: String::from("d1"),
+                described: None,
+                live: String::from("l3"),
+                source_live: String::from("l2"),
+            })),
+        ));
+        grant(&mut state, 2, &disk_layer("l2"));
+        for disk in ["d1", "d2"] {
+            done::<proto::Removed>(apply(
+                &mut state,
+                change(Change::RemoveDisk(proto::RemoveDisk {
+                    disk: String::from(disk),
+                })),
+            ));
+            let left = disk == "d1";
+            assert_eq!(!is_free(&state, 0), left, "base after {disk}");
+            assert_eq!(!is_free(&state, 1), left, "l1 after {disk}");
+        }
+        assert!(is_free(&state, 2));
+        assert!(
+            state
+                .layers
+                .iter()
+                .all(|layer| layer.layer != Some(disk_layer("base")))
+        );
+        grant(&mut state, 0, &disk_layer("again"));
+    }
+
+    #[test]
+    fn a_point_removed_while_its_state_is_kept_frees_it_once_it_is_whole() {
+        let mut state = cluster();
+        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        transition(&mut state, "m1", Phase::Running);
+        done::<model::Point>(apply(
+            &mut state,
+            change(Change::CaptureMachine(proto::CaptureMachine {
+                machine: String::from("m1"),
+                point: String::from("p1"),
+                made: None,
+                described: None,
+                disks: vec![proto::CapturedDisk {
+                    name: String::from(BOOT_BLOCK),
+                    disk: String::from("d9"),
+                    live: String::from("l2"),
+                }],
+            })),
+        ));
+        let p1 = proto::StoredLayerName {
+            name: Some(proto::stored_layer_name::Name::State(String::from("p1"))),
+        };
+        grant(&mut state, 5, &p1);
+        done::<proto::Removed>(apply(
+            &mut state,
+            change(Change::RemovePoint(proto::RemovePoint {
+                point: String::from("p1"),
+            })),
+        ));
+        assert!(matches!(
+            use_of(&state, 5),
+            Some(proto::segment::Use::Held(_))
+        ));
+        done::<proto::Noted>(report(&mut state, Reported::Whole(p1.clone())));
+        assert!(is_free(&state, 5));
+        let refusal = refused(report(&mut state, Reported::Whole(p1)));
+        assert_eq!(refusal.detail_type, "virtax.machine.NoSuchPoint");
     }
 
     fn hold(state: &mut proto::State, node: &str, dns: Option<(&str, &str)>) {
