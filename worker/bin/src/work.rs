@@ -2818,6 +2818,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             machine: id.clone(),
             why: said.clone(),
             doing: crate::state::Doing::Hibernation,
+            point: Some(point.clone()),
         });
         lock(&self.called_off).insert(id.clone(), point.clone());
         tracing::warn!(%id, "the hibernation is called off: {why:#}");
@@ -3209,6 +3210,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             machine: id.clone(),
             why: why.to_owned(),
             doing: crate::state::Doing::Move,
+            point: None,
         });
     }
 
