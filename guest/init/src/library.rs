@@ -110,6 +110,8 @@ async fn serve(root: &Root) -> (Ended, Handoff) {
         Ok(()) => tracing::info!("the loopback is up"),
         Err(error) => tracing::warn!(%error, "cannot bring the loopback up"),
     }
+    crate::comeback::start();
+    let listening = tokio::spawn(crate::comeback::listen());
     let replacing = Arc::new(Notify::new());
     let swap = Swap {
         library: root.library.clone(),
@@ -152,6 +154,7 @@ async fn serve(root: &Root) -> (Ended, Handoff) {
         },
         () = told => tracing::warn!("calls still open after the grace period; dropping them"),
     }
+    listening.abort();
     let reason = ended.borrow().unwrap_or(Ended::Ended);
     (reason, machine.hand_off().await)
 }

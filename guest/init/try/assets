@@ -1,9 +1,13 @@
 #!/bin/sh
 set -eu
 
-if [ $# -ne 1 ]; then
-    echo "usage: guest/init/try/assets DIRECTORY" >&2
+if [ $# -lt 1 ] || [ $# -gt 2 ]; then
+    echo "usage: guest/init/try/assets DIRECTORY [GUEST-KERNEL-TREE]" >&2
     exit 2
+fi
+tree=${2:-}
+if [ -n "$tree" ]; then
+    tree=$(cd "$tree" && pwd)
 fi
 mkdir -p "$1/init/lib"
 out=$(cd "$1" && pwd)
@@ -19,5 +23,14 @@ install -m 0644 "$built/libvirtax_init.so" "$out/init/$name"
 for needed in $(ldd "$built/virtax-init" "$built/libvirtax_init.so" | awk '/=> \// { print $3; next } /^\t\// { print $1 }' | sort -u); do
     install -m 0755 "$(readlink -f "$needed")" "$out/init/lib/$(basename "$needed")"
 done
+
+if [ -n "$tree" ]; then
+    module=$(VIRTAX_KERNEL_HEADERS=$tree cargo build --release --package virtax-guest-module --message-format=json |
+        sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*guest\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' | tail -n 1)/module/virtax_guest.ko
+    release=$(cat "$tree/include/config/kernel.release")
+    test "$(/usr/sbin/modinfo -F vermagic "$module" | cut -d ' ' -f 1)" = "$release" ||
+        { echo "the guest module at $module is not for $release" >&2; exit 1; }
+    install -D -m 0644 "$module" "$out/kernel/virtax_guest.ko"
+fi
 
 echo "$name"

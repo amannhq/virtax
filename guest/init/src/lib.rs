@@ -2,6 +2,7 @@
 mod abi;
 mod channel;
 mod children;
+mod comeback;
 mod disks;
 mod exec;
 pub mod files;

@@ -24,7 +24,7 @@ rm -f "$cache/boot.ext4"
 mkfs.ext4 -q -F -L virtax-boot -d "$tree" "$cache/boot.ext4" 512M
 
 rm -rf "$cache/assets"
-library=$("$repository/guest/init/try/assets" "$cache/assets" | tail -1)
+library=$("$repository/guest/init/try/assets" "$cache/assets" ${VIRTAX_TRY_GUEST_TREE:-} | tail -1)
 first="$cache/assets/init/$library"
 test -f "$first"
 second="$tree/second.so"
