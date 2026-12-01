@@ -34,7 +34,10 @@ echo "a second build of init's library, made $(date -u +%FT%TZ)" >"$tree/stamp"
 objcopy --add-section .virtax.build="$tree/stamp" "$first" "$second"
 next=$(sha256sum "$second" | cut -d' ' -f1)
 cp "$second" "$cache/assets/init/$next"
-echo "virtax-try: init's library $library, and a second build of it $next"
+echo "a third build of init's library, gained while the machine runs, made $(date -u +%FT%TZ)" >"$tree/stamp"
+objcopy --add-section .virtax.build="$tree/stamp" "$first" "$cache/gained.so"
+gained=$(sha256sum "$cache/gained.so" | cut -d' ' -f1)
+echo "virtax-try: init's library $library, a second build of it $next, and a third to gain $gained"
 
 cd "$repository"
 cargo build --release --package virtax-vmm
@@ -44,7 +47,7 @@ test=$(cargo test --release --package virtax-vmm --test inside --no-run --messag
 
 ssh "$host" "test -f $kernel || { echo 'no guest kernel at $kernel on $host' >&2; exit 1; }; rm -rf $work && mkdir -p $work"
 tar -C "$cache" -czf - assets | ssh "$host" "tar -C $work -xzf -"
-scp -q "$built/virtax-vmm" "$test" "$cache/boot.ext4" "$cache/data.ext4" "$host:$work/"
+scp -q "$built/virtax-vmm" "$test" "$cache/boot.ext4" "$cache/data.ext4" "$cache/gained.so" "$host:$work/"
 ssh "$host" sudo bash -s -- "$(basename "$test")" <<REMOTE
 set -euo pipefail
 cleanup() {
@@ -61,6 +64,8 @@ VIRTAX_TRY_ASSETS=$work/assets \
 VIRTAX_TRY_ASSETS_CACHE=$work/assets-cache \
 VIRTAX_TRY_LIBRARY=$library \
 VIRTAX_TRY_NEXT_LIBRARY=$next \
+VIRTAX_TRY_GAINED=$work/gained.so \
+VIRTAX_TRY_GAINED_LIBRARY=$gained \
 VIRTAX_TRY_WORK=$work \
 VIRTAX_TRY_GUEST_LOG=${VIRTAX_TRY_GUEST_LOG:-} \
     ./"\$1" --ignored --nocapture

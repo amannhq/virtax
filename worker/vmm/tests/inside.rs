@@ -629,6 +629,46 @@ async fn reaches_inside_a_machine_through_its_vmm() {
     );
     assert!(ticked_after.last() > ticked.last());
 
+    let listed = exec(&mut vmm, command(&["ls", "/virtax/init"]), &[]).await;
+    println!(
+        "virtax-try: the machine has listed its libraries: {}",
+        listed.output.split_whitespace().count()
+    );
+    let gained = wanted("VIRTAX_TRY_GAINED_LIBRARY");
+    vmm.gain(GainRequest {
+        file: wanted("VIRTAX_TRY_GAINED"),
+        at: format!("init/{gained}"),
+    })
+    .await
+    .expect("the third library is gained");
+    let asked = Instant::now();
+    let replaced = one::<init::ReplaceAnswer>(
+        &mut vmm,
+        "/virtax.init.Root/Replace",
+        &init::ReplaceRequest {
+            library: gained.clone(),
+        },
+    )
+    .await
+    .expect("the gained library is found though the directory was listed before");
+    assert_eq!(replaced.library, gained);
+    let now = loop {
+        match which(&mut vmm).await {
+            Ok(library) => break library,
+            Err(status) => {
+                assert!(
+                    asked.elapsed() < PATIENCE,
+                    "init never came back: {status:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    };
+    println!(
+        "virtax-try: a library gained into a directory the machine had listed is in use {:?} later: {now}",
+        asked.elapsed()
+    );
+    assert_eq!(now, gained);
     let missing = one::<init::ReplaceAnswer>(
         &mut vmm,
         "/virtax.init.Root/Replace",

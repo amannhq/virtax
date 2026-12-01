@@ -1,3 +1,6 @@
+#[path = "afresh.rs"]
+mod afresh;
+
 #[allow(dead_code)]
 mod abi;
 #[allow(dead_code)]
@@ -169,11 +172,25 @@ unsafe extern "C" fn hand_off(context: *mut c_void, handoff: Bytes) {
 
 fn load(assets: &Path, name: &str) -> Result<Loaded, Loading> {
     let plain = !name.is_empty() && name != "." && name != ".." && !name.contains('/');
-    let path = ["virtax/init", "init"]
-        .iter()
-        .map(|directory| assets.join(directory).join(name))
-        .find(|path| plain && path.is_file())
-        .ok_or(Loading::NoSuchLibrary)?;
+    let find = || {
+        ["virtax/init", "init"]
+            .iter()
+            .map(|directory| assets.join(directory).join(name))
+            .find(|path| plain && path.is_file())
+    };
+    let path = match find() {
+        Some(path) => path,
+        None if plain => {
+            let directory = ["virtax/init", "init"]
+                .iter()
+                .map(|directory| assets.join(directory))
+                .find(|directory| directory.is_dir())
+                .unwrap_or_else(|| assets.to_path_buf());
+            afresh::look_again(&directory, || find().is_some());
+            find().ok_or(Loading::NoSuchLibrary)?
+        }
+        None => return Err(Loading::NoSuchLibrary),
+    };
     // SAFETY: a library on the assets is one of virtax's own init libraries, whose initialisers have no preconditions.
     let library =
         unsafe { Library::open(Some(&path), RTLD_NOW | RTLD_LOCAL | libc::RTLD_NODELETE) }
