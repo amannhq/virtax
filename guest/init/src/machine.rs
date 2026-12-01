@@ -75,6 +75,7 @@ impl Changed {
         files: &[virtax_init_proto::init::File],
         nets: &[virtax_init_proto::init::NetSettings],
         host: &str,
+        before: Option<&str>,
     ) -> Result<(), Unmade> {
         crate::hostname::set(host)?;
         self.known.set(nets).map_err(io::Error::other)?;
@@ -83,6 +84,7 @@ impl Changed {
             disks::drop_into_image(&devices)?;
             self.dropped = true;
         }
+        crate::hostname::write(Path::new("/"), host, before)?;
         for mount in gone {
             match disks::unmount(Path::new(&mount.at)) {
                 Ok(how) => {
@@ -509,13 +511,16 @@ impl Machine {
 
     async fn begin(self: &Arc<Self>, request: BeginRequest) -> Result<BeginAnswer, Status> {
         let _serial = self.serial.lock().await;
-        let (dropped, mounted, stopping, known) = {
+        let (dropped, mounted, stopping, known, before) = {
             let state = self.state();
             (
                 state.dropped,
                 state.mounted.clone(),
                 state.stopping,
                 state.known.clone(),
+                state.begun.as_ref().map(|begun| {
+                    crate::hostname::chosen(begun.name.as_deref(), &begun.machine).to_owned()
+                }),
             )
         };
         if stopping {
@@ -542,7 +547,7 @@ impl Machine {
                 mounted: Vec::new(),
                 unmounted: Vec::new(),
             };
-            let done = changed.make(wanted, gone, &files, &nets, &host);
+            let done = changed.make(wanted, gone, &files, &nets, &host, before.as_deref());
             (changed, done)
         })
         .await

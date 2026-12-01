@@ -69,6 +69,8 @@ pub fn signal_name(signal: i32) -> String {
     )
 }
 
+const OPEN_FILES: libc::rlim_t = 65_535;
+
 struct Prepared {
     program: *const c_char,
     argv: Vec<*const c_char>,
@@ -188,6 +190,11 @@ unsafe fn become_it(prepared: &Prepared, failures: RawFd) -> ! {
         libc::sigemptyset(&raw mut none);
         libc::sigprocmask(libc::SIG_SETMASK, &raw const none, std::ptr::null_mut());
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        let files = libc::rlimit {
+            rlim_cur: OPEN_FILES,
+            rlim_max: OPEN_FILES,
+        };
+        libc::setrlimit(libc::RLIMIT_NOFILE, &raw const files);
         libc::setsid();
         for (to, from) in prepared.stdio.iter().enumerate() {
             if *from >= 0 {
@@ -275,7 +282,7 @@ pub fn command(plan: &Plan) -> io::Result<Started> {
                     c"proc".as_ptr(),
                     c"/proc".as_ptr(),
                     c"proc".as_ptr(),
-                    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                    0,
                     std::ptr::null(),
                 );
                 become_it(&prepared, failing.as_raw_fd())
