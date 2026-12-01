@@ -115,8 +115,19 @@ impl Memory for FakeMemory {
 
 #[derive(Default)]
 struct Held {
-    holding: Option<(String, i32)>,
+    holding: Option<(machine::Machine, i32)>,
     taken_with_state: bool,
+    did: Vec<Did>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Did {
+    Began {
+        nets: Vec<String>,
+        mounts: Vec<String>,
+    },
+    Plugged(String),
+    Unplugged(String),
 }
 
 type Begun = Arc<Mutex<Vec<init::BeginRequest>>>;
@@ -129,15 +140,12 @@ type Silent = Arc<std::sync::atomic::AtomicBool>;
 impl FakeVmm {
     fn busy(&self) -> Result<Response<vmm::Busy>, Status> {
         let held = self.0.lock().unwrap();
-        let (id, phase) = held
+        let (machine, phase) = held
             .holding
             .clone()
             .ok_or_else(|| Status::failed_precondition("this vmm has no machine"))?;
         Ok(Response::new(vmm::Busy {
-            holding: Some(machine::Machine {
-                id,
-                ..Default::default()
-            }),
+            holding: Some(machine),
             phase,
         }))
     }
@@ -182,10 +190,7 @@ impl Vmm for FakeVmm {
                 .as_ref()
                 .is_some_and(|fittings| fittings.state.is_some());
             held.holding = Some((
-                request
-                    .machine
-                    .map(|machine| machine.id)
-                    .unwrap_or_default(),
+                request.machine.unwrap_or_default(),
                 machine::Phase::Stopped.into(),
             ));
         }
@@ -212,6 +217,68 @@ impl Vmm for FakeVmm {
         Ok(Response::new(vmm::Saved {
             bytes: vec![7, 7, 7],
         }))
+    }
+
+    async fn plug(
+        &self,
+        request: Request<vmm::PlugRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        {
+            let mut held = self.0.lock().unwrap();
+            let (machine, phase) = held
+                .holding
+                .as_mut()
+                .ok_or_else(|| Status::failed_precondition("this vmm has no machine"))?;
+            if *phase != i32::from(machine::Phase::Running) {
+                return Err(Status::failed_precondition("the machine does not run"));
+            }
+            let name = match request.into_inner().plug {
+                Some(vmm::plug_request::Plug::Block(vmm::PlugBlock {
+                    block: Some(block), ..
+                })) => {
+                    let name = block.name.clone();
+                    machine.blocks.push(block);
+                    name
+                }
+                Some(vmm::plug_request::Plug::Net(vmm::PlugNet { net: Some(net), .. })) => {
+                    let name = net.name.clone();
+                    machine.nets.push(net);
+                    name
+                }
+                _ => return Err(Status::invalid_argument("nothing to plug")),
+            };
+            held.did.push(Did::Plugged(name));
+        }
+        self.busy()
+    }
+
+    async fn unplug(
+        &self,
+        request: Request<vmm::UnplugRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        {
+            let mut held = self.0.lock().unwrap();
+            let (machine, phase) = held
+                .holding
+                .as_mut()
+                .ok_or_else(|| Status::failed_precondition("this vmm has no machine"))?;
+            if *phase != i32::from(machine::Phase::Running) {
+                return Err(Status::failed_precondition("the machine does not run"));
+            }
+            let name = match request.into_inner().unplug {
+                Some(vmm::unplug_request::Unplug::Block(name)) => {
+                    machine.blocks.retain(|block| block.name != name);
+                    name
+                }
+                Some(vmm::unplug_request::Unplug::Net(name)) => {
+                    machine.nets.retain(|net| net.name != name);
+                    name
+                }
+                None => return Err(Status::invalid_argument("nothing to unplug")),
+            };
+            held.did.push(Did::Unplugged(name));
+        }
+        self.busy()
     }
 
     async fn call(
@@ -244,6 +311,14 @@ impl Vmm for FakeVmm {
         let answer = init::BeginAnswer {
             began: begun.machine.clone(),
         };
+        self.0.lock().unwrap().did.push(Did::Began {
+            nets: begun.nets.iter().map(|net| net.net.clone()).collect(),
+            mounts: begun
+                .mounts
+                .iter()
+                .map(|mount| mount.block.clone())
+                .collect(),
+        });
         self.1.lock().unwrap().push(begun);
         Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
             vmm::Characters {
@@ -324,6 +399,7 @@ struct FakeStorage {
 struct Here {
     local: Vec<wire::AnyLayer>,
     forgotten: Vec<wire::AnyLayer>,
+    dropped: Vec<String>,
 }
 
 type Told = Result<wire::TalkAnswer, Status>;
@@ -349,9 +425,12 @@ impl FakeStorage {
             O::Warm(warm) => vec![told(wire::told::Told::Warm(wire::TellWarm {
                 volume: warm.volume,
             }))],
-            O::Drop(drop) => vec![told(wire::told::Told::Dropped(wire::TellDropped {
-                volume: drop.volume,
-            }))],
+            O::Drop(drop) => {
+                self.here.lock().unwrap().dropped.push(drop.volume.clone());
+                vec![told(wire::told::Told::Dropped(wire::TellDropped {
+                    volume: drop.volume,
+                }))]
+            }
             O::Keep(keep) => {
                 self.kept
                     .lock()
@@ -1682,6 +1761,7 @@ async fn a_layer_absent_twice_while_the_cluster_moves_on_is_ordered_forgotten() 
     let here = Arc::new(Mutex::new(Here {
         local: vec![disk("a"), disk("b"), memory.clone()],
         forgotten: Vec::new(),
+        dropped: Vec::new(),
     }));
     let storage = FakeStorage {
         cluster: Arc::new(
@@ -1748,4 +1828,277 @@ async fn a_layer_absent_twice_while_the_cluster_moves_on_is_ordered_forgotten() 
     told_local(&mut worker, &cluster).await;
     assert_eq!(forgotten(), vec![disk("b"), memory]);
     stop.cancel();
+}
+
+fn did_of(processes: &FakeProcesses, id: &str) -> Vec<Did> {
+    processes
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .find_map(|(_, vmm)| {
+            let held = vmm.0.lock().unwrap();
+            held.holding
+                .as_ref()
+                .filter(|(machine, _)| machine.id == id)
+                .map(|_| held.did.clone())
+        })
+        .unwrap_or_default()
+}
+
+async fn until_did(processes: &FakeProcesses, id: &str, done: impl Fn(&[Did]) -> bool) -> Vec<Did> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let did = did_of(processes, id);
+            if done(&did) {
+                return did;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the vmm of {id} did not get there: {:?}",
+            did_of(processes, id)
+        )
+    })
+}
+
+fn began(nets: &[&str], mounts: &[&str]) -> Did {
+    Did::Began {
+        nets: nets.iter().map(|net| (*net).to_owned()).collect(),
+        mounts: mounts.iter().map(|mount| (*mount).to_owned()).collect(),
+    }
+}
+
+fn after(did: &[Did], first: &Did, then: &Did) -> bool {
+    did.iter()
+        .position(|one| one == first)
+        .is_some_and(|at| did[at + 1..].contains(then))
+}
+
+fn begin_mounting(machine: &str, blocks: &[&str]) -> Vec<u8> {
+    let mut begin = init::BeginRequest::decode(begin_of(machine, &[]).as_slice()).unwrap();
+    begin.mounts = blocks
+        .iter()
+        .map(|block| init::Mount {
+            block: (*block).to_owned(),
+            at: format!("/{block}"),
+        })
+        .collect();
+    begin.encode_to_vec()
+}
+
+#[tokio::test]
+async fn blocks_and_nets_come_and_go_while_the_machine_runs_and_init_lets_go_of_a_block_first() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let here: Arc<Mutex<Here>> = Arc::default();
+    let serving = {
+        let (at, stop, storage) = (
+            link_at.clone(),
+            stop.clone(),
+            FakeStorage {
+                cluster: local.clone(),
+                kept: Arc::default(),
+                here: here.clone(),
+            },
+        );
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        })
+    };
+    let processes = Arc::new(FakeProcesses::default());
+    for volume in ["m.root", "m.data"] {
+        want(
+            &local,
+            Want::Volume {
+                volume: volume.into(),
+                size: 64 * MIB,
+                over: Vec::new(),
+            },
+        )
+        .await;
+    }
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: eth0("10.64.0.3"),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+        },
+    )
+    .await;
+    let change = |change: &dyn Fn(&mut Machine)| {
+        local
+            .change(|state| {
+                if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                    change(m);
+                }
+            })
+            .unwrap();
+    };
+    change(&|m| m.begin = Some(begin_mounting("m", &[])));
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(link_at, local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let working = tokio::spawn(worker.work(stop.clone()));
+    want(&local, phase_of("m", Phase::Running)).await;
+    until_did(&processes, "m", |did| did.contains(&began(&["eth0"], &[]))).await;
+
+    change(&|m| {
+        m.disks.push(Disk {
+            name: "data".into(),
+            volume: "m.data".into(),
+        });
+        m.begin = Some(begin_mounting("m", &["data"]));
+    });
+    let plugged = Did::Plugged("data".into());
+    let mounted = began(&["eth0"], &["data"]);
+    until_did(&processes, "m", |did| after(did, &plugged, &mounted)).await;
+
+    change(&|m| {
+        m.shape.nets.push(Net {
+            name: "eth1".into(),
+            address: "10.64.1.3".into(),
+        });
+    });
+    let plugged = Did::Plugged("eth1".into());
+    let set = began(&["eth0", "eth1"], &["data"]);
+    until_did(&processes, "m", |did| after(did, &plugged, &set)).await;
+    let held: HeldMachine = serde_json::from_slice::<BTreeMap<String, HeldMachine>>(
+        &std::fs::read(directory.path().join("held.json")).unwrap(),
+    )
+    .unwrap()["m"]
+        .clone();
+    assert_eq!(held.taps.len(), 2);
+    assert_eq!(
+        held.volumes,
+        vec![VolumeName::from("m.root"), "m.data".into()]
+    );
+
+    processes
+        .silent
+        .store(true, std::sync::atomic::Ordering::Release);
+    change(&|m| {
+        m.disks.retain(|disk| disk.name != BlockName::from("data"));
+        m.begin = Some(begin_mounting("m", &[]));
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    change(&|_| {});
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let unplugged = Did::Unplugged("data".into());
+    assert!(!did_of(&processes, "m").contains(&unplugged));
+    assert!(!here.lock().unwrap().dropped.contains(&"m.data".to_owned()));
+    processes
+        .silent
+        .store(false, std::sync::atomic::Ordering::Release);
+    let let_go = began(&["eth0", "eth1"], &[]);
+    until_did(&processes, "m", |did| did.contains(&let_go)).await;
+    change(&|_| {});
+    until_did(&processes, "m", |did| after(did, &let_go, &unplugged)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !here.lock().unwrap().dropped.contains(&"m.data".to_owned()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the volume of the block that left is dropped");
+
+    change(&|m| m.shape.nets.retain(|net| net.name != NetName::from("eth1")));
+    let unplugged = Did::Unplugged("eth1".into());
+    let unset = began(&["eth0"], &[]);
+    until_did(&processes, "m", |did| after(did, &unplugged, &unset)).await;
+    change(&|_| {});
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let held: BTreeMap<String, HeldMachine> =
+                serde_json::from_slice(&std::fs::read(directory.path().join("held.json")).unwrap())
+                    .unwrap();
+            if held["m"].taps.len() == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the tap of the net that left is taken away");
+
+    want(
+        &local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Paused,
+        },
+    )
+    .await;
+    want(&local, phase_of("m", Phase::Paused)).await;
+    change(&|m| {
+        m.shape.nets.push(Net {
+            name: "eth2".into(),
+            address: "10.64.2.3".into(),
+        });
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let plugged = Did::Plugged("eth2".into());
+    assert!(!did_of(&processes, "m").contains(&plugged));
+    want(
+        &local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+    want(&local, phase_of("m", Phase::Running)).await;
+    let set = began(&["eth0", "eth2"], &[]);
+    until_did(&processes, "m", |did| after(did, &plugged, &set)).await;
+
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let _ = serving.await;
 }

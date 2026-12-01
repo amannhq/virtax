@@ -93,6 +93,7 @@ struct Running {
     socket: PathBuf,
     orders: Orders,
     phase: Phase,
+    has: alter::Has,
     telling: Option<Telling>,
     begun: Arc<AtomicBool>,
 }
@@ -105,6 +106,7 @@ impl Running {
 
 struct Telling {
     told: virtax_init_proto::init::BeginRequest,
+    answered: Arc<AtomicBool>,
     task: tokio::task::AbortHandle,
 }
 
@@ -179,7 +181,7 @@ fn refused(what: &'static str) -> impl FnOnce(tonic::Status) -> anyhow::Error {
 
 enum Holding {
     Nothing,
-    Machine(MachineId, Phase),
+    Machine(MachineId, Phase, alter::Has),
 }
 
 async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
@@ -189,12 +191,14 @@ async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
         .map_err(refused("say what it holds"))?
         .into_inner();
     Ok(match answer.holding {
-        Some(vmm::holding_answer::Holding::Busy(busy)) => Holding::Machine(
-            busy.holding
-                .map(|held| MachineId::from(held.id))
-                .context("a busy vmm named no machine")?,
-            phase(busy.phase)?,
-        ),
+        Some(vmm::holding_answer::Holding::Busy(busy)) => {
+            let held = busy.holding.context("a busy vmm named no machine")?;
+            Holding::Machine(
+                MachineId::from(held.id.as_str()),
+                phase(busy.phase)?,
+                alter::Has::from(&held),
+            )
+        }
         Some(vmm::holding_answer::Holding::Spare(_)) | None => Holding::Nothing,
     })
 }
@@ -267,7 +271,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     tracing::info!(socket = %socket.display(), "found a spare vmm");
                     self.spares.push(socket);
                 }
-                Ok(Holding::Machine(id, phase)) => {
+                Ok(Holding::Machine(id, phase, has)) => {
                     tracing::info!(%id, %phase, socket = %socket.display(), "found a machine running");
                     self.sockets_insert(&id, &socket);
                     self.running.insert(
@@ -276,6 +280,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                             socket,
                             orders,
                             phase,
+                            has,
                             telling: None,
                             begun: Arc::new(AtomicBool::new(true)),
                         },
@@ -315,7 +320,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 continue;
             };
             match holding(&mut running.orders).await {
-                Ok(Holding::Machine(held, phase)) if held == id => running.phase = phase,
+                Ok(Holding::Machine(held, phase, has)) if held == id => {
+                    running.phase = phase;
+                    running.has = has;
+                }
                 Ok(_) => {
                     tracing::warn!(%id, "the vmm no longer holds the machine");
                     running.phase = Phase::Stopped;
@@ -452,6 +460,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             (Some(Phase::Paused), Phase::Running) => {
                 self.order(id, Steer::Resume).await?;
+                self.alter(id, wanted).await?;
                 self.tell(id, wanted);
                 if self.reached(id, wanted) {
                     self.report(id, Phase::Running);
@@ -459,6 +468,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             (Some(phase @ (Phase::Running | Phase::Paused)), _) => {
                 if phase == Phase::Running {
+                    self.alter(id, wanted).await?;
                     self.tell(id, wanted);
                 }
                 if wanted.phase != phase && (phase == Phase::Paused || self.reached(id, wanted)) {
@@ -472,9 +482,16 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     fn drop_idle_volumes(&self, state: &State) {
         let used: BTreeSet<&VolumeName> = self
             .running
-            .keys()
-            .filter_map(|id| state.machines.get(id))
-            .flat_map(|machine| machine.disks.iter().map(|disk| &disk.volume))
+            .iter()
+            .flat_map(|(id, running)| {
+                state
+                    .machines
+                    .get(id)
+                    .into_iter()
+                    .flat_map(|machine| &machine.disks)
+                    .chain(&running.has.blocks)
+                    .map(|disk| &disk.volume)
+            })
             .collect();
         let idle = self
             .parts
@@ -494,15 +511,16 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     }
 
     fn tell(&mut self, id: &MachineId, wanted: &Machine) {
-        let (Some(begin), Some(running)) = (&wanted.begin, self.running.get_mut(id)) else {
-            return;
-        };
-        let told = match crate::inside::told(begin, self.parts.nets.settings(&wanted.shape.nets)) {
-            Ok(told) => told,
-            Err(error) => {
+        let told = match self.told(id, wanted) {
+            Some(Ok(told)) => told,
+            Some(Err(error)) => {
                 tracing::error!(%id, "{error:#}");
                 return;
             }
+            None => return,
+        };
+        let Some(running) = self.running.get_mut(id) else {
+            return;
         };
         if running
             .telling
@@ -513,6 +531,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         }
         let telling = crate::inside::tell(id.0.clone(), running.socket.clone(), told.clone());
         let begun = Arc::clone(&running.begun);
+        let answered = Arc::new(AtomicBool::new(false));
+        let answering = Arc::clone(&answered);
         let report =
             (wanted.wanted == Phase::Running && wanted.phase != Phase::Running).then(|| {
                 (
@@ -526,13 +546,18 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             });
         let task = tokio::spawn(async move {
             telling.await;
+            answering.store(true, Ordering::Release);
             begun.store(true, Ordering::Release);
             if let Some((cluster, running)) = report {
                 cluster.register(running);
             }
         })
         .abort_handle();
-        running.telling = Some(Telling { told, task });
+        running.telling = Some(Telling {
+            told,
+            answered,
+            task,
+        });
     }
 
     async fn order(&mut self, id: &MachineId, order: Steer) -> anyhow::Result<()> {
@@ -776,23 +801,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             self.parts.memory.map(&made.name, &memory, region.at)?;
         }
         for net in &wanted.shape.nets {
-            let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
-            entry.taps.push(tap.clone());
-            match &self.parts.network {
-                Some(network) => {
-                    let address = net
-                        .address
-                        .parse()
-                        .with_context(|| format!("{} is not an address of a net", net.address))?;
-                    network
-                        .lock()
-                        .expect("the network is not poisoned")
-                        .tap(&tap.parse()?, address)?;
-                }
-                None => self.parts.processes.make_tap(&tap)?,
-            }
+            self.tap(id, net)?;
         }
-        let held = entry.clone();
+        let held = self.held.0.get(id).cloned().unwrap_or_default();
         self.keep_held();
         Ok(held)
     }
@@ -888,14 +899,21 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .await
                 .map_err(refused("start the machine"))?
                 .into_inner();
-            phase(busy.phase)
+            Ok::<_, anyhow::Error>((
+                phase(busy.phase)?,
+                busy.holding
+                    .as_ref()
+                    .map(alter::Has::from)
+                    .unwrap_or_default(),
+            ))
         }
         .await;
         match started {
-            Ok(phase) => Ok(Running {
+            Ok((phase, has)) => Ok(Running {
                 socket,
                 orders,
                 phase,
+                has,
                 telling: None,
                 begun: Arc::new(AtomicBool::new(false)),
             }),
@@ -1155,20 +1173,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             tracing::info!(%id, region = %region.name, ?outcome, "a region is given up");
         }
         for tap in &held.taps {
-            match &self.parts.network {
-                Some(network) => {
-                    let untapped = tap.parse().and_then(|tap| {
-                        network
-                            .lock()
-                            .expect("the network is not poisoned")
-                            .untap(&tap)
-                    });
-                    if let Err(error) = untapped {
-                        tracing::warn!(%tap, "the tap stays: {error:#}");
-                    }
-                }
-                None => self.parts.processes.remove_tap(tap),
-            }
+            self.untap(tap);
         }
         match leaving {
             Leaving::Stays => {
@@ -1572,6 +1577,8 @@ fn assets(boot: &Boot) -> Option<vmm::Assets> {
 
 #[cfg(test)]
 mod tests;
+
+mod alter;
 
 #[cfg(test)]
 mod started {
