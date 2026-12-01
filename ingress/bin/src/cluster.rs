@@ -356,6 +356,7 @@ mod tests {
                 }),
                 key: kek::seal(&kek, b"KEY PEM").unwrap(),
                 chain: "CHAIN PEM".to_owned(),
+                ..Default::default()
             }],
             gateways: vec![proto::KeptGateway {
                 gateway: Some(proto::Gateway {
