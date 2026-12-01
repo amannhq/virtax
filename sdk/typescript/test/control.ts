@@ -947,7 +947,8 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
       return proof === "Bearer session-token" ? { person, session: true } : { person, key: "key-of-program" };
     },
     "Access.CreateKey": (call) => {
-      if (call.metadata.get("authorization")[0]?.toString() !== "Bearer session-token") throw new Failed("forbidden", "only a person who is signed in can do this, not an API key", {});
+      const proof = call.metadata.get("authorization")[0]?.toString();
+      if (proof !== undefined && proof !== "Bearer session-token") throw new Failed("forbidden", "only a person who is signed in can do this, not an API key", {});
       const key = { id: newId(), of: "person-1", made: now(), expires: call.request["expires"], ...describedOf(call.request) };
       state.keys.set(key.id, key);
       return { key, secret: `vx_${newId()}` };

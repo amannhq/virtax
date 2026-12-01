@@ -30,6 +30,19 @@ test("try/smoke connects and lists machines, networks and disks", async () => {
   expect(code).toBe(0);
 });
 
+test("try/smoke --create-key makes the first key and goes on with it", async () => {
+  const child = Bun.spawn(["bun", "try/smoke", "--create-key"], {
+    cwd: `${import.meta.dir}/..`,
+    env: { ...process.env, VIRTAX_API: `127.0.0.1:${cluster.server.port}`, VIRTAX_API_KEY: "" },
+    stdout: "pipe",
+  });
+  const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+  expect(output).toMatch(/ok    access\.createKey: key_\S+\n        VIRTAX_API_KEY=vx_\S+\n/);
+  expect(output).toContain("ok    connect with the new key");
+  expect(output).toContain("ok    disk.list: ");
+  expect(code).toBe(0);
+});
+
 test("try/examples runs every example and says how each ended", async () => {
   const { code, output } = await run("try/examples", { VIRTAX_TRY_OPERATE: "worker-1", VIRTAX_TRY_TIMEOUT: "60" });
   expect(code).toBe(0);

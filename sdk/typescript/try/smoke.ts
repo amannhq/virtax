@@ -1,15 +1,31 @@
 import { api, describeFailure, reach, watchCalls } from "./reach.js";
 
-const target = api();
+let target = api();
+const createKey = process.argv.includes("--create-key");
 const calls = watchCalls();
 console.log(`smoke: ${target.host}:${target.port}, ${target.key === undefined ? "no API key" : "with an API key"}`);
 
 let failures = 0;
-const client = await reach(target).catch((error: unknown) => {
+let client = await reach(target).catch((error: unknown) => {
   console.log(`fail  connect: ${describeFailure(error)}`);
   process.exit(1);
 });
 console.log("ok    connect");
+
+if (createKey) {
+  try {
+    const { key, secret } = await client.access.createKey({ name: "try/smoke" });
+    console.log(`ok    access.createKey: ${key.id}`);
+    console.log(`        VIRTAX_API_KEY=${secret}`);
+    target = { ...target, key: secret };
+    await client.close();
+    client = await reach(target);
+    console.log("ok    connect with the new key");
+  } catch (error) {
+    failures += 1;
+    console.log(`fail  access.createKey: ${describeFailure(error)}`);
+  }
+}
 
 const steps: [string, () => Promise<unknown[]>][] = [
   ["machine.list", () => client.machine.list()],
