@@ -7,15 +7,15 @@ use tonic::{Code, Request, Response, Status, Streaming};
 use virtax_cluster::proto::{
     CaptureMachine, CapturedDisk, CreateMachine, HibernateMachine, IdleMachine, Member, Membership,
     MoveMachine, NewDevice, NewNet, PauseMachine, Placed, Placement, PlugDevice, RemoveMachine,
-    Removed, ResumeMachine, SetEgress, StartMachine, State, StopMachine, UnplugDevice,
+    Removed, ResumeMachine, SetEgress, SetNames, StartMachine, State, StopMachine, UnplugDevice,
     UpdateMachine, WakeMachine, Wanted, change::Change, learner, new_device,
 };
 use virtax_control_api::machine::machine_server::Machine as Service;
 use virtax_control_api::machine::{
     CaptureRequest, Chunk, ConsoleRequest, CreateRequest, EgressRequest, GetRequest,
-    HibernateRequest, IdleRequest, ListAnswer, ListRequest, MoveRequest, NotBuilt, PauseRequest,
-    PlugRequest, RemoveAnswer, RemoveRequest, ResizeRequest, ResumeRequest, StartRequest,
-    StopRequest, UnplugRequest, UpdateRequest, WakeRequest, console_request,
+    HibernateRequest, IdleRequest, ListAnswer, ListRequest, MoveRequest, NamesRequest, NotBuilt,
+    PauseRequest, PlugRequest, RemoveAnswer, RemoveRequest, ResizeRequest, ResumeRequest,
+    StartRequest, StopRequest, UnplugRequest, UpdateRequest, WakeRequest, console_request,
 };
 use virtax_machine::proto::{Device, NoRoom, NoSuchMachine, Point, device, start};
 
@@ -142,6 +142,7 @@ impl Api {
                             network: net.network,
                             address,
                             egress: net.egress,
+                            names: crate::limits::names(&net.names)?,
                         })
                     }
                     None => return Err(Status::invalid_argument("a device is a block or a net")),
@@ -421,6 +422,18 @@ impl Service for Api {
         self.propose(Change::UnplugDevice(UnplugDevice {
             machine: request.machine,
             name: request.name,
+        }))
+        .await
+        .map(Response::new)
+    }
+
+    async fn names(&self, request: Request<NamesRequest>) -> Result<Response<Placed>, Status> {
+        let request = request.into_inner();
+        let names = crate::limits::names(&request.names)?;
+        self.propose(Change::SetNames(SetNames {
+            machine: request.machine,
+            net: request.net,
+            names,
         }))
         .await
         .map(Response::new)

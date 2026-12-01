@@ -9,6 +9,7 @@ links = "virtax_images"
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

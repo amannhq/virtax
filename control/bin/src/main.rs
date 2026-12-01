@@ -80,6 +80,8 @@ enum Command {
     Keys,
     /// Revoke one of the operator's API keys
     Revoke { key: String },
+    /// Mark a frozen disk layer that nothing was ever written to as empty and whole
+    Empty { layer: String },
 }
 
 #[tokio::main]
@@ -94,6 +96,7 @@ async fn main() -> ExitCode {
         Some(Command::Key { name }) => operator::key(&config, name).await,
         Some(Command::Keys) => operator::keys(&config).await,
         Some(Command::Revoke { key }) => operator::revoke(&config, key).await,
+        Some(Command::Empty { layer }) => operator::empty(&config, layer).await,
         None => run(config).await,
     };
     match ran {

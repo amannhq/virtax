@@ -2,7 +2,7 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use prost::Message;
 use tokio_stream::StreamExt;
 use virtax_init_proto::init;
@@ -12,6 +12,8 @@ use virtax_vmm as vmm;
 use crate::state::Net;
 
 const BEGIN: &str = "/virtax.init.Init/Begin";
+const STOP: &str = "/virtax.init.Init/Stop";
+pub const GRACE: Duration = Duration::from_secs(10);
 const PATIENCE: Duration = Duration::from_secs(120);
 const AGAIN: Duration = Duration::from_secs(1);
 const LONGEST: Duration = Duration::from_secs(60);
@@ -127,21 +129,40 @@ pub fn told(begin: &[u8], nets: Vec<init::NetSettings>) -> anyhow::Result<init::
     Ok(told)
 }
 
-async fn once(socket: &PathBuf, begin: &[u8]) -> anyhow::Result<init::BeginAnswer> {
+async fn called(socket: &PathBuf, method: &str, request: Vec<u8>) -> anyhow::Result<Vec<u8>> {
     let mut orders = vmm::vmm_client::VmmClient::new(virtax_program::unix_channel(socket));
     let said = tokio_stream::iter([vmm::CallRequest {
-        method: BEGIN.to_owned(),
-        said: Some(vmm::Characters {
-            bytes: begin.to_vec(),
-        }),
+        method: method.to_owned(),
+        said: Some(vmm::Characters { bytes: request }),
     }]);
     let mut answer = orders.call(said).await?.into_inner();
     let mut bytes = Vec::new();
     while let Some(chunk) = answer.next().await {
         bytes.extend(chunk?.bytes);
     }
+    Ok(bytes)
+}
+
+async fn once(socket: &PathBuf, begin: &[u8]) -> anyhow::Result<init::BeginAnswer> {
+    let bytes = called(socket, BEGIN, begin.to_vec()).await?;
     init::BeginAnswer::decode(bytes.as_slice())
         .context("init answered something that is no BeginAnswer")
+}
+
+pub async fn stop(socket: &PathBuf, grace: Duration) -> anyhow::Result<()> {
+    let request = init::StopRequest {
+        grace: grace.as_secs_f64(),
+    }
+    .encode_to_vec();
+    let answered = tokio::time::timeout(grace + AGAIN * 5, called(socket, STOP, request))
+        .await
+        .context("init did not say it stopped in time")??;
+    let answer = init::StopAnswer::decode(answered.as_slice())
+        .context("init answered something that is no StopAnswer")?;
+    match answer.stopped {
+        true => Ok(()),
+        false => Err(anyhow!("init says the machine did not stop")),
+    }
 }
 
 pub async fn tell(machine: String, socket: PathBuf, told: init::BeginRequest) {

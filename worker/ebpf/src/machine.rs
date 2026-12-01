@@ -69,10 +69,8 @@ fn route(
         return Decision::Drop(Reason::Spoofed);
     }
     maps::seen(source);
-    if let Some(ingress) = packet
-        .flow(End::Source)
-        .and_then(|flow| maps::through(&flow))
-    {
+    let flow = packet.flow(End::Source);
+    if let Some(ingress) = flow.as_ref().and_then(maps::through) {
         return Decision::Wrap {
             remote: ingress,
             wrapped: wrapped::PUBLIC,
@@ -95,15 +93,18 @@ fn route(
             wrapped: wrapped::NORMAL,
         };
     }
-    let ports = packet.ports();
-    let leaving = Leaving {
-        destination,
-        protocol: packet.ip.protocol,
-        port: ports.map(|ports| u16::from_be_bytes(ports.destination)),
-    };
-    if egress::allows(maps::egress(source), &leaving) {
-        deliver::to_the_host(frame, config)
-    } else {
-        Decision::Drop(Reason::Egress)
+    let leaving = Leaving::of(packet);
+    if !egress::allows(maps::egress(source), &leaving) {
+        return Decision::Drop(Reason::Egress);
     }
+    if let Some(flow) = &flow {
+        if let Some(worker) = maps::left_behind(flow, packet.tcp_flags()) {
+            return Decision::Wrap {
+                remote: worker,
+                wrapped: wrapped::LEFT,
+            };
+        }
+        maps::opened(flow);
+    }
+    deliver::to_the_host(frame, config)
 }

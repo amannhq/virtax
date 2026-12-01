@@ -132,6 +132,13 @@ message NewNet {
   string network = 2;
   string address = 3;
   virtax.machine.Egress egress = 4;
+  repeated string names = 5;
+}
+
+message SetNames {
+  string machine = 1;
+  string net = 2;
+  repeated string names = 3;
 }
 
 message NewDevice {

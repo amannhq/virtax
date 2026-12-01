@@ -514,3 +514,22 @@ mod made {
         assert!(said.starts_with("3.20."), "{said}");
     }
 }
+
+#[test]
+#[ignore = "fetches alpine from Docker Hub"]
+fn alpine_unpacks_into_a_directory_with_its_files_and_what_it_says_to_run() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let into = directory.path().join("files");
+    let image = ImageName::new("docker.io/library/alpine:3.20");
+    let digest = resolve(&image, None).expect("alpine resolves");
+    let unpacked = unpack(&image, &digest, None, &into).expect("alpine unpacks");
+    assert_eq!(unpacked.says.args, ["/bin/sh"]);
+    assert!(unpacked.entries > 100, "{}", unpacked.entries);
+    let release = std::fs::read_to_string(into.join("etc/alpine-release")).expect("the release");
+    assert!(release.starts_with("3.20"), "{release}");
+    assert_eq!(
+        std::fs::read_link(into.join("bin/sh")).expect("a symlink"),
+        Path::new("/bin/busybox")
+    );
+    assert!(!into.join("dev/null").exists());
+}

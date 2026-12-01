@@ -12,6 +12,7 @@ members = [
     "guest/kernel",
     "ingress/bin",
     "machine",
+    "plugins/try",
     "program",
     "worker/bin",
     "worker/images",
@@ -98,6 +99,7 @@ serde_json = "1"
 sha2 = "0.11"
 ssh-key = { version = "0.6", features = ["ed25519", "getrandom", "std"] }
 signal-hook = "0.3"
+tar = "0.4"
 tempfile = "3"
 terminal_size = "0.4"
 thiserror = "2"

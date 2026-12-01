@@ -40,8 +40,6 @@ export async function website(client: Client, machine: Machine, hostname: string
 
   const ready = await client.host.ready(host);
   console.log(ready.hostname, ready.certificate);
-
-  await client.machine.setIdle(machine, { hibernateAfter: 15 * 60, wakeOnConnection: true });
 }
 
 export async function certificates(client: Client): Promise<Certificate[]> {

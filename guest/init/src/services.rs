@@ -405,13 +405,19 @@ impl Keeper {
     }
 
     fn start(&self) -> io::Result<i32> {
+        if !named_well(&self.name) {
+            return Err(io::Error::other(format!(
+                "{:?} cannot be a guest service's name",
+                self.name
+            )));
+        }
         let manifest = self.places.read(&self.name)?;
         let directory = self.places.directory(&self.name);
         let first = manifest
             .command
             .first()
             .ok_or_else(|| io::Error::other("the guest service names no command"))?;
-        let program = directory.join(first);
+        let program = within(&directory, first)?;
         let socket = self.places.socket(&self.name);
         std::fs::create_dir_all(&self.places.sockets)?;
         match std::fs::remove_file(&socket) {
@@ -555,8 +561,69 @@ impl Decoder for Raw {
     }
 }
 
+fn named_well(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn within(directory: &Path, program: &str) -> io::Result<PathBuf> {
+    let mut path = directory.to_path_buf();
+    let mut named = false;
+    for part in Path::new(program).components() {
+        match part {
+            std::path::Component::Normal(part) => {
+                path.push(part);
+                named = true;
+            }
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => {
+                return Err(io::Error::other(format!(
+                    "a guest service's command {program:?} leaves its directory"
+                )));
+            }
+        }
+    }
+    if !named {
+        return Err(io::Error::other(format!(
+            "a guest service's command {program:?} names no program"
+        )));
+    }
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_command_is_taken_inside_the_services_own_directory() {
+        let directory = Path::new("/virtax/services/db");
+        assert_eq!(
+            within(directory, "bin/db").unwrap(),
+            directory.join("bin/db")
+        );
+        assert_eq!(
+            within(directory, "/bin/db").unwrap(),
+            directory.join("bin/db")
+        );
+        assert_eq!(within(directory, "./db").unwrap(), directory.join("db"));
+        for leaving in ["../db", "bin/../../db", "/../etc/passwd", "", "/"] {
+            assert!(within(directory, leaving).is_err(), "{leaving:?}");
+        }
+    }
+
+    #[test]
+    fn a_service_name_is_one_plain_part() {
+        for good in ["db", "web-1", "a_b", "v1.2"] {
+            assert!(named_well(good), "{good}");
+        }
+        for bad in ["", ".", "..", "a/b", "../x", "a b"] {
+            assert!(!named_well(bad), "{bad:?}");
+        }
+    }
     use prost::Message;
     use tonic::Request;
     use virtax_init_proto::init::guest_server::{Guest, GuestServer};
@@ -635,7 +702,7 @@ mod tests {
     fn give(files: &Path, name: &str, hooks: &[&str]) {
         let manifest = serde_json::json!({
             "command": [
-                std::env::current_exe().unwrap(),
+                "bin/fake",
                 "--exact",
                 "services::tests::a_fake_guest_service",
                 "--ignored",
@@ -643,7 +710,11 @@ mod tests {
             ],
             "hooks": hooks,
         });
-        std::fs::create_dir_all(files.join(name)).unwrap();
+        std::fs::create_dir_all(files.join(name).join("bin")).unwrap();
+        let program = files.join(name).join("bin/fake");
+        if !program.exists() {
+            std::os::unix::fs::symlink(std::env::current_exe().unwrap(), program).unwrap();
+        }
         std::fs::write(files.join(format!("{name}.json")), manifest.to_string()).unwrap();
     }
 

@@ -1,5 +1,5 @@
 import type { MachineId, Phase } from "./machine";
-import type { Described, Idle, Inside, Made, Shape } from "./model";
+import type { Described, Inside, Made, Shape } from "./model";
 
 export type NodeName = string;
 export type NodeAddress = string;
@@ -31,7 +31,6 @@ export type Placed = {
   shape: Shape;
   inside?: Inside;
   ended?: { code: number } | { signal: string };
-  idle?: Idle;
   on?: NodeName;
   phase: Phase;
   wanted: Phase;
