@@ -488,6 +488,7 @@ impl Cluster for Real {
                 cpus: usage.cpus,
                 memory_total: usage.memory_total,
                 memory_in_use: usage.memory_in_use,
+                overcommit: None,
             }),
             build: virtax_cluster::BUILD.to_owned(),
         };

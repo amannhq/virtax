@@ -311,6 +311,7 @@ pub(crate) fn capacity_told(
         cpus: usage.cpus,
         memory_total: usage.memory_total,
         memory_in_use: in_use,
+        overcommit: None,
     })
 }
 

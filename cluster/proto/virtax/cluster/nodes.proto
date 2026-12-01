@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package virtax.cluster;
 
+import "virtax/cluster/changes.proto";
 import "virtax/cluster/cluster.proto";
 import "virtax/cluster/ingress.proto";
 import "virtax/cluster/access.proto";
@@ -31,6 +32,7 @@ message Usage {
   uint32 cpus = 4;
   uint64 memory_total = 5;
   optional uint64 memory_in_use = 6;
+  Overcommit overcommit = 7;
 }
 
 message UsageRequest {
