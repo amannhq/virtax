@@ -2,7 +2,7 @@ import { failed, type Failure } from "@/kit/failure";
 import { Button } from "@/ui/button";
 import { Callout } from "@/ui/callout";
 import { Problem } from "@/ui/problem";
-import { Skeleton } from "@/ui/skeleton";
+import { Logo } from "@/ui/logo";
 import { useEffect, useRef, useState } from "react";
 import { api, asked } from "../console";
 import { address, go, parse } from "../places";
@@ -58,50 +58,37 @@ export function SignIn() {
     window.location.assign(answer.at);
   }
 
-  const known = provider !== undefined && !failed(provider);
-
   return (
-    <div className="flex min-h-full items-center justify-center bg-canvas px-l">
-      <div className="flex w-full max-w-[400px] flex-col gap-xl">
-        <div className="font-mono text-large font-strong text-text">virtax</div>
-        <div className="flex flex-col gap-m rounded-xl border border-line bg-surface p-xl shadow-raised">
-          {face.face === "start" || face.face === "leaving" ? (
-            <>
-              <h1 className="text-title font-strong">Sign in</h1>
-              <p className="text-muted">
-                {known
-                  ? `Use your organisation's account, at ${(provider as { issuer: string }).issuer}. You will be sent there to sign in, then brought back.`
-                  : "Use your organisation's account. You will be sent to its sign-in page, then brought back."}
-              </p>
-              <div>
-                <Button emphasis="primary" does={begin} busy={face.face === "leaving" || provider === undefined}>
-                  Sign in
-                </Button>
-              </div>
-            </>
-          ) : face.face === "back" ? (
-            <>
-              <h1 className="text-title font-strong">Signing you in</h1>
-              <Skeleton shape="line" />
-            </>
-          ) : face.face === "no-provider" ? (
+    <main className="flex min-h-full items-center justify-center bg-canvas px-l">
+      <div className="flex w-full max-w-[400px] flex-col items-center gap-xl text-center">
+        <Logo form="alone" />
+        {face.face === "start" || face.face === "leaving" ? (
+          <Button emphasis="primary" does={begin} busy={face.face === "leaving" || provider === undefined}>
+            Sign in
+          </Button>
+        ) : face.face === "back" ? (
+          <Button emphasis="primary" does={() => undefined} busy>
+            Signing you in
+          </Button>
+        ) : face.face === "no-provider" ? (
+          <div className="w-full text-left">
             <Callout tone="warning" title="Nobody can sign in yet">
               <p>No sign-in provider is configured, so nobody can sign in. Whoever runs the cluster adds one to its configuration.</p>
             </Callout>
-          ) : (
-            <>
-              <h1 className="text-title font-strong">Sign-in failed</h1>
-              <p className="text-muted">The sign-in could not be completed. It may have timed out, or the provider did not confirm who you are.</p>
+          </div>
+        ) : (
+          <div className="flex w-full flex-col items-center gap-m">
+            <h1 className="text-title font-strong">Sign-in failed</h1>
+            <p className="text-muted">The sign-in could not be completed. It may have timed out, or the provider did not confirm who you are.</p>
+            <div className="w-full text-left">
               <Problem of={face.failure} />
-              <div>
-                <Button emphasis="primary" does={begin}>
-                  Sign in again
-                </Button>
-              </div>
-            </>
-          )}
-        </div>
+            </div>
+            <Button emphasis="primary" does={begin}>
+              Sign in again
+            </Button>
+          </div>
+        )}
       </div>
-    </div>
+    </main>
   );
 }
