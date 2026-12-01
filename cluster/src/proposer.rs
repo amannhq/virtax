@@ -128,6 +128,67 @@ pub struct Nodes {
     proposer: Arc<Proposer>,
     usage: Usages,
     seen: Seen,
+    ranges: Vec<crate::configuration::RangeConfig>,
+    repository: Arc<crate::Repository>,
+}
+
+fn parse_v4(text: &str) -> Option<(u32, u32)> {
+    let (address, prefix) = text.split_once('/').unwrap_or((text, "32"));
+    let address: std::net::Ipv4Addr = address.parse().ok()?;
+    let prefix: u32 = prefix.parse().ok().filter(|prefix| *prefix <= 32)?;
+    Some((u32::from(address), prefix))
+}
+
+fn within(address: u32, block: &str) -> bool {
+    parse_v4(block).is_some_and(|(base, prefix)| {
+        let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+        address & mask == base & mask
+    })
+}
+
+impl Nodes {
+    fn held(&self, addresses: &[String]) -> Vec<crate::proto::RangeHeld> {
+        let mut held: Vec<crate::proto::RangeHeld> = addresses
+            .iter()
+            .filter_map(|text| {
+                let (address, _) = parse_v4(text)?;
+                let range = self.ranges.iter().find(|range| {
+                    range
+                        .blocks
+                        .iter()
+                        .any(|block| within(address, block.as_str()))
+                })?;
+                Some(crate::proto::RangeHeld {
+                    range: range.name.to_string(),
+                    address: std::net::Ipv4Addr::from(address).to_string(),
+                })
+            })
+            .collect();
+        held.sort_by(|a, b| (&a.range, &a.address).cmp(&(&b.range, &b.address)));
+        held
+    }
+
+    fn holds(&self, node: &str) -> Vec<crate::proto::RangeHeld> {
+        let mut held: Vec<crate::proto::RangeHeld> = self
+            .repository
+            .agreed()
+            .1
+            .ranges
+            .iter()
+            .flat_map(|range| {
+                range
+                    .held
+                    .iter()
+                    .filter(|held| held.by == node)
+                    .map(|held| crate::proto::RangeHeld {
+                        range: range.name.clone(),
+                        address: held.address.clone(),
+                    })
+            })
+            .collect();
+        held.sort_by(|a, b| (&a.range, &a.address).cmp(&(&b.range, &b.address)));
+        held
+    }
 }
 
 impl Nodes {
@@ -187,15 +248,43 @@ impl nodes_server::Nodes for Nodes {
     }
 
     async fn here(&self, request: Request<HereRequest>) -> Result<Response<HereAnswer>, Status> {
-        self.saw(&request.into_inner().from);
+        let request = request.into_inner();
+        self.saw(&request.from);
+        let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
+        let addresses = request
+            .config
+            .map(|config| config.addresses)
+            .unwrap_or_default();
+        let held = self.held(&addresses);
+        if leading && held != self.holds(&request.from) {
+            let change = Change {
+                change: Some(crate::proto::change::Change::HoldAddresses(
+                    crate::proto::HoldAddresses {
+                        node: request.from.clone(),
+                        held,
+                    },
+                )),
+            };
+            if let Err(error) = self.proposer.propose(change).await {
+                tracing::warn!(%error, node = request.from, "what the node holds is not recorded");
+            }
+        }
         Ok(Response::new(HereAnswer {}))
     }
 }
 
-pub(crate) fn nodes(proposer: Arc<Proposer>, usage: Usages, seen: Seen) -> Nodes {
+pub(crate) fn nodes(
+    proposer: Arc<Proposer>,
+    usage: Usages,
+    seen: Seen,
+    ranges: Vec<crate::configuration::RangeConfig>,
+    repository: Arc<crate::Repository>,
+) -> Nodes {
     Nodes {
         proposer,
         usage,
         seen,
+        ranges,
+        repository,
     }
 }

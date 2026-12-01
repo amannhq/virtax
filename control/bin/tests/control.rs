@@ -7,16 +7,17 @@ use tonic::Code;
 use tonic::transport::Channel;
 use virtax_cluster::proto::nodes_client::NodesClient;
 use virtax_cluster::proto::{
-    Change, Health, Learner, ProposeRequest, ReadyDisk, Reported, Transition, UsageRequest, Worker,
-    change, learner, reported,
+    Change, Health, HereRequest, IngressConfig, Learner, ProposeRequest, ReadyDisk, Reported,
+    Transition, UsageRequest, Worker, change, learner, reported,
 };
 use virtax_cluster::{configuration::NodeKey, ports, proof::NodeProof};
 use virtax_control_api::cluster::cluster_client::ClusterClient;
 use virtax_control_api::disk::disk_client::DiskClient;
 use virtax_control_api::machine::machine_client::MachineClient;
 use virtax_control_api::network::network_client::NetworkClient;
+use virtax_control_api::range::range_client::RangeClient;
 use virtax_control_api::secret::secret_client::SecretClient;
-use virtax_control_api::{PORT, cluster, disk, machine, network, secret};
+use virtax_control_api::{PORT, cluster, disk, machine, network, range, secret};
 use virtax_machine::proto::{
     BlockDevice, Described, Device, DiskInUse, FromOci, Inside, Matching, NetDevice, Phase, Run,
     SecretRef, Size, Start, device, start,
@@ -47,6 +48,7 @@ fn configure(directory: &Path, address: Ipv4Addr) -> std::path::PathBuf {
             kek = "kek"
             node_key = "node-key"
             dead_after = 2
+            ranges = [{{ name = "ports", use = "ports", blocks = ["10.99.0.0/30"] }}]
 
             [own]
             name = "ctl-0"
@@ -202,6 +204,31 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
     .await
     .unwrap();
     node(Health::Alive).await;
+
+    up.here(HereRequest {
+        from: "ingress-0".to_owned(),
+        config: Some(IngressConfig {
+            addresses: vec!["10.99.0.1/32".to_owned(), "192.0.2.1/32".to_owned()],
+            dns: None,
+        }),
+    })
+    .await
+    .unwrap();
+    let range = RangeClient::new(api.clone())
+        .get(range::GetRequest {
+            range: "ports".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        range
+            .held
+            .iter()
+            .map(|held| (held.address.as_str(), held.by.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("10.99.0.1", "ingress-0")]
+    );
 
     let mut secrets = SecretClient::new(api.clone());
     let store = secrets

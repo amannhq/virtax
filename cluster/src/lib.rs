@@ -231,6 +231,8 @@ impl Cluster {
                 Arc::clone(&self.proposer),
                 Arc::clone(&self.usage),
                 Arc::clone(&self.seen),
+                self.common.ranges.clone(),
+                Arc::clone(&self.repository),
             ),
             self.proof.check(),
         )

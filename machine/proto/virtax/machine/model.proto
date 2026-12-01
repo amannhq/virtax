@@ -278,6 +278,11 @@ message DiskHeld {
   string point = 2;
 }
 
+message NeverReady {
+  string disk = 1;
+  string why = 2;
+}
+
 message NotReady {
   oneof what {
     string disk = 1;

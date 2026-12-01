@@ -151,6 +151,7 @@ failures! {
     model::DiskFrozen => "virtax.machine.DiskFrozen", Conflict, "a frozen disk can be copied, and no machine can have it as a block";
     model::DiskHeld => "virtax.machine.DiskHeld", Conflict, "a point still has the disk";
     model::NotReady => "virtax.machine.NotReady", Conflict, "it is still being made";
+    model::NeverReady => "virtax.machine.NeverReady", Conflict, "the disk could not be made, and never becomes ready";
     model::NameTwice => "virtax.machine.NameTwice", Invalid, "two devices of a machine have the same name";
     model::NothingToRun => "virtax.machine.NothingToRun", Invalid, "no command was given, and the boot disk was not made from an image that says what to run";
     model::NotSmaller => "virtax.machine.NotSmaller", Invalid, "a disk can be made larger, never smaller";
@@ -359,6 +360,7 @@ pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
 
 fn applied(state: &mut proto::State, change: Change) -> Applied {
     match change {
+        Change::HoldAddresses(hold) => hold_addresses(state, hold),
         Change::Reported(reported) => self::reported(state, reported),
         Change::Join(change) => join(state, change),
         Change::Drain(change) => membership(state, &change.node, proto::Membership::Draining),
@@ -969,11 +971,49 @@ fn frozen_layers(state: &mut proto::State, disk: &str, live: &str) -> Vec<proto:
     chain
 }
 
+fn hold_addresses(state: &mut proto::State, hold: proto::HoldAddresses) -> Applied {
+    given(&hold.node, "the node that holds the addresses")?;
+    for range in &mut state.ranges {
+        range.held.retain(|held| held.by != hold.node);
+    }
+    for held in hold.held {
+        let entry = proto::range::Held {
+            address: held.address,
+            by: hold.node.clone(),
+        };
+        match state
+            .ranges
+            .iter_mut()
+            .find(|range| range.name == held.range)
+        {
+            Some(range) => range.held.push(entry),
+            None => state.ranges.push(proto::Range {
+                name: held.range,
+                held: vec![entry],
+                ..Default::default()
+            }),
+        }
+    }
+    noted()
+}
+
+fn never_ready(disk: &model::Disk) -> Result<(), Refusal> {
+    match &disk.failed {
+        Some(why) => Err(model::NeverReady {
+            disk: disk.id.clone(),
+            why: why.clone(),
+        }
+        .into()),
+        None => Ok(()),
+    }
+}
+
 fn copy_disk(state: &mut proto::State, change: proto::CopyDisk) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     let at = disk_at(state, &change.disk)?;
     let source = state.disks[at].clone();
+    never_ready(&source)?;
     if !source.ready {
         return Err(model::NotReady {
             what: Some(model::not_ready::What::Disk(source.id)),
@@ -1056,6 +1096,7 @@ fn usable_disk(
     claimed: &mut HashSet<String>,
 ) -> Result<(), Refusal> {
     let disk = &state.disks[disk_at(state, id)?];
+    never_ready(disk)?;
     if !disk.ready {
         return Err(model::NotReady {
             what: Some(model::not_ready::What::Disk(String::from(id))),
