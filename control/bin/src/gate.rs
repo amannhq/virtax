@@ -41,14 +41,9 @@ fn later(time: Option<&prost_types::Timestamp>, now: SystemTime) -> bool {
     time.is_none_or(|time| SystemTime::try_from(*time).is_ok_and(|time| time > now))
 }
 
-pub fn caller(state: &State, proof: Option<&str>, open: bool) -> Option<Caller> {
+pub fn caller(state: &State, proof: Option<&str>) -> Option<Caller> {
     let now = SystemTime::now();
-    let Some(proof) = proof else {
-        return (open && state.keys.is_empty()).then(|| Caller {
-            person: OPERATOR.to_owned(),
-            with: With::Session(Vec::new()),
-        });
-    };
+    let proof = proof?;
     let hashed = hash(proof);
     if let Some(session) = state
         .sessions
@@ -96,12 +91,11 @@ pub fn of<T>(request: &tonic::Request<T>) -> Result<Caller, tonic::Status> {
 #[derive(Clone)]
 pub struct Gate {
     api: Api,
-    open: bool,
 }
 
 impl Gate {
-    pub fn new(api: Api, open: bool) -> Self {
-        Self { api, open }
+    pub fn new(api: Api) -> Self {
+        Self { api }
     }
 }
 
@@ -154,7 +148,7 @@ where
             .and_then(|value| value.strip_prefix("Bearer "))
             .filter(|proof| !proof.is_empty())
             .map(str::to_owned);
-        let found = caller(&self.gate.api.state(), proof.as_deref(), self.gate.open);
+        let found = caller(&self.gate.api.state(), proof.as_deref());
         match found {
             Some(caller) => {
                 request.extensions_mut().insert(caller);

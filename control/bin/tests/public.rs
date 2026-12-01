@@ -1,3 +1,5 @@
+mod common;
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -75,8 +77,8 @@ fn configure(directory: &Path, address: Ipv4Addr) -> PathBuf {
     config
 }
 
-async fn led(api: &Channel) {
-    let mut cluster = ClusterClient::new(api.clone());
+async fn led(api: &Channel, proof: &virtax_control_api::proof::Proof) {
+    let mut cluster = ClusterClient::with_interceptor(api.clone(), proof.clone());
     tokio::time::timeout(PATIENCE, async {
         loop {
             if let Ok(nodes) = cluster.nodes(cluster::NodesRequest {}).await
@@ -99,13 +101,18 @@ fn named(name: &str) -> Option<Described> {
     })
 }
 
-async fn machine(api: &Channel, running: &mut Running, address: Ipv4Addr) -> String {
+async fn machine(
+    api: &Channel,
+    proof: &virtax_control_api::proof::Proof,
+    running: &mut Running,
+    address: Ipv4Addr,
+) -> String {
     let key: NodeKey = toml::Value::String("node-key".to_owned())
         .try_into()
         .expect("the machine is made");
     let nodes_at = tcp(running, SocketAddr::new(address.into(), ports::NODES)).await;
     let mut up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
-    ClusterClient::new(api.clone())
+    ClusterClient::with_interceptor(api.clone(), proof.clone())
         .join(cluster::JoinRequest {
             node: Some(Learner {
                 kind: Some(learner::Kind::Worker(Worker {
@@ -116,14 +123,14 @@ async fn machine(api: &Channel, running: &mut Running, address: Ipv4Addr) -> Str
         })
         .await
         .expect("the machine is made");
-    let network = NetworkClient::new(api.clone())
+    let network = NetworkClient::with_interceptor(api.clone(), proof.clone())
         .create(network::CreateRequest {
             described: named("front"),
         })
         .await
         .expect("the machine is made")
         .into_inner();
-    let mut disks = DiskClient::new(api.clone());
+    let mut disks = DiskClient::with_interceptor(api.clone(), proof.clone());
     let made = disks
         .create(disk::CreateRequest {
             size: 1 << 30,
@@ -152,7 +159,7 @@ async fn machine(api: &Channel, running: &mut Running, address: Ipv4Addr) -> Str
         })
         .await
         .expect("the machine is made");
-    MachineClient::new(api.clone())
+    MachineClient::with_interceptor(api.clone(), proof.clone())
         .create(machine::CreateRequest {
             start: Some(Start {
                 from: Some(start::From::Oci(Box::new(FromOci {
@@ -202,13 +209,14 @@ async fn ports_gateways_zones_and_hosts_are_kept_by_the_cluster_and_refused_as_t
     let config = configure(directory.path(), address);
     let mut running = Running::start(
         env!("CARGO_BIN_EXE_virtax-control"),
-        &["--config", config.to_str().unwrap(), "--open"],
+        &["--config", config.to_str().unwrap()],
     );
     let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
-    led(&api).await;
-    let app = machine(&api, &mut running, address).await;
+    let proof = common::operator(&config).await;
+    led(&api, &proof).await;
+    let app = machine(&api, &proof, &mut running, address).await;
 
-    let mut ranges = RangeClient::new(api.clone());
+    let mut ranges = RangeClient::with_interceptor(api.clone(), proof.clone());
     let listed = ranges
         .list(range::ListRequest {})
         .await
@@ -223,7 +231,7 @@ async fn ports_gateways_zones_and_hosts_are_kept_by_the_cluster_and_refused_as_t
         .unwrap_err();
     assert_eq!(missing.code(), Code::NotFound);
 
-    let mut ports = PortClient::new(api.clone());
+    let mut ports = PortClient::with_interceptor(api.clone(), proof.clone());
     let asking = || port::AllocateRequest {
         range: "edge".to_owned(),
         protocol: Protocol::Tcp as i32,
@@ -269,7 +277,7 @@ async fn ports_gateways_zones_and_hosts_are_kept_by_the_cluster_and_refused_as_t
         .into_inner();
     assert_eq!(listed.ports, vec![allocated.clone()]);
 
-    let mut gateways = GatewayClient::new(api.clone());
+    let mut gateways = GatewayClient::with_interceptor(api.clone(), proof.clone());
     let not_a_key = gateways
         .create(gateway::CreateRequest {
             range: "edge".to_owned(),
@@ -336,7 +344,7 @@ async fn ports_gateways_zones_and_hosts_are_kept_by_the_cluster_and_refused_as_t
     assert_eq!(kept.keys, vec![key.clone()]);
     assert_eq!(kept.host_key, Some(host_key));
 
-    let mut zones = ZoneClient::new(api.clone());
+    let mut zones = ZoneClient::with_interceptor(api.clone(), proof.clone());
     let example = zones
         .create(zone::CreateRequest {
             domain: "example.com".to_owned(),
@@ -378,7 +386,7 @@ async fn ports_gateways_zones_and_hosts_are_kept_by_the_cluster_and_refused_as_t
         .unwrap_err();
     assert_eq!(elsewhere.code(), Code::InvalidArgument);
 
-    let mut hosts = HostClient::new(api.clone());
+    let mut hosts = HostClient::with_interceptor(api.clone(), proof.clone());
     let creating = || host::CreateRequest {
         hostname: "app.example.com".to_owned(),
         mode: None,
@@ -429,14 +437,14 @@ async fn ports_gateways_zones_and_hosts_are_kept_by_the_cluster_and_refused_as_t
         .await
         .unwrap();
 
-    let issuers = IssuerClient::new(api.clone())
+    let issuers = IssuerClient::with_interceptor(api.clone(), proof.clone())
         .list(issuer::ListRequest {})
         .await
         .unwrap()
         .into_inner();
     assert_eq!(issuers.default.as_deref(), Some("own"));
     assert_eq!(issuers.issuers.len(), 1);
-    let agents = GuestServiceClient::new(api.clone())
+    let agents = GuestServiceClient::with_interceptor(api.clone(), proof.clone())
         .list(guest_service::ListRequest {})
         .await
         .unwrap()

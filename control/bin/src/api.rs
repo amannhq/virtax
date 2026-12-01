@@ -12,16 +12,14 @@ use crate::failure;
 #[derive(Clone)]
 pub struct Api {
     pub cluster: Arc<Cluster>,
-    pub open: bool,
     pub pairings: crate::access::Pairings,
     pub signing: crate::signing::Signing,
 }
 
 impl Api {
-    pub fn new(cluster: Arc<Cluster>, open: bool) -> Self {
+    pub fn new(cluster: Arc<Cluster>) -> Self {
         Self {
             cluster,
-            open,
             pairings: crate::access::Pairings::default(),
             signing: crate::signing::Signing::default(),
         }

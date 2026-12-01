@@ -52,7 +52,7 @@ at = "\$address"
 listen = "\$address"
 keep = "$work/ctl-\$n"
 CONFIG
-    VIRTAX_LOG=\${VIRTAX_LOG:-info} setsid nohup ./virtax-control --config ctl-\$n.toml --open >ctl-\$n.log 2>&1 </dev/null &
+    VIRTAX_LOG=\${VIRTAX_LOG:-info} setsid nohup ./virtax-control --config ctl-\$n.toml >ctl-\$n.log 2>&1 </dev/null &
     echo \$! >ctl-\$n.pid
 done
 for n in \$(seq 0 \$((count - 1))); do
@@ -64,5 +64,5 @@ for n in \$(seq 0 \$((count - 1))); do
     ss -ltn | grep -q "\$address:7400 " || { echo "ctl-\$n did not start; see $work/ctl-\$n.log" >&2; exit 1; }
     echo "ctl-\$n answers at \$address:7400"
 done
-echo "the node key is in $host:$work/node-key"
+echo "the node key is in $host:$work/node-key; on $host, ./virtax-control --config ctl-0.toml key --name NAME in $work makes an API key"
 REMOTE

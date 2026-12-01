@@ -200,12 +200,7 @@ impl Service for Api {
 
     async fn pair(&self, request: Request<PairRequest>) -> Result<Response<PairAnswer>, Status> {
         let provider = self.cluster.common().sign_in.clone();
-        let open = self.open;
-        let console = match (provider, open) {
-            (Some(provider), _) => provider.console,
-            (None, true) => String::new(),
-            (None, false) => return Err(no_provider()),
-        };
+        let console = provider.ok_or_else(no_provider)?.console;
         let pairing = new_id(Kind::Pairing);
         let code = random_hex(4).to_uppercase();
         let at = format!("{}/approve?code={code}", console.trim_end_matches('/'));

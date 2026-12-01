@@ -1,3 +1,5 @@
+mod common;
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
@@ -29,11 +31,7 @@ const PATIENCE: Duration = Duration::from_secs(20);
 fn start(config: &Path) -> Running {
     Running::start(
         env!("CARGO_BIN_EXE_virtax-control"),
-        &[
-            "--config",
-            config.to_str().expect("the path is UTF-8"),
-            "--open",
-        ],
+        &["--config", config.to_str().expect("the path is UTF-8")],
     )
 }
 
@@ -63,8 +61,8 @@ fn configure(directory: &Path, address: Ipv4Addr) -> std::path::PathBuf {
     config
 }
 
-async fn led(api: &Channel) {
-    let mut cluster = ClusterClient::new(api.clone());
+async fn led(api: &Channel, proof: &virtax_control_api::proof::Proof) {
+    let mut cluster = ClusterClient::with_interceptor(api.clone(), proof.clone());
     tokio::time::timeout(PATIENCE, async {
         loop {
             if let Ok(nodes) = cluster.nodes(cluster::NodesRequest {}).await
@@ -112,7 +110,8 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
     let config = configure(directory.path(), address);
     let mut running = start(&config);
     let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
-    led(&api).await;
+    let proof = common::operator(&config).await;
+    led(&api, &proof).await;
 
     let key: NodeKey = toml::Value::String("node-key".to_owned())
         .try_into()
@@ -126,7 +125,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
         .unwrap_err();
     assert_eq!(refused.code(), Code::PermissionDenied);
 
-    let mut networks = NetworkClient::new(api.clone());
+    let mut networks = NetworkClient::with_interceptor(api.clone(), proof.clone());
     let network = networks
         .create(network::CreateRequest {
             described: named("front"),
@@ -154,7 +153,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
         .unwrap_err();
     assert_eq!(missing.code(), Code::NotFound);
 
-    let mut cluster = ClusterClient::new(api.clone());
+    let mut cluster = ClusterClient::with_interceptor(api.clone(), proof.clone());
     let mut events = cluster
         .events(cluster::EventsRequest::default())
         .await
@@ -214,7 +213,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
     })
     .await
     .unwrap();
-    let range = RangeClient::new(api.clone())
+    let range = RangeClient::with_interceptor(api.clone(), proof.clone())
         .get(range::GetRequest {
             range: "ports".to_owned(),
         })
@@ -230,7 +229,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
         vec![("10.99.0.1", "ingress-0")]
     );
 
-    let mut secrets = SecretClient::new(api.clone());
+    let mut secrets = SecretClient::with_interceptor(api.clone(), proof.clone());
     let store = secrets
         .create_store(secret::CreateStoreRequest {
             secrets: [("TOKEN".to_owned(), b"t0ken".to_vec())].into(),
@@ -251,7 +250,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
         .unwrap_err();
     assert_eq!(gone.code(), Code::NotFound);
 
-    let mut disks = DiskClient::new(api.clone());
+    let mut disks = DiskClient::with_interceptor(api.clone(), proof.clone());
     let made = disks
         .create(disk::CreateRequest {
             size: 1 << 30,
@@ -309,7 +308,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
         on: None,
         idle: None,
     };
-    let mut machines = MachineClient::new(api.clone());
+    let mut machines = MachineClient::with_interceptor(api.clone(), proof.clone());
     let placed = machines
         .create(creating(&made.id))
         .await
@@ -402,8 +401,8 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
 
     let mut running = start(&config);
     let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
-    led(&api).await;
-    let kept = NetworkClient::new(api.clone())
+    led(&api, &proof).await;
+    let kept = NetworkClient::with_interceptor(api.clone(), proof.clone())
         .get(network::GetRequest {
             network: network.id.clone(),
         })
