@@ -14,10 +14,12 @@ use axum::routing::{get, post};
 
 pub use api::{Answers, Api, Area, Asked, Call, Following, Input, Opening, Token};
 pub use failure::{Class, Failure};
+pub use virtax_cluster::configuration::SecretKey;
+use virtax_cluster::kek;
 
 #[derive(Clone, Debug)]
 pub enum Proving {
-    Sessions,
+    Sessions(SecretKey),
     Tried(Token),
 }
 
@@ -31,18 +33,20 @@ struct Console {
 impl Console {
     fn proof(&self, headers: &HeaderMap) -> Option<Token> {
         match &self.proving {
-            Proving::Sessions => self
-                .sessions
-                .token(sessions::BrowserId::of(headers).as_ref()),
+            Proving::Sessions(_) => self.sessions.token(headers),
             Proving::Tried(key) => Some(key.clone()),
         }
     }
 }
 
 pub fn console(api: Api, proving: Proving) -> Router {
+    let key = match &proving {
+        Proving::Sessions(kek) => kek::derive(kek, kek::CONSOLE_COOKIE),
+        Proving::Tried(_) => sessions::fresh_key(),
+    };
     let console = Console {
         api,
-        sessions: Arc::default(),
+        sessions: Arc::new(sessions::Sessions::new(key)),
         proving,
     };
     Router::new()

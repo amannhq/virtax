@@ -12,10 +12,10 @@ use serde_json::{Map, Value, json};
 use crate::{Console, Proving};
 use virtax_client::shape;
 
-use crate::api::{Asked, Call, Caller, Own, Token};
+use crate::api::{Asked, Call, Caller, Own};
 use crate::failure::{Class, Failure};
 use crate::outside::Scheme;
-use crate::sessions::{BrowserId, Session};
+use crate::sessions::{Session, Sessions};
 
 #[derive(Deserialize)]
 struct SignedIn {
@@ -35,10 +35,9 @@ pub async fn sign_in(State(console): State<Console>, headers: HeaderMap) -> Resp
         (Ok(attempt), Ok(at)) => (attempt, at),
         (Err(failure), _) | (_, Err(failure)) => return failure.into_response(),
     };
-    let cookie =
-        console
-            .sessions
-            .attempting(BrowserId::of(&headers), attempt, Scheme::of(&headers));
+    let cookie = console
+        .sessions
+        .attempting(&headers, attempt, Scheme::of(&headers));
     (cookie.headers(), Json(json!({ "at": at }))).into_response()
 }
 
@@ -51,10 +50,7 @@ pub async fn signed_in(
         Ok(request) => request,
         Err(failure) => return failure.into_response(),
     };
-    let browser = BrowserId::of(&headers);
-    let (Some(browser), Some(attempt)) =
-        (browser.clone(), console.sessions.attempt(browser.as_ref()))
-    else {
+    let Some((browser, attempt)) = console.sessions.attempt(&headers) else {
         return Failure::no_such_attempt().into_response();
     };
     let finishing = Asked::own(
@@ -65,7 +61,7 @@ pub async fn signed_in(
         Ok(session) => session,
         Err(failure) => return failure.into_response(),
     };
-    let kept = match kept(&session) {
+    let (token, until) = match kept(&session) {
         Ok(kept) => kept,
         Err(failure) => return failure.into_response(),
     };
@@ -77,33 +73,53 @@ pub async fn signed_in(
                     answer.insert(name.to_owned(), value);
                 }
             }
-            Value::Object(answer)
+            answer
         }
         _ => return unexpected("finish").into_response(),
     };
-    let cookie = console
-        .sessions
-        .signed_in(&browser, kept, Scheme::of(&headers));
-    (cookie.headers(), Json(answer)).into_response()
+    let person = answer.get("person").cloned().unwrap_or(Value::Null);
+    let cookies = match console.sessions.signed_in(
+        &browser,
+        &Session::new(token, until, person),
+        Scheme::of(&headers),
+    ) {
+        Ok(cookies) => cookies,
+        Err(_) => {
+            return Failure::new(Class::Unavailable, "the console cannot seal the session")
+                .into_response();
+        }
+    };
+    (cookies.headers(), Json(Value::Object(answer))).into_response()
 }
 
 pub async fn sign_out(State(console): State<Console>, headers: HeaderMap) -> Response {
-    let browser = BrowserId::of(&headers);
-    let (Some(browser), Some(token)) = (browser.clone(), console.sessions.token(browser.as_ref()))
-    else {
-        return Failure::unproven().into_response();
+    let scheme = Scheme::of(&headers);
+    let Some(token) = console.sessions.token(&headers) else {
+        return signed_out(Failure::unproven().into_response(), &headers, scheme);
     };
     match console
         .api
         .ask(Asked::own(Own::SignOut, json!({})), Some(&token))
         .await
     {
-        Ok(answer) => {
-            let cookie = console.sessions.forget(&browser, Scheme::of(&headers));
-            (cookie.headers(), Json(answer)).into_response()
-        }
+        Ok(answer) => (Sessions::forget(scheme).headers(), Json(answer)).into_response(),
+        Err(failure) if unproven(&failure) => signed_out(failure.into_response(), &headers, scheme),
         Err(failure) => failure.into_response(),
     }
+}
+
+fn unproven(failure: &Failure) -> bool {
+    let known = Failure::unproven();
+    failure.class == known.class && failure.reason == known.reason
+}
+
+fn signed_out(mut response: Response, headers: &HeaderMap, scheme: Scheme) -> Response {
+    if Sessions::carried(headers) {
+        response
+            .headers_mut()
+            .extend(Sessions::forget(scheme).headers());
+    }
+    response
 }
 
 pub async fn ask(State(console): State<Console>, headers: HeaderMap, body: Bytes) -> Response {
@@ -113,12 +129,21 @@ pub async fn ask(State(console): State<Console>, headers: HeaderMap, body: Bytes
     };
     let token = console.proof(&headers);
     let proof = match (asked.caller(), &token) {
-        (Caller::Needed, None) => return Failure::unproven().into_response(),
+        (Caller::Needed, None) => {
+            return signed_out(
+                Failure::unproven().into_response(),
+                &headers,
+                Scheme::of(&headers),
+            );
+        }
         (Caller::Needed, Some(token)) => Some(token),
         (Caller::NotNeeded, _) => None,
     };
     match console.api.ask(asked, proof).await {
         Ok(answer) => Json(answer).into_response(),
+        Err(failure) if unproven(&failure) && matches!(console.proving, Proving::Sessions(_)) => {
+            signed_out(failure.into_response(), &headers, Scheme::of(&headers))
+        }
         Err(failure) => failure.into_response(),
     }
 }
@@ -140,8 +165,8 @@ fn text(message: &DynamicMessage, name: &str) -> Result<String, Failure> {
     }
 }
 
-fn kept(session: &DynamicMessage) -> Result<Session, Failure> {
-    let token = Token::new(text(session, "token")?);
+fn kept(session: &DynamicMessage) -> Result<(String, SystemTime), Failure> {
+    let token = text(session, "token")?;
     let until = match session.get_field_by_name("until").as_deref() {
         Some(Field::Message(until)) => match until.get_field_by_name("seconds").as_deref() {
             Some(Field::I64(seconds)) => u64::try_from(*seconds)
@@ -152,7 +177,7 @@ fn kept(session: &DynamicMessage) -> Result<Session, Failure> {
         _ => None,
     }
     .ok_or_else(|| unexpected("until"))?;
-    Ok(Session { token, until })
+    Ok((token, until))
 }
 
 fn unexpected(field: &str) -> Failure {
@@ -165,7 +190,7 @@ fn unexpected(field: &str) -> Failure {
 
 pub async fn proving(State(console): State<Console>) -> Json<Value> {
     Json(json!({ "proving": match console.proving {
-        Proving::Sessions => "sessions",
+        Proving::Sessions(_) => "sessions",
         Proving::Tried(_) => "key",
     } }))
 }

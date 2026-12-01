@@ -15,6 +15,18 @@ use virtax_program::testing::loopback;
 
 const KEY: &str = "try-secret-1";
 
+const CONFIG: &str = r#"
+[common]
+controls = [{ name = "ctl-0", at = "127.0.0.1" }]
+ranges = []
+kek = "kek-of-the-test"
+node_key = "node"
+
+[own]
+name = "ctl-0"
+at = "127.0.0.1"
+"#;
+
 struct Fake;
 
 #[tonic::async_trait]
@@ -144,8 +156,24 @@ async fn with_a_try_key_every_ask_carries_it_and_the_key_is_never_logged() {
 async fn without_the_variable_a_browser_without_a_session_is_unproven() {
     let host = loopback();
     let at = SocketAddr::new(host.into(), 7481);
+    let config = std::env::temp_dir().join(format!("virtax-console-{}.toml", std::process::id()));
+    std::fs::write(&config, CONFIG).expect("the configuration is written");
+    let refused = Command::new(env!("CARGO_BIN_EXE_virtax-console"))
+        .args(["--listen", &at.to_string(), "--control", &host.to_string()])
+        .env_remove("VIRTAX_CONSOLE_TRY_KEY")
+        .stderr(Stdio::piped())
+        .output()
+        .expect("the console runs");
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("--config"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
     let mut console = Command::new(env!("CARGO_BIN_EXE_virtax-console"))
         .args(["--listen", &at.to_string(), "--control", &host.to_string()])
+        .arg("--config")
+        .arg(&config)
         .env_remove("VIRTAX_CONSOLE_TRY_KEY")
         .stderr(Stdio::null())
         .spawn()
@@ -153,13 +181,32 @@ async fn without_the_variable_a_browser_without_a_session_is_unproven() {
 
     let answer = ask(at, ASKED).await;
     let proving = send(at, "/console/proving", "", "").await;
+    let tampered = send(
+        at,
+        "/console/ask",
+        "Cookie: virtax-console=bm90LXNlYWxlZC1ieS1hbnktY29uc29sZQ\r\nX-Forwarded-Proto: https\r\n",
+        ASKED,
+    )
+    .await;
 
     console.kill().expect("the console stops");
     console.wait().expect("the console ends");
+    std::fs::remove_file(&config).expect("the configuration is removed");
     assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
     assert_eq!(
         answered(&answer),
         json!({ "failure": "forbidden", "reason": "the call does not prove who is calling" })
     );
     assert_eq!(answered(&proving), json!({ "proving": "sessions" }));
+    assert!(tampered.starts_with("HTTP/1.1 403"), "{tampered}");
+    assert!(
+        tampered.to_ascii_lowercase().contains(
+            "set-cookie: virtax-console=; path=/; httponly; samesite=lax; max-age=0; secure"
+        ),
+        "{tampered}"
+    );
+    assert!(
+        !answer.to_ascii_lowercase().contains("set-cookie"),
+        "{answer}"
+    );
 }
