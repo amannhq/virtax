@@ -18,12 +18,14 @@ use virtax_init_proto::init::{
     ListenRequest, LogsRequest, Mount, StopAnswer, StopRequest, Stream, TunnelRequest, WhenItEnds,
     Written,
 };
+use virtax_init_proto::init::{CallRequest, Hook, ToldAnswer, ToldRequest};
 
 use crate::children::Children;
 use crate::disks::{self, Devices};
 use crate::files;
 use crate::handoff::{self, Handoff};
 use crate::log::{self, Log};
+use crate::services::{self, Services};
 use crate::spawn::{self, Ending, Plan, Stdio};
 use crate::tunnel::Waiting;
 use crate::users::{self, User};
@@ -80,6 +82,7 @@ impl Changed {
 
 pub struct Machine {
     state: Mutex<State>,
+    services: Services,
     serial: tokio::sync::Mutex<()>,
     log: Arc<Log>,
     children: Arc<Children>,
@@ -207,12 +210,20 @@ impl Machine {
                 runs: handoff.runs,
                 command: None,
             }),
+            services: Services::new(
+                Path::new(services::FILES),
+                Path::new(services::SOCKETS),
+                Arc::clone(&children),
+            ),
             serial: tokio::sync::Mutex::new(()),
             log: Log::new(handoff.lines),
             children,
             ends: watch::channel(0).0,
             waiting: Waiting::new(),
         });
+        if let Some(begun) = machine.state().begun.as_ref() {
+            machine.services.resume(&handoff.services, &begun.machine);
+        }
         if let Some(running) = command {
             machine.watch(running);
         }
@@ -244,6 +255,7 @@ impl Machine {
             mounted: state.mounted.clone(),
             stopping: state.stopping,
             runs: state.runs,
+            services: self.services.hand_off(),
         }
     }
 
@@ -392,6 +404,7 @@ impl Machine {
             state.begun = Some(request.clone());
             state.runs == 0
         };
+        self.services.keep(&request.services, &request.machine);
         if newly {
             self.run().await;
         }
@@ -487,6 +500,7 @@ impl Machine {
     }
 
     async fn release(&self) {
+        self.services.stop().await;
         let mounted: Vec<Mount> = {
             let mut state = self.state();
             state.stopping = true;
@@ -622,6 +636,19 @@ impl Init for Service {
         request: Request<LogsRequest>,
     ) -> Result<Response<BoxStream<Line>>, Status> {
         Ok(Response::new(self.0.logs(request.get_ref())))
+    }
+
+    async fn call(
+        &self,
+        request: Request<Streaming<CallRequest>>,
+    ) -> Result<Response<BoxStream<virtax_init_proto::init::Chunk>>, Status> {
+        self.0.services.call(request.into_inner()).await
+    }
+
+    async fn told(&self, request: Request<ToldRequest>) -> Result<Response<ToldAnswer>, Status> {
+        let moment = Hook::try_from(request.get_ref().moment)
+            .map_err(|_| Status::invalid_argument("no such moment"))?;
+        Ok(Response::new(self.0.services.told(moment).await))
     }
 
     async fn stop(&self, request: Request<StopRequest>) -> Result<Response<StopAnswer>, Status> {

@@ -16,6 +16,20 @@ pub struct Handoff {
     pub stopping: bool,
     #[prost(uint32, tag = "7")]
     pub runs: u32,
+    #[prost(message, repeated, tag = "8")]
+    pub services: Vec<Service>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Service {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub config: String,
+    #[prost(int32, optional, tag = "3")]
+    pub pid: Option<i32>,
+    #[prost(int32, optional, tag = "4")]
+    pub ended: Option<i32>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -70,6 +84,12 @@ mod tests {
             }],
             stopping: false,
             runs: 1,
+            services: vec![Service {
+                name: "agent".into(),
+                config: "{}".into(),
+                pid: Some(43),
+                ended: None,
+            }],
         };
         let bytes = handoff.encode_to_vec();
         assert_eq!(Handoff::decode(bytes.as_slice()).unwrap(), handoff);
