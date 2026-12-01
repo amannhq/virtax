@@ -35,6 +35,8 @@ pub trait Memory: Send + Sync + 'static {
     fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome>;
 
     fn forget(&self, layer: &MemoryLayerName) -> anyhow::Result<Outcome>;
+
+    fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64>;
 }
 
 pub struct Module;
@@ -114,5 +116,12 @@ impl Memory for Module {
             Err(module::ForgetFailure::NoSuchLayer(_)) => Outcome::Missing,
             Err(module::ForgetFailure::LayerInUse(_)) => Outcome::InUse,
         })
+    }
+
+    fn held(&self, name: &MemoryLayerName) -> anyhow::Result<u64> {
+        let runs = control()?
+            .holds(&layer(name)?)?
+            .map_err(|_| anyhow::anyhow!("no such layer of memory {name}"))?;
+        Ok(runs.iter().map(|run| run.size.0).sum())
     }
 }
