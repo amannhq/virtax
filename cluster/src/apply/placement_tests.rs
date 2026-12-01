@@ -324,6 +324,7 @@ fn in_use(state: &mut proto::State, name: &str, cpus: u32, memory_total: u64, in
             cpus,
             memory_total,
             memory_in_use: Some(in_use),
+            ..Default::default()
         })),
     ));
 }
