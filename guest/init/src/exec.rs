@@ -254,6 +254,7 @@ async fn session(
     timeout: Option<Duration>,
     send: Answers,
 ) {
+    const GONE_GRACE: Duration = Duration::from_secs(3);
     let pid = joined.pid;
     let report = match channel::own(joined.report) {
         Ok(report) => report,
@@ -283,8 +284,18 @@ async fn session(
     let mut errors_buffer = vec![0u8; 16 * 1024];
     let mut status = [0u8; 4];
     let mut killed = false;
+    let mut gone: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
     let ended = loop {
         tokio::select! {
+            () = send.closed(), if gone.is_none() => {
+                tracing::info!(pid, "the caller of a command run inside went away; it is asked to end");
+                signal(pid, Signal::Term);
+                gone = Some(Box::pin(tokio::time::sleep(GONE_GRACE)));
+            }
+            () = async { match gone.as_mut() { Some(grace) => grace.as_mut().await, None => std::future::pending().await } }, if gone.is_some() && !killed => {
+                killed = true;
+                signal(pid, Signal::Kill);
+            }
             read = read_some(&output, &mut output_buffer), if output_open => match read {
                 0 => output_open = false,
                 read => {
