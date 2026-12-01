@@ -7,7 +7,8 @@ use netlink_packet_core::{
 };
 use netlink_packet_route::address::{AddressAttribute, AddressMessage};
 use netlink_packet_route::link::{
-    InfoData, InfoGeneve, InfoKind, LinkAttribute, LinkFlags, LinkInfo, LinkMessage,
+    AfSpecInet6, AfSpecUnspec, In6AddrGenMode, InfoData, InfoGeneve, InfoKind, LinkAttribute,
+    LinkFlags, LinkInfo, LinkMessage,
 };
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType,
@@ -224,6 +225,12 @@ impl Netlink {
             Change::Hardware(hardware) => link
                 .attributes
                 .push(LinkAttribute::Address(hardware.to_vec())),
+            Change::NoIpv6 => {
+                link.attributes
+                    .push(LinkAttribute::AfSpecUnspec(vec![AfSpecUnspec::Inet6(
+                        vec![AfSpecInet6::AddrGenMode(In6AddrGenMode::None)],
+                    )]))
+            }
         }
         self.ack(
             || format!("setting {change:?} on device {index}"),
@@ -372,4 +379,5 @@ pub(crate) enum Change {
     Up,
     Mtu(u16),
     Hardware(virtax_network_maps::Hardware),
+    NoIpv6,
 }
