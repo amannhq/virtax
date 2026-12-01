@@ -97,47 +97,55 @@ async fn reached(cluster: &Cluster, at: Position) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn one_control_node_agrees_alone_and_keeps_what_it_agreed() {
-    let keep = tempfile::tempdir().unwrap();
-    let common = common(&addresses(1)[..1]);
-    let node = up(&common, 0, keep.path()).await;
-    let first = propose(&node.cluster, network("net-1")).await;
-    let second = propose(&node.cluster, network("net-2")).await;
-    assert!(second > first);
-    reached(&node.cluster, second).await;
-    node.stop.cancel();
-    drop(node);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let keep = tempfile::tempdir().unwrap();
+        let common = common(&addresses(1)[..1]);
+        let node = up(&common, 0, keep.path()).await;
+        let first = propose(&node.cluster, network("net-1")).await;
+        let second = propose(&node.cluster, network("net-2")).await;
+        assert!(second > first);
+        reached(&node.cluster, second).await;
+        node.stop.cancel();
+        drop(node);
+        tokio::time::sleep(Duration::from_millis(500)).await;
 
-    let again = up(&common, 0, keep.path()).await;
-    reached(&again.cluster, second).await;
-    let third = propose(&again.cluster, network("net-3")).await;
-    assert!(third > second);
-    again.stop.cancel();
+        let again = up(&common, 0, keep.path()).await;
+        reached(&again.cluster, second).await;
+        let third = propose(&again.cluster, network("net-3")).await;
+        assert!(third > second);
+        again.stop.cancel();
+    })
+    .await
+    .expect("the test finishes within two minutes");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn three_control_nodes_agree_and_any_of_them_proposes() {
-    let keep = tempfile::tempdir().unwrap();
-    let common = common(
-        &addresses(3)[1..]
-            .iter()
-            .copied()
-            .chain([addresses(4)[3]])
-            .collect::<Vec<_>>(),
-    );
-    let mut nodes = Vec::new();
-    for n in 0..3 {
-        nodes.push(up(&common, n, keep.path()).await);
-    }
-    let mut last = Position::default();
-    for (n, node) in nodes.iter().enumerate() {
-        last = propose(&node.cluster, network(&format!("net-{n}"))).await;
-    }
-    for node in &nodes {
-        reached(&node.cluster, last).await;
-        assert!(node.cluster.leader().is_some());
-    }
-    for node in nodes {
-        node.stop.cancel();
-    }
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let keep = tempfile::tempdir().unwrap();
+        let common = common(
+            &addresses(3)[1..]
+                .iter()
+                .copied()
+                .chain([addresses(4)[3]])
+                .collect::<Vec<_>>(),
+        );
+        let mut nodes = Vec::new();
+        for n in 0..3 {
+            nodes.push(up(&common, n, keep.path()).await);
+        }
+        let mut last = Position::default();
+        for (n, node) in nodes.iter().enumerate() {
+            last = propose(&node.cluster, network(&format!("net-{n}"))).await;
+        }
+        for node in &nodes {
+            reached(&node.cluster, last).await;
+            assert!(node.cluster.leader().is_some());
+        }
+        for node in nodes {
+            node.stop.cancel();
+        }
+    })
+    .await
+    .expect("the test finishes within two minutes");
 }

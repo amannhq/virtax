@@ -874,6 +874,44 @@ fn address_records(name: &str, addresses: &[IpAddr]) -> Vec<proto::DnsRecord> {
         .collect()
 }
 
+pub(super) fn refresh_hosts(state: &mut proto::State) {
+    let addresses = host_addresses(state);
+    let hosts: Vec<(String, Option<String>)> = state
+        .hosts
+        .iter()
+        .map(|host| {
+            let zone = match &host.dns {
+                Some(Dns::Cluster(by)) => Some(by.zone.clone()),
+                _ => None,
+            };
+            (host.hostname.clone(), zone)
+        })
+        .collect();
+    for (hostname, zone) in hosts {
+        match zone {
+            Some(zone) => {
+                let Some(zone) = state.zones.iter_mut().find(|known| known.id == zone) else {
+                    continue;
+                };
+                zone.records
+                    .retain(|record| record.name != hostname || record.by() != By::Cluster);
+                zone.records.extend(address_records(&hostname, &addresses));
+            }
+            None => {
+                if let Some(host) = state
+                    .hosts
+                    .iter_mut()
+                    .find(|host| host.hostname == hostname)
+                {
+                    host.dns = Some(Dns::Owner(proto::host::ByOwner {
+                        addresses: addresses.iter().map(ToString::to_string).collect(),
+                    }));
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn create_host(state: &mut proto::State, change: proto::CreateHost) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;

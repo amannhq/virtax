@@ -999,6 +999,7 @@ fn hold_addresses(state: &mut proto::State, hold: proto::HoldAddresses) -> Appli
             }),
         }
     }
+    public::refresh_hosts(state);
     noted()
 }
 
@@ -1445,7 +1446,7 @@ fn wrong_phase(phase: Phase) -> Refusal {
 fn remove_machine(state: &mut proto::State, change: proto::RemoveMachine) -> Applied {
     let at = machine_at(state, &change.machine)?;
     let machine = &state.machines[at];
-    let settled = machine.phase == machine.wanted;
+    let settled = machine.phase == machine.wanted || worker_gone(state, machine.on.as_deref());
     if !matches!(machine.wanted(), Phase::Stopped | Phase::Hibernated) || !settled {
         return Err(wrong_phase(machine.wanted()));
     }
@@ -1456,6 +1457,16 @@ fn remove_machine(state: &mut proto::State, change: proto::RemoveMachine) -> App
     public::forget_machine(state, &change.machine);
     settle_drains(state);
     Ok(removed(change.machine))
+}
+
+fn worker_gone(state: &proto::State, on: Option<&str>) -> bool {
+    let Some(on) = on else { return false };
+    !state.members.iter().any(|member| {
+        matches!(
+            member.node.as_ref().and_then(|node| node.kind.as_ref()),
+            Some(proto::learner::Kind::Worker(worker)) if worker.name == on
+        ) && member.health() == proto::Health::Alive
+    })
 }
 
 fn wanted(machine: &proto::Placed) -> Answer {
@@ -2871,5 +2882,73 @@ mod tests {
         ));
         assert_eq!(ended.wanted(), Phase::Stopped);
         assert_eq!(ended.ended, Some(proto::placed::Ended::Code(3)));
+    }
+    #[test]
+    fn a_machine_whose_worker_is_dead_is_removed_without_waiting_for_it() {
+        let mut state = cluster();
+        done::<proto::Placed>(apply(
+            &mut state,
+            change(Change::CreateMachine(proto::CreateMachine {
+                id: String::from("m1"),
+                made: None,
+                start: Some(model::Start {
+                    from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                        disk: String::from("d1"),
+                        size: Some(model::Size {
+                            cpus: 1,
+                            memory: 1 << 30,
+                            most: None,
+                        }),
+                        inside: Some(model::Inside {
+                            run: Some(model::Run {
+                                command: vec![String::from("true")],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                    }))),
+                }),
+                described: None,
+                devices: Vec::new(),
+                on: String::from("w1"),
+                idle: None,
+            })),
+        ));
+        done::<proto::Placed>(report(
+            &mut state,
+            Reported::Transition(proto::Transition {
+                machine: String::from("m1"),
+                to: Phase::Running as i32,
+            }),
+        ));
+        done::<proto::Wanted>(apply(
+            &mut state,
+            change(Change::StopMachine(proto::StopMachine {
+                machine: String::from("m1"),
+                force: true,
+                grace: 0,
+            })),
+        ));
+        let waiting = refused(apply(
+            &mut state,
+            change(Change::RemoveMachine(proto::RemoveMachine {
+                machine: String::from("m1"),
+            })),
+        ));
+        assert_eq!(waiting.detail_type, "virtax.machine.WrongPhase");
+        done::<proto::Member>(apply(
+            &mut state,
+            change(Change::Health(proto::FoundHealth {
+                node: String::from("w1"),
+                found: proto::Found::Dead as i32,
+            })),
+        ));
+        done::<proto::Removed>(apply(
+            &mut state,
+            change(Change::RemoveMachine(proto::RemoveMachine {
+                machine: String::from("m1"),
+            })),
+        ));
+        assert!(state.machines.is_empty());
     }
 }

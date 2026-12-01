@@ -204,254 +204,258 @@ fn one(port: u32) -> Option<PortOrRange> {
 
 #[tokio::test]
 async fn ports_gateways_zones_and_hosts_are_kept_by_the_cluster_and_refused_as_the_spec_says() {
-    let directory = tempfile::tempdir().unwrap();
-    let address = loopback();
-    let config = configure(directory.path(), address);
-    let mut running = Running::start(
-        env!("CARGO_BIN_EXE_virtax-control"),
-        &["--config", config.to_str().unwrap()],
-    );
-    let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
-    let proof = common::operator(&config).await;
-    led(&api, &proof).await;
-    let app = machine(&api, &proof, &mut running, address).await;
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let directory = tempfile::tempdir().unwrap();
+        let address = loopback();
+        let config = configure(directory.path(), address);
+        let mut running = Running::start(
+            env!("CARGO_BIN_EXE_virtax-control"),
+            &["--config", config.to_str().unwrap()],
+        );
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        let proof = common::operator(&config).await;
+        led(&api, &proof).await;
+        let app = machine(&api, &proof, &mut running, address).await;
 
-    let mut ranges = RangeClient::with_interceptor(api.clone(), proof.clone());
-    let listed = ranges
-        .list(range::ListRequest {})
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(listed.ranges.len(), 2);
-    let missing = ranges
-        .get(range::GetRequest {
-            range: "nowhere".to_owned(),
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(missing.code(), Code::NotFound);
+        let mut ranges = RangeClient::with_interceptor(api.clone(), proof.clone());
+        let listed = ranges
+            .list(range::ListRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.ranges.len(), 2);
+        let missing = ranges
+            .get(range::GetRequest {
+                range: "nowhere".to_owned(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code(), Code::NotFound);
 
-    let mut ports = PortClient::with_interceptor(api.clone(), proof.clone());
-    let asking = || port::AllocateRequest {
-        range: "edge".to_owned(),
-        protocol: Protocol::Tcp as i32,
-        address: Some("203.0.113.1".to_owned()),
-        port: one(443),
-        to: Some(Target {
-            machine: app.clone(),
-            net: "eth0".to_owned(),
-            port: 8443,
-        }),
-        from: Some(AddressBlocks {
-            blocks: vec!["198.51.100.0/24".to_owned()],
-        }),
-        described: named("https"),
-    };
-    let allocated = ports.allocate(asking()).await.unwrap().into_inner();
-    assert_eq!(
-        (allocated.address.as_str(), allocated.port),
-        ("203.0.113.1", 443)
-    );
-    assert_eq!(allocated.name, "https");
-    let taken = ports.allocate(asking()).await.unwrap_err();
-    assert_eq!(taken.code(), Code::FailedPrecondition);
-    let detail: PortTaken =
-        virtax_program::failure_detail(&taken, "virtax.cluster.PortTaken").unwrap();
-    assert_eq!(detail.port, 443);
-    assert_eq!(detail.address.as_deref(), Some("203.0.113.1"));
-    let hosts_only = ports
-        .allocate(port::AllocateRequest {
-            range: "web".to_owned(),
-            ..asking()
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(hosts_only.code(), Code::InvalidArgument);
-    let listed = ports
-        .list(port::ListRequest {
-            machine: Some(app.clone()),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(listed.ports, vec![allocated.clone()]);
-
-    let mut gateways = GatewayClient::with_interceptor(api.clone(), proof.clone());
-    let not_a_key = gateways
-        .create(gateway::CreateRequest {
+        let mut ports = PortClient::with_interceptor(api.clone(), proof.clone());
+        let asking = || port::AllocateRequest {
             range: "edge".to_owned(),
-            keys: vec![gateway::GatewayKey {
-                key: "not a key".to_owned(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        })
-        .await
-        .unwrap_err();
-    virtax_program::failure_detail::<NotAKey>(&not_a_key, "virtax.cluster.NotAKey").unwrap();
-    let made = gateways
-        .create(gateway::CreateRequest {
-            range: "edge".to_owned(),
+            protocol: Protocol::Tcp as i32,
             address: Some("203.0.113.1".to_owned()),
             port: one(443),
-            to: Some(app.clone()),
-            described: named("shell"),
-            ..Default::default()
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(made.code(), Code::FailedPrecondition);
-    let made = gateways
-        .create(gateway::CreateRequest {
-            range: "edge".to_owned(),
-            port: one(2222),
-            to: Some(app.clone()),
-            described: named("shell"),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(made.port, 2222);
-    let host_key = made.host_key.clone().unwrap();
-    assert!(host_key.key.starts_with("ssh-ed25519 "));
-    assert!(host_key.fingerprint.starts_with("SHA256:"));
-    let authorizing = || gateway::AuthorizeRequest {
-        gateway: made.id.clone(),
-        key: KEY.to_owned(),
-        users: vec!["root".to_owned()],
-        described: named("laptop"),
-    };
-    let key = gateways
-        .authorize(authorizing())
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(key.fingerprint.starts_with("SHA256:"));
-    assert_eq!(key.users, ["root"]);
-    let twice = gateways.authorize(authorizing()).await.unwrap_err();
-    let detail: KeyTwice =
-        virtax_program::failure_detail(&twice, "virtax.cluster.KeyTwice").unwrap();
-    assert_eq!(detail.key, key.id);
-    let kept = gateways
-        .get(gateway::GetRequest {
-            gateway: made.id.clone(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(kept.keys, vec![key.clone()]);
-    assert_eq!(kept.host_key, Some(host_key));
-
-    let mut zones = ZoneClient::with_interceptor(api.clone(), proof.clone());
-    let example = zones
-        .create(zone::CreateRequest {
-            domain: "example.com".to_owned(),
-            described: named("example"),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(example.name_servers, ["ns1.example.net"]);
-    let inside = zones
-        .create(zone::CreateRequest {
-            domain: "app.example.com".to_owned(),
-            described: None,
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(inside.code(), Code::FailedPrecondition);
-    let with_record = zones
-        .set(zone::SetRequest {
-            zone: example.id.clone(),
-            name: "www.example.com".to_owned(),
-            kind: RecordKind::Cname as i32,
-            values: vec!["app.example.com".to_owned()],
-            ttl: 300,
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(with_record.records.len(), 1);
-    let elsewhere = zones
-        .set(zone::SetRequest {
-            zone: example.id.clone(),
-            name: "www.example.org".to_owned(),
-            kind: RecordKind::Cname as i32,
-            values: vec!["app.example.com".to_owned()],
-            ttl: 300,
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(elsewhere.code(), Code::InvalidArgument);
-
-    let mut hosts = HostClient::with_interceptor(api.clone(), proof.clone());
-    let creating = || host::CreateRequest {
-        hostname: "app.example.com".to_owned(),
-        mode: None,
-        to: Some(HostTarget {
-            machine: app.clone(),
-            port: 8080,
-        }),
-        certificate: None,
-        from: None,
-        proxy_protocol: None,
-        described: named("app"),
-    };
-    let made = hosts.create(creating()).await.unwrap().into_inner();
-    assert_eq!(made.mode, Mode::Http as i32);
-    assert!(made.certificate.is_some());
-    assert!(!made.ready);
-    let taken = hosts.create(creating()).await.unwrap_err();
-    assert_eq!(taken.code(), Code::FailedPrecondition);
-    let passing = hosts
-        .create(host::CreateRequest {
-            hostname: "pass.example.com".to_owned(),
-            mode: Some(Mode::Pass as i32),
-            certificate: Some(host::CertificateChoice {
-                choice: Some(host::certificate_choice::Choice::Issuer("own".to_owned())),
+            to: Some(Target {
+                machine: app.clone(),
+                net: "eth0".to_owned(),
+                port: 8443,
             }),
-            ..creating()
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(passing.code(), Code::InvalidArgument);
-    let in_use = zones
-        .remove(zone::RemoveRequest {
-            zone: example.id.clone(),
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(in_use.code(), Code::FailedPrecondition);
-    hosts
-        .remove(host::RemoveRequest {
-            host: made.id.clone(),
-        })
-        .await
-        .unwrap();
-    zones
-        .remove(zone::RemoveRequest {
-            zone: example.id.clone(),
-        })
-        .await
-        .unwrap();
+            from: Some(AddressBlocks {
+                blocks: vec!["198.51.100.0/24".to_owned()],
+            }),
+            described: named("https"),
+        };
+        let allocated = ports.allocate(asking()).await.unwrap().into_inner();
+        assert_eq!(
+            (allocated.address.as_str(), allocated.port),
+            ("203.0.113.1", 443)
+        );
+        assert_eq!(allocated.name, "https");
+        let taken = ports.allocate(asking()).await.unwrap_err();
+        assert_eq!(taken.code(), Code::FailedPrecondition);
+        let detail: PortTaken =
+            virtax_program::failure_detail(&taken, "virtax.cluster.PortTaken").unwrap();
+        assert_eq!(detail.port, 443);
+        assert_eq!(detail.address.as_deref(), Some("203.0.113.1"));
+        let hosts_only = ports
+            .allocate(port::AllocateRequest {
+                range: "web".to_owned(),
+                ..asking()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(hosts_only.code(), Code::InvalidArgument);
+        let listed = ports
+            .list(port::ListRequest {
+                machine: Some(app.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.ports, vec![allocated.clone()]);
 
-    let issuers = IssuerClient::with_interceptor(api.clone(), proof.clone())
-        .list(issuer::ListRequest {})
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(issuers.default.as_deref(), Some("own"));
-    assert_eq!(issuers.issuers.len(), 1);
-    let agents = GuestServiceClient::with_interceptor(api.clone(), proof.clone())
-        .list(guest_service::ListRequest {})
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(agents.guest_services[0].name, "agent");
+        let mut gateways = GatewayClient::with_interceptor(api.clone(), proof.clone());
+        let not_a_key = gateways
+            .create(gateway::CreateRequest {
+                range: "edge".to_owned(),
+                keys: vec![gateway::GatewayKey {
+                    key: "not a key".to_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        virtax_program::failure_detail::<NotAKey>(&not_a_key, "virtax.cluster.NotAKey").unwrap();
+        let made = gateways
+            .create(gateway::CreateRequest {
+                range: "edge".to_owned(),
+                address: Some("203.0.113.1".to_owned()),
+                port: one(443),
+                to: Some(app.clone()),
+                described: named("shell"),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(made.code(), Code::FailedPrecondition);
+        let made = gateways
+            .create(gateway::CreateRequest {
+                range: "edge".to_owned(),
+                port: one(2222),
+                to: Some(app.clone()),
+                described: named("shell"),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(made.port, 2222);
+        let host_key = made.host_key.clone().unwrap();
+        assert!(host_key.key.starts_with("ssh-ed25519 "));
+        assert!(host_key.fingerprint.starts_with("SHA256:"));
+        let authorizing = || gateway::AuthorizeRequest {
+            gateway: made.id.clone(),
+            key: KEY.to_owned(),
+            users: vec!["root".to_owned()],
+            described: named("laptop"),
+        };
+        let key = gateways
+            .authorize(authorizing())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(key.fingerprint.starts_with("SHA256:"));
+        assert_eq!(key.users, ["root"]);
+        let twice = gateways.authorize(authorizing()).await.unwrap_err();
+        let detail: KeyTwice =
+            virtax_program::failure_detail(&twice, "virtax.cluster.KeyTwice").unwrap();
+        assert_eq!(detail.key, key.id);
+        let kept = gateways
+            .get(gateway::GetRequest {
+                gateway: made.id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(kept.keys, vec![key.clone()]);
+        assert_eq!(kept.host_key, Some(host_key));
 
-    drop((ranges, ports, gateways, zones, hosts));
-    drop(api);
-    assert!(running.stop().await.success());
+        let mut zones = ZoneClient::with_interceptor(api.clone(), proof.clone());
+        let example = zones
+            .create(zone::CreateRequest {
+                domain: "example.com".to_owned(),
+                described: named("example"),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(example.name_servers, ["ns1.example.net"]);
+        let inside = zones
+            .create(zone::CreateRequest {
+                domain: "app.example.com".to_owned(),
+                described: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(inside.code(), Code::FailedPrecondition);
+        let with_record = zones
+            .set(zone::SetRequest {
+                zone: example.id.clone(),
+                name: "www.example.com".to_owned(),
+                kind: RecordKind::Cname as i32,
+                values: vec!["app.example.com".to_owned()],
+                ttl: 300,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(with_record.records.len(), 1);
+        let elsewhere = zones
+            .set(zone::SetRequest {
+                zone: example.id.clone(),
+                name: "www.example.org".to_owned(),
+                kind: RecordKind::Cname as i32,
+                values: vec!["app.example.com".to_owned()],
+                ttl: 300,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(elsewhere.code(), Code::InvalidArgument);
+
+        let mut hosts = HostClient::with_interceptor(api.clone(), proof.clone());
+        let creating = || host::CreateRequest {
+            hostname: "app.example.com".to_owned(),
+            mode: None,
+            to: Some(HostTarget {
+                machine: app.clone(),
+                port: 8080,
+            }),
+            certificate: None,
+            from: None,
+            proxy_protocol: None,
+            described: named("app"),
+        };
+        let made = hosts.create(creating()).await.unwrap().into_inner();
+        assert_eq!(made.mode, Mode::Http as i32);
+        assert!(made.certificate.is_some());
+        assert!(!made.ready);
+        let taken = hosts.create(creating()).await.unwrap_err();
+        assert_eq!(taken.code(), Code::FailedPrecondition);
+        let passing = hosts
+            .create(host::CreateRequest {
+                hostname: "pass.example.com".to_owned(),
+                mode: Some(Mode::Pass as i32),
+                certificate: Some(host::CertificateChoice {
+                    choice: Some(host::certificate_choice::Choice::Issuer("own".to_owned())),
+                }),
+                ..creating()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(passing.code(), Code::InvalidArgument);
+        let in_use = zones
+            .remove(zone::RemoveRequest {
+                zone: example.id.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(in_use.code(), Code::FailedPrecondition);
+        hosts
+            .remove(host::RemoveRequest {
+                host: made.id.clone(),
+            })
+            .await
+            .unwrap();
+        zones
+            .remove(zone::RemoveRequest {
+                zone: example.id.clone(),
+            })
+            .await
+            .unwrap();
+
+        let issuers = IssuerClient::with_interceptor(api.clone(), proof.clone())
+            .list(issuer::ListRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(issuers.default.as_deref(), Some("own"));
+        assert_eq!(issuers.issuers.len(), 1);
+        let agents = GuestServiceClient::with_interceptor(api.clone(), proof.clone())
+            .list(guest_service::ListRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(agents.guest_services[0].name, "agent");
+
+        drop((ranges, ports, gateways, zones, hosts));
+        drop(api);
+        assert!(running.stop().await.success());
+    })
+    .await
+    .expect("the test finishes within two minutes");
 }
