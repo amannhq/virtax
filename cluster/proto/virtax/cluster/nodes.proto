@@ -33,6 +33,9 @@ message Usage {
   uint64 memory_total = 5;
   optional uint64 memory_in_use = 6;
   Overcommit overcommit = 7;
+  // Bytes of the memory not in use that the kernel would have to reclaim,
+  // page cache above all, to hand out; absent means not said.
+  optional uint64 memory_reclaimable = 8;
 }
 
 message UsageRequest {

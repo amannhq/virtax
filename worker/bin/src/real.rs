@@ -119,6 +119,7 @@ fn usage_request(
             cpus: usage.cpus,
             memory_total: usage.memory_total,
             memory_in_use: usage.memory_in_use,
+            memory_reclaimable: usage.memory_reclaimable,
             overcommit: Some(overcommit.proto()),
         }),
         build: virtax_cluster::BUILD.to_owned(),
@@ -1652,6 +1653,7 @@ mod tests {
                     cpus: 8,
                     memory_total: 32 << 30,
                     memory_in_use: None,
+                    memory_reclaimable: None,
                 },
                 overcommit,
             )
@@ -1735,6 +1737,7 @@ mod tests {
             cpus: 8,
             memory_total: 32 << 30,
             memory_in_use: Some(24 << 30),
+            memory_reclaimable: Some(600 << 30),
         })
         .await;
         let sent = usages.lock().unwrap().get("worker-0").copied();
@@ -1747,6 +1750,7 @@ mod tests {
                 cpus: 8,
                 memory_total: 32 << 30,
                 memory_in_use: Some(24 << 30),
+                memory_reclaimable: Some(600 << 30),
             })
         );
         stop.cancel();
