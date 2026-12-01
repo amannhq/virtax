@@ -121,32 +121,74 @@ fn internal(why: impl std::fmt::Display) -> Status {
     Status::internal(why.to_string())
 }
 
+pub type Variables = BTreeMap<String, Vec<u8>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unset {
+    pub name: String,
+    pub why: &'static str,
+}
+
+impl std::fmt::Display for Unset {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.name, self.why)
+    }
+}
+
+pub fn settable(given: impl IntoIterator<Item = (String, Vec<u8>)>) -> (Variables, Vec<Unset>) {
+    let mut set = Variables::new();
+    let mut unset = Vec::new();
+    for (name, value) in given {
+        let why = if name.is_empty() {
+            Some("the name is empty")
+        } else if name.contains(['=', '\0']) {
+            Some("the name has an equals sign or a zero byte")
+        } else if value.contains(&0) {
+            Some("the value has a zero byte")
+        } else {
+            None
+        };
+        match why {
+            Some(why) => unset.push(Unset { name, why }),
+            None => {
+                set.insert(name, value);
+            }
+        }
+    }
+    (set, unset)
+}
+
 pub fn environment(
-    machine: &BTreeMap<String, String>,
+    machine: &Variables,
     user: &User,
     over: impl IntoIterator<Item = (String, String)>,
-) -> BTreeMap<String, String> {
-    let mut variables = BTreeMap::from([
-        ("PATH".to_owned(), DEFAULT_PATH.to_owned()),
-        ("HOME".to_owned(), user.home.to_string_lossy().into_owned()),
-        ("USER".to_owned(), user.name.clone()),
+) -> Variables {
+    let mut variables = Variables::from([
+        ("PATH".to_owned(), DEFAULT_PATH.as_bytes().to_vec()),
+        ("HOME".to_owned(), user.home.as_os_str().as_bytes().to_vec()),
+        ("USER".to_owned(), user.name.clone().into_bytes()),
     ]);
     variables.extend(
         machine
             .iter()
             .map(|(name, value)| (name.clone(), value.clone())),
     );
-    variables.extend(over);
+    variables.extend(
+        over.into_iter()
+            .map(|(name, value)| (name, value.into_bytes())),
+    );
     variables
 }
 
-pub fn program(name: &str, variables: &BTreeMap<String, String>) -> PathBuf {
+pub fn program(name: &str, variables: &Variables) -> PathBuf {
     if name.contains('/') {
         return PathBuf::from(name);
     }
-    variables
+    let path = variables
         .get("PATH")
-        .map_or(DEFAULT_PATH, String::as_str)
+        .map(|path| String::from_utf8_lossy(path).into_owned());
+    path.as_deref()
+        .unwrap_or(DEFAULT_PATH)
         .split(':')
         .map(|directory| Path::new(directory).join(name))
         .find(|candidate| {
@@ -163,7 +205,7 @@ pub fn text(value: impl AsRef<[u8]>) -> io::Result<CString> {
 
 pub fn plan(
     command: &[String],
-    variables: &BTreeMap<String, String>,
+    variables: &Variables,
     cwd: &Path,
     user: User,
     stdio: Stdio,
@@ -176,7 +218,12 @@ pub fn plan(
         argv: command.iter().map(text).collect::<io::Result<_>>()?,
         envp: variables
             .iter()
-            .map(|(name, value)| text(format!("{name}={value}")))
+            .map(|(name, value)| {
+                let mut pair = name.as_bytes().to_vec();
+                pair.push(b'=');
+                pair.extend_from_slice(value);
+                text(&pair)
+            })
             .collect::<io::Result<_>>()?,
         cwd: text(cwd.as_os_str().as_bytes())?,
         identity: user.identity,
@@ -430,11 +477,11 @@ impl Machine {
         ))
     }
 
-    pub fn variables(&self) -> BTreeMap<String, String> {
+    pub fn variables(&self) -> Variables {
         self.state()
             .begun
             .as_ref()
-            .map(|begun| begun.env.clone().into_iter().collect())
+            .map(|begun| settable(begun.env.clone()).0)
             .unwrap_or_default()
     }
 
@@ -525,8 +572,13 @@ impl Machine {
         if newly {
             self.run().await;
         }
+        let (_, unset) = settable(request.env.clone());
+        for variable in &unset {
+            tracing::warn!(%variable, "a variable is not set");
+        }
         Ok(BeginAnswer {
             began: request.machine,
+            unset: unset.iter().map(ToString::to_string).collect(),
         })
     }
 
@@ -555,7 +607,7 @@ impl Machine {
         let user = users::find(Path::new("/"), run.user.as_deref()).map_err(
             |users::NoSuchUser(user)| io::Error::other(format!("the machine has no user {user}")),
         )?;
-        let machine: BTreeMap<String, String> = begun.env.clone().into_iter().collect();
+        let (machine, _) = settable(begun.env.clone());
         let variables = environment(&machine, &user, []);
         let command: Vec<String> = run.command.iter().chain(&run.args).cloned().collect();
         let cwd = PathBuf::from(run.workdir.as_deref().unwrap_or("/"));
