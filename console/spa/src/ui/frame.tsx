@@ -254,7 +254,7 @@ export function Frame({
             <span>{warning.says}</span>
           </div>
         )}
-        <main ref={page} data-fill-root className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
+        <main ref={page} data-fill-root className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto w-full max-w-[1440px] px-page pt-xl pb-page">
             <Fills top={page}>{children}</Fills>
           </div>

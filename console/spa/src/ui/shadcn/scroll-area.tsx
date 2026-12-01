@@ -28,8 +28,7 @@ function ScrollArea({
       >
         {children}
       </ScrollAreaPrimitive.Viewport>
-      <ScrollBar />
-      <ScrollAreaPrimitive.Corner />
+      <ScrollBar className="pointer-events-none opacity-0" />
     </ScrollAreaPrimitive.Root>
   )
 }

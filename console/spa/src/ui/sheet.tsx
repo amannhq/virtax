@@ -126,7 +126,7 @@ export function Sheet({
             </div>
             {tabs}
           </header>
-          <div ref={body} data-fill-root className="min-h-0 flex-1 overflow-y-auto p-xl [scrollbar-gutter:stable]">
+          <div ref={body} data-fill-root className="min-h-0 flex-1 overflow-y-auto p-xl">
             <Fills top={body}>
               <Depth.Provider value={depth + 1}>
               {waits ? (

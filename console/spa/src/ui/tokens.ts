@@ -44,6 +44,8 @@ export const text = {
   page: { size: 20, line: 28 },
 } as const;
 
+export const scrollbar = { thin: 6, held: 10, least: 32, inset: 2 } as const;
+
 export const motion = { quick: 100, base: 160, slow: 240, shimmer: 1600, wait: 200, hold: 600 } as const;
 
 export type Look = "light" | "dark";
