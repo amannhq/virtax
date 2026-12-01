@@ -201,6 +201,38 @@ impl Nodes {
 }
 
 impl Nodes {
+    async fn record_build(&self, from: &str, build: &str) {
+        let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
+        let state = self.repository.agreed().1;
+        let recorded = state
+            .members
+            .iter()
+            .find(|member| {
+                let name = match member.node.as_ref().and_then(|node| node.kind.as_ref()) {
+                    Some(crate::proto::learner::Kind::Worker(worker)) => &worker.name,
+                    Some(crate::proto::learner::Kind::Ingress(ingress)) => &ingress.name,
+                    None => return false,
+                };
+                name == from
+            })
+            .map(|member| member.build.as_deref());
+        let Some(recorded) = recorded else {
+            return;
+        };
+        if !leading || recorded == Some(build) {
+            return;
+        }
+        let change = Change {
+            change: Some(crate::proto::change::Change::Built(crate::proto::Built {
+                node: from.to_owned(),
+                build: build.to_owned(),
+            })),
+        };
+        if let Err(error) = self.proposer.propose(change).await {
+            tracing::warn!(%error, node = from, "the node's build is not recorded");
+        }
+    }
+
     fn built(&self, from: &str, build: &str) {
         if build == crate::BUILD {
             return;
@@ -265,6 +297,7 @@ impl nodes_server::Nodes for Nodes {
         let request = request.into_inner();
         self.saw(&request.from);
         self.built(&request.from, &request.build);
+        self.record_build(&request.from, &request.build).await;
         let usage = request.usage.unwrap_or_default();
         if let Ok(mut known) = self.usage.lock() {
             known.insert(
@@ -345,6 +378,7 @@ impl nodes_server::Nodes for Nodes {
         let request = request.into_inner();
         self.saw(&request.from);
         self.built(&request.from, &request.build);
+        self.record_build(&request.from, &request.build).await;
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
         let config = request.config.unwrap_or_default();
         let held = self.held(&config.addresses);

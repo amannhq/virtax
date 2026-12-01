@@ -23,7 +23,7 @@ use virtax_control_api::access::{
 use virtax_control_api::cluster::cluster_server::{Cluster, ClusterServer};
 use virtax_control_api::cluster::{
     DiskReady, DrainRequest, Event, EventsRequest, LeadershipAnswer, LeadershipRequest,
-    MachinePhase, NodesAnswer, NodesRequest, event,
+    MachinePhase, NodesAnswer, NodesRequest, VersionAnswer, VersionRequest, event,
 };
 use virtax_control_api::disk::disk_server::{Disk, DiskServer};
 use virtax_control_api::disk::{GetRequest, ListAnswer, ListRequest, ReadyRequest};
@@ -50,6 +50,7 @@ fn control(name: &str, at: &str) -> Control {
     Control {
         name: name.to_owned(),
         at: at.to_owned(),
+        ..Default::default()
     }
 }
 
@@ -59,6 +60,7 @@ fn member(kind: learner::Kind, membership: Membership, placement: Option<Placeme
         membership: membership.into(),
         placement: placement.map(Into::into),
         health: Health::Alive.into(),
+        ..Default::default()
     }
 }
 
@@ -82,6 +84,13 @@ fn no_such_disk(disk: &str) -> Status {
 
 #[tonic::async_trait]
 impl Cluster for Answers {
+    async fn version(&self, _: Request<VersionRequest>) -> Result<Response<VersionAnswer>, Status> {
+        Ok(Response::new(VersionAnswer {
+            build: "b-1".to_owned(),
+            differing: vec!["w-2".to_owned(), "i-1".to_owned()],
+        }))
+    }
+
     async fn leadership(
         &self,
         _: Request<LeadershipRequest>,

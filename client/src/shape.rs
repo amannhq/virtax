@@ -1285,6 +1285,7 @@ mod tests {
             membership: cluster::Membership::Draining.into(),
             placement: Some(cluster::Placement::Excluded.into()),
             health: cluster::Health::Alive.into(),
+            ..Default::default()
         }
     }
 
@@ -1314,6 +1315,7 @@ mod tests {
             node: Some(api::cluster::node_answer::Node::Control(cluster::Control {
                 name: "control-1".into(),
                 at: "10.0.0.9".into(),
+                ..Default::default()
             })),
         };
         let shaped = answer(&control, "virtax.control.cluster.NodeAnswer");

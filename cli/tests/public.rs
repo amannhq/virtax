@@ -119,6 +119,7 @@ impl clusters::cluster_server::Cluster for Fake {
             leader: Some(cluster::Control {
                 name: "control-1".into(),
                 at: self.me.clone(),
+                ..Default::default()
             }),
         };
         let leaders = tokio_stream::iter([Ok(answer)]).chain(tokio_stream::pending());

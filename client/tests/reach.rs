@@ -66,6 +66,7 @@ fn control(name: &str, at: &str) -> Control {
     Control {
         name: name.to_owned(),
         at: at.to_owned(),
+        ..Default::default()
     }
 }
 

@@ -62,6 +62,7 @@ impl Cluster for Fake {
             controls: vec![Control {
                 name: "one".to_owned(),
                 at: "10.0.0.1".to_owned(),
+                ..Default::default()
             }],
             members: Vec::new(),
             leader: Some("one".to_owned()),
