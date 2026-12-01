@@ -71,7 +71,7 @@ message Member {
 }
 
 message Change {
-  reserved 29;
+  reserved 29, 107;
   reserved "idle_machine";
   oneof change {
     Reported reported = 1;
@@ -157,7 +157,6 @@ message Change {
     SetNames set_names = 104;
     Built built = 106;
     Capacity capacity = 105;
-    SetOvercommit set_overcommit = 107;
     SetOwnNames set_own_names = 97;
     GivenCertificate given_certificate = 84;
     IssueCertificate issue_certificate = 85;
@@ -246,7 +245,7 @@ message State {
   repeated ReportsUpTo reported = 29;
   map<string, string> carried = 31;
   map<string, string> point_on = 32;
-  Overcommit overcommit = 33;
+  reserved 33;
 }
 
 message Listener {
