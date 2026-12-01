@@ -439,6 +439,7 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::PlugDevice(change) => plug(state, change),
         Change::UnplugDevice(change) => unplug(state, change),
         Change::SetEgress(change) => egress(state, change),
+        Change::SetNames(change) => set_names(state, change),
         Change::SetEnvironment(change) => environment(state, change),
         Change::SetServices(change) => services(state, change),
         Change::UpdatePoint(change) => {
@@ -1274,7 +1275,7 @@ fn placed_device(
                 egress: Some(net.egress.unwrap_or(model::Egress {
                     egress: Some(model::egress::Egress::Everything(true)),
                 })),
-                names: Vec::new(),
+                names: net.names,
             }))
         }
         None => Err(malformed("the device's kind")),
@@ -1763,6 +1764,24 @@ fn egress(state: &mut proto::State, change: proto::SetEgress) -> Applied {
         return Err(model::NoSuchDevice { name: change.net }.into());
     };
     net.egress = Some(change.egress.unwrap_or_default());
+    Ok(Answer::of(machine))
+}
+
+fn set_names(state: &mut proto::State, change: proto::SetNames) -> Applied {
+    let at = machine_at(state, &change.machine)?;
+    let machine = &mut state.machines[at];
+    let net = machine
+        .shape
+        .iter_mut()
+        .flat_map(|shape| shape.devices.iter_mut())
+        .find_map(|device| match device.kind.as_mut() {
+            Some(model::device::Kind::Net(net)) if net.name == change.net => Some(net),
+            _ => None,
+        });
+    let Some(net) = net else {
+        return Err(model::NoSuchDevice { name: change.net }.into());
+    };
+    net.names = change.names;
     Ok(Answer::of(machine))
 }
 
@@ -2515,6 +2534,7 @@ mod tests {
                     network: String::from("n1"),
                     address: String::from(address),
                     egress: None,
+                    names: vec![String::from("db.backend.internal")],
                 })),
             }],
             on: String::from("w1"),
@@ -3496,6 +3516,33 @@ mod tests {
         assert_eq!(running.from, None);
         assert_eq!(running.on.as_deref(), Some(other));
         assert!(state.taken.iter().all(|known| known.point != "m1.move.1"));
+    }
+
+    #[test]
+    fn a_nets_names_are_kept_in_its_shape_and_replaced_whole() {
+        let mut state = cluster();
+        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        let names_of = |state: &proto::State| -> Vec<String> {
+            nets(state.machines[0].shape.as_ref())
+                .flat_map(|net| net.names.clone())
+                .collect()
+        };
+        assert_eq!(names_of(&state), ["db.backend.internal"]);
+        let set = |net: &str, names: &[&str]| {
+            change(Change::SetNames(proto::SetNames {
+                machine: String::from("m1"),
+                net: String::from(net),
+                names: names.iter().map(|name| String::from(*name)).collect(),
+            }))
+        };
+        done::<proto::Placed>(apply(&mut state, set("eth0", &["db", "primary.db"])));
+        assert_eq!(names_of(&state), ["db", "primary.db"]);
+        assert_eq!(
+            refused(apply(&mut state, set("eth9", &["db"]))).detail_type,
+            "virtax.machine.NoSuchDevice"
+        );
+        done::<proto::Placed>(apply(&mut state, set("eth0", &[])));
+        assert!(names_of(&state).is_empty());
     }
 
     #[test]
