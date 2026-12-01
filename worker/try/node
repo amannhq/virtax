@@ -33,11 +33,12 @@ node_up() {
     local node=$1 at=$2
     . "$bin/node.env"
     keep_dir=$keeps/$node
+    supervised=1
     module_up
     identity "$node"
     storage_up "$node"
     worker_joined_up "$node" "$at"
-    say "$node stays up until 'node down'; its logs are under $remote/run/$node"
+    say "$node stays up until 'node down': systemd starts virtax-storage-$node and virtax-worker-$node again whenever they end; their logs are under $remote/run/$node"
 }
 
 node_status() {
@@ -49,13 +50,9 @@ node_status() {
         return 0
     fi
     . "$bin/node.env"
-    local file
-    for file in "$remote/run/$node/storage.pid" "$directory/worker.pid"; do
-        if [ -f "$file" ] && kill -0 "$(cat "$file")" 2>/dev/null; then
-            say "$(basename "$file" .pid) runs (pid $(cat "$file"))"
-        else
-            say "$(basename "$file" .pid) does not run"
-        fi
+    local unit
+    for unit in "virtax-storage-$node" "virtax-worker-$node"; do
+        say "$unit: $(systemctl show -p ActiveState -p MainPID -p NRestarts "$unit" 2>/dev/null | tr '\n' ' ')"
     done
     say "vmm processes: $(ls "$directory"/vmm/*.sock 2>/dev/null | wc -l), taps: $(ip -o link show | grep -c 'virtax-x'), module: $(grep -c '^virtax_host ' /proc/modules)"
     say "$node as the cluster has it: $(api cluster Node "{\"node\": \"$node\"}" 2>&1 | jq -c . 2>/dev/null)"
@@ -96,6 +93,7 @@ node_down() {
             say "$node is still a member of the cluster (it has machines placed on it): its copy of the cluster's state stays in $keeps/$node for the next 'node up'"
         fi
     fi
+    units_down "$node"
     ended "$directory/worker.pid"
     vmms_down "$node"
     for pid in $(ls /proc | grep -E '^[0-9]+$'); do
