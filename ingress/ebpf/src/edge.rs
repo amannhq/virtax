@@ -1,8 +1,8 @@
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::{Address, Config, MOST_BLOCKS, Net, Public, hardware, place};
+use virtax_network_maps::{Address, Config, MOST_BLOCKS, Net, Public, hardware, place, wrapped};
 
 use crate::decision::{Outcome, Reason};
-use crate::flow::{End, Flow, Point, readdress};
+use crate::flow::{End, Flow, Point, back, flow_key, readdress};
 use crate::maps;
 
 enum Place {
@@ -53,12 +53,15 @@ fn decide(ctx: &TcContext, config: &Config) -> Outcome {
     if readdress(ctx, hardware(machine.address), hardware(source)).is_err() {
         return Outcome::drop(Reason::Rewriting);
     }
+    let entered = flow_key(machine, flow.source, flow.transport);
+    maps::entered(&entered, back(flow.destination));
     match place {
         Place::Here { ifindex } => {
+            maps::through(&entered, config.this);
             maps::seen(machine.address);
             Outcome::redirect(ifindex, machine.address)
         }
-        Place::There { worker } => Outcome::wrap(ctx, config, worker),
+        Place::There { worker } => Outcome::wrap(ctx, config, worker, wrapped::PUBLIC),
     }
 }
 

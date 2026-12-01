@@ -2,7 +2,7 @@ use aya_ebpf::programs::TcContext;
 use virtax_network_maps::{Config, wrapped};
 
 use crate::decision::{Decision, Reason};
-use crate::packet::{self, Frame, IPV4, same};
+use crate::packet::{self, End, Frame, IPV4, same};
 use crate::wrap;
 use crate::{deliver, maps};
 
@@ -38,7 +38,14 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 2]) -> Decision {
             Decision::Drop(Reason::NoRoute)
         };
     };
-    if deliver::here(&net).is_none() {
+    let here = deliver::here(&net).is_some();
+    if here
+        && wrapping.wrapped == wrapped::PUBLIC
+        && let Some(flow) = packet.flow(End::Destination)
+    {
+        maps::entered(&flow, wrapping.source);
+    }
+    if !here {
         return if wrapping.wrapped == wrapped::SENT_ON {
             Decision::Drop(Reason::SentOnTwice)
         } else {

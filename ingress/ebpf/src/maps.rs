@@ -1,8 +1,10 @@
 use aya_ebpf::bindings::BPF_ANY;
 use aya_ebpf::helpers::bpf_ktime_get_ns;
 use aya_ebpf::macros::map;
-use aya_ebpf::maps::{Array, HashMap};
-use virtax_network_maps::{Address, Back, Config, Host, Net, PortKey, Public, Trace, flags, most};
+use aya_ebpf::maps::{Array, HashMap, LruHashMap};
+use virtax_network_maps::{
+    Address, Back, Config, FlowKey, Host, Net, PortKey, Public, Through, Trace, flags, most,
+};
 
 #[map(name = "VIRTAX_NETS")]
 static NETS: HashMap<Address, Net> = HashMap::pinned(most::NETS, 0);
@@ -13,8 +15,11 @@ static UNDERLAYS: HashMap<Address, Host> = HashMap::pinned(most::HOSTS, 0);
 #[map(name = "VIRTAX_PUBLIC")]
 static PUBLIC: HashMap<PortKey, Public> = HashMap::pinned(most::PORTS, 0);
 
-#[map(name = "VIRTAX_BACK")]
-static BACK: HashMap<PortKey, Back> = HashMap::pinned(most::PORTS, 0);
+#[map(name = "VIRTAX_ENTERED")]
+static ENTERED: LruHashMap<FlowKey, Back> = LruHashMap::pinned(most::FLOWS, 0);
+
+#[map(name = "VIRTAX_FLOWS")]
+static FLOWS: LruHashMap<FlowKey, Through> = LruHashMap::pinned(most::FLOWS, 0);
 
 #[map(name = "VIRTAX_SEEN")]
 static SEEN: HashMap<Address, u64> = HashMap::pinned(most::NETS, 0);
@@ -43,9 +48,31 @@ pub fn public(key: &PortKey) -> Option<&'static Public> {
     unsafe { PUBLIC.get(key) }
 }
 
-pub fn back(key: &PortKey) -> Option<Back> {
+pub fn entered(key: &FlowKey, public: Back) {
+    let known = match ENTERED.get_ptr(key) {
+        // SAFETY: the pointer is the map's value for this key, valid for the program's run.
+        Some(at) => unsafe { (*at).address == public.address && (*at).port == public.port },
+        None => false,
+    };
+    if !known {
+        let _ = ENTERED.insert(key, &public, u64::from(BPF_ANY));
+    }
+}
+
+pub fn back(key: &FlowKey) -> Option<Back> {
     // SAFETY: as in net.
-    unsafe { BACK.get(key).copied() }
+    unsafe { ENTERED.get(key).copied() }
+}
+
+pub fn through(key: &FlowKey, ingress: Address) {
+    let known = match FLOWS.get_ptr(key) {
+        // SAFETY: the pointer is the map's value for this key, valid for the program's run.
+        Some(at) => unsafe { (*at).ingress == ingress },
+        None => false,
+    };
+    if !known {
+        let _ = FLOWS.insert(key, &Through { ingress }, u64::from(BPF_ANY));
+    }
 }
 
 pub fn seen(address: Address) {

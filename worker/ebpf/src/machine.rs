@@ -1,12 +1,10 @@
 use aya_ebpf::bindings::TC_ACT_REDIRECT;
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::{
-    Address, Config, Hardware, PortKey, Trace, hardware, protocol, reason, wrapped,
-};
+use virtax_network_maps::{Address, Config, Hardware, Trace, hardware, protocol, reason, wrapped};
 
 use crate::decision::{Decision, Reason};
 use crate::egress::{self, Leaving};
-use crate::packet::{self, ARP, Frame, IPV4, Packet, same};
+use crate::packet::{self, ARP, End, Frame, IPV4, Packet, same};
 use crate::{arp, deliver, dhcp, maps};
 
 const DHCP_CLIENT: [u8; 2] = 68u16.to_be_bytes();
@@ -71,6 +69,15 @@ fn route(
         return Decision::Drop(Reason::Spoofed);
     }
     maps::seen(source);
+    if let Some(ingress) = packet
+        .flow(End::Source)
+        .and_then(|flow| maps::through(&flow))
+    {
+        return Decision::Wrap {
+            remote: ingress,
+            wrapped: wrapped::PUBLIC,
+        };
+    }
     let destination = packet.ip.destination;
     if let Some(net) = maps::net(destination) {
         let one_network = maps::net(source).is_some_and(|sender| sender.network == net.network);
@@ -89,20 +96,6 @@ fn route(
         };
     }
     let ports = packet.ports();
-    if let Some(ports) = ports {
-        let key = PortKey {
-            address: source,
-            port: ports.source,
-            protocol: packet.ip.protocol,
-            _pad: 0,
-        };
-        if let Some(reply) = maps::reply(&key) {
-            return Decision::Wrap {
-                remote: reply.ingress,
-                wrapped: wrapped::NORMAL,
-            };
-        }
-    }
     let leaving = Leaving {
         destination,
         protocol: packet.ip.protocol,

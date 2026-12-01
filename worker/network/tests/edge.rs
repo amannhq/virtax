@@ -8,8 +8,8 @@ use aya::programs::SchedClassifier;
 use aya::{Ebpf, EbpfLoader, Pod};
 use tempfile::TempDir;
 use virtax_network_maps::{
-    Address, Back, Block, Config, Hardware, Host, MOST_BLOCKS, MOST_NAME_SERVERS, Net, PortKey,
-    Public, Trace, flags, hardware, host, names, place, protocol, reason, wrapped,
+    Address, Block, Config, FlowKey, Hardware, Host, MOST_BLOCKS, MOST_NAME_SERVERS, Net, PortKey,
+    Public, Through, Trace, flags, hardware, host, names, place, protocol, reason, wrapped,
 };
 
 // The TC actions of linux/pkt_cls.h, and TCX_NEXT of linux/bpf.h.
@@ -41,6 +41,7 @@ const GUARDED_PORT: u16 = 443;
 const OPEN_PORT: u16 = 80;
 const CLOSED_PORT: u16 = 22;
 const LOCAL_PORT: u16 = 8443;
+const SAME_TARGET_PORT: u16 = 8000;
 
 const CALLER: Address = [198, 51, 100, 9];
 const CALLER_PORT: u16 = 40000;
@@ -232,20 +233,12 @@ impl Kernel {
             (OPEN_PORT, protocol::TCP, MACHINE, None),
             (CLOSED_PORT, protocol::TCP, MACHINE, Some(&[][..])),
             (LOCAL_PORT, protocol::TCP, LOCAL_MACHINE, None),
+            (SAME_TARGET_PORT, protocol::TCP, MACHINE, None),
         ] {
             ports
                 .insert(&key(PUBLIC, port, transport), &public(to, from), 0)
                 .expect("public port");
         }
-
-        let back = Back {
-            address: PUBLIC,
-            port: GUARDED_PORT.to_be_bytes(),
-            _pad: [0; 2],
-        };
-        self.hash::<PortKey, Back>(names::BACK)
-            .insert(&key(MACHINE, MACHINE_PORT, protocol::TCP), &back, 0)
-            .expect("back");
     }
 
     fn hash<K: Pod, V: Pod>(&mut self, name: &str) -> HashMap<&mut MapData, K, V> {
@@ -262,9 +255,10 @@ impl Kernel {
         self.run(Program::AtTheEdge, packet, &SkBuff::default())
     }
 
-    fn back_out(&mut self, packet: &[u8], wrapper: Address) -> Run {
+    fn back_out(&mut self, packet: &[u8], wrapper: Address, wrapping: u32) -> Run {
         let mut context = SkBuff::default();
         context.cb[0] = u32::from_be_bytes(wrapper);
+        context.cb[1] = wrapping;
         self.run(Program::BackOut, packet, &context)
     }
 
@@ -418,21 +412,29 @@ fn packet(transport: Transport, ends: &Ends) -> Vec<u8> {
 }
 
 fn inward(transport: Transport, from: Address, port: u16) -> Vec<u8> {
+    inward_from(transport, (from, CALLER_PORT), port)
+}
+
+fn inward_from(transport: Transport, from: (Address, u16), port: u16) -> Vec<u8> {
     packet(
         transport,
         &Ends {
-            source: (from, CALLER_PORT),
+            source: from,
             destination: (PUBLIC, port),
         },
     )
 }
 
 fn answer(from: Address) -> Vec<u8> {
+    answer_to(from, (CALLER, CALLER_PORT))
+}
+
+fn answer_to(from: Address, to: (Address, u16)) -> Vec<u8> {
     packet(
         Transport::Tcp,
         &Ends {
             source: (from, MACHINE_PORT),
-            destination: (CALLER, CALLER_PORT),
+            destination: to,
         },
     )
 }
@@ -473,7 +475,7 @@ fn assert_wrapped_to_the_worker(run: &Run) {
     assert_eq!(run.action, REDIRECTED);
     assert_eq!(run.trace.ifindex, TUNNEL);
     assert_eq!(run.trace.remote, WORKER);
-    assert_eq!(run.trace.wrapped, wrapped::NORMAL);
+    assert_eq!(run.trace.wrapped, wrapped::PUBLIC);
     assert_eq!(run.packet[..6], hardware(MACHINE));
     assert_eq!(run.packet[6..12], hardware(THIS_HOST));
 }
@@ -538,6 +540,19 @@ fn a_port_to_a_machine_on_this_node_goes_to_its_tap() {
         destination: (LOCAL_MACHINE, MACHINE_PORT),
     };
     assert_carries(&run.packet, Transport::Tcp, &ends);
+    let flow = FlowKey {
+        machine: LOCAL_MACHINE,
+        caller: CALLER,
+        machine_port: MACHINE_PORT.to_be_bytes(),
+        caller_port: CALLER_PORT.to_be_bytes(),
+        protocol: protocol::TCP,
+        _pad: [0; 3],
+    };
+    let through = kernel
+        .hash::<FlowKey, Through>(names::FLOWS)
+        .get(&flow, 0)
+        .expect("the machine's answers go back through this node");
+    assert_eq!(through.ingress, THIS_HOST);
 }
 
 #[test]
@@ -586,22 +601,54 @@ fn outside_network() {
     assert!(status.success(), "setting up the outside network");
 }
 
+fn assert_left(run: &Run, under: u16, to: (Address, u16)) {
+    assert_eq!(run.action, REDIRECTED);
+    assert_eq!(run.trace.ifindex, CARD);
+    assert_eq!(run.trace.remote, to.0);
+    assert_eq!(run.packet[..6], CALLER_HARDWARE);
+    assert_eq!(run.packet[6..12], CARD_HARDWARE);
+    let ends = Ends {
+        source: (PUBLIC, under),
+        destination: to,
+    };
+    assert_carries(&run.packet, Transport::Tcp, &ends);
+}
+
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn a_machines_answer_leaves_under_the_public_port() {
     outside_network();
     let mut kernel = Kernel::new();
-    let run = kernel.back_out(&answer(MACHINE), WORKER);
-    assert_eq!(run.action, REDIRECTED);
-    assert_eq!(run.trace.ifindex, CARD);
-    assert_eq!(run.trace.remote, CALLER);
-    assert_eq!(run.packet[..6], CALLER_HARDWARE);
-    assert_eq!(run.packet[6..12], CARD_HARDWARE);
-    let ends = Ends {
-        source: (PUBLIC, GUARDED_PORT),
-        destination: (CALLER, CALLER_PORT),
-    };
-    assert_carries(&run.packet, Transport::Tcp, &ends);
+    assert_wrapped_to_the_worker(&kernel.at_the_edge(&inward(
+        Transport::Tcp,
+        CALLER,
+        GUARDED_PORT,
+    )));
+    let run = kernel.back_out(&answer(MACHINE), WORKER, wrapped::PUBLIC);
+    assert_left(&run, GUARDED_PORT, (CALLER, CALLER_PORT));
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn two_ports_to_one_target_each_answer_under_the_port_its_call_came_to() {
+    outside_network();
+    let mut kernel = Kernel::new();
+    let first = (CALLER, CALLER_PORT);
+    let second = (CALLER, CALLER_PORT + 1);
+    assert_wrapped_to_the_worker(&kernel.at_the_edge(&inward_from(
+        Transport::Tcp,
+        first,
+        OPEN_PORT,
+    )));
+    assert_wrapped_to_the_worker(&kernel.at_the_edge(&inward_from(
+        Transport::Tcp,
+        second,
+        SAME_TARGET_PORT,
+    )));
+    let run = kernel.back_out(&answer_to(MACHINE, second), WORKER, wrapped::PUBLIC);
+    assert_left(&run, SAME_TARGET_PORT, second);
+    let run = kernel.back_out(&answer_to(MACHINE, first), WORKER, wrapped::PUBLIC);
+    assert_left(&run, OPEN_PORT, first);
 }
 
 #[test]
@@ -611,7 +658,12 @@ fn an_answer_with_no_route_out_is_dropped() {
     let unshared = unsafe { libc::unshare(libc::CLONE_NEWNET) };
     assert_eq!(unshared, 0);
     let mut kernel = Kernel::new();
-    let run = kernel.back_out(&answer(MACHINE), WORKER);
+    assert_wrapped_to_the_worker(&kernel.at_the_edge(&inward(
+        Transport::Tcp,
+        CALLER,
+        GUARDED_PORT,
+    )));
+    let run = kernel.back_out(&answer(MACHINE), WORKER, wrapped::PUBLIC);
     assert_eq!(run.action, DROPPED);
     assert_eq!(run.trace.reason, reason::NO_ROUTE);
 }
@@ -620,18 +672,64 @@ fn an_answer_with_no_route_out_is_dropped() {
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn an_answer_not_wrapped_by_a_host_is_dropped() {
     let mut kernel = Kernel::new();
-    let run = kernel.back_out(&answer(MACHINE), STRANGER);
+    assert_wrapped_to_the_worker(&kernel.at_the_edge(&inward(
+        Transport::Tcp,
+        CALLER,
+        GUARDED_PORT,
+    )));
+    let run = kernel.back_out(&answer(MACHINE), STRANGER, wrapped::PUBLIC);
     assert_eq!(run.action, DROPPED);
     assert_eq!(run.trace.reason, reason::UNKNOWN_SOURCE);
 }
 
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
-fn what_comes_from_no_public_ports_target_goes_to_the_next_program() {
+fn an_answer_to_no_call_that_came_in_is_dropped() {
     let mut kernel = Kernel::new();
-    for packet in [answer(LOCAL_MACHINE), answer(GATEWAY)] {
-        let run = kernel.back_out(&packet, WORKER);
-        assert_eq!(run.action, NEXT);
-        assert_eq!(run.packet, packet);
+    assert_wrapped_to_the_worker(&kernel.at_the_edge(&inward(
+        Transport::Tcp,
+        CALLER,
+        GUARDED_PORT,
+    )));
+    for packet in [
+        answer_to(MACHINE, (CALLER, CALLER_PORT + 1)),
+        answer_to(MACHINE, (OTHER_CALLER, CALLER_PORT)),
+        answer(LOCAL_MACHINE),
+    ] {
+        let run = kernel.back_out(&packet, WORKER, wrapped::PUBLIC);
+        assert_eq!(run.action, DROPPED);
+        assert_eq!(run.trace.reason, reason::NO_ROUTE);
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn an_answer_after_its_port_is_closed_is_dropped() {
+    let mut kernel = Kernel::new();
+    assert_wrapped_to_the_worker(&kernel.at_the_edge(&inward(Transport::Tcp, CALLER, OPEN_PORT)));
+    kernel
+        .hash::<PortKey, Public>(names::PUBLIC)
+        .remove(&key(PUBLIC, OPEN_PORT, protocol::TCP))
+        .expect("the port closes");
+    let run = kernel.back_out(&answer(MACHINE), WORKER, wrapped::PUBLIC);
+    assert_eq!(run.action, DROPPED);
+    assert_eq!(run.trace.reason, reason::NO_ROUTE);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_is_not_marked_as_an_answer_goes_to_the_next_program_even_from_a_target() {
+    let mut kernel = Kernel::new();
+    assert_wrapped_to_the_worker(&kernel.at_the_edge(&inward(
+        Transport::Tcp,
+        CALLER,
+        GUARDED_PORT,
+    )));
+    for packet in [answer(MACHINE), answer(LOCAL_MACHINE), answer(GATEWAY)] {
+        for wrapping in [wrapped::NORMAL, wrapped::SENT_ON] {
+            let run = kernel.back_out(&packet, WORKER, wrapping);
+            assert_eq!(run.action, NEXT);
+            assert_eq!(run.packet, packet);
+        }
     }
 }

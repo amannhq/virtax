@@ -29,12 +29,20 @@ pub fn wrap(ctx: &TcContext, config: &Config, remote: Address, wrapped: u32) -> 
     if set < 0 { Err(()) } else { Ok(()) }
 }
 
-pub fn wrapper(ctx: &TcContext, config: &Config) -> Option<Address> {
+pub struct Wrapping {
+    pub source: Address,
+    pub wrapped: u32,
+}
+
+pub fn wrapper(ctx: &TcContext, config: &Config) -> Option<Wrapping> {
     if config.flags & flags::TRACE != 0 {
         let skb = ctx.as_ptr().cast::<__sk_buff>();
         // SAFETY: the context is the program's own skb, whose cb a classifier may read.
-        let traced = unsafe { (*skb).cb[0] };
-        return Some(traced.to_be_bytes());
+        let traced = unsafe { [(*skb).cb[0], (*skb).cb[1]] };
+        return Some(Wrapping {
+            source: traced[0].to_be_bytes(),
+            wrapped: traced[1],
+        });
     }
     // SAFETY: bpf_tunnel_key is plain integers, for which zero is a valid value.
     let mut key: bpf_tunnel_key = unsafe { core::mem::zeroed() };
@@ -46,5 +54,8 @@ pub fn wrapper(ctx: &TcContext, config: &Config) -> Option<Address> {
     }
     // SAFETY: the helper fills remote_ipv4 for a tunnel over IPv4, the only kind virtax makes.
     let remote = unsafe { key.__bindgen_anon_1.remote_ipv4 };
-    Some(remote.to_be_bytes())
+    Some(Wrapping {
+        source: remote.to_be_bytes(),
+        wrapped: key.tunnel_id,
+    })
 }

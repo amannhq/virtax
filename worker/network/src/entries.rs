@@ -139,22 +139,10 @@ pub(crate) fn public(route: &PublicRoute) -> Result<maps::Public, Error> {
     Ok(entry)
 }
 
-pub(crate) fn back(route: &PublicRoute) -> maps::Back {
-    maps::Back {
-        address: route.address.octets(),
-        port: route.port.to_be_bytes(),
-        _pad: [0; 2],
-    }
-}
-
-pub(crate) type PublicPorts = (
-    HashMap<maps::PortKey, maps::Public>,
-    HashMap<maps::PortKey, maps::Back>,
-);
-
-pub(crate) fn public_ports(routes: &[PublicRoute]) -> Result<PublicPorts, Error> {
+pub(crate) fn public_ports(
+    routes: &[PublicRoute],
+) -> Result<HashMap<maps::PortKey, maps::Public>, Error> {
     let mut public = HashMap::with_capacity(routes.len());
-    let mut back = HashMap::with_capacity(routes.len());
     for route in routes {
         let outside = port_key(route.address, route.port, route.protocol);
         if public.insert(outside, self::public(route)?).is_some() {
@@ -164,16 +152,8 @@ pub(crate) fn public_ports(routes: &[PublicRoute]) -> Result<PublicPorts, Error>
                 protocol: route.protocol,
             });
         }
-        let machine = port_key(route.to.address, route.to.port, route.protocol);
-        if back.insert(machine, self::back(route)).is_some() {
-            return Err(Error::TargetTwice {
-                address: route.to.address,
-                port: route.to.port,
-                protocol: route.protocol,
-            });
-        }
     }
-    Ok((public, back))
+    Ok(public)
 }
 
 fn flatten(rule: &Rule) -> Vec<maps::Rule> {

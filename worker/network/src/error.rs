@@ -41,14 +41,6 @@ pub enum Error {
         port: u16,
         protocol: Transport,
     },
-    #[error(
-        "two public ports point at {address}:{port} ({protocol:?}): what it sends back goes out under one only"
-    )]
-    TargetTwice {
-        address: Ipv4Addr,
-        port: u16,
-        protocol: Transport,
-    },
     #[error("there is no tap {0}")]
     NoTap(TapName),
     #[error("there is no net {0} to move")]
