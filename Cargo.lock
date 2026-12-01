@@ -5268,6 +5268,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-install"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "getrandom 0.4.3",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tonic",
+ "tracing",
+ "virtax-cluster",
+ "virtax-control-api",
+ "virtax-program",
+]
+
+[[package]]
 name = "virtax-machine"
 version = "0.0.0"
 dependencies = [

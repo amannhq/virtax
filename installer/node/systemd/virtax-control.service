@@ -1,0 +1,16 @@
+[Unit]
+Description=Virtax control plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=VIRTAX_LOG=info
+StateDirectory=virtax/control
+ExecStart=/usr/local/bin/virtax-control --config /etc/virtax/control.toml
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

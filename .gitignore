@@ -3,3 +3,5 @@ node_modules/
 /console/spa/dist
 /sdk/typescript/dist
 /sdk/typescript/proto
+dist/
+.virtax-state/

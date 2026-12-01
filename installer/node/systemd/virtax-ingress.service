@@ -1,0 +1,18 @@
+[Unit]
+Description=Virtax ingress node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=VIRTAX_LOG=info
+EnvironmentFile=-/etc/virtax/ingress.env
+StateDirectory=virtax/ingress
+ExecStart=/usr/local/bin/virtax-ingress --config /etc/virtax/ingress.toml $VIRTAX_INGRESS_ARGS
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

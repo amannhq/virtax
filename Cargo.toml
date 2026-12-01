@@ -11,6 +11,7 @@ members = [
     "guest/init/proto",
     "guest/kernel",
     "ingress/bin",
+    "installer",
     "machine",
     "plugins/try",
     "program",
