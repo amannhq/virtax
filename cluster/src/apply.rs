@@ -986,11 +986,16 @@ fn hold_addresses(state: &mut proto::State, hold: proto::HoldAddresses) -> Appli
             .iter_mut()
             .find(|range| range.name == held.range)
         {
-            Some(range) => range.held.push(entry),
+            Some(range) => {
+                range.r#use = held.r#use;
+                range.blocks = held.blocks;
+                range.held.push(entry);
+            }
             None => state.ranges.push(proto::Range {
                 name: held.range,
+                r#use: held.r#use,
+                blocks: held.blocks,
                 held: vec![entry],
-                ..Default::default()
             }),
         }
     }
