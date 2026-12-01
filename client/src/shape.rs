@@ -1045,6 +1045,7 @@ mod tests {
                             egress: Some(machine::Egress {
                                 egress: Some(machine::egress::Egress::Everything(false)),
                             }),
+                            names: Vec::new(),
                         })),
                     },
                 ],

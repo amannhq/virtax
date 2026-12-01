@@ -1239,6 +1239,7 @@ fn placed_device(
                 egress: Some(net.egress.unwrap_or(model::Egress {
                     egress: Some(model::egress::Egress::Everything(true)),
                 })),
+                names: Vec::new(),
             }))
         }
         None => Err(malformed("the device's kind")),

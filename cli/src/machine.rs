@@ -866,6 +866,7 @@ impl Plug {
                     network: self.thing,
                     address: self.address,
                     egress: None,
+                    names: Vec::new(),
                 })),
             },
         };

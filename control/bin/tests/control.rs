@@ -304,6 +304,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
                     network: network.id.clone(),
                     address: None,
                     egress: None,
+                    names: Vec::new(),
                 })),
             }],
             on: None,

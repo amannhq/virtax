@@ -25,6 +25,7 @@ service Machine {
   rpc Plug(PlugRequest) returns (virtax.cluster.Placed);
   rpc Unplug(UnplugRequest) returns (virtax.cluster.Placed);
   rpc Egress(EgressRequest) returns (virtax.cluster.Placed);
+  rpc Names(NamesRequest) returns (virtax.cluster.Placed);
   rpc Console(stream ConsoleRequest) returns (stream Chunk);
 }
 
@@ -125,6 +126,12 @@ message PlugRequest {
 message UnplugRequest {
   string machine = 1;
   string name = 2;
+}
+
+message NamesRequest {
+  string machine = 1;
+  string net = 2;
+  repeated string names = 3;
 }
 
 message EgressRequest {
