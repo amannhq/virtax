@@ -159,8 +159,13 @@ pub fn collect(state: &mut proto::State) {
         .iter()
         .map(|machine| machine.id.clone())
         .collect();
+    let moving = state
+        .machines
+        .iter()
+        .any(|machine| machine.moving.is_some());
     state.taken.retain(|taken| {
         points.contains(&taken.point)
+            || (moving && taken.machine.is_empty())
             || (!taken.machine.is_empty() && machines.contains(&taken.machine))
             || state
                 .machines
