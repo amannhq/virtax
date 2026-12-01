@@ -54,6 +54,8 @@ pub struct Engine {
     forgetting: RwLock<()>,
     pub(super) memory_work: Mutex<HashMap<MemoryLayerName, InUse>>,
     pub(super) saves: Mutex<HashMap<MemoryLayerName, Arc<super::memory::OneSave>>>,
+    pub(super) tight: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) wanted: Arc<(Mutex<u64>, std::sync::Condvar)>,
 }
 
 impl From<StoreError> for EngineError {
@@ -102,7 +104,8 @@ impl Engine {
             })?;
         }
         let pools = super::place::Pools::new(node, segment, pools)?;
-        let writer = super::store::chunk_writer();
+        let tight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = super::store::chunk_writer(Arc::clone(&tight));
         let volumes: Arc<Mutex<HashMap<VolumeName, Slot>>> = Arc::default();
         let engine = Arc::new(Engine {
             shared: Arc::new(Shared::new(
@@ -120,6 +123,8 @@ impl Engine {
             forgetting: RwLock::new(()),
             memory_work: Mutex::new(HashMap::new()),
             saves: Mutex::new(HashMap::new()),
+            tight,
+            wanted: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
         });
         let shared = Arc::clone(&engine.shared);
         engine
@@ -139,6 +144,7 @@ impl Engine {
                 }
             });
         engine.clear_dropped();
+        Engine::keep_room(&engine);
         Ok(engine)
     }
 

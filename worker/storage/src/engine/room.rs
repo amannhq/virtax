@@ -2,8 +2,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 use std::time::SystemTime;
 
 use super::cluster::LayerName;
@@ -169,5 +170,66 @@ impl Engine {
             freed += dropped;
         }
         freed
+    }
+
+    /// Starts the thread that makes room whenever `room_seen` asks for it.
+    pub(super) fn keep_room(engine: &Arc<Engine>) {
+        let weak = Arc::downgrade(engine);
+        let wanted = Arc::clone(&engine.wanted);
+        let shared = Arc::clone(&engine.shared);
+        engine.shared.spawn("virtax-room".to_owned(), move || {
+            while !shared.is_stopped() {
+                let want = {
+                    let (amount, asked) = &*wanted;
+                    let mut amount = amount.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *amount == 0 {
+                        amount = asked
+                            .wait_timeout(amount, Duration::from_secs(1))
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0;
+                    }
+                    std::mem::take(&mut *amount)
+                };
+                if want == 0 {
+                    continue;
+                }
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                let freed = engine.make_room(want);
+                tracing::info!(want, freed, "room was made on the worker's disk");
+            }
+        });
+    }
+
+    /// What the file system the local layers are on has free, of `total`,
+    /// against the `reserve` under which a disk's writes wait. Under the
+    /// reserve and a margin of 1/64 of the disk, room is made for twice the
+    /// margin above the reserve; and until there is that much free, what a
+    /// read fetches from the pool is not kept.
+    pub fn room_seen(&self, free: u64, reserve: u64, total: u64) {
+        let margin = total / 64;
+        let enough = reserve.saturating_add(2 * margin);
+        let tight = free < enough;
+        if self.tight.swap(tight, Ordering::AcqRel) != tight {
+            match tight {
+                true => tracing::info!(
+                    free,
+                    reserve,
+                    "the worker's disk is short: fetched chunks are not kept"
+                ),
+                false => tracing::info!(
+                    free,
+                    reserve,
+                    "the worker's disk has room again: fetched chunks are kept"
+                ),
+            }
+        }
+        if free < reserve.saturating_add(margin) {
+            let (amount, asked) = &*self.wanted;
+            let mut amount = amount.lock().unwrap_or_else(PoisonError::into_inner);
+            *amount = (*amount).max(enough - free);
+            asked.notify_one();
+        }
     }
 }

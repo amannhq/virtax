@@ -2687,3 +2687,67 @@ fn local_copies_of_what_is_in_the_pool_are_dropped_while_reads_go_on_and_read_ba
     );
     model.check(&again.warm(&volume).expect("warm again from the pool"));
 }
+
+#[test]
+fn a_disk_short_of_room_has_its_cache_dropped_and_what_reads_fetch_is_not_kept_until_there_is_room()
+{
+    let place = Place::small();
+    let size = 16 * MIB;
+    let volume = VolumeName::from("v");
+    place.record.put("v", size, &[], Some("v-0"), None);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(size);
+    scribble(&mut model, &disk, 91, 200);
+    disk.flush().expect("a flush");
+    drop(disk);
+    engine.drop_volume(&volume).expect("drop");
+    let frozen = place
+        .record
+        .told()
+        .iter()
+        .find_map(|told| match told {
+            Told::Frozen { live, .. } => Some(live.clone()),
+            _ => None,
+        })
+        .expect("the written layer is frozen when the volume is dropped");
+    place
+        .record
+        .put("v", size, &["v-0"], Some(frozen.as_str()), Some("worker-1"));
+
+    let other = place.worker("worker-1");
+    let theirs = place.dir.path().join("worker-1").join("layers");
+    let read = other.warm(&volume).expect("warm on another worker");
+    model.check(&read);
+    let cached = on_disk(&theirs);
+    assert!(cached >= 4 * MIB, "what was read is kept: {cached}");
+
+    let total = 1 << 40;
+    other.room_seen(0, 0, total);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while on_disk(&theirs) * 2 > cached {
+        assert!(std::time::Instant::now() < deadline, "room is made");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let short = on_disk(&theirs);
+    for _ in 0..3 {
+        model.check(&read);
+    }
+    assert!(
+        on_disk(&theirs) <= short + MIB,
+        "while the disk is short what reads fetch is not kept: {short} then {}",
+        on_disk(&theirs)
+    );
+
+    other.room_seen(total, 0, total);
+    model.check(&read);
+    other.settle(Duration::from_secs(1));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while on_disk(&theirs) < cached / 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "with room again what is read is kept"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}

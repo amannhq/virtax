@@ -112,6 +112,14 @@ pub async fn serve(
         vhost::BUDGET,
     )
     .map_err(Error::Room)?;
+    {
+        let engine = Arc::downgrade(&engine);
+        watcher.tell_room(move |free, reserve| {
+            if let Some(engine) = engine.upgrade() {
+                engine.room_seen(free.free, reserve, free.total);
+            }
+        });
+    }
     let blocks = Arc::new(blocks::Blocks::new(
         engine.clone(),
         watcher,

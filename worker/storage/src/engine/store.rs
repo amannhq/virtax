@@ -57,13 +57,20 @@ pub struct Stored {
     fetch: Arc<Fetch>,
 }
 
-pub fn chunk_writer() -> mpsc::Sender<Stored> {
+/// Keeps each fetched chunk on the worker's disk, unless the disk is `tight`:
+/// then the chunk is only handed to whoever waits for it, so that what a read
+/// brings from the pool does not fill the disk again as room is being made.
+pub fn chunk_writer(tight: Arc<std::sync::atomic::AtomicBool>) -> mpsc::Sender<Stored> {
     let (sender, receiver) = mpsc::channel::<Stored>();
     std::thread::Builder::new()
         .name("virtax-chunks".to_owned())
         .spawn(move || {
             for stored in receiver {
-                stored.store.keep(&stored.fetch);
+                if tight.load(Ordering::Acquire) {
+                    stored.store.fetch_ended(stored.fetch.chunk);
+                } else {
+                    stored.store.keep(&stored.fetch);
+                }
             }
         })
         .map_err(|error| tracing::error!(%error, "the chunk writer did not start"))
@@ -615,7 +622,7 @@ impl LayerStore {
         self.fetch_ended(fetch.chunk);
     }
 
-    fn fetch_ended(&self, chunk: u64) {
+    pub(super) fn fetch_ended(&self, chunk: u64) {
         if let Ok(mut fetching) = self.fetching.lock() {
             fetching.remove(&chunk);
         }
@@ -724,7 +731,7 @@ mod tests {
                 SEGMENT,
                 SEGMENT / 2,
                 opening,
-                chunk_writer(),
+                chunk_writer(Arc::default()),
             )
             .expect("the store opens")
             .expect("the store is there")
