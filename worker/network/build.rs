@@ -1,29 +1,46 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const PROGRAMS: &str = "virtax-worker-ebpf";
+struct Programs {
+    directory: &'static str,
+    name: &'static str,
+}
+
+const OBJECTS: [Programs; 2] = [
+    Programs {
+        directory: "../ebpf",
+        name: "virtax-worker-ebpf",
+    },
+    Programs {
+        directory: "../../ingress/ebpf",
+        name: "virtax-ingress-ebpf",
+    },
+];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out = PathBuf::from(std::env::var("OUT_DIR")?);
-    programs(Path::new("../ebpf"), &out)
+    println!("cargo::rerun-if-changed=maps/src");
+    for programs in OBJECTS {
+        build(&programs, &out)?;
+    }
+    Ok(())
 }
 
-fn programs(crate_dir: &Path, out: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn build(programs: &Programs, out: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let crate_dir = Path::new(programs.directory);
     for watched in [
         "src",
         "Cargo.toml",
         "Cargo.lock",
         "rust-toolchain.toml",
         ".cargo",
-        "../network/maps/src",
-        "../network/maps/Cargo.toml",
     ] {
         println!(
             "cargo::rerun-if-changed={}",
             crate_dir.join(watched).display()
         );
     }
-    let target = out.join("ebpf");
+    let target = out.join("target").join(programs.name);
     let mut cargo = Command::new("cargo");
     cargo
         .current_dir(crate_dir)
@@ -44,11 +61,13 @@ fn programs(crate_dir: &Path, out: &Path) -> Result<(), Box<dyn std::error::Erro
     }
     let status = cargo.status()?;
     if !status.success() {
-        return Err(format!("building the packet programs failed: {status}").into());
+        return Err(format!("building {} failed: {status}", programs.name).into());
     }
     std::fs::copy(
-        target.join("bpfel-unknown-none/release").join(PROGRAMS),
-        out.join(PROGRAMS),
+        target
+            .join("bpfel-unknown-none/release")
+            .join(programs.name),
+        out.join(programs.name),
     )?;
     Ok(())
 }

@@ -1,3 +1,4 @@
+mod edge;
 mod entries;
 mod error;
 mod model;
@@ -9,6 +10,7 @@ mod system;
 #[cfg(test)]
 mod tests;
 
+pub use edge::edge_programs;
 pub use error::Error;
 pub use model::{
     Action, Block, CardName, Egress, HostKind, HostRoute, NetRoute, NetworkId, Outside, Place,
