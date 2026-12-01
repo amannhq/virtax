@@ -50,6 +50,27 @@ fn memory(meminfo: &str) -> Option<f64> {
     Some(1.0 - available / total)
 }
 
+/// The kibibytes /proc/meminfo gives for `name`, in bytes.
+fn bytes(meminfo: &str, name: &str) -> Option<u64> {
+    let kib: u64 = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix(name))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    kib.checked_mul(1024)
+}
+
+/// How much of the host's memory is in use now: all of it but what the kernel
+/// could hand out without swapping. The host module's pages for machines count
+/// in it; the page cache does not.
+fn memory_in_use(meminfo: &str) -> Option<u64> {
+    let total = bytes(meminfo, "MemTotal:")?;
+    let available = bytes(meminfo, "MemAvailable:")?;
+    Some(total.saturating_sub(available))
+}
+
 fn memory_total(meminfo: &str) -> Option<u64> {
     let kib: u64 = meminfo
         .lines()
@@ -93,6 +114,7 @@ pub async fn measure<C: Cluster>(cluster: Arc<C>, stop: CancellationToken) {
             memory: memory(&read("/proc/meminfo")).unwrap_or(0.0),
             cpus: u32::try_from(cpus).unwrap_or(u32::MAX),
             memory_total: memory_total(&read("/proc/meminfo")).unwrap_or(0),
+            memory_in_use: memory_in_use(&read("/proc/meminfo")),
         };
         before = after;
         cluster.usage(usage).await;
@@ -102,6 +124,13 @@ pub async fn measure<C: Cluster>(cluster: Arc<C>, stop: CancellationToken) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_in_use_is_all_but_what_the_kernel_could_hand_out() {
+        let meminfo = "MemTotal:       1000 kB\nMemFree:          10 kB\nMemAvailable:    250 kB\nCached:         600 kB\n";
+        assert_eq!(memory_in_use(meminfo), Some(750 * 1024));
+        assert_eq!(memory_in_use("MemTotal: 1000 kB\n"), None);
+    }
 
     #[test]
     fn usage_is_read_from_what_the_kernel_counts() {
