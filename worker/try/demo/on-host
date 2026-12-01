@@ -135,6 +135,34 @@ identity() {
     } >"$directory/stand-in.toml"
 }
 
+run_kept() {
+    local unit=$1 log=$2 pidfile=$3
+    shift 3
+    if [ -n "${supervised:-}" ]; then
+        systemctl stop "$unit" 2>/dev/null
+        systemctl reset-failed "$unit" 2>/dev/null
+        systemd-run --quiet --unit="$unit" --collect \
+            -p Restart=always -p RestartSec=2 -p KillMode=process -p TimeoutStopSec=15 \
+            -p StandardInput=null -p "StandardOutput=append:$log" -p "StandardError=append:$log" \
+            --setenv=VIRTAX_LOG="${VIRTAX_LOG:-info}" -- "$@"
+        systemctl show -p MainPID --value "$unit" >"$pidfile"
+    else
+        VIRTAX_LOG=${VIRTAX_LOG:-info} setsid "$@" </dev/null >>"$log" 2>&1 &
+        echo $! >"$pidfile"
+    fi
+}
+
+units_down() {
+    local node=$1 unit
+    for unit in "virtax-worker-$node" "virtax-storage-$node"; do
+        if systemctl list-units --all --no-legend "$unit.service" 2>/dev/null | grep -q .; then
+            systemctl stop "$unit" 2>/dev/null
+            systemctl reset-failed "$unit" 2>/dev/null
+            say "$unit is stopped for good"
+        fi
+    done
+}
+
 wait_for() {
     local socket=$1 pid=$2 log=$3
     for _ in $(seq 300); do
@@ -151,12 +179,11 @@ wait_for() {
 
 storage_up() {
     local node=$1 directory=$remote/run/$1
-    VIRTAX_LOG=${VIRTAX_LOG:-info} setsid "$bin/virtax-worker" storage --config "$directory/storage.toml" \
-        --blocks "$directory/storage/blocks.sock" --link "$directory/storage/link.sock" \
-        </dev/null >>"$directory/storage.log" 2>&1 &
-    echo $! >"$directory/storage.pid"
+    run_kept "virtax-storage-$node" "$directory/storage.log" "$directory/storage.pid" \
+        "$bin/virtax-worker" storage --config "$directory/storage.toml" \
+        --blocks "$directory/storage/blocks.sock" --link "$directory/storage/link.sock"
     started+=("$directory/storage.pid")
-    wait_for "$directory/storage/link.sock" "$!" "$directory/storage.log"
+    wait_for "$directory/storage/link.sock" "$(cat "$directory/storage.pid")" "$directory/storage.log"
     say "backend: virtax-worker storage, our own storage server, serves $node's blocks over vhost-user-blk (pid $(cat "$directory/storage.pid"), host id ${host_ids[$node]})"
 }
 
