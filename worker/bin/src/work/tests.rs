@@ -3,10 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use prost::Message;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, Streaming};
+use virtax_init_proto::init;
 use virtax_storage as wire;
 use virtax_storage::storage_link_server::{StorageLink, StorageLinkServer};
 use virtax_vmm::vmm_server::{Vmm, VmmServer};
@@ -117,8 +119,10 @@ struct Held {
     taken_with_state: bool,
 }
 
+type Begun = Arc<Mutex<Vec<init::BeginRequest>>>;
+
 #[derive(Clone, Default)]
-struct FakeVmm(Arc<Mutex<Held>>);
+struct FakeVmm(Arc<Mutex<Held>>, Begun);
 
 impl FakeVmm {
     fn busy(&self) -> Result<Response<vmm::Busy>, Status> {
@@ -207,11 +211,47 @@ impl Vmm for FakeVmm {
             bytes: vec![7, 7, 7],
         }))
     }
+
+    async fn call(
+        &self,
+        request: Request<Streaming<vmm::CallRequest>>,
+    ) -> Result<Response<tonic::codegen::BoxStream<vmm::Characters>>, Status> {
+        let running = self
+            .0
+            .lock()
+            .unwrap()
+            .holding
+            .as_ref()
+            .map(|(_, phase)| *phase)
+            == Some(machine::Phase::Running.into());
+        if !running {
+            return Err(Status::failed_precondition("the machine does not run"));
+        }
+        let said = request
+            .into_inner()
+            .message()
+            .await?
+            .filter(|said| said.method == "/virtax.init.Init/Begin")
+            .and_then(|said| said.said)
+            .ok_or_else(|| Status::invalid_argument("init is asked nothing it knows"))?;
+        let begun = init::BeginRequest::decode(said.bytes.as_slice())
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let answer = init::BeginAnswer {
+            began: begun.machine.clone(),
+        };
+        self.1.lock().unwrap().push(begun);
+        Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
+            vmm::Characters {
+                bytes: answer.encode_to_vec(),
+            },
+        )]))))
+    }
 }
 
 #[derive(Clone, Default)]
 struct FakeProcesses {
     running: Arc<Mutex<BTreeMap<PathBuf, (CancellationToken, FakeVmm)>>>,
+    begun: Begun,
 }
 
 impl FakeProcesses {
@@ -230,9 +270,15 @@ impl FakeProcesses {
 }
 
 impl Processes for FakeProcesses {
+    fn make_tap(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn remove_tap(&self, _: &str) {}
+
     fn spawn(&self, socket: &Path) -> anyhow::Result<()> {
         let stop = CancellationToken::new();
-        let vmm = FakeVmm::default();
+        let vmm = FakeVmm(Arc::default(), self.begun.clone());
         self.running
             .lock()
             .unwrap()
@@ -402,6 +448,14 @@ impl Maker for FakeMaker {
     }
 }
 
+fn nets() -> crate::inside::Nets {
+    crate::inside::Nets {
+        gateway: "10.64.0.1".parse().unwrap(),
+        largest: 1450,
+        name_servers: vec!["9.9.9.9".parse().unwrap()],
+    }
+}
+
 async fn want(local: &Local, request: Want) -> Vec<String> {
     crate::control::answer(local, request)
         .await
@@ -475,6 +529,7 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
         sockets: sockets.clone(),
         maker: Some(Arc::new(FakeMaker)),
         network: None,
+        nets: nets(),
     })
     .unwrap();
     let working = tokio::spawn(worker.work(stop.clone()));
@@ -684,6 +739,7 @@ async fn a_restarted_worker_finds_its_machines_and_spare_vmms_again() {
             sockets,
             maker: None,
             network: None,
+            nets: nets(),
         })
         .unwrap()
     };
@@ -896,6 +952,7 @@ fn maker_worker(
         sockets: Sockets::default(),
         maker: Some(maker),
         network: None,
+        nets: nets(),
     })
     .unwrap()
 }
@@ -1085,4 +1142,241 @@ async fn an_image_layer_the_pool_cannot_read_is_reported_unreadable_and_others_a
             why: "two segments are its Map segment 0".into(),
         }]
     );
+}
+
+fn begin_of(machine: &str, args: &[&str]) -> Vec<u8> {
+    init::BeginRequest {
+        run: Some(init::Run {
+            command: vec!["/bin/sh".into()],
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            ..Default::default()
+        }),
+        machine: machine.into(),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
+fn eth0(address: &str) -> Vec<Net> {
+    vec![Net {
+        name: "eth0".into(),
+        address: address.into(),
+    }]
+}
+
+fn settings(address: &str) -> Vec<init::NetSettings> {
+    vec![init::NetSettings {
+        net: "eth0".into(),
+        address: address.into(),
+        gateway: "10.64.0.1".into(),
+        largest: 1450,
+        name_servers: vec!["9.9.9.9".into()],
+    }]
+}
+
+fn begun_of(begun: &Begun, machine: &str) -> Vec<init::BeginRequest> {
+    begun
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|told| told.machine == machine)
+        .cloned()
+        .collect()
+}
+
+async fn told_times(begun: &Begun, machine: &str, times: usize) -> Vec<init::BeginRequest> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let told = begun_of(begun, machine);
+            if told.len() >= times {
+                return told;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("init of {machine} is told {times} times"))
+}
+
+#[tokio::test]
+async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_told_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let serving = {
+        let (at, stop, storage) = (
+            link_at.clone(),
+            stop.clone(),
+            FakeStorage {
+                cluster: local.clone(),
+                kept: Arc::default(),
+            },
+        );
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        })
+    };
+    let processes = Arc::new(FakeProcesses::default());
+    want(
+        &local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: eth0("10.64.0.3"),
+            },
+            boot: Boot {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+        },
+    )
+    .await;
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.begin = Some(begin_of("m", &[]));
+            }
+        })
+        .unwrap();
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(link_at, local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let working = tokio::spawn(worker.work(stop.clone()));
+
+    want(&local, phase_of("m", Phase::Running)).await;
+    let booted = told_times(&processes.begun, "m", 1).await;
+    assert_eq!(booted[0].nets, settings("10.64.0.3"));
+    assert_eq!(booted[0].run.as_ref().unwrap().command, vec!["/bin/sh"]);
+
+    want(
+        &local,
+        Want::Capture {
+            machine: "m".into(),
+            point: "p".into(),
+        },
+    )
+    .await;
+    want(&local, until(Awaited::Ready { point: "p".into() })).await;
+    local
+        .change(|state| {
+            let point = state.points[&PointId::from("p")].clone();
+            let taken = point.taken.clone().unwrap();
+            let disks = taken
+                .disks
+                .iter()
+                .map(|disk| {
+                    let copy = VolumeName::from(format!("n.{}", disk.name));
+                    state.copied(&disk.volume, copy.clone()).unwrap();
+                    Disk {
+                        name: disk.name.clone(),
+                        volume: copy,
+                    }
+                })
+                .collect();
+            state.machines.insert(
+                "n".into(),
+                Machine {
+                    shape: Shape {
+                        nets: eth0("10.64.0.4"),
+                        ..point.shape
+                    },
+                    boot: point.boot,
+                    disks,
+                    on: Some("worker-0".into()),
+                    phase: Phase::Stopped,
+                    wanted: Phase::Running,
+                    from: Some("p".into()),
+                    regions: Vec::new(),
+                    begin: Some(begin_of("n", &[])),
+                },
+            );
+        })
+        .unwrap();
+    want(&local, phase_of("n", Phase::Running)).await;
+    let carried = told_times(&processes.begun, "n", 1).await;
+    assert_eq!(carried[0].nets, settings("10.64.0.4"));
+    assert_eq!(processes.taken_with_state(), 1);
+
+    want(
+        &local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    want(&local, phase_of("m", Phase::Hibernated)).await;
+    want(
+        &local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+    want(&local, phase_of("m", Phase::Running)).await;
+    let woken = told_times(&processes.begun, "m", 2).await;
+    assert_eq!(woken[1].nets, settings("10.64.0.3"));
+
+    local
+        .change(|state| {
+            if let Some(n) = state.machines.get_mut(&MachineId::from("n")) {
+                n.begin = Some(begin_of("n", &["-c", "true"]));
+            }
+        })
+        .unwrap();
+    let changed = told_times(&processes.begun, "n", 2).await;
+    assert_eq!(changed[1].run.as_ref().unwrap().args, vec!["-c", "true"]);
+    assert_eq!(changed[1].nets, settings("10.64.0.4"));
+    assert_eq!(begun_of(&processes.begun, "m").len(), 2);
+
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let _ = serving.await;
 }

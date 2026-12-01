@@ -18,6 +18,10 @@ pub trait Processes: Send + Sync + 'static {
     fn spawn(&self, socket: &Path) -> anyhow::Result<()>;
 
     fn end(&self, socket: &Path) -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    fn make_tap(&self, tap: &str) -> anyhow::Result<()>;
+
+    fn remove_tap(&self, tap: &str);
 }
 
 pub struct Program {
@@ -66,6 +70,14 @@ impl Processes for Program {
 
     async fn end(&self, socket: &Path) -> anyhow::Result<()> {
         end(socket).await
+    }
+
+    fn make_tap(&self, tap: &str) -> anyhow::Result<()> {
+        make_tap(tap)
+    }
+
+    fn remove_tap(&self, tap: &str) {
+        remove_tap(tap);
     }
 }
 
@@ -134,7 +146,7 @@ pub fn tap_name(prefix: &str, machine: &str, net: &str) -> String {
     name
 }
 
-pub fn make_tap(name: &str) -> anyhow::Result<()> {
+fn make_tap(name: &str) -> anyhow::Result<()> {
     let _ = ip(&["link", "del", name]);
     ip(&[
         "tuntap",
@@ -149,7 +161,7 @@ pub fn make_tap(name: &str) -> anyhow::Result<()> {
     ip(&["link", "set", name, "up"])
 }
 
-pub fn remove_tap(name: &str) {
+fn remove_tap(name: &str) {
     if let Err(error) = ip(&["link", "del", name]) {
         tracing::debug!("{error:#}");
     }

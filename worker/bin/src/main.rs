@@ -447,11 +447,7 @@ fn network(
         gateway: flags.gateway,
         this: underlay,
         mtu: net::MTU,
-        name_servers: name_servers
-            .iter()
-            .filter_map(|server| server.parse().ok())
-            .take(4)
-            .collect(),
+        name_servers: net::name_servers(name_servers),
         underlay,
         pins: PathBuf::from(virtax_network::PIN_DIRECTORY),
         outside,
@@ -577,6 +573,11 @@ async fn serve<C: cluster::Cluster>(
         sockets: sockets.clone(),
         maker: made,
         network,
+        nets: inside::Nets {
+            gateway: flags.gateway,
+            largest: net::MTU,
+            name_servers: net::name_servers(&nodes.common().name_servers),
+        },
     })?;
     tokio::try_join!(
         async { replica.await?.map_err(anyhow::Error::from) },

@@ -1,3 +1,4 @@
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -7,6 +8,8 @@ use tokio_stream::StreamExt;
 use virtax_init_proto::init;
 use virtax_machine::proto as model;
 use virtax_vmm as vmm;
+
+use crate::state::Net;
 
 const BEGIN: &str = "/virtax.init.Init/Begin";
 const PATIENCE: Duration = Duration::from_secs(120);
@@ -90,6 +93,37 @@ pub fn begin(
     .encode_to_vec()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Nets {
+    pub gateway: Ipv4Addr,
+    pub largest: u16,
+    pub name_servers: Vec<Ipv4Addr>,
+}
+
+impl Nets {
+    pub fn settings(&self, nets: &[Net]) -> Vec<init::NetSettings> {
+        nets.iter()
+            .filter_map(|net| {
+                let address: Ipv4Addr = net.address.parse().ok()?;
+                Some(init::NetSettings {
+                    net: net.name.0.clone(),
+                    address: address.to_string(),
+                    gateway: self.gateway.to_string(),
+                    largest: u32::from(self.largest),
+                    name_servers: self.name_servers.iter().map(ToString::to_string).collect(),
+                })
+            })
+            .collect()
+    }
+}
+
+pub fn told(begin: &[u8], nets: Vec<init::NetSettings>) -> anyhow::Result<init::BeginRequest> {
+    let mut told =
+        init::BeginRequest::decode(begin).context("what init is told is no BeginRequest")?;
+    told.nets = nets;
+    Ok(told)
+}
+
 async fn once(socket: &PathBuf, begin: &[u8]) -> anyhow::Result<init::BeginAnswer> {
     let mut orders = vmm::vmm_client::VmmClient::new(virtax_program::unix_channel(socket));
     let said = tokio_stream::iter([vmm::CallRequest {
@@ -107,7 +141,8 @@ async fn once(socket: &PathBuf, begin: &[u8]) -> anyhow::Result<init::BeginAnswe
         .context("init answered something that is no BeginAnswer")
 }
 
-pub async fn tell(machine: String, socket: PathBuf, begin: Vec<u8>) {
+pub async fn tell(machine: String, socket: PathBuf, told: init::BeginRequest) {
+    let begin = told.encode_to_vec();
     let started = Instant::now();
     loop {
         match once(&socket, &begin).await {
@@ -188,5 +223,54 @@ mod tests {
         assert_eq!(told.env.get("PLAIN").map(String::as_str), Some("yes"));
         assert_eq!(told.env.get("HIDDEN").map(String::as_str), Some("hidden"));
         assert_eq!(told.mounts, mounts);
+    }
+
+    #[test]
+    fn each_net_is_told_with_its_address_the_gateway_the_largest_packet_and_the_name_servers() {
+        let nets = Nets {
+            gateway: Ipv4Addr::new(10, 64, 0, 1),
+            largest: 1450,
+            name_servers: vec![Ipv4Addr::new(9, 9, 9, 9), Ipv4Addr::new(1, 1, 1, 1)],
+        };
+        let shape = [
+            Net {
+                name: "eth0".into(),
+                address: "10.64.0.3".into(),
+            },
+            Net {
+                name: "eth1".into(),
+                address: "10.64.0.9".into(),
+            },
+            Net {
+                name: "eth2".into(),
+                address: String::new(),
+            },
+        ];
+        let begin = init::BeginRequest {
+            machine: "mch_a".into(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let told = told(&begin, nets.settings(&shape)).expect("a begin request");
+        assert_eq!(told.machine, "mch_a");
+        assert_eq!(
+            told.nets,
+            vec![
+                init::NetSettings {
+                    net: "eth0".into(),
+                    address: "10.64.0.3".into(),
+                    gateway: "10.64.0.1".into(),
+                    largest: 1450,
+                    name_servers: vec!["9.9.9.9".into(), "1.1.1.1".into()],
+                },
+                init::NetSettings {
+                    net: "eth1".into(),
+                    address: "10.64.0.9".into(),
+                    gateway: "10.64.0.1".into(),
+                    largest: 1450,
+                    name_servers: vec!["9.9.9.9".into(), "1.1.1.1".into()],
+                },
+            ]
+        );
     }
 }

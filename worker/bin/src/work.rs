@@ -91,6 +91,18 @@ struct Running {
     socket: PathBuf,
     orders: Orders,
     phase: Phase,
+    telling: Option<Telling>,
+}
+
+struct Telling {
+    told: virtax_init_proto::init::BeginRequest,
+    task: tokio::task::AbortHandle,
+}
+
+impl Drop for Telling {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 pub struct Parts<C, P> {
@@ -103,6 +115,7 @@ pub struct Parts<C, P> {
     pub sockets: Sockets,
     pub maker: Option<Arc<dyn Maker>>,
     pub network: Option<Arc<Mutex<virtax_network::Network>>>,
+    pub nets: crate::inside::Nets,
 }
 
 pub struct Worker<C, P> {
@@ -244,6 +257,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                             socket,
                             orders,
                             phase,
+                            telling: None,
                         },
                     );
                 }
@@ -353,13 +367,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         match (local, wanted.wanted) {
             (None, Phase::Running | Phase::Paused) => {
                 self.start(state, id, wanted).await?;
-                if let (Some(begin), Some(running)) = (&wanted.begin, self.running.get(id)) {
-                    tokio::spawn(crate::inside::tell(
-                        id.0.clone(),
-                        running.socket.clone(),
-                        begin.clone(),
-                    ));
-                }
+                self.tell(id, wanted);
                 if wanted.wanted == Phase::Paused {
                     self.order(id, Steer::Pause).await?;
                 }
@@ -406,12 +414,42 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 self.report(id, Phase::Running);
             }
             (Some(phase @ (Phase::Running | Phase::Paused)), _) => {
+                if phase == Phase::Running {
+                    self.tell(id, wanted);
+                }
                 if wanted.phase != phase {
                     self.report(id, phase);
                 }
             }
         }
         Ok(())
+    }
+
+    fn tell(&mut self, id: &MachineId, wanted: &Machine) {
+        let (Some(begin), Some(running)) = (&wanted.begin, self.running.get_mut(id)) else {
+            return;
+        };
+        let told = match crate::inside::told(begin, self.parts.nets.settings(&wanted.shape.nets)) {
+            Ok(told) => told,
+            Err(error) => {
+                tracing::error!(%id, "{error:#}");
+                return;
+            }
+        };
+        if running
+            .telling
+            .as_ref()
+            .is_some_and(|telling| telling.told == told)
+        {
+            return;
+        }
+        let task = tokio::spawn(crate::inside::tell(
+            id.0.clone(),
+            running.socket.clone(),
+            told.clone(),
+        ))
+        .abort_handle();
+        running.telling = Some(Telling { told, task });
     }
 
     async fn order(&mut self, id: &MachineId, order: Steer) -> anyhow::Result<()> {
@@ -668,7 +706,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         .expect("the network is not poisoned")
                         .tap(&tap.parse()?, address)?;
                 }
-                None => crate::vmm::make_tap(&tap)?,
+                None => self.parts.processes.make_tap(&tap)?,
             }
         }
         let held = entry.clone();
@@ -781,6 +819,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 socket,
                 orders,
                 phase,
+                telling: None,
             }),
             Err(error) => {
                 self.parts.processes.end(&socket).await?;
@@ -1050,7 +1089,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         tracing::warn!(%tap, "the tap stays: {error:#}");
                     }
                 }
-                None => crate::vmm::remove_tap(tap),
+                None => self.parts.processes.remove_tap(tap),
             }
         }
         match leaving {
