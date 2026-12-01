@@ -22,6 +22,7 @@ function rangeOut(wire: W): PublicRange {
     name: wire["name"],
     use: word(wire["use"], "range_use") as "ports" | "hosts",
     blocks: list(wire["blocks"]),
+    ...((wire["only"] ?? []).length > 0 ? { only: wire["only"].map((span: W) => ({ from: span["from"], to: span["to"] })) } : {}),
     held: (wire["held"] ?? []).map((held: W) => ({ address: held["address"], by: held["by"] })),
   };
 }

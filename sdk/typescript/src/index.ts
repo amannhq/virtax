@@ -17,3 +17,4 @@ export * from "./events.js";
 export * from "./access.js";
 export * from "./errors.js";
 export * from "./client.js";
+export * from "./version.js";
