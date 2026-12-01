@@ -228,6 +228,12 @@ fn a_worker_a_caller_names_is_checked_and_a_move_goes_where_there_is_room() {
             to: String::from(to),
         }))
     };
+    let here: proto::Placed = done(apply(&mut state, moving("big")));
+    assert_eq!(here.on.as_deref(), Some("big"));
+    assert_eq!(
+        here.moving, None,
+        "a move to where the machine is changes nothing"
+    );
     no_room(apply(&mut state, moving("small")));
     no_room(apply(&mut state, moving("")));
     worker(&mut state, "other", 4, 1 << 30);
