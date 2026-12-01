@@ -126,6 +126,13 @@ export const byReason: Record<string, string> = {
 };
 
 const known = new Set([
+  "api-unreachable",
+  "connection-lost",
+  "certificate-refused",
+  "timed-out",
+  "outcome-unknown",
+  "cancelled",
+  "closed",
   "no-such-network",
   "no-such-disk",
   "no-such-machine",
