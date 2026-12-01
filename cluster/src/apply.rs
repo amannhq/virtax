@@ -376,7 +376,7 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::AcmeAccount(account) => public::acme_account(state, account),
         Change::Prove(prove) => public::prove(state, prove),
         Change::Proved(proved) => public::proved(state, &proved.certificate),
-        Change::Reported(reported) => self::reported(state, reported),
+        Change::Reported(reported) => order::reported(state, reported),
         Change::Join(change) => join(state, change),
         Change::Drain(change) => membership(state, &change.node, proto::Membership::Draining),
         Change::Undrain(change) => membership(state, &change.node, proto::Membership::Serving),
@@ -720,6 +720,7 @@ fn leave(state: &mut proto::State, change: proto::LeaveNode) -> Applied {
         return Err(proto::NotDrained { node: change.node }.into());
     }
     state.members.remove(at);
+    state.reported.retain(|known| known.node != change.node);
     if state
         .listeners
         .iter()
@@ -2628,6 +2629,9 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
 }
 
 mod images;
+mod order;
+#[cfg(test)]
+mod order_tests;
 mod pool;
 mod public;
 mod waiting;
@@ -2704,6 +2708,7 @@ mod tests {
                     size: 0,
                     says: None,
                 })),
+                ..Default::default()
             })),
         ));
         state
@@ -2748,6 +2753,7 @@ mod tests {
                     to: to as i32,
                     on: String::new(),
                 })),
+                ..Default::default()
             })),
         ));
     }
@@ -2804,6 +2810,7 @@ mod tests {
                     size: 0,
                     says: None,
                 })),
+                ..Default::default()
             })),
         );
         done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
@@ -3034,6 +3041,7 @@ mod tests {
                 &mut state,
                 change(Change::Reported(proto::Reported {
                     reported: Some(unbacked),
+                    ..Default::default()
                 })),
             ));
             assert_eq!(refusal.detail_type, "virtax.cluster.Malformed");
@@ -3051,12 +3059,14 @@ mod tests {
                     to: Some(p1.clone()),
                     by: String::from("worker-0"),
                 })),
+                ..Default::default()
             })),
         ));
         done::<proto::Noted>(apply(
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Whole(p1.clone())),
+                ..Default::default()
             })),
         ));
         assert!(state.points[0].ready);
@@ -3095,6 +3105,7 @@ mod tests {
                     to: Some(p1.clone()),
                     by: String::from("worker-0"),
                 })),
+                ..Default::default()
             })),
         ));
         assert_eq!(refusal.detail_type, "virtax.machine.NoSuchPoint");
@@ -3997,6 +4008,7 @@ mod tests {
                     size: 4096,
                     says: Some(says.clone()),
                 })),
+                ..Default::default()
             })),
         ));
         assert!(ready.ready);
@@ -4288,6 +4300,7 @@ mod tests {
             state,
             change(Change::Reported(proto::Reported {
                 reported: Some(reported),
+                ..Default::default()
             })),
         )
     }

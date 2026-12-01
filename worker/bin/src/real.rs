@@ -202,6 +202,7 @@ fn after_refusal(
     };
     let Some(cluster::change::Change::Reported(cluster::Reported {
         reported: Some(R::Resolved(resolved)),
+        ..
     })) = &change.change
     else {
         return None;
@@ -215,6 +216,7 @@ fn after_refusal(
                     resolved.digest, refusal.reason
                 ),
             })),
+            ..Default::default()
         })),
     })
 }
@@ -1444,6 +1446,7 @@ mod tests {
         let reported = |reported: R| cluster::Change {
             change: Some(cluster::change::Change::Reported(cluster::Reported {
                 reported: Some(reported),
+                ..Default::default()
             })),
         };
         let resolved = reported(R::Resolved(cluster::reported::Resolved {
