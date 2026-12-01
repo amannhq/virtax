@@ -303,10 +303,8 @@ fn vmm_program(given: Option<PathBuf>) -> anyhow::Result<PathBuf> {
 async fn run(flags: NodeFlags) -> anyhow::Result<()> {
     let stop = virtax_program::stop_on_signals()?;
     let config = flags.config.context("the node's configuration")?;
-    let config::Loaded {
-        node: Configuration { common, own },
-        worker,
-    } = config::Loaded::load(&config)?;
+    let Configuration { common, own } = Configuration::load(&config)?;
+    let worker = own.worker();
     let name = NodeName::from(own.name.as_str());
     let node = Node::Learner(Learner::Worker(Worker {
         name: own.name,
@@ -335,7 +333,7 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
         memory: Arc::new(memory::Module),
         spawn,
         paths,
-        spare: worker.spare,
+        spare: usize::try_from(worker.spare)?,
         sockets: sockets.clone(),
     })?;
     tokio::try_join!(

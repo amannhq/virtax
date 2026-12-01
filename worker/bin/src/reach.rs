@@ -6,7 +6,9 @@ use virtax_vmm as vmm;
 
 use crate::names::MachineId;
 use crate::proto::reach_server::{Reach, ReachServer};
-use crate::proto::{CallRequest, Chunk, ConsoleRequest, NoSuchMachine};
+use crate::proto::{
+    CallRequest, CallStart, Chunk, ConsoleRequest, ConsoleStart, call_request, console_request,
+};
 use crate::work::Sockets;
 
 pub struct Reached {
@@ -23,8 +25,8 @@ fn no_such_machine(machine: &str) -> Status {
     virtax_program::failure(
         tonic::Code::NotFound,
         "no such machine",
-        "virtax.worker.NoSuchMachine",
-        &NoSuchMachine {
+        "virtax.machine.NoSuchMachine",
+        &virtax_machine::proto::NoSuchMachine {
             machine: machine.to_owned(),
         },
     )
@@ -58,11 +60,8 @@ fn chunks(answer: Streaming<vmm::Characters>) -> Chunks {
     }))
 }
 
-async fn first<T: Default>(stream: &mut Streaming<T>) -> Result<T, Status> {
-    stream
-        .message()
-        .await?
-        .ok_or_else(|| Status::invalid_argument("the first message names the machine"))
+fn started<T>(first: Option<T>) -> Result<T, Status> {
+    first.ok_or_else(|| Status::invalid_argument("the first message of a request is its start"))
 }
 
 #[tonic::async_trait]
@@ -72,11 +71,19 @@ impl Reach for Reached {
         request: Request<Streaming<ConsoleRequest>>,
     ) -> Result<Response<Chunks>, Status> {
         let mut typed = request.into_inner();
-        let opening = first(&mut typed).await?;
-        let mut orders = self.orders(&opening.machine)?;
-        let typed = tokio_stream::iter(opening.typed.map(Ok))
-            .chain(typed.map(|message| message.map(|message| message.typed.unwrap_or_default())))
+        let ConsoleStart { machine } = started(match typed.message().await? {
+            Some(ConsoleRequest {
+                request: Some(console_request::Request::Start(start)),
+            }) => Some(start),
+            _ => None,
+        })?;
+        let mut orders = self.orders(&machine)?;
+        let typed = typed
             .map_while(Result::ok)
+            .filter_map(|message| match message.request {
+                Some(console_request::Request::Chunk(chunk)) => Some(chunk),
+                Some(console_request::Request::Start(_)) | None => None,
+            })
             .map(|chunk| vmm::ConsoleRequest {
                 typed: Some(vmm::Characters { bytes: chunk.bytes }),
             });
@@ -89,20 +96,23 @@ impl Reach for Reached {
         request: Request<Streaming<CallRequest>>,
     ) -> Result<Response<Chunks>, Status> {
         let mut said = request.into_inner();
-        let opening = first(&mut said).await?;
-        let mut orders = self.orders(&opening.machine)?;
-        let opened = vmm::CallRequest {
-            method: opening.method,
-            said: opening
-                .said
-                .map(|chunk| vmm::Characters { bytes: chunk.bytes }),
-        };
-        let rest = said.map_while(Result::ok).map(|message| vmm::CallRequest {
-            method: String::new(),
-            said: Some(vmm::Characters {
-                bytes: message.said.unwrap_or_default().bytes,
-            }),
-        });
+        let CallStart { machine, method } = started(match said.message().await? {
+            Some(CallRequest {
+                request: Some(call_request::Request::Start(start)),
+            }) => Some(start),
+            _ => None,
+        })?;
+        let mut orders = self.orders(&machine)?;
+        let opened = vmm::CallRequest { method, said: None };
+        let rest = said
+            .map_while(Result::ok)
+            .filter_map(|message| match message.request {
+                Some(call_request::Request::Chunk(chunk)) => Some(vmm::CallRequest {
+                    method: String::new(),
+                    said: Some(vmm::Characters { bytes: chunk.bytes }),
+                }),
+                Some(call_request::Request::Start(_)) | None => None,
+            });
         let said = tokio_stream::iter([opened]).chain(rest);
         let answer = orders.call(said).await?.into_inner();
         Ok(Response::new(chunks(answer)))

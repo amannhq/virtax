@@ -10,9 +10,15 @@ use virtax_storage::storage_client::StorageClient;
 use virtax_storage::storage_link_client::StorageLinkClient;
 
 #[derive(Clone, PartialEq, prost::Message)]
-struct Chunked {
+struct Start {
     #[prost(string, tag = "1")]
     machine: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct Chunked {
+    #[prost(message, optional, tag = "1")]
+    start: Option<Start>,
 }
 
 #[tokio::test]
@@ -27,6 +33,8 @@ async fn the_node_starts_answers_what_it_does_not_do_yet_unimplemented_reaches_n
             r#"
             [common]
             controls = [{{ name = "ctl-0", at = "127.0.0.1" }}]
+            kek = "a test kek"
+            node_key = "a test node key"
 
             [own]
             name = "worker-0"
@@ -92,7 +100,9 @@ async fn the_node_starts_answers_what_it_does_not_do_yet_unimplemented_reaches_n
     let mut grpc = tonic::client::Grpc::new(peers);
     grpc.ready().await.unwrap();
     let opening = Chunked {
-        machine: "nothing".to_owned(),
+        start: Some(Start {
+            machine: "nothing".to_owned(),
+        }),
     };
     let refused = grpc
         .streaming::<_, Chunked, Chunked, _>(
