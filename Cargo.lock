@@ -5480,7 +5480,6 @@ dependencies = [
  "anyhow",
  "clap",
  "hickory-proto",
- "libc",
  "nix 0.32.0",
  "prost",
  "protox",

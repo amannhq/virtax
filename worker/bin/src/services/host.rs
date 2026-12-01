@@ -285,14 +285,6 @@ impl Hosts {
             .process_group(0);
         if let Some((uid, gid)) = user {
             command.uid(uid).gid(gid);
-            // SAFETY: the closure runs in the child between fork and exec and only
-            // calls setgroups, which is async-signal-safe and touches no memory.
-            unsafe {
-                command.pre_exec(|| match libc::setgroups(0, std::ptr::null()) {
-                    0 => Ok(()),
-                    _ => Err(std::io::Error::last_os_error()),
-                });
-            }
         }
         let child = command
             .spawn()
