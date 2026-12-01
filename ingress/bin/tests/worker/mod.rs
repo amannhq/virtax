@@ -226,16 +226,21 @@ impl wire::init_server::Init for FakeInit {
             .message()
             .await?
             .ok_or_else(|| Status::invalid_argument("no command"))?;
+        let mut env: std::collections::BTreeMap<String, String> = first.env.into_iter().collect();
+        if first.keep == Some(true) {
+            env.insert("VIRTAX_TRY_KEPT".to_owned(), "kept".to_owned());
+        }
         let exec = Exec {
             command: first.command,
             cwd: first.cwd,
-            env: first.env.into_iter().collect(),
+            env,
             user: first.user,
             terminal: first.terminal.map(|terminal| Size {
                 columns: terminal.columns,
                 rows: terminal.rows,
             }),
             timeout: first.timeout.map(std::time::Duration::from_secs_f64),
+            keep: first.keep.unwrap_or(false),
         };
         let (typing, typed) = mpsc::channel(WAITING);
         tokio::spawn(async move {

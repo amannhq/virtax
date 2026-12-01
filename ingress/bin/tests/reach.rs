@@ -236,6 +236,11 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
     let (output, status) = run(&handle, "echo hi; printf %s \"$USER\" >&2; exit 3").await;
     assert_eq!(output, b"hi\n");
     assert_eq!(status, Some(3));
+    let (output, _) = run(&handle, "printf %s \"$VIRTAX_TRY_KEPT\"").await;
+    assert_eq!(
+        output, b"kept",
+        "init is told to keep a command a person runs over SSH"
+    );
     let mut channel = handle.channel_open_session().await.unwrap();
     channel.exec(true, "tr a-z A-Z").await.unwrap();
     channel.data(&b"typed in"[..]).await.unwrap();

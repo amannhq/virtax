@@ -31,6 +31,7 @@ pub struct Exec {
     pub user: Option<String>,
     pub terminal: Option<Size>,
     pub timeout: Option<Duration>,
+    pub keep: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
