@@ -145,7 +145,7 @@ fn ungained(at: &str, error: Ungained) -> Status {
             &proto::AlreadyThere { at: at.to_owned() },
         ),
         Ungained::Full(_) => Status::resource_exhausted(error.to_string()),
-        Ungained::Unreadable { .. } => {
+        Ungained::Unreadable(_) | Ungained::Special { .. } => {
             Status::invalid_argument(format!("{:#}", anyhow::Error::from(error)))
         }
         Ungained::Unwritable(_) => Status::internal(format!("{:#}", anyhow::Error::from(error))),

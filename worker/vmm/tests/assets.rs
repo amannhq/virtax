@@ -327,6 +327,12 @@ async fn a_machine_reads_its_assets_with_direct_access() {
     shown
         .gain(&gained.join("db"), &at("services/db/bin/db"))
         .unwrap();
+    let tree = directory.path().join("tree");
+    fs::create_dir_all(tree.join("bin")).unwrap();
+    fs::create_dir_all(tree.join("share/doc")).unwrap();
+    fs::write(tree.join("share/doc/readme"), b"a tree given later\n").unwrap();
+    std::os::unix::fs::symlink("../share/doc/readme", tree.join("bin/readme")).unwrap();
+    shown.gain(&tree, &at("services/tree")).unwrap();
     assert_eq!(fs::read(&image).unwrap(), cached);
     console
         .show(
@@ -347,6 +353,14 @@ async fn a_machine_reads_its_assets_with_direct_access() {
         .run(&vm, "cat /virtax/services/db/bin/db", "service")
         .await;
     assert_eq!(service, "a service given later");
+    let through = console
+        .run(&vm, "cat /virtax/services/tree/bin/readme", "through")
+        .await;
+    assert_eq!(through, "a tree given later");
+    let target = console
+        .run(&vm, "readlink /virtax/services/tree/bin/readme", "target")
+        .await;
+    assert_eq!(target, "../share/doc/readme");
     let unchanged = console
         .run(
             &vm,
@@ -400,6 +414,6 @@ async fn a_machine_reads_its_assets_with_direct_access() {
     .await
     .unwrap();
     println!(
-        "\nvirtax-try: the machine read its assets with direct access, gained files while it ran and kept them when it started again; another machine shown the same image did not see them"
+        "\nvirtax-try: the machine read its assets with direct access, gained files and a tree while it ran and kept them when it started again; another machine shown the same image did not see them"
     );
 }
