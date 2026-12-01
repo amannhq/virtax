@@ -69,10 +69,15 @@ struct Flags {
 
 #[derive(clap::Subcommand)]
 enum Command {
+    /// Make an API key of the operator through the running cluster, and print its secret once
     Key {
         #[arg(long)]
         name: Option<String>,
     },
+    /// List the operator's API keys
+    Keys,
+    /// Revoke one of the operator's API keys
+    Revoke { key: String },
 }
 
 #[tokio::main]
@@ -85,6 +90,8 @@ async fn main() -> ExitCode {
     };
     let ran = match flags.command {
         Some(Command::Key { name }) => operator::key(&config, name).await,
+        Some(Command::Keys) => operator::keys(&config).await,
+        Some(Command::Revoke { key }) => operator::revoke(&config, key).await,
         None => run(config).await,
     };
     match ran {

@@ -254,6 +254,23 @@ impl nodes_server::Nodes for Nodes {
         Ok(Response::new(UsageAnswer {}))
     }
 
+    async fn keys(
+        &self,
+        request: Request<crate::proto::KeysRequest>,
+    ) -> Result<Response<crate::proto::KeysAnswer>, Status> {
+        let of = request.into_inner().of;
+        let keys = self
+            .repository
+            .agreed()
+            .1
+            .keys
+            .iter()
+            .filter_map(|kept| kept.key.clone())
+            .filter(|key| key.of == of)
+            .collect();
+        Ok(Response::new(crate::proto::KeysAnswer { keys }))
+    }
+
     async fn here(&self, request: Request<HereRequest>) -> Result<Response<HereAnswer>, Status> {
         let request = request.into_inner();
         self.saw(&request.from);
