@@ -139,6 +139,10 @@ pub enum SegmentKind {
     Map,
     Memory,
     State,
+    /// A live layer's checkpoint: a map of its log as far as an address, in
+    /// one of two slots. Its ordinal is twice the segment's index in the
+    /// slot's stream, plus the slot.
+    Checkpoint,
 }
 
 impl SegmentKind {
@@ -148,6 +152,7 @@ impl SegmentKind {
             SegmentKind::Map => 2,
             SegmentKind::Memory => 3,
             SegmentKind::State => 4,
+            SegmentKind::Checkpoint => 5,
         }
     }
 
@@ -157,6 +162,7 @@ impl SegmentKind {
             2 => Ok(SegmentKind::Map),
             3 => Ok(SegmentKind::Memory),
             4 => Ok(SegmentKind::State),
+            5 => Ok(SegmentKind::Checkpoint),
             _ => Err(FormatError::Invalid("unknown kind of segment")),
         }
     }

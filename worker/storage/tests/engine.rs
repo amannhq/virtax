@@ -773,6 +773,166 @@ fn a_live_log_comes_back_after_the_storage_server_stops() {
     );
 }
 
+fn stats(engine: &Engine, layer: &str) -> virtax_storage::engine::LogStats {
+    engine
+        .log_stats(&LayerName::from(layer))
+        .expect("the engine has the layer")
+}
+
+fn overwrite(model: &mut Model, disk: &Disk, rounds: u64, region: u64) {
+    for round in 0..rounds {
+        let data = pattern(round + 1, region as usize);
+        model.write(disk, 0, &data);
+    }
+}
+
+#[test]
+fn a_segment_counts_only_the_bytes_a_read_can_still_reach() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    overwrite(&mut model, &disk, 60, MIB);
+    model.write(&disk, 4 * MIB, &pattern(99, (2 * MIB) as usize));
+    model.zero(&disk, 5 * MIB, MIB);
+    let found = stats(&engine, "v-0");
+    let live: u64 = found.live.values().sum();
+    assert_eq!(live, 2 * MIB, "{found:?}");
+    assert!(found.end > 60 * MIB, "{found:?}");
+    model.check(&disk);
+}
+
+#[test]
+fn a_live_log_is_read_back_from_its_newest_checkpoint_after_a_restart() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let checkpoint = {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        scribble(&mut model, &disk, 41, 600);
+        disk.flush().expect("a flush");
+        settle(&engine);
+        scribble(&mut model, &disk, 42, 50);
+        disk.flush().expect("a flush");
+        settle(&engine);
+        let found = stats(&engine, "v-0");
+        assert!(
+            found.checkpoint > 4096,
+            "no checkpoint was written: {found:?}"
+        );
+        engine.stop();
+        found.checkpoint
+    };
+    let engine = place.worker("worker-0");
+    let disk = engine
+        .warm(&VolumeName::from("v"))
+        .expect("warm after a restart");
+    let found = stats(&engine, "v-0");
+    assert_eq!(found.replayed_from, checkpoint, "{found:?}");
+    model.check(&disk);
+    scribble(&mut model, &disk, 43, 200);
+    model.check(&disk);
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("freeze");
+    settle(&engine);
+    place
+        .record
+        .put("copy", size, &["v-0"], Some("copy-0"), None);
+    let other = place.worker("worker-1");
+    model.check(
+        &other
+            .warm(&VolumeName::from("copy"))
+            .expect("warm the copy"),
+    );
+}
+
+#[test]
+fn a_live_layer_opens_on_another_worker_from_its_checkpoint_in_the_pool() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        scribble(&mut model, &disk, 51, 700);
+        disk.flush().expect("a flush");
+        settle(&engine);
+        assert!(stats(&engine, "v-0").checkpoint > 4096);
+        engine.stop();
+    }
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other
+        .warm(&VolumeName::from("v"))
+        .expect("warm on another worker");
+    let found = stats(&other, "v-0");
+    assert!(found.replayed_from > 4096, "{found:?}");
+    model.check(&disk);
+    scribble(&mut model, &disk, 52, 700);
+    disk.flush().expect("a flush");
+    settle(&other);
+    model.check(&disk);
+    let later = stats(&other, "v-0");
+    assert!(later.checkpoint > found.replayed_from, "{later:?}");
+    other.stop();
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-2"));
+    let third = place.worker("worker-2");
+    let disk = third
+        .warm(&VolumeName::from("v"))
+        .expect("warm on a third worker");
+    assert_eq!(stats(&third, "v-0").replayed_from, later.checkpoint);
+    model.check(&disk);
+}
+
+#[test]
+fn a_live_log_without_a_checkpoint_is_read_back_from_its_start() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        scribble(&mut model, &disk, 61, 20);
+        disk.flush().expect("a flush");
+        settle(&engine);
+        assert_eq!(stats(&engine, "v-0").checkpoint, 0);
+        engine.stop();
+    }
+    let engine = place.worker("worker-0");
+    let disk = engine
+        .warm(&VolumeName::from("v"))
+        .expect("warm after a restart");
+    assert_eq!(stats(&engine, "v-0").replayed_from, 4096);
+    model.check(&disk);
+    drop(engine);
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other.warm(&VolumeName::from("v")).expect("warm elsewhere");
+    assert_eq!(stats(&other, "v-0").replayed_from, 4096);
+    model.check(&disk);
+}
+
 #[test]
 fn a_frozen_layer_left_unfinished_is_finished_after_a_restart() {
     let place = Place::small();
