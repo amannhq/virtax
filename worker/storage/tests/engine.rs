@@ -1175,10 +1175,10 @@ fn a_layer_imported_twice_is_unreadable_for_good_and_once_is_readable() {
         .import(&LayerName::from("image"), &image)
         .expect("the second import");
 
+    let twice = readability(&layer);
     assert!(
-        matches!(readability(&layer), Readability::Unreadable { why } if why.contains("segment 0")),
-        "{:?}",
-        readability(&layer)
+        matches!(&twice, Readability::Unreadable { why } if why.starts_with("two segments are its")),
+        "{twice:?}"
     );
     place.record.put("v", size, &["image"], Some("v-0"), None);
     assert!(matches!(
