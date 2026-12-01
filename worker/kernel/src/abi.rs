@@ -1,6 +1,6 @@
 pub const NAME_SIZE: usize = 64;
 pub const PATH_SIZE: usize = 4096;
-pub const MOST_LAYERS: usize = 16;
+pub const MOST_LAYERS: usize = 64;
 
 pub type Name = [u8; NAME_SIZE];
 pub type Path = [u8; PATH_SIZE];

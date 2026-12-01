@@ -174,3 +174,29 @@ fn freeze_holds_a_running_machine_briefly() {
         forgotten(&control, [&second_shared, &shared]);
     }
 }
+
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_region_is_frozen_forty_times_and_reads_every_page_from_the_layer_it_was_written_in() {
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let (mut region, mapping) = mapped(&control, 64, &[], &format!("deep-{run}"));
+    let mut shared = Vec::new();
+    for round in 0..40u8 {
+        mapping.write(u64::from(round), round + 1);
+        region = freeze(&control, &region);
+        shared.push(frozen_layer(&region));
+    }
+    for round in 0..40u8 {
+        assert_eq!(
+            mapping.page(u64::from(round))[100],
+            round + 1,
+            "a page written before freeze {round} reads through every layer above it"
+        );
+    }
+    println!(
+        "virtax-try: a region frozen 40 times reads each page from the layer it was written in"
+    );
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, shared.iter().rev());
+}
