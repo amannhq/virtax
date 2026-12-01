@@ -52,7 +52,7 @@ impl Pieces {
             if let Some(mut piece) = held.free.pop() {
                 held.out += 1;
                 held.most_out = held.most_out.max(held.out);
-                piece.truncate(len);
+                piece.resize(len, 0);
                 return Some(piece);
             }
             if held.made < self.most {
@@ -116,16 +116,11 @@ impl Pieces {
 }
 
 fn reclaim(held: &mut Held) {
-    let mut at = 0;
-    while at < held.lent.len() {
-        if held.lent[at].is_unique() {
-            let piece = held.lent.swap_remove(at);
-            match piece.try_into_mut() {
-                Ok(piece) => held.free.push(Vec::from(piece)),
-                Err(piece) => held.lent.push(piece),
-            }
-        } else {
-            at += 1;
+    let lent = std::mem::take(&mut held.lent);
+    for piece in lent {
+        match piece.try_into_mut() {
+            Ok(piece) => held.free.push(Vec::from(piece)),
+            Err(piece) => held.lent.push(piece),
         }
     }
 }
@@ -185,6 +180,20 @@ mod tests {
         later.join().unwrap();
         assert_eq!(again.as_ptr(), at, "the same buffer is reused");
         assert_eq!(pieces.counts().0, 1);
+    }
+
+    #[test]
+    fn a_piece_is_as_long_as_asked_whatever_length_it_was_lent_or_given_back_at() {
+        let pieces = Pieces::new(1, SIZE);
+        let short = pieces.take(100, &|| false).expect("a piece");
+        assert_eq!(short.len(), 100);
+        pieces.lend(Bytes::from(short));
+        let whole = pieces
+            .take(SIZE, &|| false)
+            .expect("the lent piece comes back");
+        assert_eq!(whole.len(), SIZE, "a piece lent short is taken again whole");
+        pieces.give(whole);
+        assert_eq!(pieces.take(10, &|| false).expect("a piece").len(), 10);
     }
 
     #[test]

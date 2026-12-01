@@ -1058,6 +1058,56 @@ impl PageSink for Sink {
 }
 
 #[test]
+fn layers_of_memory_saved_one_after_another_through_the_same_pieces_come_back_whole() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    let memory = pattern(53, size as usize);
+    let pieces = 4;
+    let saver = place.worker_with(
+        "worker-0",
+        Arc::clone(&place.pool) as Arc<dyn PoolIo>,
+        pieces,
+    );
+    let bringer = place.worker_with(
+        "worker-1",
+        Arc::clone(&place.pool) as Arc<dyn PoolIo>,
+        pieces,
+    );
+    for (round, length) in [(1, 3 * MIB + 7 * 4096), (2, 9 * MIB + 4096), (3, 6 * MIB)] {
+        let pages = vec![Pages {
+            from: Bytes(round * MIB),
+            size: Bytes(length),
+        }];
+        let layer = MemoryLayerName::try_from(format!("point-{round}").as_str()).expect("a name");
+        let source = Source {
+            pages: pages.clone(),
+            memory: memory.clone(),
+            fail_after: None,
+            reads: AtomicU64::new(0),
+        };
+        saver
+            .save_memory(&layer, &source)
+            .unwrap_or_else(|error| panic!("save {round}: {error}"));
+        let sink = Sink {
+            memory: Mutex::new(vec![0; size as usize]),
+            written: Mutex::new(Vec::new()),
+            finished: AtomicBool::new(false),
+        };
+        bringer
+            .bring_memory(&layer, &sink)
+            .unwrap_or_else(|error| panic!("bring {round}: {error}"));
+        let brought = sink.memory.lock().expect("sink");
+        let (from, to) = ((round * MIB) as usize, (round * MIB + length) as usize);
+        assert!(
+            brought[from..to] == memory[from..to],
+            "layer {round} came back whole"
+        );
+    }
+    let (made, most_out) = saver.pieces();
+    assert!(made <= pieces && most_out <= pieces);
+}
+
+#[test]
 fn memory_far_larger_than_the_pieces_an_engine_holds_is_saved_and_brought_back_whole_through_them()
 {
     let place = Place::small();
