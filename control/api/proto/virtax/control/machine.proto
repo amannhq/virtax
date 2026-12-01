@@ -96,6 +96,10 @@ message WakeRequest {
   string machine = 1;
 }
 
+message NotBuilt {
+  string what = 1;
+}
+
 message IdleRequest {
   string machine = 1;
   virtax.machine.Idle idle = 2;
