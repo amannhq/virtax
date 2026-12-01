@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
@@ -137,10 +137,47 @@ pub struct Heard {
     pub kept: BTreeSet<PointId>,
 }
 
-#[derive(Default)]
 pub struct Hearing {
     heard: Mutex<Heard>,
     changed: watch::Sender<u64>,
+    unanswered: Mutex<Vec<Order>>,
+    last_heard: Mutex<Instant>,
+}
+
+impl Default for Hearing {
+    fn default() -> Self {
+        Self {
+            heard: Mutex::default(),
+            changed: watch::Sender::default(),
+            unanswered: Mutex::default(),
+            last_heard: Mutex::new(Instant::now()),
+        }
+    }
+}
+
+impl Order {
+    /// Whether the storage server answers the order, by telling what it
+    /// did or that it failed.
+    fn is_answered(&self) -> bool {
+        match self {
+            Order::Warm(_)
+            | Order::Freeze { .. }
+            | Order::Save(_)
+            | Order::Bring(_)
+            | Order::Keep { .. }
+            | Order::Fetch(_)
+            | Order::Drop(_) => true,
+            Order::Grow { .. } | Order::Forget(_) | Order::Local => false,
+        }
+    }
+
+    /// Whether `other` is the same order, for the same thing.
+    fn same(&self, other: &Order) -> bool {
+        match (self, other) {
+            (Order::Keep { point, .. }, Order::Keep { point: other, .. }) => point == other,
+            _ => self == other,
+        }
+    }
 }
 
 impl Hearing {
@@ -161,6 +198,63 @@ impl Hearing {
 
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
+    }
+
+    /// The orders the storage server has not answered yet that `of` picks.
+    pub fn unanswered(&self, of: &dyn Fn(&Order) -> bool) -> Vec<Order> {
+        self.unanswered
+            .lock()
+            .expect("the unanswered orders are not poisoned")
+            .iter()
+            .filter(|order| of(order))
+            .cloned()
+            .collect()
+    }
+
+    /// How long the storage server has said nothing at all.
+    pub fn silent_for(&self) -> Duration {
+        self.last_heard
+            .lock()
+            .expect("the last word is not poisoned")
+            .elapsed()
+    }
+
+    fn heard_from(&self) {
+        *self
+            .last_heard
+            .lock()
+            .expect("the last word is not poisoned") = Instant::now();
+    }
+
+    fn ordered(&self, order: &Order) {
+        if !order.is_answered() {
+            return;
+        }
+        let mut unanswered = self
+            .unanswered
+            .lock()
+            .expect("the unanswered orders are not poisoned");
+        unanswered.retain(|waiting| !waiting.same(order));
+        unanswered.push(order.clone());
+    }
+
+    fn answered(&self, answered: impl Fn(&mut Order) -> bool) {
+        self.unanswered
+            .lock()
+            .expect("the unanswered orders are not poisoned")
+            .retain_mut(|order| !answered(order));
+    }
+
+    /// The orders of `sent` that are not answered yet.
+    fn still_unanswered(&self, sent: &[Order]) -> Vec<Order> {
+        let unanswered = self
+            .unanswered
+            .lock()
+            .expect("the unanswered orders are not poisoned");
+        sent.iter()
+            .filter(|order| unanswered.iter().any(|waiting| waiting.same(order)))
+            .cloned()
+            .collect()
     }
 
     pub fn take_local(&self) -> Option<Vec<LocalLayer>> {
@@ -209,6 +303,7 @@ impl Link {
             }
             order => tracing::info!(?order, "ordering the storage server"),
         }
+        self.heard.ordered(&order);
         if self.orders.send(order).is_err() {
             tracing::error!("the link to the storage server is gone");
         }
@@ -222,6 +317,7 @@ async fn talk<C: Cluster>(
     heard: Arc<Hearing>,
 ) {
     let mut connected_before = false;
+    let mut in_flight: Vec<Order> = Vec::new();
     loop {
         let mut client = StorageLinkClient::new(virtax_program::unix_channel(&at));
         let (sending, sent) = mpsc::channel(256);
@@ -235,49 +331,87 @@ async fn talk<C: Cluster>(
         };
         tracing::info!(again = connected_before, at = %at.display(), "talking with the storage server");
         connected_before = true;
-        loop {
-            tokio::select! {
-                order = orders.recv() => {
-                    let Some(order) = order else { return };
-                    let request = wire::TalkRequest {
-                        from_worker: Some(wire::talk_request::FromWorker::Ordered(order.into())),
-                    };
-                    if sending.send(request).await.is_err() {
-                        break;
+        heard.heard_from();
+        let lost = heard.still_unanswered(&in_flight);
+        in_flight.clear();
+        if !lost.is_empty() {
+            tracing::warn!(
+                orders = lost.len(),
+                "the orders the storage server did not answer before the conversation broke are sent again"
+            );
+        }
+        if send_again(&sending, lost, &mut in_flight).await {
+            loop {
+                tokio::select! {
+                    order = orders.recv() => {
+                        let Some(order) = order else { return };
+                        if order.is_answered() {
+                            in_flight.retain(|waiting| !waiting.same(&order));
+                            in_flight.push(order.clone());
+                        }
+                        let request = wire::TalkRequest {
+                            from_worker: Some(wire::talk_request::FromWorker::Ordered(order.into())),
+                        };
+                        if sending.send(request).await.is_err() {
+                            break;
+                        }
                     }
-                }
-                message = said.message() => match message {
-                    Ok(Some(wire::TalkAnswer {
-                        said: Some(wire::talk_answer::Said::Asked(asked)),
-                    })) if not_known_yet(cluster.as_ref(), &asked) => {
-                        tokio::spawn(answer_once_known(cluster.clone(), asked, sending.clone()));
-                    }
-                    Ok(Some(wire::TalkAnswer { said: Some(said) })) => {
-                        if let Some(answered) = hear(cluster.as_ref(), &heard, said).await {
-                            let request = wire::TalkRequest {
-                                from_worker: Some(wire::talk_request::FromWorker::Answered(answered)),
-                            };
-                            if sending.send(request).await.is_err() {
+                    message = said.message() => {
+                        if let Ok(Some(_)) = &message {
+                            heard.heard_from();
+                        }
+                        match message {
+                            Ok(Some(wire::TalkAnswer {
+                                said: Some(wire::talk_answer::Said::Asked(asked)),
+                            })) if not_known_yet(cluster.as_ref(), &asked) => {
+                                tokio::spawn(answer_once_known(cluster.clone(), asked, sending.clone()));
+                            }
+                            Ok(Some(wire::TalkAnswer { said: Some(said) })) => {
+                                if let Some(answered) = hear(cluster.as_ref(), &heard, said).await {
+                                    let request = wire::TalkRequest {
+                                        from_worker: Some(wire::talk_request::FromWorker::Answered(answered)),
+                                    };
+                                    if sending.send(request).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(Some(wire::TalkAnswer { said: None })) => {
+                                tracing::warn!("the storage server said nothing in a message");
+                            }
+                            Ok(None) => {
+                                tracing::warn!("the storage server ended the conversation");
+                                break;
+                            }
+                            Err(status) => {
+                                tracing::warn!(%status, "the conversation with the storage server broke");
                                 break;
                             }
                         }
                     }
-                    Ok(Some(wire::TalkAnswer { said: None })) => {
-                        tracing::warn!("the storage server said nothing in a message");
-                    }
-                    Ok(None) => {
-                        tracing::warn!("the storage server ended the conversation");
-                        break;
-                    }
-                    Err(status) => {
-                        tracing::warn!(%status, "the conversation with the storage server broke");
-                        break;
-                    }
-                },
+                }
             }
         }
         tokio::time::sleep(AGAIN).await;
     }
+}
+
+/// Sends `lost` again on a new conversation; says whether it still holds.
+async fn send_again(
+    sending: &mpsc::Sender<wire::TalkRequest>,
+    lost: Vec<Order>,
+    in_flight: &mut Vec<Order>,
+) -> bool {
+    for order in lost {
+        in_flight.push(order.clone());
+        let request = wire::TalkRequest {
+            from_worker: Some(wire::talk_request::FromWorker::Ordered(order.into())),
+        };
+        if sending.send(request).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 async fn hear<C: Cluster>(
@@ -290,7 +424,11 @@ async fn hear<C: Cluster>(
         wire::talk_answer::Said::Told(wire::Told {
             told: Some(wire::told::Told::Failed(failed)),
         }) => {
-            match failed.order.map(Order::try_from) {
+            let failed_order = failed.order.map(Order::try_from);
+            if let Some(Ok(order)) = &failed_order {
+                heard.answered(|waiting| waiting.same(order));
+            }
+            match failed_order {
                 Some(Ok(order @ (Order::Forget(_) | Order::Local))) => {
                     tracing::warn!(?order, why = failed.why, "the storage server kept layers");
                 }
@@ -314,17 +452,26 @@ async fn hear<C: Cluster>(
             match told {
                 T::Warm(warm) => {
                     tracing::info!(volume = warm.volume, "told warm");
+                    heard.answered(
+                        |order| matches!(order, Order::Warm(volume) if volume.0 == warm.volume),
+                    );
                     heard.change(|heard| {
                         heard.warm.insert(warm.volume.into());
                     });
                 }
                 T::Dropped(dropped) => {
                     tracing::info!(volume = dropped.volume, "told dropped");
+                    heard.answered(
+                        |order| matches!(order, Order::Drop(volume) if volume.0 == dropped.volume),
+                    );
                     heard.change(|heard| {
                         heard.dropped.insert(dropped.volume.into());
                     });
                 }
                 T::Fetched(fetched) => {
+                    heard.answered(
+                        |order| matches!(order, Order::Fetch(point) if point.0 == fetched.point),
+                    );
                     tracing::info!(
                         point = fetched.point,
                         bytes = fetched.state.len(),
@@ -350,6 +497,9 @@ async fn hear<C: Cluster>(
                         VolumeName::from(frozen.volume),
                         LayerName::from(frozen.live),
                     );
+                    heard.answered(|order| {
+                        matches!(order, Order::Freeze { volume: ordered, live: made } if *ordered == volume && *made == live)
+                    });
                     heard.change(|heard| {
                         heard.frozen.insert(volume.clone(), live.clone());
                     });
@@ -357,13 +507,31 @@ async fn hear<C: Cluster>(
                 }
                 T::Kept(kept) => {
                     let point = PointId::from(kept.point);
+                    heard.answered(|order| matches!(order, Order::Keep { point: ordered, .. } if *ordered == point));
                     heard.change(|heard| {
                         heard.kept.insert(point.clone());
                     });
                     cluster.register(Change::Kept(point));
                 }
                 told => match change(told, cluster.node()) {
-                    Some(change) => cluster.register(change),
+                    Some(change) => {
+                        match &change {
+                            Change::Whole(AnyLayer::Memory(whole)) => heard.answered(
+                                |order| matches!(order, Order::Save(layer) if layer == whole),
+                            ),
+                            Change::Here { layer: here, .. } => {
+                                heard.answered(|order| match order {
+                                    Order::Bring(layers) => {
+                                        layers.retain(|layer| layer != here);
+                                        layers.is_empty()
+                                    }
+                                    _ => false,
+                                })
+                            }
+                            _ => {}
+                        }
+                        cluster.register(change);
+                    }
                     None => tracing::warn!("the storage server told something unreadable"),
                 },
             }
