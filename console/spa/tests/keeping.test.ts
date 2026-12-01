@@ -12,6 +12,7 @@ const said: [keyof typeof about, Event][] = [
   ["machine", { ...base, what: "machine-removed", machine: "mch_1" }],
   ["machine", { ...base, what: "machine-phase", machine: "mch_1", from: "stopped", to: "running" }],
   ["machine", { ...base, what: "machine-moved", machine: "mch_1", from: "wrk-0", to: "wrk-1" }],
+  ["machine", { ...base, what: "machine-called-off", machine: "mch_1", doing: "hibernation", why: "its worker could not write its memory" }],
   ["machine", { ...base, what: "changed", of: "machine", id: "mch_1" }],
   ["disk", { ...base, what: "disk-created", disk: "dsk_1" }],
   ["disk", { ...base, what: "disk-ready", disk: "dsk_1" }],
@@ -53,7 +54,7 @@ describe("a list asks again when the cluster says something about its kind", () 
 
   test("every kind of event the cluster can say is heard by some list", () => {
     const whats: Event["what"][] = [
-      "machine-created", "machine-removed", "machine-phase", "machine-moved", "disk-created", "disk-ready", "disk-removed",
+      "machine-created", "machine-removed", "machine-phase", "machine-moved", "machine-called-off", "disk-created", "disk-ready", "disk-removed",
       "point-captured", "point-ready", "point-removed", "network-created", "network-removed",
       "node-joined", "node-left", "node-membership", "node-health", "node-placement", "leader-elected", "changed",
     ];
@@ -68,7 +69,8 @@ describe("a list asks again when the cluster says something about its kind", () 
   });
 });
 
-const timed = ["access.", "range.", "issuer.", "hostService.", "guestService."];
+const timed = ["access.", "range.", "issuer.", "hostService.", "guestService.", "cluster.pool"];
+const timedIn: Record<string, string[]> = { "cluster/storage.tsx": ["cluster.nodes"] };
 
 function files(dir: string): string[] {
   return readdirSync(dir).flatMap((name) => {
@@ -113,7 +115,8 @@ describe("every list and sheet of the page keeps itself current", () => {
   for (const { path, asks, about: listens } of calls) {
     const asked = /api\.(\w+\.\w+)/.exec(asks)?.[1] ?? asks.trim().slice(0, 40);
     test(`${path.split("/src/console/")[1]}: ${asked}`, () => {
-      if (listens === "[]") expect(timed.some((area) => asked.startsWith(area))).toBe(true);
+      const file = path.split("/src/console/")[1] ?? "";
+      if (listens === "[]") expect(timed.some((area) => asked.startsWith(area)) || (timedIn[file] ?? []).includes(asked)).toBe(true);
       else expect(listens).toMatch(/^(\[\.\.\.)?(about|listens)\.\w+/);
     });
   }

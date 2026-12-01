@@ -26,8 +26,9 @@ use virtax_control_api::access::{
 use virtax_control_api::cluster::cluster_server::{Cluster, ClusterServer};
 use virtax_control_api::cluster::{
     DiskReady, DrainRequest, Event, EventsRequest, LeadershipAnswer, LeadershipRequest,
-    MachineCalledOff, MachinePhase, NodeAnswer, NodeRequest, NodesAnswer, NodesRequest,
-    VersionAnswer, VersionRequest, event, machine_called_off, node_answer,
+    MachineCalledOff, MachinePhase, NodeAnswer, NodeRequest, NodesAnswer, NodesRequest, PoolAnswer,
+    PoolHandedTo, PoolRequest, PoolVolumeSeen, VersionAnswer, VersionRequest, event,
+    machine_called_off, node_answer,
 };
 use virtax_control_api::disk::disk_server::{Disk, DiskServer};
 use virtax_control_api::disk::{
@@ -114,6 +115,39 @@ impl Cluster for Answers {
         }))
     }
 
+    async fn pool(&self, _: Request<PoolRequest>) -> Result<Response<PoolAnswer>, Status> {
+        if self.at == "127.42.0.34" {
+            return Err(Status::unimplemented("Not yet implemented"));
+        }
+        let worker = |node: &str, handed: u64, used: u64| PoolHandedTo {
+            node: node.to_owned(),
+            handed,
+            used,
+        };
+        Ok(Response::new(PoolAnswer {
+            volumes: vec![
+                PoolVolumeSeen {
+                    volume: "vast-0".to_owned(),
+                    size: 4 << 40,
+                    used: 100 << 30,
+                    handed: 128 << 30,
+                    by: vec![
+                        worker("w-1", 64 << 30, 60 << 30),
+                        worker("w-2", 64 << 30, 40 << 30),
+                    ],
+                },
+                PoolVolumeSeen {
+                    volume: "vast-1".to_owned(),
+                    size: 4 << 40,
+                    used: 0,
+                    handed: 0,
+                    by: Vec::new(),
+                },
+            ],
+            reserve: 256 << 30,
+        }))
+    }
+
     async fn leadership(
         &self,
         _: Request<LeadershipRequest>,
@@ -170,6 +204,11 @@ impl Cluster for Answers {
             found.pool_free = Some(48 << 30);
             found.memory_put_away = Some(2 << 30);
             found.put_away_room = Some(30 << 30);
+            found.disk = Some(1 << 40);
+            found.disk_used = Some(200 << 30);
+            found.disk_unpushed = Some(12 << 30);
+            found.disk_cached = Some(150 << 30);
+            found.held = Some("its own disk has no room for the cluster's changes".to_owned());
             found.overcommit = Some(Overcommit {
                 most: Some(overcommit::Most::Times(1.5)),
             });

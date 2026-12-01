@@ -1,5 +1,5 @@
 import type { Api } from "../api";
-import type { Member, NodeName } from "../types/cluster";
+import type { Member, NodeName, PoolVolumeSeen } from "../types/cluster";
 import type { Event, NoSuchNode, NotDrained, NotWorker } from "../types/control";
 import { read, stream, write, type Ctx } from "./answer";
 import { move, place } from "./phases";
@@ -127,6 +127,35 @@ export function clusterArea(ctx: Ctx): Api["cluster"] {
         const out: { controls: typeof world.controls; members: Member[]; leader?: NodeName } = { controls: world.controls, members: world.members };
         if (world.leader) out.leader = world.leader;
         return out;
+      }),
+    pool: () =>
+      read(ctx, () => {
+        const TiB = 1024 ** 4;
+        const GiB = 1024 ** 3;
+        const full = typeof localStorage !== "undefined" && localStorage.getItem("virtax.pool") === "full";
+        const volumes: PoolVolumeSeen[] = [
+          {
+            volume: "vast-pool-0",
+            size: 8 * TiB,
+            used: full ? 7.9 * TiB : 3.1 * TiB,
+            handed: full ? 7.95 * TiB : 3.6 * TiB,
+            by: [
+              { node: "wrk-0", handed: (full ? 4 : 1.8) * TiB, used: (full ? 3.98 : 1.6) * TiB },
+              { node: "wrk-1", handed: (full ? 3.95 : 1.8) * TiB, used: (full ? 3.92 : 1.5) * TiB },
+            ],
+          },
+          {
+            volume: "vast-pool-1",
+            size: 8 * TiB,
+            used: full ? 7.92 * TiB : 1.2 * TiB,
+            handed: full ? 7.96 * TiB : 1.5 * TiB,
+            by: [
+              { node: "wrk-2", handed: (full ? 4 : 0.9) * TiB, used: (full ? 3.97 : 0.7) * TiB },
+              { node: "wrk-3", handed: (full ? 3.96 : 0.6) * TiB, used: (full ? 3.95 : 0.5) * TiB },
+            ],
+          },
+        ];
+        return { volumes, reserve: 256 * GiB };
       }),
     node: (request) =>
       read(ctx, (world) => world.controls.find((each) => each.name === request.node) ?? world.members.find((each) => each.name === request.node) ?? noSuchNode(request.node)),

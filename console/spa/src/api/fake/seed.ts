@@ -79,9 +79,9 @@ function seedWorld(): World {
   };
 
   const members: Member[] = [
-    { kind: "worker", name: "wrk-0", at: "10.0.1.10", membership: "serving", placement: "included", health: "alive", cpus: 32, memoryTotal: 128 * GiB, memoryInUse: 61 * GiB, memoryReclaimable: 23 * GiB, memoryGiven: 180 * GiB, overcommit: 2 },
-    { kind: "worker", name: "wrk-1", at: "10.0.1.11", membership: "serving", placement: "included", health: "alive", cpus: 32, memoryTotal: 128 * GiB, memoryInUse: 44 * GiB, memoryReclaimable: 31 * GiB, memoryGiven: 96 * GiB, overcommit: "disabled" },
-    { kind: "worker", name: "wrk-2", at: "10.0.1.12", membership: "serving", placement: "excluded", health: "alive", cpus: 16, memoryTotal: 64 * GiB, memoryInUse: 9 * GiB, memoryGiven: 12 * GiB, overcommit: 1.5 },
+    { kind: "worker", name: "wrk-0", at: "10.0.1.10", membership: "serving", placement: "included", health: "alive", cpus: 32, memoryTotal: 128 * GiB, memoryInUse: 61 * GiB, memoryReclaimable: 23 * GiB, memoryGiven: 180 * GiB, overcommit: 2, pool: 1.8 * 1024 * GiB, poolFree: 0.2 * 1024 * GiB, disk: 1.75 * 1024 * GiB, diskUsed: 610 * GiB, diskUnpushed: 12 * GiB, diskCached: 540 * GiB, memoryPutAway: 6 * GiB, putAwayRoom: 250 * GiB },
+    { kind: "worker", name: "wrk-1", at: "10.0.1.11", membership: "serving", placement: "included", health: "alive", cpus: 32, memoryTotal: 128 * GiB, memoryInUse: 44 * GiB, memoryReclaimable: 31 * GiB, memoryGiven: 96 * GiB, overcommit: "disabled", pool: 1.8 * 1024 * GiB, poolFree: 0.3 * 1024 * GiB, disk: 1.75 * 1024 * GiB, diskUsed: 1.2 * 1024 * GiB, diskUnpushed: 140 * GiB, diskCached: 960 * GiB, memoryPutAway: 0, putAwayRoom: 256 * GiB },
+    { kind: "worker", name: "wrk-2", at: "10.0.1.12", membership: "serving", placement: "excluded", health: "alive", cpus: 16, memoryTotal: 64 * GiB, memoryInUse: 9 * GiB, memoryGiven: 12 * GiB, overcommit: 1.5, pool: 0.9 * 1024 * GiB, poolFree: 0.2 * 1024 * GiB, disk: 900 * GiB, diskUsed: 120 * GiB, diskUnpushed: 0, diskCached: 90 * GiB },
     { kind: "worker", name: "wrk-3", at: "10.0.1.13", membership: "draining", placement: "included", health: "alive" },
     { kind: "ingress", name: "ing-0", at: "10.0.2.10", membership: "serving", health: "alive" },
     { kind: "ingress", name: "ing-1", at: "10.0.2.11", membership: "serving", health: "alive" },
@@ -224,6 +224,7 @@ function seedWorld(): World {
       phase: plan.phase,
       wanted: plan.wanted ?? plan.phase,
       ...(plan.waiting ? { waiting: plan.waiting } : {}),
+      ...(plan.name === "redis-cache" ? { calledOff: { doing: "hibernation" as const, why: "its worker could not write its memory to the pool in time", at: new Date(Date.now() - 1000 * 60 * 42).toISOString() } } : {}),
       made: ago(plan.age),
     };
     if (plan.labels) machine.labels = { ...plan.labels };

@@ -114,6 +114,8 @@ export function EventWords({ event }: { event: Event }) {
       return <Line><Machine id={event.machine} /><span>{`went from ${event.from} to ${event.to}`}</span></Line>;
     case "machine-moved":
       return <Line><Machine id={event.machine} /><span>moved from</span><Node name={event.from} /><span>to</span><Node name={event.to} /></Line>;
+    case "machine-called-off":
+      return <Line><span>{event.doing === "move" ? "The move of" : "The hibernation of"}</span><Machine id={event.machine} /><span>{`was called off: ${event.why}`}</span></Line>;
     case "disk-created":
       return <Line><span>Created</span><Disk id={event.disk} /></Line>;
     case "disk-ready":
@@ -149,6 +151,7 @@ export function EventWords({ event }: { event: Event }) {
 
 export function stress(event: Event): Stress {
   if (event.what === "node-health") return event.to === "dead" ? "bad" : "plain";
+  if (event.what === "machine-called-off") return "warning";
   if (event.what === "node-membership" && event.to === "draining") return "warning";
   if (event.what === "node-placement" && event.to === "excluded") return "warning";
   if (event.what === "leader-elected") return "quiet";

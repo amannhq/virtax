@@ -177,7 +177,7 @@ async fn a_worker_shows_its_processors_and_memory_once_it_has_said_them() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(
         text(&output.stdout),
-        "              Name: w-1\n              Kind: worker\n           Address: w-1.example\n        Membership: serving\n         Placement: included\n            Health: alive\n        Processors: 8\n            Memory: 32 GiB\n     Memory in use: 10 GiB\nMemory reclaimable: 3 GiB\n      Memory given: 40 GiB\n              Pool: 64 GiB\n         Pool free: 48 GiB\n   Memory put away: 2 GiB\n  Room to put away: 30 GiB\n        Overcommit: 1.5\n\n"
+        "                Name: w-1\n                Kind: worker\n             Address: w-1.example\n          Membership: serving\n           Placement: included\n              Health: alive\n          Held up by: its own disk has no room for the cluster's changes\n          Processors: 8\n              Memory: 32 GiB\n       Memory in use: 10 GiB\n  Memory reclaimable: 3 GiB\n        Memory given: 40 GiB\n                Pool: 64 GiB\n           Pool free: 48 GiB\n                Disk: 1 TiB\n           Disk used: 200 GiB\n Not in the pool yet: 12 GiB\nCached from the pool: 150 GiB\n     Memory put away: 2 GiB\n    Room to put away: 30 GiB\n          Overcommit: 1.5\n\n"
     );
     let output = fake.vx(&["node", "get", "w-2"]).await;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
@@ -197,5 +197,31 @@ async fn a_worker_without_a_limit_says_its_overcommit_is_disabled() {
         text(&output.stdout).contains("Overcommit: disabled\n"),
         "{}",
         text(&output.stdout)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pool_shows_each_volume_and_what_is_kept() {
+    let fake = serve("127.42.0.33").await;
+    let output = fake.vx(&["cluster", "pool"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "VOLUME  SIZE   USED     HANDED   FREE     WORKERS\nvast-0  4 TiB  100 GiB  128 GiB  3.9 TiB  w-1 60 GiB of 64 GiB, w-2 40 GiB of 64 GiB\nvast-1  4 TiB  0 B      0 B      4 TiB    \nKept for new disks, points and memory: 256 GiB.\n"
+    );
+    let output = fake.vx(&["--json", "cluster", "pool"]).await;
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(answer["volumes"][0]["by"][0]["node"], "w-1");
+    assert_eq!(answer["reserve"], 256u64 << 30);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_node_without_the_pool_says_so_in_words() {
+    let fake = serve("127.42.0.34").await;
+    let output = fake.vx(&["cluster", "pool"]).await;
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(
+        text(&output.stderr),
+        "error: the API does not do this yet\n"
     );
 }

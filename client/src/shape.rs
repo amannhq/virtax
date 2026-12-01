@@ -219,7 +219,9 @@ pub fn failure(status: &tonic::Status) -> Failed {
         }
     }
     let reason = match (status.code(), status.message()) {
-        (tonic::Code::Unimplemented, "") => "the API does not do this yet".to_owned(),
+        (tonic::Code::Unimplemented, "" | "Not yet implemented") => {
+            "the API does not do this yet".to_owned()
+        }
         (_, message) => message.to_owned(),
     };
     Failed {
@@ -1077,6 +1079,7 @@ mod tests {
         cluster::Placed {
             id: "mac-1".into(),
             waiting: None,
+            called_off: None,
             from: None,
             moving: None,
             gently: None,
