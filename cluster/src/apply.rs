@@ -171,6 +171,7 @@ failures! {
     model::NameInUse => "virtax.machine.NameInUse", Conflict, "the machine has a block or a net of this name already";
     model::NoSuchDevice => "virtax.machine.NoSuchDevice", Missing, "the machine has no block or net of this name";
     model::OverMost => "virtax.machine.OverMost", Invalid, "more than the machine can be grown to";
+    model::NotAStep => "virtax.machine.NotAStep", Invalid, "a running machine's memory changes in steps of 128 MiB from what it started with";
     model::BootBlockStays => "virtax.machine.BootBlockStays", Conflict, "a machine cannot lose the block it starts from";
     proto::NoSuchNode => "virtax.cluster.NoSuchNode", Missing, "no such node";
     proto::NotDrained => "virtax.cluster.NotDrained", Conflict, "the worker still has machines on it";
@@ -1511,13 +1512,37 @@ struct Started {
     from: Option<model::Point>,
 }
 
+const STEP: u64 = 128 << 20;
+
+fn stepped(memory: u64, most: u64) -> u64 {
+    match most.checked_sub(memory) {
+        Some(more) => memory + more / STEP * STEP,
+        None => most,
+    }
+}
+
+fn a_step(now: u64, asked: u64, most: u64) -> Result<(), Refusal> {
+    let off = i128::from(asked) - i128::from(now);
+    if off.rem_euclid(i128::from(STEP)) == 0 {
+        return Ok(());
+    }
+    let below = i128::from(now) + off.div_euclid(i128::from(STEP)) * i128::from(STEP);
+    let below = u64::try_from(below.max(0)).unwrap_or(0);
+    let above = below.checked_add(STEP).filter(|above| *above <= most);
+    Err(model::NotAStep { below, above }.into())
+}
+
+#[cfg(test)]
+mod steps_tests;
+
 fn started(state: &proto::State, start: Option<model::Start>) -> Result<Started, Refusal> {
     let sized = |size: Option<model::Size>| {
         let size = size.unwrap_or_default();
-        let most = size.most.unwrap_or(model::Most {
+        let mut most = size.most.unwrap_or(model::Most {
             cpus: size.cpus,
             memory: size.memory,
         });
+        most.memory = stepped(size.memory, most.memory);
         (size.cpus, size.memory, Some(most))
     };
     match start.and_then(|start| start.from) {
@@ -1882,6 +1907,7 @@ fn resize(state: &mut proto::State, change: proto::ResizeMachine) -> Applied {
     if cpus > most.cpus || memory > most.memory {
         return Err(model::OverMost { most: Some(most) }.into());
     }
+    a_step(shape.memory, memory, most.memory)?;
     if let Some(on) = machine.on.clone() {
         place::grows(state, &on, cpus, memory.saturating_sub(shape.memory))?;
     }
