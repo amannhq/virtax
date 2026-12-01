@@ -2,6 +2,7 @@ use std::fmt;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 
 use crate::Error;
 
@@ -294,4 +295,33 @@ pub struct PublicRoute {
 pub struct Target {
     pub address: Ipv4Addr,
     pub port: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Flow {
+    pub machine: Ipv4Addr,
+    pub machine_port: u16,
+    pub other: Ipv4Addr,
+    pub other_port: u16,
+    pub transport: Transport,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublicFlow {
+    pub flow: Flow,
+    pub ingress: Ipv4Addr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutsideFlow {
+    pub flow: Flow,
+    pub card_of: Ipv4Addr,
+    pub idle: Duration,
+    pub left: Option<Duration>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Connections {
+    pub public: Vec<PublicFlow>,
+    pub outside: Vec<OutsideFlow>,
 }

@@ -894,6 +894,27 @@ fn parse(frame: &[u8]) -> Option<Seen> {
     })
 }
 
+fn carries(netlink: &mut Netlink, tap: &TapName) {
+    use netlink_packet_route::link::State;
+    let index = system::index(tap.as_str()).expect("the tap");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let link = netlink.link(index).expect("the tap's link");
+        let up = link
+            .attributes
+            .iter()
+            .any(|attribute| matches!(attribute, LinkAttribute::OperState(State::Up)));
+        if up {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tap carries packets once a queue is open"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn receive(
     queue: &std::fs::File,
     within: Duration,
@@ -1065,5 +1086,124 @@ fn what_a_machine_sends_to_the_outside_is_forwarded_under_a_strict_check() {
             sent,
             "the host forwards what the machine sends to the outside"
         );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_connections_of_a_machine_are_carried_to_the_worker_it_moves_to() {
+    use crate::{Connections, Flow, OutsideFlow, PublicFlow};
+    isolated("carried", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let machine = Ipv4Addr::new(10, 1, 2, 3);
+        let flow = |port: u16, transport| Flow {
+            machine,
+            machine_port: port,
+            other: Ipv4Addr::new(203, 0, 113, 7),
+            other_port: 443,
+            transport,
+        };
+        let hour = Duration::from_secs(3600);
+        let given = Connections {
+            public: vec![PublicFlow {
+                flow: flow(80, Transport::Tcp),
+                ingress: INGRESS,
+            }],
+            outside: vec![
+                OutsideFlow {
+                    flow: flow(40000, Transport::Tcp),
+                    card_of: OTHER,
+                    idle: Duration::from_secs(5),
+                    left: None,
+                },
+                OutsideFlow {
+                    flow: flow(40001, Transport::Udp),
+                    card_of: OTHER,
+                    idle: Duration::ZERO,
+                    left: Some(Duration::from_secs(60)),
+                },
+                OutsideFlow {
+                    flow: flow(40002, Transport::Tcp),
+                    card_of: THIS,
+                    idle: Duration::from_secs(1),
+                    left: None,
+                },
+                OutsideFlow {
+                    flow: flow(40003, Transport::Tcp),
+                    card_of: OTHER,
+                    idle: hour * 2,
+                    left: None,
+                },
+            ],
+        };
+        network.carry(&given, hour).expect("carried");
+
+        let carried = network.connections(machine).expect("the connections");
+        assert_eq!(carried.public, given.public);
+        let mut outside = carried.outside.clone();
+        outside.sort_by_key(|outside| outside.flow.machine_port);
+        let ports: Vec<u16> = outside
+            .iter()
+            .map(|outside| outside.flow.machine_port)
+            .collect();
+        assert_eq!(ports, [40000, 40001, 40002]);
+        assert_eq!(outside[0].card_of, OTHER);
+        let left = outside[0].left.expect("left behind");
+        assert!(
+            left <= hour && left > hour - Duration::from_secs(60),
+            "{left:?}"
+        );
+        assert_eq!(outside[1].card_of, OTHER);
+        assert!(outside[1].left.expect("left behind") <= Duration::from_secs(60));
+        assert_eq!(outside[2].card_of, THIS);
+        assert!(outside[2].left.is_none());
+        assert!(outside[2].idle >= Duration::from_secs(1));
+
+        let elsewhere = network
+            .connections(Ipv4Addr::new(10, 1, 2, 4))
+            .expect("the connections of another machine");
+        assert_eq!(elsewhere, Connections::default());
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_machine_reaches_a_host_service_at_its_address_and_is_known_by_its_own() {
+    isolated("service", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let name = tap("vx-service");
+        let address = Ipv4Addr::new(10, 1, 2, 3);
+        network.tap(&name, address).expect("the tap");
+        network.apply(&routes(&name)).expect("apply");
+        let machine = system::queue(&name).expect("a queue of the tap, as a vmm opens it");
+        carries(&mut network.netlink, &name);
+
+        let at = Ipv4Addr::new(10, 0, 0, 53);
+        let service =
+            std::net::UdpSocket::bind((at, 5353)).expect("the service listens at its address");
+        service
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("a timeout");
+        let frame = udp_frame((address, 4444), (at, 5353), b"to the service");
+        std::io::Write::write_all(&mut &machine, &frame).expect("the machine sends");
+        let mut buffer = [0; 64];
+        let (read, from) = service
+            .recv_from(&mut buffer)
+            .expect("the service hears the machine");
+        assert_eq!(&buffer[..read], b"to the service");
+        assert_eq!(from, (address, 4444).into());
+
+        let seen = (0..15)
+            .find_map(|_| {
+                service
+                    .send_to(b"from the service", from)
+                    .expect("the service answers");
+                receive(&machine, Duration::from_millis(200), |seen| {
+                    seen.to == (address, 4444)
+                })
+            })
+            .expect("the machine hears the service");
+        assert_eq!(seen.from, at);
+        assert_eq!(seen.payload, b"from the service");
     });
 }

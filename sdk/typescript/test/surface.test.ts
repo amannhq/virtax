@@ -61,7 +61,7 @@ test("disks: made, grown, listed unused, copied with their labels, and removed",
   expect(await code(client.disk.get(disk.id))).toBe("no-such-disk");
 });
 
-test("machines: listed, pausing and resuming, restarting, watched, idle, egress by rules, shrunk", async () => {
+test("machines: listed, pausing and resuming, restarting, watched, egress by rules, shrunk", async () => {
   const machine = await aMachine("watched");
   expect(machine.devices.find((d) => d.kind === "net")?.name).toBe("net0");
   expect((await client.machine.list({ name: "watched", phase: "running", kind: "oci", network: network.id })).map((m) => m.id)).toEqual([machine.id]);
@@ -81,7 +81,6 @@ test("machines: listed, pausing and resuming, restarting, watched, idle, egress 
   await watching;
   expect(seen).toEqual(["running", "paused"]);
   await client.machine.resume(machine);
-  expect((await client.machine.setIdle(machine, { pauseAfter: 60, wakeOnConnection: true })).idle).toEqual({ pauseAfter: 60, wakeOnConnection: true });
   const rules = [{ action: "allow" as const, to: "10.0.0.0/8", protocol: "tcp" as const, ports: [443, { from: 8000, to: 8100 }] }, { action: "deny" as const, to: "0.0.0.0/0" }];
   expect((await client.machine.net(await client.machine.setEgress(machine, "net0", rules), "net0")).egress).toEqual(rules);
   expect((await client.machine.setEgress(machine, "net0", false)).devices.find((d) => d.kind === "net")).toMatchObject({ egress: false });

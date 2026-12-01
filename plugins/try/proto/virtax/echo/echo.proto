@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package virtax.echo;
+
+// The try guest service's own operation.
+service Echo {
+  rpc Say(Said) returns (Said);
+}
+
+message Said {
+  string text = 1;
+}

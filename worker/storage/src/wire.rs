@@ -292,6 +292,7 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             .collect::<Result<_, _>>()
             .map(Order::Forget),
         Some(crate::ordered::Order::Local(crate::OrderLocal {})) => Ok(Order::Local),
+        Some(crate::ordered::Order::Grow(_)) => Err(Unreadable("an order to grow a volume")),
         None => Err(Unreadable("an order of no kind")),
     }
 }

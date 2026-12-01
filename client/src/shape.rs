@@ -1027,6 +1027,7 @@ mod tests {
     fn placed() -> cluster::Placed {
         cluster::Placed {
             id: "mac-1".into(),
+            waiting: None,
             from: None,
             moving: None,
             gently: None,
@@ -1051,6 +1052,7 @@ mod tests {
                             egress: Some(machine::Egress {
                                 egress: Some(machine::egress::Egress::Everything(false)),
                             }),
+                            names: Vec::new(),
                         })),
                     },
                 ],
@@ -1077,7 +1079,7 @@ mod tests {
                 "kind": "oci",
                 "devices": [
                     {"kind": "block", "name": "boot", "disk": "dsk-1"},
-                    {"kind": "net", "name": "eth0", "network": "net-1", "address": "10.0.0.2", "egress": false},
+                    {"kind": "net", "name": "eth0", "network": "net-1", "address": "10.0.0.2", "egress": false, "names": []},
                 ],
             },
             "ended": {"code": 3},
@@ -1440,7 +1442,9 @@ mod tests {
             answer_to_json(&request(&given, "virtax.control.machine.CreateRequest").expect("read"));
         assert_eq!(shaped["from"], given["from"]);
         assert_eq!(shaped["env"], given["env"]);
-        assert_eq!(shaped["devices"], given["devices"]);
+        let mut devices = given["devices"].clone();
+        devices[0]["names"] = json!([]);
+        assert_eq!(shaped["devices"], devices);
         assert_eq!(shaped["most"], given["most"]);
     }
 

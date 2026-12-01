@@ -62,7 +62,6 @@ type Plan = {
   inside?: Inside;
   extra?: (world: World) => Device[];
   ended?: Placed["ended"];
-  idle?: Placed["idle"];
   age: number;
 };
 
@@ -150,7 +149,7 @@ function seedWorld(): World {
       extra: () => [{ kind: "block", name: "data", disk: disk({ name: "postgres-main-data", size: 200 * GiB, labels: { team: "storage", env: "prod" }, tags: ["database"], age: 86400 * 40 }).id, mountAt: "/var/lib/postgresql/data" }],
       age: 86400 * 40,
     },
-    { name: "redis-cache", image: "redis:7.4", cpus: 1, memory: 4 * GiB, on: "wrk-2", phase: "paused", network: "prod", labels: { team: "platform", env: "prod" }, idle: { pauseAfter: 900 }, age: 86400 * 30 },
+    { name: "redis-cache", image: "redis:7.4", cpus: 1, memory: 4 * GiB, on: "wrk-2", phase: "paused", network: "prod", labels: { team: "platform", env: "prod" }, age: 86400 * 30 },
     { name: "build-runner-1", image: "ghcr.io/acme/build-runner:4.2", cpus: 8, memory: 16 * GiB, on: "wrk-3", phase: "running", network: "build", labels: { team: "ci" }, tags: ["runner"], age: 86400 * 6 },
     {
       name: "build-runner-2",
@@ -161,7 +160,6 @@ function seedWorld(): World {
       network: "build",
       labels: { team: "ci" },
       tags: ["runner"],
-      idle: { hibernateAfter: 600, wakeOnConnection: true },
       age: 86400 * 6,
     },
     { name: "build-runner-3", image: "ghcr.io/acme/build-runner:4.2", cpus: 8, memory: 16 * GiB, on: "wrk-0", phase: "stopped", wanted: "running", network: "build", labels: { team: "ci" }, tags: ["runner"], age: 86400 * 2 },
@@ -188,7 +186,6 @@ function seedWorld(): World {
       wanted: "running",
       network: "staging",
       labels: { team: "platform", env: "staging" },
-      idle: { hibernateAfter: 1800, wakeOnConnection: true },
       age: 86400 * 8,
     },
     {
@@ -230,7 +227,6 @@ function seedWorld(): World {
     if (plan.labels) machine.labels = { ...plan.labels };
     if (plan.tags) machine.tags = [...plan.tags];
     if (plan.on) machine.on = plan.on;
-    if (plan.idle) machine.idle = plan.idle;
     if (plan.ended) machine.ended = plan.ended;
     if (!plan.efi) {
       const image = says(plan.image!);
