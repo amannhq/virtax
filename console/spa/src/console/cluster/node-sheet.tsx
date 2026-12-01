@@ -129,6 +129,7 @@ export function NodeSheet({ name }: { name: NodeName }) {
                 Processors: (one) => (one.kind === "worker" ? one.cpus : undefined),
                 Memory: (one) => one.kind === "worker" && one.memoryTotal !== undefined && <ByteCount of={one.memoryTotal} />,
                 "Memory in use": (one) => one.kind === "worker" && one.memoryInUse !== undefined && <ByteCount of={one.memoryInUse} />,
+                "Can be reclaimed": (one) => one.kind === "worker" && one.memoryReclaimable !== undefined && <ByteCount of={one.memoryReclaimable} />,
                 "Given to machines": (one) => one.kind === "worker" && one.memoryGiven !== undefined && <ByteCount of={one.memoryGiven} />,
                 "May be given": (one) =>
                   one.kind === "worker" && one.overcommit !== undefined && (one.overcommit === "disabled" ? "Without limit" : `${one.overcommit} times its memory`),
