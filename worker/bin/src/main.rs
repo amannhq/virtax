@@ -532,6 +532,20 @@ async fn serve<C: cluster::Cluster>(
     flags: NodeFlags,
     stop: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
+    let replica = tokio::spawn(virtax_program::serve_tcp(
+        Server::builder().add_service(nodes.replica()),
+        SocketAddr::new(own.listen, ports::REPLICA),
+        stop.clone(),
+    ));
+    let made = {
+        let (node, own, pools, scratch) = (
+            cluster.node().clone(),
+            own.clone(),
+            flags.pools.clone(),
+            flags.scratch.clone(),
+        );
+        tokio::task::spawn_blocking(move || maker(&node, &own, pools.as_deref(), scratch)).await??
+    };
     let link = link::Link::open(flags.link, cluster.clone());
     let sockets = work::Sockets::default();
     let paths = config::Paths {
@@ -554,19 +568,11 @@ async fn serve<C: cluster::Cluster>(
         paths,
         spare: usize::try_from(own.worker().spare)?,
         sockets: sockets.clone(),
-        maker: maker(cluster.node(), own, flags.pools.as_deref(), flags.scratch)?,
+        maker: made,
         network,
     })?;
     tokio::try_join!(
-        async {
-            virtax_program::serve_tcp(
-                Server::builder().add_service(nodes.replica()),
-                SocketAddr::new(own.listen, ports::REPLICA),
-                stop.clone(),
-            )
-            .await
-            .map_err(anyhow::Error::from)
-        },
+        async { replica.await?.map_err(anyhow::Error::from) },
         async {
             virtax_program::serve_tcp(
                 Server::builder()
