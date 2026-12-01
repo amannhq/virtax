@@ -48,8 +48,8 @@ if [ -z "${VIRTAX_API:-}" ]; then
 fi
 export VIRTAX_API VIRTAX_API_KEY
 
-vx() { "$VX" "$@"; }
-json() { "$VX" --json "$@"; }
+vx() { timeout 300 "$VX" "$@"; }
+json() { timeout 300 "$VX" --json "$@"; }
 phase() { json machine get "$1" 2>/dev/null | jq -r '.phase // "gone"'; }
 on() { json machine get "$1" | jq -r .on; }
 
@@ -89,13 +89,24 @@ cleanup() {
         done
         vx machine remove "$machine" >/dev/null 2>&1
     done
-    for point in "${points[@]}"; do vx point remove "$point" >/dev/null 2>&1; done
-    for disk in "${disks[@]}"; do vx disk remove "$disk" >/dev/null 2>&1; done
-    [ -n "$network" ] && vx network remove "$network" >/dev/null 2>&1
+    gone() {
+        local kind=$1 id=$2
+        for _ in $(seq 300); do
+            json "$kind" get "$id" >/dev/null 2>&1 || return 0
+            sleep 0.2
+        done
+        return 1
+    }
     local left=()
-    for machine in "${machines[@]}"; do [ "$(phase "$machine")" = gone ] || left+=("$machine"); done
-    for disk in "${disks[@]}"; do json disk get "$disk" >/dev/null 2>&1 && left+=("$disk"); done
-    for point in "${points[@]}"; do json point get "$point" >/dev/null 2>&1 && left+=("$point"); done
+    for machine in "${machines[@]}"; do gone machine "$machine" || left+=("$machine"); done
+    for point in "${points[@]}"; do vx point remove "$point" >/dev/null 2>&1; done
+    for point in "${points[@]}"; do gone point "$point" || left+=("$point"); done
+    for disk in "${disks[@]}"; do vx disk remove "$disk" >/dev/null 2>&1; done
+    for disk in "${disks[@]}"; do gone disk "$disk" || left+=("$disk"); done
+    if [ -n "$network" ]; then
+        vx network remove "$network" >/dev/null 2>&1
+        gone network "$network" || left+=("$network")
+    fi
     [ ${#left[@]} -eq 0 ] || fail "left behind: ${left[*]}"
     say "cleaned up in $(since "$started") s"
     [ -n "$tunnel" ] && kill "$tunnel" 2>/dev/null
@@ -156,16 +167,21 @@ make_machines 1 one && one=${made[0]} && {
 
 make_machines 3 three && three=("${made[@]}") && {
     say "three at once: ${three[*]}"
-    for machine in "${three[@]}"; do vx machine hibernate "$machine" >/dev/null & done
-    wait
+    asked=()
+    for machine in "${three[@]}"; do
+        vx machine hibernate "$machine" >/dev/null &
+        asked+=($!)
+    done
+    for pid in "${asked[@]}"; do wait "$pid" || fail "three at once: a hibernation was refused"; done
     hibernate_wake "three at once" "${three[@]}"
 }
 
 make_machines 6 six && six=("${made[@]}") && {
     say "six in a row: ${six[*]}"
     for machine in "${six[@]}"; do
+        was_on=$(on "$machine")
         started=$(date +%s.%N)
-        vx machine hibernate "$machine" >/dev/null && until_phase "$machine" hibernated && say "six: $machine on $(on "$machine") hibernated in $(since "$started") s"
+        vx machine hibernate "$machine" >/dev/null && until_phase "$machine" hibernated && say "six: $machine from $was_on hibernated in $(since "$started") s"
     done
     hibernate_wake "six in a row" "${six[@]}"
 }
