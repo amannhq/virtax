@@ -79,7 +79,8 @@ fn cluster(size: u64) -> proto::State {
 }
 
 #[test]
-fn a_worker_that_writes_is_handed_piece_after_piece_while_the_other_is_idle_until_the_pool_is_full() {
+fn a_worker_that_writes_is_handed_piece_after_piece_while_the_other_is_idle_until_the_pool_is_full()
+{
     let mut state = cluster(256);
     assert_eq!(piece(&mut state, "w1"), (0, 64));
     assert_eq!(piece(&mut state, "w1"), (64, 128));
@@ -107,10 +108,17 @@ fn a_piece_given_back_is_handed_to_the_other_and_one_in_use_is_not_taken_back() 
         at: GIB,
         r#use: Some(proto::segment::Use::Sealed(Default::default())),
     });
-    assert_eq!(refused(give(&mut state, "w1", 0, 64)), "virtax.cluster.Malformed");
+    assert_eq!(
+        refused(give(&mut state, "w1", 0, 64)),
+        "virtax.cluster.Malformed"
+    );
     done::<proto::Noted>(give(&mut state, "w1", 64, 128));
     assert_eq!(piece(&mut state, "w2"), (64, 128));
-    assert_eq!(refused(give(&mut state, "w1", 64, 128)), "virtax.cluster.Malformed", "not the giver's any more");
+    assert_eq!(
+        refused(give(&mut state, "w1", 64, 128)),
+        "virtax.cluster.Malformed",
+        "not the giver's any more"
+    );
 }
 
 #[test]
@@ -147,7 +155,11 @@ fn the_stretches_a_worker_named_are_carried_over_once_and_given_back_when_it_lea
     };
     done::<proto::Member>(run(&mut state, Change::Capacity(named(0, 256))));
     done::<proto::Member>(run(&mut state, Change::Capacity(named(0, 64))));
-    assert_eq!(state.pools["w1"].stretches[0].to, 256 * GIB, "carried over once, never moved");
+    assert_eq!(
+        state.pools["w1"].stretches[0].to,
+        256 * GIB,
+        "carried over once, never moved"
+    );
     assert_eq!(refused(want(&mut state, "w2")), "virtax.cluster.PoolFull");
     done::<proto::Noted>(give(&mut state, "w1", 128, 192));
     assert_eq!(piece(&mut state, "w2"), (128, 192));
@@ -164,5 +176,9 @@ fn the_stretches_a_worker_named_are_carried_over_once_and_given_back_when_it_lea
         }),
     ));
     assert!(!state.pools.contains_key("w1"));
-    assert_eq!(piece(&mut state, "w2"), (0, 64), "what the worker that left had is handed out again");
+    assert_eq!(
+        piece(&mut state, "w2"),
+        (0, 64),
+        "what the worker that left had is handed out again"
+    );
 }

@@ -23,23 +23,45 @@ fn member(in_use: Option<u64>) -> crate::proto::Member {
 #[test]
 fn memory_in_use_is_recorded_only_when_it_moves_by_more_than_a_little() {
     assert!(
-        capacity_told(&member(None), None, &Default::default(), "w", &usage(Some(GIB))).is_some(),
+        capacity_told(
+            &member(None),
+            None,
+            &Default::default(),
+            "w",
+            &usage(Some(GIB))
+        )
+        .is_some(),
         "first said"
     );
     let little = 512 * GIB / 100;
     assert!(
-        capacity_told(&member(Some(100 * GIB)), None, &Default::default(), "w",
+        capacity_told(
+            &member(Some(100 * GIB)),
+            None,
+            &Default::default(),
+            "w",
             &usage(Some(100 * GIB + little))
         )
         .is_none()
     );
-    let told = capacity_told(&member(Some(100 * GIB)), None, &Default::default(), "w",
+    let told = capacity_told(
+        &member(Some(100 * GIB)),
+        None,
+        &Default::default(),
+        "w",
         &usage(Some(100 * GIB + little + 1)),
     )
     .unwrap();
     assert_eq!(told.memory_in_use, Some(100 * GIB + little + 1));
     assert!(
-        capacity_told(&member(Some(GIB)), None, &Default::default(), "w", &usage(None)).is_none(),
+        capacity_told(
+            &member(Some(GIB)),
+            None,
+            &Default::default(),
+            "w",
+            &usage(None)
+        )
+        .is_none(),
         "nothing said"
     );
     let small = crate::proto::Member {
@@ -87,8 +109,21 @@ fn memory_reclaimable_is_recorded_together_with_memory_in_use() {
         memory_reclaimable: Some(reclaimable),
         ..usage(Some(in_use))
     };
-    assert!(capacity_told(&recorded, None, &Default::default(), "w", &told(100 * GIB, 50 * GIB + little)).is_none());
-    let moved = capacity_told(&recorded, None, &Default::default(), "w",
+    assert!(
+        capacity_told(
+            &recorded,
+            None,
+            &Default::default(),
+            "w",
+            &told(100 * GIB, 50 * GIB + little)
+        )
+        .is_none()
+    );
+    let moved = capacity_told(
+        &recorded,
+        None,
+        &Default::default(),
+        "w",
         &told(100 * GIB + 1, 50 * GIB + little + 1),
     )
     .unwrap();
@@ -98,7 +133,11 @@ fn memory_reclaimable_is_recorded_together_with_memory_in_use() {
         "both are recorded"
     );
     assert_eq!(moved.memory_reclaimable, Some(50 * GIB + little + 1));
-    let first = capacity_told(&member(Some(100 * GIB)), None, &Default::default(), "w",
+    let first = capacity_told(
+        &member(Some(100 * GIB)),
+        None,
+        &Default::default(),
+        "w",
         &told(100 * GIB, 7 * GIB),
     )
     .unwrap();
@@ -138,13 +177,36 @@ fn memory_put_away_and_its_room_are_recorded_together_when_either_moves() {
         put_away_room: Some(room),
         ..usage(Some(GIB))
     };
-    assert!(capacity_told(&recorded, None, &Default::default(), "w", &told(10 * GIB, 100 * GIB)).is_none());
-    let moved = capacity_told(&recorded, None, &Default::default(), "w", &told(10 * GIB, 90 * GIB)).unwrap();
+    assert!(
+        capacity_told(
+            &recorded,
+            None,
+            &Default::default(),
+            "w",
+            &told(10 * GIB, 100 * GIB)
+        )
+        .is_none()
+    );
+    let moved = capacity_told(
+        &recorded,
+        None,
+        &Default::default(),
+        "w",
+        &told(10 * GIB, 90 * GIB),
+    )
+    .unwrap();
     assert_eq!(
         (moved.memory_put_away, moved.put_away_room),
         (Some(10 * GIB), Some(90 * GIB))
     );
-    let first = capacity_told(&member(Some(GIB)), None, &Default::default(), "w", &told(0, 200 * GIB)).unwrap();
+    let first = capacity_told(
+        &member(Some(GIB)),
+        None,
+        &Default::default(),
+        "w",
+        &told(0, 200 * GIB),
+    )
+    .unwrap();
     assert_eq!(
         (first.memory_put_away, first.put_away_room),
         (Some(0), Some(200 * GIB)),

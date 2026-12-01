@@ -359,22 +359,29 @@ pub(crate) fn capacity_told(
         .overcommit
         .filter(|told| member.overcommit.as_ref() != Some(told));
     let pool = !usage.pool.is_empty() && kept.is_none();
-    let grown = usage
-        .volumes
-        .iter()
-        .any(|volume| sizes.get(&volume.pool).is_none_or(|size| volume.size > *size));
-    (sized || memory || away || overcommit.is_some() || pool || grown).then(|| crate::proto::Capacity {
-        node: from.to_owned(),
-        cpus: usage.cpus,
-        memory_total: usage.memory_total,
-        memory_in_use: in_use,
-        overcommit,
-        memory_reclaimable: reclaimable,
-        memory_put_away: put_away,
-        put_away_room: room,
-        pool: if pool { usage.pool.clone() } else { Vec::new() },
-        segment: if pool { usage.segment } else { 0 },
-        volumes: if grown { usage.volumes.clone() } else { Vec::new() },
+    let grown = usage.volumes.iter().any(|volume| {
+        sizes
+            .get(&volume.pool)
+            .is_none_or(|size| volume.size > *size)
+    });
+    (sized || memory || away || overcommit.is_some() || pool || grown).then(|| {
+        crate::proto::Capacity {
+            node: from.to_owned(),
+            cpus: usage.cpus,
+            memory_total: usage.memory_total,
+            memory_in_use: in_use,
+            overcommit,
+            memory_reclaimable: reclaimable,
+            memory_put_away: put_away,
+            put_away_room: room,
+            pool: if pool { usage.pool.clone() } else { Vec::new() },
+            segment: if pool { usage.segment } else { 0 },
+            volumes: if grown {
+                usage.volumes.clone()
+            } else {
+                Vec::new()
+            },
+        }
     })
 }
 
@@ -540,7 +547,8 @@ impl nodes_server::Nodes for Nodes {
             .cloned();
         if leading
             && let Some(member) = recorded
-            && let Some(capacity) = capacity_told(&member, kept.as_ref(), &sizes, &request.from, &usage)
+            && let Some(capacity) =
+                capacity_told(&member, kept.as_ref(), &sizes, &request.from, &usage)
         {
             let change = Change {
                 change: Some(crate::proto::change::Change::Capacity(capacity)),

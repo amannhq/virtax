@@ -35,7 +35,12 @@ pub fn wanted(state: &mut proto::State, report: proto::reported::RoomWanted) -> 
         .iter()
         .map(|(pool, size)| free_pieces(state, pool, **size))
         .filter(|free| !free.is_empty())
-        .max_by_key(|free| (free.iter().map(|piece| piece.to - piece.from).sum::<u64>(), std::cmp::Reverse(free[0].pool.clone())))
+        .max_by_key(|free| {
+            (
+                free.iter().map(|piece| piece.to - piece.from).sum::<u64>(),
+                std::cmp::Reverse(free[0].pool.clone()),
+            )
+        })
         .and_then(|free| free.into_iter().next())
         .ok_or_else(|| Refusal::from(proto::PoolFull {}))?;
     state
@@ -49,7 +54,9 @@ pub fn wanted(state: &mut proto::State, report: proto::reported::RoomWanted) -> 
 
 pub fn given_back(state: &mut proto::State, report: proto::reported::RoomGiven) -> Applied {
     given(&report.node, "the worker that gives room back")?;
-    let piece = report.piece.ok_or_else(|| malformed("the piece given back"))?;
+    let piece = report
+        .piece
+        .ok_or_else(|| malformed("the piece given back"))?;
     if piece.from >= piece.to {
         return Err(malformed("a piece that is not empty"));
     }
@@ -76,10 +83,7 @@ pub fn given_back(state: &mut proto::State, report: proto::reported::RoomGiven) 
         return Err(malformed("a piece the worker has been handed"));
     };
     let stretch = pool.stretches.remove(at);
-    for part in [
-        (stretch.from, piece.from),
-        (piece.to, stretch.to),
-    ] {
+    for part in [(stretch.from, piece.from), (piece.to, stretch.to)] {
         if part.0 < part.1 {
             pool.stretches.push(proto::PoolStretch {
                 pool: stretch.pool.clone(),
