@@ -84,9 +84,23 @@ fn frames(mut bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
 #[tokio::test]
 async fn starts_answers_and_stops() {
     let at = SocketAddr::new(loopback().into(), 7480);
+    let config =
+        std::env::temp_dir().join(format!("virtax-console-start-{}.toml", std::process::id()));
+    std::fs::write(
+        &config,
+        "[common]\ncontrols = []\nranges = []\nkek = \"kek\"\nnode_key = \"node\"\n\n[own]\nname = \"ctl-0\"\nat = \"127.0.0.1\"\n",
+    )
+    .expect("the configuration is written");
     let mut running = Running::start(
         env!("CARGO_BIN_EXE_virtax-console"),
-        &["--listen", &at.to_string(), "--control", "127.0.0.1"],
+        &[
+            "--listen",
+            &at.to_string(),
+            "--control",
+            "127.0.0.1",
+            "--config",
+            &config.to_string_lossy(),
+        ],
     );
 
     let elsewhere = send(&mut running, at, "POST", "/console/anything", "").await;
@@ -175,4 +189,5 @@ async fn starts_answers_and_stops() {
     assert_eq!(failure, unproven);
 
     assert!(running.stop().await.success());
+    std::fs::remove_file(&config).expect("the configuration is removed");
 }

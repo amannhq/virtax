@@ -4,43 +4,91 @@ use std::time::{Duration, Instant, SystemTime};
 
 use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use virtax_cluster::configuration::SecretKey;
+use virtax_cluster::kek;
 
 use crate::api::Token;
 use crate::outside::Scheme;
 
-const COOKIE_NAME: &str = "virtax-console";
+const SESSION: &str = "virtax-console";
+const ATTEMPT: &str = "virtax-console-attempt";
 const ATTEMPT_LIFE: Duration = Duration::from_secs(15 * 60);
 const ID_BYTES: usize = 32;
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
+    #[expect(
+        clippy::expect_used,
+        reason = "a console that cannot draw random numbers cannot keep anyone's sign-in"
+    )]
+    getrandom::fill(&mut bytes).expect("the system gives random bytes");
+    bytes
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub fn fresh_key() -> SecretKey {
+    #[expect(
+        clippy::expect_used,
+        reason = "a key deserializes from any text, and hex digits are text"
+    )]
+    serde_json::from_value(Value::String(hex(&random::<32>()))).expect("a key is made of text")
+}
+
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|cookies| cookies.split(';'))
+        .filter_map(|cookie| cookie.trim().split_once('='))
+        .find(|(named, _)| *named == name)
+        .map(|(_, value)| value)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BrowserId(String);
 
 impl BrowserId {
     fn fresh() -> Self {
-        let mut bytes = [0u8; ID_BYTES];
-        #[expect(
-            clippy::expect_used,
-            reason = "a console that cannot draw random numbers cannot keep anyone's session"
-        )]
-        getrandom::fill(&mut bytes).expect("the system gives random bytes");
-        Self(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+        Self(hex(&random::<ID_BYTES>()))
     }
 
-    pub fn of(headers: &HeaderMap) -> Option<Self> {
-        headers
-            .get_all(COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|cookies| cookies.split(';'))
-            .filter_map(|cookie| cookie.trim().split_once('='))
-            .find(|(name, _)| *name == COOKIE_NAME)
-            .map(|(_, id)| Self(id.to_owned()))
+    fn of(headers: &HeaderMap) -> Option<Self> {
+        cookie(headers, ATTEMPT).map(|id| Self(id.to_owned()))
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Session {
-    pub token: Token,
-    pub until: SystemTime,
+    token: String,
+    until: u64,
+    person: Value,
+}
+
+impl Session {
+    pub fn new(token: String, until: SystemTime, person: Value) -> Self {
+        Self {
+            token,
+            until: until
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            person,
+        }
+    }
+
+    fn lasts(&self) -> Duration {
+        (SystemTime::UNIX_EPOCH + Duration::from_secs(self.until))
+            .duration_since(SystemTime::now())
+            .unwrap_or_default()
+    }
 }
 
 struct Attempt {
@@ -48,167 +96,211 @@ struct Attempt {
     started: Instant,
 }
 
-#[derive(Default)]
-struct Browser {
-    attempt: Option<Attempt>,
-    session: Option<Session>,
-}
-
-impl Browser {
-    fn kept(&self, now: SystemTime, at: Instant) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|session| session.until > now)
-            || self
-                .attempt
-                .as_ref()
-                .is_some_and(|attempt| at.duration_since(attempt.started) < ATTEMPT_LIFE)
-    }
-}
-
-#[derive(Default)]
 pub struct Sessions {
-    browsers: Mutex<HashMap<BrowserId, Browser>>,
+    key: SecretKey,
+    attempts: Mutex<HashMap<BrowserId, Attempt>>,
 }
 
-pub enum Cookie {
-    Keep,
-    Set(HeaderValue),
-}
+#[derive(Default)]
+pub struct Cookies(Vec<HeaderValue>);
 
-impl Cookie {
+impl Cookies {
     pub fn headers(self) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        if let Self::Set(value) = self {
-            headers.insert(SET_COOKIE, value);
+        for value in self.0 {
+            headers.append(SET_COOKIE, value);
         }
         headers
     }
 }
 
-impl Sessions {
-    fn browsers(&self) -> MutexGuard<'_, HashMap<BrowserId, Browser>> {
-        self.browsers.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub fn token(&self, browser: Option<&BrowserId>) -> Option<Token> {
-        let browser = browser?;
-        let mut browsers = self.browsers();
-        let held = browsers.get_mut(browser)?;
-        match &held.session {
-            Some(session) if session.until > SystemTime::now() => Some(session.token.clone()),
-            Some(_) => {
-                held.session = None;
-                None
-            }
-            None => None,
-        }
-    }
-
-    pub fn attempting(
-        &self,
-        browser: Option<BrowserId>,
-        attempt: String,
-        scheme: Scheme,
-    ) -> Cookie {
-        let now = SystemTime::now();
-        let at = Instant::now();
-        let mut browsers = self.browsers();
-        browsers.retain(|_, browser| browser.kept(now, at));
-        let (browser, cookie) = match browser.filter(|browser| browsers.contains_key(browser)) {
-            Some(browser) => (browser, Cookie::Keep),
-            None => {
-                let browser = BrowserId::fresh();
-                let cookie = Cookie::Set(cookie(&browser, None, scheme));
-                (browser, cookie)
-            }
-        };
-        browsers.entry(browser).or_default().attempt = Some(Attempt {
-            id: attempt,
-            started: at,
-        });
-        cookie
-    }
-
-    pub fn attempt(&self, browser: Option<&BrowserId>) -> Option<String> {
-        let browsers = self.browsers();
-        browsers
-            .get(browser?)?
-            .attempt
-            .as_ref()
-            .filter(|attempt| attempt.started.elapsed() < ATTEMPT_LIFE)
-            .map(|attempt| attempt.id.clone())
-    }
-
-    pub fn signed_in(&self, browser: &BrowserId, session: Session, scheme: Scheme) -> Cookie {
-        let renewed = BrowserId::fresh();
-        let lasts = session
-            .until
-            .duration_since(SystemTime::now())
-            .unwrap_or_default();
-        let mut browsers = self.browsers();
-        browsers.remove(browser);
-        browsers.insert(
-            renewed.clone(),
-            Browser {
-                attempt: None,
-                session: Some(session),
-            },
-        );
-        Cookie::Set(cookie(&renewed, Some(lasts), scheme))
-    }
-
-    pub fn forget(&self, browser: &BrowserId, scheme: Scheme) -> Cookie {
-        self.browsers().remove(browser);
-        Cookie::Set(match scheme {
-            Scheme::Http => HeaderValue::from_static(
-                "virtax-console=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
-            ),
-            Scheme::Https => HeaderValue::from_static(
-                "virtax-console=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure",
-            ),
-        })
-    }
-}
-
-fn cookie(browser: &BrowserId, lasts: Option<Duration>, scheme: Scheme) -> HeaderValue {
+fn set(name: &str, value: &str, lasts: Duration, scheme: Scheme) -> HeaderValue {
     let mut cookie = format!(
-        "{COOKIE_NAME}={}; Path=/; HttpOnly; SameSite=Lax",
-        browser.0
+        "{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+        lasts.as_secs()
     );
-    if let Some(lasts) = lasts {
-        cookie.push_str(&format!("; Max-Age={}", lasts.as_secs()));
-    }
     if scheme == Scheme::Https {
         cookie.push_str("; Secure");
     }
     #[expect(
         clippy::expect_used,
-        reason = "the cookie is made of a fixed name, hex digits and digits"
+        reason = "a cookie is made of a fixed name, hex digits, base64url and digits"
     )]
     HeaderValue::try_from(cookie).expect("a cookie is a header value")
+}
+
+impl Sessions {
+    pub fn new(key: SecretKey) -> Self {
+        Self {
+            key,
+            attempts: Mutex::default(),
+        }
+    }
+
+    fn attempts(&self) -> MutexGuard<'_, HashMap<BrowserId, Attempt>> {
+        self.attempts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn carried(headers: &HeaderMap) -> bool {
+        cookie(headers, SESSION).is_some_and(|value| !value.is_empty())
+    }
+
+    pub fn token(&self, headers: &HeaderMap) -> Option<Token> {
+        let sealed = URL_SAFE_NO_PAD.decode(cookie(headers, SESSION)?).ok()?;
+        let plain = kek::open(&self.key, &sealed).ok()?;
+        let session: Session = serde_json::from_slice(&plain).ok()?;
+        (session.lasts() > Duration::ZERO).then(|| Token::new(session.token))
+    }
+
+    pub fn attempting(&self, headers: &HeaderMap, attempt: String, scheme: Scheme) -> Cookies {
+        let at = Instant::now();
+        let mut attempts = self.attempts();
+        attempts.retain(|_, attempt| at.duration_since(attempt.started) < ATTEMPT_LIFE);
+        if let Some(earlier) = BrowserId::of(headers) {
+            attempts.remove(&earlier);
+        }
+        let browser = BrowserId::fresh();
+        let cookie = set(ATTEMPT, &browser.0, ATTEMPT_LIFE, scheme);
+        attempts.insert(
+            browser,
+            Attempt {
+                id: attempt,
+                started: at,
+            },
+        );
+        Cookies(vec![cookie])
+    }
+
+    pub fn attempt(&self, headers: &HeaderMap) -> Option<(BrowserId, String)> {
+        let browser = BrowserId::of(headers)?;
+        let id = self
+            .attempts()
+            .get(&browser)
+            .filter(|attempt| attempt.started.elapsed() < ATTEMPT_LIFE)
+            .map(|attempt| attempt.id.clone())?;
+        Some((browser, id))
+    }
+
+    pub fn signed_in(
+        &self,
+        browser: &BrowserId,
+        session: &Session,
+        scheme: Scheme,
+    ) -> Result<Cookies, kek::Unsealed> {
+        let plain = serde_json::to_vec(session).map_err(|_| kek::Unsealed)?;
+        let sealed = URL_SAFE_NO_PAD.encode(kek::seal(&self.key, &plain)?);
+        self.attempts().remove(browser);
+        Ok(Cookies(vec![
+            set(SESSION, &sealed, session.lasts(), scheme),
+            set(ATTEMPT, "", Duration::ZERO, scheme),
+        ]))
+    }
+
+    pub fn forget(scheme: Scheme) -> Cookies {
+        Cookies(vec![set(SESSION, "", Duration::ZERO, scheme)])
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn set(cookie: Cookie) -> String {
-        match cookie {
-            Cookie::Set(value) => value.to_str().unwrap_or_default().to_owned(),
-            Cookie::Keep => String::new(),
-        }
+    fn texts(cookies: &Cookies) -> Vec<String> {
+        cookies
+            .0
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn sent(cookies: &Cookies, name: &str) -> HeaderMap {
+        texts(cookies)
+            .iter()
+            .filter_map(|cookie| cookie.split(';').next())
+            .filter(|pair| pair.starts_with(&format!("{name}=")))
+            .filter_map(|pair| HeaderValue::from_str(pair).ok())
+            .map(|value| (COOKIE, value))
+            .collect()
+    }
+
+    fn signed(sessions: &Sessions, until: SystemTime, scheme: Scheme) -> Cookies {
+        let attempt = sessions.attempting(&HeaderMap::new(), "a-1".to_owned(), scheme);
+        let (browser, id) = sessions
+            .attempt(&sent(&attempt, ATTEMPT))
+            .expect("the attempt is kept");
+        assert_eq!(id, "a-1");
+        let session = Session::new(
+            "tok-1".to_owned(),
+            until,
+            serde_json::json!({ "id": "p-1" }),
+        );
+        let cookies = sessions
+            .signed_in(&browser, &session, scheme)
+            .expect("a session seals");
+        assert_eq!(sessions.attempt(&sent(&attempt, ATTEMPT)), None);
+        cookies
     }
 
     #[test]
-    fn a_cookie_is_secure_only_when_the_browser_came_over_tls() {
-        let sessions = Sessions::default();
-        let plain = set(sessions.attempting(None, "a-1".to_owned(), Scheme::Http));
-        let secure = set(sessions.attempting(None, "a-2".to_owned(), Scheme::Https));
-        assert!(!plain.contains("Secure"), "{plain}");
-        assert!(secure.ends_with("; Secure"), "{secure}");
-        let browser = BrowserId::fresh();
-        assert!(set(sessions.forget(&browser, Scheme::Https)).ends_with("; Secure"));
-        assert!(!set(sessions.forget(&browser, Scheme::Http)).contains("Secure"));
+    fn a_session_sealed_at_one_console_is_known_at_another_of_the_same_cluster() {
+        let kek = fresh_key();
+        let one = Sessions::new(kek::derive(&kek, kek::CONSOLE_COOKIE));
+        let cookies = signed(
+            &one,
+            SystemTime::now() + Duration::from_secs(3600),
+            Scheme::Https,
+        );
+        let browser = sent(&cookies, SESSION);
+        let other = Sessions::new(kek::derive(&kek, kek::CONSOLE_COOKIE));
+        assert_eq!(other.token(&browser), Some(Token::new("tok-1".to_owned())));
+        let elsewhere = Sessions::new(kek::derive(&fresh_key(), kek::CONSOLE_COOKIE));
+        assert_eq!(elsewhere.token(&browser), None);
+        let all = texts(&cookies);
+        assert!(all[0].starts_with("virtax-console="), "{all:?}");
+        assert!(
+            all[0].contains("; HttpOnly; SameSite=Lax; Max-Age=3"),
+            "{all:?}"
+        );
+        assert!(all[0].ends_with("; Secure"), "{all:?}");
+        assert!(!all[0].contains("tok-1"), "{all:?}");
+        assert_eq!(
+            all[1],
+            "virtax-console-attempt=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure"
+        );
+    }
+
+    #[test]
+    fn a_changed_or_ended_session_is_no_session() {
+        let sessions = Sessions::new(fresh_key());
+        let cookies = signed(
+            &sessions,
+            SystemTime::now() + Duration::from_secs(3600),
+            Scheme::Http,
+        );
+        assert!(!texts(&cookies)[0].contains("Secure"));
+        let pair = texts(&cookies)[0]
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let flipped = if pair.ends_with('A') { 'B' } else { 'A' };
+        let changed = format!("{}{flipped}", &pair[..pair.len() - 1]);
+        let headers: HeaderMap = HeaderValue::from_str(&changed)
+            .into_iter()
+            .map(|value| (COOKIE, value))
+            .collect();
+        assert!(Sessions::carried(&headers));
+        assert_eq!(sessions.token(&headers), None);
+        let ended = signed(
+            &sessions,
+            SystemTime::now() - Duration::from_secs(1),
+            Scheme::Http,
+        );
+        assert_eq!(sessions.token(&sent(&ended, SESSION)), None);
+        assert_eq!(
+            texts(&Sessions::forget(Scheme::Https)),
+            vec!["virtax-console=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure".to_owned()]
+        );
     }
 }
