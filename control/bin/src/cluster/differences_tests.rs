@@ -100,3 +100,235 @@ fn every_kind_of_thing_says_when_it_is_made_changed_or_gone() {
         ]
     );
 }
+
+fn said(before: &State, change: impl FnOnce(&mut State)) -> Vec<What> {
+    let mut after = before.clone();
+    change(&mut after);
+    differences(before, &after)
+}
+
+fn changed_of(events: &[What], of: Of, id: &str) -> bool {
+    changed(events)
+        .iter()
+        .any(|(kind, said, gone)| *kind == of && said == id && !gone)
+}
+
+fn everything() -> State {
+    let mut member = virtax_cluster::proto::Member {
+        node: Some(virtax_cluster::proto::Learner {
+            kind: Some(virtax_cluster::proto::learner::Kind::Worker(
+                virtax_cluster::proto::Worker {
+                    name: String::from("worker-0"),
+                    ..Default::default()
+                },
+            )),
+        }),
+        ..Default::default()
+    };
+    member.set_membership(virtax_cluster::proto::Membership::Serving);
+    State {
+        members: vec![member],
+        machines: vec![Placed {
+            id: String::from("mch_1"),
+            on: Some(String::from("worker-0")),
+            ..Default::default()
+        }],
+        disks: vec![virtax_machine::proto::Disk {
+            id: String::from("dsk_1"),
+            ..Default::default()
+        }],
+        networks: vec![virtax_machine::proto::Network {
+            id: String::from("net_1"),
+            ..Default::default()
+        }],
+        points: vec![virtax_machine::proto::Point {
+            id: String::from("pnt_1"),
+            ..Default::default()
+        }],
+        ports: vec![PublicPort {
+            id: String::from("prt_1"),
+            ..Default::default()
+        }],
+        gateways: vec![KeptGateway {
+            gateway: Some(Gateway {
+                id: String::from("gtw_1"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        hosts: vec![Host {
+            id: String::from("hst_1"),
+            ..Default::default()
+        }],
+        zones: vec![Zone {
+            id: String::from("zon_1"),
+            ..Default::default()
+        }],
+        certificates: vec![KeptCertificate {
+            certificate: Some(Certificate {
+                id: String::from("crt_1"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+type Case = (Of, &'static str, Box<dyn FnOnce(&mut State)>);
+
+#[test]
+fn a_change_of_any_part_of_a_thing_is_said() {
+    let state = everything();
+    let cases: Vec<Case> = vec![
+        (
+            Of::Port,
+            "prt_1",
+            Box::new(|s| s.ports[0].from.push(String::from("10.0.0.0/8"))),
+        ),
+        (
+            Of::Port,
+            "prt_1",
+            Box::new(|s| s.ports[0].to = Some(Default::default())),
+        ),
+        (
+            Of::Gateway,
+            "gtw_1",
+            Box::new(|s| {
+                s.gateways[0]
+                    .gateway
+                    .as_mut()
+                    .unwrap()
+                    .from
+                    .push(String::from("10.0.0.0/8"))
+            }),
+        ),
+        (Of::Host, "hst_1", Box::new(|s| s.hosts[0].resolves = true)),
+        (Of::Host, "hst_1", Box::new(|s| s.hosts[0].ready = true)),
+        (Of::Zone, "zon_1", Box::new(|s| s.zones[0].delegated = true)),
+        (
+            Of::Zone,
+            "zon_1",
+            Box::new(|s| s.zones[0].records.push(Default::default())),
+        ),
+        (
+            Of::Certificate,
+            "crt_1",
+            Box::new(|s| s.certificates[0].certificate.as_mut().unwrap().state = 2),
+        ),
+        (
+            Of::Certificate,
+            "crt_1",
+            Box::new(|s| s.certificates[0].renewing = true),
+        ),
+        (
+            Of::Certificate,
+            "crt_1",
+            Box::new(|s| s.certificates[0].chain = String::from("renewed")),
+        ),
+        (
+            Of::Node,
+            "worker-0",
+            Box::new(|s| s.members[0].cpus = Some(64)),
+        ),
+        (
+            Of::Node,
+            "worker-0",
+            Box::new(|s| s.members[0].build = Some(String::from("b-2"))),
+        ),
+        (
+            Of::Disk,
+            "dsk_1",
+            Box::new(|s| s.disks[0].failed = Some(String::from("gone"))),
+        ),
+        (Of::Disk, "dsk_1", Box::new(|s| s.disks[0].size = 2)),
+        (
+            Of::Disk,
+            "dsk_1",
+            Box::new(|s| s.disks[0].name = String::from("data")),
+        ),
+        (
+            Of::Network,
+            "net_1",
+            Box::new(|s| s.networks[0].name = String::from("front")),
+        ),
+        (
+            Of::Point,
+            "pnt_1",
+            Box::new(|s| s.points[0].name = String::from("before")),
+        ),
+        (
+            Of::Machine,
+            "mch_1",
+            Box::new(|s| s.machines[0].shape = Some(Default::default())),
+        ),
+        (
+            Of::Machine,
+            "mch_1",
+            Box::new(|s| s.machines[0].waiting = Some(String::from("its image"))),
+        ),
+        (
+            Of::Machine,
+            "mch_1",
+            Box::new(|s| s.machines[0].moving = Some(String::from("worker-1"))),
+        ),
+        (
+            Of::Machine,
+            "mch_1",
+            Box::new(|s| s.machines[0].name = String::from("web")),
+        ),
+    ];
+    for (at, (of, id, change)) in cases.into_iter().enumerate() {
+        assert!(
+            changed_of(&said(&state, change), of, id),
+            "case {at}: {of:?} {id}"
+        );
+    }
+}
+
+#[test]
+fn a_node_s_membership_placement_and_leaving_and_a_machine_s_move_are_said() {
+    let state = everything();
+    let events = said(&state, |s| {
+        s.members[0].set_membership(virtax_cluster::proto::Membership::Draining);
+        s.members[0].set_placement(virtax_cluster::proto::Placement::Excluded);
+        s.machines[0].on = Some(String::from("worker-1"));
+    });
+    assert!(
+        events
+            .iter()
+            .any(|what| matches!(what, What::NodeMembership(_)))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|what| matches!(what, What::NodePlacement(_)))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|what| matches!(what, What::MachineMoved(_)))
+    );
+    let left = said(&state, |s| s.members.clear());
+    assert!(left.iter().any(|what| matches!(what, What::NodeLeft(_))));
+}
+
+#[test]
+fn everything_removed_says_gone() {
+    let state = everything();
+    let events = changed(&differences(&state, &State::default()));
+    for (of, id) in [
+        (Of::Port, "prt_1"),
+        (Of::Gateway, "gtw_1"),
+        (Of::Host, "hst_1"),
+        (Of::Zone, "zon_1"),
+        (Of::Certificate, "crt_1"),
+    ] {
+        assert!(
+            events
+                .iter()
+                .any(|(kind, said, gone)| *kind == of && said == id && *gone),
+            "{of:?}"
+        );
+    }
+}
