@@ -101,6 +101,7 @@ pub struct Vm {
     presence: Arc<Presence>,
     memory: Option<(usize, Arc<Plugged>)>,
     told: tokio::sync::watch::Receiver<u64>,
+    given: Arc<virtio::balloon::Given>,
 }
 
 const BAR: u64 = 0x8000;
@@ -471,6 +472,24 @@ impl Vm {
             None => None,
         };
 
+        let reporting = match beginning {
+            Beginning::Boot => true,
+            Beginning::Carry(state) => state
+                .devices
+                .iter()
+                .any(|device| device.kind() == saved::Kind::Balloon),
+        };
+        let given = Arc::new(virtio::balloon::Given::default());
+        if reporting {
+            maker.add(
+                Label {
+                    kind: saved::Kind::Balloon,
+                    name: "balloon".to_owned(),
+                },
+                Box::new(virtio::balloon::Balloon::new(given.clone())),
+            )?;
+        }
+
         let hotplug = Arc::new(Hotplug::new(
             root.clone(),
             vm.clone(),
@@ -609,6 +628,7 @@ impl Vm {
             presence,
             memory,
             told,
+            given,
         })
     }
 
@@ -628,6 +648,10 @@ impl Vm {
             cpus: u32::from(self.room.cpus),
             memory: self.size + self.room.memory,
         }
+    }
+
+    pub fn given_back(&self) -> u64 {
+        self.given.bytes()
     }
 
     pub fn told(&self) -> tokio::sync::watch::Receiver<u64> {
