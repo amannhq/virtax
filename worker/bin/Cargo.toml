@@ -23,6 +23,7 @@ tracing.workspace = true
 virtax-cluster.workspace = true
 virtax-host-module.workspace = true
 virtax-images.workspace = true
+virtax-init-proto.workspace = true
 virtax-machine.workspace = true
 virtax-network = { path = "../network" }
 virtax-program.workspace = true

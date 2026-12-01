@@ -350,6 +350,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         match (local, wanted.wanted) {
             (None, Phase::Running | Phase::Paused) => {
                 self.start(state, id, wanted).await?;
+                if let (Some(begin), Some(running)) = (&wanted.begin, self.running.get(id)) {
+                    tokio::spawn(crate::inside::tell(
+                        id.0.clone(),
+                        running.socket.clone(),
+                        begin.clone(),
+                    ));
+                }
                 if wanted.wanted == Phase::Paused {
                     self.order(id, Steer::Pause).await?;
                 }

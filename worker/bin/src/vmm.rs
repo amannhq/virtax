@@ -23,6 +23,7 @@ pub trait Processes: Send + Sync + 'static {
 pub struct Program {
     pub program: PathBuf,
     pub blocks: PathBuf,
+    pub assets: Option<PathBuf>,
 }
 
 impl Processes for Program {
@@ -34,6 +35,11 @@ impl Processes for Program {
             .arg(socket)
             .arg("--storage")
             .arg(&self.blocks)
+            .args(
+                self.assets
+                    .iter()
+                    .flat_map(|assets| [std::ffi::OsStr::new("--assets"), assets.as_os_str()]),
+            )
             .env(
                 "VIRTAX_LOG",
                 std::env::var("VIRTAX_LOG").unwrap_or_else(|_| "info".into()),

@@ -38,7 +38,7 @@ impl Fitted {
             (Ok(model::Kind::Oci), Some(inside)) => Boot {
                 kernel: self.kernel.clone(),
                 command_line: format!(
-                    "console=ttyS0 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library {}",
+                    "console=ttyS0 panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library {}",
                     inside.library
                 ),
                 assets: Some(inside.assets.clone()),
@@ -340,6 +340,30 @@ fn region(region: &cluster::MemoryRegion) -> Region {
     }
 }
 
+fn begin(placed: &cluster::Placed) -> Option<Vec<u8>> {
+    let shape = placed.shape.as_ref()?;
+    if model::Kind::try_from(shape.kind) != Ok(model::Kind::Oci) {
+        return None;
+    }
+    let inside = placed.inside.as_ref()?;
+    let mounts = shape
+        .devices
+        .iter()
+        .filter_map(|device| match &device.kind {
+            Some(device::Kind::Block(block)) => Some(block),
+            Some(device::Kind::Net(_)) | None => None,
+        })
+        .skip(1)
+        .filter_map(|block| {
+            Some(virtax_init_proto::init::Mount {
+                block: block.name.clone(),
+                at: block.mount_at.clone()?,
+            })
+        })
+        .collect();
+    Some(crate::inside::begin(&placed.id, inside, mounts))
+}
+
 pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
     let mut state = State::new(virtax_storage::engine::SEGMENT, Vec::new());
     for volume in &agreed.volumes {
@@ -466,6 +490,7 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                 phase: phase(placed.phase),
                 wanted: phase(placed.wanted),
                 from: None,
+                begin: begin(placed),
                 regions: agreed
                     .regions
                     .iter()

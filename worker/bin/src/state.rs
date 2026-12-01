@@ -169,6 +169,8 @@ pub struct Machine {
     pub from: Option<PointId>,
     #[serde(default)]
     pub regions: Vec<Region>,
+    #[serde(default)]
+    pub begin: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -867,6 +869,7 @@ mod tests {
             wanted: Phase::Running,
             from: None,
             regions: Vec::new(),
+            begin: None,
         }
     }
 

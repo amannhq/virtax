@@ -2,6 +2,7 @@ mod cluster;
 mod config;
 mod console;
 mod control;
+mod inside;
 mod link;
 mod maker;
 mod measure;
@@ -101,6 +102,8 @@ struct NodeFlags {
     assets: Option<PathBuf>,
     #[arg(long)]
     network: bool,
+    #[arg(long)]
+    vmm_assets: Option<PathBuf>,
     #[arg(long, default_value_t = net::GATEWAY)]
     gateway: std::net::Ipv4Addr,
     #[arg(long)]
@@ -541,6 +544,7 @@ async fn serve<C: cluster::Cluster>(
     let processes = Arc::new(vmm::Program {
         program: paths.vmm.clone(),
         blocks: paths.blocks.clone(),
+        assets: flags.vmm_assets.clone(),
     });
     let worker = work::Worker::new(work::Parts {
         cluster: cluster.clone(),
