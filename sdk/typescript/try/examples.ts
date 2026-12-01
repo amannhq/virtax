@@ -1,4 +1,5 @@
 import { GiB, VirtaxError, type Machine, type Network, type OciMachine, type OciPoint, type PublicPort, type PublicRange } from "@virtax/sdk";
+import { outward } from "../src/internal/ids.js";
 import { api, describeFailure, reach, watchCalls, type Calls } from "./reach.js";
 
 function say(line: string): void {
@@ -219,18 +220,18 @@ async function cleanUp(made: Calls): Promise<void> {
   const ids = (prefix: string) => [...new Set(made.made.filter((call) => call.operation.startsWith(prefix)).map((call) => call.answer["id"] as string | undefined))].filter(Boolean) as string[];
   const steps: [string, string[], (id: string) => Promise<unknown>][] = [
     ["machine", ids("Machine.Create"), async (id) => {
-      await client.machine.stop(`mch_${id}`, { force: true }).catch(() => undefined);
-      return client.machine.remove(`mch_${id}`);
+      await client.machine.stop(outward("machine", id), { force: true }).catch(() => undefined);
+      return client.machine.remove(outward("machine", id));
     }],
-    ["host", ids("Host.Create"), (id) => client.host.remove(`hst_${id}`)],
-    ["port", ids("Port.Allocate"), (id) => client.port.release(`prt_${id}`)],
-    ["gateway", ids("Gateway.Create"), (id) => client.gateway.remove(`gtw_${id}`)],
-    ["point", ids("Machine.Capture"), (id) => client.point.remove(`pnt_${id}`)],
-    ["disk", ids("Disk."), (id) => client.disk.remove(`dsk_${id}`)],
-    ["certificate", ids("Certificate."), (id) => client.certificate.remove(`crt_${id}`)],
-    ["zone", ids("Zone.Create"), (id) => client.zone.remove(`zon_${id}`)],
-    ["store", ids("Secret.CreateStore"), (id) => client.secret.removeStore(`sto_${id}`)],
-    ["network", ids("Network.Create"), (id) => client.network.remove(`net_${id}`)],
+    ["host", ids("Host.Create"), (id) => client.host.remove(outward("host", id))],
+    ["port", ids("Port.Allocate"), (id) => client.port.release(outward("port", id))],
+    ["gateway", ids("Gateway.Create"), (id) => client.gateway.remove(outward("gateway", id))],
+    ["point", ids("Machine.Capture"), (id) => client.point.remove(outward("point", id))],
+    ["disk", ids("Disk."), (id) => client.disk.remove(outward("disk", id))],
+    ["certificate", ids("Certificate."), (id) => client.certificate.remove(outward("certificate", id))],
+    ["zone", ids("Zone.Create"), (id) => client.zone.remove(outward("zone", id))],
+    ["store", ids("Secret.CreateStore"), (id) => client.secret.removeStore(outward("store", id))],
+    ["network", ids("Network.Create"), (id) => client.network.remove(outward("network", id))],
   ];
   let removed = 0;
   const left: string[] = [];
