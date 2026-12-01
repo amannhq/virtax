@@ -43,6 +43,7 @@ fn text(bytes: Vec<u8>) -> Option<String> {
 
 pub fn begin(
     machine: &str,
+    name: &str,
     inside: &model::Inside,
     mounts: Vec<init::Mount>,
     secrets: &dyn Secrets,
@@ -90,7 +91,7 @@ pub fn begin(
             .collect(),
         machine: machine.to_owned(),
         nets: Vec::new(),
-        name: None,
+        name: (!name.is_empty()).then(|| name.to_owned()),
     }
     .encode_to_vec()
 }
@@ -223,10 +224,16 @@ mod tests {
             at: "/data".into(),
         }];
         let told = init::BeginRequest::decode(
-            begin("mch_a", &inside, mounts.clone(), &OneSecret).as_slice(),
+            begin("mch_a", "web-1", &inside, mounts.clone(), &OneSecret).as_slice(),
         )
         .expect("a begin request");
         assert_eq!(told.machine, "mch_a");
+        assert_eq!(told.name.as_deref(), Some("web-1"));
+        let unnamed = init::BeginRequest::decode(
+            begin("mch_b", "", &inside, Vec::new(), &OneSecret).as_slice(),
+        )
+        .expect("a begin request");
+        assert_eq!(unnamed.name, None);
         assert_eq!(told.run.expect("a run").command, vec!["/bin/sh".to_owned()]);
         assert_eq!(told.env.len(), 2);
         assert_eq!(told.env.get("PLAIN").map(String::as_str), Some("yes"));
