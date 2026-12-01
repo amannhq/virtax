@@ -22,13 +22,18 @@ cargo build --release --package virtax-control
 
 ssh "$host" "if ls $work/*.pid >/dev/null 2>&1; then echo 'control nodes are up already; run down first' >&2; exit 1; fi; mkdir -p $work"
 scp -q target/release/virtax-control "$host:$work/virtax-control"
-ssh "$host" bash -s -- "$count" <<REMOTE
+ssh "$host" VIRTAX_CONTROL_RANGES="'${VIRTAX_CONTROL_RANGES:-}'" bash -s -- "$count" <<REMOTE
 set -euo pipefail
 cd $work
 count=\$1
 umask 077
 [ -s kek ] || openssl rand -hex 32 >kek
 [ -s node-key ] || openssl rand -hex 32 >node-key
+if [ ! -s ca.pem ]; then
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
+        -subj "/CN=virtax try CA" -addext "basicConstraints=critical,CA:TRUE" \
+        -addext "keyUsage=critical,keyCertSign,cRLSign" -keyout ca-key.pem -out ca.pem 2>/dev/null
+fi
 controls=""
 for n in \$(seq 0 \$((count - 1))); do
     address=10.20.63.\$(($first + n))
@@ -45,6 +50,14 @@ for n in \$(seq 0 \$((count - 1))); do
 controls = [\${controls%, }]
 kek = "\$(cat kek)"
 node_key = "\$(cat node-key)"
+ranges = [\${VIRTAX_CONTROL_RANGES:-}]
+default_issuer = "try"
+
+[[common.issuers]]
+kind = "ca"
+name = "try"
+certificate = '''\$(cat ca.pem)'''
+key = '''\$(cat ca-key.pem)'''
 
 [own]
 name = "ctl-\$n"
