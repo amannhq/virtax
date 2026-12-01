@@ -8,19 +8,21 @@ use virtax_network_maps::{Address, Config, flags};
 
 const TTL: u8 = 64;
 const KEY: u32 = offset_of!(bpf_tunnel_key, __bindgen_anon_3) as u32;
+const WHOLE_KEY: u32 = size_of::<bpf_tunnel_key>() as u32;
 
-pub fn wrap(ctx: &TcContext, remote: Address, wrapped: u32) -> Result<(), ()> {
+pub fn wrap(ctx: &TcContext, config: &Config, remote: Address, wrapped: u32) -> Result<(), ()> {
     // SAFETY: bpf_tunnel_key is plain integers, for which zero is a valid value.
     let mut key: bpf_tunnel_key = unsafe { core::mem::zeroed() };
     key.tunnel_id = wrapped;
     key.__bindgen_anon_1.remote_ipv4 = u32::from_be_bytes(remote);
     key.tunnel_ttl = TTL;
+    key.__bindgen_anon_3.local_ipv4 = u32::from_be_bytes(config.this);
     // SAFETY: the context is the program's own skb, and the key is a live stack value of the size given.
     let set = unsafe {
         bpf_skb_set_tunnel_key(
             ctx.as_ptr().cast::<__sk_buff>(),
             &raw mut key,
-            KEY,
+            WHOLE_KEY,
             u64::from(BPF_F_ZERO_CSUM_TX),
         )
     };

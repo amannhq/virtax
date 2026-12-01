@@ -51,7 +51,7 @@ impl Decision {
                     ..Trace::default()
                 },
             ),
-            Self::Wrap { remote, wrapped } => match wrap::wrap(ctx, remote, wrapped) {
+            Self::Wrap { remote, wrapped } => match wrap::wrap(ctx, config, remote, wrapped) {
                 Ok(()) => (
                     redirect(config.tunnel),
                     Trace {
