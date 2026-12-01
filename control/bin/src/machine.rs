@@ -75,7 +75,7 @@ fn addresses(block: &str) -> Result<(Ipv4Addr, u32), Status> {
 }
 
 impl Api {
-    fn place(&self, state: &State, point: Option<&Point>) -> Result<String, Status> {
+    pub fn place(&self, state: &State, point: Option<&Point>) -> Result<String, Status> {
         if let Some(point) = point.filter(|point| !point.ready)
             && let Some(on) = state
                 .machines
@@ -319,6 +319,16 @@ impl Service for Api {
     async fn r#move(&self, request: Request<MoveRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
         let machine = self.machine(&request.machine)?;
+        if machine.wanted != virtax_machine::proto::Phase::Running as i32 {
+            return Err(failure::failure(
+                Code::FailedPrecondition,
+                "the machine cannot do this in the phase it is in",
+                "virtax.machine.WrongPhase",
+                &virtax_machine::proto::WrongPhase {
+                    phase: machine.wanted,
+                },
+            ));
+        }
         let state = self.state();
         let to = match request.to {
             Some(to) => to,
