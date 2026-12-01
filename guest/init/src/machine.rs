@@ -284,6 +284,7 @@ impl Machine {
         Ok(files::Place::new(
             root,
             files::User {
+                name: user.name,
                 uid: user.identity.uid,
                 gid: user.identity.gid,
                 groups: user.identity.groups,

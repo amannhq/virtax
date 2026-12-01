@@ -1,5 +1,8 @@
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
+use crate::files;
 use crate::spawn::Identity;
 
 pub struct User {
@@ -11,64 +14,6 @@ pub struct User {
 #[derive(Debug, PartialEq, Eq)]
 pub struct NoSuchUser(pub String);
 
-struct Account {
-    name: String,
-    uid: u32,
-    gid: u32,
-    home: PathBuf,
-}
-
-struct Group {
-    name: String,
-    gid: u32,
-    members: Vec<String>,
-}
-
-fn accounts(passwd: &str) -> Vec<Account> {
-    passwd
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split(':');
-            let name = fields.next()?;
-            let _password = fields.next()?;
-            let uid = fields.next()?.parse().ok()?;
-            let gid = fields.next()?.parse().ok()?;
-            let _gecos = fields.next()?;
-            let home = fields.next()?;
-            Some(Account {
-                name: name.to_owned(),
-                uid,
-                gid,
-                home: PathBuf::from(home),
-            })
-        })
-        .collect()
-}
-
-fn groups(group: &str) -> Vec<Group> {
-    group
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split(':');
-            let name = fields.next()?;
-            let _password = fields.next()?;
-            let gid = fields.next()?.parse().ok()?;
-            let members = fields
-                .next()
-                .unwrap_or_default()
-                .split(',')
-                .filter(|member| !member.is_empty())
-                .map(str::to_owned)
-                .collect();
-            Some(Group {
-                name: name.to_owned(),
-                gid,
-                members,
-            })
-        })
-        .collect()
-}
-
 pub fn find(root: &Path, user: Option<&str>) -> Result<User, NoSuchUser> {
     let passwd = std::fs::read_to_string(root.join("etc/passwd")).unwrap_or_default();
     let group = std::fs::read_to_string(root.join("etc/group")).unwrap_or_default();
@@ -76,57 +21,17 @@ pub fn find(root: &Path, user: Option<&str>) -> Result<User, NoSuchUser> {
 }
 
 pub fn resolve(passwd: &str, group: &str, user: Option<&str>) -> Result<User, NoSuchUser> {
-    let accounts = accounts(passwd);
-    let groups = groups(group);
-    let asked = user.unwrap_or("root");
-    let missing = || NoSuchUser(asked.to_owned());
-    let (who, group_asked) = match asked.split_once(':') {
-        Some((who, group)) => (who, Some(group)),
-        None => (asked, None),
-    };
-    let account = accounts
-        .iter()
-        .find(|account| account.name == who)
-        .or_else(|| {
-            let uid = who.parse::<u32>().ok()?;
-            accounts.iter().find(|account| account.uid == uid)
-        });
-    let (name, uid, gid, home) = match (account, who.parse::<u32>()) {
-        (Some(account), _) => (
-            account.name.clone(),
-            account.uid,
-            account.gid,
-            account.home.clone(),
-        ),
-        (None, Ok(0)) => ("root".to_owned(), 0, 0, PathBuf::from("/root")),
-        (None, Ok(uid)) => (uid.to_string(), uid, 0, PathBuf::from("/")),
-        (None, Err(_)) => return Err(missing()),
-    };
-    let gid = match group_asked {
-        None => gid,
-        Some(asked) => groups
-            .iter()
-            .find(|group| group.name == asked)
-            .map(|group| group.gid)
-            .or_else(|| asked.parse().ok())
-            .ok_or_else(missing)?,
-    };
-    let mut supplementary: Vec<u32> = groups
-        .iter()
-        .filter(|group| group.members.contains(&name))
-        .map(|group| group.gid)
-        .collect();
-    if !supplementary.contains(&gid) {
-        supplementary.insert(0, gid);
-    }
+    let written = user.unwrap_or("0");
+    let user =
+        files::from_tables(passwd.as_bytes(), group.as_bytes(), written).map_err(NoSuchUser)?;
     Ok(User {
-        name,
+        name: user.name,
         identity: Identity {
-            uid,
-            gid,
-            groups: supplementary,
+            uid: user.uid,
+            gid: user.gid,
+            groups: user.groups,
         },
-        home,
+        home: PathBuf::from(OsString::from_vec(user.home)),
     })
 }
 
@@ -148,7 +53,7 @@ mod tests {
     fn a_name_takes_its_ids_home_and_groups() {
         let user = resolve(PASSWD, GROUP, Some("ada")).unwrap();
         assert_eq!((user.identity.uid, user.identity.gid), (1000, 1000));
-        assert_eq!(user.identity.groups, vec![1000, 998]);
+        assert_eq!(user.identity.groups, vec![998, 1000]);
         assert_eq!(user.home, PathBuf::from("/home/ada"));
     }
 
@@ -156,6 +61,17 @@ mod tests {
     fn a_number_and_a_group_are_taken_as_given() {
         let user = resolve(PASSWD, GROUP, Some("4242:docker")).unwrap();
         assert_eq!((user.identity.uid, user.identity.gid), (4242, 998));
+    }
+
+    #[test]
+    fn a_number_the_machine_lacks_is_its_own_group_with_home_at_the_root() {
+        let user = resolve(PASSWD, GROUP, Some("4242")).unwrap();
+        assert_eq!((user.identity.uid, user.identity.gid), (4242, 4242));
+        assert_eq!(user.identity.groups, vec![4242]);
+        assert_eq!(user.home, PathBuf::from("/"));
+        assert_eq!(user.name, "4242");
+        let user = resolve("", "", None).unwrap();
+        assert_eq!((user.identity.uid, user.home), (0, PathBuf::from("/")));
     }
 
     #[test]

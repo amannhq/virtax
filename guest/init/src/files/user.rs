@@ -3,10 +3,12 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use tokio::sync::oneshot;
 use tonic::Status;
 
-use super::passwd;
+use super::failure::{Failure, Kind};
+use super::passwd::{self, Unresolved};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
+    pub name: String,
     pub uid: u32,
     pub gid: u32,
     pub groups: Vec<u32>,
@@ -14,8 +16,8 @@ pub struct User {
 }
 
 impl User {
-    pub fn named(root: BorrowedFd<'_>, name: &str) -> Result<Self, Status> {
-        passwd::named(root, name).map_err(Status::from)
+    pub fn resolve(root: BorrowedFd<'_>, written: &str) -> Result<Self, Unresolved> {
+        passwd::resolve(root, written)
     }
 }
 
@@ -42,7 +44,14 @@ impl Place {
         match name {
             None => Ok(self),
             Some(name) => {
-                let user = User::named(self.root(), name)?;
+                let user = User::resolve(self.root(), name).map_err(|unresolved| {
+                    Status::from(match unresolved {
+                        Unresolved::NoSuchUser(user) => Failure::NoSuchUser(user),
+                        Unresolved::Unreadable { path, errno } => {
+                            Failure::At(Kind::of(errno), path.as_bytes().to_vec())
+                        }
+                    })
+                })?;
                 Ok(Self { user, ..self })
             }
         }
