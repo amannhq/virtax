@@ -215,3 +215,8 @@ message NoSuchConnection {
 }
 
 message NothingListens {}
+
+message DiskBusy {
+  string block = 1;
+  string at = 2;
+}

@@ -22,6 +22,8 @@ trap 'rm -rf "$tree"' EXIT
 tar -xzf "$cache/alpine.tar.gz" -C "$tree" 2>/dev/null || true
 rm -f "$cache/boot.ext4"
 mkfs.ext4 -q -F -L virtax-boot -d "$tree" "$cache/boot.ext4" 512M
+rm -f "$cache/data.ext4"
+mkfs.ext4 -q -F -L virtax-data "$cache/data.ext4" 64M
 
 rm -rf "$cache/assets"
 library=$("$repository/guest/init/try/assets" "$cache/assets" ${VIRTAX_TRY_GUEST_TREE:-} | tail -1)
@@ -42,7 +44,7 @@ test=$(cargo test --release --package virtax-vmm --test inside --no-run --messag
 
 ssh "$host" "test -f $kernel || { echo 'no guest kernel at $kernel on $host' >&2; exit 1; }; rm -rf $work && mkdir -p $work"
 tar -C "$cache" -czf - assets | ssh "$host" "tar -C $work -xzf -"
-scp -q "$built/virtax-vmm" "$test" "$cache/boot.ext4" "$host:$work/"
+scp -q "$built/virtax-vmm" "$test" "$cache/boot.ext4" "$cache/data.ext4" "$host:$work/"
 ssh "$host" sudo bash -s -- "$(basename "$test")" <<REMOTE
 set -euo pipefail
 cleanup() {
@@ -54,6 +56,7 @@ VIRTAX_LOG=\${VIRTAX_LOG:-info} \
 VIRTAX_TRY_VMM=$work/virtax-vmm \
 VIRTAX_TRY_KERNEL=$kernel \
 VIRTAX_TRY_BOOT=$work/boot.ext4 \
+VIRTAX_TRY_DATA=$work/data.ext4 \
 VIRTAX_TRY_ASSETS=$work/assets \
 VIRTAX_TRY_ASSETS_CACHE=$work/assets-cache \
 VIRTAX_TRY_LIBRARY=$library \

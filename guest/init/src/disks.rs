@@ -286,8 +286,43 @@ pub fn mount_at(devices: &Devices, block: &str, at: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn unmount(at: &Path) -> io::Result<()> {
-    nix::mount::umount2(at, nix::mount::MntFlags::MNT_DETACH).map_err(io::Error::from)
+#[derive(Debug)]
+pub enum Unmounted {
+    Gone,
+    ReadOnly,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Unmounting {
+    #[error("the disk at {0} is in use inside the machine")]
+    Busy(String),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+fn sync(at: &Path) -> io::Result<()> {
+    let mounted = File::open(at)?;
+    // SAFETY: syncfs takes an open descriptor on the file system.
+    match unsafe { libc::syncfs(mounted.as_raw_fd()) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+pub fn unmount(at: &Path) -> Result<Unmounted, Unmounting> {
+    sync(at)?;
+    match nix::mount::umount2(at, nix::mount::MntFlags::empty()) {
+        Ok(()) => Ok(Unmounted::Gone),
+        Err(nix::errno::Errno::EBUSY) => {
+            if let_go(at).is_err() {
+                return Err(Unmounting::Busy(at.display().to_string()));
+            }
+            sync(at)?;
+            nix::mount::umount2(at, nix::mount::MntFlags::MNT_DETACH).map_err(io::Error::from)?;
+            Ok(Unmounted::ReadOnly)
+        }
+        Err(error) => Err(Unmounting::Io(io::Error::from(error))),
+    }
 }
 
 pub fn let_go(at: &Path) -> io::Result<()> {
