@@ -338,7 +338,7 @@ message Reported {
   }
   message Waiting {
     string machine = 1;
-    string why = 2;
+    optional string why = 2;
   }
   oneof reported {
     Transition transition = 1;

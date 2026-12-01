@@ -1024,12 +1024,9 @@ fn frozen_layers(state: &mut proto::State, disk: &str, live: &str) -> Vec<proto:
 }
 
 fn waiting(state: &mut proto::State, report: proto::reported::Waiting) -> Applied {
-    given(&report.why, "why the machine is not where it is wanted")?;
     let at = machine_at(state, &report.machine)?;
     let machine = &mut state.machines[at];
-    if machine.phase != machine.wanted {
-        machine.waiting = Some(report.why);
-    }
+    machine.waiting = report.why.filter(|why| !why.is_empty());
     Ok(Answer::of(&*machine))
 }
 
@@ -2415,8 +2412,9 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     if machine.phase == machine.wanted {
         machine.set_wanted(to);
     }
+    let short = machine.phase != machine.wanted;
     machine.set_phase(to);
-    if machine.phase == machine.wanted {
+    if short && machine.phase == machine.wanted {
         machine.waiting = None;
     }
     if to == Phase::Hibernated {
