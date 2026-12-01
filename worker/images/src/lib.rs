@@ -97,6 +97,9 @@ pub struct ImageSays {
     pub env: BTreeMap<String, String>,
     pub workdir: Option<String>,
     pub user: Option<String>,
+    /// The signal the image asks its command to be stopped by, as the API
+    /// writes it: `TERM`, `RTMIN+3`, `15`.
+    pub stop_signal: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -106,6 +109,15 @@ struct Said {
     env: BTreeMap<String, String>,
     workdir: String,
     user: String,
+    #[serde(default)]
+    stop_signal: String,
+}
+
+/// A signal as an image's config may write it (`SIGRTMIN+3`, `sigterm`, `15`)
+/// in the API's form: upper case, without `SIG`.
+fn signal(written: &str) -> String {
+    let upper = written.trim().to_ascii_uppercase();
+    upper.strip_prefix("SIG").unwrap_or(&upper).to_owned()
 }
 
 impl Said {
@@ -118,6 +130,7 @@ impl Said {
             env: self.env,
             workdir: given(self.workdir),
             user: given(self.user),
+            stop_signal: given(signal(&self.stop_signal)),
         }
     }
 }

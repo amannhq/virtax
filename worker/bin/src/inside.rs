@@ -32,7 +32,7 @@ fn run(run: &model::Run) -> init::Run {
             model::WhenItEnds::RestartOnFailure => init::WhenItEnds::RestartOnFailure,
         }
         .into(),
-        stop_signal: None,
+        stop_signal: run.stop_signal.clone(),
     }
 }
 
@@ -304,6 +304,17 @@ mod tests {
             Some(&b"hidden"[..])
         );
         assert_eq!(told.mounts, mounts);
+    }
+
+    #[test]
+    fn init_is_told_the_stop_signal_the_machine_s_run_has() {
+        let named = model::Run {
+            args: vec!["/sbin/init".into()],
+            stop_signal: Some("RTMIN+3".into()),
+            ..Default::default()
+        };
+        assert_eq!(run(&named).stop_signal.as_deref(), Some("RTMIN+3"));
+        assert_eq!(run(&model::Run::default()).stop_signal, None);
     }
 
     #[test]
