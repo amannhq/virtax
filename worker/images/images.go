@@ -15,6 +15,7 @@ import "C"
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,8 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/boxd-sh/tar2ext4/ext4/tar2ext4"
@@ -91,13 +94,63 @@ func (s *sink) failed(err error, reason **C.char) C.int {
 	return unusable
 }
 
+type stalling struct {
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	last   atomic.Int64
+	over   chan struct{}
+}
+
+func watchdog(what string, stallMillis C.uint64_t) *stalling {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	s := &stalling{ctx: ctx, cancel: cancel, over: make(chan struct{})}
+	s.poke()
+	after := time.Duration(stallMillis) * time.Millisecond
+	go func() {
+		tick := time.NewTicker(max(after/8, 10*time.Millisecond))
+		defer tick.Stop()
+		for {
+			select {
+			case <-s.over:
+				return
+			case <-tick.C:
+				if time.Since(time.Unix(0, s.last.Load())) > after {
+					s.cancel(fmt.Errorf("nothing came from %s for %s", what, after))
+					return
+				}
+			}
+		}
+	}()
+	return s
+}
+
+func (s *stalling) poke() {
+	s.last.Store(time.Now().UnixNano())
+}
+
+func (s *stalling) stop() {
+	close(s.over)
+	s.cancel(nil)
+}
+
+func (s *stalling) why(err error) error {
+	if cause := context.Cause(s.ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return cause
+	}
+	return err
+}
+
 type watched struct {
-	from io.Reader
-	err  error
+	from     io.Reader
+	err      error
+	stalling *stalling
 }
 
 func (w *watched) Read(b []byte) (int, error) {
 	n, err := w.from.Read(b)
+	if n > 0 && w.stalling != nil {
+		w.stalling.poke()
+	}
 	if err != nil && !errors.Is(err, io.EOF) && w.err == nil {
 		w.err = err
 	}
@@ -123,8 +176,9 @@ func authenticator(username, password string) authn.Authenticator {
 	return authn.Anonymous
 }
 
-func fetch(reference name.Reference, username, password string) (v1.Image, error) {
+func fetch(ctx context.Context, reference name.Reference, username, password string) (v1.Image, error) {
 	return remote.Image(reference,
+		remote.WithContext(ctx),
 		remote.WithAuth(authenticator(username, password)),
 		remote.WithPlatform(v1.Platform{OS: "linux", Architecture: runtime.GOARCH}),
 	)
@@ -159,15 +213,17 @@ func said(img v1.Image) ([]byte, error) {
 }
 
 //export virtax_images_resolve
-func virtax_images_resolve(image, username, password *C.char, digest, reason **C.char) C.int {
+func virtax_images_resolve(image, username, password *C.char, stallMillis C.uint64_t, digest, reason **C.char) C.int {
 	reference, err := name.ParseReference(C.GoString(image))
 	if err != nil {
 		*reason = C.CString(err.Error())
 		return unusable
 	}
-	img, err := fetch(reference, C.GoString(username), C.GoString(password))
+	stalling := watchdog("the registry", stallMillis)
+	defer stalling.stop()
+	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password))
 	if err != nil {
-		*reason = C.CString(err.Error())
+		*reason = C.CString(stalling.why(err).Error())
 		return unusable
 	}
 	resolved, err := img.Digest()
@@ -180,28 +236,30 @@ func virtax_images_resolve(image, username, password *C.char, digest, reason **C
 }
 
 //export virtax_images_from_image
-func virtax_images_from_image(image, digest, username, password *C.char, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) C.int {
+func virtax_images_from_image(image, digest, username, password *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) C.int {
 	into := &sink{write: write, context: context}
 	reference, err := pinned(C.GoString(image), C.GoString(digest))
 	if err != nil {
 		return into.failed(err, reason)
 	}
-	img, err := fetch(reference, C.GoString(username), C.GoString(password))
+	stalling := watchdog("the registry", stallMillis)
+	defer stalling.stop()
+	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password))
 	if err != nil {
-		return into.failed(err, reason)
+		return into.failed(stalling.why(err), reason)
 	}
 	text, err := said(img)
 	if err != nil {
-		return into.failed(err, reason)
+		return into.failed(stalling.why(err), reason)
 	}
 	files := mutate.Extract(img)
 	defer files.Close()
-	from := &watched{from: files}
+	from := &watched{from: files, stalling: stalling}
 	if err := fileSystem(from, into); err != nil {
 		if from.err != nil && !into.refused {
 			err = from.err
 		}
-		return into.failed(err, reason)
+		return into.failed(stalling.why(err), reason)
 	}
 	*size = C.uint64_t(into.end)
 	*saysJSON = C.CString(string(text))
@@ -223,18 +281,25 @@ func virtax_images_empty(write C.virtax_images_write, context unsafe.Pointer, si
 }
 
 //export virtax_images_from_url
-func virtax_images_from_url(url *C.char, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, reason **C.char) C.int {
+func virtax_images_from_url(url *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, reason **C.char) C.int {
 	into := &sink{write: write, context: context}
-	answer, err := http.Get(C.GoString(url))
+	stalling := watchdog("the address", stallMillis)
+	defer stalling.stop()
+	request, err := http.NewRequestWithContext(stalling.ctx, http.MethodGet, C.GoString(url), nil)
 	if err != nil {
 		return into.failed(err, reason)
+	}
+	answer, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return into.failed(stalling.why(err), reason)
 	}
 	defer answer.Body.Close()
 	if answer.StatusCode != http.StatusOK {
 		return into.failed(fmt.Errorf("the server answered %s", answer.Status), reason)
 	}
-	if _, err := io.CopyBuffer(into, answer.Body, make([]byte, 1<<20)); err != nil {
-		return into.failed(err, reason)
+	body := &watched{from: answer.Body, stalling: stalling}
+	if _, err := io.CopyBuffer(into, body, make([]byte, 1<<20)); err != nil {
+		return into.failed(stalling.why(err), reason)
 	}
 	*size = C.uint64_t(into.end)
 	return done
