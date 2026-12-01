@@ -13,9 +13,9 @@ use virtax_cluster::proto::{
 use virtax_control_api::machine::machine_server::Machine as Service;
 use virtax_control_api::machine::{
     CaptureRequest, Chunk, ConsoleRequest, CreateRequest, EgressRequest, GetRequest,
-    HibernateRequest, IdleRequest, ListAnswer, ListRequest, MoveRequest, NotBuilt, PauseRequest,
-    PlugRequest, RemoveAnswer, RemoveRequest, ResizeRequest, ResumeRequest, StartRequest,
-    StopRequest, UnplugRequest, UpdateRequest, WakeRequest, console_request,
+    HibernateRequest, IdleRequest, ListAnswer, ListRequest, MoveRequest, NamesRequest, NotBuilt,
+    PauseRequest, PlugRequest, RemoveAnswer, RemoveRequest, ResizeRequest, ResumeRequest,
+    StartRequest, StopRequest, UnplugRequest, UpdateRequest, WakeRequest, console_request,
 };
 use virtax_machine::proto::{Device, NoRoom, NoSuchMachine, Point, device, start};
 
@@ -412,6 +412,12 @@ impl Service for Api {
         }))
         .await
         .map(Response::new)
+    }
+
+    async fn names(&self, _request: Request<NamesRequest>) -> Result<Response<Placed>, Status> {
+        Err(Status::unimplemented(
+            "giving a net names is coming in the next change of the control node",
+        ))
     }
 
     async fn egress(&self, request: Request<EgressRequest>) -> Result<Response<Placed>, Status> {

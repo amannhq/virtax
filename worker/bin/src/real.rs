@@ -899,6 +899,7 @@ mod tests {
                                 network: "net_a".into(),
                                 address: Some("10.64.0.2".into()),
                                 egress: None,
+                                names: Vec::new(),
                             })),
                         },
                     ],

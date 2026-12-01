@@ -39,6 +39,7 @@ message OverLimit {
     WHAT_TAG = 5;
     WHAT_RULES = 6;
     WHAT_FROM = 7;
+    WHAT_NAMES = 8;
   }
   What what = 1;
 }
@@ -128,6 +129,7 @@ message NetDevice {
   string network = 2;
   optional string address = 3;
   Egress egress = 4;
+  repeated string names = 5;
 }
 
 message Device {

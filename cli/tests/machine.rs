@@ -58,6 +58,7 @@ fn placed() -> Placed {
                         egress: Some(model::Egress {
                             egress: Some(model::egress::Egress::Everything(false)),
                         }),
+                        names: Vec::new(),
                     })),
                 },
             ],

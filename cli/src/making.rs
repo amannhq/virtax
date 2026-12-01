@@ -227,6 +227,7 @@ pub fn net(device: &NetDevice) -> proto::Device {
             network: device.network.clone(),
             address: device.address.clone(),
             egress: Some(everything()),
+            names: Vec::new(),
         })),
     }
 }
