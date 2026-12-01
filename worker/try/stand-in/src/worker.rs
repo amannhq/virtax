@@ -1046,7 +1046,12 @@ impl Worker {
     async fn give_up_machine(&self, id: &MachineId) -> anyhow::Result<Lines> {
         let mut lines = Vec::new();
         if let Some(held) = self.local.lock().await.remove(id) {
-            let stopped = held.vmm.orders.clone().stop(vmm::StopRequest {}).await;
+            let stopped = held
+                .vmm
+                .orders
+                .clone()
+                .stop(vmm::StopRequest { grace: None })
+                .await;
             if let Err(status) = stopped {
                 tracing::warn!(%id, %status, "the vmm did not stop the machine");
             }

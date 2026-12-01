@@ -273,7 +273,7 @@ async fn a_machine_boots_by_firmware_and_carries_on_from_its_state() {
     );
     let (mut console, out) = Console::open();
     let carried = Instant::now();
-    let (vm, _ended) =
+    let (vm, mut ended) =
         tokio::task::spawn_blocking(move || start(&second, &fittings, &backing, out, Some(&state)))
             .await
             .unwrap();
@@ -312,5 +312,15 @@ async fn a_machine_boots_by_firmware_and_carries_on_from_its_state() {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
+    let pressed = Instant::now();
+    vm.press_power().expect("the power button is pressed");
+    let ending = tokio::time::timeout(Duration::from_secs(60), ended.recv())
+        .await
+        .expect("the machine powers itself off within a minute of its button");
+    println!(
+        "\nvirtax-try: the power button was pressed; {:?} later the machine ended by itself: {ending:?}",
+        pressed.elapsed()
+    );
+    assert_eq!(ending, Some(Ending::PowerOff));
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
 }

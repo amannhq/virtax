@@ -666,6 +666,10 @@ impl Vm {
         self.given.bytes()
     }
 
+    pub fn press_power(&self) -> std::io::Result<()> {
+        self.hotplug.raise(hotplug::Event::Power)
+    }
+
     pub fn told(&self) -> tokio::sync::watch::Receiver<u64> {
         self.told.clone()
     }

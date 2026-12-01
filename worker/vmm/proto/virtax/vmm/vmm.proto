@@ -88,7 +88,9 @@ message StartRequest {
   optional bool paused = 1;
 }
 
-message StopRequest {}
+message StopRequest {
+  optional double grace = 1;
+}
 
 message PauseRequest {}
 

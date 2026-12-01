@@ -207,6 +207,48 @@ impl Orders {
             .map_err(|error| Status::internal(format!("an order failed: {error}")))?
     }
 
+    async fn politely(&self, grace: Duration) -> Result<Option<Response<proto::Busy>>, Status> {
+        let run = self
+            .blocking(move |shared| {
+                let holding = lock(&shared.holding);
+                let Holding::Busy(held) = &*holding else {
+                    return Err(unoccupied());
+                };
+                match (held.phase, &held.vm) {
+                    (Phase::Running, Some(vm)) => {
+                        vm.press_power().map_err(|error| {
+                            Status::unavailable(format!("cannot press the machine's power button: {error}"))
+                        })?;
+                        tracing::info!(machine = %held.machine.id, ?grace, "the machine's power button is pressed");
+                        Ok(Some(held.run))
+                    }
+                    _ => Ok(None),
+                }
+            })
+            .await?;
+        let Some(run) = run else {
+            return Ok(None);
+        };
+        let deadline = tokio::time::Instant::now() + grace;
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let off = {
+                let holding = lock(&self.shared.holding);
+                match &*holding {
+                    Holding::Busy(held) if held.run == run && held.phase == Phase::Running => None,
+                    Holding::Busy(held) => Some(busy(held)),
+                    Holding::Spare => return Err(unoccupied()),
+                }
+            };
+            if let Some(answer) = off {
+                tracing::info!("the machine powered itself off when asked");
+                return Ok(Some(Response::new(answer)));
+            }
+        }
+        tracing::info!("the machine did not power itself off in its grace; it is ended");
+        Ok(None)
+    }
+
     pub async fn finish(&self) {
         let _ = self
             .blocking(|shared| {
@@ -491,8 +533,18 @@ impl vmm_server::Vmm for Orders {
 
     async fn stop(
         &self,
-        _request: Request<proto::StopRequest>,
+        request: Request<proto::StopRequest>,
     ) -> Result<Response<proto::Busy>, Status> {
+        let grace = request
+            .into_inner()
+            .grace
+            .filter(|grace| grace.is_finite() && *grace > 0.0)
+            .map(Duration::from_secs_f64);
+        if let Some(grace) = grace
+            && let Some(answer) = self.politely(grace).await?
+        {
+            return Ok(answer);
+        }
         self.blocking(|shared| {
             let mut holding = lock(&shared.holding);
             let Holding::Busy(held) = &mut *holding else {

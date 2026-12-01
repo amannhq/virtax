@@ -814,7 +814,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .map_err(refused("resume"))?,
             Steer::Stop => running
                 .orders
-                .stop(vmm::StopRequest {})
+                .stop(vmm::StopRequest { grace: None })
                 .await
                 .map_err(refused("stop"))?,
         };

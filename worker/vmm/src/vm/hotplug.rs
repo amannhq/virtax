@@ -17,6 +17,7 @@ pub enum Event {
     Generation = 1,
     Slots = 2,
     Processors = 4,
+    Power = 8,
 }
 
 #[derive(Default)]
