@@ -23,6 +23,7 @@ const BOOT: &str = "boot";
 pub struct Fitted {
     pub kernel: PathBuf,
     pub command_line: String,
+    pub firmware: Option<PathBuf>,
     pub inside: Option<Inside>,
     pub kek: Option<virtax_cluster::configuration::SecretKey>,
 }
@@ -67,8 +68,11 @@ pub struct Inside {
 
 impl Fitted {
     fn boot(&self, kind: i32) -> Boot {
-        match (model::Kind::try_from(kind), &self.inside) {
-            (Ok(model::Kind::Oci), Some(inside)) => Boot {
+        match (model::Kind::try_from(kind), &self.inside, &self.firmware) {
+            (Ok(model::Kind::Efi), _, Some(firmware)) => Boot::Firmware {
+                firmware: firmware.clone(),
+            },
+            (Ok(model::Kind::Oci), Some(inside), _) => Boot::Kernel {
                 kernel: self.kernel.clone(),
                 command_line: format!(
                     "console=ttyS0 panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library {}",
@@ -76,7 +80,7 @@ impl Fitted {
                 ),
                 assets: Some(inside.assets.clone()),
             },
-            _ => Boot {
+            _ => Boot::Kernel {
                 kernel: self.kernel.clone(),
                 command_line: self.command_line.clone(),
                 assets: None,
@@ -878,6 +882,7 @@ mod tests {
         let fitted = Fitted {
             kernel: "/kernel".into(),
             command_line: "plain".into(),
+            firmware: None,
             inside: Some(Inside {
                 assets: "/assets".into(),
                 library: "init-1".into(),
@@ -899,8 +904,11 @@ mod tests {
         );
         assert_eq!(machine.disks[0].name, BlockName::from("boot"));
         assert_eq!(machine.shape.nets[0].address, "10.64.0.2");
-        assert!(machine.boot.command_line.ends_with("--library init-1"));
-        assert_eq!(machine.boot.assets, Some(PathBuf::from("/assets")));
+        assert!(matches!(
+            &machine.boot,
+            Boot::Kernel { command_line, assets, .. }
+                if command_line.ends_with("--library init-1") && *assets == Some(PathBuf::from("/assets"))
+        ));
         assert!(machine.begin.is_some());
         assert_eq!(
             state.making[&VolumeName::from("dsk_a")].step,
@@ -916,9 +924,32 @@ mod tests {
         Fitted {
             kernel: "/kernel".into(),
             command_line: String::new(),
+            firmware: None,
             inside: None,
             kek: None,
         }
+    }
+
+    #[test]
+    fn an_efi_machine_boots_by_the_firmware_when_the_worker_has_one() {
+        let with = Fitted {
+            firmware: Some("/firmware.fd".into()),
+            ..fitted()
+        };
+        assert_eq!(
+            with.boot(model::Kind::Efi.into()),
+            Boot::Firmware {
+                firmware: "/firmware.fd".into()
+            }
+        );
+        assert!(matches!(
+            with.boot(model::Kind::Oci.into()),
+            Boot::Kernel { .. }
+        ));
+        assert!(matches!(
+            fitted().boot(model::Kind::Efi.into()),
+            Boot::Kernel { .. }
+        ));
     }
 
     fn image_volume(name: &str, layer: &str) -> cluster::Volume {

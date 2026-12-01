@@ -16,8 +16,8 @@ use crate::maker::{ClusterHooks, Maker, Readability};
 use crate::memory::{Memory, Outcome};
 use crate::names::*;
 use crate::state::{
-    Before, Change, Disk, Image, Kept, Machine, Phase, Point, Region, Saved, Source, State, Step,
-    Taken,
+    Before, Boot, Change, Disk, Image, Kept, Machine, Phase, Point, Region, Saved, Source, State,
+    Step, Taken,
 };
 use crate::vmm::{Orders, Processes};
 
@@ -761,7 +761,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     })
                     .collect(),
                 boot: Some(machine::Boot {
-                    by: machine::boot::By::Kernel.into(),
+                    by: by(&wanted.boot).into(),
                     block: wanted.shape.boot.0.clone(),
                 }),
                 nets: wanted
@@ -775,11 +775,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     .collect(),
             }),
             fittings: Some(vmm::Fittings {
-                boot: Some(vmm::fittings::Boot::Kernel(vmm::KernelBoot {
-                    kernel: wanted.boot.kernel.display().to_string(),
-                    command_line: wanted.boot.command_line.clone(),
-                    initramfs: None,
-                })),
+                boot: Some(fitted_boot(&wanted.boot)),
                 taps: wanted
                     .shape
                     .nets
@@ -796,9 +792,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 state: state.map(|saved| vmm::Saved {
                     bytes: saved.0.clone(),
                 }),
-                assets: wanted.boot.assets.as_ref().map(|assets| vmm::Assets {
-                    from: vec![assets.display().to_string()],
-                }),
+                assets: assets(&wanted.boot),
             }),
         };
         let started = async {
@@ -1383,6 +1377,42 @@ enum Steer {
     Pause,
     Resume,
     Stop,
+}
+
+fn by(boot: &Boot) -> machine::boot::By {
+    match boot {
+        Boot::Kernel { .. } => machine::boot::By::Kernel,
+        Boot::Firmware { .. } => machine::boot::By::Firmware,
+    }
+}
+
+fn fitted_boot(boot: &Boot) -> vmm::fittings::Boot {
+    match boot {
+        Boot::Kernel {
+            kernel,
+            command_line,
+            ..
+        } => vmm::fittings::Boot::Kernel(vmm::KernelBoot {
+            kernel: kernel.display().to_string(),
+            command_line: command_line.clone(),
+            initramfs: None,
+        }),
+        Boot::Firmware { firmware } => vmm::fittings::Boot::Firmware(vmm::FirmwareBoot {
+            firmware: firmware.display().to_string(),
+        }),
+    }
+}
+
+fn assets(boot: &Boot) -> Option<vmm::Assets> {
+    match boot {
+        Boot::Kernel {
+            assets: Some(assets),
+            ..
+        } => Some(vmm::Assets {
+            from: vec![assets.display().to_string()],
+        }),
+        Boot::Kernel { assets: None, .. } | Boot::Firmware { .. } => None,
+    }
 }
 
 #[cfg(test)]

@@ -94,6 +94,8 @@ struct NodeFlags {
     stretch: Vec<Stretch>,
     #[arg(long)]
     kernel: Option<PathBuf>,
+    #[arg(long)]
+    firmware: Option<PathBuf>,
     #[arg(long, default_value = COMMAND_LINE)]
     command_line: String,
     #[arg(long)]
@@ -311,7 +313,7 @@ impl From<Want> for Request {
                     boot,
                     nets: net,
                 },
-                boot: Boot {
+                boot: Boot::Kernel {
                     kernel,
                     command_line,
                     assets: None,
@@ -500,6 +502,7 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
                 real::Fitted {
                     kernel,
                     command_line: flags.command_line.clone(),
+                    firmware: flags.firmware.clone(),
                     inside: flags
                         .assets
                         .clone()
