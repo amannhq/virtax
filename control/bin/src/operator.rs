@@ -20,18 +20,52 @@ type Nodes = NodesClient<
     >,
 >;
 
-fn nodes(config: &Path) -> anyhow::Result<(Nodes, String)> {
+fn nodes(config: &Path) -> anyhow::Result<Nodes> {
     let Configuration { common, own } = Configuration::load(config)?;
     let proof = NodeProof::new(common.node_key.as_ref());
     let channel = virtax_program::tcp_channel(own.at.as_str(), ports::NODES)?;
-    Ok((
-        NodesClient::with_interceptor(channel, proof.carry()),
-        own.name.to_string(),
-    ))
+    Ok(NodesClient::with_interceptor(channel, proof.carry()))
+}
+
+async fn propose(config: &Path, change: change::Change) -> anyhow::Result<Outcome> {
+    let Configuration { common, own } = Configuration::load(config)?;
+    let proof = NodeProof::new(common.node_key.as_ref());
+    let mut ats = vec![own.at.to_string()];
+    ats.extend(
+        common
+            .controls
+            .iter()
+            .map(|control| control.at.to_string())
+            .filter(|at| *at != own.at.to_string()),
+    );
+    let mut last = None;
+    for at in ats {
+        let channel = virtax_program::tcp_channel(&at, ports::NODES)?;
+        let answer = NodesClient::with_interceptor(channel, proof.carry())
+            .propose(ProposeRequest {
+                from: own.name.to_string(),
+                change: Some(Change {
+                    change: Some(change.clone()),
+                }),
+            })
+            .await;
+        match answer {
+            Ok(answer) => {
+                return serde_json::from_slice(&answer.into_inner().outcome)
+                    .context("the control node's answer cannot be read");
+            }
+            Err(status) if status.code() == tonic::Code::Unavailable => last = Some(status),
+            Err(status) => return Err(status).context("the control node did not take the change"),
+        }
+    }
+    match last {
+        Some(status) => Err(status).context("no control node took the change"),
+        None => bail!("the configuration names no control node"),
+    }
 }
 
 pub async fn keys(config: &Path) -> anyhow::Result<()> {
-    let (mut nodes, _) = nodes(config)?;
+    let mut nodes = nodes(config)?;
     let keys = nodes
         .keys(KeysRequest {
             of: OPERATOR.to_owned(),
@@ -66,22 +100,14 @@ pub async fn keys(config: &Path) -> anyhow::Result<()> {
 }
 
 pub async fn revoke(config: &Path, key: String) -> anyhow::Result<()> {
-    let (mut nodes, from) = nodes(config)?;
-    let answer = nodes
-        .propose(ProposeRequest {
-            from,
-            change: Some(Change {
-                change: Some(change::Change::RevokeKey(RevokeKey {
-                    key: key.clone(),
-                    of: OPERATOR.to_owned(),
-                })),
-            }),
-        })
-        .await
-        .context("the control node did not take the revocation")?
-        .into_inner();
-    let outcome: Outcome = serde_json::from_slice(&answer.outcome)
-        .context("the control node's answer cannot be read")?;
+    let outcome = propose(
+        config,
+        change::Change::RevokeKey(RevokeKey {
+            key: key.clone(),
+            of: OPERATOR.to_owned(),
+        }),
+    )
+    .await?;
     match outcome {
         Outcome::Done(_) => {
             eprintln!("revoked the API key {key} of {OPERATOR}");
@@ -92,10 +118,10 @@ pub async fn revoke(config: &Path, key: String) -> anyhow::Result<()> {
 }
 
 pub async fn key(config: &Path, name: Option<String>) -> anyhow::Result<()> {
-    let (mut nodes, from) = nodes(config)?;
     let secret = format!("vxk_{}", random_hex(32));
-    let change = Change {
-        change: Some(change::Change::CreateKey(CreateKey {
+    let outcome = propose(
+        config,
+        change::Change::CreateKey(CreateKey {
             id: new_id(Kind::Key),
             of: OPERATOR.to_owned(),
             made: Some(now()),
@@ -106,18 +132,9 @@ pub async fn key(config: &Path, name: Option<String>) -> anyhow::Result<()> {
                 tags: None,
             }),
             hash: gate::hash(&secret),
-        })),
-    };
-    let answer = nodes
-        .propose(ProposeRequest {
-            from,
-            change: Some(change),
-        })
-        .await
-        .context("the control node did not take the key")?
-        .into_inner();
-    let outcome: Outcome = serde_json::from_slice(&answer.outcome)
-        .context("the control node's answer cannot be read")?;
+        }),
+    )
+    .await?;
     match outcome {
         Outcome::Done(answer) => {
             let key: ApiKey = answer.decode()?;
