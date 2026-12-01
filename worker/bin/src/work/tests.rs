@@ -455,6 +455,7 @@ struct FakeProcesses {
     stop_takes: StopTakes,
     power_buttons: PowerButtons,
     starts: Starts,
+    ended_within: Arc<Mutex<Vec<Duration>>>,
     taps: Arc<Mutex<BTreeSet<String>>>,
 }
 
@@ -519,7 +520,8 @@ impl Processes for FakeProcesses {
         Ok(())
     }
 
-    async fn end(&self, socket: &Path) -> anyhow::Result<()> {
+    async fn end(&self, socket: &Path, within: Duration) -> anyhow::Result<()> {
+        self.ended_within.lock().unwrap().push(within);
         let ended = self.running.lock().unwrap().remove(socket);
         if let Some((stop, _)) = ended {
             stop.cancel();

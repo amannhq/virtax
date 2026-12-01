@@ -9,7 +9,11 @@ use tonic::transport::Channel;
 use virtax_vmm::vmm_client::VmmClient;
 
 const STARTING: Duration = Duration::from_secs(20);
-const ENDING: Duration = Duration::from_secs(10);
+/// How long a vmm is given to exit once it is told to, before it is killed.
+pub const ENDING: Duration = Duration::from_secs(10);
+/// How long a vmm whose machine is stopped is given to exit: it has nothing
+/// left to do, and exits at once.
+pub const STOPPED: Duration = Duration::from_secs(1);
 const DEVICE_NAME: usize = 15;
 
 pub type Orders = VmmClient<Channel>;
@@ -17,7 +21,13 @@ pub type Orders = VmmClient<Channel>;
 pub trait Processes: Send + Sync + 'static {
     fn spawn(&self, socket: &Path) -> anyhow::Result<()>;
 
-    fn end(&self, socket: &Path) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// Ends the vmm listening on `socket`, which is killed when it has not
+    /// exited `within` that time.
+    fn end(
+        &self,
+        socket: &Path,
+        within: Duration,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send;
 
     fn make_tap(&self, tap: &str) -> anyhow::Result<()>;
 
@@ -68,8 +78,8 @@ impl Processes for Program {
         Ok(())
     }
 
-    async fn end(&self, socket: &Path) -> anyhow::Result<()> {
-        end(socket).await
+    async fn end(&self, socket: &Path, within: Duration) -> anyhow::Result<()> {
+        end(socket, within).await
     }
 
     fn make_tap(&self, tap: &str) -> anyhow::Result<()> {
@@ -100,7 +110,7 @@ fn peer(socket: &Path) -> anyhow::Result<nix::unistd::Pid> {
     Ok(nix::unistd::Pid::from_raw(credentials.pid()))
 }
 
-async fn end(socket: &Path) -> anyhow::Result<()> {
+async fn end(socket: &Path, within: Duration) -> anyhow::Result<()> {
     let pid = match peer(socket) {
         Ok(pid) => pid,
         Err(error) => {
@@ -111,7 +121,7 @@ async fn end(socket: &Path) -> anyhow::Result<()> {
     };
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM)?;
     let started = Instant::now();
-    while nix::sys::signal::kill(pid, None).is_ok() && started.elapsed() < ENDING {
+    while nix::sys::signal::kill(pid, None).is_ok() && started.elapsed() < within {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     if nix::sys::signal::kill(pid, None).is_ok() {
