@@ -8,6 +8,7 @@ use anyhow::Context;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
+use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, Response, Status, Streaming};
 use virtax_machine::{
     Bytes, CannotSave, CannotStart, Machine, Most, NoBootBlock, OverMost, Phase, WrongPhase,
@@ -53,6 +54,7 @@ struct Shared {
 pub struct Orders {
     shared: Arc<Shared>,
     console: broadcast::Sender<Vec<u8>>,
+    stopping: CancellationToken,
 }
 
 fn answer(holding: &Holding) -> proto::HoldingAnswer {
@@ -186,7 +188,7 @@ impl Held {
 }
 
 impl Orders {
-    pub fn new(storage: Storage, assets: PathBuf) -> Self {
+    pub fn new(storage: Storage, assets: PathBuf, stopping: CancellationToken) -> Self {
         let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
         let (console, _) = broadcast::channel(CONSOLE_BACKLOG);
         let forwarding = console.clone();
@@ -210,6 +212,7 @@ impl Orders {
                 runs: std::sync::atomic::AtomicU64::new(0),
             }),
             console,
+            stopping,
         }
     }
 
@@ -405,6 +408,21 @@ impl Shared {
 }
 
 type Answers<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+fn until_stopped<T: Send + 'static>(
+    answers: impl Stream<Item = Result<T, Status>> + Send + 'static,
+    stopping: &CancellationToken,
+) -> Answers<T> {
+    let stopping = stopping.clone();
+    let stopped = tokio_stream::once(()).then(move |()| {
+        let stopping = stopping.clone();
+        async move {
+            stopping.cancelled().await;
+            None
+        }
+    });
+    Box::pin(answers.map(Some).merge(stopped).map_while(|answer| answer))
+}
 
 #[tonic::async_trait]
 impl vmm_server::Vmm for Orders {
@@ -661,7 +679,7 @@ impl vmm_server::Vmm for Orders {
                 }),
             })
         });
-        Ok(Response::new(Box::pin(stream)))
+        Ok(Response::new(until_stopped(stream, &self.stopping)))
     }
 
     async fn console(
@@ -670,8 +688,12 @@ impl vmm_server::Vmm for Orders {
     ) -> Result<Response<Answers<proto::Characters>>, Status> {
         let mut typed = request.into_inner();
         let shared = self.shared.clone();
+        let stopping = self.stopping.clone();
         tokio::spawn(async move {
-            while let Some(Ok(request)) = typed.next().await {
+            while let Some(Ok(request)) = tokio::select! {
+                () = stopping.cancelled() => None,
+                request = typed.next() => request,
+            } {
                 let Some(characters) = request.typed else {
                     continue;
                 };
@@ -693,7 +715,7 @@ impl vmm_server::Vmm for Orders {
         });
         let stream = BroadcastStream::new(self.console.subscribe())
             .filter_map(|written| written.ok().map(|bytes| Ok(proto::Characters { bytes })));
-        Ok(Response::new(Box::pin(stream)))
+        Ok(Response::new(until_stopped(stream, &self.stopping)))
     }
 
     async fn call(
