@@ -283,7 +283,7 @@ export function DataTable<Row>({
             </TableHead>
           );
         })}
-        {actions && <TableHead className="h-small w-[44px] border-b border-line px-m" />}
+        {actions && <TableHead className="sticky right-0 h-small w-[44px] border-b border-line bg-[var(--behind,var(--surface))] px-m" />}
       </TableRow>
     </TableHeader>
   );
@@ -427,7 +427,7 @@ const DataRow = memo(function DataRow({ name, at, cells, looks, menu, on, workin
       className={cn(
         "group/row h-row border-line transition-colors duration-quick",
         opens && "cursor-pointer",
-        on ? "bg-accent-soft hover:bg-accent-soft data-[state=selected]:bg-accent-soft" : "hover:bg-hover",
+        on ? "bg-accent-soft hover:bg-accent-soft data-[state=selected]:bg-accent-soft" : "bg-[var(--behind,var(--surface))] hover:bg-hover",
         here && !on && "bg-hover",
         here && "shadow-[inset_2px_0_0_var(--accent)]",
         fresh && "animate-in fade-in-0 duration-base ease-settle",
@@ -464,7 +464,7 @@ const DataRow = memo(function DataRow({ name, at, cells, looks, menu, on, workin
         );
       })}
       {live && (
-        <TableCell className="w-[44px] py-0 pr-s pl-0 text-right">
+        <TableCell className="sticky right-0 w-[44px] bg-inherit py-0 pr-s pl-0 text-right">
           <ActionMenu actions={live} />
         </TableCell>
       )}

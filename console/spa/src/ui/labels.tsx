@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "@/ui/shadcn/badge";
 import { Hint } from "./button";
 
-const widest = 240;
+const widest = 168;
 const gap = 4;
 const more = 40;
 
@@ -78,7 +78,7 @@ export function Labels({ labels, tags, fit = "line" }: { labels?: Record<string,
 
   const rest = chips.length - fits;
   return (
-    <div ref={box} style={{ width: natural === undefined ? undefined : Math.min(natural, widest) }} className="relative flex max-w-[min(100%,240px)] min-w-0 items-center gap-xs overflow-hidden">
+    <div ref={box} style={{ width: natural === undefined ? undefined : Math.min(natural, widest) }} className="relative flex max-w-[min(100%,168px)] min-w-0 items-center gap-xs overflow-hidden">
       <div data-measure aria-hidden className="invisible absolute top-0 left-0 flex gap-xs">
         {chips.map((each) => (
           <Chip key={each.key}>{each.shown}</Chip>
