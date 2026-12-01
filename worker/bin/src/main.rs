@@ -66,6 +66,8 @@ enum Started {
 struct TypeFlags {
     #[arg(long, default_value = "127.0.0.1")]
     at: String,
+    #[arg(long)]
+    config: Option<PathBuf>,
     #[arg(long, default_value_t = 60)]
     seconds: u64,
     machine: String,
@@ -95,6 +97,10 @@ struct NodeFlags {
     command_line: String,
     #[arg(long)]
     pools: Option<PathBuf>,
+    #[arg(long, requires = "library")]
+    assets: Option<PathBuf>,
+    #[arg(long, requires = "assets")]
+    library: Option<String>,
     #[arg(long)]
     scratch: Option<PathBuf>,
     #[arg(long, default_value = control::AT)]
@@ -300,6 +306,7 @@ impl From<Want> for Request {
                 boot: Boot {
                     kernel,
                     command_line,
+                    assets: None,
                 },
                 disks: disk,
             },
@@ -338,18 +345,7 @@ async fn main() -> ExitCode {
     let ran = match (flags.started, flags.node) {
         (Some(Started::Storage(storage)), _) => storage_server(storage).await,
         (Some(Started::Want(want)), _) => ask(want).await,
-        (Some(Started::Type(flags)), _) => console::typed(
-            &flags.at,
-            &flags.machine,
-            &flags.command.join(" "),
-            std::time::Duration::from_secs(flags.seconds),
-        )
-        .await
-        .map(|lines| {
-            lines
-                .iter()
-                .for_each(|line| println!("{}: {line}", flags.machine))
-        }),
+        (Some(Started::Type(flags)), _) => typed(flags).await,
         (None, node) => run(node).await,
     };
     match ran {
@@ -359,6 +355,25 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+async fn typed(flags: TypeFlags) -> anyhow::Result<()> {
+    let key = match &flags.config {
+        Some(config) => Configuration::load(config)?.common.node_key,
+        None => None,
+    };
+    let lines = console::typed(
+        &flags.at,
+        virtax_cluster::proof::NodeProof::new(key.as_ref()).carry(),
+        &flags.machine,
+        &flags.command.join(" "),
+        std::time::Duration::from_secs(flags.seconds),
+    )
+    .await?;
+    lines
+        .iter()
+        .for_each(|line| println!("{}: {line}", flags.machine));
+    Ok(())
 }
 
 async fn storage_server(flags: StorageFlags) -> anyhow::Result<()> {
@@ -414,6 +429,7 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
     let config = flags.config.clone().context("the node's configuration")?;
     let Configuration { common, own } = Configuration::load(&config)?;
     let name = NodeName::from(own.name.as_str());
+    let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
     let node = Node::Learner(Learner::Worker(Worker {
         name: own.name.clone(),
         at: own.at.clone(),
@@ -425,7 +441,7 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
                 State::new(virtax_storage::engine::SEGMENT, Vec::new())
             })?);
             let control = control::serve(local.clone(), flags.control.clone(), stop.clone());
-            let serving = serve(local, &nodes, &own, flags, stop);
+            let serving = serve(local, proof, &nodes, &own, flags, stop);
             tokio::try_join!(control, serving)?;
         }
         None => {
@@ -441,11 +457,16 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
                 real::Fitted {
                     kernel,
                     command_line: flags.command_line.clone(),
+                    inside: flags
+                        .assets
+                        .clone()
+                        .zip(flags.library.clone())
+                        .map(|(assets, library)| real::Inside { assets, library }),
                 },
             )
             .await?;
             let nodes = real.clone();
-            serve(real, nodes.cluster(), &own, flags, stop).await?;
+            serve(real, proof, nodes.cluster(), &own, flags, stop).await?;
         }
     }
     Ok(())
@@ -453,6 +474,7 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
 
 async fn serve<C: cluster::Cluster>(
     cluster: Arc<C>,
+    proof: virtax_cluster::proof::NodeProof,
     nodes: &virtax_cluster::Cluster,
     own: &virtax_cluster::Own,
     flags: NodeFlags,
@@ -494,8 +516,8 @@ async fn serve<C: cluster::Cluster>(
         async {
             virtax_program::serve_tcp(
                 Server::builder()
-                    .add_service(WorkersServer::new(Peers))
-                    .add_service(reach::reach(sockets)),
+                    .add_service(WorkersServer::with_interceptor(Peers, proof.check()))
+                    .add_service(reach::reach(sockets, proof.check())),
                 SocketAddr::new(own.listen, ports::WORKERS),
                 stop.clone(),
             )

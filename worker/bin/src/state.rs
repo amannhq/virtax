@@ -85,6 +85,8 @@ pub struct Shape {
 pub struct Boot {
     pub kernel: PathBuf,
     pub command_line: String,
+    #[serde(default)]
+    pub assets: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -857,6 +859,7 @@ mod tests {
             boot: Boot {
                 kernel: "/kernel".into(),
                 command_line: String::new(),
+                assets: None,
             },
             disks,
             on: Some(node()),

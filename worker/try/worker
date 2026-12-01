@@ -13,7 +13,7 @@ wx() {
 typed() {
     local node=$1 machine=$2 command=$3
     for _ in $(seq 6); do
-        if "$bin/virtax-worker" type --seconds 20 "$machine" "$command"; then
+        if "$bin/virtax-worker" type --config "$(worker_dir "$node")/node.toml" --seconds 20 "$machine" "$command"; then
             return 0
         fi
         sleep 2
@@ -104,6 +104,7 @@ lifecycle() {
     wx "$node" create m1 --disk root=m1.root --net eth0=$address --memory-mib "$memory_mib" \
         --kernel "$bin/vmlinuz" --command-line "$line"
     wx "$node" until phase m1 running
+    sleep 5
     typed "$node" m1 'mkdir -p /dev/shm && mount -t tmpfs shm /dev/shm && echo "in memory before the capture" >/dev/shm/mark && echo "on the disk before the capture" >/disk-mark && sync && cat /proc/uptime'
     say "spare vmms and machines: $(vmm_pids "$node" | wc -l) vmm processes"
     wx "$node" capture m1 p1

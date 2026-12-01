@@ -12,12 +12,13 @@ const DONE: &str = "virtax-worker-typed";
 
 pub async fn typed(
     at: &str,
+    proof: virtax_cluster::proof::Carry,
     machine: &str,
     command: &str,
     patience: Duration,
 ) -> anyhow::Result<Vec<String>> {
     let channel = virtax_program::tcp_channel(at, ports::WORKERS)?;
-    let mut reach = ReachClient::new(channel);
+    let mut reach = ReachClient::with_interceptor(channel, proof);
     let (typing, typed) = mpsc::channel(4);
     let request = |request| ConsoleRequest {
         request: Some(request),

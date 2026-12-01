@@ -17,11 +17,39 @@ use crate::state::{
 };
 
 const AGAIN: Duration = Duration::from_secs(1);
+const BOOT: &str = "boot";
 
 #[derive(Debug, Clone)]
 pub struct Fitted {
     pub kernel: PathBuf,
     pub command_line: String,
+    pub inside: Option<Inside>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Inside {
+    pub assets: PathBuf,
+    pub library: String,
+}
+
+impl Fitted {
+    fn boot(&self, kind: i32) -> Boot {
+        match (model::Kind::try_from(kind), &self.inside) {
+            (Ok(model::Kind::Oci), Some(inside)) => Boot {
+                kernel: self.kernel.clone(),
+                command_line: format!(
+                    "console=ttyS0 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library {}",
+                    inside.library
+                ),
+                assets: Some(inside.assets.clone()),
+            },
+            _ => Boot {
+                kernel: self.kernel.clone(),
+                command_line: self.command_line.clone(),
+                assets: None,
+            },
+        }
+    }
 }
 
 pub struct Real {
@@ -238,11 +266,16 @@ fn shape(shape: Option<&model::Shape>) -> (Shape, Vec<Disk>) {
     let disks: Vec<Disk> = devices
         .iter()
         .filter_map(|device| match &device.kind {
-            Some(device::Kind::Block(block)) => Some(Disk {
-                name: block.name.as_str().into(),
-                volume: block.disk.as_str().into(),
-            }),
+            Some(device::Kind::Block(block)) => Some(block),
             Some(device::Kind::Net(_)) | None => None,
+        })
+        .enumerate()
+        .map(|(index, block)| Disk {
+            name: match index {
+                0 => BlockName::from(BOOT),
+                _ => block.name.as_str().into(),
+            },
+            volume: block.disk.as_str().into(),
         })
         .collect();
     let nets = devices
@@ -414,17 +447,13 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
             Some(AnyLayer::State(_)) | None => {}
         }
     }
-    let boot = Boot {
-        kernel: fitted.kernel.clone(),
-        command_line: fitted.command_line.clone(),
-    };
     for placed in &agreed.machines {
         let (shape, disks) = shape(placed.shape.as_ref());
         state.machines.insert(
             placed.id.as_str().into(),
             Machine {
                 shape,
-                boot: boot.clone(),
+                boot: fitted.boot(placed.shape.as_ref().map_or(0, |shape| shape.kind)),
                 disks,
                 on: placed.on.as_deref().map(NodeName::from),
                 phase: phase(placed.phase),
@@ -461,7 +490,7 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                 of: point.of.as_str().into(),
                 kept: Kept::ForCallers,
                 shape,
-                boot: boot.clone(),
+                boot: fitted.boot(point.shape.as_ref().map_or(0, |shape| shape.kind)),
                 taken: found
                     .and_then(|found| found.taken.as_ref())
                     .map(|taken| Taken {

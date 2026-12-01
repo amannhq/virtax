@@ -9,6 +9,15 @@ use virtax_storage::DetachRequest;
 use virtax_storage::storage_client::StorageClient;
 use virtax_storage::storage_link_client::StorageLinkClient;
 
+fn keyed<T>(message: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request.metadata_mut().insert(
+        "authorization",
+        "Bearer a test node key".parse().expect("a header value"),
+    );
+    request
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 struct Start {
     #[prost(string, tag = "1")]
@@ -85,7 +94,7 @@ async fn the_node_starts_answers_what_it_does_not_do_yet_unimplemented_reaches_n
     grpc.ready().await.unwrap();
     let answer: Result<tonic::Response<()>, _> = grpc
         .unary(
-            tonic::Request::new(()),
+            keyed(()),
             PathAndQuery::from_static("/virtax.worker.Workers/Receive"),
             tonic_prost::ProstCodec::default(),
         )
@@ -106,13 +115,23 @@ async fn the_node_starts_answers_what_it_does_not_do_yet_unimplemented_reaches_n
     };
     let refused = grpc
         .streaming::<_, Chunked, Chunked, _>(
-            tonic::Request::new(tokio_stream::iter([opening])),
+            keyed(tokio_stream::iter([opening.clone()])),
             PathAndQuery::from_static("/virtax.worker.Reach/Console"),
             tonic_prost::ProstCodec::default(),
         )
         .await
         .unwrap_err();
     assert_eq!(refused.code(), tonic::Code::NotFound);
+    grpc.ready().await.unwrap();
+    let unproven = grpc
+        .streaming::<_, Chunked, Chunked, _>(
+            tonic::Request::new(tokio_stream::iter([opening])),
+            PathAndQuery::from_static("/virtax.worker.Reach/Console"),
+            tonic_prost::ProstCodec::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(unproven.code(), tonic::Code::PermissionDenied);
 
     drop((replica, grpc));
     assert!(running.stop().await.success());

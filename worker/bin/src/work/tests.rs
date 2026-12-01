@@ -515,6 +515,7 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
             boot: Boot {
                 kernel: "/kernel".into(),
                 command_line: String::new(),
+                assets: None,
             },
             disks: vec![Disk {
                 name: "root".into(),
@@ -690,6 +691,7 @@ async fn a_restarted_worker_finds_its_machines_and_spare_vmms_again() {
             boot: Boot {
                 kernel: "/kernel".into(),
                 command_line: String::new(),
+                assets: None,
             },
             disks: vec![Disk {
                 name: "root".into(),

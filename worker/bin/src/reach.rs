@@ -15,8 +15,14 @@ pub struct Reached {
     sockets: Sockets,
 }
 
-pub fn reach(sockets: Sockets) -> ReachServer<Reached> {
-    ReachServer::new(Reached { sockets })
+pub fn reach(
+    sockets: Sockets,
+    check: virtax_cluster::proof::Check,
+) -> tonic::service::interceptor::InterceptedService<
+    ReachServer<Reached>,
+    virtax_cluster::proof::Check,
+> {
+    ReachServer::with_interceptor(Reached { sockets }, check)
 }
 
 type Chunks = std::pin::Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
@@ -116,5 +122,53 @@ impl Reach for Reached {
         let said = tokio_stream::iter([opened]).chain(rest);
         let answer = orders.call(said).await?.into_inner();
         Ok(Response::new(chunks(answer)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "types into the console of a machine a vmm runs already, through reach"]
+    async fn types_into_a_running_machine_through_reach() {
+        let orders = std::env::var("VIRTAX_TRY_ORDERS").expect("VIRTAX_TRY_ORDERS");
+        let machine = std::env::var("VIRTAX_TRY_MACHINE").expect("VIRTAX_TRY_MACHINE");
+        let sockets = Sockets::default();
+        sockets
+            .write()
+            .unwrap()
+            .insert(MachineId::from(machine.as_str()), orders.into());
+        let stop = tokio_util::sync::CancellationToken::new();
+        let serving = {
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                virtax_program::serve_tcp(
+                    tonic::transport::Server::builder().add_service(reach(
+                        sockets,
+                        virtax_cluster::proof::NodeProof::default().check(),
+                    )),
+                    "127.0.0.1:7403".parse().unwrap(),
+                    stop,
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let lines = crate::console::typed(
+            "127.0.0.1",
+            virtax_cluster::proof::NodeProof::default().carry(),
+            &machine,
+            &std::env::var("VIRTAX_TRY_COMMAND").unwrap_or_else(|_| "cat /proc/uptime".into()),
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+        println!("{lines:?}");
+        assert!(!lines.is_empty());
+        stop.cancel();
+        let _ = serving.await;
     }
 }

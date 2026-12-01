@@ -721,7 +721,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 state: state.map(|saved| vmm::Saved {
                     bytes: saved.0.clone(),
                 }),
-                assets: None,
+                assets: wanted.boot.assets.as_ref().map(|assets| vmm::Assets {
+                    from: vec![assets.display().to_string()],
+                }),
             }),
         };
         let started = async {
