@@ -360,6 +360,7 @@ fn beside(field: &FieldDescriptor) -> bool {
             | ("virtax.machine.FromOci", "size" | "inside")
             | ("virtax.machine.FromEfi", "size")
             | ("virtax.control.machine.CreateRequest", "start")
+            | ("virtax.control.issuer.GetAnswer", "issuer")
     )
 }
 
@@ -1235,6 +1236,24 @@ mod tests {
                 "google.protobuf.Timestamp"
             ),
             at()
+        );
+    }
+
+    #[test]
+    fn an_issuer_stands_beside_whether_it_is_the_default() {
+        let got = api::issuer::GetAnswer {
+            issuer: Some(cluster::IssuerSeen {
+                kind: Some(cluster::issuer_seen::Kind::Ca(cluster::issuer_seen::Ca {
+                    name: "inside".into(),
+                    certificate: "PEM".into(),
+                    days: Some(30),
+                })),
+            }),
+            default: true,
+        };
+        assert_eq!(
+            answer(&got, "virtax.control.issuer.GetAnswer"),
+            json!({"kind": "ca", "name": "inside", "certificate": "PEM", "days": 30, "default": true})
         );
     }
 

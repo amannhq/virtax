@@ -21,7 +21,8 @@ export interface AcmeIssuer {
 export type Issuer = CaIssuer | AcmeIssuer;
 
 export interface Issuers {
-  get(issuer: IssuerName): Promise<Issuer>;
+  /** One issuer, and whether hosts get it when they name none. */
+  get(issuer: IssuerName): Promise<Issuer & { readonly default: boolean }>;
   list(): Promise<{ issuers: Issuer[]; default?: IssuerName }>;
 }
 

@@ -230,6 +230,23 @@ impl zone::zone_server::Zone for Fake {
 
 #[tonic::async_trait]
 impl issuer::issuer_server::Issuer for Fake {
+    async fn get(
+        &self,
+        request: Request<issuer::GetRequest>,
+    ) -> Result<Response<issuer::GetAnswer>, Status> {
+        use cluster::issuer_seen::{Ca, Kind};
+        Ok(Response::new(issuer::GetAnswer {
+            issuer: Some(cluster::IssuerSeen {
+                kind: Some(Kind::Ca(Ca {
+                    name: request.into_inner().issuer,
+                    certificate: "PEM".into(),
+                    days: Some(30),
+                })),
+            }),
+            default: false,
+        }))
+    }
+
     async fn list(
         &self,
         _: Request<issuer::ListRequest>,
@@ -702,6 +719,17 @@ async fn the_default_issuer_says_yes() {
     assert_eq!(
         text(&out.stdout),
         "NAME         KIND  DEFAULT  FROM\nletsencrypt  acme  yes      https://acme-v02.api.letsencrypt.org/directory\ninside       ca             its own certificate\n"
+    );
+}
+
+#[tokio::test]
+async fn an_issuer_in_json_stands_beside_whether_it_is_the_default() {
+    let api = serve().await;
+    let out = vx(&api, &["--json", "issuer", "get", "inside"]).await;
+    let answer: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(
+        answer,
+        serde_json::json!({"kind": "ca", "name": "inside", "certificate": "PEM", "days": 30, "default": false})
     );
 }
 
