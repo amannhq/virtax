@@ -3,6 +3,7 @@ pub mod config;
 pub mod engine;
 mod link;
 pub mod memory;
+mod metered;
 mod orders;
 mod pools;
 mod vhost;

@@ -858,28 +858,13 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
             Some((from, to)) => {
                 let started = std::time::Instant::now();
                 let res = push_range(shared, layer, from, to);
-                let meter = opentelemetry::global::meter("virtax-storage");
-                let outcome = match &res {
-                    Ok(()) => {
-                        meter
-                            .u64_counter(
-                                virtax_program::telemetry::metrics::storage::CHUNK_PUSH_BYTES,
-                            )
-                            .with_unit("By")
-                            .build()
-                            .add(to.saturating_sub(from), &[]);
-                        "ok"
-                    }
-                    Err(_) => "error",
-                };
-                meter
-                    .f64_histogram(virtax_program::telemetry::metrics::storage::CHUNK_PUSH_DURATION)
-                    .with_unit("s")
-                    .build()
-                    .record(
-                        started.elapsed().as_secs_f64(),
-                        &[opentelemetry::KeyValue::new("virtax.outcome", outcome)],
-                    );
+                crate::metered::pushed(
+                    match &res {
+                        Ok(()) => crate::metered::Moved::Bytes(to.saturating_sub(from)),
+                        Err(_) => crate::metered::Moved::Failed,
+                    },
+                    started,
+                );
                 res.map(|()| Some((from, to)))
             }
             None => finish(shared, layer).map(|()| None),

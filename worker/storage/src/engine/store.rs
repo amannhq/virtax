@@ -583,6 +583,7 @@ impl LayerStore {
             return;
         };
         let first = (from / GRAIN) as usize;
+        let mut fetched = None;
         let whole = match read {
             Ok(data) => {
                 let at = from as usize;
@@ -601,22 +602,7 @@ impl LayerStore {
                         .recorded
                         .swap(true, std::sync::atomic::Ordering::AcqRel)
                 {
-                    let meter = opentelemetry::global::meter("virtax-storage");
-                    meter
-                        .u64_counter(virtax_program::telemetry::metrics::storage::CHUNK_FETCH_BYTES)
-                        .with_unit("By")
-                        .build()
-                        .add(self.chunk, &[]);
-                    meter
-                        .f64_histogram(
-                            virtax_program::telemetry::metrics::storage::CHUNK_FETCH_DURATION,
-                        )
-                        .with_unit("s")
-                        .build()
-                        .record(
-                            fetch.started.elapsed().as_secs_f64(),
-                            &[opentelemetry::KeyValue::new("virtax.outcome", "ok")],
-                        );
+                    fetched = Some(crate::metered::Moved::Bytes(self.chunk));
                 }
                 done
             }
@@ -626,16 +612,7 @@ impl LayerStore {
                     .recorded
                     .swap(true, std::sync::atomic::Ordering::AcqRel)
                 {
-                    opentelemetry::global::meter("virtax-storage")
-                        .f64_histogram(
-                            virtax_program::telemetry::metrics::storage::CHUNK_FETCH_DURATION,
-                        )
-                        .with_unit("s")
-                        .build()
-                        .record(
-                            fetch.started.elapsed().as_secs_f64(),
-                            &[opentelemetry::KeyValue::new("virtax.outcome", "error")],
-                        );
+                    fetched = Some(crate::metered::Moved::Failed);
                 }
                 state.pieces[first] = PieceState::Failed(failure);
                 self.fetch_ended(fetch.chunk);
@@ -643,6 +620,9 @@ impl LayerStore {
             }
         };
         drop(state);
+        if let Some(fetched) = fetched {
+            crate::metered::fetched(fetched, fetch.started);
+        }
         fetch.arrived.notify_all();
         if whole {
             let stored = Stored {
