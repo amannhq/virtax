@@ -1,0 +1,144 @@
+#!/bin/bash
+. "$(dirname "$0")/demo/common"
+host=${1:-worker-1}
+
+worker_dir() {
+    echo "$remote/run/$1/worker"
+}
+
+wx() {
+    "$bin/virtax-worker" want --at "$(worker_dir "$1")/control.sock" "${@:2}"
+}
+
+typed() {
+    local node=$1 machine=$2 command=$3
+    for _ in $(seq 6); do
+        if "$bin/virtax-worker" type --config "$(worker_dir "$node")/node.toml" --seconds 20 "$machine" "$command"; then
+            return 0
+        fi
+        sleep 2
+    done
+    echo "$machine never answered on its console through reach" >&2
+    return 1
+}
+
+worker_program_up() {
+    local node=$1 directory
+    directory=$(worker_dir "$node")
+    mkdir -p "$directory/vmm"
+    cat >"$directory/node.toml" <<NODE
+[common]
+controls = [{ name = "virtax-worker-try", at = "127.0.0.1" }]
+kek = "virtax-worker-try"
+node_key = "virtax-worker-try"
+
+[own]
+name = "$node"
+at = "127.0.0.1"
+listen = "127.0.0.1"
+spare = 1
+NODE
+    VIRTAX_LOG=${VIRTAX_LOG:-info} setsid "$bin/virtax-worker" --config "$directory/node.toml" \
+        --link "$remote/run/$node/storage/link.sock" --blocks "$remote/run/$node/storage/blocks.sock" \
+        --vmm "$bin/virtax-vmm" --vmms "$directory/vmm" --record "$record" \
+        --control "$directory/control.sock" --held "$directory/held.json" --taps virtax-x \
+        </dev/null >>"$directory/worker.log" 2>&1 &
+    echo $! >"$directory/worker.pid"
+    wait_for "$directory/control.sock" "$!" "$directory/worker.log"
+    say "virtax-worker runs $node (pid $(cat "$directory/worker.pid")), with the stand-in's record as the cluster's state"
+}
+
+worker_program_down() {
+    local directory
+    directory=$(worker_dir "$1")
+    ended "$directory/worker.pid"
+    say "virtax-worker of $1 has stopped"
+}
+
+vmm_pids() {
+    local directory socket
+    directory=$(worker_dir "$1")
+    for socket in "$directory"/vmm/*.sock; do
+        [ -S "$socket" ] || continue
+        ss -xlpn | awk -v socket="$socket" '$5 == socket' | grep -o 'pid=[0-9]*' | cut -d= -f2 | head -n 1
+    done
+}
+
+vmms_down() {
+    local pid
+    for pid in $(vmm_pids "$1"); do
+        kill "$pid" 2>/dev/null || true
+    done
+    sleep 1
+    for device in $(ip -o link show | grep -o 'virtax-x[0-9a-f]*' | sort -u); do
+        ip link del "$device" 2>/dev/null || true
+    done
+}
+
+worker_gone() {
+    local status=$? directory
+    for directory in "$remote"/run/*/worker; do
+        [ -d "$directory" ] || continue
+        ended "$directory/worker.pid"
+        vmms_down "$(basename "$(dirname "$directory")")"
+        if [ $status -ne 0 ] && [ -f "$directory/worker.log" ]; then
+            echo "--- the end of $directory/worker.log" >&2
+            tail -n 60 "$directory/worker.log" >&2
+        fi
+    done
+    return $status
+}
+
+lifecycle() {
+    local node=$1 address=192.168.79.2
+    trap 'set +e; worker_gone; cleanup' EXIT
+    module_up
+    worker_up "$node"
+    base_image
+    si "$node" import base "$base"
+    stand_in_down "$node"
+    worker_program_up "$node"
+    prepared
+    local line="console=ttyS0 root=/dev/vda rw init=/init panic=-1 virtax_address=$address"
+    wx "$node" volume m1.root --size-mib "$root_mib" --over base
+    wx "$node" create m1 --disk root=m1.root --net eth0=$address --memory-mib "$memory_mib" \
+        --kernel "$bin/vmlinuz" --command-line "$line"
+    wx "$node" until phase m1 running
+    sleep 5
+    typed "$node" m1 'mkdir -p /dev/shm && mount -t tmpfs shm /dev/shm && echo "in memory before the capture" >/dev/shm/mark && echo "on the disk before the capture" >/disk-mark && sync && cat /proc/uptime'
+    say "spare vmms and machines: $(vmm_pids "$node" | wc -l) vmm processes"
+    wx "$node" capture m1 p1
+    wx "$node" until ready p1
+    wx "$node" carry-on p1 m2
+    wx "$node" until phase m2 running
+    typed "$node" m2 'cat /dev/shm/mark /disk-mark /proc/uptime'
+    wx "$node" show
+    wx "$node" hibernate m1
+    wx "$node" until phase m1 hibernated
+    wx "$node" show
+    wx "$node" wake m1
+    wx "$node" until phase m1 running
+    typed "$node" m1 'cat /dev/shm/mark /disk-mark /proc/uptime'
+    worker_program_down "$node"
+    say "with the worker stopped, $(vmm_pids "$node" | wc -l) vmm processes still run"
+    worker_program_up "$node"
+    sleep 6
+    wx "$node" show
+    typed "$node" m1 'echo "still answering after the worker came back"; cat /proc/uptime'
+    wx "$node" remove m2
+    wx "$node" until gone m2
+    wx "$node" remove m1
+    wx "$node" until gone m1
+    sleep 6
+    wx "$node" show
+    say "left running: $(vmm_pids "$node" | wc -l) spare vmm processes"
+    worker_program_down "$node"
+    vmms_down "$node"
+    storage_down "$node"
+    module_down
+}
+
+helpers="worker_dir wx typed worker_program_up worker_program_down vmm_pids vmms_down worker_gone"
+build
+ship "$host"
+on "$host" lifecycle "$host"

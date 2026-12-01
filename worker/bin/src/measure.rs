@@ -1,0 +1,109 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio_util::sync::CancellationToken;
+use virtax_cluster::Usage;
+
+use crate::cluster::Cluster;
+
+pub const EVERY: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ticks {
+    busy: u64,
+    all: u64,
+}
+
+fn ticks(stat: &str) -> Option<Ticks> {
+    let counts: Vec<u64> = stat
+        .lines()
+        .find_map(|line| line.strip_prefix("cpu "))?
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let all: u64 = counts.iter().sum();
+    let idle = counts.get(3).copied().unwrap_or(0) + counts.get(4).copied().unwrap_or(0);
+    Some(Ticks {
+        busy: all - idle,
+        all,
+    })
+}
+
+fn load(loadavg: &str, cpus: usize) -> Option<f64> {
+    let one: f64 = loadavg.split_whitespace().next()?.parse().ok()?;
+    Some(one / cpus.max(1) as f64)
+}
+
+fn memory(meminfo: &str) -> Option<f64> {
+    let field = |name: &str| -> Option<f64> {
+        meminfo
+            .lines()
+            .find_map(|line| line.strip_prefix(name))?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    };
+    let total = field("MemTotal:")?;
+    let available = field("MemAvailable:")?;
+    Some(1.0 - available / total)
+}
+
+fn busy(before: Ticks, after: Ticks) -> f64 {
+    let all = after.all.saturating_sub(before.all);
+    match all {
+        0 => 0.0,
+        all => after.busy.saturating_sub(before.busy) as f64 / all as f64,
+    }
+}
+
+fn read(path: &str) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+pub async fn measure<C: Cluster>(cluster: Arc<C>, stop: CancellationToken) {
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let mut before = ticks(&read("/proc/stat"));
+    let mut every = tokio::time::interval(EVERY);
+    every.tick().await;
+    loop {
+        tokio::select! {
+            _ = every.tick() => {}
+            () = stop.cancelled() => return,
+        }
+        let after = ticks(&read("/proc/stat"));
+        let usage = Usage {
+            load: load(&read("/proc/loadavg"), cpus).unwrap_or(0.0),
+            cpu: match (before, after) {
+                (Some(before), Some(after)) => busy(before, after),
+                _ => 0.0,
+            },
+            memory: memory(&read("/proc/meminfo")).unwrap_or(0.0),
+        };
+        before = after;
+        cluster.usage(usage).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_is_read_from_what_the_kernel_counts() {
+        let before = ticks("cpu  100 0 100 700 100 0 0 0 0 0\ncpu0 1 2 3\n").unwrap();
+        let after = ticks("cpu  200 0 200 1300 100 0 0 0 0 0\n").unwrap();
+        assert_eq!(
+            before,
+            Ticks {
+                busy: 200,
+                all: 1000
+            }
+        );
+        assert!((busy(before, after) - 0.25).abs() < 1e-9);
+        assert!((load("3.00 2.00 1.00 1/100 42", 4).unwrap() - 0.75).abs() < 1e-9);
+        let used = memory("MemTotal: 1000 kB\nMemFree: 10 kB\nMemAvailable: 250 kB\n").unwrap();
+        assert!((used - 0.75).abs() < 1e-9);
+    }
+}

@@ -1,14 +1,30 @@
-mod packets;
+mod cluster;
+mod config;
+mod console;
+mod control;
+mod inside;
+mod link;
+mod maker;
+mod measure;
+mod memory;
+mod names;
+mod net;
+mod reach;
+mod real;
+mod reported;
+mod state;
+mod vmm;
+mod work;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
+use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
-use tonic::transport::{Channel, Server};
-use virtax_cluster::{Cluster, Configuration, Learner, Node, NodeAddress, Worker, ports};
-use virtax_storage::storage_link_client::StorageLinkClient;
-use virtax_vmm::vmm_client::VmmClient;
+use tonic::transport::Server;
+use virtax_cluster::{Configuration, Learner, Node, Worker, ports};
 
 #[expect(
     clippy::match_single_binding,
@@ -18,10 +34,18 @@ mod proto {
     tonic::include_proto!("virtax.worker");
 }
 
-use proto::workers_client::WorkersClient;
 use proto::workers_server::{self, WorkersServer};
 
+use crate::cluster::Local;
+use crate::control::{Answer, Awaited, Request};
+use crate::names::*;
+use crate::state::{Boot, Disk, Net, Phase, Shape, Source, State, Stretch};
+
 const VMMS: &str = "/run/virtax/vmm";
+const COMMAND_LINE: &str = "console=ttyS0 root=/dev/vda rw panic=-1";
+const HELD: &str = "/var/lib/virtax/worker/held.json";
+const TAPS: &str = "vx";
+const MIB: u64 = 1 << 20;
 
 #[derive(Parser)]
 #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
@@ -35,6 +59,21 @@ struct Flags {
 #[derive(Subcommand)]
 enum Started {
     Storage(StorageFlags),
+    Want(WantFlags),
+    Type(TypeFlags),
+}
+
+#[derive(Args)]
+struct TypeFlags {
+    #[arg(long, default_value = "127.0.0.1")]
+    at: String,
+    #[arg(long)]
+    config: Option<PathBuf>,
+    #[arg(long, default_value_t = 60)]
+    seconds: u64,
+    machine: String,
+    #[arg(trailing_var_arg = true, required = true)]
+    command: Vec<String>,
 }
 
 #[derive(Args)]
@@ -45,6 +84,40 @@ struct NodeFlags {
     link: PathBuf,
     #[arg(long, default_value = VMMS)]
     vmms: PathBuf,
+    #[arg(long)]
+    vmm: Option<PathBuf>,
+    #[arg(long, default_value = virtax_storage::BLOCKS)]
+    blocks: PathBuf,
+    #[arg(long)]
+    record: Option<PathBuf>,
+    #[arg(long, value_parser = stretch)]
+    stretch: Vec<Stretch>,
+    #[arg(long)]
+    kernel: Option<PathBuf>,
+    #[arg(long, default_value = COMMAND_LINE)]
+    command_line: String,
+    #[arg(long)]
+    pools: Option<PathBuf>,
+    #[arg(long, requires = "library")]
+    assets: Option<PathBuf>,
+    #[arg(long)]
+    network: bool,
+    #[arg(long)]
+    vmm_assets: Option<PathBuf>,
+    #[arg(long, default_value_t = net::GATEWAY)]
+    gateway: std::net::Ipv4Addr,
+    #[arg(long)]
+    outside: Option<String>,
+    #[arg(long, requires = "assets")]
+    library: Option<String>,
+    #[arg(long)]
+    scratch: Option<PathBuf>,
+    #[arg(long, default_value = control::AT)]
+    control: PathBuf,
+    #[arg(long, default_value = HELD)]
+    held: PathBuf,
+    #[arg(long, default_value = TAPS)]
+    taps: String,
 }
 
 #[derive(Args)]
@@ -57,30 +130,215 @@ struct StorageFlags {
     link: PathBuf,
 }
 
-enum Role {
-    Node {
-        config: PathBuf,
-        link: PathBuf,
-        vmms: PathBuf,
-    },
-    Storage(StorageFlags),
+#[derive(Args)]
+struct WantFlags {
+    #[arg(long, default_value = control::AT)]
+    at: PathBuf,
+    #[command(subcommand)]
+    want: Want,
 }
 
-impl From<Flags> for Role {
-    fn from(flags: Flags) -> Self {
-        match (flags.started, flags.node) {
-            (Some(Started::Storage(storage)), _) => Self::Storage(storage),
-            (
-                None,
-                NodeFlags {
-                    config: Some(config),
-                    link,
-                    vmms,
+#[derive(Subcommand)]
+enum Want {
+    Volume {
+        volume: VolumeName,
+        #[arg(long)]
+        size_mib: u64,
+        #[arg(long)]
+        over: Vec<LayerName>,
+    },
+    MakeEmpty {
+        volume: VolumeName,
+        #[arg(long)]
+        size_mib: u64,
+    },
+    MakeImage {
+        volume: VolumeName,
+        image: String,
+        #[arg(long)]
+        size_mib: u64,
+    },
+    MakeUrl {
+        volume: VolumeName,
+        url: String,
+    },
+    Create {
+        machine: MachineId,
+        #[arg(long, value_parser = disk)]
+        disk: Vec<Disk>,
+        #[arg(long, default_value = "root")]
+        boot: BlockName,
+        #[arg(long, default_value_t = 2)]
+        cpus: u32,
+        #[arg(long, default_value_t = 512)]
+        memory_mib: u64,
+        #[arg(long, value_parser = net)]
+        net: Vec<Net>,
+        #[arg(long)]
+        kernel: PathBuf,
+        #[arg(long, default_value = "")]
+        command_line: String,
+    },
+    Start {
+        machine: MachineId,
+    },
+    Stop {
+        machine: MachineId,
+    },
+    Pause {
+        machine: MachineId,
+    },
+    Resume {
+        machine: MachineId,
+    },
+    Hibernate {
+        machine: MachineId,
+    },
+    Wake {
+        machine: MachineId,
+    },
+    Capture {
+        machine: MachineId,
+        point: PointId,
+    },
+    CarryOn {
+        point: PointId,
+        machine: MachineId,
+    },
+    Remove {
+        machine: MachineId,
+    },
+    Until {
+        #[command(subcommand)]
+        on: Until,
+        #[arg(long, global = true, default_value_t = 300)]
+        seconds: u64,
+    },
+    Show,
+}
+
+#[derive(Subcommand)]
+enum Until {
+    Phase { machine: MachineId, phase: Phase },
+    Ready { point: PointId },
+    Gone { machine: MachineId },
+    Made { volume: VolumeName },
+}
+
+fn disk(text: &str) -> Result<Disk, String> {
+    let (name, volume) = text
+        .split_once('=')
+        .ok_or_else(|| format!("a disk is BLOCK=VOLUME, not {text:?}"))?;
+    Ok(Disk {
+        name: name.into(),
+        volume: volume.into(),
+    })
+}
+
+fn stretch(text: &str) -> Result<Stretch, String> {
+    let mut parts = text.split(':');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(on), Some(from), Some(to), None) => Ok(Stretch {
+            on: on.into(),
+            from: from
+                .parse()
+                .map_err(|_| format!("{from:?} is not a number of bytes"))?,
+            to: to
+                .parse()
+                .map_err(|_| format!("{to:?} is not a number of bytes"))?,
+        }),
+        _ => Err(format!("a stretch is POOL:FROM:TO in bytes, not {text:?}")),
+    }
+}
+
+fn net(text: &str) -> Result<Net, String> {
+    let (name, address) = text
+        .split_once('=')
+        .ok_or_else(|| format!("a net is NAME=ADDRESS, not {text:?}"))?;
+    Ok(Net {
+        name: name.into(),
+        address: address.to_owned(),
+    })
+}
+
+impl From<Want> for Request {
+    fn from(want: Want) -> Self {
+        let wanted = |machine, phase| Request::Want { machine, phase };
+        match want {
+            Want::Volume {
+                volume,
+                size_mib,
+                over,
+            } => Request::Volume {
+                volume,
+                size: size_mib * MIB,
+                over,
+            },
+            Want::MakeEmpty { volume, size_mib } => Request::Make {
+                volume,
+                source: Source::Empty {
+                    size: size_mib * MIB,
                 },
-            ) => Self::Node { config, link, vmms },
-            (None, NodeFlags { config: None, .. }) => {
-                unreachable!("clap requires --config without a subcommand")
+            },
+            Want::MakeImage {
+                volume,
+                image,
+                size_mib,
+            } => Request::Make {
+                volume,
+                source: Source::Image {
+                    image,
+                    size: size_mib * MIB,
+                    credentials: None,
+                },
+            },
+            Want::MakeUrl { volume, url } => Request::Make {
+                volume,
+                source: Source::Url { url },
+            },
+            Want::Create {
+                machine,
+                disk,
+                boot,
+                cpus,
+                memory_mib,
+                net,
+                kernel,
+                command_line,
+            } => Request::Create {
+                machine,
+                shape: Shape {
+                    cpus,
+                    memory: memory_mib * MIB,
+                    boot,
+                    nets: net,
+                },
+                boot: Boot {
+                    kernel,
+                    command_line,
+                    assets: None,
+                },
+                disks: disk,
+            },
+            Want::Start { machine } | Want::Resume { machine } | Want::Wake { machine } => {
+                wanted(machine, Phase::Running)
             }
+            Want::Stop { machine } => wanted(machine, Phase::Stopped),
+            Want::Pause { machine } => wanted(machine, Phase::Paused),
+            Want::Hibernate { machine } => wanted(machine, Phase::Hibernated),
+            Want::Capture { machine, point } => Request::Capture { machine, point },
+            Want::CarryOn { point, machine } => Request::CarryOn { point, machine },
+            Want::Remove { machine } => Request::Remove { machine },
+            Want::Until { on, seconds } => Request::Wait {
+                on: match on {
+                    Until::Phase { machine, phase } => Awaited::Phase { machine, phase },
+                    Until::Ready { point } => Awaited::Ready { point },
+                    Until::Gone { machine } => Awaited::Gone { machine },
+                    Until::Made { volume } => Awaited::Made { volume },
+                },
+                seconds,
+            },
+            Want::Show => Request::Show,
         }
     }
 }
@@ -89,29 +347,18 @@ struct Peers;
 
 impl workers_server::Workers for Peers {}
 
-#[expect(dead_code, reason = "the worker's work is not built yet")]
-struct Held {
-    cluster: Cluster,
-    storage: StorageLinkClient<Channel>,
-    vmms: PathBuf,
-}
-
-#[expect(dead_code, reason = "the worker's work is not built yet")]
-impl Held {
-    fn vmm(&self, socket: &str) -> VmmClient<Channel> {
-        VmmClient::new(virtax_program::unix_channel(self.vmms.join(socket)))
-    }
-
-    fn peer(at: &NodeAddress) -> Result<WorkersClient<Channel>, virtax_program::Error> {
-        virtax_program::tcp_channel(at.as_str(), ports::WORKERS).map(WorkersClient::new)
-    }
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     virtax_program::logs();
     tracing::debug!(go = %virtax_images::go_version(), "image converter linked in");
-    match run(Flags::parse().into()).await {
+    let flags = Flags::parse();
+    let ran = match (flags.started, flags.node) {
+        (Some(Started::Storage(storage)), _) => storage_server(storage).await,
+        (Some(Started::Want(want)), _) => ask(want).await,
+        (Some(Started::Type(flags)), _) => typed(flags).await,
+        (None, node) => run(node).await,
+    };
+    match ran {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!("{error:#}");
@@ -120,43 +367,231 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(role: Role) -> anyhow::Result<()> {
+async fn typed(flags: TypeFlags) -> anyhow::Result<()> {
+    let key = match &flags.config {
+        Some(config) => Configuration::load(config)?.common.node_key,
+        None => None,
+    };
+    let lines = console::typed(
+        &flags.at,
+        virtax_cluster::proof::NodeProof::new(key.as_ref()).carry(),
+        &flags.machine,
+        &flags.command.join(" "),
+        std::time::Duration::from_secs(flags.seconds),
+    )
+    .await?;
+    lines
+        .iter()
+        .for_each(|line| println!("{}: {line}", flags.machine));
+    Ok(())
+}
+
+async fn storage_server(flags: StorageFlags) -> anyhow::Result<()> {
     let stop = virtax_program::stop_on_signals()?;
-    match role {
-        Role::Storage(flags) => {
-            let config = virtax_storage::Config::load(&flags.config)?;
-            let sockets = virtax_storage::Sockets {
-                blocks: flags.blocks,
-                link: flags.link,
-            };
-            virtax_storage::serve(config, virtax_storage::memory::module(), &sockets, stop).await?;
+    let config = virtax_storage::Config::load(&flags.config)?;
+    let sockets = virtax_storage::Sockets {
+        blocks: flags.blocks,
+        link: flags.link,
+    };
+    virtax_storage::serve(config, virtax_storage::memory::module(), &sockets, stop).await?;
+    Ok(())
+}
+
+async fn ask(flags: WantFlags) -> anyhow::Result<()> {
+    match control::ask(&flags.at, &flags.want.into()).await? {
+        Answer::Done(lines) => {
+            lines.iter().for_each(|line| println!("{line}"));
+            Ok(())
         }
-        Role::Node { config, link, vmms } => {
-            let Configuration { common, own } = Configuration::load(&config)?;
-            let node = Node::Learner(Learner::Worker(Worker {
-                name: own.name,
-                at: own.at,
-            }));
-            let cluster = Cluster::new(node, common)?;
-            let replica = cluster.replica();
-            let _held = Held {
-                cluster,
-                storage: StorageLinkClient::new(virtax_program::unix_channel(link)),
-                vmms,
+        Answer::Failed(reason) => Err(anyhow::anyhow!(reason)),
+    }
+}
+
+fn maker(
+    node: &NodeName,
+    own: &virtax_cluster::Own,
+    pools: Option<&std::path::Path>,
+    scratch: Option<PathBuf>,
+) -> anyhow::Result<Option<Arc<dyn maker::Maker>>> {
+    let Some(pools) = pools else {
+        return Ok(None);
+    };
+    let config = virtax_storage::Config::load(pools)?;
+    Ok(Some(Arc::new(maker::Images {
+        node: node.clone(),
+        pools: virtax_images::open_pools(&config.pools)?,
+        scratch: scratch.unwrap_or_else(|| own.keep.join("worker").join("scratch")),
+    })))
+}
+
+fn network(
+    flags: &NodeFlags,
+    own: &virtax_cluster::Own,
+    name_servers: &[String],
+) -> anyhow::Result<virtax_network::Network> {
+    let underlay: std::net::Ipv4Addr = own.at.as_str().parse().with_context(|| {
+        format!(
+            "the node is at {}, which is no IPv4 address",
+            own.at.as_str()
+        )
+    })?;
+    let outside = match &flags.outside {
+        Some(card) => Some(virtax_network::Outside {
+            card: card.parse()?,
+        }),
+        None => None,
+    };
+    Ok(virtax_network::Network::open(virtax_network::Settings {
+        gateway: flags.gateway,
+        this: underlay,
+        mtu: net::MTU,
+        name_servers: name_servers
+            .iter()
+            .filter_map(|server| server.parse().ok())
+            .take(4)
+            .collect(),
+        underlay,
+        pins: PathBuf::from(virtax_network::PIN_DIRECTORY),
+        outside,
+        edge: None,
+    })?)
+}
+
+fn vmm_program(given: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    match given {
+        Some(program) => Ok(program),
+        None => Ok(std::env::current_exe()?
+            .parent()
+            .context("the worker's program is in no directory")?
+            .join("virtax-vmm")),
+    }
+}
+
+async fn run(flags: NodeFlags) -> anyhow::Result<()> {
+    let stop = virtax_program::stop_on_signals()?;
+    let config = flags.config.clone().context("the node's configuration")?;
+    let Configuration { common, own } = Configuration::load(&config)?;
+    let name = NodeName::from(own.name.as_str());
+    let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
+    let name_servers = common.name_servers.clone();
+    let kek = common.kek.clone();
+    let node = Node::Learner(Learner::Worker(Worker {
+        name: own.name.clone(),
+        at: own.at.clone(),
+    }));
+    match flags.record.clone() {
+        Some(record) => {
+            let nodes = virtax_cluster::Cluster::new(node, common)?;
+            let local = Arc::new(Local::open(name, record, || {
+                State::new(virtax_storage::engine::SEGMENT, Vec::new())
+            })?);
+            let control = control::serve(local.clone(), flags.control.clone(), stop.clone());
+            let serving = serve(local, None, proof, &nodes, &own, flags, stop);
+            tokio::try_join!(control, serving)?;
+        }
+        None => {
+            let kernel = flags
+                .kernel
+                .clone()
+                .context("a worker of the cluster is given --kernel")?;
+            let real = real::Real::start(
+                node,
+                common,
+                &own.keep.join("worker"),
+                flags.stretch.clone(),
+                real::Fitted {
+                    kernel,
+                    command_line: flags.command_line.clone(),
+                    inside: flags
+                        .assets
+                        .clone()
+                        .zip(flags.library.clone())
+                        .map(|(assets, library)| real::Inside { assets, library }),
+                    kek: kek.clone(),
+                },
+            )
+            .await?;
+            let network = match flags.network {
+                true => Some(Arc::new(std::sync::Mutex::new(network(
+                    &flags,
+                    &own,
+                    &name_servers,
+                )?))),
+                false => None,
             };
-            tokio::try_join!(
-                virtax_program::serve_tcp(
-                    Server::builder().add_service(replica),
-                    SocketAddr::new(own.listen, ports::REPLICA),
-                    stop.clone(),
-                ),
-                virtax_program::serve_tcp(
-                    Server::builder().add_service(WorkersServer::new(Peers)),
-                    SocketAddr::new(own.listen, ports::WORKERS),
-                    stop,
-                ),
-            )?;
+            let nodes = real.clone();
+            serve(real, network, proof, nodes.cluster(), &own, flags, stop).await?;
         }
     }
+    Ok(())
+}
+
+async fn serve<C: cluster::Cluster>(
+    cluster: Arc<C>,
+    network: Option<Arc<std::sync::Mutex<virtax_network::Network>>>,
+    proof: virtax_cluster::proof::NodeProof,
+    nodes: &virtax_cluster::Cluster,
+    own: &virtax_cluster::Own,
+    flags: NodeFlags,
+    stop: tokio_util::sync::CancellationToken,
+) -> anyhow::Result<()> {
+    let replica = tokio::spawn(virtax_program::serve_tcp(
+        Server::builder().add_service(nodes.replica()),
+        SocketAddr::new(own.listen, ports::REPLICA),
+        stop.clone(),
+    ));
+    let made = {
+        let (node, own, pools, scratch) = (
+            cluster.node().clone(),
+            own.clone(),
+            flags.pools.clone(),
+            flags.scratch.clone(),
+        );
+        tokio::task::spawn_blocking(move || maker(&node, &own, pools.as_deref(), scratch)).await??
+    };
+    let link = link::Link::open(flags.link, cluster.clone());
+    let sockets = work::Sockets::default();
+    let paths = config::Paths {
+        vmm: vmm_program(flags.vmm)?,
+        vmms: flags.vmms,
+        blocks: flags.blocks,
+        held: flags.held,
+        taps: flags.taps,
+    };
+    let processes = Arc::new(vmm::Program {
+        program: paths.vmm.clone(),
+        blocks: paths.blocks.clone(),
+        assets: flags.vmm_assets.clone(),
+    });
+    let worker = work::Worker::new(work::Parts {
+        cluster: cluster.clone(),
+        link,
+        memory: Arc::new(memory::Module),
+        processes,
+        paths,
+        spare: usize::try_from(own.worker().spare)?,
+        sockets: sockets.clone(),
+        maker: made,
+        network,
+    })?;
+    tokio::try_join!(
+        async { replica.await?.map_err(anyhow::Error::from) },
+        async {
+            virtax_program::serve_tcp(
+                Server::builder()
+                    .add_service(WorkersServer::with_interceptor(Peers, proof.check()))
+                    .add_service(reach::reach(sockets, proof.check())),
+                SocketAddr::new(own.listen, ports::WORKERS),
+                stop.clone(),
+            )
+            .await
+            .map_err(anyhow::Error::from)
+        },
+        worker.work(stop.clone()),
+        async {
+            measure::measure(cluster.clone(), stop.clone()).await;
+            anyhow::Ok(())
+        },
+    )?;
     Ok(())
 }
