@@ -161,6 +161,7 @@ impl Real {
         let proposer = Arc::clone(self.cluster.proposer());
         let changed = self.changed.clone();
         tokio::spawn(async move {
+            let mut change = change;
             loop {
                 match proposer.propose(change.clone()).await {
                     Ok((at, outcome)) => {
@@ -168,7 +169,15 @@ impl Real {
                         repository.reached(at).await;
                         repository.forget(&change);
                         changed.send_modify(|generation| *generation += 1);
-                        return;
+                        match after_refusal(&change, outcome.as_ref()) {
+                            Some(next) => {
+                                tracing::warn!(refused = ?change, then = ?next, "the cluster refused a change");
+                                repository.register(next.clone());
+                                changed.send_modify(|generation| *generation += 1);
+                                change = next;
+                            }
+                            None => return,
+                        }
                     }
                     Err(error) => {
                         tracing::debug!(%error, "proposing again");
@@ -178,6 +187,33 @@ impl Real {
             }
         });
     }
+}
+
+fn after_refusal(
+    change: &cluster::Change,
+    outcome: Option<&virtax_cluster::apply::Outcome>,
+) -> Option<cluster::Change> {
+    use cluster::reported::Reported as R;
+    let Some(virtax_cluster::apply::Outcome::Refused(refusal)) = outcome else {
+        return None;
+    };
+    let Some(cluster::change::Change::Reported(cluster::Reported {
+        reported: Some(R::Resolved(resolved)),
+    })) = &change.change
+    else {
+        return None;
+    };
+    Some(cluster::Change {
+        change: Some(cluster::change::Change::Reported(cluster::Reported {
+            reported: Some(R::Failed(cluster::reported::Failed {
+                failed: resolved.disk.clone(),
+                why: format!(
+                    "the cluster refused the image's digest {}: {}",
+                    resolved.digest, refusal.reason
+                ),
+            })),
+        })),
+    })
 }
 
 impl Cluster for Real {
@@ -1120,6 +1156,46 @@ mod tests {
         );
         assert_eq!(before("dsk_unsized"), state::Before::Unsized);
         assert_eq!(before("dsk_half"), state::Before::Half);
+    }
+
+    #[test]
+    fn a_refused_digest_fails_its_disk_with_the_refusal_and_nothing_else_is_followed_up() {
+        use cluster::reported::Reported as R;
+        use virtax_cluster::apply::{Answer, Outcome, Refusal};
+        let reported = |reported: R| cluster::Change {
+            change: Some(cluster::change::Change::Reported(cluster::Reported {
+                reported: Some(reported),
+            })),
+        };
+        let resolved = reported(R::Resolved(cluster::reported::Resolved {
+            disk: "dsk_a".into(),
+            digest: "sha256:ab".into(),
+        }));
+        let refused = Outcome::Refused(Refusal {
+            code: tonic::Code::InvalidArgument as i32,
+            reason: "malformed: an image digest, such as sha256:<64 hex digits>".into(),
+            detail_type: String::new(),
+            detail: Vec::new(),
+        });
+        let done = Outcome::Done(Answer {
+            type_name: String::new(),
+            bytes: Vec::new(),
+        });
+
+        assert_eq!(
+            after_refusal(&resolved, Some(&refused)),
+            Some(reported(R::Failed(cluster::reported::Failed {
+                failed: "dsk_a".into(),
+                why: "the cluster refused the image's digest sha256:ab: malformed: an image digest, such as sha256:<64 hex digits>".into(),
+            })))
+        );
+        assert_eq!(after_refusal(&resolved, Some(&done)), None);
+        assert_eq!(after_refusal(&resolved, None), None);
+        let failed = reported(R::Failed(cluster::reported::Failed {
+            failed: "dsk_a".into(),
+            why: "gone".into(),
+        }));
+        assert_eq!(after_refusal(&failed, Some(&refused)), None);
     }
 
     #[tokio::test]
