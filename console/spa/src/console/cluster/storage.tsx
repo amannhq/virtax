@@ -39,14 +39,14 @@ export function Storage() {
     <div className="flex flex-col">
       <PageHeading
         title="Storage"
-        says="Where disks, points and hibernated memory are kept. The pool is shared by every worker. Each worker also has a disk of its own for what is on its way to the pool."
+        says="Where disks, points and hibernated memory are kept: a pool every worker shares, and each worker's own disk."
       />
-      <Section title="Pool" says="The shared volumes, added up. A worker is handed room in the pool as its machines write, and gives back what it does not use.">
+      <Section title="Pool" says="The shared volumes, added up. Workers take room as their machines write and give back what they do not use.">
         <div className="flex flex-col gap-l">
           {pool.state === "failed" && <Problem of={pool.failure} />}
           {short && (
             <Callout tone="warning" title="The pool is almost full">
-              Only the room kept for new disks, points and hibernated memory is left. Writes to existing disks wait until there is more. Remove disks and points you no longer need, or make the pool's volumes larger.
+              Only the room kept for new things is left; other writes wait. Remove disks or points, or grow the pool.
             </Callout>
           )}
           {whole && (
@@ -118,13 +118,13 @@ export function Storage() {
           ]}
           order={volumeOrder}
           sort={setVolumeOrder}
-          empty={{ title: "The pool has no volumes", says: "The pool's volumes are named in the workers' configuration. Until a worker has joined and said which volumes it reaches, nothing can be stored." }}
+          empty={{ title: "The pool has no volumes", says: "Volumes are named in the workers' configuration. Nothing can be stored until a worker has joined and reached them." }}
           again={pool.again}
         />
       </Section>
       <Section
         title="Workers' own disks"
-        says="What a machine writes lands on its worker's own disk first and goes to the pool from there. What is already in the pool stays on the disk as a cache, so that it is read fast, and is dropped when the room is needed. Only what is not in the pool yet would be lost with the disk."
+        says="Writes land on the worker's disk first, then go to the pool. What is already there stays as a cache."
       >
         <DataTable<OwnDisk>
           rows={nodes.state === "ready" ? { state: "ready", value: nodes.value.members.filter(hasDisk) } : nodes}
@@ -159,7 +159,7 @@ export function Storage() {
           order={diskOrder}
           sort={setDiskOrder}
           open={(worker) => go({ at: "nodes", open: worker.name })}
-          empty={{ title: "No worker has reported its disk yet", says: "A worker says how full its own disk is a few seconds after it joins. Workers that have not said so yet are not listed." }}
+          empty={{ title: "No worker has reported its disk yet", says: "A worker reports its disk a few seconds after it joins. Until then it is not listed." }}
           again={nodes.again}
         />
       </Section>
