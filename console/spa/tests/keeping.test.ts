@@ -39,6 +39,8 @@ const said: [keyof typeof about, Event][] = [
   ["certificate", { ...base, what: "changed", of: "certificate", id: "crt_1" }],
   ["store", { ...base, what: "changed", of: "store", id: "sto_1" }],
   ["store", { ...base, what: "changed", of: "store", id: "sto_1", gone: true }],
+  ["credential", { ...base, what: "changed", of: "credential", id: "rcr_1" }],
+  ["credential", { ...base, what: "changed", of: "credential", id: "rcr_1", gone: true }],
 ];
 
 describe("a list asks again when the cluster says something about its kind", () => {
@@ -56,7 +58,7 @@ describe("a list asks again when the cluster says something about its kind", () 
       "node-joined", "node-left", "node-membership", "node-health", "node-placement", "leader-elected", "changed",
     ];
     for (const what of whats) expect(said.some(([, event]) => event.what === what)).toBe(true);
-    const ofs = ["machine", "disk", "point", "network", "port", "gateway", "host", "zone", "certificate", "store", "node"];
+    const ofs = ["machine", "disk", "point", "network", "port", "gateway", "host", "zone", "certificate", "store", "credential", "node"];
     for (const of of ofs) expect(said.some(([, event]) => event.what === "changed" && event.of === of)).toBe(true);
   });
 

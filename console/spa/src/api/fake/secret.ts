@@ -17,6 +17,9 @@ export function referred(world: World, ref: SecretRef): boolean {
   for (const certificate of world.certificates) {
     if (certificate.source.kind === "secrets" && (same(certificate.source.certificate) || same(certificate.source.key))) return true;
   }
+  for (const credential of world.credentials) {
+    if (credential.secret && same(credential.secret)) return true;
+  }
   for (const service of world.hostServices) {
     if (Object.values(service.variables ?? {}).some((value) => typeof value !== "string" && same(value))) return true;
   }

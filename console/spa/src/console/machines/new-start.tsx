@@ -6,7 +6,7 @@ import { TextField } from "@/ui/text-field";
 import { api } from "../console";
 import { useKept } from "../current";
 import { about } from "../about";
-import { SecretField } from "../secret-field";
+import { CredentialField } from "../credential-field";
 import { called, shortened } from "../words";
 import { linedUpFor, useFreeDisks, type Boot, type Draft, type Origin } from "./draft";
 
@@ -46,13 +46,13 @@ export function StartFrom({ draft, set }: { draft: Draft; set: (next: Draft) => 
             {boot.by === "image" && (
               <div className="flex flex-col gap-l">
                 <TextField label="Image" holds={boot.image} set={(image) => by({ ...boot, image })} example="docker.io/library/nginx:1.27" hint="In the usual registry format, such as docker.io/library/nginx:1.27. It is downloaded once, however many disks are made from it." mono />
-                <TextField label="Registry username" holds={boot.username ?? ""} set={(username) => by({ ...boot, username })} hint="Only needed for a private image." optional mono />
-                {boot.username && (
-                  <SecretField label="Registry password" holds={typeof boot.password === "object" ? boot.password : undefined} set={(password) => by({ ...boot, password })} hint="Taken from a secret. You can also type it below instead." />
-                )}
-                {boot.username && typeof boot.password !== "object" && (
-                  <TextField label="Or type the password" holds={boot.password ?? ""} set={(password) => by({ ...boot, password })} hidden />
-                )}
+                <CredentialField
+                  image={boot.image}
+                  shown={boot.signIn ?? false}
+                  show={(signIn) => by({ ...boot, signIn })}
+                  chosen={boot.credential}
+                  choose={(credential) => by({ ...boot, credential })}
+                />
               </div>
             )}
           </div>

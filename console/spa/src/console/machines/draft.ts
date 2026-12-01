@@ -1,6 +1,6 @@
 import type { NodeName } from "@/api/types/cluster";
 import type { BlockName, Bytes, NetName } from "@/api/types/machine";
-import { bootBlock, type Described, type Device, type Disk, type DiskId, type Network, type Egress, type Environment, type NetworkId, type Point, type PointId, type Run, type SecretRef, type Start, type UsesService } from "@/api/types/model";
+import { bootBlock, type Described, type Device, type Disk, type DiskId, type Network, type Egress, type Environment, type NetworkId, type Point, type PointId, type Run, type CredentialId, type Start, type UsesService } from "@/api/types/model";
 import { fail, failed, type Failure } from "@/kit/failure";
 import { api } from "../console";
 import { useKept } from "../current";
@@ -9,7 +9,7 @@ import { about } from "../about";
 export type Origin = "oci" | "efi" | "point";
 
 export type Boot =
-  | { by: "image"; image: string; username?: string; password?: string | SecretRef }
+  | { by: "image"; image: string; signIn?: boolean; credential?: CredentialId }
   | { by: "url"; url: string }
   | { by: "disk"; disk?: DiskId }
   | { by: "copy" }
@@ -129,8 +129,7 @@ export async function make(draft: Draft, told: (steps: Step[]) => void = () => {
     mark(says.boot, "doing");
     let disk: Disk | Failure;
     if (boot.by === "image") {
-      const credentials = boot.username ? { username: boot.username, password: boot.password ?? "" } : undefined;
-      disk = await api.disk.fromImage({ image: boot.image, credentials, ...described });
+      disk = await api.disk.fromImage({ image: boot.image, ...(boot.credential ? { credentials: boot.credential } : {}), ...described });
     } else if (boot.by === "url") {
       disk = await api.disk.fromUrl({ url: boot.url, ...described });
     } else {

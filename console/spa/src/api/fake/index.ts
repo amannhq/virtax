@@ -12,6 +12,7 @@ import { machineArea } from "./machine";
 import { hostArea, zoneArea } from "./names";
 import { networkArea } from "./network";
 import { pointArea } from "./point";
+import { registryCredentialArea } from "./registry";
 import { secretArea } from "./secret";
 import { seedEmpty, seedRows } from "./seed";
 import { guestServiceArea, hostServiceArea } from "./services";
@@ -35,6 +36,7 @@ export function fakeApi(face: () => Face): Api {
     issuer: issuerArea(ctx),
     certificate: certificateArea(ctx),
     secret: secretArea(ctx),
+    registryCredential: registryCredentialArea(ctx),
     access: accessArea(ctx),
     inside: insideArea(ctx),
     fs: fsArea(ctx),

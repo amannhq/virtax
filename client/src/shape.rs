@@ -688,6 +688,23 @@ fn take_field(
     }
 }
 
+const NAMED_OR_GIVEN: &[(&str, &str, &str)] = &[(
+    "virtax.control.disk.FromImageRequest",
+    "credentials",
+    "credential",
+)];
+
+fn named_or_given(descriptor: &MessageDescriptor, given: &mut Map<String, Value>) {
+    for (message, field, named) in NAMED_OR_GIVEN {
+        if descriptor.full_name() == *message
+            && let Some(Value::String(id)) = given.get(*field).cloned()
+        {
+            given.remove(*field);
+            given.insert((*named).to_owned(), Value::String(id));
+        }
+    }
+}
+
 fn take(
     descriptor: &MessageDescriptor,
     given: &mut Map<String, Value>,
@@ -695,6 +712,7 @@ fn take(
     if matches!(form(descriptor), Form::Start) {
         return take_start(descriptor, given);
     }
+    named_or_given(descriptor, given);
     let mut message = DynamicMessage::new(descriptor.clone());
     if let Some(kind) = node_kind(descriptor)
         && let Some(said) = given.remove("kind")
@@ -1429,6 +1447,25 @@ mod tests {
         assert_eq!(
             wire::<cluster::Member>(&shaped, "virtax.cluster.Member"),
             disabled
+        );
+    }
+
+    #[test]
+    fn a_disk_from_an_image_names_saved_credentials_or_gives_a_pair() {
+        let named: api::disk::FromImageRequest = wire(
+            &json!({"image": "ghcr.io/acme/api:2", "credentials": "rcr_1"}),
+            "virtax.control.disk.FromImageRequest",
+        );
+        assert_eq!(named.credential.as_deref(), Some("rcr_1"));
+        assert_eq!(named.credentials, None);
+        let given: api::disk::FromImageRequest = wire(
+            &json!({"image": "ghcr.io/acme/api:2", "credentials": {"username": "ci", "password": "token"}}),
+            "virtax.control.disk.FromImageRequest",
+        );
+        assert_eq!(given.credential, None);
+        assert_eq!(
+            given.credentials.map(|pair| pair.username).as_deref(),
+            Some("ci")
         );
     }
 

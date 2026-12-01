@@ -34,6 +34,7 @@ export type Place = (
   | { at: "ranges"; open?: string }
   | { at: "issuers"; open?: string }
   | { at: "secrets"; open?: string | "new" }
+  | { at: "credentials"; open?: string | "new" }
   | { at: "nodes"; open?: string | "new" }
   | { at: "services"; open?: { host: string } | { guest: string } }
   | { at: "events"; machine?: string; node?: string }
@@ -43,7 +44,8 @@ export type Place = (
 
 export type At = Place["at"];
 
-const places: readonly At[] = ["machines", "disks", "networks", "points", "ports", "gateways", "hosts", "zones", "certificates", "ranges", "issuers", "secrets", "nodes", "services", "events", "keys", "approve"];
+const places: readonly At[] = ["machines", "disks", "networks", "points", "ports", "gateways", "hosts", "zones", "certificates", "ranges", "issuers", "secrets", "credentials", "nodes", "services", "events", "keys", "approve"];
+const paths: Partial<Record<At, string>> = { credentials: "registry-credentials" };
 const tabs: readonly MachineTab[] = ["overview", "devices", "inside", "points", "reach", "console", "shell", "logs", "files", "events"];
 const forms = ["stop", "capture", "move", "resize", "describe", "plug", "environment", "services", "mkdir", "write"] as const;
 
@@ -78,7 +80,8 @@ function optional(query: URLSearchParams, name: string): string | undefined {
 export function parse(path: string, search: string): Place {
   const query = new URLSearchParams(search);
   const parts = path.split("/").filter(Boolean).map(decodeURIComponent);
-  const at = (places as readonly string[]).includes(parts[0] ?? "") ? (parts[0] as At) : "machines";
+  const first = Object.entries(paths).find(([, written]) => written === parts[0])?.[0] ?? parts[0] ?? "";
+  const at = (places as readonly string[]).includes(first) ? (first as At) : "machines";
   const narrowed = narrowedFrom(query);
   const id = parts[1];
   switch (at) {
@@ -132,7 +135,7 @@ function narrowedInto(query: URLSearchParams, narrowed?: Narrowed) {
 }
 
 export function address(place: Place): string {
-  const parts: string[] = [place.at];
+  const parts: string[] = [paths[place.at] ?? place.at];
   const query = new URLSearchParams();
   const open = "open" in place ? place.open : undefined;
   if (place.at === "services" && place.open) {
