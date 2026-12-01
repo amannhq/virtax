@@ -149,11 +149,20 @@ enum Did {
 type Begun = Arc<Mutex<Vec<init::BeginRequest>>>;
 
 #[derive(Clone, Default)]
-struct FakeVmm(Arc<Mutex<Held>>, Begun, Silent, Stops, StopTakes);
+struct FakeVmm(
+    Arc<Mutex<Held>>,
+    Begun,
+    Silent,
+    Stops,
+    StopTakes,
+    PowerButtons,
+);
 
 type Stops = Arc<Mutex<Vec<f64>>>;
 
 type StopTakes = Arc<Mutex<Duration>>;
+
+type PowerButtons = Arc<Mutex<Vec<Option<f64>>>>;
 
 type Silent = Arc<std::sync::atomic::AtomicBool>;
 
@@ -239,7 +248,11 @@ impl Vmm for FakeVmm {
         }
     }
 
-    async fn stop(&self, _: Request<vmm::StopRequest>) -> Result<Response<vmm::Busy>, Status> {
+    async fn stop(
+        &self,
+        request: Request<vmm::StopRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        self.5.lock().unwrap().push(request.into_inner().grace);
         self.to(machine::Phase::Stopped)
     }
 
@@ -419,6 +432,7 @@ struct FakeProcesses {
     silent: Silent,
     stops: Stops,
     stop_takes: StopTakes,
+    power_buttons: PowerButtons,
     taps: Arc<Mutex<BTreeSet<String>>>,
 }
 
@@ -464,6 +478,7 @@ impl Processes for FakeProcesses {
             self.silent.clone(),
             self.stops.clone(),
             self.stop_takes.clone(),
+            self.power_buttons.clone(),
         );
         self.running
             .lock()
@@ -2275,6 +2290,11 @@ async fn an_oci_machine_is_shut_down_through_init_before_its_vmm_is_stopped() {
         [7.0],
         "init is asked to shut the machine down, with the grace the stop gave, before it is ended"
     );
+    assert_eq!(
+        processes.power_buttons.lock().unwrap().as_slice(),
+        [None],
+        "the vmm of an oci machine ends it without pressing its power button"
+    );
 
     want(
         &local,
@@ -2304,6 +2324,154 @@ async fn an_oci_machine_is_shut_down_through_init_before_its_vmm_is_stopped() {
     assert_eq!(
         processes.stops.lock().unwrap().len(),
         1,
+        "a stop without gently ends the machine at once"
+    );
+
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let _ = serving.await;
+}
+
+#[tokio::test]
+async fn an_efi_machine_stopped_gently_is_given_the_grace_to_power_itself_off() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let serving = {
+        let (at, stop, storage) = (
+            link_at.clone(),
+            stop.clone(),
+            FakeStorage {
+                cluster: local.clone(),
+                kept: Arc::default(),
+                here: Arc::default(),
+                lives: Arc::default(),
+            },
+        );
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        })
+    };
+    let processes = Arc::new(FakeProcesses::default());
+    want(
+        &local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: eth0("10.64.0.3"),
+            },
+            boot: Boot::Firmware {
+                firmware: "/firmware.fd".into(),
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+        },
+    )
+    .await;
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(link_at, local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let working = tokio::spawn(worker.work(stop.clone()));
+
+    want(&local, phase_of("m", Phase::Running)).await;
+    assert!(processes.stops.lock().unwrap().is_empty());
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.gently = Some(Duration::from_secs(7));
+            }
+        })
+        .unwrap();
+    want(
+        &local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    want(&local, phase_of("m", Phase::Stopped)).await;
+    assert!(
+        processes.stops.lock().unwrap().is_empty(),
+        "an efi machine has no init to ask"
+    );
+    assert_eq!(
+        processes.power_buttons.lock().unwrap().as_slice(),
+        [Some(7.0)],
+        "the vmm presses the power button and waits up to the grace the stop gave, and is not asked to stop again"
+    );
+
+    want(
+        &local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+    want(&local, phase_of("m", Phase::Running)).await;
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.gently = None;
+            }
+        })
+        .unwrap();
+    want(
+        &local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    want(&local, phase_of("m", Phase::Stopped)).await;
+    assert_eq!(
+        processes.power_buttons.lock().unwrap().as_slice(),
+        [Some(7.0), None],
         "a stop without gently ends the machine at once"
     );
 

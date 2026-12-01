@@ -110,11 +110,17 @@ struct Running {
     shutting: Option<Shutting>,
 }
 
-/// Init shutting a machine down, in a task of its own: the machine's vmm is
-/// stopped once it is done.
+/// A machine being shut down, in a task of its own: by init, after which its
+/// vmm is stopped; or by its vmm pressing its power button, which answers the
+/// phase the machine is left in.
 struct Shutting {
     grace: Duration,
-    task: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<Option<Phase>>,
+}
+
+enum Shut {
+    UnderWay,
+    Done(Option<Phase>),
 }
 
 type Given = Arc<Mutex<BTreeSet<String>>>;
@@ -698,13 +704,26 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             (Some(phase), Phase::Stopped) => {
                 if phase == Phase::Running
-                    && wanted.begin.is_some()
                     && let Some(grace) = wanted.gently
-                    && self.shutting_down(id, grace)
                 {
-                    return Ok(());
+                    let by_init = wanted.begin.is_some();
+                    match self.shutting_down(id, grace, by_init).await {
+                        Shut::UnderWay => return Ok(()),
+                        Shut::Done(Some(now)) => {
+                            if let Some(running) = self.running.get_mut(id) {
+                                running.phase = now;
+                            }
+                        }
+                        Shut::Done(None) => {}
+                    }
                 }
-                self.order(id, Steer::Stop).await?;
+                if self
+                    .running
+                    .get(id)
+                    .is_some_and(|running| running.phase != Phase::Stopped)
+                {
+                    self.order(id, Steer::Stop).await?;
+                }
                 self.give_up_machine(id, Leaving::Stays).await?;
                 self.report(id, Phase::Stopped);
             }
@@ -800,38 +819,68 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         }
     }
 
-    /// Has init shut `id` down within `grace`, in a task of its own, so that
-    /// nothing else waits for it; says whether that is still under way. The
-    /// work is woken when it is done.
-    fn shutting_down(&mut self, id: &MachineId, grace: Duration) -> bool {
+    /// Has `id` shut down within `grace` in a task of its own, so that
+    /// nothing else waits for it: by init when `by_init`, otherwise by its vmm
+    /// pressing its power button. The work is woken when it is done.
+    async fn shutting_down(&mut self, id: &MachineId, grace: Duration, by_init: bool) -> Shut {
         let Some(running) = self.running.get_mut(id) else {
-            return false;
+            return Shut::Done(None);
         };
         if let Some(shutting) = &running.shutting {
             if !shutting.task.is_finished() {
-                return true;
+                return Shut::UnderWay;
             }
-            if shutting.grace == grace {
-                running.shutting = None;
-                return false;
+            if shutting.grace == grace
+                && let Some(shutting) = running.shutting.take()
+            {
+                return Shut::Done(shutting.task.await.ok().flatten());
             }
         }
-        let (id, socket, wake) = (id.clone(), running.socket.clone(), self.wake.clone());
-        tracing::info!(%id, grace_ms = grace.as_millis(), "init is asked to shut the machine down");
-        let task = tokio::spawn(async move {
-            let started = Instant::now();
-            match crate::inside::stop(&socket, grace).await {
-                Ok(()) => {
-                    tracing::info!(%id, took_ms = started.elapsed().as_millis(), "init shut the machine down")
+        let (id, wake) = (id.clone(), self.wake.clone());
+        let task = if by_init {
+            let socket = running.socket.clone();
+            tracing::info!(%id, grace_ms = grace.as_millis(), "init is asked to shut the machine down");
+            tokio::spawn(async move {
+                let started = Instant::now();
+                match crate::inside::stop(&socket, grace).await {
+                    Ok(()) => {
+                        tracing::info!(%id, took_ms = started.elapsed().as_millis(), "init shut the machine down")
+                    }
+                    Err(error) => {
+                        tracing::warn!(%id, "the machine is ended without init having shut it down: {error:#}")
+                    }
                 }
-                Err(error) => {
-                    tracing::warn!(%id, "the machine is ended without init having shut it down: {error:#}")
-                }
-            }
-            let _ = wake.send(());
-        });
+                let _ = wake.send(());
+                None
+            })
+        } else {
+            let mut orders = running.orders.clone();
+            tracing::info!(%id, grace_ms = grace.as_millis(), "the vmm presses the machine's power button");
+            tokio::spawn(async move {
+                let started = Instant::now();
+                let stopped = orders
+                    .stop(vmm::StopRequest {
+                        grace: Some(grace.as_secs_f64()),
+                    })
+                    .await
+                    .map_err(refused("stop"))
+                    .and_then(|busy| phase(busy.into_inner().phase));
+                let now = match stopped {
+                    Ok(now) => {
+                        tracing::info!(%id, took_ms = started.elapsed().as_millis(), "the vmm stopped the machine after pressing its power button");
+                        Some(now)
+                    }
+                    Err(error) => {
+                        tracing::warn!(%id, "{error:#}");
+                        None
+                    }
+                };
+                let _ = wake.send(());
+                now
+            })
+        };
         running.shutting = Some(Shutting { grace, task });
-        true
+        Shut::UnderWay
     }
 
     fn reached(&self, id: &MachineId, wanted: &Machine) -> bool {
