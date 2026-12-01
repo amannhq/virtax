@@ -446,7 +446,7 @@ fn network(
         underlay,
         pins: PathBuf::from(virtax_network::PIN_DIRECTORY),
         outside,
-        edge: None,
+        edges: Vec::new(),
     })?)
 }
 
