@@ -81,7 +81,7 @@ for n in \$(seq 0 \$((count - 1))); do
         sleep 0.1
     done
     (
-        if [ -s $key ]; then export VIRTAX_CONSOLE_TRY_KEY="\$(cat $key)"; fi
+        if [ -s $key ] && [ ! -e sign-in.toml ]; then export VIRTAX_CONSOLE_TRY_KEY="\$(cat $key)"; fi
         VIRTAX_LOG=\${VIRTAX_LOG:-info} setsid nohup ./virtax-console --listen "\$address:7480" --control "\$address" >console-\$n.log 2>&1 </dev/null &
         echo \$! >console-\$n.pid
     )
