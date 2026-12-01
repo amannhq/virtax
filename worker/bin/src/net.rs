@@ -229,6 +229,7 @@ mod tests {
                         egress: Some(model::Egress {
                             egress: Some(model::egress::Egress::Everything(false)),
                         }),
+                        names: Vec::new(),
                     })),
                 }],
                 ..Default::default()

@@ -190,6 +190,7 @@ async fn machine(
                     network: network.id,
                     address: None,
                     egress: None,
+                    names: Vec::new(),
                 })),
             }],
             on: None,

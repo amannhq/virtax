@@ -96,6 +96,7 @@ fn egress_is_true_false_or_rules_with_ports_or_ranges() {
 
     let mut expected = device;
     expected["egress"][1]["ports"] = json!([]);
+    expected["names"] = json!([]);
     assert_eq!(ruled["shape"]["devices"][0], expected);
     assert_eq!(open["shape"]["devices"][0]["egress"], true);
     assert_eq!(closed["shape"]["devices"][0]["egress"], false);

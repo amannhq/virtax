@@ -68,12 +68,6 @@ export interface UsesService {
   readonly config?: Json;
 }
 
-export interface Idle {
-  pauseAfter?: Seconds;
-  hibernateAfter?: Seconds;
-  wakeOnConnection?: boolean;
-}
-
 export type Phase = "stopped" | "running" | "paused" | "hibernated";
 
 export interface Shape {
@@ -93,7 +87,6 @@ interface MachineCommon extends Described {
   readonly on: NodeName;
   readonly phase: Phase;
   readonly wanted: Phase;
-  readonly idle?: Idle;
 }
 
 export interface OciMachine extends MachineCommon {
@@ -116,7 +109,6 @@ export type Machine = OciMachine | EfiMachine;
 interface CreateCommon extends Described {
   devices?: readonly Device[];
   on?: NodeName;
-  idle?: Idle;
 }
 
 interface Size {
@@ -197,7 +189,6 @@ export interface Machines {
   hibernate(machine: Ref<Machine>): Promise<Machine>;
   wake(machine: Ref<Machine>): Promise<Machine>;
 
-  setIdle(machine: Ref<Machine>, idle: Idle): Promise<Machine>;
 
   capture(machine: OciMachine, options?: Described): Promise<OciPoint>;
   capture(machine: EfiMachine, options?: Described): Promise<EfiPoint>;

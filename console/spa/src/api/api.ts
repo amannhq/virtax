@@ -52,7 +52,6 @@ import type {
   DiskInUse,
   Egress,
   Environment,
-  Idle,
   InternalName,
   Kind,
   Matching,
@@ -153,7 +152,7 @@ export type Api = {
 
   machine: {
     create(
-      request: Start & Described & { devices?: Device[]; on?: NodeName; idle?: Idle },
+      request: Start & Described & { devices?: Device[]; on?: NodeName },
     ): Answer<
       | Placed
       | NameTwice
@@ -184,7 +183,6 @@ export type Api = {
     resume(request: { machine: MachineId }): Answer<Wanted | NoSuchMachine | WrongPhase | NoLeader>;
     hibernate(request: { machine: MachineId }): Answer<Wanted | NoSuchMachine | WrongPhase | NoLeader>;
     wake(request: { machine: MachineId }): Answer<Wanted | NoSuchMachine | WrongPhase | NoRoom | NoLeader>;
-    idle(request: { machine: MachineId; idle?: Idle }): Answer<Placed | NoSuchMachine | NoLeader>;
     capture(request: { machine: MachineId } & Described): Answer<Point | NoSuchMachine | WrongPhase | NoLeader>;
     move(request: { machine: MachineId; to?: NodeName }): Answer<Placed | NoSuchMachine | NoSuchNode | NotWorker | WrongPhase | NoRoom | NoLeader>;
     resize(request: { machine: MachineId; cpus?: number; memory?: Bytes }): Answer<Placed | NoSuchMachine | WrongPhase | OverMost | NoLeader>;

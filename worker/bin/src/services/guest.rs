@@ -193,6 +193,19 @@ pub fn gaining(
     }
 }
 
+/// The machine's assets with the parts of its guest services after init's.
+pub fn with_parts(
+    assets: Option<virtax_vmm::Assets>,
+    parts: &[(String, PathBuf)],
+) -> Option<virtax_vmm::Assets> {
+    assets.map(|mut assets| {
+        assets
+            .from
+            .extend(parts.iter().map(|(_, part)| part.display().to_string()));
+        assets
+    })
+}
+
 pub fn services_of(begin: Option<&[u8]>) -> Vec<String> {
     begin
         .and_then(|bytes| init::BeginRequest::decode(bytes).ok())

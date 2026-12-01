@@ -17,6 +17,7 @@ use crate::state::{
 };
 
 const AGAIN: Duration = Duration::from_secs(1);
+const DECIDING: Duration = Duration::from_secs(10);
 const BOOT: &str = "boot";
 
 #[derive(Debug, Clone)]
@@ -221,6 +222,36 @@ fn after_refusal(
 }
 
 impl Cluster for Real {
+    async fn decide(&self, change: Change) -> Result<(), String> {
+        let Reporting::Reported(reported) = reported::reporting(&change) else {
+            return Err(format!("the cluster has no change for {change:?}"));
+        };
+        let change = cluster::Change {
+            change: Some(cluster::change::Change::Reported(reported)),
+        };
+        let proposer = Arc::clone(self.cluster.proposer());
+        let started = std::time::Instant::now();
+        loop {
+            match proposer.propose(change.clone()).await {
+                Ok((at, outcome)) => {
+                    self.cluster.repository().reached(at).await;
+                    self.changed.send_modify(|generation| *generation += 1);
+                    return match outcome {
+                        Some(virtax_cluster::apply::Outcome::Refused(refusal)) => {
+                            Err(refusal.reason)
+                        }
+                        Some(virtax_cluster::apply::Outcome::Done(_)) | None => Ok(()),
+                    };
+                }
+                Err(error) if started.elapsed() < DECIDING => {
+                    tracing::debug!(%error, "proposing again");
+                    tokio::time::sleep(AGAIN).await;
+                }
+                Err(error) => return Err(format!("the cluster could not be reached: {error}")),
+            }
+        }
+    }
+
     fn node(&self) -> &NodeName {
         &self.node
     }
@@ -453,10 +484,29 @@ fn image_step(
         .images
         .iter()
         .find(|found| found.digest == making.digest)
-        .filter(|found| found.maker == making.disk)
     else {
-        return Step::Wait;
+        return Step::Fail(format!(
+            "the cluster keeps no layer for the image's digest {}",
+            making.digest
+        ));
     };
+    if found.maker != making.disk {
+        let maker_is_made = agreed
+            .making
+            .iter()
+            .any(|other| other.disk == found.maker && other.digest == making.digest);
+        return match maker_is_made {
+            true => Step::Wait,
+            false if found.maker.is_empty() => Step::Fail(format!(
+                "no disk makes the layer {} of the image's digest {}",
+                found.layer, making.digest
+            )),
+            false => Step::Fail(format!(
+                "disk {} was to make the layer {} of the image's digest {} and is no longer being made",
+                found.maker, found.layer, making.digest
+            )),
+        };
+    }
     let layer = LayerName::from(found.layer.as_str());
     Step::Make {
         before: before(state, &layer, Some(found)),
@@ -652,6 +702,7 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                 phase: phase(placed.phase),
                 wanted: phase(placed.wanted),
                 from: placed.from.as_deref().map(PointId::from),
+                moving: placed.moving.as_deref().map(NodeName::from),
                 begin: begin(placed, &secrets),
                 regions: agreed
                     .regions
@@ -867,6 +918,7 @@ mod tests {
                                 network: "net_a".into(),
                                 address: Some("10.64.0.2".into()),
                                 egress: None,
+                                names: Vec::new(),
                             })),
                         },
                     ],
@@ -1175,6 +1227,28 @@ mod tests {
         );
         assert_eq!(step("dsk_waiting"), Step::Wait);
         assert_eq!(state.images, [LayerName::from("image-a3ed-1")].into());
+    }
+
+    #[test]
+    fn a_resolved_disk_whose_image_layer_nobody_makes_fails_with_a_reason() {
+        let agreed = cluster::State {
+            volumes: vec![
+                image_volume("dsk_orphan", "image-a3ed-1"),
+                image_volume("dsk_lost", "image-b4fe-1"),
+            ],
+            images: vec![image_layer("image-a3ed-1", "dsk_removed")],
+            making: vec![
+                from_image("dsk_orphan", DIGEST),
+                from_image("dsk_lost", "sha256:b4fe"),
+            ],
+            ..Default::default()
+        };
+
+        let state = from_cluster(&agreed, &fitted());
+
+        let step = |disk: &str| state.making[&VolumeName::from(disk)].step.clone();
+        assert!(matches!(step("dsk_orphan"), Step::Fail(why) if why.contains("dsk_removed")));
+        assert!(matches!(step("dsk_lost"), Step::Fail(why) if why.contains("no layer")));
     }
 
     #[test]
