@@ -1,5 +1,6 @@
 pub mod arch;
 pub mod bus;
+pub mod comeback;
 pub mod interrupts;
 pub mod memory;
 pub mod pci;
@@ -110,6 +111,10 @@ impl Vm {
         arch::create(&vm)?;
         let guest = memory::make(backing, size)?;
         memory::register(&vm, &guest)?;
+        match beginning {
+            Beginning::Boot => comeback::booted(&guest)?,
+            Beginning::Carry(_) => comeback::carried(&guest)?,
+        }
         let routes = Arc::new(Routes::new(vm.clone())?);
 
         let interrupt = EventFd::new(EFD_NONBLOCK)?;
@@ -285,6 +290,9 @@ impl Vm {
             }
         };
         let processors = Processors::start(vcpus, buses.clone(), endings)?;
+        if let Beginning::Carry(_) = beginning {
+            arch::tell(&vm).context("cannot tell the machine it was carried on")?;
+        }
         Ok(Self {
             processors,
             root,

@@ -7,11 +7,12 @@ mod state;
 
 use std::sync::{Arc, Mutex};
 
+use kvm_bindings::kvm_msi;
 use kvm_ioctls::{Kvm, VcpuFd, VmFd};
 use tokio::sync::mpsc::UnboundedSender;
 use vm_memory::GuestMemoryMmap;
 
-pub use layout::{Stretch, ram};
+pub use layout::{COMEBACK, GENERATION, Stretch, ram};
 pub use legacy::Clock;
 pub use state::{Host, restore_chips, restore_processor, save_chips, save_processor};
 
@@ -28,6 +29,20 @@ pub const SERIAL_INTERRUPT: u32 = layout::SERIAL_IRQ;
 pub fn create(vm: &VmFd) -> anyhow::Result<()> {
     vm.set_tss_address(0xfffb_d000)?;
     vm.create_irq_chip()?;
+    Ok(())
+}
+
+const FIRST_PROCESSOR: u32 = layout::LAPIC as u32;
+const NMI: u32 = 0b100 << 8;
+
+pub fn tell(vm: &VmFd) -> anyhow::Result<()> {
+    vm.set_irq_line(layout::EVENT_IRQ, true)?;
+    vm.set_irq_line(layout::EVENT_IRQ, false)?;
+    vm.signal_msi(kvm_msi {
+        address_lo: FIRST_PROCESSOR,
+        data: NMI,
+        ..Default::default()
+    })?;
     Ok(())
 }
 
