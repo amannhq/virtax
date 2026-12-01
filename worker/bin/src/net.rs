@@ -9,8 +9,15 @@ use virtax_network::{
 
 use crate::names::NodeName;
 
-pub const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 64, 0, 1);
 pub const MTU: u16 = 1450;
+
+pub fn gateway(addresses: Block) -> Ipv4Addr {
+    Ipv4Addr::from_bits(
+        (addresses.address() & addresses.mask())
+            .to_bits()
+            .wrapping_add(1),
+    )
+}
 
 pub fn name_servers(given: &[String]) -> Vec<Ipv4Addr> {
     given
@@ -311,6 +318,14 @@ mod tests {
                 ingress: Ipv4Addr::new(10, 1, 0, 9),
             }]
         );
+    }
+
+    #[test]
+    fn the_gateway_is_the_first_address_of_the_range_after_its_own() {
+        let gateway = |range: &str| gateway(range.parse().expect("a block"));
+        assert_eq!(gateway("10.64.0.0/10"), Ipv4Addr::new(10, 64, 0, 1));
+        assert_eq!(gateway("10.70.3.9/10"), Ipv4Addr::new(10, 64, 0, 1));
+        assert_eq!(gateway("172.16.8.0/22"), Ipv4Addr::new(172, 16, 8, 1));
     }
 
     #[test]

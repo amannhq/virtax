@@ -14,6 +14,7 @@ use crate::state::Net;
 const BEGIN: &str = "/virtax.init.Init/Begin";
 const PATIENCE: Duration = Duration::from_secs(120);
 const AGAIN: Duration = Duration::from_secs(1);
+const LONGEST: Duration = Duration::from_secs(60);
 
 fn run(run: &model::Run) -> init::Run {
     init::Run {
@@ -144,22 +145,29 @@ async fn once(socket: &PathBuf, begin: &[u8]) -> anyhow::Result<init::BeginAnswe
 pub async fn tell(machine: String, socket: PathBuf, told: init::BeginRequest) {
     let begin = told.encode_to_vec();
     let started = Instant::now();
+    let mut pause = AGAIN;
+    let mut warned = false;
     loop {
         match once(&socket, &begin).await {
             Ok(answer) => {
                 tracing::info!(%machine, began = answer.began, "init began what the machine runs");
                 return;
             }
-            Err(error) if started.elapsed() < PATIENCE => {
+            Err(error) if warned || started.elapsed() < PATIENCE => {
                 tracing::debug!(%machine, "init does not answer yet: {error:#}");
-                tokio::time::sleep(AGAIN).await;
             }
             Err(error) => {
-                tracing::error!(%machine, "init never began what the machine runs: {error:#}");
-                return;
+                warned = true;
+                tracing::warn!(%machine, "init has not begun what the machine runs; trying again for as long as it runs: {error:#}");
             }
         }
+        tokio::time::sleep(pause).await;
+        pause = longer(pause);
     }
+}
+
+fn longer(pause: Duration) -> Duration {
+    (pause * 2).min(LONGEST)
 }
 
 #[cfg(test)]
@@ -223,6 +231,15 @@ mod tests {
         assert_eq!(told.env.get("PLAIN").map(String::as_str), Some("yes"));
         assert_eq!(told.env.get("HIDDEN").map(String::as_str), Some("hidden"));
         assert_eq!(told.mounts, mounts);
+    }
+
+    #[test]
+    fn begin_is_tried_again_with_a_pause_that_grows_to_a_minute() {
+        let pauses: Vec<u64> = std::iter::successors(Some(AGAIN), |pause| Some(longer(*pause)))
+            .take(9)
+            .map(|pause| pause.as_secs())
+            .collect();
+        assert_eq!(pauses, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
     }
 
     #[test]

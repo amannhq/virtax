@@ -104,8 +104,6 @@ struct NodeFlags {
     network: bool,
     #[arg(long)]
     vmm_assets: Option<PathBuf>,
-    #[arg(long, default_value_t = net::GATEWAY)]
-    gateway: std::net::Ipv4Addr,
     #[arg(long)]
     outside: Option<String>,
     #[arg(long, requires = "assets")]
@@ -442,9 +440,10 @@ fn network(
         }),
         None => None,
     };
+    let addresses: virtax_network::Block = addresses.parse()?;
     Ok(virtax_network::Network::open(virtax_network::Settings {
-        addresses: addresses.parse()?,
-        gateway: flags.gateway,
+        addresses,
+        gateway: net::gateway(addresses),
         this: underlay,
         mtu: net::MTU,
         name_servers: net::name_servers(name_servers),
@@ -574,7 +573,7 @@ async fn serve<C: cluster::Cluster>(
         maker: made,
         network,
         nets: inside::Nets {
-            gateway: flags.gateway,
+            gateway: net::gateway(nodes.common().addresses.as_str().parse()?),
             largest: net::MTU,
             name_servers: net::name_servers(&nodes.common().name_servers),
         },
