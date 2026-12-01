@@ -9,13 +9,22 @@ publish.workspace = true
 anyhow.workspace = true
 aya.workspace = true
 clap.workspace = true
+nix = { workspace = true, features = ["signal", "process", "socket"] }
 prost.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
 tracing.workspace = true
 virtax-cluster.workspace = true
+virtax-host-module.workspace = true
 virtax-images.workspace = true
+virtax-machine.workspace = true
 virtax-program.workspace = true
 virtax-storage.workspace = true
 virtax-vmm.workspace = true
@@ -26,7 +35,6 @@ tonic-prost-build.workspace = true
 
 [dev-dependencies]
 aya-obj.workspace = true
-tokio-stream.workspace = true
 tempfile.workspace = true
 virtax-program = { workspace = true, features = ["testing"] }
 

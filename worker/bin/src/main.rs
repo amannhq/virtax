@@ -1,14 +1,25 @@
+mod cluster;
+mod config;
+mod control;
+mod link;
+mod measure;
+mod memory;
+mod names;
 mod packets;
+mod reach;
+mod state;
+mod vmm;
+mod work;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
+use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
-use tonic::transport::{Channel, Server};
-use virtax_cluster::{Cluster, Configuration, Learner, Node, NodeAddress, Worker, ports};
-use virtax_storage::storage_link_client::StorageLinkClient;
-use virtax_vmm::vmm_client::VmmClient;
+use tonic::transport::Server;
+use virtax_cluster::{Configuration, Learner, Node, Worker, ports};
 
 #[expect(
     clippy::match_single_binding,
@@ -18,10 +29,18 @@ mod proto {
     tonic::include_proto!("virtax.worker");
 }
 
-use proto::workers_client::WorkersClient;
 use proto::workers_server::{self, WorkersServer};
 
+use crate::cluster::Local;
+use crate::control::{Answer, Awaited, Request};
+use crate::names::*;
+use crate::state::{Boot, Disk, Net, Phase, Shape, State};
+
 const VMMS: &str = "/run/virtax/vmm";
+const RECORD: &str = "/var/lib/virtax/worker/record.json";
+const HELD: &str = "/var/lib/virtax/worker/held.json";
+const TAPS: &str = "vx";
+const MIB: u64 = 1 << 20;
 
 #[derive(Parser)]
 #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
@@ -35,6 +54,7 @@ struct Flags {
 #[derive(Subcommand)]
 enum Started {
     Storage(StorageFlags),
+    Want(WantFlags),
 }
 
 #[derive(Args)]
@@ -45,6 +65,18 @@ struct NodeFlags {
     link: PathBuf,
     #[arg(long, default_value = VMMS)]
     vmms: PathBuf,
+    #[arg(long)]
+    vmm: Option<PathBuf>,
+    #[arg(long, default_value = virtax_storage::BLOCKS)]
+    blocks: PathBuf,
+    #[arg(long, default_value = RECORD)]
+    record: PathBuf,
+    #[arg(long, default_value = control::AT)]
+    control: PathBuf,
+    #[arg(long, default_value = HELD)]
+    held: PathBuf,
+    #[arg(long, default_value = TAPS)]
+    taps: String,
 }
 
 #[derive(Args)]
@@ -57,30 +89,159 @@ struct StorageFlags {
     link: PathBuf,
 }
 
-enum Role {
-    Node {
-        config: PathBuf,
-        link: PathBuf,
-        vmms: PathBuf,
-    },
-    Storage(StorageFlags),
+#[derive(Args)]
+struct WantFlags {
+    #[arg(long, default_value = control::AT)]
+    at: PathBuf,
+    #[command(subcommand)]
+    want: Want,
 }
 
-impl From<Flags> for Role {
-    fn from(flags: Flags) -> Self {
-        match (flags.started, flags.node) {
-            (Some(Started::Storage(storage)), _) => Self::Storage(storage),
-            (
-                None,
-                NodeFlags {
-                    config: Some(config),
-                    link,
-                    vmms,
+#[derive(Subcommand)]
+enum Want {
+    Volume {
+        volume: VolumeName,
+        #[arg(long)]
+        size_mib: u64,
+        #[arg(long)]
+        over: Vec<LayerName>,
+    },
+    Create {
+        machine: MachineId,
+        #[arg(long, value_parser = disk)]
+        disk: Vec<Disk>,
+        #[arg(long, default_value = "root")]
+        boot: BlockName,
+        #[arg(long, default_value_t = 2)]
+        cpus: u32,
+        #[arg(long, default_value_t = 512)]
+        memory_mib: u64,
+        #[arg(long, value_parser = net)]
+        net: Vec<Net>,
+        #[arg(long)]
+        kernel: PathBuf,
+        #[arg(long, default_value = "")]
+        command_line: String,
+    },
+    Start {
+        machine: MachineId,
+    },
+    Stop {
+        machine: MachineId,
+    },
+    Pause {
+        machine: MachineId,
+    },
+    Resume {
+        machine: MachineId,
+    },
+    Hibernate {
+        machine: MachineId,
+    },
+    Wake {
+        machine: MachineId,
+    },
+    Capture {
+        machine: MachineId,
+        point: PointId,
+    },
+    CarryOn {
+        point: PointId,
+        machine: MachineId,
+    },
+    Remove {
+        machine: MachineId,
+    },
+    Until {
+        #[command(subcommand)]
+        on: Until,
+        #[arg(long, global = true, default_value_t = 300)]
+        seconds: u64,
+    },
+    Show,
+}
+
+#[derive(Subcommand)]
+enum Until {
+    Phase { machine: MachineId, phase: Phase },
+    Ready { point: PointId },
+    Gone { machine: MachineId },
+}
+
+fn disk(text: &str) -> Result<Disk, String> {
+    let (name, volume) = text
+        .split_once('=')
+        .ok_or_else(|| format!("a disk is BLOCK=VOLUME, not {text:?}"))?;
+    Ok(Disk {
+        name: name.into(),
+        volume: volume.into(),
+    })
+}
+
+fn net(text: &str) -> Result<Net, String> {
+    let (name, address) = text
+        .split_once('=')
+        .ok_or_else(|| format!("a net is NAME=ADDRESS, not {text:?}"))?;
+    Ok(Net {
+        name: name.into(),
+        address: address.to_owned(),
+    })
+}
+
+impl From<Want> for Request {
+    fn from(want: Want) -> Self {
+        let wanted = |machine, phase| Request::Want { machine, phase };
+        match want {
+            Want::Volume {
+                volume,
+                size_mib,
+                over,
+            } => Request::Volume {
+                volume,
+                size: size_mib * MIB,
+                over,
+            },
+            Want::Create {
+                machine,
+                disk,
+                boot,
+                cpus,
+                memory_mib,
+                net,
+                kernel,
+                command_line,
+            } => Request::Create {
+                machine,
+                shape: Shape {
+                    cpus,
+                    memory: memory_mib * MIB,
+                    boot,
+                    nets: net,
                 },
-            ) => Self::Node { config, link, vmms },
-            (None, NodeFlags { config: None, .. }) => {
-                unreachable!("clap requires --config without a subcommand")
+                boot: Boot {
+                    kernel,
+                    command_line,
+                },
+                disks: disk,
+            },
+            Want::Start { machine } | Want::Resume { machine } | Want::Wake { machine } => {
+                wanted(machine, Phase::Running)
             }
+            Want::Stop { machine } => wanted(machine, Phase::Stopped),
+            Want::Pause { machine } => wanted(machine, Phase::Paused),
+            Want::Hibernate { machine } => wanted(machine, Phase::Hibernated),
+            Want::Capture { machine, point } => Request::Capture { machine, point },
+            Want::CarryOn { point, machine } => Request::CarryOn { point, machine },
+            Want::Remove { machine } => Request::Remove { machine },
+            Want::Until { on, seconds } => Request::Wait {
+                on: match on {
+                    Until::Phase { machine, phase } => Awaited::Phase { machine, phase },
+                    Until::Ready { point } => Awaited::Ready { point },
+                    Until::Gone { machine } => Awaited::Gone { machine },
+                },
+                seconds,
+            },
+            Want::Show => Request::Show,
         }
     }
 }
@@ -89,29 +250,17 @@ struct Peers;
 
 impl workers_server::Workers for Peers {}
 
-#[expect(dead_code, reason = "the worker's work is not built yet")]
-struct Held {
-    cluster: Cluster,
-    storage: StorageLinkClient<Channel>,
-    vmms: PathBuf,
-}
-
-#[expect(dead_code, reason = "the worker's work is not built yet")]
-impl Held {
-    fn vmm(&self, socket: &str) -> VmmClient<Channel> {
-        VmmClient::new(virtax_program::unix_channel(self.vmms.join(socket)))
-    }
-
-    fn peer(at: &NodeAddress) -> Result<WorkersClient<Channel>, virtax_program::Error> {
-        virtax_program::tcp_channel(at.as_str(), ports::WORKERS).map(WorkersClient::new)
-    }
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     virtax_program::logs();
     tracing::debug!(go = %virtax_images::go_version(), "image converter linked in");
-    match run(Flags::parse().into()).await {
+    let flags = Flags::parse();
+    let ran = match (flags.started, flags.node) {
+        (Some(Started::Storage(storage)), _) => storage_server(storage).await,
+        (Some(Started::Want(want)), _) => ask(want).await,
+        (None, node) => run(node).await,
+    };
+    match ran {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!("{error:#}");
@@ -120,43 +269,102 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(role: Role) -> anyhow::Result<()> {
+async fn storage_server(flags: StorageFlags) -> anyhow::Result<()> {
     let stop = virtax_program::stop_on_signals()?;
-    match role {
-        Role::Storage(flags) => {
-            let config = virtax_storage::Config::load(&flags.config)?;
-            let sockets = virtax_storage::Sockets {
-                blocks: flags.blocks,
-                link: flags.link,
-            };
-            virtax_storage::serve(config, virtax_storage::memory::module(), &sockets, stop).await?;
+    let config = virtax_storage::Config::load(&flags.config)?;
+    let sockets = virtax_storage::Sockets {
+        blocks: flags.blocks,
+        link: flags.link,
+    };
+    virtax_storage::serve(config, virtax_storage::memory::module(), &sockets, stop).await?;
+    Ok(())
+}
+
+async fn ask(flags: WantFlags) -> anyhow::Result<()> {
+    match control::ask(&flags.at, &flags.want.into()).await? {
+        Answer::Done(lines) => {
+            lines.iter().for_each(|line| println!("{line}"));
+            Ok(())
         }
-        Role::Node { config, link, vmms } => {
-            let Configuration { common, own } = Configuration::load(&config)?;
-            let node = Node::Learner(Learner::Worker(Worker {
-                name: own.name,
-                at: own.at,
-            }));
-            let cluster = Cluster::new(node, common)?;
-            let replica = cluster.replica();
-            let _held = Held {
-                cluster,
-                storage: StorageLinkClient::new(virtax_program::unix_channel(link)),
-                vmms,
-            };
-            tokio::try_join!(
-                virtax_program::serve_tcp(
-                    Server::builder().add_service(replica),
-                    SocketAddr::new(own.listen, ports::REPLICA),
-                    stop.clone(),
-                ),
-                virtax_program::serve_tcp(
-                    Server::builder().add_service(WorkersServer::new(Peers)),
-                    SocketAddr::new(own.listen, ports::WORKERS),
-                    stop,
-                ),
-            )?;
-        }
+        Answer::Failed(reason) => Err(anyhow::anyhow!(reason)),
     }
+}
+
+fn vmm_program(given: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    match given {
+        Some(program) => Ok(program),
+        None => Ok(std::env::current_exe()?
+            .parent()
+            .context("the worker's program is in no directory")?
+            .join("virtax-vmm")),
+    }
+}
+
+async fn run(flags: NodeFlags) -> anyhow::Result<()> {
+    let stop = virtax_program::stop_on_signals()?;
+    let config = flags.config.context("the node's configuration")?;
+    let config::Loaded {
+        node: Configuration { common, own },
+        worker,
+    } = config::Loaded::load(&config)?;
+    let name = NodeName::from(own.name.as_str());
+    let node = Node::Learner(Learner::Worker(Worker {
+        name: own.name,
+        at: own.at,
+    }));
+    let replica = virtax_cluster::Cluster::new(node, common)?.replica();
+    let local = Arc::new(Local::open(name, flags.record, || {
+        State::new(virtax_storage::engine::SEGMENT, Vec::new())
+    })?);
+    let link = link::Link::open(flags.link, local.clone());
+    let sockets = work::Sockets::default();
+    let paths = config::Paths {
+        vmm: vmm_program(flags.vmm)?,
+        vmms: flags.vmms,
+        blocks: flags.blocks,
+        held: flags.held,
+        taps: flags.taps,
+    };
+    let spawn = Arc::new(vmm::Program {
+        program: paths.vmm.clone(),
+        blocks: paths.blocks.clone(),
+    });
+    let worker = work::Worker::new(work::Parts {
+        cluster: local.clone(),
+        link,
+        memory: Arc::new(memory::Module),
+        spawn,
+        paths,
+        spare: worker.spare,
+        sockets: sockets.clone(),
+    })?;
+    tokio::try_join!(
+        async {
+            virtax_program::serve_tcp(
+                Server::builder().add_service(replica),
+                SocketAddr::new(own.listen, ports::REPLICA),
+                stop.clone(),
+            )
+            .await
+            .map_err(anyhow::Error::from)
+        },
+        async {
+            virtax_program::serve_tcp(
+                Server::builder()
+                    .add_service(WorkersServer::new(Peers))
+                    .add_service(reach::reach(sockets)),
+                SocketAddr::new(own.listen, ports::WORKERS),
+                stop.clone(),
+            )
+            .await
+            .map_err(anyhow::Error::from)
+        },
+        control::serve(local.clone(), flags.control, stop.clone()),
+        worker.work(stop.clone()),
+        async {
+            measure::measure(local.clone(), stop.clone()).await;
+            anyhow::Ok(())
+        },
+    )?;
     Ok(())
 }

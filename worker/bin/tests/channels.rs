@@ -9,8 +9,15 @@ use virtax_storage::DetachRequest;
 use virtax_storage::storage_client::StorageClient;
 use virtax_storage::storage_link_client::StorageLinkClient;
 
+#[derive(Clone, PartialEq, prost::Message)]
+struct Chunked {
+    #[prost(string, tag = "1")]
+    machine: String,
+}
+
 #[tokio::test]
-async fn the_node_starts_answers_every_operation_unimplemented_and_stops() {
+async fn the_node_starts_answers_what_it_does_not_do_yet_unimplemented_reaches_no_machine_it_lacks_and_stops()
+ {
     let directory = tempfile::tempdir().unwrap();
     let address = loopback();
     let config = directory.path().join("worker.toml");
@@ -25,6 +32,7 @@ async fn the_node_starts_answers_every_operation_unimplemented_and_stops() {
             name = "worker-0"
             at = "{address}"
             listen = "{address}"
+            spare = 0
             "#
         ),
     )
@@ -40,6 +48,12 @@ async fn the_node_starts_answers_every_operation_unimplemented_and_stops() {
             link.to_str().unwrap(),
             "--vmms",
             vmms.to_str().unwrap(),
+            "--record",
+            directory.path().join("record.json").to_str().unwrap(),
+            "--control",
+            directory.path().join("control.sock").to_str().unwrap(),
+            "--held",
+            directory.path().join("held.json").to_str().unwrap(),
         ],
     );
 
@@ -69,6 +83,26 @@ async fn the_node_starts_answers_every_operation_unimplemented_and_stops() {
         )
         .await;
     unimplemented(answer);
+
+    let peers = tcp(
+        &mut running,
+        SocketAddr::new(address.into(), ports::WORKERS),
+    )
+    .await;
+    let mut grpc = tonic::client::Grpc::new(peers);
+    grpc.ready().await.unwrap();
+    let opening = Chunked {
+        machine: "nothing".to_owned(),
+    };
+    let refused = grpc
+        .streaming::<_, Chunked, Chunked, _>(
+            tonic::Request::new(tokio_stream::iter([opening])),
+            PathAndQuery::from_static("/virtax.worker.Reach/Console"),
+            tonic_prost::ProstCodec::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::NotFound);
 
     drop((replica, grpc));
     assert!(running.stop().await.success());

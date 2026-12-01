@@ -1,0 +1,118 @@
+use anyhow::Context;
+use virtax_host_module as module;
+use virtax_machine::Bytes;
+
+use crate::names::{MemoryLayerName, RegionName};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Made {
+    pub name: RegionName,
+    pub under: Vec<MemoryLayerName>,
+    pub own: MemoryLayerName,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Done,
+    Missing,
+    InUse,
+}
+
+pub trait Memory: Send + Sync + 'static {
+    fn create(
+        &self,
+        size: u64,
+        over: &[MemoryLayerName],
+        own: &MemoryLayerName,
+    ) -> anyhow::Result<Made>;
+
+    fn map(&self, region: &RegionName, into: &str, at: u64) -> anyhow::Result<()>;
+
+    fn freeze(&self, region: &RegionName, own: &MemoryLayerName) -> anyhow::Result<Made>;
+
+    fn receive(&self, layer: &MemoryLayerName, size: u64) -> anyhow::Result<()>;
+
+    fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome>;
+
+    fn forget(&self, layer: &MemoryLayerName) -> anyhow::Result<Outcome>;
+}
+
+pub struct Module;
+
+fn control() -> anyhow::Result<module::Control> {
+    module::Control::open().context("the host module's control device does not open")
+}
+
+fn layer(name: &MemoryLayerName) -> anyhow::Result<module::MemoryLayerName> {
+    Ok(module::MemoryLayerName::try_from(name.0.as_str())?)
+}
+
+fn region_name(name: &RegionName) -> anyhow::Result<module::RegionName> {
+    Ok(module::RegionName::try_from(name.0.as_str())?)
+}
+
+impl From<module::Region> for Made {
+    fn from(region: module::Region) -> Self {
+        Self {
+            name: region.name.as_str().into(),
+            under: region
+                .chain
+                .under
+                .iter()
+                .map(|under| match under {
+                    module::Under::Provided(name) | module::Under::Shared(name) => {
+                        name.as_str().into()
+                    }
+                })
+                .collect(),
+            own: region.chain.own.as_str().into(),
+        }
+    }
+}
+
+impl Memory for Module {
+    fn create(
+        &self,
+        size: u64,
+        over: &[MemoryLayerName],
+        own: &MemoryLayerName,
+    ) -> anyhow::Result<Made> {
+        let over = over.iter().map(layer).collect::<anyhow::Result<Vec<_>>>()?;
+        let _named = layer(own)?;
+        Ok(control()?.create(Bytes(size), &over)??.into())
+    }
+
+    fn map(&self, region: &RegionName, into: &str, at: u64) -> anyhow::Result<()> {
+        let into = module::MemoryName::try_from(into)?;
+        control()?.map(&region_name(region)?, &into, Bytes(at))??;
+        Ok(())
+    }
+
+    fn freeze(&self, region: &RegionName, own: &MemoryLayerName) -> anyhow::Result<Made> {
+        let _named = layer(own)?;
+        Ok(control()?.freeze(&region_name(region)?)??.into())
+    }
+
+    fn receive(&self, name: &MemoryLayerName, size: u64) -> anyhow::Result<()> {
+        control()?
+            .receive(&layer(name)?, Bytes(size))?
+            .with_context(|| format!("memory layer {name} cannot be received"))?;
+        Ok(())
+    }
+
+    fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome> {
+        Ok(match control()?.remove(&region_name(region)?)? {
+            Ok(_) => Outcome::Done,
+            Err(module::RemoveFailure::NoSuchRegion(_)) => Outcome::Missing,
+            Err(module::RemoveFailure::RegionInUse(_)) => Outcome::InUse,
+        })
+    }
+
+    fn forget(&self, name: &MemoryLayerName) -> anyhow::Result<Outcome> {
+        Ok(match control()?.forget(&layer(name)?)? {
+            Ok(_) => Outcome::Done,
+            Err(module::ForgetFailure::NoSuchLayer(_)) => Outcome::Missing,
+            Err(module::ForgetFailure::LayerInUse(_)) => Outcome::InUse,
+        })
+    }
+}
