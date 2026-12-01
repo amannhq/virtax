@@ -41,14 +41,13 @@ fn given_to(state: &proto::State, worker: &str) -> u64 {
 
 fn room(state: &proto::State, member: &proto::Member, need: Need) -> Option<Option<u64>> {
     let name = member_name(member)?;
-    if !takes_machines(member) || (member.cpus != 0 && need.cpus > member.cpus) {
+    if !takes_machines(member) || member.cpus.is_some_and(|cpus| need.cpus > cpus) {
         return None;
     }
-    if member.memory_total == 0 {
+    let Some(total) = member.memory_total else {
         return Some(None);
-    }
-    let left = member
-        .memory_total
+    };
+    let left = total
         .checked_sub(given_to(state, name))?
         .checked_sub(need.memory)?;
     Some(Some(left))
@@ -57,12 +56,12 @@ fn room(state: &proto::State, member: &proto::Member, need: Need) -> Option<Opti
 pub fn grows(state: &proto::State, worker: &str, cpus: u32, more: u64) -> Result<(), Refusal> {
     let at = worker_at(state, worker)?;
     let member = &state.members[at];
-    let room = member.memory_total == 0
-        || member
-            .memory_total
+    let room = member.memory_total.is_none_or(|total| {
+        total
             .checked_sub(given_to(state, worker))
-            .is_some_and(|left| left >= more);
-    match room && (member.cpus == 0 || cpus <= member.cpus) {
+            .is_some_and(|left| left >= more)
+    });
+    match room && member.cpus.is_none_or(|most| cpus <= most) {
         true => Ok(()),
         false => Err(model::NoRoom {}.into()),
     }
@@ -105,7 +104,7 @@ pub fn capacity(state: &mut proto::State, change: proto::Capacity) -> Applied {
     given(&change.node, "the worker whose room is told")?;
     let at = worker_at(state, &change.node)?;
     let member = &mut state.members[at];
-    member.cpus = change.cpus;
-    member.memory_total = change.memory_total;
+    member.cpus = (change.cpus != 0).then_some(change.cpus);
+    member.memory_total = (change.memory_total != 0).then_some(change.memory_total);
     Ok(Answer::of(&*member))
 }

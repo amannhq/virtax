@@ -410,7 +410,7 @@ impl nodes_server::Nodes for Nodes {
                     Some(crate::proto::learner::Kind::Worker(worker)) if worker.name == request.from
                 )
             })
-            .map(|member| (member.cpus, member.memory_total));
+            .map(|member| (member.cpus.unwrap_or(0), member.memory_total.unwrap_or(0)));
         if leading && told != (0, 0) && recorded.is_some_and(|recorded| recorded != told) {
             let change = Change {
                 change: Some(crate::proto::change::Change::Capacity(

@@ -271,3 +271,25 @@ fn a_running_machine_grows_only_into_the_room_its_worker_has_left() {
     no_room(apply(&mut state, resize(16, 1 << 30)));
     done::<proto::Placed>(apply(&mut state, resize(8, 1 << 30)));
 }
+
+#[test]
+fn a_worker_that_has_not_said_its_size_is_picked_only_when_no_other_has_room() {
+    let mut state = proto::State::default();
+    done::<proto::Member>(apply(
+        &mut state,
+        change(Change::Join(proto::JoinNode {
+            name: String::from("unsaid"),
+            at: String::from("10.0.0.8"),
+            kind: proto::NodeKind::Worker as i32,
+        })),
+    ));
+    worker(&mut state, "said", 4, 1 << 30);
+    assert_eq!(state.members[0].cpus, None);
+    assert_eq!(state.members[0].memory_total, None);
+    disk(&mut state, "d0");
+    disk(&mut state, "d1");
+    let first: proto::Placed = done(apply(&mut state, bare_machine("m0", "d0", "")));
+    assert_eq!(first.on.as_deref(), Some("said"));
+    let second: proto::Placed = done(apply(&mut state, bare_machine("m1", "d1", "")));
+    assert_eq!(second.on.as_deref(), Some("unsaid"));
+}

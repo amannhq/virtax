@@ -272,8 +272,6 @@ async fn an_answer_that_is_one_of_several_is_that_one() {
             "at": "10.0.0.2",
             "membership": "serving",
             "health": "alive",
-            "cpus": 0,
-            "memoryTotal": 0,
         })
     );
 }

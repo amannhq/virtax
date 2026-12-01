@@ -1300,13 +1300,27 @@ mod tests {
                 "membership": "draining",
                 "placement": "excluded",
                 "health": "alive",
-                "cpus": 0,
-                "memoryTotal": 0,
             })
         );
         assert_eq!(
             wire::<cluster::Member>(&shaped, "virtax.cluster.Member"),
             member()
+        );
+    }
+
+    #[test]
+    fn a_member_says_its_size_once_its_worker_has_said_it() {
+        let sized = cluster::Member {
+            cpus: Some(16),
+            memory_total: Some(64 << 30),
+            ..member()
+        };
+        let shaped = answer(&sized, "virtax.cluster.Member");
+        assert_eq!(shaped["cpus"], json!(16));
+        assert_eq!(shaped["memoryTotal"], json!(68_719_476_736_u64));
+        assert_eq!(
+            wire::<cluster::Member>(&shaped, "virtax.cluster.Member"),
+            sized
         );
     }
 
