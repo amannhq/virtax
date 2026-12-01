@@ -115,6 +115,35 @@ message Change {
     RevokeKey revoke_key = 48;
     StartSession start_session = 49;
     SignOut sign_out = 50;
+    AllocatePort allocate_port = 60;
+    UpdatePort update_port = 61;
+    PointPort point_port = 62;
+    AllowPort allow_port = 63;
+    ReleasePort release_port = 64;
+    CreateGateway create_gateway = 65;
+    UpdateGateway update_gateway = 66;
+    PointGateway point_gateway = 67;
+    AllowGateway allow_gateway = 68;
+    AuthorizeSshKey authorize_ssh_key = 69;
+    RevokeSshKey revoke_ssh_key = 70;
+    RemoveGateway remove_gateway = 71;
+    CreateHost create_host = 72;
+    UpdateHost update_host = 73;
+    PointHost point_host = 74;
+    CertifyHost certify_host = 75;
+    AllowHost allow_host = 76;
+    ProxyHost proxy_host = 77;
+    RemoveHost remove_host = 78;
+    CreateZone create_zone = 79;
+    UpdateZone update_zone = 80;
+    SetRecord set_record = 81;
+    UnsetRecord unset_record = 82;
+    RemoveZone remove_zone = 83;
+    GivenCertificate given_certificate = 84;
+    IssueCertificate issue_certificate = 85;
+    UpdateCertificate update_certificate = 86;
+    RenewCertificate renew_certificate = 87;
+    RemoveCertificate remove_certificate = 88;
   }
 }
 

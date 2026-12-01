@@ -344,6 +344,8 @@ message KeptCertificate {
   Certificate certificate = 1;
   bytes key = 2;
   string chain = 3;
+  optional string alone = 4;
+  bool renewing = 5;
 }
 
 message Http01 {
