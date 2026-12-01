@@ -110,6 +110,7 @@ message ExecRequest {
   optional Terminal terminal = 5;
   optional double timeout = 6;
   Typed typed = 7;
+  optional bool keep = 8;
 }
 
 message Exited {

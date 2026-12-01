@@ -41,6 +41,7 @@ impl Service for Api {
             }),
             timeout: exec.timeout.map(|seconds| seconds as f64),
             typed: None,
+            keep: None,
         };
         let rest = incoming.filter_map(|piece| match piece {
             Ok(ExecRequest {
