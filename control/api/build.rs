@@ -17,6 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "virtax/control/issuer.proto",
             "virtax/control/certificate.proto",
             "virtax/control/secret.proto",
+            "virtax/control/registry.proto",
             "virtax/control/access.proto",
             "virtax/control/host_service.proto",
             "virtax/control/guest_service.proto",

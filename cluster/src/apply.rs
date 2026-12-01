@@ -377,6 +377,9 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::HoldAddresses(hold) => hold_addresses(state, hold),
         Change::Built(built) => self::built(state, built),
         Change::Capacity(change) => place::capacity(state, change),
+        Change::CreateCredential(_) | Change::UpdateCredential(_) | Change::RemoveCredential(_) => {
+            Err(malformed("a change this build does not apply yet"))
+        }
         Change::CertificateIssued(issued) => public::certificate_issued(state, issued),
         Change::CertificateFailed(failed) => public::certificate_failed(state, failed),
         Change::AcmeAccount(account) => public::acme_account(state, account),
@@ -4160,6 +4163,7 @@ mod tests {
                 credentials: None,
                 described: None,
                 live: String::from("l1"),
+                ..Default::default()
             })),
         ));
         assert!(!disk.ready);
@@ -4211,6 +4215,7 @@ mod tests {
                 credentials: None,
                 described: None,
                 live: format!("{id}-live"),
+                ..Default::default()
             })),
         ))
     }

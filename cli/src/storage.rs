@@ -495,6 +495,7 @@ impl Disk {
                 let request = disk::FromImageRequest {
                     image: command.image,
                     credentials,
+                    credential: None,
                     described: Some(described(command.describe)),
                 };
                 (control.from_image(request).await?.into_inner(), disk_item)

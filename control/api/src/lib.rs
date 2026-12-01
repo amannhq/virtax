@@ -19,6 +19,7 @@ services! {
     issuer => "virtax.control.issuer",
     certificate => "virtax.control.certificate",
     secret => "virtax.control.secret",
+    registry => "virtax.control.registry",
     access => "virtax.control.access",
     host_service => "virtax.control.host_service",
     guest_service => "virtax.control.guest_service",

@@ -233,6 +233,7 @@ message Changed {
     OF_CERTIFICATE = 8;
     OF_STORE = 9;
     OF_NODE = 10;
+    OF_CREDENTIAL = 11;
   }
   Of of = 1;
   string id = 2;

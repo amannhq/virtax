@@ -93,6 +93,31 @@ message DiskFromImage {
   reserved 6;
   reserved "image_layer";
   string live = 7;
+  string credential = 8;
+}
+
+message KeptCredential {
+  virtax.machine.RegistryCredential credential = 1;
+  bytes sealed = 2;
+}
+
+message CreateCredential {
+  virtax.machine.RegistryCredential credential = 1;
+  bytes sealed = 2;
+}
+
+message UpdateCredential {
+  string credential = 1;
+  optional string username = 2;
+  oneof password {
+    bytes sealed = 3;
+    virtax.machine.SecretRef secret = 4;
+  }
+  virtax.machine.Described described = 5;
+}
+
+message RemoveCredential {
+  string credential = 1;
 }
 
 message DiskFromUrl {

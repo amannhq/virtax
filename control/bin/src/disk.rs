@@ -46,6 +46,12 @@ impl Service for Api {
         request: Request<FromImageRequest>,
     ) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
+        if request.credentials.is_some() && request.credential.is_some() {
+            return Err(Status::invalid_argument(
+                "a disk from an image signs in with a credential or with a user name and a password, not both",
+            ));
+        }
+        let credential = request.credential.unwrap_or_default();
         let credentials = request
             .credentials
             .map(|credentials| {
@@ -71,6 +77,7 @@ impl Service for Api {
             credentials,
             described: request.described,
             live: new_id(Kind::Layer),
+            credential,
         }))
         .await
         .map(Response::new)

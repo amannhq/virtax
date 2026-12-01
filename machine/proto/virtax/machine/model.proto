@@ -332,6 +332,27 @@ message NoSuchStore {
   string store = 1;
 }
 
+message RegistryCredential {
+  string id = 1;
+  string registry = 2;
+  string username = 3;
+  optional SecretRef secret = 4;
+  string name = 5;
+  map<string, string> labels = 6;
+  repeated string tags = 7;
+  google.protobuf.Timestamp made = 8;
+}
+
+message NoSuchCredential {
+  string credential = 1;
+}
+
+message OtherRegistry {
+  string credential = 1;
+  string registry = 2;
+  string image = 3;
+}
+
 message NoSuchSecret {
   SecretRef secret = 1;
 }

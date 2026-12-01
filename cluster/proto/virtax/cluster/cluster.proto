@@ -158,6 +158,9 @@ message Change {
     SetNames set_names = 104;
     Built built = 106;
     Capacity capacity = 105;
+    CreateCredential create_credential = 108;
+    UpdateCredential update_credential = 109;
+    RemoveCredential remove_credential = 110;
     SetOwnNames set_own_names = 97;
     GivenCertificate given_certificate = 84;
     IssueCertificate issue_certificate = 85;
@@ -247,6 +250,7 @@ message State {
   map<string, string> carried = 31;
   map<string, string> point_on = 32;
   reserved 33;
+  repeated KeptCredential credentials = 34;
 }
 
 message Listener {

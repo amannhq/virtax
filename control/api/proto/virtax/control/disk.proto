@@ -33,6 +33,7 @@ message Credentials {
 message FromImageRequest {
   string image = 1;
   Credentials credentials = 2;
+  optional string credential = 4;
   virtax.machine.Described described = 3;
 }
 
