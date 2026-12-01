@@ -94,6 +94,7 @@ interface MachineCommon extends Described {
   readonly on: NodeName;
   readonly phase: Phase;
   readonly wanted: Phase;
+  /** Why the machine is not yet as it is wanted, in plain words, when that is known; gone once it is as wanted. */
   readonly waiting?: string;
   readonly moving?: NodeName;
 }
