@@ -24,7 +24,7 @@ console.log("ok    connect");
 
 if (keyFile !== undefined) {
   try {
-    const { key, secret } = await client.access.createKey({ name: "try/smoke" });
+    const { key, secret } = await client.access.createKey({ name: "try-smoke-key" });
     writeFileSync(keyFile, `${secret}\n`, { mode: 0o600, flag: "wx" });
     console.log(`ok    access.createKey: ${key.id}, its secret is in ${keyFile}`);
     target = { ...target, key: secret };

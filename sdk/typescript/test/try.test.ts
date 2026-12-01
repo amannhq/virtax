@@ -14,10 +14,10 @@ afterAll(async () => {
   await cluster.close();
 });
 
-async function run(script: string, env: Record<string, string> = {}): Promise<{ code: number; output: string }> {
+async function run(script: string, env: Record<string, string> = {}, on: Control = cluster): Promise<{ code: number; output: string }> {
   const child = Bun.spawn(["bun", script], {
     cwd: `${import.meta.dir}/..`,
-    env: { ...process.env, VIRTAX_API: `127.0.0.1:${cluster.server.port}`, VIRTAX_API_KEY: "anything", ...env },
+    env: { ...process.env, VIRTAX_API: `127.0.0.1:${on.server.port}`, VIRTAX_API_KEY: "anything", ...env },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -51,14 +51,63 @@ test("try/smoke --create-key makes a key, keeps its secret in a file of its own 
   expect(code).toBe(0);
 });
 
-test("try/examples runs every example and says how each ended", async () => {
-  const { code, output } = await run("try/examples", { VIRTAX_TRY_OPERATE: "worker-1", VIRTAX_TRY_TIMEOUT: "60" });
-  expect(code).toBe(0);
-  expect(output).toContain("ok    fresh-machine\n");
-  expect(output).toContain("ok    fork.forkAll\n");
-  expect(output).toContain("fail  efi.windows at client.machine.addMemory -> Machine.Resize: invalid over-most: more than the machine can be grown to");
-  expect(output).toContain("fail  ingress.website at client.host.create -> no call made: invalid not-in-api");
-  expect(output).toMatch(/\nfail  operate at client\.machine\.\w+ -> /);
-  expect(output).toContain("ok    template.bake\n");
-  expect(output).toMatch(/\n\d+ of \d+ ran to the end\n/);
+const kinds = ["machines", "points", "disks", "networks", "stores", "ports", "gateways", "hosts", "zones", "certificates", "keys"];
+
+function leftovers(on: Control): string[] {
+  return kinds.flatMap((kind) => [...(on.state[kind] as Map<string, { name?: string }>).values()].map((thing) => `${kind} ${thing.name ?? ""}`));
+}
+
+const making = ["Network.Create", "Disk.Create", "Disk.FromImage", "Disk.FromUrl", "Disk.Copy", "Machine.Create", "Machine.Capture", "Port.Allocate", "Gateway.Create", "Host.Create", "Zone.Create", "Certificate.Given", "Certificate.Issue", "Secret.CreateStore"];
+
+test("try/examples runs every example, says how each ended, names what it makes try- and removes it all", async () => {
+  const own = await control({ dial: false });
+  try {
+    const { code, output } = await run("try/examples", { VIRTAX_TRY_OPERATE: "worker-1", VIRTAX_TRY_TIMEOUT: "60" }, own);
+    expect(code).toBe(0);
+    expect(output).toContain("ok    fresh-machine\n");
+    expect(output).toContain("ok    fork.forkAll\n");
+    expect(output).toContain("fail  efi.windows at client.machine.addMemory -> Machine.Resize: invalid over-most: more than the machine can be grown to");
+    expect(output).toContain("fail  ingress.website at client.host.create -> no call made: invalid not-in-api");
+    expect(output).toMatch(/\nfail  operate at client\.machine\.\w+ -> /);
+    expect(output).toContain("ok    template.bake\n");
+    expect(output).toMatch(/\n\d+ of \d+ ran to the end\n/);
+    expect(output).not.toContain("left behind");
+    const names = own.server.calls.filter((call) => making.includes(call.method)).map((call) => (call.request as { described?: { name?: string } }).described?.name ?? "");
+    expect(names.length).toBeGreaterThan(20);
+    expect(names.filter((name) => !name.startsWith("try-"))).toEqual([]);
+    expect(names).toContain("try-fork-fork-fork of try-setup-fork source");
+    expect(leftovers(own)).toEqual([]);
+  } finally {
+    await own.close();
+  }
+}, 300_000);
+
+test("an interrupted try/examples removes what it made before it ends", async () => {
+  const own = await control({ dial: false });
+  try {
+    const child = Bun.spawn(["bun", "try/examples"], {
+      cwd: `${import.meta.dir}/..`,
+      env: { ...process.env, VIRTAX_API: `127.0.0.1:${own.server.port}`, VIRTAX_API_KEY: "anything", VIRTAX_TRY_TIMEOUT: "60" },
+      stdout: "pipe",
+    });
+    let output = "";
+    const decoder = new TextDecoder();
+    const reader = child.stdout.getReader();
+    let interrupted = false;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      output += decoder.decode(value);
+      if (!interrupted && output.includes("ok    fork.forkAll\n") && leftovers(own).length > 0) {
+        interrupted = true;
+        child.kill("SIGINT");
+      }
+    }
+    expect(await child.exited).toBe(130);
+    expect(output).toContain("SIGINT: removing what was made");
+    expect(output).not.toContain("left behind");
+    expect(leftovers(own)).toEqual([]);
+  } finally {
+    await own.close();
+  }
 }, 300_000);

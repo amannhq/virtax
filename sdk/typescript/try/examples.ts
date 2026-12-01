@@ -1,6 +1,6 @@
 import { GiB, VirtaxError, type Machine, type Network, type OciMachine, type OciPoint, type PublicPort, type PublicRange } from "@virtax/sdk";
-import { outward } from "../src/internal/ids.js";
-import { api, describeFailure, reach, watchCalls, type Calls } from "./reach.js";
+import { Made, onInterrupt } from "./made.js";
+import { api, describeFailure, reach, watchCalls } from "./reach.js";
 
 function say(line: string): void {
   process.stdout.write(`${line}\n`);
@@ -8,6 +8,7 @@ function say(line: string): void {
 
 const target = api();
 const calls = watchCalls();
+const made = new Made(calls);
 const seconds = Number(process.env["VIRTAX_TRY_TIMEOUT"] ?? 120);
 const image = process.env["VIRTAX_TRY_IMAGE"] ?? "docker.io/library/nginx:1.29";
 const worker = process.env["VIRTAX_TRY_OPERATE"];
@@ -71,6 +72,7 @@ function quiet<T>(run: () => Promise<T>): Promise<T> {
 }
 
 async function attempt<T>(name: string, run: () => Promise<T>, limit = seconds): Promise<T | undefined> {
+  made.example = name.startsWith("setup") ? "setup" : name;
   const before = new Set(calls.pending.keys());
   calls.answered = undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -113,8 +115,18 @@ const client = await reach(target).catch((error: unknown) => {
   process.exit(1);
 });
 const sdk = watched(client, "client");
+const cleanUp = () => (keep ? Promise.resolve(say("keep  what the examples made (VIRTAX_TRY_KEEP=1)")) : made.cleanUp(client, say));
+onInterrupt(cleanUp, say);
+process.on("unhandledRejection", (error) => {
+  say(`error ${describeFailure(error)}: removing what was made`);
+  void cleanUp().finally(() => process.exit(1));
+});
+process.on("uncaughtException", (error) => {
+  say(`error ${describeFailure(error)}: removing what was made`);
+  void cleanUp().finally(() => process.exit(1));
+});
 
-const network = await attempt("setup: a network", () => sdk.network.create({ name: "try examples", labels: { try: "examples" } }));
+const network = await attempt("setup: a network", () => sdk.network.create({ name: "network", labels: { try: "examples" } }));
 
 async function machine(name: string): Promise<OciMachine | undefined> {
   if (!network) {
@@ -206,46 +218,9 @@ let warm: OciMachine | undefined;
 if (needs("template.fromTemplate", point, network)) warm = await attempt("template.fromTemplate", () => template.fromTemplate(sdk, point!, "warm", network!));
 if (needs("template.bake", warm, network)) await attempt("template.bake", () => template.bake(sdk, warm!, network!));
 
-await cleanUp(calls);
+await cleanUp();
 
 const ran = results.filter((result) => result.ok).length;
 say(`\n${ran} of ${results.length} ran to the end`);
 await client.close();
 process.exit(0);
-
-async function cleanUp(made: Calls): Promise<void> {
-  if (keep) {
-    say("keep  what the examples made (VIRTAX_TRY_KEEP=1)");
-    return;
-  }
-  const ids = (prefix: string) => [...new Set(made.made.filter((call) => call.operation.startsWith(prefix)).map((call) => call.answer["id"] as string | undefined))].filter(Boolean) as string[];
-  const steps: [string, string[], (id: string) => Promise<unknown>][] = [
-    ["machine", ids("Machine.Create"), async (id) => {
-      await client.machine.stop(outward("machine", id), { force: true }).catch(() => undefined);
-      return client.machine.remove(outward("machine", id));
-    }],
-    ["host", ids("Host.Create"), (id) => client.host.remove(outward("host", id))],
-    ["port", ids("Port.Allocate"), (id) => client.port.release(outward("port", id))],
-    ["gateway", ids("Gateway.Create"), (id) => client.gateway.remove(outward("gateway", id))],
-    ["point", ids("Machine.Capture"), (id) => client.point.remove(outward("point", id))],
-    ["disk", ids("Disk."), (id) => client.disk.remove(outward("disk", id))],
-    ["certificate", ids("Certificate."), (id) => client.certificate.remove(outward("certificate", id))],
-    ["zone", ids("Zone.Create"), (id) => client.zone.remove(outward("zone", id))],
-    ["store", ids("Secret.CreateStore"), (id) => client.secret.removeStore(outward("store", id))],
-    ["network", ids("Network.Create"), (id) => client.network.remove(outward("network", id))],
-  ];
-  let removed = 0;
-  const left: string[] = [];
-  for (const [kind, list, remove] of steps) {
-    for (const id of list) {
-      try {
-        await remove(id);
-        removed += 1;
-      } catch (error) {
-        if (!(error instanceof VirtaxError && error.failure.class === "missing")) left.push(`${kind} ${id} (${describeFailure(error)})`);
-      }
-    }
-  }
-  say(`clean removed ${removed} things the examples made${left.length ? `; left ${left.length}:` : ""}`);
-  for (const thing of left) say(`        ${thing}`);
-}

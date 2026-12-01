@@ -560,7 +560,8 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
       return point;
     },
     "Point.Remove": ({ request }) => {
-      get("point", state.points, request["point"]);
+      const point = get("point", state.points, request["point"]);
+      for (const frozen of point["disks"]) state.disks.delete(frozen["disk"]);
       state.points.delete(request["point"]);
       return { removed: request["point"] };
     },
@@ -823,7 +824,9 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
         if (!covers(found, request["hostname"])) throw new Failed("invalid", "the certificate does not cover the host's name in DNS", { certificate: found["id"], hostname: request["hostname"] });
         certificate = found["id"];
       } else {
-        certificate = certificateFor([request["hostname"]], choice?.["issuer"] ?? "letsencrypt-http", {})["id"];
+        const issued = certificateFor([request["hostname"]], choice?.["issuer"] ?? "letsencrypt-http", {});
+        issued["alone"] = true;
+        certificate = issued["id"];
       }
       const made = {
         id: newId("hst"),
@@ -871,7 +874,8 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
       return h;
     },
     "Host.Remove": ({ request }) => {
-      get("host", state.hosts, request["host"]);
+      const host = get("host", state.hosts, request["host"]);
+      if (host["certificate"] && state.certificates.get(host["certificate"])?.["alone"]) state.certificates.delete(host["certificate"]);
       state.hosts.delete(request["host"]);
       return { removed: request["host"] };
     },
