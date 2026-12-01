@@ -22,6 +22,7 @@ mod gateway;
 mod health;
 mod host;
 mod inside;
+mod issue;
 mod issuer;
 mod limits;
 mod machine;
@@ -107,6 +108,7 @@ async fn run(config: PathBuf) -> anyhow::Result<()> {
     let gate = gate::Gate::new(api.clone());
     let stop = virtax_program::stop_on_signals()?;
     tokio::spawn(health::check(api.clone(), stop.clone()));
+    tokio::spawn(issue::obtain(api.clone(), stop.clone()));
     tokio::try_join!(
         virtax_program::serve_tcp(
             Server::builder()

@@ -12,6 +12,7 @@ clap.workspace = true
 libc.workspace = true
 prost.workspace = true
 prost-types.workspace = true
+rcgen = { workspace = true, features = ["x509-parser"] }
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true

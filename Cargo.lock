@@ -4929,6 +4929,7 @@ dependencies = [
  "prost",
  "prost-types",
  "protox",
+ "rcgen",
  "reqwest",
  "rustls",
  "serde",

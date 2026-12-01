@@ -6,12 +6,14 @@ use std::time::Duration;
 
 use tonic::Code;
 use tonic::transport::Channel;
+use virtax_cluster::proto::certificate::State as CertificateState;
 use virtax_cluster::proto::nodes_client::NodesClient;
 use virtax_cluster::proto::{
     Change, HostTarget, KeyTwice, Learner, Mode, NotAKey, PortTaken, ProposeRequest, Protocol,
     ReadyDisk, RecordKind, Reported, Target, Worker, change, learner, reported,
 };
 use virtax_cluster::{configuration::NodeKey, ports, proof::NodeProof};
+use virtax_control_api::certificate::certificate_client::CertificateClient;
 use virtax_control_api::cluster::cluster_client::ClusterClient;
 use virtax_control_api::disk::disk_client::DiskClient;
 use virtax_control_api::gateway::gateway_client::GatewayClient;
@@ -24,7 +26,8 @@ use virtax_control_api::port::port_client::PortClient;
 use virtax_control_api::range::range_client::RangeClient;
 use virtax_control_api::zone::zone_client::ZoneClient;
 use virtax_control_api::{
-    PORT, cluster, disk, gateway, guest_service, host, issuer, machine, network, port, range, zone,
+    PORT, certificate, cluster, disk, gateway, guest_service, host, issuer, machine, network, port,
+    range, zone,
 };
 use virtax_machine::proto::{
     AddressBlocks, Described, Device, FromOci, Inside, NetDevice, PortOrRange, Run, Size, Start,
@@ -55,8 +58,8 @@ fn configure(directory: &Path, address: Ipv4Addr) -> PathBuf {
             [[common.issuers]]
             kind = "ca"
             name = "own"
-            certificate = "pem"
-            key = "pem"
+            certificate = """{certificate}"""
+            key = """{key}"""
 
             [[common.guest_services]]
             name = "agent"
@@ -70,6 +73,8 @@ fn configure(directory: &Path, address: Ipv4Addr) -> PathBuf {
             listen = "{address}"
             keep = "{keep}"
             "#,
+            certificate = include_str!("fixtures/certificate.pem"),
+            key = include_str!("fixtures/key.pem"),
             keep = directory.join("keep").display()
         ),
     )
@@ -404,6 +409,15 @@ async fn ports_gateways_zones_and_hosts_are_kept_by_the_cluster_and_refused_as_t
         assert_eq!(made.mode, Mode::Http as i32);
         assert!(made.certificate.is_some());
         assert!(!made.ready);
+        let issued = CertificateClient::with_interceptor(api.clone(), proof.clone())
+            .ready(certificate::ReadyRequest {
+                certificate: made.certificate.clone().unwrap(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(issued.state(), CertificateState::Issued);
+        assert_eq!(issued.hostnames, vec!["app.example.com".to_owned()]);
         let taken = hosts.create(creating()).await.unwrap_err();
         assert_eq!(taken.code(), Code::FailedPrecondition);
         let passing = hosts

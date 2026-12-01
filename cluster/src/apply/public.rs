@@ -687,7 +687,10 @@ fn certificates(state: &proto::State) -> impl Iterator<Item = &proto::Certificat
         .filter_map(|kept| kept.certificate.as_ref())
 }
 
-pub(super) fn certificate_issued(state: &mut proto::State, issued: proto::CertificateIssued) -> Applied {
+pub(super) fn certificate_issued(
+    state: &mut proto::State,
+    issued: proto::CertificateIssued,
+) -> Applied {
     let at = certificate_at(state, &issued.certificate)?;
     if issued.chain.is_empty() || issued.key.is_empty() {
         return Err(malformed("the issued chain and its sealed key"));
@@ -703,7 +706,10 @@ pub(super) fn certificate_issued(state: &mut proto::State, issued: proto::Certif
     Ok(Answer::of(&*certificate))
 }
 
-pub(super) fn certificate_failed(state: &mut proto::State, failed: proto::CertificateFailed) -> Applied {
+pub(super) fn certificate_failed(
+    state: &mut proto::State,
+    failed: proto::CertificateFailed,
+) -> Applied {
     let at = certificate_at(state, &failed.certificate)?;
     let kept = &mut state.certificates[at];
     kept.renewing = false;
