@@ -118,6 +118,18 @@ pub fn holds(machine: &MachineId, source: Source) -> bool {
         .is_some_and(|reasons| reasons.contains_key(&source))
 }
 
+/// What `source` says holds `machine` back.
+#[cfg(test)]
+pub fn reason(machine: &MachineId, source: Source) -> Option<String> {
+    waiting()
+        .reasons
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .0
+        .get(machine)
+        .and_then(|reasons| reasons.get(&source).cloned())
+}
+
 /// Drops what this worker said for `machine`, which is no longer here; nothing
 /// is reported.
 pub fn forget(machine: &MachineId) {

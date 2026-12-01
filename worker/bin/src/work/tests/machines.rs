@@ -1,0 +1,376 @@
+use super::*;
+
+fn hibernation_of(local: &Local, machine: &str) -> PointId {
+    local
+        .state()
+        .points
+        .iter()
+        .find(|(_, point)| {
+            point.of == MachineId::from(machine) && point.kept == Kept::ForTheMachineAlone
+        })
+        .map(|(point, _)| point.clone())
+        .expect("the machine has a point of its own")
+}
+
+fn vmm_phase(processes: &FakeProcesses, machine: &str) -> Option<i32> {
+    processes
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .find_map(|(_, vmm)| match &vmm.0.lock().unwrap().holding {
+            Some((held, phase)) if held.id == machine => Some(*phase),
+            _ => None,
+        })
+}
+
+fn run_on(processes: &FakeProcesses, machine: &str) {
+    for (_, vmm) in processes.running.lock().unwrap().values() {
+        if let Some((held, phase)) = &mut vmm.0.lock().unwrap().holding
+            && held.id == machine
+        {
+            *phase = machine::Phase::Running.into();
+        }
+    }
+}
+
+async fn reason_once(id: &MachineId, has: impl Fn(&str) -> bool) -> String {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(why) = crate::waiting::reason(id, crate::waiting::Source::Worker)
+                && has(&why)
+            {
+                return why;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine says why it is not hibernated")
+}
+
+/// The cluster's state carries no point's state bytes, as control's does not:
+/// what a worker that carries a hibernation on finds is a point taken without
+/// them, after a restart or any second try.
+fn without_bytes(local: &Local, point: &PointId) {
+    local
+        .change(|state| {
+            if let Some(taken) = state
+                .points
+                .get_mut(point)
+                .and_then(|found| found.taken.as_mut())
+            {
+                taken.state = Saved(Vec::new());
+            }
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_hibernation_carried_on_keeps_the_state_taken_again_from_the_vmm_never_an_empty_one() {
+    let bench = Bench::new().await;
+    bench.create("m-again", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-again", Phase::Running)).await;
+    bench.here.lock().unwrap().keeping_fails = true;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-again".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    let id = MachineId::from("m-again");
+    reason_once(&id, |_| true).await;
+    let point = hibernation_of(&bench.local, "m-again");
+    without_bytes(&bench.local, &point);
+    bench.here.lock().unwrap().keeping_fails = false;
+    want(&bench.local, phase_of("m-again", Phase::Hibernated)).await;
+    assert_eq!(
+        bench.kept.lock().unwrap().get(&point.0),
+        Some(&vec![7, 7, 7]),
+        "the state kept is the one the vmm gave again"
+    );
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn a_hibernation_whose_state_cannot_be_taken_again_is_called_off_and_the_machine_runs() {
+    let bench = Bench::new().await;
+    bench.create("m-off", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-off", Phase::Running)).await;
+    bench.here.lock().unwrap().keeping_fails = true;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-off".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    let id = MachineId::from("m-off");
+    reason_once(&id, |_| true).await;
+    let point = hibernation_of(&bench.local, "m-off");
+    without_bytes(&bench.local, &point);
+    run_on(&bench.processes, "m-off");
+    let why = reason_once(&id, |why| why.contains("called off")).await;
+    assert_eq!(
+        why,
+        "its hibernation was called off: its state could not be saved: it has run on since its state was taken"
+    );
+    bench.here.lock().unwrap().keeping_fails = false;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(bench.phase("m-off"), Phase::Running);
+    assert_eq!(
+        vmm_phase(&bench.processes, "m-off"),
+        Some(machine::Phase::Running.into()),
+        "the machine runs and is not paused again for the wish that stands"
+    );
+    assert_eq!(bench.regions(), 1, "its memory is still held");
+    assert!(
+        !bench.kept.lock().unwrap().contains_key(&point.0),
+        "no state was kept for the hibernation"
+    );
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-off".into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while crate::waiting::holds(&id, crate::waiting::Source::Worker) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the reason is gone once the machine is as wanted");
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn a_machine_is_not_given_up_before_its_kept_state_reads_back_as_the_bytes_saved() {
+    let bench = Bench::new().await;
+    bench.create("m-back", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-back", Phase::Running)).await;
+    bench.here.lock().unwrap().keeping_nothing = true;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-back".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    let id = MachineId::from("m-back");
+    let why = reason_once(&id, |why| why.contains("called off")).await;
+    let point = hibernation_of(&bench.local, "m-back");
+    assert_eq!(
+        why,
+        format!(
+            "its hibernation was called off: its state could not be saved: what the pool keeps for its point {point} is 0 bytes, not the 3 bytes saved"
+        )
+    );
+    assert_eq!(bench.phase("m-back"), Phase::Running);
+    assert_eq!(
+        vmm_phase(&bench.processes, "m-back"),
+        Some(machine::Phase::Running.into()),
+        "the machine is resumed"
+    );
+    assert_eq!(bench.regions(), 1, "its memory is not given up");
+    bench.end().await;
+}
+
+/// A cluster that agrees on this worker's reports only some time after they
+/// are made, as a real one does: until then they are in its view of the
+/// state but not in what it has agreed.
+struct Slowly {
+    local: Arc<Local>,
+    pending: Arc<Mutex<VecDeque<Change>>>,
+    changed: tokio::sync::watch::Sender<u64>,
+    sending: mpsc::UnboundedSender<Change>,
+}
+
+impl Slowly {
+    fn new(local: Arc<Local>, delay: Duration) -> Arc<Self> {
+        let (sending, mut receiving) = mpsc::unbounded_channel::<Change>();
+        let changed = tokio::sync::watch::Sender::new(0);
+        let pending: Arc<Mutex<VecDeque<Change>>> = Arc::default();
+        {
+            let (local, pending, changed) = (local.clone(), pending.clone(), changed.clone());
+            tokio::spawn(async move {
+                while let Some(change) = receiving.recv().await {
+                    tokio::time::sleep(delay).await;
+                    local.register(change);
+                    pending.lock().unwrap().pop_front();
+                    changed.send_modify(|generation| *generation += 1);
+                }
+            });
+        }
+        {
+            let (mut watching, changed) = (local.changes(), changed.clone());
+            tokio::spawn(async move {
+                while watching.changed().await.is_ok() {
+                    changed.send_modify(|generation| *generation += 1);
+                }
+            });
+        }
+        Arc::new(Self {
+            local,
+            pending,
+            changed,
+            sending,
+        })
+    }
+}
+
+impl Cluster for Slowly {
+    fn node(&self) -> &NodeName {
+        self.local.node()
+    }
+
+    fn state(&self) -> State {
+        let mut state = self.local.state();
+        for change in self.pending.lock().unwrap().iter() {
+            let _ = state.apply(change);
+        }
+        state
+    }
+
+    fn agreed(&self) -> State {
+        self.local.state()
+    }
+
+    fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    fn position(&self) -> u64 {
+        *self.changed.borrow()
+    }
+
+    fn register(&self, change: Change) {
+        self.pending.lock().unwrap().push_back(change.clone());
+        self.changed.send_modify(|generation| *generation += 1);
+        let _ = self.sending.send(change);
+    }
+
+    async fn decide(&self, change: Change) -> Result<(), String> {
+        self.local.decide(change).await
+    }
+
+    async fn grant(
+        &self,
+        layer: &crate::state::AnyLayer,
+    ) -> Result<crate::state::Placed, crate::state::Refused> {
+        self.local.grant(layer).await
+    }
+
+    async fn usage(&self, usage: virtax_cluster::Usage) {
+        self.local.usage(usage).await;
+    }
+}
+
+#[tokio::test]
+async fn a_points_state_is_ordered_kept_only_once_the_cluster_has_agreed_on_the_point() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let slowly = Slowly::new(local.clone(), Duration::from_millis(300));
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let here: Arc<Mutex<Here>> = Arc::default();
+    let kept: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
+    let storage = FakeStorage {
+        cluster: local.clone(),
+        kept: kept.clone(),
+        here: here.clone(),
+        lives: Arc::default(),
+    };
+    let (at, serving_stop) = (link_at.clone(), stop.clone());
+    tokio::spawn(async move {
+        virtax_program::serve_unix(
+            tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+            &at,
+            serving_stop,
+        )
+        .await
+    });
+    let worker = Worker::new(Parts {
+        cluster: slowly.clone(),
+        link: Link::open(link_at, slowly.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: Arc::new(FakeProcesses::default()),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let working = tokio::spawn(worker.work(stop.clone()));
+    want(
+        &local,
+        Want::Volume {
+            volume: "m-agreed.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m-agreed".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: eth0("10.64.0.3"),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m-agreed.root".into(),
+            }],
+        },
+    )
+    .await;
+    want(&local, phase_of("m-agreed", Phase::Running)).await;
+    want(
+        &local,
+        Want::Want {
+            machine: "m-agreed".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    want(&local, phase_of("m-agreed", Phase::Hibernated)).await;
+    assert_eq!(
+        here.lock().unwrap().refused_keeps,
+        0,
+        "no Keep reached the storage server before the cluster agreed on its point"
+    );
+    let point = hibernation_of(&local, "m-agreed");
+    assert_eq!(kept.lock().unwrap().get(&point.0), Some(&vec![7, 7, 7]));
+    stop.cancel();
+    working.await.unwrap().unwrap();
+}

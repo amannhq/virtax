@@ -1,0 +1,208 @@
+#!/bin/bash
+# Hibernation, capture and move against a live cluster, through the control
+# API with vx, on machines of its own. Every machine holds a marker in memory
+# (/dev/shm) that must be the same after each wake, carry-on and move.
+# Everything it made is removed at the end. The last line says PASS or FAIL.
+#
+#   worker/try/hibernation [CONTROL_HOST]
+#
+# VIRTAX_API and VIRTAX_API_KEY reach the control API when set; otherwise the
+# key is read from CONTROL_HOST:/var/tmp/virtax-run-key and the API is reached
+# through an ssh tunnel to CONTROL_HOST (ctl-0 unless given). VX names the vx
+# binary; otherwise target/release/vx is built.
+set -uo pipefail
+export PATH="$HOME/.cargo/bin:$PATH"
+
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../.." && pwd)
+control_host=${1:-ctl-0}
+image=${VIRTAX_TRY_IMAGE:-docker.io/library/alpine:3.21}
+patience=${VIRTAX_TRY_PATIENCE:-180}
+tag=try-hib-$(date +%s)-$$
+began=$(date +%s.%N)
+failures=()
+machines=()
+disks=()
+points=()
+network=""
+tunnel=""
+
+since() { awk -v from="$1" -v to="$(date +%s.%N)" 'BEGIN { printf "%.2f", to - from }'; }
+say() { echo "$(date -u +%T) $*"; }
+fail() { failures+=("$*"); say "FAILED: $*"; }
+
+if [ -z "${VX:-}" ]; then
+    (cd "$repository" && cargo build -q --release --package virtax-cli) || { echo "virtax-try hibernation: FAIL (vx does not build)"; exit 1; }
+    VX=$repository/target/release/vx
+fi
+if [ -z "${VIRTAX_API_KEY:-}" ]; then
+    VIRTAX_API_KEY=$(ssh "$control_host" 'cat /var/tmp/virtax-run-key') || { echo "virtax-try hibernation: FAIL (no API key from $control_host)"; exit 1; }
+fi
+if [ -z "${VIRTAX_API:-}" ]; then
+    at=$(ssh "$control_host" "grep -o 'at *= *\"[^\"]*\"' /var/tmp/virtax-control/$control_host.toml" | head -1 | cut -d'"' -f2)
+    local_at=127.74.$((($$ / 250) % 250)).$(($$ % 250 + 1))
+    ssh -N -o ExitOnForwardFailure=yes -L "$local_at:7400:${at:-127.0.0.1}:7400" "$control_host" &
+    tunnel=$!
+    for _ in $(seq 50); do (exec 3<>"/dev/tcp/$local_at/7400") 2>/dev/null && break; sleep 0.2; done
+    VIRTAX_API=$local_at
+fi
+export VIRTAX_API VIRTAX_API_KEY
+
+vx() { "$VX" "$@"; }
+json() { "$VX" --json "$@"; }
+phase() { json machine get "$1" 2>/dev/null | jq -r '.phase // "gone"'; }
+on() { json machine get "$1" | jq -r .on; }
+
+until_phase() {
+    local machine=$1 wanted=$2 now="" deadline=$((SECONDS + patience))
+    while [ $SECONDS -lt $deadline ]; do
+        now=$(phase "$machine")
+        [ "$now" = "$wanted" ] && return 0
+        sleep 0.2
+    done
+    fail "$machine is $now, not $wanted, after $patience s"
+    return 1
+}
+
+marker() { vx machine exec "$1" -- cat /dev/shm/marker 2>&1; }
+
+expect_marker() {
+    local machine=$1 wanted=$2 what=$3 got
+    got=$(marker "$machine")
+    if [ "$got" = "$wanted" ]; then
+        say "$what: $machine on $(on "$machine") holds its marker"
+    else
+        fail "$what: $machine holds '$got', not '$wanted'"
+    fi
+}
+
+cleanup() {
+    local started
+    started=$(date +%s.%N)
+    for machine in "${machines[@]}"; do
+        vx machine stop "$machine" --force >/dev/null 2>&1
+    done
+    for machine in "${machines[@]}"; do
+        for _ in $(seq 150); do
+            case "$(phase "$machine")" in stopped | gone) break ;; esac
+            sleep 0.2
+        done
+        vx machine remove "$machine" >/dev/null 2>&1
+    done
+    for point in "${points[@]}"; do vx point remove "$point" >/dev/null 2>&1; done
+    for disk in "${disks[@]}"; do vx disk remove "$disk" >/dev/null 2>&1; done
+    [ -n "$network" ] && vx network remove "$network" >/dev/null 2>&1
+    local left=()
+    for machine in "${machines[@]}"; do [ "$(phase "$machine")" = gone ] || left+=("$machine"); done
+    for disk in "${disks[@]}"; do json disk get "$disk" >/dev/null 2>&1 && left+=("$disk"); done
+    for point in "${points[@]}"; do json point get "$point" >/dev/null 2>&1 && left+=("$point"); done
+    [ ${#left[@]} -eq 0 ] || fail "left behind: ${left[*]}"
+    say "cleaned up in $(since "$started") s"
+    [ -n "$tunnel" ] && kill "$tunnel" 2>/dev/null
+    if [ ${#failures[@]} -eq 0 ]; then
+        echo "virtax-try hibernation: PASS in $(since "$began") s"
+    else
+        echo "virtax-try hibernation: FAIL in $(since "$began") s: ${failures[0]}$([ ${#failures[@]} -gt 1 ] && echo " (and $((${#failures[@]} - 1)) more)")"
+        exit 1
+    fi
+}
+trap cleanup EXIT
+trap 'fail "interrupted"; exit 1' INT TERM
+
+declare -A token
+
+made=()
+
+make_machines() {
+    local count=$1 prefix=$2 k disk machine
+    made=()
+    for k in $(seq "$count"); do
+        disk=$(json disk from-image "$image" --name "$tag-$prefix-$k" | jq -r .id) || { fail "no disk for $prefix-$k"; return 1; }
+        disks+=("$disk")
+        vx disk wait "$disk" >/dev/null || { fail "disk $disk for $prefix-$k is not ready"; return 1; }
+        machine=$(json machine create "$disk" --name "$tag-$prefix-$k" --net "eth0=$network" -- sleep infinity | jq -r .id) || { fail "$prefix-$k is not created"; return 1; }
+        machines+=("$machine")
+        made+=("$machine")
+    done
+    for machine in "${made[@]}"; do
+        until_phase "$machine" running || return 1
+        token[$machine]="$prefix-$RANDOM$RANDOM"
+        vx machine exec "$machine" -- sh -c "echo ${token[$machine]} > /dev/shm/marker" || { fail "no marker written into $machine"; return 1; }
+    done
+}
+
+hibernate_wake() {
+    local what=$1
+    shift
+    local started
+    for machine in "$@"; do until_phase "$machine" hibernated; done
+    for machine in "$@"; do
+        started=$(date +%s.%N)
+        vx machine wake "$machine" >/dev/null || { fail "$what: $machine does not wake"; continue; }
+        until_phase "$machine" running && say "$what: $machine woke in $(since "$started") s"
+        expect_marker "$machine" "${token[$machine]}" "$what"
+    done
+}
+
+network=$(json network create --name "$tag" | jq -r .id) || { fail "no network"; exit 1; }
+say "network $network; image $image"
+
+make_machines 1 one && one=${made[0]} && {
+    say "one machine: $one on $(on "$one")"
+    started=$(date +%s.%N)
+    vx machine hibernate "$one" >/dev/null && until_phase "$one" hibernated && say "one: hibernated in $(since "$started") s"
+    hibernate_wake one "$one"
+}
+
+make_machines 3 three && three=("${made[@]}") && {
+    say "three at once: ${three[*]}"
+    for machine in "${three[@]}"; do vx machine hibernate "$machine" >/dev/null & done
+    wait
+    hibernate_wake "three at once" "${three[@]}"
+}
+
+make_machines 6 six && six=("${made[@]}") && {
+    say "six in a row: ${six[*]}"
+    for machine in "${six[@]}"; do
+        started=$(date +%s.%N)
+        vx machine hibernate "$machine" >/dev/null && until_phase "$machine" hibernated && say "six: $machine on $(on "$machine") hibernated in $(since "$started") s"
+    done
+    hibernate_wake "six in a row" "${six[@]}"
+}
+
+source=""
+make_machines 1 capture && source=${made[0]} && {
+    point=$(json machine capture "$source" --name "$tag-point" | jq -r .id) || fail "capture of $source"
+    points+=("$point")
+    vx point wait "$point" >/dev/null || fail "point $point is not ready"
+    boot=$(json point get "$point" | jq -r '.. | strings | select(startswith("dsk_"))' | head -1)
+    copy=$(json disk copy "$boot" --name "$tag-from-point" | jq -r .id) && disks+=("$copy")
+    vx disk wait "$copy" >/dev/null || fail "the copy of the point's boot disk is not ready"
+    started=$(date +%s.%N)
+    carried=$(json machine create "$copy" --point "$point" --name "$tag-from-point" --net "eth0=$network" | jq -r .id) || fail "no machine from $point"
+    machines+=("$carried")
+    until_phase "$carried" running && say "from the point: $carried running in $(since "$started") s"
+    token[$carried]=${token[$source]}
+    expect_marker "$carried" "${token[$source]}" "from the point"
+    expect_marker "$source" "${token[$source]}" "captured"
+}
+
+workers=$(json node list | jq '[.members[] | select(.kind == "worker" and .health == "alive" and .membership == "serving")] | length')
+if [ "${workers:-0}" -ge 2 ] && [ -n "${source:-}" ]; then
+    from=$(on "$source")
+    started=$(date +%s.%N)
+    if vx machine move "$source" >/dev/null; then
+        deadline=$((SECONDS + patience))
+        while [ $SECONDS -lt $deadline ] && { [ "$(on "$source")" = "$from" ] || [ "$(phase "$source")" != running ]; }; do sleep 0.2; done
+        if [ "$(on "$source")" = "$from" ]; then
+            fail "move: $source is still on $from after $patience s"
+        else
+            say "move: $source went from $from to $(on "$source") in $(since "$started") s"
+            expect_marker "$source" "${token[$source]}" "moved"
+        fi
+    else
+        fail "move: $source is refused"
+    fi
+else
+    say "move: skipped, the cluster has fewer than two workers"
+fi
