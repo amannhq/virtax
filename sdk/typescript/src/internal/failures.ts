@@ -1,7 +1,6 @@
 import type { Failure, FailureClass } from "../errors.js";
-import { outward, type IdKind } from "./ids.js";
 
-const renamed: Record<string, string> = {
+export const renamed: Record<string, string> = {
   DiskHeld: "disk-held-by-point",
   Mismatch: "devices-do-not-line-up",
   NotDrained: "node-not-drained",
@@ -10,7 +9,7 @@ const renamed: Record<string, string> = {
   Unneeded: "unneeded-certificate",
 };
 
-const byReason: Record<string, string> = {
+export const byReason: Record<string, string> = {
   "another net in the cluster has the address": "address-taken",
   "this is not a path: it is empty or has a zero byte in it": "bad-path",
   "a machine cannot lose the block it starts from": "boot-block-stays",
@@ -183,45 +182,19 @@ const known = new Set([
   "no-provider",
 ]);
 
-const idFields: Record<string, IdKind> = {
-  network: "network",
-  disk: "disk",
-  machine: "machine",
-  point: "point",
-  host: "host",
-  zone: "zone",
-  certificate: "certificate",
-  store: "store",
-  gateway: "gateway",
-};
-
 export function kebab(name: string): string {
   return name.replace(/([a-z0-9])([A-Z])/g, "$1-$2").replace(/([A-Z])([A-Z][a-z])/g, "$1-$2").toLowerCase();
 }
 
-export function enumWord(value: unknown): string {
-  if (typeof value !== "string") return String(value);
-  const words = value.toLowerCase().split("_");
-  return words.slice(1).join("-") || words.join("-");
-}
-
-function fieldsOf(raw: Record<string, unknown>, code: string): Record<string, unknown> {
+function fieldsOf(raw: Record<string, unknown>): Record<string, unknown> {
   const fields: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(raw)) {
     if (name === "secret" && typeof value === "object" && value !== null) {
       const ref = value as { store?: string; name?: string };
-      if (ref.store) fields["store"] = outward("store", ref.store);
+      if (ref.store) fields["store"] = ref.store;
       if (ref.name !== undefined) fields["name"] = ref.name;
-    } else if (name === "phase") {
-      fields[name] = enumWord(value);
-    } else if (name === "key" && typeof value === "string") {
-      fields[name] = outward(code === "no-such-key" ? "key" : "sshKey", value);
-    } else if (name === "path" && (value instanceof Uint8Array || Array.isArray(value))) {
-      fields[name] = new TextDecoder().decode(Uint8Array.from(value as ArrayLike<number>));
-    } else if (name === "port" && typeof value === "string") {
-      fields[name] = outward("port", value);
-    } else if (idFields[name] && typeof value === "string" && value !== "") {
-      fields[name] = outward(idFields[name], value);
+    } else if (name === "path" && value instanceof Uint8Array) {
+      fields[name] = new TextDecoder().decode(value);
     } else if (value !== "" && value !== null && value !== undefined) {
       fields[name] = value;
     }
@@ -244,6 +217,6 @@ export function failure(cls: FailureClass, message: string, detail: Detail | und
     name !== undefined
       ? renamed[name] ?? (name === "NoSuchSshKey" ? "no-such-ssh-key" : kebab(name))
       : byReason[message] ?? (message === "" ? (cls === "unavailable" ? "unreachable" : cls) : slug(message));
-  const fields = detail === undefined ? {} : fieldsOf(detail.fields, code);
+  const fields = detail === undefined ? {} : fieldsOf(detail.fields);
   return (known.has(code) ? { ...fields, class: cls, code, message } : { ...fields, class: cls, code, proposed: true, message }) as Failure;
 }

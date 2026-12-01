@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import * as grpc from "@grpc/grpc-js";
+import protobuf from "protobufjs";
 import { connect, failed } from "../dist/index.js";
 import { dialWith, protos } from "../dist/internal/wire.js";
 
@@ -12,7 +13,17 @@ server.addService(definition["virtax.control.network.Network"], {
   },
   Remove(_call, callback) {
     const metadata = new grpc.Metadata();
-    metadata.set("grpc-status-details-bin", Buffer.from(JSON.stringify({ network: "n1" })));
+    const { root } = protos();
+    const detail = root.lookupType("virtax.machine.NetworkInUse");
+    const status = protobuf.Root.fromJSON({
+      nested: {
+        Status: { fields: { code: { type: "int32", id: 1 }, message: { type: "string", id: 2 }, details: { rule: "repeated", type: "Any", id: 3 } } },
+        Any: { fields: { type_url: { type: "string", id: 1 }, value: { type: "bytes", id: 2 } } },
+      },
+    }).lookupType("Status");
+    const value = detail.encode(detail.fromObject({ network: "net_n1" })).finish();
+    const bytes = status.encode(status.fromObject({ code: 9, message: "machines still have nets on the network", details: [{ type_url: "type.googleapis.com/virtax.machine.NetworkInUse", value }] })).finish();
+    metadata.set("grpc-status-details-bin", Buffer.from(bytes));
     callback({ code: grpc.status.FAILED_PRECONDITION, details: "machines still have nets on the network", metadata });
   },
 });

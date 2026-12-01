@@ -3,9 +3,9 @@ import { fake, Failed, type Fake, type Handlers } from "./fake.js";
 type W = Record<string, any>;
 
 let counter = 0;
-function newId(): string {
+function newId(kind: string): string {
   counter += 1;
-  return `${Date.now().toString(36)}${counter.toString(36)}`;
+  return `${kind}_${Date.now().toString(36)}${counter.toString(36)}`;
 }
 
 function now(): { seconds: number; nanos: number } {
@@ -117,7 +117,7 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
   };
 
   const newDisk = (request: W, extra: W): W => {
-    const made = { id: newId(), size: 0, ready: true, frozen: false, says: null, ...describedOf(request), made: now(), ...extra };
+    const made = { id: newId("dsk"), size: 0, ready: true, frozen: false, says: null, ...describedOf(request), made: now(), ...extra };
     state.disks.set(made.id, made);
     happen({ disk_created: { disk: made.id } });
     return made;
@@ -159,11 +159,11 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
     for (const device of m["shape"]["devices"]) {
       if (!device["block"]) continue;
       const source = disk(device["block"]["disk"]);
-      const frozen = { ...source, id: newId(), frozen: true, made: now() };
+      const frozen = { ...source, id: newId("dsk"), frozen: true, made: now() };
       state.disks.set(frozen["id"], frozen);
       disks.push({ name: device["block"]["name"], disk: frozen["id"] });
     }
-    const point = { id: newId(), of: m["id"], shape: structuredClone(m["shape"]), disks, ready: true, ...inherit(request, m), made: now(), inside: m["inside"] };
+    const point = { id: newId("pnt"), of: m["id"], shape: structuredClone(m["shape"]), disks, ready: true, ...inherit(request, m), made: now(), inside: m["inside"] };
     state.points.set(point.id, point);
     happen({ point_captured: { point: point.id, of: m["id"] } });
     return point;
@@ -174,7 +174,7 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
       throw new Failed("invalid", "an ACME issuer proving over HTTP cannot get a certificate for a wildcard", { hostname: hostnames.find((name) => name.startsWith("*."))! });
     }
     if (!["internal", "letsencrypt-dns", "letsencrypt-http"].includes(issuer)) throw new Failed("missing", "the configuration has no such issuer", { issuer });
-    const certificate = { id: newId(), hostnames, issuer: { issuer }, state: "STATE_ISSUED", expires: { seconds: Math.floor(Date.now() / 1000) + 90 * 86400, nanos: 0 }, ...describedOf(request), made: now() };
+    const certificate = { id: newId("crt"), hostnames, issuer: { issuer }, state: "STATE_ISSUED", expires: { seconds: Math.floor(Date.now() / 1000) + 90 * 86400, nanos: 0 }, ...describedOf(request), made: now() };
     state.certificates.set(certificate.id, certificate);
     return certificate;
   };
@@ -332,7 +332,7 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
       }),
 
     "Network.Create": ({ request }) => {
-      const network = { id: newId(), ...describedOf(request), made: now() };
+      const network = { id: newId("net"), ...describedOf(request), made: now() };
       state.networks.set(network.id, network);
       happen({ network_created: { network: network.id } });
       return network;
@@ -384,7 +384,7 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
     "Machine.Create": ({ request }) => {
       const start: W = request["start"];
       const m: W = {
-        id: newId(),
+        id: newId("mch"),
         idle: request["idle"],
         on: request["on"] ?? "worker-1",
         phase: "PHASE_RUNNING",
@@ -566,7 +566,7 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
     },
 
     "Secret.CreateStore": ({ request }) => {
-      const made = { id: newId(), secrets: Object.keys(request["secrets"] ?? {}), ...describedOf(request), made: now() };
+      const made = { id: newId("sto"), secrets: Object.keys(request["secrets"] ?? {}), ...describedOf(request), made: now() };
       for (const [name, value] of Object.entries(request["secrets"] ?? {})) state.values.set(`${made.id}/${name}`, value as Uint8Array);
       state.stores.set(made.id, made);
       return made;
@@ -687,7 +687,7 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
     "Fs.Read": (call) => {
       const path = decoder.decode(call.request["path"]);
       const entry = files(machine(call.request["machine"])["id"]).get(path);
-      if (!entry) throw new Failed("missing", "nothing is at this path", { path: decoder.decode(call.request["path"]) });
+      if (!entry) throw new Failed("missing", "nothing is at this path", { path: call.request["path"] });
       call.write({ entry: entryOf(path, entry) });
       call.write({ bytes: entry["bytes"] });
       call.write({ end: { sent: entry["bytes"].byteLength } });
@@ -695,7 +695,7 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
     "Fs.Stat": ({ request }) => {
       const path = decoder.decode(request["path"]);
       const entry = files(machine(request["machine"])["id"]).get(path);
-      if (!entry) throw new Failed("missing", "nothing is at this path", { path: decoder.decode(request["path"]) });
+      if (!entry) throw new Failed("missing", "nothing is at this path", { path: request["path"] });
       return entryOf(path, entry);
     },
     "Fs.List": (call) => {
@@ -718,7 +718,7 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
       const all = files(machine(request["machine"])["id"]);
       const from = decoder.decode(request["from"]);
       const entry = all.get(from);
-      if (!entry) throw new Failed("missing", "nothing is at this path", { path: decoder.decode(request["from"]) });
+      if (!entry) throw new Failed("missing", "nothing is at this path", { path: request["from"] });
       all.delete(from);
       all.set(decoder.decode(request["to"]), entry);
       return entryOf(decoder.decode(request["to"]), entry);
@@ -735,7 +735,7 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
     "Port.Allocate": ({ request }) => {
       const protocol = request["protocol"];
       const { address, port } = allocate(request, protocol);
-      const made = { id: newId(), range: request["range"], address, port, protocol, to: target(request["to"]), from: request["from"]?.["blocks"] ?? [], ...describedOf(request), made: now() };
+      const made = { id: newId("prt"), range: request["range"], address, port, protocol, to: target(request["to"]), from: request["from"]?.["blocks"] ?? [], ...describedOf(request), made: now() };
       state.ports.set(made.id, made);
       return made;
     },
@@ -764,7 +764,7 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
       if (request["to"]) oci(machine(request["to"]));
       const { address, port } = allocate(request, "PROTOCOL_TCP");
       const made = {
-        id: newId(),
+        id: newId("gtw"),
         range: request["range"],
         address,
         port,
@@ -772,7 +772,7 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
         ...(request["to"] ? { to: request["to"] } : {}),
         from: request["from"]?.["blocks"] ?? [],
         host_key: { key: "ssh-ed25519 AAAAfake", fingerprint: "SHA256:fake" },
-        keys: (request["keys"] ?? []).map((key: W) => ({ id: newId(), key: key["key"], fingerprint: "SHA256:key", users: key["users"], name: key["name"] ?? "", labels: {}, tags: [], made: now() })),
+        keys: (request["keys"] ?? []).map((key: W) => ({ id: newId("shk"), key: key["key"], fingerprint: "SHA256:key", users: key["users"], name: key["name"] ?? "", labels: {}, tags: [], made: now() })),
         ...describedOf(request),
         made: now(),
       };
@@ -789,7 +789,7 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
     },
     "Gateway.Authorize": ({ request }) => {
       const g = get("gateway", state.gateways, request["gateway"]);
-      const key = { id: newId(), key: request["key"], fingerprint: "SHA256:key", users: request["users"], ...describedOf(request), made: now() };
+      const key = { id: newId("shk"), key: request["key"], fingerprint: "SHA256:key", users: request["users"], ...describedOf(request), made: now() };
       g["keys"].push(key);
       return key;
     },
@@ -826,7 +826,7 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
         certificate = certificateFor([request["hostname"]], choice?.["issuer"] ?? "letsencrypt-http", {})["id"];
       }
       const made = {
-        id: newId(),
+        id: newId("hst"),
         hostname: request["hostname"],
         mode,
         to: request["to"],
@@ -880,7 +880,7 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
       const domain: string = request["domain"];
       const other = [...state.zones.values()].find((z) => domain === z["domain"] || domain.endsWith(`.${z["domain"]}`) || z["domain"].endsWith(`.${domain}`));
       if (other) throw new Failed("conflict", "another zone already covers this name, or a name under it", { zone: other["id"] });
-      const made = { id: newId(), domain, name_servers: ["ns1.virtax.example", "ns2.virtax.example"], delegated: false, records: [], ...describedOf(request), made: now() };
+      const made = { id: newId("zon"), domain, name_servers: ["ns1.virtax.example", "ns2.virtax.example"], delegated: false, records: [], ...describedOf(request), made: now() };
       state.zones.set(made.id, made);
       return made;
     },
@@ -921,7 +921,7 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
 
     "Certificate.Given": ({ request }) => {
       store(request["certificate"]["store"]);
-      const made = { id: newId(), hostnames: ["example.com", "www.example.com"], secrets: { certificate: request["certificate"], key: request["key"] }, state: "STATE_ISSUED", ...describedOf(request), made: now() };
+      const made = { id: newId("crt"), hostnames: ["example.com", "www.example.com"], secrets: { certificate: request["certificate"], key: request["key"] }, state: "STATE_ISSUED", ...describedOf(request), made: now() };
       state.certificates.set(made.id, made);
       return made;
     },
@@ -944,14 +944,14 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
       const proof = call.metadata.get("authorization")[0]?.toString() ?? "";
       if (proof === "") throw new Failed("forbidden", "the call does not prove who is calling", {});
       const person = { id: "person-1", email: "ada@example.com", name: "Ada" };
-      return proof === "Bearer session-token" ? { person, session: true } : { person, key: "key-of-program" };
+      return proof === "Bearer session-token" ? { person, session: true } : { person, key: "key_ofprogram" };
     },
     "Access.CreateKey": (call) => {
       const proof = call.metadata.get("authorization")[0]?.toString();
       if (proof !== undefined && proof !== "Bearer session-token") throw new Failed("forbidden", "only a person who is signed in can do this, not an API key", {});
-      const key = { id: newId(), of: "person-1", made: now(), expires: call.request["expires"], ...describedOf(call.request) };
+      const key = { id: newId("key"), of: "person-1", made: now(), expires: call.request["expires"], ...describedOf(call.request) };
       state.keys.set(key.id, key);
-      return { key, secret: `vx_${newId()}` };
+      return { key, secret: `vx_${newId("vx")}` };
     },
     "Access.ListKeys": ({ request }) => ({ keys: listOf(state.keys, request) }),
     "Access.RevokeKey": ({ request }) => {
