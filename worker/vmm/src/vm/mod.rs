@@ -600,8 +600,31 @@ impl Vm {
         if let Beginning::Carry(_) = beginning {
             arch::tell(&vm, &hotplug, &fittings.boot)
                 .context("cannot tell the machine it was carried on")?;
+            let changed: Vec<usize> = lock(&root)
+                .stale()
+                .into_iter()
+                .filter(|(_, label)| label.kind == saved::Kind::Block)
+                .map(|(slot, _)| slot)
+                .collect();
+            if !changed.is_empty() {
+                let root = root.clone();
+                std::thread::Builder::new()
+                    .name("virtax-grown".into())
+                    .spawn(move || {
+                        for _ in 0..5 {
+                            for slot in &changed {
+                                lock(&root).config_changed(*slot);
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                        }
+                    })?;
+            }
             let stale = match fittings.boot {
-                crate::fitting::Boot::Firmware { .. } => lock(&root).stale(),
+                crate::fitting::Boot::Firmware { .. } => lock(&root)
+                    .stale()
+                    .into_iter()
+                    .filter(|(_, label)| label.kind == saved::Kind::Net)
+                    .collect(),
                 crate::fitting::Boot::Kernel { .. } => Vec::new(),
             };
             for (slot, label) in stale {
