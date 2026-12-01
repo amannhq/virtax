@@ -13,6 +13,8 @@ place=/var/tmp/virtax-ingress/node
 name=${NAME:-virtax-ingress-0}
 at=${AT:-10.20.63.11}
 dns_name=${DNS_NAME:-ns1.ingress.virtax.test}
+dns_address=${DNS_ADDRESS:-$hosts}
+more=${MORE_ADDRESSES:-}
 
 say() {
     printf '\n== %s\n' "$*"
@@ -42,13 +44,15 @@ up() {
     remote "ip -o -4 addr show dev $device"
 
     say "the configuration: the control node's common part, and this node's own"
-    remote bash -s -- "$control_dir/ctl-0.toml" "$place" "$name" "$at" "$ports" "$hosts" "$dns_name" <<'SCRIPT'
+    remote bash -s -- "$control_dir/ctl-0.toml" "$place" "$name" "$at" "$ports" "$hosts" "$dns_name" "$dns_address" "$more" <<'SCRIPT'
 set -euo pipefail
-control=$1 place=$2 name=$3 at=$4 ports=$5 hosts=$6 dns_name=$7
+control=$1 place=$2 name=$3 at=$4 ports=$5 hosts=$6 dns_name=$7 dns_address=$8 more=$9
+addresses="\"$ports\", \"$hosts\""
+for address in $more; do addresses="$addresses, \"$address\""; done
 {
     awk '/^\[/ { common = ($0 ~ /^\[\[?common[].]/) } common' "$control"
-    printf '[own]\nname = "%s"\nat = "%s"\nlisten = "%s"\naddresses = ["%s", "%s"]\ndns = { address = "%s", name = "%s" }\nkeep = "%s/keep"\n' \
-        "$name" "$at" "$at" "$ports" "$hosts" "$hosts" "$dns_name" "$place"
+    printf '[own]\nname = "%s"\nat = "%s"\nlisten = "%s"\naddresses = [%s]\ndns = { address = "%s", name = "%s" }\nkeep = "%s/keep"\n' \
+        "$name" "$at" "$at" "$addresses" "$dns_address" "$dns_name" "$place"
 } > "$place/ingress.toml"
 chmod 600 "$place/ingress.toml"
 grep -E '^\[|^(controls|ranges|default_issuer|kind|name) *=' "$place/ingress.toml" | sed -n '1,/^\[own\]/p'
@@ -86,7 +90,7 @@ status() {
     say "the node's log"
     remote "sed 's/\x1b\[[0-9;]*m//g' $place/ingress.log | grep -v openraft | tail -15"
     say "what it listens on"
-    remote "sudo ss -ltnup | grep -E '$ports|$hosts|$at' || true"
+    remote "sudo ss -ltnup | grep -E '$ports|$hosts|$at|$dns_address${more:+|${more// /|}}' || true"
     say "the control node's nodes"
     api Nodes
 }
