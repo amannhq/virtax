@@ -171,6 +171,22 @@ impl Order {
         }
     }
 
+    /// Whether the order may be given again while the storage server may
+    /// still be carrying it out: what it does a second time changes nothing.
+    /// A save or a bring writes a layer of memory again, and a freeze makes
+    /// another layer, so those are given once only.
+    pub fn is_repeatable(&self) -> bool {
+        match self {
+            Order::Warm(_) | Order::Keep { .. } | Order::Fetch(_) | Order::Drop(_) => true,
+            Order::Freeze { .. }
+            | Order::Save(_)
+            | Order::Bring(_)
+            | Order::Grow { .. }
+            | Order::Forget(_)
+            | Order::Local => false,
+        }
+    }
+
     /// Whether `other` is the same order, for the same thing.
     fn same(&self, other: &Order) -> bool {
         match (self, other) {
@@ -332,7 +348,11 @@ async fn talk<C: Cluster>(
         tracing::info!(again = connected_before, at = %at.display(), "talking with the storage server");
         connected_before = true;
         heard.heard_from();
-        let lost = heard.still_unanswered(&in_flight);
+        let lost: Vec<Order> = heard
+            .still_unanswered(&in_flight)
+            .into_iter()
+            .filter(Order::is_repeatable)
+            .collect();
         in_flight.clear();
         if !lost.is_empty() {
             tracing::warn!(
