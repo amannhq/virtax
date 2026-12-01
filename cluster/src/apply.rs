@@ -2750,6 +2750,9 @@ fn stop_hibernated(state: &mut proto::State, machine: String) -> Applied {
 #[cfg(test)]
 mod hibernated_stop_tests;
 
+#[cfg(test)]
+mod hibernation_called_off_tests;
+
 fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Applied {
     let at = machine_at(state, &transition.machine)?;
     let to = transition.to();
@@ -2771,6 +2774,8 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     if matches!(to, Phase::Running | Phase::Paused) && !transition.on.is_empty() {
         machine.on = Some(transition.on.clone());
     }
+    let called_off =
+        matches!(to, Phase::Running | Phase::Paused) && machine.wanted() == Phase::Hibernated;
     let arrived = to == Phase::Running && machine.moving.is_some() && machine.moving == machine.on;
     let carried = machine.from.clone();
     if arrived {
@@ -2802,6 +2807,30 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
         state
             .taken
             .retain(|known| known.machine != transition.machine || carried.contains(&known.point));
+    }
+    if called_off {
+        let named: HashSet<String> = state
+            .points
+            .iter()
+            .map(|point| point.id.clone())
+            .chain(state.carried.values().cloned())
+            .collect();
+        let dropped: HashSet<String> = state
+            .taken
+            .iter()
+            .filter(|known| {
+                known.machine == transition.machine && !known.kept && !named.contains(&known.point)
+            })
+            .map(|known| known.point.clone())
+            .collect();
+        state.taken.retain(|known| !dropped.contains(&known.point));
+        if state.machines[at]
+            .from
+            .as_ref()
+            .is_some_and(|from| dropped.contains(from))
+        {
+            state.machines[at].from = None;
+        }
     }
     if arrived && let Some(point) = carried {
         state
