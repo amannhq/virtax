@@ -79,3 +79,26 @@ fn a_worker_s_ratio_is_recorded_when_it_says_another() {
     };
     assert!(capacity_told(&same, "w", &told).is_none());
 }
+
+#[test]
+fn memory_reclaimable_is_recorded_together_with_memory_in_use() {
+    let little = 512 * GIB / 100;
+    let recorded = crate::proto::Member {
+        memory_reclaimable: Some(50 * GIB),
+        ..member(Some(100 * GIB))
+    };
+    let told = |in_use: u64, reclaimable: u64| crate::proto::Usage {
+        memory_reclaimable: Some(reclaimable),
+        ..usage(Some(in_use))
+    };
+    assert!(capacity_told(&recorded, "w", &told(100 * GIB, 50 * GIB + little)).is_none());
+    let moved = capacity_told(&recorded, "w", &told(100 * GIB + 1, 50 * GIB + little + 1)).unwrap();
+    assert_eq!(
+        moved.memory_in_use,
+        Some(100 * GIB + 1),
+        "both are recorded"
+    );
+    assert_eq!(moved.memory_reclaimable, Some(50 * GIB + little + 1));
+    let first = capacity_told(&member(Some(100 * GIB)), "w", &told(100 * GIB, 7 * GIB)).unwrap();
+    assert_eq!(first.memory_reclaimable, Some(7 * GIB), "first said");
+}

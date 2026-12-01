@@ -304,18 +304,25 @@ pub(crate) fn capacity_told(
     let sized = (usage.cpus, usage.memory_total) != (0, 0)
         && (member.cpus.unwrap_or(0), member.memory_total.unwrap_or(0))
             != (usage.cpus, usage.memory_total);
-    let in_use = usage
-        .memory_in_use
-        .filter(|told| in_use_moved(member.memory_in_use, *told, usage.memory_total));
+    let moved = |recorded: Option<u64>, told: Option<u64>| {
+        told.is_some_and(|told| in_use_moved(recorded, told, usage.memory_total))
+    };
+    let memory = moved(member.memory_in_use, usage.memory_in_use)
+        || moved(member.memory_reclaimable, usage.memory_reclaimable);
+    let (in_use, reclaimable) = match memory {
+        true => (usage.memory_in_use, usage.memory_reclaimable),
+        false => (None, None),
+    };
     let overcommit = usage
         .overcommit
         .filter(|told| member.overcommit.as_ref() != Some(told));
-    (sized || in_use.is_some() || overcommit.is_some()).then(|| crate::proto::Capacity {
+    (sized || memory || overcommit.is_some()).then(|| crate::proto::Capacity {
         node: from.to_owned(),
         cpus: usage.cpus,
         memory_total: usage.memory_total,
         memory_in_use: in_use,
         overcommit,
+        memory_reclaimable: reclaimable,
     })
 }
 

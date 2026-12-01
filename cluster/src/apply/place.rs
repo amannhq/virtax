@@ -153,5 +153,8 @@ pub fn capacity(state: &mut proto::State, change: proto::Capacity) -> Applied {
     if change.overcommit.is_some() {
         member.overcommit = change.overcommit;
     }
+    if change.memory_reclaimable.is_some() {
+        member.memory_reclaimable = change.memory_reclaimable;
+    }
     Ok(Answer::of(&*member))
 }
