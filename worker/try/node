@@ -190,7 +190,17 @@ up)
         exit 2
         ;;
     esac
-    echo "control_at=$control_at library=$library outside=$outside firmware=${firmware_url:+1} overcommit=$overcommit" | ssh "$host" "cat >$remote/bin/node.env"
+    stretches=${VIRTAX_TRY_STRETCH:-}
+    for given in $stretches; do
+        case "$given" in
+        *:[0-9]*:[0-9]*) ;;
+        *)
+            echo "VIRTAX_TRY_STRETCH is stretches POOL:FROM:TO in bytes, separated by spaces, not '$given'" >&2
+            exit 2
+            ;;
+        esac
+    done
+    echo "control_at=$control_at library=$library outside=$outside firmware=${firmware_url:+1} overcommit=$overcommit stretches=\"$stretches\"" | ssh "$host" "cat >$remote/bin/node.env"
     there node_up "$host" "${addresses[$host]}"
     ;;
 status)
