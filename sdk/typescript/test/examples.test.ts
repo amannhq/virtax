@@ -118,7 +118,7 @@ test("hibernate: hibernate, capture asleep, and wake", async () => {
 test("host-service: read the configuration; the runtime on a worker is not in the API", async () => {
   await quietly(() => metadataService(client));
   expect(await client.hostService.get("metadata")).toMatchObject({ address: "169.254.169.254", config: { region: "eu" }, env: { MODE: "strict" } });
-  expect(await code(whoIsCalling("10.232.0.2"))).toBe("not-in-api");
+  expect(await code(whoIsCalling("10.232.0.2"))).toBe("not-a-host-service");
 });
 
 test("ids: literals and a checked string; a disk's id where a machine's is wanted finds no machine", async () => {
