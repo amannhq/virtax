@@ -106,7 +106,7 @@ pub async fn ask(State(console): State<Console>, headers: HeaderMap, body: Bytes
         Ok(asked) => asked,
         Err(failure) => return failure.into_response(),
     };
-    let token = console.sessions.token(BrowserId::of(&headers).as_ref());
+    let token = console.proof(&headers);
     let proof = match (asked.caller(), &token) {
         (Caller::Needed, None) => return Failure::unproven().into_response(),
         (Caller::Needed, Some(token)) => Some(token),

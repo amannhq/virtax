@@ -9,21 +9,41 @@ mod sessions;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::http::HeaderMap;
 use axum::routing::{get, post};
 
 pub use api::{Answers, Api, Area, Asked, Call, Following, Input, Opening, Token};
 pub use failure::{Class, Failure};
 
+#[derive(Clone, Debug)]
+pub enum Proving {
+    Sessions,
+    Tried(Token),
+}
+
 #[derive(Clone)]
 struct Console {
     api: Api,
     sessions: Arc<sessions::Sessions>,
+    proving: Proving,
 }
 
-pub fn console(api: Api) -> Router {
+impl Console {
+    fn proof(&self, headers: &HeaderMap) -> Option<Token> {
+        match &self.proving {
+            Proving::Sessions => self
+                .sessions
+                .token(sessions::BrowserId::of(headers).as_ref()),
+            Proving::Tried(key) => Some(key.clone()),
+        }
+    }
+}
+
+pub fn console(api: Api, proving: Proving) -> Router {
     let console = Console {
         api,
         sessions: Arc::default(),
+        proving,
     };
     Router::new()
         .route(

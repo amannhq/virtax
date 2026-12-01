@@ -45,9 +45,7 @@ pub async fn follow(
             .with("error", rejection.body_text())
         })
         .and_then(|Query(following)| asked(following));
-    let token = console
-        .sessions
-        .token(crate::sessions::BrowserId::of(&headers).as_ref());
+    let token = console.proof(&headers);
     upgrade.on_upgrade(move |socket| run(socket, console, asked, token))
 }
 
