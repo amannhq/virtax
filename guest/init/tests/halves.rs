@@ -1,66 +1,12 @@
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
+use common::{assets, built_library, put, start};
 use tonic::Code;
 use virtax_init_proto::init::root_client::RootClient;
 use virtax_init_proto::init::{NoSuchLibrary, NotALibrary, ReplaceRequest, WhichRequest};
-use virtax_program::testing::{self, Running};
-
-struct Assets {
-    directory: tempfile::TempDir,
-    library: String,
-}
-
-fn root() -> &'static Path {
-    Path::new(env!("CARGO_BIN_EXE_virtax-init"))
-}
-
-fn built_library() -> PathBuf {
-    let library = root().with_file_name("libvirtax_init.so");
-    assert!(
-        library.exists(),
-        "{} is missing: cargo test does not build a cdylib, so run cargo build first",
-        library.display()
-    );
-    library
-}
-
-fn put(directory: &Path, bytes: &[u8]) -> String {
-    let name: String = Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    std::fs::write(directory.join("init").join(&name), bytes).expect("the assets take a file");
-    name
-}
-
-fn assets() -> Assets {
-    let directory = tempfile::tempdir().expect("a directory for the assets");
-    std::fs::create_dir(directory.path().join("init")).expect("the assets take a directory");
-    let library = put(
-        directory.path(),
-        &std::fs::read(built_library()).expect("the library is readable"),
-    );
-    Assets { directory, library }
-}
-
-async fn start(assets: &Assets) -> (Running, tonic::transport::Channel) {
-    let at = assets.directory.path().join("channel");
-    let mut running = Running::start(
-        root().to_str().expect("a path in UTF-8"),
-        &[
-            "--library",
-            &assets.library,
-            "--assets",
-            assets.directory.path().to_str().expect("a path in UTF-8"),
-            "--unix",
-            at.to_str().expect("a path in UTF-8"),
-        ],
-    );
-    let channel = testing::unix(&mut running, &at).await;
-    (running, channel)
-}
+use virtax_program::testing;
 
 #[tokio::test]
 async fn the_root_loads_the_library_and_both_stop_cleanly() {

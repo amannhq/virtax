@@ -129,7 +129,10 @@ async fn serve(root: &Root) -> (Ended, Handoff) {
     let server = tonic::transport::Server::builder()
         .add_service(RootServer::new(swap))
         .add_service(machine.service())
-        .add_service(crate::files::Files::new(|| Err(crate::files::not_begun())).server())
+        .add_service({
+            let machine = Arc::clone(&machine);
+            crate::files::Files::new(move || machine.place()).server()
+        })
         .serve_with_incoming_shutdown(incoming, shutdown);
     let told = async {
         let reason = tokio::select! {

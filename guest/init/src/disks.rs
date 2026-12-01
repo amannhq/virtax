@@ -1,0 +1,345 @@
+use std::ffi::{CStr, CString};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+use crate::mount;
+
+const BOOT: &str = "boot";
+const ASSETS: &CStr = c"/virtax";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Ext4,
+    Xfs,
+    Btrfs,
+    Erofs,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ext4 => "ext4",
+            Self::Xfs => "xfs",
+            Self::Btrfs => "btrfs",
+            Self::Erofs => "erofs",
+        }
+    }
+
+    fn of(start: &[u8]) -> Option<Self> {
+        let at = |offset: usize, length: usize| start.get(offset..offset + length);
+        if at(1080, 2) == Some(&[0x53, 0xef]) {
+            Some(Self::Ext4)
+        } else if at(0, 4) == Some(b"XFSB") {
+            Some(Self::Xfs)
+        } else if at(65600, 8) == Some(b"_BHRfS_M") {
+            Some(Self::Btrfs)
+        } else if at(1024, 4) == Some(&[0xe2, 0xe1, 0xf5, 0xe0]) {
+            Some(Self::Erofs)
+        } else {
+            None
+        }
+    }
+}
+
+fn other(why: String) -> io::Error {
+    io::Error::other(why)
+}
+
+fn read_at(directory: BorrowedFd<'_>, name: &str) -> io::Result<Vec<u8>> {
+    let name = CString::new(name).map_err(|_| other(format!("{name} is not a name")))?;
+    let file = mount::open_at(directory, &name, libc::O_RDONLY)?;
+    let mut bytes = Vec::new();
+    File::from(file).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn device(sys: BorrowedFd<'_>, block: &str) -> io::Result<String> {
+    let blocks = mount::open_at(sys, c"block", libc::O_RDONLY | libc::O_DIRECTORY)?;
+    let mut entries = nix::dir::Dir::from_fd(blocks).map_err(io::Error::from)?;
+    let directory = entries.as_raw_fd();
+    // SAFETY: the directory descriptor stays open for as long as `entries` lives, beyond this borrow.
+    let directory = unsafe { BorrowedFd::borrow_raw(directory) };
+    let names: Vec<String> = entries
+        .iter()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    names
+        .into_iter()
+        .find(|name| {
+            read_at(directory, &format!("{name}/serial"))
+                .is_ok_and(|serial| String::from_utf8_lossy(&serial).trim() == block)
+        })
+        .ok_or_else(|| other(format!("the machine has no block named {block}")))
+}
+
+fn kind(dev: BorrowedFd<'_>, device: &str) -> io::Result<Kind> {
+    let name = CString::new(device).map_err(|_| other(format!("{device} is not a name")))?;
+    let file = File::from(mount::open_at(dev, &name, libc::O_RDONLY)?);
+    let mut start = vec![0u8; 65600 + 64];
+    let read = file.read_at(&mut start, 0)?;
+    start.truncate(read);
+    Kind::of(&start).ok_or_else(|| other(format!("{device} holds no file system init knows")))
+}
+
+fn fresh(device: &str, dev: BorrowedFd<'_>, kind: Kind) -> io::Result<OwnedFd> {
+    // SAFETY: fchdir to an open directory, so that the device's name is found relative to it.
+    if unsafe { libc::fchdir(dev.as_raw_fd()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let context = mount::Context::open(kind.name())?;
+    context.set("source", device)?;
+    context.mount(0)
+}
+
+const SUPERBLOCK: usize = 1024;
+const EXT4_IOC_RESIZE_FS: libc::c_ulong = 0x4008_6610;
+
+struct Disk {
+    device: String,
+    kind: Kind,
+}
+
+fn little(superblock: &[u8], at: usize) -> u64 {
+    superblock
+        .get(at..at + 4)
+        .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+        .map_or(0, |bytes| u64::from(u32::from_le_bytes(bytes)))
+}
+
+fn growth(superblock: &[u8], disk: u64) -> Option<(u64, u64)> {
+    if superblock.get(0x38..0x3a) != Some(&[0x53, 0xef]) {
+        return None;
+    }
+    let block = 1024u64.checked_shl(u32::try_from(little(superblock, 0x18)).ok()?)?;
+    let mut blocks = little(superblock, 0x04);
+    if little(superblock, 0x60) & 0x80 != 0 {
+        blocks |= little(superblock, 0x150) << 32;
+    }
+    let wanted = disk / block;
+    (wanted > blocks).then_some((blocks, wanted))
+}
+
+pub struct Devices {
+    sys: OwnedFd,
+    dev: OwnedFd,
+}
+
+impl Devices {
+    pub fn open() -> io::Result<Self> {
+        Ok(Self {
+            sys: mount::detached("sysfs")?,
+            dev: mount::detached("devtmpfs")?,
+        })
+    }
+
+    pub fn device(&self, block: &str) -> io::Result<String> {
+        device(self.sys.as_fd(), block)
+    }
+
+    fn mount(&self, block: &str) -> io::Result<(OwnedFd, Disk)> {
+        let device = self.device(block)?;
+        let kind = kind(self.dev.as_fd(), &device)?;
+        let mounted = fresh(&device, self.dev.as_fd(), kind)?;
+        Ok((mounted, Disk { device, kind }))
+    }
+
+    fn grow(&self, disk: &Disk, at: &Path) {
+        if disk.kind != Kind::Ext4 {
+            return;
+        }
+        match self.grown(disk, at) {
+            Ok(Some((from, to))) => {
+                tracing::info!(device = %disk.device, from, to, "the file system grew to its disk");
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(device = %disk.device, %error, "cannot grow the file system")
+            }
+        }
+    }
+
+    fn grown(&self, disk: &Disk, at: &Path) -> io::Result<Option<(u64, u64)>> {
+        let name = CString::new(disk.device.as_str())
+            .map_err(|_| other(format!("{} is not a name", disk.device)))?;
+        let mut device = File::from(mount::open_at(self.dev.as_fd(), &name, libc::O_RDONLY)?);
+        let size = device.seek(SeekFrom::End(0))?;
+        let mut superblock = [0u8; SUPERBLOCK];
+        device.read_exact_at(&mut superblock, SUPERBLOCK as u64)?;
+        let Some((from, to)) = growth(&superblock, size) else {
+            return Ok(None);
+        };
+        let root = File::open(at)?;
+        // SAFETY: EXT4_IOC_RESIZE_FS reads one u64 from a local that lives across the call.
+        if unsafe { libc::ioctl(root.as_raw_fd(), EXT4_IOC_RESIZE_FS, &raw const to) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some((from, to)))
+    }
+}
+
+fn classic(
+    source: &CStr,
+    at: &CStr,
+    kind: &CStr,
+    flags: libc::c_ulong,
+    data: &CStr,
+) -> io::Result<()> {
+    // SAFETY: mount(2) with C strings.
+    let done = unsafe {
+        libc::mount(
+            source.as_ptr(),
+            at.as_ptr(),
+            kind.as_ptr(),
+            flags,
+            data.as_ptr().cast(),
+        )
+    };
+    match done {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+fn place(at: &Path) -> io::Result<CString> {
+    std::fs::create_dir_all(at)?;
+    CString::new(at.as_os_str().as_bytes())
+        .map_err(|_| other(format!("{} is not a path", at.display())))
+}
+
+fn system(source: &CStr, at: &str, kind: &CStr, flags: libc::c_ulong, data: &CStr) {
+    let attempt = place(Path::new(at)).and_then(|at| classic(source, &at, kind, flags, data));
+    if let Err(error) = attempt {
+        tracing::warn!(at, %error, "cannot mount");
+    }
+}
+
+pub fn drop_into_image(devices: &Devices) -> io::Result<()> {
+    let (boot, disk) = devices.mount(BOOT)?;
+    let assets = mount::clone_tree(c"/")?;
+    mount::attach(boot.as_fd(), c"/")?;
+    // SAFETY: fchdir to the boot disk's mount, then chroot into it.
+    unsafe {
+        if libc::fchdir(boot.as_raw_fd()) < 0
+            || libc::chroot(c".".as_ptr()) < 0
+            || libc::chdir(c"/".as_ptr()) < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    devices.grow(&disk, Path::new("/"));
+    let nosuid = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    system(c"proc", "/proc", c"proc", nosuid, c"");
+    system(c"sysfs", "/sys", c"sysfs", nosuid, c"");
+    system(
+        c"devtmpfs",
+        "/dev",
+        c"devtmpfs",
+        libc::MS_NOSUID,
+        c"mode=0755",
+    );
+    system(
+        c"devpts",
+        "/dev/pts",
+        c"devpts",
+        libc::MS_NOSUID | libc::MS_NOEXEC,
+        c"gid=5,mode=0620,ptmxmode=0666",
+    );
+    system(
+        c"tmpfs",
+        "/dev/shm",
+        c"tmpfs",
+        libc::MS_NOSUID | libc::MS_NODEV,
+        c"mode=1777",
+    );
+    system(
+        c"tmpfs",
+        "/run",
+        c"tmpfs",
+        libc::MS_NOSUID | libc::MS_NODEV,
+        c"mode=0755",
+    );
+    system(
+        c"tmpfs",
+        "/tmp",
+        c"tmpfs",
+        libc::MS_NOSUID | libc::MS_NODEV,
+        c"mode=1777",
+    );
+    place(Path::new("/virtax"))?;
+    mount::attach(assets.as_fd(), ASSETS)?;
+    classic(c"", c"/", c"", libc::MS_REC | libc::MS_SHARED, c"")?;
+    classic(c"", c"/proc", c"", libc::MS_PRIVATE, c"")?;
+    Ok(())
+}
+
+pub fn mount_at(devices: &Devices, block: &str, at: &Path) -> io::Result<()> {
+    let (mounted, disk) = devices.mount(block)?;
+    let place = place(at)?;
+    mount::attach(mounted.as_fd(), &place)?;
+    devices.grow(&disk, at);
+    Ok(())
+}
+
+pub fn let_go(at: &Path) -> io::Result<()> {
+    let at = CString::new(at.as_os_str().as_bytes())
+        .map_err(|_| other(format!("{} is not a path", at.display())))?;
+    classic(c"", &at, c"", libc::MS_REMOUNT | libc::MS_RDONLY, c"")
+}
+
+pub fn power_off() {
+    // SAFETY: sync and reboot take no pointers; reboot only acts when this process is the machine's init.
+    unsafe {
+        libc::sync();
+        if libc::getpid() == 1 {
+            libc::reboot(libc::RB_POWER_OFF);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn superblock(blocks: u64, log: u32, wide: bool) -> Vec<u8> {
+        let mut superblock = vec![0u8; SUPERBLOCK];
+        superblock[0x38..0x3a].copy_from_slice(&[0x53, 0xef]);
+        superblock[0x18..0x1c].copy_from_slice(&log.to_le_bytes());
+        superblock[0x04..0x08].copy_from_slice(&((blocks & 0xffff_ffff) as u32).to_le_bytes());
+        if wide {
+            superblock[0x60..0x64].copy_from_slice(&0x80u32.to_le_bytes());
+            superblock[0x150..0x154].copy_from_slice(&((blocks >> 32) as u32).to_le_bytes());
+        }
+        superblock
+    }
+
+    #[test]
+    fn a_file_system_smaller_than_its_disk_grows_to_fill_it() {
+        let four_k = superblock(65_536, 2, true);
+        assert_eq!(growth(&four_k, 1 << 30), Some((65_536, 262_144)));
+    }
+
+    #[test]
+    fn a_file_system_that_fills_its_disk_does_not_grow() {
+        let four_k = superblock(262_144, 2, false);
+        assert_eq!(growth(&four_k, 1 << 30), None);
+    }
+
+    #[test]
+    fn what_is_not_ext4_does_not_grow() {
+        assert_eq!(growth(&[0u8; SUPERBLOCK], 1 << 30), None);
+    }
+
+    #[test]
+    fn a_disk_is_named_by_what_is_on_it() {
+        let mut start = vec![0u8; 65_600 + 64];
+        assert_eq!(Kind::of(&start), None);
+        start[1080..1082].copy_from_slice(&[0x53, 0xef]);
+        assert_eq!(Kind::of(&start), Some(Kind::Ext4));
+    }
+}

@@ -1,33 +1,549 @@
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::io;
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, chown};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
+use tokio::sync::watch;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::codegen::BoxStream;
+use tonic::{Request, Response, Status, Streaming};
 use virtax_init_proto::init::init_server::{Init, InitServer};
+use virtax_init_proto::init::{
+    BeginAnswer, BeginRequest, ExecRequest, Line, LogsRequest, Mount, StopAnswer, StopRequest,
+    Stream, WhenItEnds, Written,
+};
 
-use crate::handoff::Handoff;
+use crate::children::Children;
+use crate::disks::{self, Devices};
+use crate::files;
+use crate::handoff::{self, Handoff};
+use crate::log::{self, Log};
+use crate::spawn::{self, Ending, Plan, Stdio};
+use crate::users::{self, User};
+
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const AGAIN: Duration = Duration::from_secs(1);
+
+struct Running {
+    pid: i32,
+    pidfd: OwnedFd,
+    output: OwnedFd,
+    errors: OwnedFd,
+}
+
+#[derive(Default)]
+struct State {
+    begun: Option<BeginRequest>,
+    dropped: bool,
+    mounted: Vec<Mount>,
+    stopping: bool,
+    runs: u32,
+    command: Option<Running>,
+}
 
 pub struct Machine {
-    known: Mutex<Handoff>,
+    state: Mutex<State>,
+    serial: tokio::sync::Mutex<()>,
+    log: Arc<Log>,
+    children: Arc<Children>,
+    ends: watch::Sender<u32>,
+}
+
+fn internal(why: impl std::fmt::Display) -> Status {
+    Status::internal(why.to_string())
+}
+
+pub fn environment(
+    machine: &BTreeMap<String, String>,
+    user: &User,
+    over: impl IntoIterator<Item = (String, String)>,
+) -> BTreeMap<String, String> {
+    let mut variables = BTreeMap::from([
+        ("PATH".to_owned(), DEFAULT_PATH.to_owned()),
+        ("HOME".to_owned(), user.home.to_string_lossy().into_owned()),
+        ("USER".to_owned(), user.name.clone()),
+    ]);
+    variables.extend(
+        machine
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone())),
+    );
+    variables.extend(over);
+    variables
+}
+
+pub fn program(name: &str, variables: &BTreeMap<String, String>) -> PathBuf {
+    if name.contains('/') {
+        return PathBuf::from(name);
+    }
+    variables
+        .get("PATH")
+        .map_or(DEFAULT_PATH, String::as_str)
+        .split(':')
+        .map(|directory| Path::new(directory).join(name))
+        .find(|candidate| {
+            candidate
+                .metadata()
+                .is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
+        })
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+pub fn text(value: impl AsRef<[u8]>) -> io::Result<CString> {
+    CString::new(value.as_ref()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+}
+
+pub fn plan(
+    command: &[String],
+    variables: &BTreeMap<String, String>,
+    cwd: &Path,
+    user: User,
+    stdio: Stdio,
+) -> io::Result<Plan> {
+    let first = command
+        .first()
+        .ok_or_else(|| io::Error::other("there is no command to run"))?;
+    Ok(Plan {
+        program: text(program(first, variables).as_os_str().as_bytes())?,
+        argv: command.iter().map(text).collect::<io::Result<_>>()?,
+        envp: variables
+            .iter()
+            .map(|(name, value)| text(format!("{name}={value}")))
+            .collect::<io::Result<_>>()?,
+        cwd: text(cwd.as_os_str().as_bytes())?,
+        identity: user.identity,
+        stdio,
+    })
+}
+
+fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).map_err(io::Error::from)
+}
+
+fn adopt(fd: i32) -> Option<OwnedFd> {
+    // SAFETY: the previous library handed this descriptor over open, and nothing else owns it now.
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn write_files(files: &[virtax_init_proto::init::File]) -> io::Result<()> {
+    for file in files {
+        let path = Path::new(&file.path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, &file.bytes)?;
+        std::fs::set_permissions(
+            path,
+            std::fs::Permissions::from_mode(file.mode.unwrap_or(0o644)),
+        )?;
+        if let Some(user) = &file.user {
+            let owner =
+                users::find(Path::new("/"), Some(user)).map_err(|users::NoSuchUser(user)| {
+                    io::Error::other(format!("the machine has no user {user}"))
+                })?;
+            chown(path, Some(owner.identity.uid), Some(owner.identity.gid))?;
+        }
+    }
+    Ok(())
 }
 
 impl Machine {
     pub fn resume(handoff: Handoff) -> Arc<Self> {
-        Arc::new(Self {
-            known: Mutex::new(handoff),
-        })
+        let children = Children::start();
+        let command = handoff.command.and_then(|command| {
+            let running = Running {
+                pid: command.pid,
+                pidfd: adopt(command.pidfd)?,
+                output: adopt(command.output)?,
+                errors: adopt(command.errors)?,
+            };
+            children.adopt(running.pid, command.ended);
+            Some(running)
+        });
+        let machine = Arc::new(Self {
+            state: Mutex::new(State {
+                begun: handoff.begun,
+                dropped: handoff.dropped,
+                mounted: handoff.mounted,
+                stopping: handoff.stopping,
+                runs: handoff.runs,
+                command: None,
+            }),
+            serial: tokio::sync::Mutex::new(()),
+            log: Log::new(handoff.lines),
+            children,
+            ends: watch::channel(0).0,
+        });
+        if let Some(running) = command {
+            machine.watch(running);
+        }
+        machine
     }
 
     pub fn service(self: &Arc<Self>) -> InitServer<Service> {
-        InitServer::new(Service)
+        InitServer::new(Service(Arc::clone(self)))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub async fn hand_off(&self) -> Handoff {
-        self.known
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        let mut state = self.state();
+        let command = state.command.take().map(|running| handoff::Command {
+            pid: running.pid,
+            ended: self.children.ended(running.pid),
+            pidfd: running.pidfd.into_raw_fd(),
+            output: running.output.into_raw_fd(),
+            errors: running.errors.into_raw_fd(),
+        });
+        Handoff {
+            begun: state.begun.clone(),
+            dropped: state.dropped,
+            command,
+            lines: self.log.kept(),
+            mounted: state.mounted.clone(),
+            stopping: state.stopping,
+            runs: state.runs,
+        }
+    }
+
+    pub fn world(&self) -> Option<OwnedFd> {
+        self.state()
+            .command
+            .as_ref()
+            .and_then(|running| running.pidfd.try_clone().ok())
+    }
+
+    pub fn place(&self) -> Result<files::Place, Status> {
+        let (dropped, pid, user) = {
+            let state = self.state();
+            let user = state
+                .begun
+                .as_ref()
+                .and_then(|begun| begun.run.as_ref())
+                .and_then(|run| run.user.clone());
+            (
+                state.dropped,
+                state.command.as_ref().map(|running| running.pid),
+                user,
+            )
+        };
+        if !dropped {
+            return Err(files::not_begun());
+        }
+        let root = pid.map_or_else(
+            || PathBuf::from("/"),
+            |pid| PathBuf::from(format!("/proc/{pid}/root")),
+        );
+        let root = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+            .open(&root)
+            .map(OwnedFd::from)
+            .map_err(|error| internal(format!("cannot open the machine's root: {error}")))?;
+        let user =
+            users::find(Path::new("/"), user.as_deref()).map_err(|users::NoSuchUser(user)| {
+                internal(format!("the machine has no user {user}"))
+            })?;
+        Ok(files::Place::new(
+            root,
+            files::User {
+                uid: user.identity.uid,
+                gid: user.identity.gid,
+                groups: user.identity.groups,
+                home: user.home.as_os_str().as_bytes().to_vec(),
+            },
+        ))
+    }
+
+    pub fn variables(&self) -> BTreeMap<String, String> {
+        self.state()
+            .begun
+            .as_ref()
+            .map(|begun| begun.env.clone().into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    fn watch(self: &Arc<Self>, running: Running) {
+        let pid = running.pid;
+        for (stream, read) in [
+            (Stream::Output, &running.output),
+            (Stream::Errors, &running.errors),
+        ] {
+            match read
+                .try_clone()
+                .and_then(|read| log::pump(Arc::clone(&self.log), stream, read))
+            {
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "cannot read what the command writes"),
+            }
+        }
+        self.state().command = Some(running);
+        let machine = Arc::clone(self);
+        tokio::spawn(async move {
+            let status = machine.children.wait(pid).await;
+            machine.ended(Ending::of(status)).await;
+        });
+    }
+
+    async fn begin(self: &Arc<Self>, request: BeginRequest) -> Result<BeginAnswer, Status> {
+        let _serial = self.serial.lock().await;
+        let (dropped, mounted, stopping) = {
+            let state = self.state();
+            (state.dropped, state.mounted.clone(), state.stopping)
+        };
+        if stopping {
+            return Err(Status::unavailable("the machine is stopping"));
+        }
+        let wanted: Vec<Mount> = request
+            .mounts
+            .iter()
+            .filter(|mount| !mounted.contains(mount))
+            .cloned()
+            .collect();
+        let files = request.files.clone();
+        let newly = tokio::task::spawn_blocking(move || -> io::Result<Vec<Mount>> {
+            let devices = Devices::open()?;
+            if !dropped {
+                disks::drop_into_image(&devices)?;
+            }
+            let mut newly = Vec::new();
+            for mount in wanted {
+                disks::mount_at(&devices, &mount.block, Path::new(&mount.at))?;
+                newly.push(mount);
+            }
+            write_files(&files)?;
+            Ok(newly)
+        })
+        .await
+        .map_err(internal)?;
+        let newly = {
+            let mut state = self.state();
+            match newly {
+                Ok(newly) => {
+                    state.dropped = true;
+                    state.mounted.extend(newly);
+                }
+                Err(error) => {
+                    state.dropped |= dropped;
+                    return Err(internal(error));
+                }
+            }
+            state.begun = Some(request.clone());
+            state.runs == 0
+        };
+        if newly {
+            self.run().await;
+        }
+        Ok(BeginAnswer {
+            began: request.machine,
+        })
+    }
+
+    async fn run(self: &Arc<Self>) {
+        let Some(begun) = self.state().begun.clone() else {
+            return;
+        };
+        self.state().runs += 1;
+        let machine = Arc::clone(self);
+        let started = tokio::task::spawn_blocking(move || machine.start(&begun)).await;
+        match started {
+            Ok(Ok(running)) => self.watch(running),
+            Ok(Err(error)) => {
+                self.log.write(
+                    Stream::Errors,
+                    format!("cannot run the command: {error}").as_bytes(),
+                );
+                Box::pin(self.ended(Ending::Code(127))).await;
+            }
+            Err(error) => tracing::error!(%error, "cannot start the command"),
+        }
+    }
+
+    fn start(&self, begun: &BeginRequest) -> io::Result<Running> {
+        let run = begun.run.clone().unwrap_or_default();
+        let user = users::find(Path::new("/"), run.user.as_deref()).map_err(
+            |users::NoSuchUser(user)| io::Error::other(format!("the machine has no user {user}")),
+        )?;
+        let machine: BTreeMap<String, String> = begun.env.clone().into_iter().collect();
+        let variables = environment(&machine, &user, []);
+        let command: Vec<String> = run.command.iter().chain(&run.args).cloned().collect();
+        let cwd = PathBuf::from(run.workdir.as_deref().unwrap_or("/"));
+        let (output, output_end) = pipe()?;
+        let (errors, errors_end) = pipe()?;
+        let plan = plan(
+            &command,
+            &variables,
+            &cwd,
+            user,
+            Stdio::Logged {
+                output: output_end,
+                errors: errors_end,
+            },
+        )?;
+        let (pid, pidfd) = self
+            .children
+            .spawn(|| spawn::command(&plan).map(|started| (started.pid, started.pidfd)))?;
+        drop(plan);
+        tracing::info!(pid, command = ?command, "the command runs");
+        Ok(Running {
+            pid,
+            pidfd,
+            output,
+            errors,
+        })
+    }
+
+    async fn ended(self: &Arc<Self>, ending: Ending) {
+        let policy = {
+            let mut state = self.state();
+            state.command = None;
+            let policy = state
+                .begun
+                .as_ref()
+                .and_then(|begun| begun.run.as_ref())
+                .and_then(|run| WhenItEnds::try_from(run.when_it_ends).ok())
+                .unwrap_or(WhenItEnds::Stop);
+            (!state.stopping).then_some(policy)
+        };
+        self.ends.send_modify(|ends| *ends += 1);
+        tracing::info!(?ending, "the command ended");
+        let again = match policy {
+            None => return,
+            Some(WhenItEnds::Restart) => true,
+            Some(WhenItEnds::RestartOnFailure) => ending.failed(),
+            Some(WhenItEnds::Stop) => false,
+        };
+        if again {
+            tokio::time::sleep(AGAIN).await;
+            let _serial = self.serial.lock().await;
+            if !self.state().stopping {
+                Box::pin(self.run()).await;
+            }
+        } else {
+            self.release().await;
+            disks::power_off();
+        }
+    }
+
+    async fn release(&self) {
+        let mounted: Vec<Mount> = {
+            let mut state = self.state();
+            state.stopping = true;
+            state.mounted.clone()
+        };
+        let dropped = self.state().dropped;
+        let released = tokio::task::spawn_blocking(move || {
+            nix::unistd::sync();
+            for mount in mounted.iter().rev() {
+                if let Err(error) = disks::let_go(Path::new(&mount.at)) {
+                    tracing::warn!(at = %mount.at, %error, "cannot let go of a disk");
+                }
+            }
+            if dropped && let Err(error) = disks::let_go(Path::new("/")) {
+                tracing::warn!(%error, "cannot let go of the boot disk");
+            }
+        })
+        .await;
+        if let Err(error) = released {
+            tracing::error!(%error, "cannot let go of the disks");
+        }
+    }
+
+    async fn stop(&self, grace: f64) -> StopAnswer {
+        let _serial = self.serial.lock().await;
+        let pid = {
+            let mut state = self.state();
+            state.stopping = true;
+            state.command.as_ref().map(|running| running.pid)
+        };
+        if let Some(pid) = pid {
+            let mut ends = self.ends.subscribe();
+            let gone = |machine: &Self| machine.state().command.is_none();
+            let pid = nix::unistd::Pid::from_raw(pid);
+            let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
+            let grace = Duration::try_from_secs_f64(grace).unwrap_or_default();
+            let waited = tokio::time::timeout(grace, async {
+                while !gone(self) {
+                    if ends.changed().await.is_err() {
+                        return;
+                    }
+                }
+            })
+            .await;
+            if waited.is_err() {
+                let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+                while !gone(self) {
+                    if ends.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        self.release().await;
+        StopAnswer { stopped: true }
+    }
+
+    fn logs(&self, request: &LogsRequest) -> BoxStream<Line> {
+        let (lines, mut following) = self.log.read(request.tail);
+        let follow = request.follow.unwrap_or(false);
+        let (send, receive) = tokio::sync::mpsc::channel(256);
+        tokio::spawn(async move {
+            for line in lines {
+                if send.send(Ok(line)).await.is_err() {
+                    return;
+                }
+            }
+            if !follow {
+                return;
+            }
+            loop {
+                match following.recv().await {
+                    Ok(line) => {
+                        if send.send(Ok(line)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
+        Box::pin(ReceiverStream::new(receive))
     }
 }
 
-pub struct Service;
+pub struct Service(Arc<Machine>);
 
 #[tonic::async_trait]
-impl Init for Service {}
+impl Init for Service {
+    async fn begin(&self, request: Request<BeginRequest>) -> Result<Response<BeginAnswer>, Status> {
+        self.0.begin(request.into_inner()).await.map(Response::new)
+    }
+
+    async fn exec(
+        &self,
+        request: Request<Streaming<ExecRequest>>,
+    ) -> Result<Response<BoxStream<Written>>, Status> {
+        crate::exec::exec(Arc::clone(&self.0), request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn logs(
+        &self,
+        request: Request<LogsRequest>,
+    ) -> Result<Response<BoxStream<Line>>, Status> {
+        Ok(Response::new(self.0.logs(request.get_ref())))
+    }
+
+    async fn stop(&self, request: Request<StopRequest>) -> Result<Response<StopAnswer>, Status> {
+        Ok(Response::new(self.0.stop(request.get_ref().grace).await))
+    }
+}
