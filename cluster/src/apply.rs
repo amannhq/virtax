@@ -353,7 +353,10 @@ pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
         None => Err(malformed("the change is empty")),
     };
     match applied {
-        Ok(answer) => Outcome::Done(answer),
+        Ok(answer) => {
+            public::settle_hosts(state);
+            Outcome::Done(answer)
+        }
         Err(refusal) => Outcome::Refused(refusal),
     }
 }
@@ -491,6 +494,7 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::UnsetRecord(change) => public::unset_record(state, change),
         Change::RemoveZone(change) => public::remove_zone(state, change),
         Change::ZoneDelegated(change) => public::zone_delegated(state, change),
+        Change::HostResolved(change) => public::host_resolved(state, change),
         Change::SetOwnNames(change) => public::set_own_names(state, change),
         Change::GivenCertificate(change) => public::given_certificate(state, change),
         Change::IssueCertificate(change) => public::issue_certificate(state, change),

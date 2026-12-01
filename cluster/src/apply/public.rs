@@ -1044,6 +1044,28 @@ fn keep_shown(state: &mut proto::State, host: &str, shown: Shown) {
     }
 }
 
+pub(super) fn settle_hosts(state: &mut proto::State) {
+    let issued: HashSet<String> = certificates(state)
+        .filter(|certificate| certificate.state() == proto::certificate::State::Issued)
+        .map(|certificate| certificate.id.clone())
+        .collect();
+    for host in &mut state.hosts {
+        let shown = host.mode() == proto::Mode::Pass
+            || host
+                .certificate
+                .as_ref()
+                .is_some_and(|certificate| issued.contains(certificate));
+        host.ready = host.resolves && shown;
+    }
+}
+
+pub(super) fn host_resolved(state: &mut proto::State, change: proto::HostResolved) -> Applied {
+    let at = host_at(state, &change.host)?;
+    state.hosts[at].resolves = change.resolves;
+    settle_hosts(state);
+    Ok(Answer::of(&state.hosts[at]))
+}
+
 fn host_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
     state
         .hosts
@@ -2189,5 +2211,47 @@ mod tests {
             &mut state,
             host("h-1", "app.example.com", issued("c-9", proto::Proof::Dns01)),
         ));
+    }
+
+    #[test]
+    fn a_host_is_ready_once_it_resolves_and_its_certificate_is_issued() {
+        let mut state = cluster();
+        done::<proto::Host>(run(
+            &mut state,
+            host(
+                "h-1",
+                "app.example.com",
+                issued("c-1", proto::Proof::Http01),
+            ),
+        ));
+        let resolved = |resolves| {
+            Change::HostResolved(proto::HostResolved {
+                host: String::from("h-1"),
+                resolves,
+            })
+        };
+        let seen: proto::Host = done(run(&mut state, resolved(true)));
+        assert!(seen.resolves);
+        assert!(!seen.ready);
+        done::<proto::Certificate>(run(
+            &mut state,
+            Change::CertificateIssued(proto::CertificateIssued {
+                certificate: String::from("c-1"),
+                chain: String::from("chain"),
+                key: vec![1],
+                expires: None,
+            }),
+        ));
+        assert!(state.hosts[0].ready);
+        done::<proto::Host>(run(&mut state, resolved(false)));
+        assert!(!state.hosts[0].ready);
+        let missing = refused(run(
+            &mut state,
+            Change::HostResolved(proto::HostResolved {
+                host: String::from("h-9"),
+                resolves: true,
+            }),
+        ));
+        assert_eq!(missing.detail_type, "virtax.cluster.NoSuchHost");
     }
 }
