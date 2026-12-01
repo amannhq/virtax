@@ -166,6 +166,10 @@ impl Cluster for Answers {
             found.memory_in_use = Some(10 << 30);
             found.memory_reclaimable = Some(3 << 30);
             found.memory_given = Some(40 << 30);
+            found.pool = Some(64 << 30);
+            found.pool_free = Some(48 << 30);
+            found.memory_put_away = Some(2 << 30);
+            found.put_away_room = Some(30 << 30);
             found.overcommit = Some(Overcommit {
                 most: Some(overcommit::Most::Times(1.5)),
             });
@@ -245,6 +249,12 @@ impl Disk for Answers {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<model::Disk>, Status> {
         match request.into_inner().disk.as_str() {
             "d-1" => Ok(Response::new(disk("d-1"))),
+            "d-4" => Ok(Response::new(model::Disk {
+                ready: false,
+                waiting: Some("the pool has no room for its layer".to_owned()),
+                says: None,
+                ..disk("d-4")
+            })),
             other => Err(no_such_disk(other)),
         }
     }

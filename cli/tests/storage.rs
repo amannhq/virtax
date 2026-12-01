@@ -371,3 +371,15 @@ async fn registry_credentials_are_saved_shown_and_removed() {
         "Removed the registry credentials rgc-2.\n"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_says_what_it_waits_for() {
+    let fake = serve("127.41.0.9").await;
+    let output = fake.vx(&["disk", "get", "d-4"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let shown = text(&output.stdout);
+    assert!(
+        shown.contains("      State: making\nWaiting for: the pool has no room for its layer\n"),
+        "{shown}"
+    );
+}

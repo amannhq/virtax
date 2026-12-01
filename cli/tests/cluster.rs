@@ -176,7 +176,7 @@ async fn a_worker_shows_its_processors_and_memory_once_it_has_said_them() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(
         text(&output.stdout),
-        "              Name: w-1\n              Kind: worker\n           Address: w-1.example\n        Membership: serving\n         Placement: included\n            Health: alive\n        Processors: 8\n            Memory: 32 GiB\n     Memory in use: 10 GiB\nMemory reclaimable: 3 GiB\n      Memory given: 40 GiB\n        Overcommit: 1.5\n\n"
+        "              Name: w-1\n              Kind: worker\n           Address: w-1.example\n        Membership: serving\n         Placement: included\n            Health: alive\n        Processors: 8\n            Memory: 32 GiB\n     Memory in use: 10 GiB\nMemory reclaimable: 3 GiB\n      Memory given: 40 GiB\n              Pool: 64 GiB\n         Pool free: 48 GiB\n   Memory put away: 2 GiB\n  Room to put away: 30 GiB\n        Overcommit: 1.5\n\n"
     );
     let output = fake.vx(&["node", "get", "w-2"]).await;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
