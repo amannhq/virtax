@@ -442,12 +442,22 @@ pub fn let_go(at: &Path) -> io::Result<()> {
     classic(c"", &at, c"", libc::MS_REMOUNT | libc::MS_RDONLY, c"")
 }
 
-pub fn power_off() {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Off {
+    PowerOff,
+    Restart,
+}
+
+pub fn turn(off: Off) {
+    let how = match off {
+        Off::PowerOff => libc::RB_POWER_OFF,
+        Off::Restart => libc::RB_AUTOBOOT,
+    };
     // SAFETY: sync and reboot take no pointers; reboot only acts when this process is the machine's init.
     unsafe {
         libc::sync();
         if libc::getpid() == 1 {
-            libc::reboot(libc::RB_POWER_OFF);
+            libc::reboot(how);
         }
     }
 }

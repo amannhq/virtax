@@ -641,21 +641,28 @@ impl Machine {
         };
         self.ends.send_modify(|ends| *ends += 1);
         tracing::info!(?ending, "the command ended");
-        let again = match policy {
-            None => return,
-            Some(WhenItEnds::Restart) => true,
-            Some(WhenItEnds::RestartOnFailure) => ending.failed(),
-            Some(WhenItEnds::Stop) => false,
+        let Some(policy) = policy else {
+            return;
         };
-        if again {
-            tokio::time::sleep(AGAIN).await;
-            let _serial = self.serial.lock().await;
-            if !self.state().stopping {
-                Box::pin(self.run()).await;
+        let again = match (ending.asked(), policy) {
+            (Some(off), _) => Err(off),
+            (None, WhenItEnds::Restart) => Ok(()),
+            (None, WhenItEnds::RestartOnFailure) if ending.failed() => Ok(()),
+            (None, WhenItEnds::RestartOnFailure | WhenItEnds::Stop) => Err(disks::Off::PowerOff),
+        };
+        match again {
+            Ok(()) => {
+                tokio::time::sleep(AGAIN).await;
+                let _serial = self.serial.lock().await;
+                if !self.state().stopping {
+                    Box::pin(self.run()).await;
+                }
             }
-        } else {
-            self.release().await;
-            disks::power_off();
+            Err(off) => {
+                tracing::info!(?off, "the machine goes off");
+                self.release().await;
+                disks::turn(off);
+            }
         }
     }
 

@@ -60,6 +60,14 @@ impl Ending {
     pub fn failed(self) -> bool {
         self != Self::Code(0)
     }
+
+    pub fn asked(self) -> Option<crate::disks::Off> {
+        match self {
+            Self::Signal(libc::SIGHUP) => Some(crate::disks::Off::Restart),
+            Self::Signal(libc::SIGINT) => Some(crate::disks::Off::PowerOff),
+            Self::Signal(_) | Self::Code(_) => None,
+        }
+    }
 }
 
 pub fn signal_name(signal: i32) -> String {
@@ -399,5 +407,20 @@ pub fn join(plan: &Plan, world: Option<BorrowedFd<'_>>) -> io::Result<Joined> {
             Ok(Joined { pid, report })
         }
         _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disks::Off;
+
+    #[test]
+    fn a_process_one_killed_by_hup_asked_to_restart_and_by_int_to_power_off() {
+        assert_eq!(Ending::Signal(libc::SIGHUP).asked(), Some(Off::Restart));
+        assert_eq!(Ending::Signal(libc::SIGINT).asked(), Some(Off::PowerOff));
+        assert_eq!(Ending::Signal(libc::SIGTERM).asked(), None);
+        assert_eq!(Ending::Code(libc::SIGHUP).asked(), None);
+        assert_eq!(Ending::Code(0).asked(), None);
     }
 }
