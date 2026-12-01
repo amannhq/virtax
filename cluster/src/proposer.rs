@@ -94,6 +94,10 @@ pub struct Usage {
     pub memory_reclaimable: Option<u64>,
     pub memory_put_away: Option<u64>,
     pub put_away_room: Option<u64>,
+    pub disk: Option<u64>,
+    pub disk_used: Option<u64>,
+    pub disk_unpushed: Option<u64>,
+    pub disk_cached: Option<u64>,
 }
 
 type Up = NodesClient<InterceptedService<Channel, Carry>>;
@@ -521,6 +525,10 @@ impl nodes_server::Nodes for Nodes {
                     memory_reclaimable: usage.memory_reclaimable,
                     memory_put_away: usage.memory_put_away,
                     put_away_room: usage.put_away_room,
+                    disk: usage.disk,
+                    disk_used: usage.disk_used,
+                    disk_unpushed: usage.disk_unpushed,
+                    disk_cached: usage.disk_cached,
                 },
             );
         }

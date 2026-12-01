@@ -132,6 +132,15 @@ pub enum Told {
     Fetched { point: PointId, state: Vec<u8> },
     Dropped(VolumeName),
     Local(Vec<LocalLayer>),
+    Disk(DiskUsage),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DiskUsage {
+    pub size: u64,
+    pub used: u64,
+    pub unpushed: u64,
+    pub cached: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

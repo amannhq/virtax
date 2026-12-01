@@ -730,6 +730,20 @@ impl Engine {
         }
     }
 
+    pub(super) fn open_layers(&self) -> Vec<Arc<Layer>> {
+        let mut open: Vec<Arc<Layer>> = self
+            .layers
+            .lock()
+            .map(|layers| layers.values().cloned().collect())
+            .unwrap_or_default();
+        if let Ok(pushing) = self.pushing.lock() {
+            open.extend(pushing.iter().cloned());
+        }
+        open.sort_by(|a, b| a.name.cmp(&b.name));
+        open.dedup_by(|a, b| a.name == b.name);
+        open
+    }
+
     pub fn left_to_push(&self) -> Vec<LayerName> {
         self.pushing
             .lock()

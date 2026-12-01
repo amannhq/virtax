@@ -13,6 +13,7 @@ mod pool;
 mod shared;
 mod state;
 mod store;
+mod usage;
 
 use std::collections::HashMap;
 use std::io;
@@ -20,9 +21,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use cluster::{
-    AnyLayer, Asking, Chain, Cluster, LayerName, LocalLayer, MemoryLayerName, NoSuchLayer,
-    NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName, Segment, Told, Use, Volume,
-    VolumeName,
+    AnyLayer, Asking, Chain, Cluster, DiskUsage, LayerName, LocalLayer, MemoryLayerName,
+    NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName, Segment, Told,
+    Use, Volume, VolumeName,
 };
 pub use disk::{Chunks, Disk};
 pub use engine::{Engine, InUse, Refused};

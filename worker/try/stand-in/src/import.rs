@@ -219,7 +219,8 @@ impl engine::Cluster for RecordCluster {
             engine::Told::Warm(_)
             | engine::Told::Fetched { .. }
             | engine::Told::Dropped(_)
-            | engine::Told::Local(_) => {
+            | engine::Told::Local(_)
+            | engine::Told::Disk(_) => {
                 return;
             }
         };

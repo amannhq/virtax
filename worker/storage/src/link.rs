@@ -66,7 +66,7 @@ impl Said {
             Told::Here(layer) => {
                 self.here.insert(layer.clone());
             }
-            Told::Local(_) => {}
+            Told::Local(_) | Told::Disk(_) => {}
         }
     }
 
