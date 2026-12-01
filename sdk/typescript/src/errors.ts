@@ -1,4 +1,4 @@
-import type { CertificateId, DiskId, HostId, MachineId, NetworkId, NodeName, PointId, PortId, StoreId, ZoneId } from "./common.js";
+import type { CertificateId, CredentialId, DiskId, HostId, MachineId, NetworkId, NodeName, PointId, PortId, StoreId, ZoneId } from "./common.js";
 import type { Phase } from "./machine.js";
 
 export type FailureClass = "invalid" | "missing" | "conflict" | "exhausted" | "forbidden" | "unavailable";
@@ -21,6 +21,7 @@ export type Failure = { readonly message: string } & (
   | { class: "missing"; code: "no-such-key"; key: string }
   | { class: "missing"; code: "no-such-pairing" }
   | { class: "missing"; code: "no-such-secret"; store: StoreId; name: string }
+  | { class: "missing"; code: "no-such-credential"; credential: CredentialId }
   | { class: "conflict"; code: "network-in-use"; network: NetworkId }
   | { class: "conflict"; code: "disk-in-use"; disk: DiskId; machine: MachineId }
   | { class: "conflict"; code: "disk-frozen"; disk: DiskId }
@@ -52,6 +53,7 @@ export type Failure = { readonly message: string } & (
   | { class: "invalid"; code: "not-issued"; certificate: CertificateId }
   | { class: "invalid"; code: "unneeded-certificate" }
   | { class: "invalid"; code: "over-most"; most: { cpus: number; memory: number } }
+  | { class: "invalid"; code: "other-registry"; credential: CredentialId; registry: string; image: string }
   | { class: "exhausted"; code: "no-room" }
   | { class: "exhausted"; code: "no-free-port"; address?: string }
   | { class: "forbidden"; code: "unproven" }

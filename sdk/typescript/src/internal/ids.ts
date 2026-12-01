@@ -13,6 +13,7 @@ export const prefixes = {
   certificate: "crt_",
   zone: "zon_",
   store: "sto_",
+  credential: "rgc_",
   key: "key_",
 } as const;
 

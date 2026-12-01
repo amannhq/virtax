@@ -3,11 +3,13 @@ import type { Disk, Disks } from "../disk.js";
 import type { EfiImage, EfiResume, Images, OciImage, OciResume } from "../image.js";
 import type { Network, Networks } from "../network.js";
 import type { EfiPoint, OciPoint } from "../point.js";
+import type { RegistryCredential } from "../registry.js";
 import type { SecretRef, SecretStore, Secrets } from "../secret.js";
 import { VirtaxError } from "../errors.js";
 import { bytes, describing, described, matching, present, ref } from "./convert.js";
 import { inward, outward } from "./ids.js";
 import { mac, secretRefIn, type Machines$ } from "./machines.js";
+import { passwordIn } from "./registries.js";
 import type { Wire } from "./wire.js";
 
 type W = Record<string, any>;
@@ -127,15 +129,17 @@ export class Images$ implements Images {
     private readonly disks: Disks$,
   ) {}
 
-  oci(reference: string, options?: { credentials?: { username: string; password: string | SecretRef } } & Described & Cancel): Promise<OciImage>;
+  oci(reference: string, options?: { credentials?: Ref<RegistryCredential> | { username: string; password: string | SecretRef } } & Described & Cancel): Promise<OciImage>;
   oci(disk: Ref<Disk>, options?: Cancel): Promise<OciImage>;
-  async oci(from: string | Ref<Disk>, options: { credentials?: { username: string; password: string | SecretRef } } & Described & Cancel = {}): Promise<OciImage> {
+  async oci(from: string | Ref<Disk>, options: { credentials?: Ref<RegistryCredential> | { username: string; password: string | SecretRef } } & Described & Cancel = {}): Promise<OciImage> {
     const cancel: Cancel = options.signal !== undefined ? { signal: options.signal } : {};
     if (typeof from === "string" && !from.startsWith("dsk_")) {
       const request: W = { image: from, ...describing(options) };
-      if (options.credentials !== undefined) {
-        const { username, password } = options.credentials;
-        request["credentials"] = { username, ...(typeof password === "string" ? { text: password } : { secret: secretRefIn(password) }) };
+      const credentials = options.credentials;
+      if (typeof credentials === "string" || (credentials !== undefined && "id" in credentials)) {
+        request["credential"] = inward("credential", ref(credentials));
+      } else if (credentials !== undefined) {
+        request["credentials"] = { username: credentials.username, ...passwordIn(credentials.password) };
       }
       const made = await this.wire.unary("Disk", "FromImage", request, cancel);
       return ociImage(await this.disks.readyRaw(outward("disk", made["id"]), cancel));
