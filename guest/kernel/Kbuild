@@ -1,6 +1,6 @@
 obj-m := virtax_guest.o
 virtax_guest-y := c/main.o guest.o
-ccflags-y := -flto
+ccflags-y := -flto -Werror -Wno-duplicate-decl-specifier
 OBJECT_FILES_NON_STANDARD := y
 
 quiet_cmd_zig = ZIG [M]  $@
