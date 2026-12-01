@@ -316,11 +316,26 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
         }
         let here: BTreeSet<MachineId> = state.here(&node).map(|(id, _)| id.clone()).collect();
+        let kept: BTreeSet<MachineId> = self
+            .running
+            .iter()
+            .filter(|(id, running)| {
+                !here.contains(*id) && runs_elsewhere_by_mistake(&state, id, running.phase)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &kept {
+            let on = state
+                .machines
+                .get(id)
+                .and_then(|machine| machine.on.clone());
+            tracing::warn!(%id, ?on, "the state places the machine on another worker, but it runs here and nothing moved it: it is kept running here");
+        }
         let gone: Vec<MachineId> = self
             .running
             .keys()
             .chain(self.held.0.keys())
-            .filter(|id| !here.contains(*id))
+            .filter(|id| !here.contains(*id) && !kept.contains(*id))
             .cloned()
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -1434,6 +1449,13 @@ enum Steer {
     Pause,
     Resume,
     Stop,
+}
+
+fn runs_elsewhere_by_mistake(state: &State, id: &MachineId, phase: Phase) -> bool {
+    matches!(phase, Phase::Running | Phase::Paused)
+        && state.machines.get(id).is_some_and(|machine| {
+            matches!(machine.wanted, Phase::Running | Phase::Paused) && machine.on.is_some()
+        })
 }
 
 fn idle_volumes(

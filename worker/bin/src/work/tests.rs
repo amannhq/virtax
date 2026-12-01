@@ -1559,3 +1559,68 @@ fn a_warm_volume_no_machine_here_uses_is_idle() {
         .is_empty()
     );
 }
+
+#[test]
+fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
+    let mut state = State::new(64 * MIB, Vec::new());
+    let machine = |on: Option<&str>, wanted: Phase| Machine {
+        shape: Shape {
+            cpus: 1,
+            memory: 64 * MIB,
+            boot: "root".into(),
+            nets: Vec::new(),
+        },
+        boot: Boot::Kernel {
+            kernel: "/kernel".into(),
+            command_line: String::new(),
+            assets: None,
+        },
+        disks: Vec::new(),
+        on: on.map(NodeName::from),
+        phase: wanted,
+        wanted,
+        from: None,
+        begin: None,
+        regions: Vec::new(),
+    };
+    state
+        .machines
+        .insert("moved".into(), machine(Some("worker-1"), Phase::Running));
+    state
+        .machines
+        .insert("stopping".into(), machine(Some("worker-1"), Phase::Stopped));
+    state
+        .machines
+        .insert("hibernating".into(), machine(None, Phase::Hibernated));
+    let id = |name: &str| MachineId::from(name);
+    assert!(runs_elsewhere_by_mistake(
+        &state,
+        &id("moved"),
+        Phase::Running
+    ));
+    assert!(runs_elsewhere_by_mistake(
+        &state,
+        &id("moved"),
+        Phase::Paused
+    ));
+    assert!(!runs_elsewhere_by_mistake(
+        &state,
+        &id("moved"),
+        Phase::Stopped
+    ));
+    assert!(!runs_elsewhere_by_mistake(
+        &state,
+        &id("stopping"),
+        Phase::Running
+    ));
+    assert!(!runs_elsewhere_by_mistake(
+        &state,
+        &id("hibernating"),
+        Phase::Running
+    ));
+    assert!(!runs_elsewhere_by_mistake(
+        &state,
+        &id("removed"),
+        Phase::Running
+    ));
+}
