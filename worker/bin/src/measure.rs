@@ -107,7 +107,12 @@ pub fn host_memory() -> u64 {
     memory_total(&read("/proc/meminfo")).unwrap_or(0)
 }
 
-pub async fn measure<C: Cluster>(cluster: Arc<C>, stop: CancellationToken, putting_away: bool) {
+pub async fn measure<C: Cluster>(
+    cluster: Arc<C>,
+    stop: CancellationToken,
+    putting_away: bool,
+    heard: Arc<crate::link::Hearing>,
+) {
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
     let mut before = ticks(&read("/proc/stat"));
     let mut every = tokio::time::interval(EVERY);
@@ -119,6 +124,7 @@ pub async fn measure<C: Cluster>(cluster: Arc<C>, stop: CancellationToken, putti
         }
         let after = ticks(&read("/proc/stat"));
         let away = putting_away.then(crate::away::held).flatten();
+        let disk = heard.disk();
         let usage = Usage {
             load: load(&read("/proc/loadavg"), cpus).unwrap_or(0.0),
             cpu: match (before, after) {
@@ -132,6 +138,10 @@ pub async fn measure<C: Cluster>(cluster: Arc<C>, stop: CancellationToken, putti
             memory_reclaimable: memory_reclaimable(&read("/proc/meminfo")),
             memory_put_away: away.map(|(put_away, _)| put_away),
             put_away_room: away.map(|(_, room)| room),
+            disk: disk.map(|disk| disk.size),
+            disk_used: disk.map(|disk| disk.used),
+            disk_unpushed: disk.map(|disk| disk.unpushed),
+            disk_cached: disk.map(|disk| disk.cached),
         };
         before = after;
         crate::metered::usage(&usage);

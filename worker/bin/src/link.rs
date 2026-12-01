@@ -154,6 +154,16 @@ pub struct Hearing {
     changed: watch::Sender<u64>,
     unanswered: Mutex<Vec<Order>>,
     last_heard: Mutex<Instant>,
+    disk: Mutex<Option<Disk>>,
+}
+
+/// The worker's own disk for local data, as the storage server last told it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Disk {
+    pub size: u64,
+    pub used: u64,
+    pub unpushed: u64,
+    pub cached: u64,
 }
 
 impl Default for Hearing {
@@ -163,6 +173,7 @@ impl Default for Hearing {
             changed: watch::Sender::default(),
             unanswered: Mutex::default(),
             last_heard: Mutex::new(Instant::now()),
+            disk: Mutex::new(None),
         }
     }
 }
@@ -209,6 +220,20 @@ impl Order {
 }
 
 impl Hearing {
+    pub fn disk(&self) -> Option<Disk> {
+        *self
+            .disk
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn told_disk(&self, disk: Disk) {
+        *self
+            .disk
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(disk);
+    }
+
     fn change(&self, change: impl FnOnce(&mut Heard)) {
         change(&mut self.heard.lock().expect("what was heard is not poisoned"));
         self.changed.send_modify(|generation| *generation += 1);
@@ -546,6 +571,12 @@ async fn hear<C: Cluster>(
                         *size = (*size).max(seen.size);
                     }
                 }
+                T::Disk(disk) => heard.told_disk(Disk {
+                    size: disk.size,
+                    used: disk.used,
+                    unpushed: disk.unpushed,
+                    cached: disk.cached,
+                }),
                 T::Local(local) => {
                     let layers: Vec<LocalLayer> = local
                         .layers
@@ -641,7 +672,13 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
                 .collect(),
             by: node.clone(),
         },
-        T::Failed(_) | T::Warm(_) | T::Dropped(_) | T::Fetched(_) | T::Local(_) | T::Sizes(_) => {
+        T::Failed(_)
+        | T::Warm(_)
+        | T::Dropped(_)
+        | T::Fetched(_)
+        | T::Local(_)
+        | T::Sizes(_)
+        | T::Disk(_) => {
             return None;
         }
     })
