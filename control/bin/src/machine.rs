@@ -105,8 +105,17 @@ impl Api {
     }
 
     fn new_devices(&self, _state: &State, devices: Vec<Device>) -> Result<Vec<NewDevice>, Status> {
-        let block = self.cluster.common().addresses.as_str().to_owned();
+        let common = self.cluster.common();
+        let block = common.addresses.as_str().to_owned();
         addresses(&block)?;
+        let kept: Vec<String> = common
+            .host_services
+            .iter()
+            .map(|service| {
+                let at = service.at.to_string();
+                at.parse::<Ipv4Addr>().map_or(at, |at| at.to_string())
+            })
+            .collect();
         devices
             .into_iter()
             .map(|device| {
@@ -119,6 +128,7 @@ impl Api {
                         egress: net.egress,
                         names: crate::limits::names(&net.names)?,
                         pick_from: block.clone(),
+                        kept: kept.clone(),
                     }),
                     None => return Err(Status::invalid_argument("a device is a block or a net")),
                 };

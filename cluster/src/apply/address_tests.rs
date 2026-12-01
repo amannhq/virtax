@@ -89,6 +89,7 @@ fn create(id: &str, disk: &str, network: &str) -> proto::Change {
                 egress: None,
                 names: Vec::new(),
                 pick_from: String::from("10.64.0.0/10"),
+                kept: Vec::new(),
             })),
         }],
         on: String::from("w1"),
@@ -134,4 +135,39 @@ fn creates_proposed_together_get_addresses_of_their_own() {
     }
     assert_eq!(seen.len(), 30);
     assert!(!seen.contains("10.64.0.1"), "the gateway is never given");
+}
+
+fn with_kept(create: proto::Change, address: &str, kept: &str) -> proto::Change {
+    let mut create = create;
+    if let Some(Change::CreateMachine(machine)) = &mut create.change
+        && let Some(proto::new_device::Kind::Net(net)) = &mut machine.devices[0].kind
+    {
+        net.address = String::from(address);
+        net.kept = vec![String::from(kept)];
+    }
+    create
+}
+
+#[test]
+fn no_net_is_given_a_host_service_s_address() {
+    let mut state = cluster();
+    disk(&mut state, "d1");
+    disk(&mut state, "d2");
+    let placed: proto::Placed = done(apply(
+        &mut state,
+        with_kept(create("m1", "d1", "n1"), "", "10.64.0.2"),
+    ));
+    let address = nets(placed.shape.as_ref())
+        .find_map(|net| net.address.clone())
+        .unwrap();
+    assert_eq!(address, "10.64.0.3");
+    match apply(
+        &mut state,
+        with_kept(create("m2", "d2", "n1"), "10.64.0.2", "10.64.0.2"),
+    ) {
+        Outcome::Refused(refusal) => {
+            assert_eq!(refusal.detail_type, "virtax.machine.AddressTaken");
+        }
+        Outcome::Done(answer) => panic!("a net took a host service's address: {answer:?}"),
+    }
 }
