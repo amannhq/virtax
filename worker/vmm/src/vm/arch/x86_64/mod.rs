@@ -1,8 +1,10 @@
 mod acpi;
 mod boot;
 mod cpu;
+mod firmware;
 mod layout;
 mod legacy;
+mod smbios;
 mod state;
 
 use std::sync::{Arc, Mutex};
@@ -38,22 +40,47 @@ pub fn create(vm: &VmFd) -> anyhow::Result<()> {
 const FIRST_PROCESSOR: u32 = layout::LAPIC as u32;
 const NMI: u32 = 0b100 << 8;
 
-pub fn tell(vm: &VmFd, hotplug: &Hotplug) -> anyhow::Result<()> {
+pub fn tell(vm: &VmFd, hotplug: &Hotplug, how: &Boot) -> anyhow::Result<()> {
     hotplug.raise(Event::Generation)?;
-    vm.signal_msi(kvm_msi {
-        address_lo: FIRST_PROCESSOR,
-        data: NMI,
-        ..Default::default()
-    })?;
+    if let Boot::Kernel { .. } = how {
+        vm.signal_msi(kvm_msi {
+            address_lo: FIRST_PROCESSOR,
+            data: NMI,
+            ..Default::default()
+        })?;
+    }
     Ok(())
 }
 
 pub fn windows(size: u64) -> Vec<(u64, u64)> {
-    vec![
+    let below = layout::mmio64(size) - layout::top(size);
+    [
         (layout::MMIO32, layout::MMIO32_SIZE),
+        (layout::top(size), below),
         (layout::mmio64(size), layout::MMIO64_SIZE),
     ]
+    .into_iter()
+    .filter(|(_, length)| *length > 0)
+    .collect()
 }
+
+pub fn host_bridge(how: &Boot) -> Option<pci::Identity> {
+    match how {
+        Boot::Kernel { .. } => None,
+        Boot::Firmware { .. } => Some(pci::Identity {
+            vendor: HOST_BRIDGE_VENDOR,
+            device: HOST_BRIDGE_DEVICE,
+            revision: 0,
+            class: HOST_BRIDGE_CLASS,
+            subsystem_vendor: 0,
+            subsystem: 0,
+        }),
+    }
+}
+
+const HOST_BRIDGE_VENDOR: u16 = 0x8086;
+const HOST_BRIDGE_DEVICE: u16 = 0x0d57;
+const HOST_BRIDGE_CLASS: u32 = 0x06_0000;
 
 pub fn assets(size: u64) -> u64 {
     layout::assets(size)
@@ -99,33 +126,82 @@ pub fn devices(
     }
 }
 
-pub fn boot(memory: &GuestMemoryMmap, size: u64, cpus: u8, how: &Boot) -> anyhow::Result<u64> {
-    let Boot::Kernel {
-        kernel,
-        command_line,
-        initramfs,
-    } = how
-    else {
-        anyhow::bail!("booting by firmware is not built");
-    };
-    acpi::write(memory, size, cpus)?;
-    let entry = boot::load(
-        memory,
-        size,
-        &boot::Kernel {
-            kernel,
-            command_line,
-            initramfs: initramfs.as_ref(),
-        },
-    )?;
-    cpu::long_mode(memory)?;
-    Ok(entry)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry {
+    Kernel(u64),
+    Firmware(u64),
 }
 
-pub fn processor(kvm: &Kvm, vcpu: &VcpuFd, id: u8, count: u8, entry: u64) -> anyhow::Result<()> {
+pub fn firmware_devices(ports: &mut Bus, how: &Boot) {
+    if let Boot::Firmware { .. } = how {
+        ports.insert(
+            u64::from(layout::ACPI_TIMER),
+            4,
+            shared(legacy::AcpiTimer::default()),
+        );
+    }
+}
+
+pub fn boot(
+    memory: &GuestMemoryMmap,
+    size: u64,
+    cpus: u8,
+    how: &Boot,
+    machine: &str,
+) -> anyhow::Result<Entry> {
+    let timer = match how {
+        Boot::Kernel { .. } => None,
+        Boot::Firmware { .. } => Some(layout::ACPI_TIMER),
+    };
+    acpi::write(memory, size, cpus, timer)?;
+    match how {
+        Boot::Kernel {
+            kernel,
+            command_line,
+            initramfs,
+        } => {
+            let entry = boot::load(
+                memory,
+                size,
+                &boot::Kernel {
+                    kernel,
+                    command_line,
+                    initramfs: initramfs.as_ref(),
+                },
+            )?;
+            cpu::long_mode(memory)?;
+            Ok(Entry::Kernel(entry))
+        }
+        Boot::Firmware { firmware } => {
+            let entry = firmware::load(memory, size, firmware)?;
+            smbios::write(memory, machine)?;
+            cpu::protected_mode(memory)?;
+            Ok(Entry::Firmware(entry))
+        }
+    }
+}
+
+pub fn processor(kvm: &Kvm, vcpu: &VcpuFd, id: u8, count: u8, entry: Entry) -> anyhow::Result<()> {
     vcpu.set_cpuid2(&cpu::cpuid(kvm, u32::from(id), u32::from(count))?)?;
     cpu::msrs(vcpu)?;
-    cpu::registers(vcpu, entry)?;
+    match entry {
+        Entry::Kernel(entry) => cpu::registers(vcpu, entry)?,
+        Entry::Firmware(entry) if id == 0 => cpu::pvh_registers(vcpu, entry)?,
+        Entry::Firmware(_) => {}
+    }
     cpu::local_interrupts(vcpu)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_that_ends_between_two_gib_is_followed_by_a_window() {
+        assert_eq!(windows(1 << 30).len(), 2);
+        let size = (7 << 29) + (1 << 28);
+        let top = layout::HIGH + size - layout::LOW_END;
+        assert!(windows(size).contains(&(top, layout::mmio64(size) - top)));
+    }
 }
