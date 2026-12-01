@@ -580,3 +580,125 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
     }
     state
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disk_name(name: &str) -> Option<cluster::StoredLayerName> {
+        Some(cluster::StoredLayerName {
+            name: Some(stored_layer_name::Name::Disk(name.into())),
+        })
+    }
+
+    #[test]
+    fn the_cluster_state_reads_as_the_worker_state() {
+        let agreed = cluster::State {
+            volumes: vec![cluster::Volume {
+                name: "dsk_a".into(),
+                size: 64 << 20,
+                chain: vec![
+                    ChainLayer {
+                        layer: "image".into(),
+                        is: chain_layer::Is::Frozen.into(),
+                    },
+                    ChainLayer {
+                        layer: "live".into(),
+                        is: chain_layer::Is::Live.into(),
+                    },
+                ],
+                open: None,
+            }],
+            segments: vec![cluster::Segment {
+                on: "storage-1".into(),
+                at: 0,
+                r#use: Some(segment::Use::Sealed(segment::Sealed {
+                    layer: disk_name("image"),
+                })),
+            }],
+            layers: vec![cluster::StoredLayer {
+                layer: disk_name("image"),
+                whole: true,
+                here: Vec::new(),
+            }],
+            machines: vec![cluster::Placed {
+                id: "mch_a".into(),
+                on: Some("worker-0".into()),
+                phase: model::Phase::Stopped.into(),
+                wanted: model::Phase::Running.into(),
+                shape: Some(model::Shape {
+                    cpus: 2,
+                    memory: 256 << 20,
+                    kind: model::Kind::Oci.into(),
+                    devices: vec![
+                        model::Device {
+                            kind: Some(device::Kind::Block(model::BlockDevice {
+                                name: "root".into(),
+                                disk: "dsk_a".into(),
+                                mount_at: None,
+                            })),
+                        },
+                        model::Device {
+                            kind: Some(device::Kind::Net(model::NetDevice {
+                                name: "eth0".into(),
+                                network: "net_a".into(),
+                                address: Some("10.64.0.2".into()),
+                                egress: None,
+                            })),
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                inside: Some(model::Inside {
+                    run: Some(model::Run {
+                        command: vec!["/bin/true".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            making: vec![cluster::Making {
+                disk: "dsk_a".into(),
+                from: Some(cluster::making::From::Image("alpine".into())),
+                credentials: None,
+            }],
+            ..Default::default()
+        };
+        let fitted = Fitted {
+            kernel: "/kernel".into(),
+            command_line: "plain".into(),
+            inside: Some(Inside {
+                assets: "/assets".into(),
+                library: "init-1".into(),
+            }),
+        };
+        let state = from_cluster(&agreed, &fitted);
+        let volume = &state.volumes[&VolumeName::from("dsk_a")];
+        assert_eq!(volume.frozen, vec![LayerName::from("image")]);
+        assert_eq!(volume.live, Some(LayerName::from("live")));
+        let image = &state.layers[&LayerName::from("image")];
+        assert!(image.is_whole());
+        assert_eq!(image.segments.len(), 1);
+        let machine = &state.machines[&MachineId::from("mch_a")];
+        assert_eq!(machine.on, Some(NodeName::from("worker-0")));
+        assert_eq!(
+            (machine.phase, machine.wanted),
+            (Phase::Stopped, Phase::Running)
+        );
+        assert_eq!(machine.disks[0].name, BlockName::from("boot"));
+        assert_eq!(machine.shape.nets[0].address, "10.64.0.2");
+        assert!(machine.boot.command_line.ends_with("--library init-1"));
+        assert_eq!(machine.boot.assets, Some(PathBuf::from("/assets")));
+        assert!(machine.begin.is_some());
+        let making = &state.making[&VolumeName::from("dsk_a")];
+        assert_eq!(making.layer, LayerName::from("image"));
+        assert_eq!(
+            making.source,
+            Source::Image {
+                image: "alpine".into(),
+                size: 0
+            }
+        );
+    }
+}
