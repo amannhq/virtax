@@ -340,7 +340,7 @@ unsafe fn mounts_of_its_own() {
             std::ptr::null(),
             c"/".as_ptr(),
             std::ptr::null(),
-            libc::MS_REC | libc::MS_PRIVATE,
+            libc::MS_REC | libc::MS_SLAVE,
             std::ptr::null(),
         );
         libc::umount2(c"/proc".as_ptr(), libc::MNT_DETACH);
