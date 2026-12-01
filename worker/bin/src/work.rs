@@ -186,6 +186,7 @@ pub struct Worker<C, P> {
     asked: Option<tokio::sync::mpsc::Receiver<crate::peers::Asking>>,
     expecting: BTreeMap<MachineId, Expected>,
     waits: Waits,
+    lives: BTreeMap<VolumeName, LayerName>,
     asked_local: Instant,
     absent: Option<Absent>,
     guests: crate::services::Guests,
@@ -268,6 +269,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             asked: None,
             expecting: BTreeMap::new(),
             waits: Waits::default(),
+            lives: BTreeMap::new(),
             asked_local: Instant::now(),
             absent: None,
             guests: crate::services::Guests::default(),
@@ -616,6 +618,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
         }
         self.drop_idle_volumes(&state);
+        self.freeze_what_the_state_froze(&state);
         self.make_disks(&state);
         self.route();
         if let Err(error) = self.give_up_layers() {
@@ -715,6 +718,38 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
         }
         Ok(())
+    }
+
+    fn freeze_what_the_state_froze(&mut self, state: &State) {
+        let open: BTreeSet<VolumeName> = self
+            .running
+            .keys()
+            .filter_map(|id| state.machines.get(id))
+            .flat_map(|machine| machine.disks.iter().map(|disk| disk.volume.clone()))
+            .collect();
+        self.lives.retain(|volume, _| open.contains(volume));
+        let heard = self.parts.link.heard.read(|heard| heard.frozen.clone());
+        for (volume, live) in heard {
+            if open.contains(&volume) {
+                self.lives.insert(volume, live);
+            }
+        }
+        let behind: Vec<(VolumeName, LayerName)> = self
+            .lives
+            .iter()
+            .filter_map(|(volume, here)| {
+                let named = state.volumes.get(volume)?.live.clone()?;
+                (named != *here).then(|| (volume.clone(), named))
+            })
+            .collect();
+        for (volume, live) in behind {
+            tracing::info!(%volume, %live, "the state names a new live layer for a volume open here: it is frozen here too");
+            self.parts.link.order(Order::Freeze {
+                volume: volume.clone(),
+                live: live.clone(),
+            });
+            self.lives.insert(volume, live);
+        }
     }
 
     fn drop_idle_volumes(&self, state: &State) {
@@ -1012,6 +1047,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             None => None,
         };
         self.warm(&wanted.disks).await?;
+        for disk in &wanted.disks {
+            if let Some(live) = state
+                .volumes
+                .get(&disk.volume)
+                .and_then(|volume| volume.live.clone())
+            {
+                self.lives.insert(disk.volume.clone(), live);
+            }
+        }
         let regions: Vec<Region> = match &from {
             Some(taken) => taken.memory.clone(),
             None => vec![Region {

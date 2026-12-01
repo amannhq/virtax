@@ -483,6 +483,7 @@ struct FakeStorage {
     cluster: Arc<Local>,
     kept: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     here: Arc<Mutex<Here>>,
+    lives: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 #[derive(Default)]
@@ -513,9 +514,23 @@ impl FakeStorage {
     fn answer(&self, order: wire::ordered::Order) -> Vec<Told> {
         use wire::ordered::Order as O;
         match order {
-            O::Warm(warm) => vec![told(wire::told::Told::Warm(wire::TellWarm {
-                volume: warm.volume,
-            }))],
+            O::Warm(warm) => {
+                if let Some(live) = self
+                    .cluster
+                    .state()
+                    .volumes
+                    .get(&VolumeName::from(warm.volume.as_str()))
+                    .and_then(|volume| volume.live.clone())
+                {
+                    self.lives
+                        .lock()
+                        .unwrap()
+                        .insert(warm.volume.clone(), live.0);
+                }
+                vec![told(wire::told::Told::Warm(wire::TellWarm {
+                    volume: warm.volume,
+                }))]
+            }
             O::Drop(drop) => {
                 self.here.lock().unwrap().dropped.push(drop.volume.clone());
                 vec![told(wire::told::Told::Dropped(wire::TellDropped {
@@ -545,11 +560,18 @@ impl FakeStorage {
             }
             O::Freeze(freeze) => {
                 let old = self
-                    .cluster
-                    .state()
-                    .volumes
-                    .get(&VolumeName::from(freeze.volume.as_str()))
-                    .and_then(|volume| volume.live.clone());
+                    .lives
+                    .lock()
+                    .unwrap()
+                    .insert(freeze.volume.clone(), freeze.live.clone())
+                    .map(LayerName::from)
+                    .or_else(|| {
+                        self.cluster
+                            .state()
+                            .volumes
+                            .get(&VolumeName::from(freeze.volume.as_str()))
+                            .and_then(|volume| volume.live.clone())
+                    });
                 let mut said = vec![told(wire::told::Told::Frozen(wire::TellFrozen {
                     volume: freeze.volume,
                     live: freeze.live,
@@ -706,6 +728,7 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
         cluster: local.clone(),
         kept: Arc::default(),
         here: Arc::default(),
+        lives: Arc::default(),
     };
     let serving = {
         let (at, stop) = (link_at.clone(), stop.clone());
@@ -918,6 +941,7 @@ async fn a_restarted_worker_finds_its_machines_and_spare_vmms_again() {
                 cluster: local.clone(),
                 kept: Arc::default(),
                 here: Arc::default(),
+                lives: Arc::default(),
             },
         );
         tokio::spawn(async move {
@@ -1437,6 +1461,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
                 cluster: local.clone(),
                 kept: Arc::default(),
                 here: Arc::default(),
+                lives: Arc::default(),
             },
         );
         tokio::spawn(async move {
@@ -1654,6 +1679,7 @@ async fn an_oci_machine_is_running_only_once_its_init_has_answered_begin() {
                 cluster: local.clone(),
                 kept: Arc::default(),
                 here: Arc::default(),
+                lives: Arc::default(),
             },
         );
         tokio::spawn(async move {
@@ -1882,6 +1908,7 @@ async fn a_layer_absent_twice_while_the_cluster_moves_on_is_ordered_forgotten() 
         ),
         kept: Arc::default(),
         here: here.clone(),
+        lives: Arc::default(),
     };
     let stop = CancellationToken::new();
     let at = directory.path().join("link.sock");
@@ -1968,6 +1995,7 @@ async fn a_machine_moving_away_is_held_put_in_the_pool_handed_over_and_let_go_on
                 cluster: local.clone(),
                 kept: Arc::default(),
                 here: Arc::default(),
+                lives: Arc::default(),
             },
         );
         tokio::spawn(async move {
@@ -2125,6 +2153,7 @@ async fn an_oci_machine_is_shut_down_through_init_before_its_vmm_is_stopped() {
                 cluster: local.clone(),
                 kept: Arc::default(),
                 here: Arc::default(),
+                lives: Arc::default(),
             },
         );
         tokio::spawn(async move {
@@ -2364,6 +2393,7 @@ async fn a_paused_machine_moves_and_is_let_go_once_it_is_paused_there() {
                 cluster: local.clone(),
                 kept: Arc::default(),
                 here: Arc::default(),
+                lives: Arc::default(),
             },
         );
         tokio::spawn(async move {
@@ -2542,6 +2572,7 @@ async fn a_machine_wanted_paused_is_started_paused_and_never_runs() {
                 cluster: local.clone(),
                 kept: Arc::default(),
                 here: Arc::default(),
+                lives: Arc::default(),
             },
         );
         tokio::spawn(async move {
@@ -2656,6 +2687,7 @@ async fn a_machine_that_writes_much_is_moved_in_rounds_until_one_leaves_little()
                 cluster: local.clone(),
                 kept: Arc::default(),
                 here: Arc::default(),
+                lives: Arc::default(),
             },
         );
         tokio::spawn(async move {
@@ -2787,6 +2819,135 @@ async fn a_machine_that_writes_much_is_moved_in_rounds_until_one_leaves_little()
     })
     .await
     .expect("the worker lets the machine go once it runs on the other worker");
+
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let _ = serving.await;
+}
+
+#[tokio::test]
+async fn a_live_layer_the_state_froze_under_a_running_machine_is_frozen_and_made_whole_here() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || {
+                State::new(
+                    64 * MIB,
+                    vec![Stretch {
+                        on: "pool".into(),
+                        from: 0,
+                        to: 1 << 30,
+                    }],
+                )
+            },
+        )
+        .unwrap(),
+    );
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let serving = {
+        let (at, stop, storage) = (
+            link_at.clone(),
+            stop.clone(),
+            FakeStorage {
+                cluster: local.clone(),
+                kept: Arc::default(),
+                here: Arc::default(),
+                lives: Arc::default(),
+            },
+        );
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        })
+    };
+    let processes = Arc::new(FakeProcesses::default());
+    let memory = FakeMemory::default();
+    let sockets = Sockets::default();
+    want(
+        &local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: Vec::new(),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+        },
+    )
+    .await;
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(link_at, local.clone()),
+        memory: Arc::new(memory.clone()),
+        processes: processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: sockets.clone(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let working = tokio::spawn(worker.work(stop.clone()));
+    want(&local, phase_of("m", Phase::Running)).await;
+
+    let old = local.state().volumes[&VolumeName::from("m.root")]
+        .live
+        .clone()
+        .expect("a live layer");
+    local
+        .change(|state| {
+            state.apply(&Change::Frozen {
+                volume: "m.root".into(),
+                live: "m.root.copied".into(),
+            })
+        })
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !local
+            .state()
+            .layers
+            .get(&old)
+            .is_some_and(|layer| layer.is_whole())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the layer the state froze is frozen here and whole in the pool");
 
     stop.cancel();
     working.await.unwrap().unwrap();

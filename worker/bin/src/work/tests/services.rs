@@ -321,6 +321,7 @@ impl Trial {
                     cluster: local.clone(),
                     kept: Arc::default(),
                     here: Arc::default(),
+                    lives: Arc::default(),
                 },
             );
             tokio::spawn(async move {
