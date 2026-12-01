@@ -23,10 +23,11 @@ cargo build --release --package virtax-control --package virtax-console
 
 ssh "$host" "if ls $work/*.pid >/dev/null 2>&1; then echo 'control nodes are up already; run down first' >&2; exit 1; fi; mkdir -p $work"
 scp -q target/release/virtax-control target/release/virtax-console "$host:$work/"
-ssh "$host" VIRTAX_CONTROL_RANGES="'${VIRTAX_CONTROL_RANGES:-}'" bash -s -- "$count" <<REMOTE
+ssh "$host" VIRTAX_CONTROL_RANGES="'${VIRTAX_CONTROL_RANGES:-}'" VIRTAX_CONTROL_NAME_SERVERS="'${VIRTAX_CONTROL_NAME_SERVERS:-}'" bash -s -- "$count" <<REMOTE
 set -euo pipefail
 cd $work
 count=\$1
+servers=\${VIRTAX_CONTROL_NAME_SERVERS:-'"1.1.1.1", "8.8.8.8"'}
 umask 077
 [ -s kek ] || openssl rand -hex 32 >kek
 [ -s node-key ] || openssl rand -hex 32 >node-key
@@ -52,8 +53,10 @@ controls = [\${controls%, }]
 kek = "\$(cat kek)"
 node_key = "\$(cat node-key)"
 ranges = [\${VIRTAX_CONTROL_RANGES:-}]
+name_servers = [\$servers]
 default_issuer = "${VIRTAX_CONTROL_DEFAULT_ISSUER:-try}"
 \$(cat common.toml 2>/dev/null || true)
+\$(cat sign-in.toml 2>/dev/null || true)
 
 [[common.issuers]]
 kind = "ca"
@@ -97,6 +100,7 @@ for n in \$(seq 0 \$((count - 1))); do
     done
     if ss -ltn | grep -q "\$address:7480 "; then echo "its console answers at \$address:7480"; else echo "its console did not start; see $work/console-\$n.log" >&2; fi
 done
+[ -e sign-in.toml ] && echo "sign-in.toml on $host added the sign-in provider"
 [ -e issuers.toml ] && echo "issuers.toml on $host added its issuers; the default issuer is ${VIRTAX_CONTROL_DEFAULT_ISSUER:-try}"
 echo "the node key is in $host:$work/node-key; on $host, ./virtax-control --config ctl-0.toml key --name NAME in $work makes an API key"
 REMOTE
