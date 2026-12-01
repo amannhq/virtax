@@ -5038,12 +5038,15 @@ dependencies = [
 name = "virtax-init"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "http-body",
  "libc",
  "libloading",
  "nix 0.32.0",
  "prost",
  "prost-types",
+ "serde",
+ "serde_json",
  "sha2 0.11.1",
  "signal-hook",
  "tempfile",
