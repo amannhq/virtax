@@ -9,7 +9,9 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming};
-use virtax_machine::{CannotSave, CannotStart, Machine, NoBootBlock, Phase, WrongPhase};
+use virtax_machine::{
+    Bytes, CannotSave, CannotStart, Machine, Most, NoBootBlock, OverMost, Phase, WrongPhase,
+};
 use virtax_program::failure;
 
 use crate::assets::{Shown, Ungained, Unmade, Within};
@@ -17,7 +19,7 @@ use crate::fitting::{Fittings, Largest, Mismatch, Saved, Tap, TapName};
 use crate::proto::{self, vmm_server};
 use crate::storage::Storage;
 use crate::vm::bus::lock;
-use crate::vm::{Backing, Beginning, Ending, Setup, Vm};
+use crate::vm::{Backing, Beginning, Ending, Setup, Unresizable, Vm};
 
 const CONSOLE_BACKLOG: usize = 4096;
 const TYPING_PAUSE: Duration = Duration::from_millis(2);
@@ -86,6 +88,25 @@ fn wrong_phase(phase: Phase) -> Status {
             phase: virtax_machine::proto::Phase::from(phase).into(),
         },
     )
+}
+
+fn over_most(most: Most) -> Status {
+    failure(
+        Code::InvalidArgument,
+        OverMost { most },
+        "virtax.machine.OverMost",
+        &virtax_machine::proto::OverMost {
+            most: Some(most.into()),
+        },
+    )
+}
+
+fn sized(held: &mut Held) {
+    if let Some(vm) = &held.vm {
+        let size = vm.size();
+        held.machine.cpus = size.cpus;
+        held.machine.memory = Bytes(size.memory);
+    }
 }
 
 fn cannot_start(why: String) -> Status {
@@ -239,16 +260,37 @@ impl Shared {
                 Vm::start(setup, Beginning::Carry(&state))?
             }
         };
+        let mut told = vm.told();
         held.vm = Some(vm);
         held.run = run;
-        let shared = self.clone();
+        sized(held);
         let runtime = tokio::runtime::Handle::current();
+        let shared = self.clone();
+        runtime.spawn(async move {
+            while told.changed().await.is_ok() {
+                let shared = shared.clone();
+                let _ = tokio::task::spawn_blocking(move || shared.resized(run)).await;
+            }
+        });
+        let shared = self.clone();
         runtime.spawn(async move {
             if let Some(ending) = ended.recv().await {
                 let _ = tokio::task::spawn_blocking(move || shared.end(run, ending)).await;
             }
         });
         Ok(())
+    }
+
+    fn resized(&self, run: u64) {
+        let mut holding = lock(&self.holding);
+        let Holding::Busy(held) = &mut *holding else {
+            return;
+        };
+        if held.run != run {
+            return;
+        }
+        sized(held);
+        self.publish(&holding);
     }
 
     fn end(self: &Arc<Self>, run: u64, ending: Ending) {
@@ -579,6 +621,69 @@ impl vmm_server::Vmm for Orders {
                 .gain(std::path::Path::new(&file), &within)
                 .map_err(|error| ungained(&at, error))?;
             Ok(Response::new(busy(held)))
+        })
+        .await
+    }
+
+    async fn resize(
+        &self,
+        request: Request<proto::ResizeRequest>,
+    ) -> Result<Response<proto::Busy>, Status> {
+        let proto::ResizeRequest { cpus, memory } = request.into_inner();
+        self.blocking(move |shared| {
+            let mut holding = lock(&shared.holding);
+            let Holding::Busy(held) = &mut *holding else {
+                return Err(unoccupied());
+            };
+            let most = held.machine.most;
+            if cpus.is_some_and(|cpus| cpus > most.cpus)
+                || memory.is_some_and(|memory| memory > most.memory.0)
+            {
+                return Err(over_most(most));
+            }
+            if cpus == Some(0) {
+                return Err(Status::invalid_argument(
+                    "a machine has at least one processor",
+                ));
+            }
+            if memory == Some(0) {
+                return Err(Status::invalid_argument("a machine has some memory"));
+            }
+            match (held.phase, &held.vm) {
+                (Phase::Running, Some(vm)) => {
+                    if let Some(memory) = memory
+                        && memory != vm.size().memory
+                    {
+                        vm.resize_memory(memory).map_err(|error| match error {
+                            Unresizable::NoRoom => Status::unavailable(error.to_string()),
+                            Unresizable::Failed(error) => Status::unavailable(format!(
+                                "cannot change the machine's memory: {error}"
+                            )),
+                        })?;
+                    }
+                    if let Some(cpus) = cpus {
+                        let cpus = u8::try_from(cpus).map_err(|_| over_most(most))?;
+                        vm.resize_processors(cpus).map_err(|error| {
+                            Status::unavailable(format!(
+                                "cannot change the machine's processors: {error}"
+                            ))
+                        })?;
+                    }
+                    sized(held);
+                }
+                (Phase::Stopped, _) => {
+                    if let Some(cpus) = cpus {
+                        held.machine.cpus = cpus;
+                    }
+                    if let Some(memory) = memory {
+                        held.machine.memory = Bytes(memory);
+                    }
+                }
+                (phase, _) => return Err(wrong_phase(phase)),
+            }
+            let reply = busy(held);
+            shared.publish(&holding);
+            Ok(Response::new(reply))
         })
         .await
     }

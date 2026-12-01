@@ -14,6 +14,7 @@ use vm_memory::{
 };
 
 use super::arch::{self, Stretch};
+use super::virtio::mem::{BLOCK, Region};
 use crate::assets::Mapping;
 
 #[derive(Debug, Clone)]
@@ -45,7 +46,7 @@ pub fn plain(size: u64) -> anyhow::Result<File> {
     Ok(file)
 }
 
-fn module(name: &MemoryName, size: u64) -> anyhow::Result<File> {
+fn module(name: &MemoryName, size: u64) -> anyhow::Result<(File, u64)> {
     let memory = Memory::take(name)
         .with_context(|| format!("cannot reach the host module for the memory {name}"))?
         .map_err(|missing| anyhow::anyhow!("the host module has no memory {}", missing.memory))?;
@@ -54,34 +55,60 @@ fn module(name: &MemoryName, size: u64) -> anyhow::Result<File> {
         "the memory {name} holds {} bytes, less than the machine's {size}",
         memory.size().0
     );
-    Ok(memory.file().try_clone()?)
+    Ok((memory.file().try_clone()?, memory.size().0))
 }
 
-pub fn make(backing: &Backing, size: u64) -> anyhow::Result<GuestMemoryMmap> {
+pub struct Made {
+    pub guest: GuestMemoryMmap,
+    pub growth: Option<Region>,
+}
+
+pub fn make(backing: &Backing, size: u64, more: u64) -> anyhow::Result<Made> {
+    let mut more = more;
+    let whole = size + more;
     let file = match backing {
-        Backing::Plain => Arc::new(plain(size)?),
-        Backing::Module(name) => Arc::new(module(name, size)?),
+        Backing::Plain => Arc::new(plain(whole)?),
+        Backing::Module(name) => {
+            let (file, held) = module(name, size)?;
+            more = more.min((held - size) / BLOCK * BLOCK);
+            Arc::new(file)
+        }
         Backing::File(file) => {
             let length = file.metadata()?.len();
             anyhow::ensure!(
-                length >= size,
-                "the memory's file holds {length} bytes, less than the machine's {size}"
+                length >= whole,
+                "the memory's file holds {length} bytes, less than the machine's {whole}"
             );
             file.clone()
         }
     };
-    let regions = arch::ram(size)
-        .iter()
+    let growth = (more > 0).then(|| Region {
+        at: arch::growth(size),
+        size: more,
+        file: file.clone(),
+        offset: size,
+    });
+    let stretches = arch::ram(size)
+        .into_iter()
+        .chain(growth.as_ref().map(|growth| Stretch {
+            at: growth.at,
+            size: growth.size,
+            offset: growth.offset,
+        }));
+    let regions = stretches
         .map(|Stretch { at, size, offset }| {
             let mapping = MmapRegion::from_file(
-                FileOffset::from_arc(file.clone(), *offset),
-                usize::try_from(*size)?,
+                FileOffset::from_arc(file.clone(), offset),
+                usize::try_from(size)?,
             )?;
-            GuestRegionMmap::new(mapping, GuestAddress(*at))
+            GuestRegionMmap::new(mapping, GuestAddress(at))
                 .context("a stretch of memory does not fit its place")
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    Ok(GuestMemoryMmap::from_regions(regions)?)
+    Ok(Made {
+        guest: GuestMemoryMmap::from_regions(regions)?,
+        growth,
+    })
 }
 
 pub fn register(vm: &VmFd, memory: &GuestMemoryMmap) -> anyhow::Result<()> {

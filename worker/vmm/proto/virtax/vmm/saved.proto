@@ -10,6 +10,8 @@ message State {
   Chips chips = 5;
   Legacy legacy = 6;
   repeated Device devices = 7;
+  repeated uint32 present = 8;
+  uint32 queues = 9;
 }
 
 enum Architecture {
@@ -65,6 +67,7 @@ enum Kind {
   NET = 1;
   VSOCK = 2;
   ASSETS = 3;
+  MEMORY = 4;
 }
 
 message Device {
@@ -75,6 +78,12 @@ message Device {
   Msix msix = 5;
   uint32 slot = 6;
   bytes device_config = 7;
+  Plugged plugged = 8;
+}
+
+message Plugged {
+  uint64 requested = 1;
+  bytes blocks = 2;
 }
 
 message Transport {
