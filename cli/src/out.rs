@@ -246,10 +246,12 @@ impl Out {
     }
 }
 
-fn write_out(bytes: &[u8]) {
+pub fn write_out(bytes: &[u8]) {
     let mut stdout = io::stdout().lock();
-    let _ = stdout.write_all(bytes);
-    let _ = stdout.flush();
+    let written = stdout.write_all(bytes).and_then(|()| stdout.flush());
+    if written.is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe) {
+        std::process::exit(0);
+    }
 }
 
 pub fn status_line(status: Status, message: &str, stream: Stream) -> String {

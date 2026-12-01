@@ -144,7 +144,7 @@ fn main() -> ExitCode {
     let vx = match Vx::try_parse() {
         Ok(vx) => vx,
         Err(error) if matches!(error.kind(), ErrorKind::DisplayHelp) => {
-            print!("{}", error.render());
+            out::write_out(error.render().to_string().as_bytes());
             return ExitCode::SUCCESS;
         }
         Err(error) => {
@@ -153,7 +153,7 @@ fn main() -> ExitCode {
         }
     };
     let Some(command) = vx.command else {
-        print!("{}", Vx::command().render_help());
+        out::write_out(Vx::command().render_help().to_string().as_bytes());
         return ExitCode::SUCCESS;
     };
     let mut cx = Cx::new(Out::new(vx.json));

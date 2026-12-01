@@ -114,6 +114,21 @@ async fn events_are_lines_as_they_arrive() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_answer_into_a_closed_pipe_ends_quietly() {
+    let fake = serve("127.42.0.5").await;
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    let output = fake
+        .command(&["node", "list"])
+        .stdout(writer)
+        .output()
+        .await
+        .expect("vx runs");
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn leader_goes_on_until_interrupted() {
     use tokio::io::AsyncBufReadExt;
 
