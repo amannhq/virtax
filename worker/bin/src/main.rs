@@ -17,6 +17,7 @@ mod reported;
 mod services;
 mod state;
 mod vmm;
+mod waiting;
 mod work;
 
 use std::net::SocketAddr;
@@ -537,10 +538,10 @@ async fn serve<C: cluster::Cluster>(
     let sockets = work::Sockets::default();
     {
         let cluster = cluster.clone();
-        services::said::report_with(move |machine, why| {
+        waiting::report_with(move |machine, why| {
             cluster.register(state::Change::Waiting {
                 machine: machine.clone(),
-                why: (!why.is_empty()).then(|| why.to_owned()),
+                why,
             });
         });
     }
