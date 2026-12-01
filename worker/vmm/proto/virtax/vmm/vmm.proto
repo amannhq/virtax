@@ -29,6 +29,7 @@ message Spare {}
 message Busy {
   virtax.machine.Machine holding = 1;
   virtax.machine.Phase phase = 2;
+  uint64 boots = 3;
 }
 
 message HoldingAnswer {
