@@ -352,6 +352,7 @@ pub fn machine_item(machine: &Placed) -> View {
             ("Kind", kind_word(shape.kind()).into()),
             ("Phase", phase(machine).into()),
             ("Worker", machine.on.clone().into()),
+            ("Moving to", machine.moving.clone().into()),
             ("Processors", processors.into()),
             ("Memory", memory.into()),
             ("Devices", devices(machine).into()),
