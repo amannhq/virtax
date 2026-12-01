@@ -25,6 +25,22 @@ export type Size = {
   memoryReclaimable?: Bytes;
   memoryGiven?: Bytes;
   overcommit?: number | "disabled";
+  pool?: Bytes;
+  poolFree?: Bytes;
+  disk?: Bytes;
+  diskUsed?: Bytes;
+  diskUnpushed?: Bytes;
+  diskCached?: Bytes;
+  memoryPutAway?: Bytes;
+  putAwayRoom?: Bytes;
+};
+
+export type PoolVolumeSeen = {
+  volume: string;
+  size: Bytes;
+  used: Bytes;
+  handed: Bytes;
+  by: { node: NodeName; handed: Bytes; used: Bytes }[];
 };
 export type Member<At extends Serving | Draining | Drained = Serving | Draining | Drained> =
   | (Worker & At & Placement & Health & Size)

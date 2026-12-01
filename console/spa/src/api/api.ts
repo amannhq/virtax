@@ -15,7 +15,7 @@ import type {
   NotIssued,
   OutsideZones,
 } from "./types/certificates";
-import type { Control, Draining, Learner, Member, NodeName, Placed, Position, Seconds, Serving, Wanted } from "./types/cluster";
+import type { Control, Draining, Learner, Member, NodeName, Placed, PoolVolumeSeen, Position, Seconds, Serving, Wanted } from "./types/cluster";
 import type { Event, NoSuchNode, NotDrained, NotWorker } from "./types/control";
 import type { Busy, CrossDevice, Denied, Entry, Exists, IsDirectory, Loop, NoSpace, NotEmpty, NotRegular, BadPath, Path, Read, ReadOnly, SizeMismatch, TooLong, Walk } from "./types/files";
 import type { Gateway, GatewayId, KeyTwice, NoSuchGateway, NoSuchKey as NoSuchSshKey, NotAKey, PublicKey, SshKey, SshKeyId } from "./types/gateways";
@@ -129,6 +129,7 @@ export type Api = {
     include(request: { node: NodeName }): Answer<Member | NoSuchNode | NotWorker | NoLeader>;
     leave(request: { node: NodeName }): Answer<{ left: NodeName } | NotDrained | NoSuchNode | NoLeader>;
     nodes(request: {}): Answer<{ controls: Control[]; members: Member[]; leader?: NodeName }>;
+    pool(request: {}): Answer<{ volumes: PoolVolumeSeen[]; reserve: Bytes }>;
     node(request: { node: NodeName }): Answer<Control | Member | NoSuchNode>;
     undrain(request: { node: NodeName }): Answer<Member<Serving> | NoSuchNode | NotWorker | NoLeader>;
     leadership(request: {}): Stream<{ leader: Control }>;
