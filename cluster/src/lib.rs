@@ -1,3 +1,5 @@
+pub const BUILD: &str = env!("VIRTAX_CLUSTER_BUILD");
+
 pub mod apply;
 pub mod configuration;
 pub mod heard;

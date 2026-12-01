@@ -124,7 +124,7 @@ impl Chain {
 
 pub struct Disk {
     volume: VolumeName,
-    size: u64,
+    size: AtomicU64,
     chain: RwLock<Arc<Chain>>,
 }
 
@@ -156,7 +156,7 @@ impl Disk {
     pub(super) fn new(volume: VolumeName, size: u64, chain: Chain) -> Self {
         Self {
             volume,
-            size,
+            size: AtomicU64::new(size),
             chain: RwLock::new(Arc::new(chain.counted(None))),
         }
     }
@@ -166,7 +166,15 @@ impl Disk {
     }
 
     pub fn size(&self) -> u64 {
-        self.size
+        self.size.load(Ordering::Acquire)
+    }
+
+    pub(super) fn grow(&self, to: u64) -> Result<u64, u64> {
+        let from = self.size.fetch_max(to, Ordering::AcqRel);
+        match to < from {
+            true => Err(from),
+            false => Ok(from),
+        }
     }
 
     pub(super) fn chain(&self) -> Arc<Chain> {
@@ -188,13 +196,10 @@ impl Disk {
         if !at.is_multiple_of(SECTOR) || !len.is_multiple_of(SECTOR) {
             return Err(DiskError::Unaligned { at, len });
         }
+        let size = self.size();
         match at.checked_add(len) {
-            Some(end) if end <= self.size => Ok(()),
-            _ => Err(DiskError::OutOfRange {
-                at,
-                len,
-                size: self.size,
-            }),
+            Some(end) if end <= size => Ok(()),
+            _ => Err(DiskError::OutOfRange { at, len, size }),
         }
     }
 

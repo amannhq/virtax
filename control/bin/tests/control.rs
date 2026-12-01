@@ -200,6 +200,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
         up.usage(UsageRequest {
             from: "worker-0".to_owned(),
             usage: None,
+            build: virtax_cluster::BUILD.to_owned(),
         })
         .await
         .unwrap();
@@ -211,6 +212,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
                 addresses: vec!["10.99.0.1/32".to_owned(), "192.0.2.1/32".to_owned()],
                 dns: None,
             }),
+            build: virtax_cluster::BUILD.to_owned(),
         })
         .await
         .unwrap();

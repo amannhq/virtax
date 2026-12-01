@@ -11,6 +11,7 @@ service Nodes {
   rpc Usage(UsageRequest) returns (UsageAnswer);
   rpc Here(HereRequest) returns (HereAnswer);
   rpc Keys(KeysRequest) returns (KeysAnswer);
+  rpc Compact(CompactRequest) returns (CompactAnswer);
 }
 
 message ProposeRequest {
@@ -34,6 +35,7 @@ message Usage {
 message UsageRequest {
   string from = 1;
   Usage usage = 2;
+  string build = 3;
 }
 
 message UsageAnswer {}
@@ -41,6 +43,7 @@ message UsageAnswer {}
 message HereRequest {
   string from = 1;
   IngressConfig config = 2;
+  string build = 3;
 }
 
 message HereAnswer {}
@@ -51,6 +54,13 @@ message KeysRequest {
 
 message KeysAnswer {
   repeated ApiKey keys = 1;
+}
+
+message CompactRequest {}
+
+message CompactAnswer {
+  uint64 snapshot = 1;
+  uint64 purged = 2;
 }
 
 message NoLeader {}

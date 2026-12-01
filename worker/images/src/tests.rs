@@ -263,6 +263,38 @@ fn a_disk_from_a_url_holds_what_it_serves_byte_for_byte() {
     assert!(sink.0 == served);
 }
 
+fn stall_after_the_head() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let address = listener.local_addr().expect("an address");
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("a connection");
+        let mut request = [0u8; 4096];
+        let _ = stream.read(&mut request);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\nsome")
+            .expect("a head");
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    });
+    format!("http://{address}/disk.raw")
+}
+
+#[test]
+fn a_url_that_stops_sending_fails_once_nothing_came_for_the_stall() {
+    let url = stall_after_the_head();
+    let started = std::time::Instant::now();
+    let outcome = crate::go::from_url_stalling(
+        &url,
+        std::time::Duration::from_secs(1),
+        &mut Memory(Vec::new()),
+    );
+    assert!(
+        matches!(&outcome, crate::go::Outcome::Unusable(reason) if reason.contains("nothing came from the address for 1s")),
+        "a stalled download fails with the reason"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
 #[test]
 fn a_url_that_answers_with_a_failure_is_unreadable() {
     let url = serve("404 Not Found", Vec::new());
