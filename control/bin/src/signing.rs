@@ -8,7 +8,7 @@ use serde::Deserialize;
 use tonic::{Code, Status};
 use virtax_cluster::configuration::Provider;
 use virtax_cluster::proto::Person;
-use virtax_control_api::access::{NoSuchAttempt, Refused};
+use virtax_control_api::access::{NoSuchAttempt, NotAdmitted, Refused};
 
 use crate::api::{Kind, new_id};
 use crate::failure;
@@ -51,7 +51,35 @@ struct Claims {
     exp: u64,
     nonce: Option<String>,
     email: Option<String>,
+    email_verified: Option<Verified>,
     name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Verified {
+    Flag(bool),
+    Text(String),
+}
+
+impl Verified {
+    fn checked(&self) -> bool {
+        match self {
+            Self::Flag(flag) => *flag,
+            Self::Text(text) => text.eq_ignore_ascii_case("true"),
+        }
+    }
+}
+
+fn not_admitted(email: &str) -> Status {
+    failure::failure(
+        Code::PermissionDenied,
+        "the provider vouches for this person, and the configuration does not let them in",
+        "virtax.control.access.NotAdmitted",
+        &NotAdmitted {
+            email: email.to_owned(),
+        },
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -193,9 +221,19 @@ impl Signing {
         {
             return Err(refused("the id token is not for this sign-in"));
         }
+        let email = claims.email.unwrap_or_default();
+        if let Some(admit) = &provider.admit {
+            let checked = claims
+                .email_verified
+                .as_ref()
+                .is_some_and(Verified::checked);
+            if !checked || !admit.lets_in(&email) {
+                return Err(not_admitted(&email));
+            }
+        }
         Ok(Person {
             id: claims.sub,
-            email: claims.email.unwrap_or_default(),
+            email,
             name: claims.name,
         })
     }

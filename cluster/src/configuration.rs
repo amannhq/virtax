@@ -141,6 +141,35 @@ pub struct Provider {
     pub client: String,
     pub secret: Option<ClientSecret>,
     pub console: String,
+    pub admit: Option<Admit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Admit {
+    #[serde(default)]
+    pub emails: Vec<String>,
+    #[serde(default)]
+    pub domains: Vec<String>,
+}
+
+impl Admit {
+    pub fn lets_in(&self, email: &str) -> bool {
+        let email = email.trim().to_lowercase();
+        let Some((_, domain)) = email.rsplit_once('@') else {
+            return false;
+        };
+        self.emails
+            .iter()
+            .any(|known| known.trim().to_lowercase() == email)
+            || self.domains.iter().any(|known| {
+                let known = known.trim().trim_start_matches('@').to_lowercase();
+                domain == known
+                    || domain
+                        .strip_suffix(&known)
+                        .is_some_and(|rest| rest.ends_with('.'))
+            })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

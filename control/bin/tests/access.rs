@@ -26,6 +26,7 @@ const CONSOLE: &str = "https://console.virtax.test";
 struct Provider {
     issuer: String,
     nonces: Arc<Mutex<HashMap<String, String>>>,
+    people: Arc<Mutex<HashMap<String, (String, serde_json::Value)>>>,
 }
 
 async fn discovery(State(provider): State<Provider>) -> Json<serde_json::Value> {
@@ -48,6 +49,13 @@ async fn token(
         .get(&code)
         .cloned()
         .unwrap_or_default();
+    let (email, verified) = provider
+        .people
+        .lock()
+        .expect("the provider's people are not poisoned")
+        .get(&code)
+        .cloned()
+        .unwrap_or_else(|| (String::from("ada@virtax.test"), serde_json::Value::Null));
     let exp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("time runs forward")
@@ -59,7 +67,8 @@ async fn token(
         "aud": CLIENT,
         "exp": exp,
         "nonce": nonce,
-        "email": "ada@virtax.test",
+        "email": email,
+        "email_verified": verified,
         "name": "Ada",
     });
     let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
@@ -90,6 +99,7 @@ async fn a_person_signs_in_makes_a_key_pairs_a_program_and_nothing_is_open_witho
         let provider = Provider {
             issuer: format!("http://{}", listener.local_addr().unwrap()),
             nonces: Arc::default(),
+            people: Arc::default(),
         };
         let routes = Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -274,4 +284,112 @@ async fn a_person_signs_in_makes_a_key_pairs_a_program_and_nothing_is_open_witho
     })
     .await
     .expect("the test finishes within two minutes");
+}
+
+#[tokio::test]
+async fn only_the_people_the_configuration_admits_are_let_in() {
+    let directory = tempfile::tempdir().unwrap();
+    let address = loopback();
+    let listener = tokio::net::TcpListener::bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0))
+        .await
+        .unwrap();
+    let provider = Provider {
+        issuer: format!("http://{}", listener.local_addr().unwrap()),
+        nonces: Arc::default(),
+        people: Arc::default(),
+    };
+    let routes = Router::new()
+        .route("/.well-known/openid-configuration", get(discovery))
+        .route("/token", post(token))
+        .with_state(provider.clone());
+    tokio::spawn(async move { axum::serve(listener, routes).await });
+    let config = directory.path().join("control.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+            [common]
+            controls = [{{ name = "ctl-0", at = "{address}" }}]
+            kek = "kek"
+            node_key = "node-key"
+
+            [common.sign_in]
+            issuer = "{issuer}"
+            client = "{CLIENT}"
+            console = "{CONSOLE}"
+            admit = {{ emails = ["Ada@Elsewhere.test"], domains = ["virtax.test"] }}
+
+            [own]
+            name = "ctl-0"
+            at = "{address}"
+            listen = "{address}"
+            keep = "{keep}"
+            "#,
+            issuer = provider.issuer,
+            keep = directory.path().join("keep").display()
+        ),
+    )
+    .unwrap();
+    let mut running = Running::start(
+        env!("CARGO_BIN_EXE_virtax-control"),
+        &["--config", config.to_str().unwrap()],
+    );
+    let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+    let mut open = AccessClient::new(api.clone());
+    let people = [
+        ("ada@elsewhere.test", serde_json::json!(true), true),
+        ("grace@team.virtax.test", serde_json::json!("true"), true),
+        ("BOB@VIRTAX.TEST", serde_json::json!(true), true),
+        ("eve@elsewhere.test", serde_json::json!(true), false),
+        ("mallory@virtax.test", serde_json::json!(false), false),
+        ("trent@virtax.test", serde_json::Value::Null, false),
+    ];
+    for (n, (email, verified, admitted)) in people.into_iter().enumerate() {
+        let begun = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                match open.begin(access::BeginRequest {}).await {
+                    Ok(begun) => return begun.into_inner(),
+                    Err(status) if status.code() == Code::Unavailable => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    Err(status) => panic!("begin failed: {status}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let at = url::Url::parse(&begun.at).unwrap();
+        let asked: HashMap<String, String> = at.query_pairs().into_owned().collect();
+        let code = format!("code-{n}");
+        provider
+            .nonces
+            .lock()
+            .unwrap()
+            .insert(code.clone(), asked["nonce"].clone());
+        provider
+            .people
+            .lock()
+            .unwrap()
+            .insert(code.clone(), (email.to_owned(), verified));
+        let finished = open
+            .finish(access::FinishRequest {
+                attempt: begun.attempt.clone(),
+                answer: format!("{CONSOLE}/?code={code}&state={}", begun.attempt),
+            })
+            .await;
+        match (admitted, finished) {
+            (true, Ok(session)) => {
+                assert_eq!(session.into_inner().person.unwrap().email, email);
+            }
+            (false, Err(status)) => {
+                assert_eq!(status.code(), Code::PermissionDenied, "{email}");
+                let detail: access::NotAdmitted =
+                    virtax_program::failure_detail(&status, "virtax.control.access.NotAdmitted")
+                        .unwrap();
+                assert_eq!(detail.email, email);
+            }
+            (admitted, other) => panic!("{email}: admitted {admitted}, got {other:?}"),
+        }
+    }
+    running.stop().await;
 }
