@@ -235,3 +235,39 @@ fn a_worker_a_caller_names_is_checked_and_a_move_goes_where_there_is_room() {
     assert_eq!(moved.moving.as_deref(), Some("other"));
     no_room(apply(&mut state, bare_machine("m11", "d11", "other")));
 }
+
+#[test]
+fn a_running_machine_grows_only_into_the_room_its_worker_has_left() {
+    let mut state = two_workers();
+    for at in 0..10 {
+        disk(&mut state, &format!("d{at}"));
+    }
+    for at in 0..10 {
+        done::<proto::Placed>(apply(
+            &mut state,
+            bare_machine(&format!("m{at}"), &format!("d{at}"), "small"),
+        ));
+    }
+    done::<proto::Placed>(report(
+        &mut state,
+        Reported::Transition(proto::Transition {
+            machine: String::from("m0"),
+            to: Phase::Running as i32,
+            on: String::from("small"),
+        }),
+    ));
+    state.machines[0].shape.as_mut().unwrap().most = Some(model::Most {
+        cpus: 16,
+        memory: 4 << 30,
+    });
+    let resize = |cpus: u32, memory: u64| {
+        change(Change::ResizeMachine(proto::ResizeMachine {
+            machine: String::from("m0"),
+            cpus: Some(cpus),
+            memory: Some(memory),
+        }))
+    };
+    no_room(apply(&mut state, resize(2, 2 << 30)));
+    no_room(apply(&mut state, resize(16, 1 << 30)));
+    done::<proto::Placed>(apply(&mut state, resize(8, 1 << 30)));
+}

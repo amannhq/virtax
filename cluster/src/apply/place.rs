@@ -54,6 +54,20 @@ fn room(state: &proto::State, member: &proto::Member, need: Need) -> Option<Opti
     Some(Some(left))
 }
 
+pub fn grows(state: &proto::State, worker: &str, cpus: u32, more: u64) -> Result<(), Refusal> {
+    let at = worker_at(state, worker)?;
+    let member = &state.members[at];
+    let room = member.memory_total == 0
+        || member
+            .memory_total
+            .checked_sub(given_to(state, worker))
+            .is_some_and(|left| left >= more);
+    match room && (member.cpus == 0 || cpus <= member.cpus) {
+        true => Ok(()),
+        false => Err(model::NoRoom {}.into()),
+    }
+}
+
 pub fn pick(state: &proto::State, need: Need, not: Option<&str>) -> Result<String, Refusal> {
     state
         .members

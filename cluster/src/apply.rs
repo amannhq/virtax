@@ -1839,6 +1839,9 @@ fn resize(state: &mut proto::State, change: proto::ResizeMachine) -> Applied {
     if cpus > most.cpus || memory > most.memory {
         return Err(model::OverMost { most: Some(most) }.into());
     }
+    if let Some(on) = machine.on.clone() {
+        place::grows(state, &on, cpus, memory.saturating_sub(shape.memory))?;
+    }
     let machine = &mut state.machines[at];
     let shape = machine.shape.get_or_insert_with(Default::default);
     shape.cpus = cpus;

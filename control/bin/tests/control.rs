@@ -359,9 +359,11 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
                 cpus: Some(2),
                 memory: None,
             })
-            .await
-            .unwrap_err();
-        assert_eq!(resized.code(), Code::Unavailable);
+            .await;
+        assert!(
+            resized.as_ref().map_or_else(|status| status.code() != Code::Unavailable, |_| true),
+            "a resize is the cluster's to answer: {resized:?}"
+        );
         let still = machines
             .get(machine::GetRequest {
                 machine: placed.id.clone(),

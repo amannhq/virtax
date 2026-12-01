@@ -5,14 +5,14 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming};
 use virtax_cluster::proto::{
     CaptureMachine, CapturedDisk, CreateMachine, HibernateMachine, MoveMachine, NewDevice, NewNet,
-    PauseMachine, Placed, PlugDevice, RemoveMachine, Removed, ResumeMachine, SetEgress, SetNames,
-    StartMachine, State, StopMachine, UnplugDevice, UpdateMachine, WakeMachine, Wanted,
-    change::Change, new_device,
+    PauseMachine, Placed, PlugDevice, RemoveMachine, Removed, ResizeMachine, ResumeMachine,
+    SetEgress, SetNames, StartMachine, State, StopMachine, UnplugDevice, UpdateMachine,
+    WakeMachine, Wanted, change::Change, new_device,
 };
 use virtax_control_api::machine::machine_server::Machine as Service;
 use virtax_control_api::machine::{
     CaptureRequest, Chunk, ConsoleRequest, CreateRequest, EgressRequest, GetRequest,
-    HibernateRequest, ListAnswer, ListRequest, MoveRequest, NamesRequest, NotBuilt, PauseRequest,
+    HibernateRequest, ListAnswer, ListRequest, MoveRequest, NamesRequest, PauseRequest,
     PlugRequest, RemoveAnswer, RemoveRequest, ResizeRequest, ResumeRequest, StartRequest,
     StopRequest, UnplugRequest, UpdateRequest, WakeRequest, console_request,
 };
@@ -279,10 +279,14 @@ impl Service for Api {
     }
 
     async fn resize(&self, request: Request<ResizeRequest>) -> Result<Response<Placed>, Status> {
-        self.machine(&request.into_inner().machine)?;
-        Err(not_built(
-            "changing a running machine's processors and memory is not built yet",
-        ))
+        let request = request.into_inner();
+        self.propose(Change::ResizeMachine(ResizeMachine {
+            machine: request.machine,
+            cpus: request.cpus,
+            memory: request.memory,
+        }))
+        .await
+        .map(Response::new)
     }
 
     async fn plug(&self, request: Request<PlugRequest>) -> Result<Response<Placed>, Status> {
@@ -358,15 +362,4 @@ impl Service for Api {
             written.map(|piece| piece.map(|bytes| Chunk { bytes })),
         )))
     }
-}
-
-pub fn not_built(what: &str) -> Status {
-    crate::failure::failure(
-        Code::Unavailable,
-        what,
-        "virtax.control.machine.NotBuilt",
-        &NotBuilt {
-            what: what.to_owned(),
-        },
-    )
 }
