@@ -13,8 +13,8 @@ use crate::addresses::AddressBlock;
 use crate::state::{
     Certificate, CertificateId, Challenge, DnsName, DnsRecord, Gateway, GatewayId, Held, Host,
     HostId, HostName, HostTarget, Learned, Machine, Mode, Net, NotAName, OwnName, PortTarget,
-    Program, Protocol, PublicPort, Range, RangeConfig, RangeName, RangeUse, RecordKind, SshKey,
-    SshKeyId, View, Worker, Zone, ZoneId,
+    Program, Protocol, PublicPort, Range, RangeConfig, RangeName, RangeUse, RecordKind, Span,
+    SshKey, SshKeyId, View, Worker, Zone, ZoneId,
 };
 
 fn current(repository: &Repository, kek: Option<&SecretKey>, ranges: &[RangeConfig]) -> View {
@@ -35,6 +35,7 @@ pub fn configured(view: View, ranges: &[RangeConfig]) -> View {
             name: configured.name.clone(),
             range_use: configured.range_use,
             blocks: configured.blocks.clone(),
+            only: configured.only.clone(),
             held: view
                 .ranges
                 .iter()
@@ -205,6 +206,18 @@ fn range(range: &proto::Range) -> Option<Range> {
                 proto::RangeUse::Hosts => RangeUse::Hosts,
             },
             blocks: blocks(&range.blocks).map_err(|error| error.to_string())?,
+            only: range
+                .only
+                .iter()
+                .map(|span| {
+                    Ok::<_, String>(Span {
+                        from: u16::try_from(span.from)
+                            .map_err(|_| format!("not a port: {}", span.from))?,
+                        to: u16::try_from(span.to)
+                            .map_err(|_| format!("not a port: {}", span.to))?,
+                    })
+                })
+                .collect::<Result<_, _>>()?,
             held: range
                 .held
                 .iter()
@@ -607,6 +620,7 @@ mod tests {
             name: RangeName::from("web"),
             range_use: RangeUse::Hosts,
             blocks: vec!["198.51.100.0/28".parse().unwrap()],
+            only: Vec::new(),
         }];
         let view = configured(view(&state, Some(&kek())), &ranges);
         let node = NodeName::from("ingress-0".to_owned());

@@ -12,7 +12,7 @@ struct Flags {
     #[arg(long)]
     fake_init: Option<PathBuf>,
     #[arg(long)]
-    edge: Option<String>,
+    edge: Vec<String>,
 }
 
 #[tokio::main]

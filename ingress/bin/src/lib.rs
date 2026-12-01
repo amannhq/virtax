@@ -23,7 +23,7 @@ pub struct Flags {
     pub config: PathBuf,
     pub state: Option<PathBuf>,
     pub fake_init: Option<PathBuf>,
-    pub edge: Option<String>,
+    pub edge: Vec<String>,
 }
 
 pub async fn run(flags: Flags) -> anyhow::Result<()> {
@@ -55,14 +55,20 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
             (cluster, learned)
         }
     };
-    let _carried = match flags.edge {
-        Some(card) => Some(public::serve(
-            public::settings(&this, addresses.as_str(), card.parse()?)?,
+    let cards = flags
+        .edge
+        .iter()
+        .map(|card| card.parse())
+        .collect::<Result<Vec<_>, _>>()?;
+    let _carried = match cards.is_empty() {
+        false => Some(public::serve(
+            public::settings(&this, addresses.as_str(), cards)?,
             own.name.clone(),
+            ingress.dns.as_ref().map(|dns| dns.address),
             learned.clone(),
             stop.clone(),
         )?),
-        None => None,
+        true => None,
     };
     let inside = match flags.fake_init {
         Some(root) => gateway::Backend::fake(root),
