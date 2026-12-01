@@ -287,6 +287,16 @@ impl Nodes {
     }
 }
 
+pub(crate) fn changes_nothing(state: &crate::proto::State, change: &Change) -> Option<Outcome> {
+    let mut after = state.clone();
+    let outcome = crate::apply::apply(&mut after, change.clone());
+    after.reported.clone_from(&state.reported);
+    (after == *state).then_some(outcome)
+}
+
+#[cfg(test)]
+mod unchanged_tests;
+
 const IN_USE_STEP: u64 = 1 << 30;
 
 fn in_use_moved(recorded: Option<u64>, told: u64, total: u64) -> bool {
@@ -409,11 +419,26 @@ impl nodes_server::Nodes for Nodes {
         if !raft.is_leader() {
             return Err(NotProposed::NoLeader.status());
         }
-        let (at, outcome) = self
-            .proposer
-            .propose_from(&request.from, change)
-            .await
-            .map_err(|error| error.status())?;
+        let idle = {
+            let metrics = raft.metrics().borrow_watched().clone();
+            metrics.last_log_index == metrics.last_applied.map(|applied| applied.index)
+        };
+        let (agreed, state) = self.repository.agreed();
+        let unchanged = (idle
+            && matches!(
+                change.change,
+                Some(crate::proto::change::Change::Reported(_))
+            ))
+        .then(|| changes_nothing(&state, &change))
+        .flatten();
+        let (at, outcome) = match unchanged {
+            Some(outcome) => (agreed, Some(outcome)),
+            None => self
+                .proposer
+                .propose_from(&request.from, change)
+                .await
+                .map_err(|error| error.status())?,
+        };
         let outcome = outcome
             .map(|outcome| serde_json::to_vec(&outcome))
             .transpose()

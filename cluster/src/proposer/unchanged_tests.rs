@@ -1,0 +1,46 @@
+use super::*;
+use crate::apply::apply;
+use crate::proto::{self, change, reported};
+
+fn waiting(sequence: u64, why: &str) -> Change {
+    Change {
+        change: Some(change::Change::Reported(proto::Reported {
+            reported: Some(reported::Reported::Waiting(reported::Waiting {
+                machine: String::from("mch_1"),
+                why: Some(String::from(why)),
+            })),
+            by: String::from("worker-0"),
+            incarnation: 1,
+            sequence,
+        })),
+    }
+}
+
+#[test]
+fn the_same_reason_said_a_hundred_times_is_one_entry_in_the_log() {
+    let mut state = proto::State {
+        machines: vec![proto::Placed {
+            id: String::from("mch_1"),
+            on: Some(String::from("worker-0")),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut entries = 0;
+    let mut changed = 0;
+    for sequence in 1..=100 {
+        let said = waiting(sequence, "no layer of its memory is in the pool");
+        if changes_nothing(&state, &said).is_some() {
+            continue;
+        }
+        let before = state.machines.clone();
+        apply(&mut state, said);
+        entries += 1;
+        changed += usize::from(state.machines != before);
+    }
+    assert_eq!((entries, changed), (1, 1));
+    assert!(
+        changes_nothing(&state, &waiting(101, "another reason")).is_none(),
+        "a new reason is written"
+    );
+}
