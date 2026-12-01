@@ -18,13 +18,6 @@ pub enum Source {
     /// The vmm refuses the size the state wants the machine to have.
     Resize,
     /// Init could not set some of the variables of the machine's command.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "said once init's begin answer names the variables it could not set"
-        )
-    )]
     Variables,
 }
 

@@ -1,5 +1,5 @@
 import { cloneElement, createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
-import { Loader2 } from "lucide-react";
+import { Loader2, Plus, X } from "lucide-react";
 import { cn } from "@/ui/lib/utils";
 import { Button as ShadcnButton } from "@/ui/shadcn/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/ui/shadcn/tooltip";
@@ -136,5 +136,27 @@ export function Button({
         {button}
       </span>
     </Hint>
+  );
+}
+
+export function RemoveButton({ does, label = "Remove" }: { does: Does; label?: string }) {
+  return (
+    <Button emphasis="quiet" size="small" does={does}>
+      <span className="inline-flex items-center gap-xs">
+        <X className="size-3" aria-hidden />
+        {label}
+      </span>
+    </Button>
+  );
+}
+
+export function AddButton({ does, children }: { does: Does; children: ReactNode }) {
+  return (
+    <Button emphasis="plain" size="small" does={does}>
+      <span className="inline-flex items-center gap-xs">
+        <Plus className="size-3" aria-hidden />
+        {children}
+      </span>
+    </Button>
   );
 }

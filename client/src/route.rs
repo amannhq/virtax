@@ -321,7 +321,13 @@ fn endpoint(at: SocketAddr) -> Endpoint {
         .path_and_query("/")
         .build()
         .expect("a socket address is an authority");
-    Endpoint::from(uri)
+    wide(Endpoint::from(uri))
+}
+
+pub(crate) fn wide(endpoint: Endpoint) -> Endpoint {
+    endpoint
+        .initial_stream_window_size(Some(8 << 20))
+        .initial_connection_window_size(Some(16 << 20))
 }
 
 async fn follow(shared: Arc<Shared>, at: SocketAddr, carry: Carry) {

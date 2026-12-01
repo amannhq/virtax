@@ -298,16 +298,20 @@ async fn gains_files_into_the_assets_of_a_machine_not_yet_started() {
         at: at.into(),
     };
     for outside in ["", "/init/x", "init/../x", "init//x", "./init/x"] {
-        failed(
+        let bad = failed(
             vmm.gain(gain(&library, outside)).await,
             Code::InvalidArgument,
         );
+        let detail: BadPlace = failure_detail(&bad, "virtax.vmm.BadPlace").unwrap();
+        assert_eq!(detail.at, outside);
     }
-    failed(
+    let unreadable = failed(
         vmm.gain(gain(&directory.path().join("missing"), "init/x"))
             .await,
         Code::InvalidArgument,
     );
+    let detail: BadPlace = failure_detail(&unreadable, "virtax.vmm.BadPlace").unwrap();
+    assert_eq!(detail.at, "init/x");
     let busy = vmm
         .gain(gain(&library, "init/0123abcd"))
         .await

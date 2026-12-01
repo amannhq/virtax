@@ -241,6 +241,7 @@ message State {
   map<string, string> control_builds = 30;
   repeated ReportsUpTo reported = 29;
   map<string, string> carried = 31;
+  map<string, string> point_on = 32;
 }
 
 message Listener {

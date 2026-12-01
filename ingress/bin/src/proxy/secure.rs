@@ -216,7 +216,7 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    tokio::io::copy_bidirectional(outside, machine)
+    tokio::io::copy_bidirectional_with_sizes(outside, machine, super::BUFFER, super::BUFFER)
         .await
         .map(drop)
         .map_err(Refused::Broken)

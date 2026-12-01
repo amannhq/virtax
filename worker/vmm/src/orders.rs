@@ -146,12 +146,26 @@ fn ungained(at: &str, error: Ungained) -> Status {
             "virtax.vmm.AlreadyThere",
             &proto::AlreadyThere { at: at.to_owned() },
         ),
-        Ungained::Full(_) => Status::resource_exhausted(error.to_string()),
+        Ungained::Full(_) => failure(
+            Code::ResourceExhausted,
+            error,
+            "virtax.vmm.AssetsFull",
+            &proto::AssetsFull { at: at.to_owned() },
+        ),
         Ungained::Unreadable(_) | Ungained::Special { .. } => {
-            Status::invalid_argument(format!("{:#}", anyhow::Error::from(error)))
+            bad_place(at, format!("{:#}", anyhow::Error::from(error)))
         }
         Ungained::Unwritable(_) => Status::internal(format!("{:#}", anyhow::Error::from(error))),
     }
+}
+
+fn bad_place(at: &str, reason: impl std::fmt::Display) -> Status {
+    failure(
+        Code::InvalidArgument,
+        reason,
+        "virtax.vmm.BadPlace",
+        &proto::BadPlace { at: at.to_owned() },
+    )
 }
 
 fn unshown(error: Unmade) -> Status {
@@ -713,7 +727,7 @@ impl vmm_server::Vmm for Orders {
         let proto::GainRequest { file, at } = request.into_inner();
         let within: Within = at
             .parse()
-            .map_err(|error: crate::assets::Outside| Status::invalid_argument(error.to_string()))?;
+            .map_err(|error: crate::assets::Outside| bad_place(&at, error))?;
         self.blocking(move |shared| {
             let mut holding = lock(&shared.holding);
             let Holding::Busy(held) = &mut *holding else {

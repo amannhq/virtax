@@ -216,3 +216,22 @@ test("a machine's stop signal is sent when it is made and read back, and an imag
   expect(made.start.oci.inside.run).toMatchObject({ stop_signal: "RTMIN+3", user: "1000" });
   expect(machine).toMatchObject({ stopSignal: "RTMIN+3", user: "1000" });
 });
+
+test("a write is sent in chunks of at most a mebibyte, whatever it is given as", async () => {
+  const sizes: number[] = [];
+  await serve({
+    "Fs.Write": (call: any) =>
+      new Promise((resolve) => {
+        call.on("data", (request: any) => {
+          if (request["chunk"]) sizes.push(request["chunk"]["bytes"].byteLength);
+        });
+        call.on("end", () => resolve({}));
+      }),
+  });
+  const c = await client();
+  await c.machine.fs.write("mch_m1", "/big", new Uint8Array(3.5 * 2 ** 20));
+  expect(sizes).toEqual([2 ** 20, 2 ** 20, 2 ** 20, 2 ** 19]);
+  sizes.length = 0;
+  await c.machine.fs.write("mch_m1", "/parts", [new Uint8Array(2 ** 20 + 10), new Uint8Array(5)]);
+  expect(sizes).toEqual([2 ** 20, 10, 5]);
+});
