@@ -1,18 +1,55 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 use virtax_cluster::proto::{
-    Host, HostResolved, RangeUse, State, Zone, ZoneDelegated, change::Change,
+    Host, HostResolved, RangeUse, State, Zone, ZoneDelegated, change::Change, host,
 };
 
 use crate::api::Api;
 
-const EVERY: Duration = Duration::from_secs(60);
+const TICK: Duration = Duration::from_secs(1);
+const FIRST: Duration = Duration::from_secs(3);
+const MOST: Duration = Duration::from_secs(300);
+
+struct Look {
+    next: Instant,
+    gap: Duration,
+    settled: bool,
+}
+
+#[derive(Default)]
+struct Looks(HashMap<String, Look>);
+
+impl Looks {
+    fn due(&self, id: &str, now: Instant) -> bool {
+        self.0.get(id).is_none_or(|look| now >= look.next)
+    }
+
+    fn looked(&mut self, id: &str, now: Instant, settled: bool) {
+        let gap = match self.0.get(id) {
+            Some(look) if look.settled == settled && !settled => (look.gap * 2).min(MOST),
+            _ if settled => MOST,
+            _ => FIRST,
+        };
+        self.0.insert(
+            String::from(id),
+            Look {
+                next: now + gap,
+                gap,
+                settled,
+            },
+        );
+    }
+
+    fn keep(&mut self, ids: &BTreeSet<&str>) {
+        self.0.retain(|id, _| ids.contains(id.as_str()));
+    }
+}
 const PATIENCE: Duration = Duration::from_secs(3);
 const RESOLVERS: &str = "/etc/resolv.conf";
 
@@ -124,22 +161,40 @@ fn handed(zone: &Zone, found: &[String]) -> bool {
         .any(|ours| found.contains(&dns_name(ours)))
 }
 
+fn looked_up(host: &Host) -> bool {
+    !matches!(host.dns, Some(host::Dns::Cluster(_)))
+}
+
 pub async fn watch(api: Api, stop: CancellationToken) {
+    let mut looks = Looks::default();
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
-            () = tokio::time::sleep(EVERY) => {}
+            () = tokio::time::sleep(TICK) => {}
         }
         if !api.cluster.is_leader() {
+            looks = Looks::default();
             continue;
         }
         let state = api.state();
+        let known: BTreeSet<&str> = state
+            .hosts
+            .iter()
+            .map(|host| host.id.as_str())
+            .chain(state.zones.iter().map(|zone| zone.id.as_str()))
+            .collect();
+        looks.keep(&known);
         let held = held_for_hosts(&state);
-        for host in &state.hosts {
+        for host in state.hosts.iter().filter(|host| looked_up(host)) {
+            if !looks.due(&host.id, Instant::now()) {
+                continue;
+            }
             let Some(found) = addresses(&host.hostname).await else {
+                looks.looked(&host.id, Instant::now(), false);
                 continue;
             };
             let resolves = resolving(&found, &held);
+            looks.looked(&host.id, Instant::now(), resolves);
             if resolves == host.resolves {
                 continue;
             }
@@ -158,11 +213,16 @@ pub async fn watch(api: Api, stop: CancellationToken) {
                 tracing::warn!(%status, host = host.hostname, "whether the host resolves is not recorded");
             }
         }
-        for zone in state.zones {
+        for zone in &state.zones {
+            if !looks.due(&zone.id, Instant::now()) {
+                continue;
+            }
             let Some(found) = name_servers(&zone.domain).await else {
+                looks.looked(&zone.id, Instant::now(), false);
                 continue;
             };
-            let delegated = handed(&zone, &found);
+            let delegated = handed(zone, &found);
+            looks.looked(&zone.id, Instant::now(), delegated);
             if delegated == zone.delegated {
                 continue;
             }
@@ -187,6 +247,48 @@ pub async fn watch(api: Api, stop: CancellationToken) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thing_is_looked_at_at_once_then_more_and_more_rarely_until_it_settles() {
+        let mut looks = Looks::default();
+        let start = Instant::now();
+        assert!(looks.due("zon_1", start), "a new zone is looked at at once");
+        looks.looked("zon_1", start, false);
+        assert!(!looks.due("zon_1", start + Duration::from_secs(2)));
+        assert!(looks.due("zon_1", start + FIRST));
+        let mut at = start;
+        let mut gaps = Vec::new();
+        for _ in 0..10 {
+            looks.looked("zon_1", at, false);
+            let gap = looks.0["zon_1"].gap;
+            gaps.push(gap.as_secs());
+            at += gap;
+        }
+        assert_eq!(gaps, [6, 12, 24, 48, 96, 192, 300, 300, 300, 300]);
+        looks.looked("zon_1", at, true);
+        assert_eq!(looks.0["zon_1"].gap, MOST);
+        looks.looked("zon_1", at, false);
+        assert_eq!(
+            looks.0["zon_1"].gap, FIRST,
+            "a thing that comes undone is looked at often again"
+        );
+        looks.keep(&BTreeSet::new());
+        assert!(looks.0.is_empty());
+    }
+
+    #[test]
+    fn only_a_name_the_cluster_does_not_answer_for_is_looked_up() {
+        let theirs = Host {
+            dns: Some(host::Dns::Owner(Default::default())),
+            ..Default::default()
+        };
+        let ours = Host {
+            dns: Some(host::Dns::Cluster(Default::default())),
+            ..Default::default()
+        };
+        assert!(looked_up(&theirs));
+        assert!(!looked_up(&ours));
+    }
 
     #[test]
     fn a_host_resolves_when_every_answer_is_an_address_an_ingress_node_holds() {

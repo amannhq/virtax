@@ -70,8 +70,8 @@ fn a_zone_and_a_live_dns_listener_are_ordered_once() {
         ..Default::default()
     };
     assert!(provable(&state, &names(), DNS));
-    assert!(due(true, false, None));
-    assert!(due(true, false, Some(Duration::from_secs(1))));
+    assert!(due(true, false, None, false));
+    assert!(due(true, false, Some(Duration::from_secs(1)), false));
 }
 
 #[test]
@@ -95,6 +95,20 @@ fn http_is_proven_only_with_a_live_ingress_node_that_holds_a_hosts_address() {
     );
     range.set_use(RangeUse::Hosts);
     state.ranges = vec![range];
+    state.hosts = names()
+        .into_iter()
+        .map(|hostname| virtax_cluster::proto::Host {
+            hostname,
+            ..Default::default()
+        })
+        .collect();
+    assert!(
+        !provable(&state, &names(), http),
+        "a name that does not resolve to the cluster yet is not ordered"
+    );
+    for host in &mut state.hosts {
+        host.resolves = true;
+    }
     assert!(provable(&state, &names(), http));
     state.members = vec![ingress(Health::Dead)];
     assert!(!provable(&state, &names(), http));
@@ -102,8 +116,54 @@ fn http_is_proven_only_with_a_live_ingress_node_that_holds_a_hosts_address() {
 
 #[test]
 fn a_failed_order_is_tried_again_after_the_hour_and_not_before() {
-    assert!(!due(false, true, Some(Duration::from_secs(60))));
-    assert!(!due(false, true, Some(AGAIN - Duration::from_secs(1))));
-    assert!(due(false, true, Some(AGAIN)));
-    assert!(!due(false, false, Some(AGAIN)));
+    assert!(!due(false, true, Some(Duration::from_secs(60)), false));
+    assert!(!due(
+        false,
+        true,
+        Some(AGAIN - Duration::from_secs(1)),
+        false
+    ));
+    assert!(due(false, true, Some(AGAIN), false));
+    assert!(!due(false, false, Some(AGAIN), false));
+}
+
+#[test]
+fn a_failed_order_is_tried_again_at_once_when_what_it_failed_for_changed() {
+    assert!(due(false, true, Some(Duration::from_secs(60)), true));
+    let http = configuration::Challenge::Http01;
+    let mut state = State {
+        members: vec![ingress(Health::Alive)],
+        hosts: vec![virtax_cluster::proto::Host {
+            hostname: String::from("demo3.example.com"),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let demo = vec![String::from("demo3.example.com")];
+    let failed_with = grounds(&state, &demo, http);
+    state.hosts[0].resolves = true;
+    assert_ne!(
+        grounds(&state, &demo, http),
+        failed_with,
+        "the name resolves now"
+    );
+    let dns = configuration::Challenge::Dns01;
+    let mut state = State {
+        zones: vec![zone()],
+        members: vec![ingress(Health::Alive)],
+        listeners: vec![listener()],
+        ..Default::default()
+    };
+    let failed_with = grounds(&state, &names(), dns);
+    assert_eq!(
+        grounds(&state, &names(), dns),
+        failed_with,
+        "nothing changed"
+    );
+    state.zones[0].delegated = true;
+    assert_ne!(
+        grounds(&state, &names(), dns),
+        failed_with,
+        "the zone is handed over now"
+    );
 }
