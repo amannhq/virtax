@@ -1,8 +1,23 @@
 #!/bin/bash
 . "$(dirname "$0")/demo/common"
 . "$(dirname "$0")/joined"
-remote=/var/tmp/virtax-worker
-keeps=/var/tmp/virtax-worker-keep
+legacy=/var/tmp/virtax-worker
+place=${VIRTAX_TRY_DIRECTORY:-}
+case "$place" in
+"")
+    remote=$legacy
+    keeps=$legacy-keep
+    ;;
+/*)
+    place=${place%/}
+    remote=$place/node
+    keeps=$place/keep
+    ;;
+*)
+    echo "VIRTAX_TRY_DIRECTORY is an absolute path, not '$place'" >&2
+    exit 2
+    ;;
+esac
 action=${1:-}
 host=${2:-worker-1}
 
@@ -98,6 +113,17 @@ node_wipe() {
     local node=$1 user
     node_down "$node"
     rm -rf "$keeps" /var/tmp/virtax-replica-before
+    if [ -n "$place" ]; then
+        mountpoint -q "$place" || rmdir "$place" 2>/dev/null
+        if [ -e "$legacy" ] || [ -e "$legacy-keep" ]; then
+            if for p in /proc/[0-9]*; do readlink "$p/exe"; done 2>/dev/null | grep -q "^$legacy/bin/"; then
+                say "programs still run from $legacy/bin: wipe once without VIRTAX_TRY_DIRECTORY to end them and clear $legacy"
+            else
+                rm -rf "$legacy" "$legacy-keep"
+                say "the run directory from before, $legacy, is removed"
+            fi
+        fi
+    fi
     for device in $(ip -o link show | grep -oE 'virtax-net[a-z0-9-]*' | sort -u); do
         ip link del "$device" 2>/dev/null
     done
@@ -116,15 +142,23 @@ there() {
         echo "over_the_limit= memory_mib=$memory_mib touch_mib=0"
         sed "s|/var/tmp/virtax-stand-in|$remote|g" "$demo/on-host"
         echo "trap - EXIT"
-        echo "keeps=$keeps"
+        echo "keeps=$keeps place=$place legacy=$legacy"
         declare -f $joined_helpers node_up node_status node_down node_wipe
         printf '%q ' "$steps" "$@"
         echo
     } | ssh "$host" "sudo bash -s"
 }
 
+on_a_disk_of_its_own() {
+    [ -z "$place" ] && return 0
+    ssh "$host" "at=$place; while [ ! -e \"\$at\" ]; do at=\$(dirname \"\$at\"); done; [ \"\$(stat -c %d \"\$at\")\" != \"\$(stat -c %d /)\" ]" && return 0
+    echo "$place on $host is on the root file system (is the data disk mounted?): node up does not put a worker's data there" >&2
+    exit 1
+}
+
 case "$action" in
 up)
+    on_a_disk_of_its_own
     build
     guest
     firmware
