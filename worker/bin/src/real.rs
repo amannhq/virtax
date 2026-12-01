@@ -91,6 +91,7 @@ impl Fitted {
 }
 
 pub struct Real {
+    proof: virtax_cluster::proof::NodeProof,
     node: NodeName,
     cluster: Arc<virtax_cluster::Cluster>,
     stretches: Vec<Stretch>,
@@ -135,6 +136,7 @@ impl Real {
             granting: tokio::sync::Mutex::new(()),
             granted: Mutex::new(BTreeSet::new()),
             usage,
+            proof: proof.clone(),
         });
         if let Some(mut agreed) = real.cluster.repository().subscribe() {
             let changed = real.changed.clone();
@@ -342,6 +344,32 @@ impl Cluster for Real {
             Reporting::Unreported => {}
         }
         Ok(placed)
+    }
+
+    fn worker_at(&self, worker: &NodeName) -> Option<std::net::Ipv4Addr> {
+        self.cluster
+            .repository()
+            .state()
+            .members
+            .iter()
+            .find_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+                cluster::learner::Kind::Worker(found) if found.name == worker.0 => {
+                    found.at.parse().ok()
+                }
+                _ => None,
+            })
+    }
+
+    fn peer(&self, worker: &NodeName) -> Option<crate::peers::Client> {
+        let at = self.worker_at(worker)?;
+        let channel =
+            virtax_program::tcp_channel(&at.to_string(), virtax_cluster::ports::WORKERS).ok()?;
+        Some(
+            crate::proto::workers_client::WorkersClient::with_interceptor(
+                channel,
+                self.proof.carry(),
+            ),
+        )
     }
 
     fn routes(&self, tap: &dyn Fn(&str, &str) -> String) -> Option<virtax_network::Routes> {
