@@ -9,6 +9,7 @@ publish.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 hickory-proto.workspace = true
+libc.workspace = true
 nix = { workspace = true, features = ["signal", "process", "socket"] }
 prost.workspace = true
 serde.workspace = true
