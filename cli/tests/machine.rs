@@ -945,10 +945,7 @@ async fn a_machine_is_made_with_a_stop_signal_and_get_shows_it() {
     .await;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert!(
-        text(&output.stdout).contains(
-            " Stop signal: RTMIN+3
-"
-        ),
+        text(&output.stdout).contains("\nStop signal: RTMIN+3\n"),
         "{}",
         text(&output.stdout)
     );
