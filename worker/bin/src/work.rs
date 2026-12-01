@@ -12,7 +12,7 @@ use virtax_vmm as vmm;
 
 use crate::cluster::Cluster;
 use crate::config::Paths;
-use crate::link::{Heard, Link, Order};
+use crate::link::{Heard, Link, LocalLayer, Order};
 use crate::maker::{ClusterHooks, Maker, Readability};
 use crate::memory::{Memory, Outcome};
 use crate::names::*;
@@ -31,6 +31,7 @@ const LETTING_GO: Duration = Duration::from_secs(10);
 const WARMING: Duration = Duration::from_secs(120);
 const DROPPING: Duration = Duration::from_secs(60);
 const FETCHING: Duration = Duration::from_secs(120);
+const LOCAL_EVERY: Duration = Duration::from_secs(60);
 
 pub type Sockets = Arc<RwLock<BTreeMap<MachineId, PathBuf>>>;
 
@@ -136,6 +137,7 @@ pub struct Worker<C, P> {
     unmade: Started,
     routed: Option<virtax_network::Routes>,
     captured: BTreeSet<PointId>,
+    asked_local: Instant,
 }
 
 fn fresh(of: &str) -> String {
@@ -203,6 +205,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             unmade: Started::default(),
             routed: None,
             captured: BTreeSet::new(),
+            asked_local: Instant::now(),
         })
     }
 
@@ -377,6 +380,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         if let Err(error) = self.give_up_layers() {
             tracing::error!("{error:#}");
         }
+        self.forget_layers(&state);
         if let Err(error) = self.stock().await {
             tracing::error!("{error:#}");
         }
@@ -1404,6 +1408,38 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
         }
         Ok(())
+    }
+
+    fn forget_layers(&mut self, state: &State) {
+        if self.asked_local.elapsed() >= LOCAL_EVERY {
+            self.parts.link.order(Order::Local);
+            self.asked_local = Instant::now();
+        }
+        let Some(local) = self.parts.link.heard.take_local() else {
+            return;
+        };
+        let held: BTreeSet<&MemoryLayerName> = self
+            .held
+            .0
+            .values()
+            .flat_map(|held| &held.regions)
+            .flat_map(|region| region.under.iter().chain(std::iter::once(&region.own)))
+            .chain(&self.saving)
+            .collect();
+        let forgotten: Vec<LocalLayer> = local
+            .into_iter()
+            .filter(|layer| match layer {
+                LocalLayer::Disk(name) => !state.has_disk_layer(name),
+                LocalLayer::Memory(name) => {
+                    !state.memory.contains_key(name)
+                        && !state.in_points(name)
+                        && !held.contains(name)
+                }
+            })
+            .collect();
+        if !forgotten.is_empty() {
+            self.parts.link.order(Order::Forget(forgotten));
+        }
     }
 
     async fn stock(&mut self) -> anyhow::Result<()> {

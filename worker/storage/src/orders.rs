@@ -205,7 +205,7 @@ impl Orders {
             Job::Forget(layers) => {
                 let refused = self.engine.forget(layers)?;
                 if !refused.is_empty() {
-                    self.link.failed(
+                    self.link.refused(
                         Job::Forget(refused_layers(&refused)).ordered(),
                         in_use(&refused),
                     );

@@ -142,6 +142,12 @@ fn telling(told: crate::Told) -> crate::TalkAnswer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Remembered {
+    Yes,
+    No,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the storage server is stopping")]
 pub struct Stopped;
@@ -264,13 +270,23 @@ impl Link {
     }
 
     pub fn failed(&self, order: crate::Ordered, why: String) {
+        self.fail(order, why, Remembered::Yes);
+    }
+
+    pub fn refused(&self, order: crate::Ordered, why: String) {
+        self.fail(order, why, Remembered::No);
+    }
+
+    fn fail(&self, order: crate::Ordered, why: String, remembered: Remembered) {
         tracing::warn!(?order, %why, "an order failed");
         let failed = crate::TellFailed {
             order: Some(order),
             why,
         };
         let mut state = self.state();
-        state.said.failed.push(failed.clone());
+        if remembered == Remembered::Yes {
+            state.said.failed.push(failed.clone());
+        }
         if let Some(talk) = &state.talk {
             let _ = talk.out.send(Ok(telling(crate::Told {
                 told: Some(crate::told::Told::Failed(failed)),

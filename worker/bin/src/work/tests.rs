@@ -317,6 +317,13 @@ impl Processes for FakeProcesses {
 struct FakeStorage {
     cluster: Arc<Local>,
     kept: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    here: Arc<Mutex<Here>>,
+}
+
+#[derive(Default)]
+struct Here {
+    local: Vec<wire::AnyLayer>,
+    forgotten: Vec<wire::AnyLayer>,
 }
 
 type Told = Result<wire::TalkAnswer, Status>;
@@ -386,7 +393,20 @@ impl FakeStorage {
                 .into_iter()
                 .map(|layer| told(wire::told::Told::Here(wire::TellHere { layer })))
                 .collect(),
+            O::Forget(forget) => {
+                let mut here = self.here.lock().unwrap();
+                here.local.retain(|layer| !forget.layers.contains(layer));
+                here.forgotten.extend(forget.layers);
+                vec![]
+            }
+            O::Local(wire::OrderLocal {}) => vec![self.local()],
         }
+    }
+
+    fn local(&self) -> Told {
+        told(wire::told::Told::Local(wire::TellLocal {
+            layers: self.here.lock().unwrap().local.clone(),
+        }))
     }
 }
 
@@ -399,6 +419,10 @@ impl StorageLink for FakeStorage {
         let mut from_worker = request.into_inner();
         let (saying, said) = mpsc::channel(64);
         let storage = self.clone();
+        saying
+            .send(storage.local())
+            .await
+            .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
         tokio::spawn(async move {
             while let Ok(Some(message)) = from_worker.message().await {
                 if let Some(wire::talk_request::FromWorker::Ordered(wire::Ordered {
@@ -504,6 +528,7 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
     let storage = FakeStorage {
         cluster: local.clone(),
         kept: Arc::default(),
+        here: Arc::default(),
     };
     let serving = {
         let (at, stop) = (link_at.clone(), stop.clone());
@@ -715,6 +740,7 @@ async fn a_restarted_worker_finds_its_machines_and_spare_vmms_again() {
             FakeStorage {
                 cluster: local.clone(),
                 kept: Arc::default(),
+                here: Arc::default(),
             },
         );
         tokio::spawn(async move {
@@ -1224,6 +1250,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
             FakeStorage {
                 cluster: local.clone(),
                 kept: Arc::default(),
+                here: Arc::default(),
             },
         );
         tokio::spawn(async move {
@@ -1438,6 +1465,7 @@ async fn an_oci_machine_is_running_only_once_its_init_has_answered_begin() {
             FakeStorage {
                 cluster: local.clone(),
                 kept: Arc::default(),
+                here: Arc::default(),
             },
         );
         tokio::spawn(async move {
@@ -1623,4 +1651,95 @@ fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
         &id("removed"),
         Phase::Running
     ));
+}
+
+#[tokio::test]
+async fn the_layers_the_storage_server_keeps_and_the_cluster_does_not_are_ordered_forgotten() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    cluster
+        .local
+        .change(|state| {
+            state.layers.insert(
+                "a".into(),
+                crate::state::Layer {
+                    is: crate::state::LayerIs::Frozen { whole: true },
+                    segments: Vec::new(),
+                },
+            )
+        })
+        .unwrap();
+    let disk = |name: &str| wire::AnyLayer {
+        kind: Some(wire::any_layer::Kind::Disk(name.to_owned())),
+    };
+    let memory = wire::AnyLayer {
+        kind: Some(wire::any_layer::Kind::Memory("c".to_owned())),
+    };
+    let here = Arc::new(Mutex::new(Here {
+        local: vec![disk("a"), disk("b"), memory.clone()],
+        forgotten: Vec::new(),
+    }));
+    let storage = FakeStorage {
+        cluster: Arc::new(
+            Local::open(
+                "worker-0".into(),
+                directory.path().join("fake.json"),
+                || State::new(64 * MIB, Vec::new()),
+            )
+            .unwrap(),
+        ),
+        kept: Arc::default(),
+        here: here.clone(),
+    };
+    let stop = CancellationToken::new();
+    let at = directory.path().join("link.sock");
+    tokio::spawn({
+        let (at, stop) = (at.clone(), stop.clone());
+        async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        }
+    });
+    let maker = Arc::new(CountingMaker::default());
+    let mut worker = maker_worker(directory.path(), cluster.clone(), maker);
+    worker.parts.link = Link::open(at, cluster.clone());
+    let heard = |worker: &Worker<Recorded, FakeProcesses>| {
+        worker.parts.link.heard.read(|heard| heard.local.is_some())
+    };
+    let forgotten = || here.lock().unwrap().forgotten.clone();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !heard(&worker) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the storage server tells what it keeps when the two start to talk");
+    worker.forget_layers(&cluster.state());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while forgotten().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the worker orders the layers forgotten");
+    assert_eq!(forgotten(), vec![disk("b"), memory]);
+
+    worker.asked_local = Instant::now() - LOCAL_EVERY;
+    worker.forget_layers(&cluster.state());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !heard(&worker) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the worker asks again what is kept, once a minute");
+    worker.forget_layers(&cluster.state());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(forgotten().len(), 2);
+    stop.cancel();
 }

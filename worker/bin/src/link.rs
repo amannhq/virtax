@@ -14,6 +14,35 @@ use crate::state::{AnyLayer, Change, Saved, segment, wire_layer};
 
 const AGAIN: Duration = Duration::from_millis(500);
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LocalLayer {
+    Disk(LayerName),
+    Memory(MemoryLayerName),
+}
+
+impl From<LocalLayer> for wire::AnyLayer {
+    fn from(layer: LocalLayer) -> Self {
+        Self {
+            kind: Some(match layer {
+                LocalLayer::Disk(name) => wire::any_layer::Kind::Disk(name.0),
+                LocalLayer::Memory(name) => wire::any_layer::Kind::Memory(name.0),
+            }),
+        }
+    }
+}
+
+impl TryFrom<wire::AnyLayer> for LocalLayer {
+    type Error = ();
+
+    fn try_from(layer: wire::AnyLayer) -> Result<Self, ()> {
+        match layer.kind.ok_or(())? {
+            wire::any_layer::Kind::Disk(name) => Ok(LocalLayer::Disk(name.into())),
+            wire::any_layer::Kind::Memory(name) => Ok(LocalLayer::Memory(name.into())),
+            wire::any_layer::Kind::State(_) => Err(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Order {
     Warm(VolumeName),
@@ -23,6 +52,8 @@ pub enum Order {
     Keep { point: PointId, state: Saved },
     Fetch(PointId),
     Drop(VolumeName),
+    Forget(Vec<LocalLayer>),
+    Local,
 }
 
 impl From<Order> for wire::Ordered {
@@ -45,6 +76,10 @@ impl From<Order> for wire::Ordered {
                 }),
                 Order::Fetch(point) => O::Fetch(wire::OrderFetch { point: point.0 }),
                 Order::Drop(volume) => O::Drop(wire::OrderDrop { volume: volume.0 }),
+                Order::Forget(layers) => O::Forget(wire::OrderForget {
+                    layers: layers.into_iter().map(Into::into).collect(),
+                }),
+                Order::Local => O::Local(wire::OrderLocal {}),
             }),
         }
     }
@@ -69,6 +104,14 @@ impl TryFrom<wire::Ordered> for Order {
             },
             O::Fetch(fetch) => Order::Fetch(fetch.point.into()),
             O::Drop(drop) => Order::Drop(drop.volume.into()),
+            O::Forget(forget) => Order::Forget(
+                forget
+                    .layers
+                    .into_iter()
+                    .map(LocalLayer::try_from)
+                    .collect::<Result<_, _>>()?,
+            ),
+            O::Local(wire::OrderLocal {}) => Order::Local,
         })
     }
 }
@@ -80,6 +123,7 @@ pub struct Heard {
     pub dropped: BTreeSet<VolumeName>,
     pub fetched: BTreeMap<PointId, Saved>,
     pub frozen: BTreeMap<VolumeName, LayerName>,
+    pub local: Option<Vec<LocalLayer>>,
 }
 
 #[derive(Default)]
@@ -107,6 +151,14 @@ impl Hearing {
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
     }
+
+    pub fn take_local(&self) -> Option<Vec<LocalLayer>> {
+        self.heard
+            .lock()
+            .expect("what was heard is not poisoned")
+            .local
+            .take()
+    }
 }
 
 #[derive(Clone)]
@@ -132,7 +184,12 @@ impl Link {
             Order::Fetch(point) => self.heard.change(|heard| {
                 heard.fetched.remove(point);
             }),
-            Order::Freeze { .. } | Order::Save(_) | Order::Bring(_) | Order::Keep { .. } => {}
+            Order::Freeze { .. }
+            | Order::Save(_)
+            | Order::Bring(_)
+            | Order::Keep { .. }
+            | Order::Forget(_)
+            | Order::Local => {}
         }
         match &order {
             Order::Keep { point, state } => {
@@ -217,6 +274,9 @@ async fn hear<C: Cluster>(
             told: Some(wire::told::Told::Failed(failed)),
         }) => {
             match failed.order.map(Order::try_from) {
+                Some(Ok(order @ (Order::Forget(_) | Order::Local))) => {
+                    tracing::warn!(?order, why = failed.why, "the storage server kept layers");
+                }
                 Some(Ok(order)) => {
                     tracing::error!(
                         ?order,
@@ -258,6 +318,15 @@ async fn hear<C: Cluster>(
                             .fetched
                             .insert(fetched.point.into(), Saved(fetched.state));
                     });
+                }
+                T::Local(local) => {
+                    let layers: Vec<LocalLayer> = local
+                        .layers
+                        .into_iter()
+                        .filter_map(|layer| LocalLayer::try_from(layer).ok())
+                        .collect();
+                    tracing::info!(layers = layers.len(), "told the layers kept locally");
+                    heard.change(|heard| heard.local = Some(layers));
                 }
                 T::Frozen(frozen) => {
                     let (volume, live) = (
@@ -308,7 +377,7 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
             on: node.clone(),
         },
         T::Kept(kept) => Change::Kept(kept.point.into()),
-        T::Failed(_) | T::Warm(_) | T::Dropped(_) | T::Fetched(_) => return None,
+        T::Failed(_) | T::Warm(_) | T::Dropped(_) | T::Fetched(_) | T::Local(_) => return None,
     })
 }
 
