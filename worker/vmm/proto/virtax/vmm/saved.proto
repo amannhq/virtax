@@ -12,6 +12,8 @@ message State {
   repeated Device devices = 7;
   repeated uint32 present = 8;
   uint32 queues = 9;
+  uint32 possible = 10;
+  uint64 growth = 11;
 }
 
 enum Architecture {

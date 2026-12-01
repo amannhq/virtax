@@ -1,11 +1,10 @@
-import type { Bytes, Described, DiskId, MachineId, Matching, PointId, Ref, Update } from "./common.js";
+import type { Bytes, Described, DiskId, Matching, PointId, Ref, Update } from "./common.js";
 
 export interface Disk extends Described {
   readonly id: DiskId;
   readonly size: Bytes;
   readonly ready: boolean;
   readonly frozen: boolean;
-  readonly usedBy?: MachineId;
   readonly from?: { readonly image: string } | { readonly disk: DiskId } | { readonly point: PointId };
   readonly own?: Bytes;
 }

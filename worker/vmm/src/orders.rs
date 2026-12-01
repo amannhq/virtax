@@ -261,6 +261,11 @@ impl Shared {
             }
         };
         let mut told = vm.told();
+        let reach = vm.reach();
+        held.machine.most = virtax_machine::Most {
+            cpus: reach.cpus,
+            memory: virtax_machine::Bytes(reach.memory),
+        };
         held.vm = Some(vm);
         held.run = run;
         sized(held);

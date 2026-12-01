@@ -27,6 +27,7 @@ enum Job {
     Keep { point: PointId, state: Vec<u8> },
     Fetch(PointId),
     Drop(VolumeName),
+    Grow { volume: VolumeName, size: u64 },
     Forget(Vec<LocalLayer>),
     Local,
 }
@@ -34,9 +35,10 @@ enum Job {
 impl Job {
     fn subject(&self) -> Subject {
         match self {
-            Self::Warm(volume) | Self::Freeze { volume, .. } | Self::Drop(volume) => {
-                Subject::Volume(volume.clone())
-            }
+            Self::Warm(volume)
+            | Self::Freeze { volume, .. }
+            | Self::Drop(volume)
+            | Self::Grow { volume, .. } => Subject::Volume(volume.clone()),
             Self::Save(layer) | Self::Bring(layer) => Subject::Memory(layer.clone()),
             Self::Keep { point, .. } | Self::Fetch(point) => Subject::Point(point.clone()),
             Self::Forget(_) | Self::Local => Subject::Local,
@@ -70,6 +72,10 @@ impl Job {
                 }),
                 Self::Drop(volume) => crate::ordered::Order::Drop(crate::OrderDrop {
                     volume: volume.as_str().to_owned(),
+                }),
+                Self::Grow { volume, size } => crate::ordered::Order::Grow(crate::OrderGrow {
+                    volume: volume.as_str().to_owned(),
+                    size: *size,
                 }),
                 Self::Forget(layers) => crate::ordered::Order::Forget(crate::OrderForget {
                     layers: layers.iter().map(wire::local_layer_out).collect(),
@@ -126,6 +132,7 @@ impl Orders {
             Order::Keep { point, state } => vec![Job::Keep { point, state }],
             Order::Fetch(point) => vec![Job::Fetch(point)],
             Order::Drop(volume) => vec![Job::Drop(volume)],
+            Order::Grow { volume, size } => vec![Job::Grow { volume, size }],
             Order::Forget(layers) => vec![Job::Forget(layers)],
             Order::Local => vec![Job::Local],
         };
@@ -190,6 +197,11 @@ impl Orders {
             Job::Drop(volume) => {
                 self.blocks.let_go(volume);
                 self.engine.drop_volume(volume)?;
+            }
+            Job::Grow { volume, size } => {
+                if self.engine.grow(volume, *size)? {
+                    self.blocks.grown(volume);
+                }
             }
             Job::Freeze { volume, live } => {
                 self.engine.freeze(volume, live.clone())?;
