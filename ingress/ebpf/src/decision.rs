@@ -69,7 +69,7 @@ impl Outcome {
     }
 
     pub fn wrap(ctx: &TcContext, config: &Config, remote: Address) -> Self {
-        match wrap::wrap(ctx, remote, wrapped::NORMAL) {
+        match wrap::wrap(ctx, config, remote, wrapped::NORMAL) {
             Ok(()) => Self {
                 action: redirect(config.tunnel),
                 trace: Trace {
