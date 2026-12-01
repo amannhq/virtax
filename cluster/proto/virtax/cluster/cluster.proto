@@ -349,5 +349,6 @@ message Reported {
     Unreadable unreadable = 14;
     Moved moved = 15;
     Stayed stayed = 16;
+    string empty = 17;
   }
 }
