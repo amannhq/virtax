@@ -12,6 +12,7 @@ members = [
     "guest/kernel",
     "ingress/bin",
     "machine",
+    "plugins/try",
     "program",
     "worker/bin",
     "worker/images",

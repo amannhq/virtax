@@ -98,7 +98,12 @@ struct Running {
     has: alter::Has,
     telling: Option<Telling>,
     begun: Arc<AtomicBool>,
+    given: Given,
+    after: After,
 }
+
+type Given = Arc<Mutex<BTreeSet<String>>>;
+type After = Arc<Mutex<Option<virtax_init_proto::init::Hook>>>;
 
 impl Running {
     fn reached(&self, wanted: &Machine) -> bool {
@@ -150,6 +155,7 @@ pub struct Worker<C, P> {
     captured: BTreeSet<PointId>,
     asked_local: Instant,
     absent: Option<Absent>,
+    guests: crate::services::Guests,
 }
 
 struct Absent {
@@ -227,7 +233,16 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             captured: BTreeSet::new(),
             asked_local: Instant::now(),
             absent: None,
+            guests: crate::services::Guests::default(),
         })
+    }
+
+    /// The guest services whose files this worker gives the machines that
+    /// have them; none unless given.
+    #[must_use]
+    pub fn with_guests(mut self, guests: crate::services::Guests) -> Self {
+        self.guests = guests;
+        self
     }
 
     fn node(&self) -> NodeName {
@@ -292,6 +307,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                             has,
                             telling: None,
                             begun: Arc::new(AtomicBool::new(true)),
+                            given: Given::default(),
+                            after: After::default(),
                         },
                     );
                 }
@@ -552,17 +569,30 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             None => return,
         };
-        let Some(running) = self.running.get_mut(id) else {
+        let (Some(begin), Some(running)) = (&wanted.begin, self.running.get_mut(id)) else {
             return;
         };
-        if running
-            .telling
-            .as_ref()
-            .is_some_and(|telling| telling.told == told)
+        let missing = crate::services::guest::missing(&self.guests, begin, &running.given);
+        if missing.is_empty()
+            && running
+                .telling
+                .as_ref()
+                .is_some_and(|telling| telling.told == told)
         {
             return;
         }
+        let gaining = crate::services::guest::gaining(
+            id,
+            running.orders.clone(),
+            missing,
+            Arc::clone(&running.given),
+        );
         let telling = crate::inside::tell(id.0.clone(), running.socket.clone(), told.clone());
+        let (after, mut told_orders, machine) = (
+            Arc::clone(&running.after),
+            running.orders.clone(),
+            id.clone(),
+        );
         let begun = Arc::clone(&running.begun);
         let answered = Arc::new(AtomicBool::new(false));
         let answering = Arc::clone(&answered);
@@ -578,8 +608,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 )
             });
         let task = tokio::spawn(async move {
+            gaining.await;
             telling.await;
             answering.store(true, Ordering::Release);
+            let moment = after.lock().ok().and_then(|mut after| after.take());
+            if let Some(moment) = moment {
+                crate::services::hooks::tell(&machine, &mut told_orders, moment).await;
+            }
             begun.store(true, Ordering::Release);
             if let Some((cluster, running)) = report {
                 cluster.register(running);
@@ -789,6 +824,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .await;
         match taken {
             Ok(running) => {
+                if let Ok(mut after) = running.after.lock() {
+                    *after = crate::services::hooks::after_start(state, id, wanted.from.as_ref());
+                }
                 self.sockets_insert(id, &running.socket);
                 self.running.insert(id.clone(), running);
                 self.parts.cluster.register(Change::Regions {
@@ -864,6 +902,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         state: Option<&Saved>,
     ) -> anyhow::Result<Running> {
         let (socket, mut orders) = self.spare().await?;
+        let services = self.guests.of(wanted.begin.as_deref());
         let taps = self
             .held
             .0
@@ -919,7 +958,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 state: state.map(|saved| vmm::Saved {
                     bytes: saved.0.clone(),
                 }),
-                assets: assets(&wanted.boot),
+                assets: crate::services::guest::with_parts(assets(&wanted.boot), &services),
             }),
         };
         let started = async {
@@ -949,6 +988,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 has,
                 telling: None,
                 begun: Arc::new(AtomicBool::new(false)),
+                given: Arc::new(Mutex::new(
+                    services.into_iter().map(|(service, _)| service).collect(),
+                )),
+                after: After::default(),
             }),
             Err(error) => {
                 self.parts.processes.end(&socket).await?;
@@ -1002,6 +1045,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .get_mut(id)
             .ok_or_else(|| anyhow!("{id} has no vmm here"))?;
         let was = running.phase;
+        if was == Phase::Running && found.begin.is_some() {
+            crate::services::hooks::tell(
+                id,
+                &mut running.orders,
+                virtax_init_proto::init::Hook::BeforeCapture,
+            )
+            .await;
+        }
         if was == Phase::Running {
             running
                 .orders

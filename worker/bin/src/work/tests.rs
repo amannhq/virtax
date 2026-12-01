@@ -21,6 +21,7 @@ use crate::memory::Made;
 use crate::state::{Boot, Net, Shape, Source, Step, Stretch, Wanted};
 
 mod alter;
+mod services;
 
 const MIB: u64 = 1 << 20;
 
@@ -502,6 +503,7 @@ impl FakeStorage {
                 vec![]
             }
             O::Local(wire::OrderLocal {}) => vec![self.local()],
+            O::Grow(_) => vec![],
         }
     }
 
