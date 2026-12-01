@@ -1,0 +1,53 @@
+import type { Placed } from "@/api/types/cluster";
+import type { MachineId, NetName } from "@/api/types/machine";
+import type { NetDevice } from "@/api/types/model";
+import { NumberField } from "@/ui/number-field";
+import { SelectField } from "@/ui/select-field";
+import { Skeleton } from "@/ui/skeleton";
+import { api } from "../console";
+import { useKept } from "../current";
+import { called } from "../words";
+
+export type Aim = { machine?: MachineId; net?: NetName; port?: number };
+
+export function netsOf(machine: Placed | undefined): NetDevice[] {
+  return (machine?.shape.devices ?? []).filter((device): device is NetDevice => device.kind === "net");
+}
+
+export function aimed(aim: Aim): { machine: MachineId; net: NetName; port: number } | undefined {
+  return aim.machine !== undefined && aim.net !== undefined && aim.port !== undefined ? { machine: aim.machine, net: aim.net, port: aim.port } : undefined;
+}
+
+export function MachinePortField({ holds, set, nets, optional }: { holds: Aim; set: (next: Aim) => void; nets: boolean; optional?: boolean }) {
+  const all = useKept(() => api.machine.list({}), [{ changed: "machine" }, "machine-created", "machine-removed"], []);
+  if (all.state !== "ready") return <Skeleton shape="button" />;
+  const machine = all.value.machines.find((one) => one.id === holds.machine);
+  const its = netsOf(machine);
+  return (
+    <div className="flex flex-col gap-l">
+      <SelectField<MachineId>
+        label="Machine"
+        shape="menu"
+        none={optional ? "No machine for now" : undefined}
+        options={all.value.machines.map((one) => ({ value: one.id, label: called(one, one.id), says: `${one.shape.kind}, ${one.phase}` }))}
+        chosen={holds.machine}
+        choose={(next) => set({ machine: next, net: netsOf(all.value.machines.find((one) => one.id === next))[0]?.name, port: holds.port })}
+        hint={nets ? undefined : "The host reaches the machine on the address of its first net."}
+        optional={optional}
+      />
+      {nets && holds.machine !== undefined && (
+        <SelectField<NetName>
+          label="Net"
+          shape="menu"
+          options={its.map((net) => ({ value: net.name, label: net.name, says: net.address }))}
+          chosen={holds.net}
+          choose={(next) => set({ ...holds, net: next })}
+          hint={its.length === 0 ? "This machine has no nets, so nothing from outside can reach it." : "Which of the machine's network cards gets what arrives."}
+        />
+      )}
+      {holds.machine !== undefined && (
+        <NumberField label="Port on the machine" holds={holds.port} set={(port) => set({ ...holds, port })} least={1} most={65535} hint="The port the machine listens on." />
+      )}
+    </div>
+  );
+}

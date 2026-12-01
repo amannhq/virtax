@@ -1,0 +1,157 @@
+import type { Api } from "../api";
+import type { Member, NodeName } from "../types/cluster";
+import type { Event, NoSuchNode, NotDrained, NotWorker } from "../types/control";
+import { read, stream, write, type Ctx } from "./answer";
+import { move, place } from "./phases";
+import { between, emit, type World } from "./state";
+
+const noSuchNode = (node: NodeName): NoSuchNode => ({ failure: "missing", reason: "no such node", node });
+const notWorker = (node: NodeName): NotWorker => ({ failure: "invalid", reason: "the node is not a worker", node });
+
+type WorkerMember = Extract<Member, { kind: "worker" }>;
+
+function become(member: WorkerMember, membership: WorkerMember["membership"]): void {
+  member.membership = membership;
+}
+
+function worker(world: World, node: NodeName): WorkerMember | NoSuchNode | NotWorker {
+  const member = world.members.find((each) => each.name === node);
+  if (member?.kind === "worker") return member;
+  if (member || world.controls.some((each) => each.name === node)) return notWorker(node);
+  return noSuchNode(node);
+}
+
+export function drainAway(world: World, node: NodeName): void {
+  const step = (): void => {
+    const member = world.members.find((each) => each.name === node);
+    if (!member || member.kind !== "worker" || member.membership !== "draining") return;
+    const left = world.machines.filter((machine) => machine.on === node && machine.phase !== "hibernated");
+    if (left.length === 0) {
+      become(member, "drained");
+      emit(world, { what: "node-membership", node, to: "drained" });
+      return;
+    }
+    const machine = left[0];
+    const to = place(world, node);
+    if (to && machine.phase === "running") move(world, machine, to, 0, 0);
+    else {
+      if (to) machine.on = to;
+      else delete machine.on;
+      emit(world, { what: "changed", of: "machine", id: machine.id });
+    }
+    setTimeout(step, between(1500, 3500));
+  };
+  setTimeout(step, between(1500, 3000));
+}
+
+export function matchesEvent(event: Event, request: { machine?: string; node?: string }): boolean {
+  if (request.machine) {
+    const about = "machine" in event ? event.machine : "of" in event && event.what !== "changed" ? event.of : event.what === "changed" ? event.id : undefined;
+    if (about !== request.machine) return false;
+  }
+  if (request.node) {
+    const about = "node" in event ? [event.node] : event.what === "machine-moved" ? [event.from, event.to] : event.what === "changed" && event.of === "node" ? [event.id] : [];
+    if (!about.includes(request.node)) return false;
+  }
+  return true;
+}
+
+export function clusterArea(ctx: Ctx): Api["cluster"] {
+  return {
+    join: (request) =>
+      write(ctx, (world) => {
+        const member: Member<{ membership: "serving" }> =
+          request.node.kind === "worker"
+            ? { ...request.node, membership: "serving", placement: "included", health: "alive" }
+            : { ...request.node, membership: "serving", health: "alive" };
+        world.members = world.members.filter((each) => each.name !== member.name);
+        world.members.push(member);
+        emit(world, { what: "node-joined", node: member.name });
+        return member;
+      }),
+    drain: (request) =>
+      write(ctx, (world) => {
+        const member = worker(world, request.node);
+        if ("failure" in member) return member;
+        if (member.membership === "serving") {
+          become(member, "draining");
+          emit(world, { what: "node-membership", node: member.name, to: "draining" });
+          drainAway(world, member.name);
+        }
+        return { ...member, membership: "draining" as const };
+      }),
+    exclude: (request) =>
+      write(ctx, (world) => {
+        const member = worker(world, request.node);
+        if ("failure" in member) return member;
+        if (member.placement !== "excluded") {
+          member.placement = "excluded";
+          emit(world, { what: "node-placement", node: member.name, to: "excluded" });
+        }
+        return member;
+      }),
+    include: (request) =>
+      write(ctx, (world) => {
+        const member = worker(world, request.node);
+        if ("failure" in member) return member;
+        if (member.placement !== "included") {
+          member.placement = "included";
+          emit(world, { what: "node-placement", node: member.name, to: "included" });
+        }
+        return member;
+      }),
+    undrain: (request) =>
+      write(ctx, (world) => {
+        const member = worker(world, request.node);
+        if ("failure" in member) return member;
+        if (member.membership !== "serving") {
+          become(member, "serving");
+          emit(world, { what: "node-membership", node: member.name, to: "serving" });
+        }
+        return { ...member, membership: "serving" as const };
+      }),
+    leave: (request) =>
+      write(ctx, (world) => {
+        const member = world.members.find((each) => each.name === request.node);
+        if (!member) return noSuchNode(request.node);
+        if (member.kind === "worker" && member.membership !== "drained") {
+          const failure: NotDrained = { failure: "conflict", reason: "the worker still has machines on it", node: member.name };
+          return failure;
+        }
+        world.members = world.members.filter((each) => each !== member);
+        emit(world, { what: "node-left", node: member.name });
+        return { left: member.name };
+      }),
+    nodes: () =>
+      read(ctx, (world) => {
+        const out: { controls: typeof world.controls; members: Member[]; leader?: NodeName } = { controls: world.controls, members: world.members };
+        if (world.leader) out.leader = world.leader;
+        return out;
+      }),
+    node: (request) =>
+      read(ctx, (world) => world.controls.find((each) => each.name === request.node) ?? world.members.find((each) => each.name === request.node) ?? noSuchNode(request.node)),
+    leadership: () =>
+      stream(ctx, (world, out) => {
+        const leader = world.controls.find((each) => each.name === world.leader);
+        if (leader) out.item({ leader });
+        const hear = (next: (typeof world.controls)[number]): void => out.item({ leader: next });
+        world.led.add(hear);
+        out.cleanup(() => world.led.delete(hear));
+      }),
+    events: (request) =>
+      stream(ctx, (world, out) => {
+        if (request.after !== undefined) {
+          for (const event of world.events) if (event.at > request.after && matchesEvent(event, request)) out.item(event);
+        }
+        if (request.follow === false) {
+          out.end();
+          return;
+        }
+        const hear = (event: Event): void => {
+          if (matchesEvent(event, request)) out.item(event);
+        };
+        world.heard.add(hear);
+        out.cleanup(() => world.heard.delete(hear));
+      }),
+  };
+}

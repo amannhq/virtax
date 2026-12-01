@@ -61,7 +61,7 @@ export function PairsField<Value>({
           ))}
         </div>
       </Inline.Provider>
-      <div>
+      <div className="-ml-m">
         <Button emphasis="quiet" size="small" does={() => set([...holds, ["", blank]])}>
           {add}
         </Button>

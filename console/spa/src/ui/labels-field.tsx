@@ -10,7 +10,7 @@ export function Chip({ children, remove, removeLabel }: { children: ReactNode; r
   return (
     <Badge
       variant="secondary"
-      className="h-6 gap-xs rounded-s border border-line bg-sunken px-s font-mono text-small font-regular text-text"
+      className="h-6 gap-xs rounded-s border-0 bg-sunken px-s font-mono text-small font-regular text-text"
     >
       <span className="max-w-[280px] truncate">{children}</span>
       {remove && (
@@ -114,7 +114,10 @@ export function LabelsField({
                   setFull(undefined);
                   set({ labels: rest, tags });
                 }}
-              >{`${name}=${now}`}</Chip>
+              >
+                <span className="text-muted">{`${name}=`}</span>
+                {now}
+              </Chip>
             ))}
           </div>
         )}

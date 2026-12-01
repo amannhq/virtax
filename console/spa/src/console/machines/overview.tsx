@@ -1,0 +1,111 @@
+import type { Placed } from "@/api/types/cluster";
+import { bootBlock, type BlockDevice, type Disk } from "@/api/types/model";
+import { Button } from "@/ui/button";
+import { ByteCount } from "@/ui/byte-count";
+import { Callout } from "@/ui/callout";
+import { CopyText } from "@/ui/copy";
+import { Details } from "@/ui/details";
+import { Moment } from "@/ui/moment";
+import { Section } from "@/ui/section";
+import { api } from "../console";
+import { useKept } from "../current";
+import { PhaseMark } from "../marks";
+import { go } from "../places";
+import { called } from "../words";
+import { doing } from "./actions";
+
+export function Overview({ machine }: { machine: Placed }) {
+  const boot = machine.shape.devices.find((device): device is BlockDevice => device.kind === "block" && device.name === bootBlock);
+  const disk = useKept(async () => (boot ? api.disk.get({ disk: boot.disk }) : undefined), [{ changed: "disk" }, "disk-ready", "disk-removed"], [boot?.disk]);
+  const efi = machine.shape.kind === "efi";
+  const running = machine.phase === "running";
+  return (
+    <div className="flex flex-col">
+      {efi && (
+        <div className="mb-xl">
+        <Callout tone="note" title="An efi machine">
+          It boots its own system through firmware, and nothing of virtax runs inside it: it has no command, variables, secrets or guest services, and nothing reaches inside but its serial console and its nets.
+        </Callout>
+        </div>
+      )}
+      <Section title="Machine">
+        <Details<Placed>
+          of={machine}
+          fields={{
+            Id: (it) => <CopyText value={it.id} />,
+            Phase: (it) => <PhaseMark machine={it} />,
+            Kind: (it) => it.shape.kind,
+            Made: (it) => <Moment at={new Date(it.made)} form="date" />,
+            Worker: (it) => (it.on ? <CopyText value={it.on} /> : "None while it is hibernated"),
+            "Last ended": (it) => it.ended && ("code" in it.ended ? `Its command exited with code ${it.ended.code}` : `Its command was ended by signal ${it.ended.signal}`),
+          }}
+        />
+      </Section>
+      <Section
+        title="Size"
+        actions={
+          <>
+            <Button size="small" does={() => doing(machine.id, "resize", "overview")} off={!running && "Only a running machine can be resized"}>
+              Resize
+            </Button>
+            <Button size="small" does={() => doing(machine.id, "move", "overview")} off={!running && "Only a running machine can be moved"}>
+              Move
+            </Button>
+          </>
+        }
+      >
+        <Details<Placed>
+          of={machine}
+          fields={{
+            Processors: (it) => (it.shape.most ? `${it.shape.cpus} of at most ${it.shape.most.cpus}` : `${it.shape.cpus}`),
+            Memory: (it) => (
+              <span className="inline-flex items-baseline gap-xs">
+                <ByteCount of={it.shape.memory} />
+                {it.shape.most && (
+                  <>
+                    <span>of at most</span>
+                    <ByteCount of={it.shape.most.memory} />
+                  </>
+                )}
+              </span>
+            ),
+          }}
+        />
+      </Section>
+      <Section title="Boot disk">
+        <Details<Disk>
+          of={disk.state === "ready" ? disk.value : undefined}
+          fields={{
+            Disk: (it) => (
+              <span className="-ml-m inline-flex">
+                <Button emphasis="quiet" size="small" does={() => go({ at: "disks", open: it.id })}>
+                  {called(it, it.id)}
+                </Button>
+              </span>
+            ),
+            Size: (it) => <ByteCount of={it.size} />,
+            Image: (it) => it.says && <CopyText value={it.says.image} />,
+          }}
+        />
+      </Section>
+      <Section
+        title="When idle"
+        says="What virtax does with the machine by itself while no packet goes to or from any of its nets."
+        actions={
+          <Button size="small" does={() => doing(machine.id, "idle", "overview")}>
+            Change
+          </Button>
+        }
+      >
+        <Details<Placed>
+          of={machine}
+          fields={{
+            Pause: (it) => (it.idle?.pauseAfter ? `After ${it.idle.pauseAfter} seconds idle; the next packet resumes it` : "Never"),
+            Hibernate: (it) => (it.idle?.hibernateAfter ? `After ${it.idle.hibernateAfter} seconds idle` : "Never"),
+            "Wake on a connection": (it) => (it.idle?.wakeOnConnection ? "Yes, through a public port or a host" : "No"),
+          }}
+        />
+      </Section>
+    </div>
+  );
+}
