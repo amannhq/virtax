@@ -46,6 +46,36 @@ struct State {
     command: Option<Running>,
 }
 
+struct Changed {
+    dropped: bool,
+    mounted: Vec<Mount>,
+    unmounted: Vec<Mount>,
+}
+
+impl Changed {
+    fn make(
+        &mut self,
+        wanted: Vec<Mount>,
+        gone: Vec<Mount>,
+        files: &[virtax_init_proto::init::File],
+    ) -> io::Result<()> {
+        let devices = Devices::open()?;
+        if !self.dropped {
+            disks::drop_into_image(&devices)?;
+            self.dropped = true;
+        }
+        for mount in gone {
+            disks::unmount(Path::new(&mount.at))?;
+            self.unmounted.push(mount);
+        }
+        for mount in wanted {
+            disks::mount_at(&devices, &mount.block, Path::new(&mount.at))?;
+            self.mounted.push(mount);
+        }
+        write_files(files)
+    }
+}
+
 pub struct Machine {
     state: Mutex<State>,
     serial: tokio::sync::Mutex<()>,
@@ -307,34 +337,32 @@ impl Machine {
             .filter(|mount| !mounted.contains(mount))
             .cloned()
             .collect();
+        let gone: Vec<Mount> = mounted
+            .iter()
+            .filter(|mount| !request.mounts.contains(mount))
+            .cloned()
+            .collect();
         let files = request.files.clone();
-        let newly = tokio::task::spawn_blocking(move || -> io::Result<Vec<Mount>> {
-            let devices = Devices::open()?;
-            if !dropped {
-                disks::drop_into_image(&devices)?;
-            }
-            let mut newly = Vec::new();
-            for mount in wanted {
-                disks::mount_at(&devices, &mount.block, Path::new(&mount.at))?;
-                newly.push(mount);
-            }
-            write_files(&files)?;
-            Ok(newly)
+        let changed = tokio::task::spawn_blocking(move || {
+            let mut changed = Changed {
+                dropped,
+                mounted: Vec::new(),
+                unmounted: Vec::new(),
+            };
+            let done = changed.make(wanted, gone, &files);
+            (changed, done)
         })
         .await
         .map_err(internal)?;
         let newly = {
             let mut state = self.state();
-            match newly {
-                Ok(newly) => {
-                    state.dropped = true;
-                    state.mounted.extend(newly);
-                }
-                Err(error) => {
-                    state.dropped |= dropped;
-                    return Err(internal(error));
-                }
-            }
+            let (changed, done) = changed;
+            state.dropped = changed.dropped;
+            state
+                .mounted
+                .retain(|mount| !changed.unmounted.contains(mount));
+            state.mounted.extend(changed.mounted);
+            done.map_err(internal)?;
             state.begun = Some(request.clone());
             state.runs == 0
         };
