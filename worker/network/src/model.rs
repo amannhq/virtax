@@ -16,7 +16,7 @@ pub struct Settings {
     pub underlay: Ipv4Addr,
     pub pins: PathBuf,
     pub outside: Option<Outside>,
-    pub edge: Option<Edge>,
+    pub edges: Vec<Edge>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

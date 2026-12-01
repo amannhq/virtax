@@ -172,9 +172,30 @@ const statusType = protobuf.Root.fromJSON({
   },
 }).lookupType("google.rpc.Status");
 
+function detailNamed(bytes: string | Buffer | undefined): string | undefined {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) return undefined;
+  try {
+    const status = statusType.toObject(statusType.decode(bytes)) as { details?: { type_url: string }[] };
+    const first = status.details?.[0]?.type_url;
+    return first === undefined ? undefined : first.slice(first.lastIndexOf("/") + 1);
+  } catch {
+    return undefined;
+  }
+}
+
 export function failureOf(error: grpc.ServiceError): VirtaxError {
   const cls = classes[error.code];
-  const detail = detailOf(error.metadata?.get("grpc-status-details-bin")[0]);
+  const bytes = error.metadata?.get("grpc-status-details-bin")[0];
+  if (detailNamed(bytes) === "virtax.cluster.OutcomeUnknown") {
+    return new VirtaxError({ class: "unavailable", code: "outcome-unknown", message: error.details || "the call may or may not have been carried out" });
+  }
+  const detail = detailOf(bytes);
+  if (error.code === grpc.status.DEADLINE_EXCEEDED) {
+    return new VirtaxError({ class: "unavailable", code: "timed-out", message: error.details || "the call took longer than it was given" });
+  }
+  if (error.code === grpc.status.CANCELLED) {
+    return new VirtaxError({ class: "unavailable", code: "cancelled", message: error.details || "the call was cancelled" });
+  }
   if (cls === undefined) {
     const code = (grpc.status[error.code] ?? "unknown").toLowerCase().replaceAll("_", "-");
     return new VirtaxError({ class: "unavailable", code, proposed: true, message: error.details || code });
@@ -386,7 +407,8 @@ export class Wire {
         const refused = await certificateOf(this.#outside, outside.port, outside.roots);
         if (refused !== undefined) throw this.#plain(refused);
       }
-      if (this.#closed || signal?.aborted || waiting.left() <= 0) throw this.#plain("does-not-answer");
+      if (signal?.aborted) throw signal.reason;
+      if (this.#closed || waiting.left() <= 0) throw this.#plain("does-not-answer");
       if (this.#outside === undefined) {
         if (this.#leader !== undefined) this.#leader = undefined;
         else this.#next += 1;
@@ -402,8 +424,8 @@ export class Wire {
       untrusted: `${at} shows a certificate that is not trusted here`,
       misnamed: `${at} shows a certificate for another name`,
     };
-    const message = messages[what];
-    return new VirtaxError({ class: "unavailable", code: "unreachable", proposed: true, message });
+    const codes = { "does-not-answer": "api-unreachable", broke: "connection-lost", untrusted: "certificate-refused", misnamed: "certificate-refused" } as const;
+    return new VirtaxError({ class: "unavailable", code: codes[what], message: messages[what] });
   }
 
   #failed(error: grpc.ServiceError): VirtaxError {
@@ -417,7 +439,7 @@ export class Wire {
   }
 
   #options(cancel?: Cancel): { call: grpc.CallOptions; signal: AbortSignal | undefined } {
-    if (this.#closed) throw new VirtaxError({ class: "unavailable", code: "closed", proposed: true, message: "the client is closed" });
+    if (this.#closed) throw new VirtaxError({ class: "unavailable", code: "closed", message: "the client is closed" });
     return { call: {}, signal: cancel?.signal };
   }
 
@@ -454,6 +476,7 @@ export class Wire {
         signal?.addEventListener("abort", abort, { once: true });
       };
       const give = (error: grpc.ServiceError) => {
+        if (signal?.aborted) return reject(signal.reason);
         const failure = this.#failed(error);
         watching?.failed(operation, failure);
         reject(failure);

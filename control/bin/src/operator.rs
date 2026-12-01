@@ -54,8 +54,11 @@ async fn propose(config: &Path, change: change::Change) -> anyhow::Result<Outcom
                 return serde_json::from_slice(&answer.into_inner().outcome)
                     .context("the control node's answer cannot be read");
             }
-            Err(status) if status.code() == tonic::Code::Unavailable => last = Some(status),
-            Err(status) => return Err(status).context("the control node did not take the change"),
+            Err(status) if virtax_cluster::never_proposed(&status) => last = Some(status),
+            Err(status) => {
+                return Err(status)
+                    .context("the control node may or may not have taken the change; look before trying again");
+            }
         }
     }
     match last {
@@ -104,6 +107,7 @@ pub async fn empty(config: &Path, layer: String) -> anyhow::Result<()> {
         config,
         change::Change::Reported(Reported {
             reported: Some(reported::Reported::Empty(layer.clone())),
+            ..Default::default()
         }),
     )
     .await?;
@@ -114,6 +118,20 @@ pub async fn empty(config: &Path, layer: String) -> anyhow::Result<()> {
         }
         Outcome::Refused(refusal) => bail!("the cluster refused: {}", refusal.reason),
     }
+}
+
+pub async fn compact(config: &Path) -> anyhow::Result<()> {
+    let mut nodes = nodes(config)?;
+    let answer = nodes
+        .compact(virtax_cluster::proto::CompactRequest {})
+        .await
+        .context("the control node did not compact its log")?
+        .into_inner();
+    println!(
+        "the state is kept as a snapshot at {} and the log is purged up to {}",
+        answer.snapshot, answer.purged
+    );
+    Ok(())
 }
 
 pub async fn revoke(config: &Path, key: String) -> anyhow::Result<()> {

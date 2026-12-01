@@ -17,8 +17,8 @@ use crate::netlink::{Change, Kind, Netlink};
 use crate::outside;
 use crate::system;
 use crate::{
-    CardName, Connections, Error, HostKind, OutsideFlow, Place, Position, PublicFlow, Routes,
-    Settings, TapName,
+    Connections, Edge, Error, HostKind, OutsideFlow, Place, Position, PublicFlow, Routes, Settings,
+    TapName,
 };
 
 pub const TUNNEL: &str = "virtax-net-tun";
@@ -42,6 +42,7 @@ const MAPS: [&str; 14] = [
 ];
 const GONE: [&str; 2] = ["VIRTAX_REPLIES", "VIRTAX_BACK"];
 pub(crate) const TAPS: &str = "taps";
+pub(crate) const EDGES: &str = "edges";
 
 #[derive(Clone, Copy, Debug)]
 enum Program {
@@ -137,12 +138,12 @@ impl Network {
         if let Some(outside) = &network.settings.outside {
             outside::keep(&outside.card)?;
         }
-        network.edge = match &network.settings.edge {
-            Some(edge) => Some(open_edge(&network.settings.pins, &edge.card, tunnel)?),
-            None => {
+        network.edge = match network.settings.edges.as_slice() {
+            [] => {
                 take_the_edge_away(&network.settings.pins)?;
                 None
             }
+            edges => Some(open_edge(&network.settings.pins, edges, tunnel)?),
         };
         info!(pins = %network.settings.pins.display(), tunnel, device, "the network is open");
         Ok(network)
@@ -529,9 +530,7 @@ impl Network {
         }
         self.netlink.remove(self.tunnel)?;
         self.netlink.remove(self.device)?;
-        for program in Program::EDGE {
-            system::detach(&self.settings.pins.join(program.name()))?;
-        }
+        detach_the_edge(&self.settings.pins)?;
         for program in Program::PINNED {
             unpin(&self.settings.pins.join(program.name()))?;
         }
@@ -590,8 +589,15 @@ fn load(pins: &Path, object: &[u8], programs: &[Program]) -> Result<Ebpf, Error>
     Ok(ebpf)
 }
 
-fn open_edge(pins: &Path, card: &CardName, tunnel: u32) -> Result<Ebpf, Error> {
-    let index = system::index(card.as_str()).ok_or_else(|| Error::NoDevice(card.to_string()))?;
+fn open_edge(pins: &Path, edges: &[Edge], tunnel: u32) -> Result<Ebpf, Error> {
+    let cards = edges
+        .iter()
+        .map(|edge| {
+            system::index(edge.card.as_str())
+                .map(|index| (&edge.card, index))
+                .ok_or_else(|| Error::NoDevice(edge.card.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     system::look_at_the_tunnel(TUNNEL);
     let mut edge = load(pins, crate::edge_programs(), &Program::EDGE)?;
     attach(
@@ -600,24 +606,81 @@ fn open_edge(pins: &Path, card: &CardName, tunnel: u32) -> Result<Ebpf, Error> {
         Hook::new(tunnel, TcAttachType::Ingress, Order::First),
         &pins.join(Program::BackOut.name()),
     )?;
-    attach(
-        &mut edge,
-        Program::AtTheEdge,
-        Hook::new(index, TcAttachType::Ingress, Order::Last),
-        &pins.join(Program::AtTheEdge.name()),
-    )?;
-    info!(%card, index, tunnel, "the edge carries the public ports");
+    let directory = pins.join(EDGES);
+    std::fs::create_dir_all(&directory).map_err(|source| Error::File {
+        action: "making",
+        path: directory.clone(),
+        source,
+    })?;
+    for (card, index) in &cards {
+        attach(
+            &mut edge,
+            Program::AtTheEdge,
+            Hook::new(*index, TcAttachType::Ingress, Order::Last),
+            &directory.join(card.as_str()),
+        )?;
+        info!(%card, index, tunnel, "the edge carries the public ports that arrive on the card");
+    }
+    system::detach(&pins.join(Program::AtTheEdge.name()))?;
+    for pin in pinned_in(&directory)? {
+        let kept = pin
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| cards.iter().any(|(card, _)| card.as_str() == name));
+        if !kept {
+            system::detach(&pin)?;
+            info!(pin = %pin.display(), "the edge left a card no longer given");
+        }
+    }
     Ok(edge)
 }
 
-fn take_the_edge_away(pins: &Path) -> Result<(), Error> {
-    for program in Program::EDGE {
-        let path = pins.join(program.name());
-        if path.exists() {
-            system::detach(&path)?;
-            info!(program = program.name(), "no edge: detached");
+fn pinned_in(directory: &Path) -> Result<Vec<PathBuf>, Error> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(Error::File {
+                action: "reading",
+                path: directory.to_owned(),
+                source,
+            });
         }
+    };
+    entries
+        .map(|entry| {
+            entry
+                .map(|entry| entry.path())
+                .map_err(|source| Error::File {
+                    action: "reading",
+                    path: directory.to_owned(),
+                    source,
+                })
+        })
+        .collect()
+}
+
+fn detach_the_edge(pins: &Path) -> Result<(), Error> {
+    for program in Program::EDGE {
+        system::detach(&pins.join(program.name()))?;
     }
+    let directory = pins.join(EDGES);
+    for pin in pinned_in(&directory)? {
+        system::detach(&pin)?;
+    }
+    match std::fs::remove_dir(&directory) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(Error::File {
+            action: "removing",
+            path: directory,
+            source,
+        }),
+    }
+}
+
+fn take_the_edge_away(pins: &Path) -> Result<(), Error> {
+    detach_the_edge(pins)?;
     for name in [names::PUBLIC, names::ENTERED] {
         let path = pins.join(name);
         if path.exists() {

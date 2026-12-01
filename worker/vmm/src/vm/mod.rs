@@ -31,7 +31,7 @@ pub use memory::Backing;
 use processors::{Presence, Removed};
 use vcpu::{Buses, Gate, Processors, Wanted};
 use virtio::mem::{BLOCK, Mem, Plugged};
-use virtio::{Backend, Label, Transport, Windows};
+use virtio::{Backend, Changes, Label, Transport, Windows};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ending {
@@ -94,12 +94,14 @@ pub struct Vm {
     _assets: Option<memory::Shown>,
     host: arch::Host,
     size: u64,
+    room: Room,
     connector: virtio::vsock::Connector,
     maker: Arc<Maker>,
     hotplug: Arc<Hotplug>,
     presence: Arc<Presence>,
     memory: Option<(usize, Arc<Plugged>)>,
     told: tokio::sync::watch::Receiver<u64>,
+    given: Arc<virtio::balloon::Given>,
 }
 
 const BAR: u64 = 0x8000;
@@ -126,7 +128,19 @@ impl Maker {
         u16::from(self.cpus)
     }
 
-    fn place(&self, slot: usize, label: Label, device: Box<dyn Backend>) -> anyhow::Result<()> {
+    fn place(&self, slot: usize, label: Label, mut device: Box<dyn Backend>) -> anyhow::Result<()> {
+        device.watch(Changes::new({
+            let root = Arc::downgrade(&self.root);
+            let label = label.clone();
+            move || {
+                if let Some(root) = root.upgrade() {
+                    let mut root = lock(&root);
+                    if let Some(slot) = root.slot_of(label.kind, &label.name) {
+                        root.config_changed(slot);
+                    }
+                }
+            }
+        }));
         let bar = arch::bars() + (u64::try_from(slot)? - 1) * BAR;
         let transport = Transport::new(
             label,
@@ -276,6 +290,24 @@ fn fits(state: &saved::State, most: u8, memory: &Backing) -> anyhow::Result<()> 
     Ok(())
 }
 
+fn reached(state: &saved::State) -> anyhow::Result<Room> {
+    let possible = match state.possible {
+        0 => present(state)
+            .into_iter()
+            .max()
+            .map_or(state.processors.len(), |last| last + 1),
+        possible => usize::try_from(possible)?,
+    };
+    let cpus = u8::try_from(possible)
+        .ok()
+        .filter(|cpus| *cpus > 0)
+        .context("the state's machine has 1 to 255 processors")?;
+    Ok(Room {
+        cpus,
+        memory: state.growth,
+    })
+}
+
 fn room(machine: &Machine, size: u64) -> anyhow::Result<Room> {
     let most = machine.most.cpus.max(machine.cpus);
     let cpus = u8::try_from(most)
@@ -288,6 +320,18 @@ fn room(machine: &Machine, size: u64) -> anyhow::Result<Room> {
 
 impl Vm {
     pub fn start(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
+        Self::start_as(setup, beginning, Wanted::Run)
+    }
+
+    pub fn start_paused(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
+        Self::start_as(setup, beginning, Wanted::Pause)
+    }
+
+    fn start_as(
+        setup: Setup<'_>,
+        beginning: Beginning<'_>,
+        wanted: Wanted,
+    ) -> anyhow::Result<Self> {
         let Setup {
             machine,
             fittings,
@@ -317,7 +361,10 @@ impl Vm {
                 .context("the state's devices have 1 to 255 queues")?,
             ),
         };
-        let mut room = room(machine, size)?;
+        let mut room = match beginning {
+            Beginning::Boot => room(machine, size)?,
+            Beginning::Carry(state) => reached(state)?,
+        };
         let present: Vec<bool> = match beginning {
             Beginning::Boot => (0..room.cpus).map(|id| id < queues).collect(),
             Beginning::Carry(state) => {
@@ -437,12 +484,30 @@ impl Vm {
             None => None,
         };
 
+        let reporting = match beginning {
+            Beginning::Boot => true,
+            Beginning::Carry(state) => state
+                .devices
+                .iter()
+                .any(|device| device.kind() == saved::Kind::Balloon),
+        };
+        let given = Arc::new(virtio::balloon::Given::default());
+        if reporting {
+            maker.add(
+                Label {
+                    kind: saved::Kind::Balloon,
+                    name: "balloon".to_owned(),
+                },
+                Box::new(virtio::balloon::Balloon::new(given.clone())),
+            )?;
+        }
+
         let hotplug = Arc::new(Hotplug::new(
             root.clone(),
             vm.clone(),
             arch::EVENT_INTERRUPT,
         ));
-        let gate = Arc::new(Gate::new(Wanted::Run, present.clone()));
+        let gate = Arc::new(Gate::new(wanted, present.clone()));
         let presence = Arc::new(Presence::new(gate.clone(), hotplug.clone(), telling));
         let clock = Arc::new(Mutex::new(arch::Clock::default()));
         let mut ports = Bus::default();
@@ -568,12 +633,14 @@ impl Vm {
             _assets: assets,
             host,
             size,
+            room,
             connector,
             maker,
             hotplug,
             presence,
             memory,
             told,
+            given,
         })
     }
 
@@ -586,6 +653,17 @@ impl Vm {
                     .as_ref()
                     .map_or(0, |(_, plugged)| plugged.plugged()),
         }
+    }
+
+    pub fn reach(&self) -> Size {
+        Size {
+            cpus: u32::from(self.room.cpus),
+            memory: self.size + self.room.memory,
+        }
+    }
+
+    pub fn given_back(&self) -> u64 {
+        self.given.bytes()
     }
 
     pub fn told(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -699,6 +777,8 @@ impl Vm {
                 .map(|(id, _)| u32::try_from(id))
                 .collect::<Result<_, _>>()?,
             queues: u32::from(self.maker.cpus),
+            possible: u32::from(self.room.cpus),
+            growth: self.room.memory,
             processors,
             chips: Some(arch::save_chips(&self.vm)?),
             legacy: Some(saved::Legacy {
@@ -716,5 +796,43 @@ impl Vm {
 
     pub fn type_in(&self, bytes: &[u8]) -> usize {
         lock(&self.serial).type_in(bytes)
+    }
+}
+
+#[cfg(test)]
+mod reached {
+    use super::*;
+
+    fn state(processors: usize, present: &[u32], possible: u32, growth: u64) -> saved::State {
+        saved::State {
+            processors: vec![saved::Processor::default(); processors],
+            present: present.to_vec(),
+            possible,
+            growth,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_old_state_reaches_only_what_it_had() {
+        assert_eq!(
+            reached(&state(1, &[], 0, 0)).unwrap(),
+            Room { cpus: 1, memory: 0 }
+        );
+        assert_eq!(
+            reached(&state(2, &[0, 3], 0, 0)).unwrap(),
+            Room { cpus: 4, memory: 0 }
+        );
+    }
+
+    #[test]
+    fn a_new_state_reaches_what_its_machine_could() {
+        assert_eq!(
+            reached(&state(1, &[0], 4, 3 << 30)).unwrap(),
+            Room {
+                cpus: 4,
+                memory: 3 << 30
+            }
+        );
     }
 }

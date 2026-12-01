@@ -1,4 +1,4 @@
-import type { Bytes, Cancel, Described, DiskId, Duplex, HostId, Json, MachineId, Matching, Milliseconds, NetworkId, NodeName, PortId, Ref, Seconds, ServiceName, Update } from "./common.js";
+import type { Bytes, Cancel, Described, DiskId, Duplex, HostId, Json, MachineId, Matching, NetworkId, NodeName, PortId, Ref, Seconds, ServiceName, Update } from "./common.js";
 import type { Disk } from "./disk.js";
 import type { EfiImage, EfiResume, OciImage, OciResume } from "./image.js";
 import type { Egress, Network } from "./network.js";
@@ -20,6 +20,7 @@ export interface NetDevice {
   readonly network: NetworkId;
   readonly ip?: string;
   readonly egress?: Egress;
+  readonly names?: readonly string[];
 }
 
 export type Device = BlockDevice | NetDevice;
@@ -41,6 +42,7 @@ export interface NetState {
   readonly ip: string;
   readonly mac: string;
   readonly egress: Egress;
+  readonly names: readonly string[];
   readonly public: readonly ({ port: PortId } | { host: HostId })[];
   readonly traffic?: { readonly received: Bytes; readonly sent: Bytes };
 }
@@ -48,6 +50,11 @@ export interface NetState {
 export type DeviceState = BlockState | NetState;
 
 export type Kind = "oci" | "efi";
+
+export interface Wanted {
+  readonly machine: MachineId;
+  readonly wanted: Phase;
+}
 
 export interface Run {
   command?: readonly string[];
@@ -85,8 +92,13 @@ interface MachineCommon extends Described {
   readonly memory: Bytes;
   readonly devices: readonly DeviceState[];
   readonly on: NodeName;
+  /** The machine's phase, not its command's: an oci machine whose command has ended is still running (see `ended`). */
   readonly phase: Phase;
+  /** The phase the machine is wanted in. A call such as `start` changes this at once; the machine's worker then brings `phase` to it. */
   readonly wanted: Phase;
+  /** Why the machine is not yet as it is wanted, in plain words, when that is known; gone once it is as wanted. */
+  readonly waiting?: string;
+  readonly moving?: NodeName;
 }
 
 export interface OciMachine extends MachineCommon {
@@ -126,8 +138,21 @@ export interface CreateEfi extends CreateCommon, Size {
   from: EfiImage;
 }
 
+/** A machine made from a point carries on from it: it is of the point's kind and size, and runs what the point's machine ran, with the same environment and secrets. Change those after it is made, with `setEnvironment`, `setEnv`, `addService` or the file operations. */
 export interface CreateResumed<From extends OciResume | EfiResume> extends CreateCommon {
   from: From;
+  cpus?: never;
+  memory?: never;
+  most?: never;
+  command?: never;
+  args?: never;
+  workdir?: never;
+  user?: never;
+  whenItEnds?: never;
+  env?: never;
+  envFrom?: never;
+  files?: never;
+  services?: never;
 }
 
 export type CreateMachine = CreateOci | CreateEfi | CreateResumed<OciResume> | CreateResumed<EfiResume>;
@@ -141,7 +166,9 @@ export interface Process extends Duplex {
 
 export interface ExecOptions extends Cancel {
   cwd?: string;
+  /** Variables over the machine's own. The command always sees the machine's environment, the values of its secrets included. */
   env?: Readonly<Record<string, string>>;
+  /** The user of the machine the command runs as: root unless given, even when the machine's own command runs as another user. File operations instead run as the machine's user unless given. */
   user?: string;
   terminal?: { columns: number; rows: number };
   timeout?: Seconds;
@@ -151,21 +178,20 @@ export interface MoveProgress {
   readonly machine: MachineId;
   readonly from: NodeName;
   readonly to: NodeName;
-  readonly step: "preparing" | "copying-memory" | "switching-over" | "done" | "failed";
-  readonly remaining?: Bytes;
-  readonly heldStill?: Milliseconds;
+  readonly step: "preparing" | "done" | "failed";
 }
 
 type Inside = OciMachine | MachineId;
 
 export interface DeviceBuilders {
   block(options: { disk: Ref<Disk>; name?: string; mountAt?: string }): BlockDevice;
-  net(options: { network: Ref<Network>; name?: string; ip?: string; egress?: Egress }): NetDevice;
+  net(options: { network: Ref<Network>; name?: string; ip?: string; egress?: Egress; names?: readonly string[] }): NetDevice;
 }
 
 export interface Machines {
   readonly device: DeviceBuilders;
 
+  /** Makes a machine and wants it running. Answers when the cluster has taken it, before the machine runs: its `phase` becomes `running` once its worker has started it; watch it with `get` or `watch`. */
   create(options: CreateResumed<OciResume>): Promise<OciMachine>;
   create(options: CreateResumed<EfiResume>): Promise<EfiMachine>;
   create(options: CreateEfi): Promise<EfiMachine>;
@@ -179,22 +205,23 @@ export interface Machines {
   block(machine: Ref<Machine>, name: string): Promise<BlockState>;
   remove(machine: Ref<Machine>): Promise<void>;
 
-  start(machine: Ref<Machine>): Promise<Machine>;
-  stop(machine: Ref<Machine>, options?: { force?: boolean; grace?: Seconds }): Promise<Machine>;
-  restart(machine: Ref<Machine>, options?: { force?: boolean; grace?: Seconds }): Promise<Machine>;
+  /** These change what is wanted of the machine and answer with it at once, before the machine is in that phase: watch `phase` with `get` or `watch`. */
+  start(machine: Ref<Machine>): Promise<Wanted>;
+  stop(machine: Ref<Machine>, options?: { force?: boolean; grace?: Seconds }): Promise<Wanted>;
+  restart(machine: Ref<Machine>, options?: { force?: boolean; grace?: Seconds }): Promise<Wanted>;
 
-  pause(machine: Ref<Machine>): Promise<Machine>;
-  resume(machine: Ref<Machine>): Promise<Machine>;
+  pause(machine: Ref<Machine>): Promise<Wanted>;
+  resume(machine: Ref<Machine>): Promise<Wanted>;
 
-  hibernate(machine: Ref<Machine>): Promise<Machine>;
-  wake(machine: Ref<Machine>): Promise<Machine>;
+  hibernate(machine: Ref<Machine>): Promise<Wanted>;
+  wake(machine: Ref<Machine>): Promise<Wanted>;
 
 
   capture(machine: OciMachine, options?: Described): Promise<OciPoint>;
   capture(machine: EfiMachine, options?: Described): Promise<EfiPoint>;
   capture(machine: Machine | MachineId, options?: Described): Promise<Point>;
 
-  move(machine: Ref<Machine>, options?: { to?: NodeName; heldStillAtMost?: Milliseconds } & Cancel): Promise<Machine>;
+  move(machine: Ref<Machine>, options?: { to?: NodeName } & Cancel): Promise<Machine>;
   moving(machine: Ref<Machine>, options?: Cancel): AsyncIterable<MoveProgress>;
 
   addDevice(machine: Ref<Machine>, device: Device): Promise<Machine>;
@@ -205,6 +232,7 @@ export interface Machines {
   removeMemory(machine: Ref<Machine>, amount: Bytes): Promise<Machine>;
 
   setEgress(machine: Ref<Machine>, net: string, egress: Egress): Promise<Machine>;
+  setNames(machine: Ref<Machine>, net: string, names: readonly string[]): Promise<Machine>;
 
   console(machine: Ref<Machine>, options?: Cancel): Promise<Duplex>;
 
@@ -216,6 +244,7 @@ export interface Machines {
   removeService(machine: Inside, service: ServiceName): Promise<OciMachine>;
   service(machine: Inside, service: ServiceName): GuestChannel;
 
+  /** Runs a command inside an oci machine and answers when it has ended. It runs as root unless `user` is given, with the machine's environment, secrets' values included. */
   exec(
     machine: Inside,
     command: readonly string[],

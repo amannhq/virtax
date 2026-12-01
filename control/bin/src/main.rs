@@ -14,8 +14,10 @@ mod access;
 mod acme;
 mod api;
 mod certificate;
+mod channels;
 mod cluster;
 mod disk;
+mod drain;
 mod events;
 mod failure;
 mod fs;
@@ -79,6 +81,8 @@ enum Command {
     Keys,
     /// Revoke one of the operator's API keys
     Revoke { key: String },
+    /// Take a snapshot of this node's state and purge its log up to it, so a node that joins gets the state as data
+    Compact,
     /// Mark a frozen disk layer that nothing was ever written to as empty and whole
     Empty { layer: String },
 }
@@ -95,6 +99,7 @@ async fn main() -> ExitCode {
         Some(Command::Key { name }) => operator::key(&config, name).await,
         Some(Command::Keys) => operator::keys(&config).await,
         Some(Command::Revoke { key }) => operator::revoke(&config, key).await,
+        Some(Command::Compact) => operator::compact(&config).await,
         Some(Command::Empty { layer }) => operator::empty(&config, layer).await,
         None => run(config).await,
     };
@@ -123,9 +128,11 @@ async fn run(config: PathBuf) -> anyhow::Result<()> {
     let stop = virtax_program::stop_on_signals()?;
     tokio::spawn(health::check(api.clone(), stop.clone()));
     tokio::spawn(issue::obtain(api.clone(), stop.clone()));
+    tokio::spawn(drain::drain(api.clone(), stop.clone()));
     tokio::spawn(
         Arc::clone(&api.events).record(Arc::clone(api.cluster.repository()), stop.clone()),
     );
+    tokio::spawn(Arc::clone(&api.events).leaders(Arc::clone(&api.cluster), stop.clone()));
     tokio::spawn(world::watch(api.clone(), stop.clone()));
     tokio::spawn(own::keep(api.clone(), stop.clone()));
     tokio::try_join!(

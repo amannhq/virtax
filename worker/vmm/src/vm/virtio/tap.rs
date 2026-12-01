@@ -26,6 +26,34 @@ struct Request {
 
 pub struct Queues(pub Vec<File>);
 
+static HELD: std::sync::Mutex<std::collections::BTreeMap<String, File>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn held() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, File>> {
+    HELD.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn first(name: &str) -> io::Result<File> {
+    match attach(name, true) {
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => attach(name, false),
+        opened => opened,
+    }
+}
+
+pub fn hold(name: &str) -> io::Result<()> {
+    let mut held = held();
+    if !held.contains_key(name) {
+        let queue = first(name)?;
+        held.insert(name.to_owned(), queue);
+    }
+    Ok(())
+}
+
+pub fn keep_only(names: &[&str]) {
+    held().retain(|name, _| names.contains(&name.as_str()));
+}
+
 fn attach(name: &str, multi: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -59,6 +87,17 @@ fn attach(name: &str, multi: bool) -> io::Result<File> {
 
 impl Queues {
     pub fn open(name: &str, wanted: usize) -> io::Result<Self> {
+        if let Some(queue) = held().remove(name) {
+            let mut queues = vec![queue];
+            while queues.len() < wanted {
+                match attach(name, true) {
+                    Ok(more) => queues.push(more),
+                    Err(error) if error.raw_os_error() == Some(libc::EINVAL) => break,
+                    Err(error) => return Err(error),
+                }
+            }
+            return Ok(Self(queues));
+        }
         match attach(name, true) {
             Ok(first) => {
                 let mut queues = vec![first];

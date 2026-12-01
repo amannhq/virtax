@@ -1,3 +1,4 @@
+use openraft::async_runtime::watch::WatchReceiver;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -18,9 +19,69 @@ use crate::proto::{
 use crate::raft::{Proposal, Raft, id};
 use crate::{Position, ports};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("no control node is leading right now")]
-pub struct NoLeader;
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NotProposed {
+    #[error("no control node is leading right now")]
+    NoLeader,
+    #[error("the change may or may not have been made: {0}")]
+    Unknown(String),
+}
+
+const PROPOSED: &str = "virtax-proposed";
+
+impl NotProposed {
+    pub fn status(&self) -> Status {
+        let mut status = Status::unavailable(self.to_string());
+        let said = match self {
+            Self::NoLeader => "no",
+            Self::Unknown(_) => "unknown",
+        };
+        status
+            .metadata_mut()
+            .insert(PROPOSED, tonic::metadata::MetadataValue::from_static(said));
+        status
+    }
+}
+
+pub fn never_proposed(status: &Status) -> bool {
+    let said_no = status
+        .metadata()
+        .get(PROPOSED)
+        .is_some_and(|said| said.as_bytes() == b"no");
+    said_no || never_sent(status)
+}
+
+fn never_sent(status: &Status) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(status);
+    while let Some(error) = cause {
+        if let Some(io) = error.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::ConnectionRefused
+        {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
+
+fn written(
+    error: &openraft::errors::RaftError<
+        crate::raft::Types,
+        openraft::errors::ClientWriteError<crate::raft::Types>,
+    >,
+) -> NotProposed {
+    use openraft::errors::{ClientWriteError, RaftError};
+    match error {
+        RaftError::APIError(
+            ClientWriteError::ForwardToLeader(_)
+            | ClientWriteError::ChangeMembershipError(_)
+            | ClientWriteError::PreconditionFailed(_),
+        ) => NotProposed::NoLeader,
+        RaftError::APIError(ClientWriteError::LogEntryDiscarded(_)) | RaftError::Fatal(_) => {
+            NotProposed::Unknown(error.to_string())
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Usage {
@@ -63,7 +124,10 @@ impl Proposer {
         &self.from
     }
 
-    pub async fn propose(&self, change: Change) -> Result<(Position, Option<Outcome>), NoLeader> {
+    pub async fn propose(
+        &self,
+        change: Change,
+    ) -> Result<(Position, Option<Outcome>), NotProposed> {
         self.propose_from(self.from.as_str(), change).await
     }
 
@@ -71,7 +135,7 @@ impl Proposer {
         &self,
         from: &str,
         change: Change,
-    ) -> Result<(Position, Option<Outcome>), NoLeader> {
+    ) -> Result<(Position, Option<Outcome>), NotProposed> {
         let proposal = Proposal {
             from: from.to_owned(),
             change: change.encode_to_vec(),
@@ -85,7 +149,7 @@ impl Proposer {
                 .map(|written| (Position(written.data.at), written.data.outcome))
                 .map_err(|error| {
                     tracing::warn!(%error, "a change was not agreed");
-                    NoLeader
+                    written(&error)
                 });
         }
         let leader = match &self.raft {
@@ -114,10 +178,16 @@ impl Proposer {
                         .flatten();
                     return Ok((Position(answer.at), outcome));
                 }
-                Err(status) => tracing::debug!(%status, "a control node did not take a change"),
+                Err(status) if never_proposed(&status) => {
+                    tracing::debug!(%status, "a control node did not take a change");
+                }
+                Err(status) => {
+                    tracing::warn!(%status, "a control node may or may not have taken a change");
+                    return Err(NotProposed::Unknown(status.message().to_owned()));
+                }
             }
         }
-        Err(NoLeader)
+        Err(NotProposed::NoLeader)
     }
 }
 
@@ -130,6 +200,7 @@ pub struct Nodes {
     seen: Seen,
     ranges: Vec<crate::configuration::RangeConfig>,
     repository: Arc<crate::Repository>,
+    builds: Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 fn parse_v4(text: &str) -> Option<(u32, u32)> {
@@ -199,6 +270,28 @@ impl Nodes {
 }
 
 impl Nodes {
+    fn built(&self, from: &str, build: &str) {
+        if build == crate::BUILD {
+            return;
+        }
+        let first = self
+            .builds
+            .lock()
+            .is_ok_and(|mut seen| seen.insert((from.to_owned(), build.to_owned())));
+        if first {
+            tracing::error!(
+                node = from,
+                theirs = if build.is_empty() {
+                    "none (an older build)"
+                } else {
+                    build
+                },
+                ours = crate::BUILD,
+                "a node applies the cluster's changes with another build than this one: its copy of the state can differ"
+            );
+        }
+    }
+
     fn saw(&self, from: &str) {
         if let Ok(mut seen) = self.seen.lock() {
             seen.insert(from.to_owned(), std::time::Instant::now());
@@ -220,15 +313,15 @@ impl nodes_server::Nodes for Nodes {
             .proposer
             .raft
             .as_ref()
-            .ok_or_else(|| Status::unavailable(NoLeader.to_string()))?;
+            .ok_or_else(|| NotProposed::NoLeader.status())?;
         if !raft.is_leader() {
-            return Err(Status::unavailable(NoLeader.to_string()));
+            return Err(NotProposed::NoLeader.status());
         }
         let (at, outcome) = self
             .proposer
             .propose_from(&request.from, change)
             .await
-            .map_err(|error| Status::unavailable(error.to_string()))?;
+            .map_err(|error| error.status())?;
         let outcome = outcome
             .map(|outcome| serde_json::to_vec(&outcome))
             .transpose()
@@ -240,6 +333,7 @@ impl nodes_server::Nodes for Nodes {
     async fn usage(&self, request: Request<UsageRequest>) -> Result<Response<UsageAnswer>, Status> {
         let request = request.into_inner();
         self.saw(&request.from);
+        self.built(&request.from, &request.build);
         let usage = request.usage.unwrap_or_default();
         if let Ok(mut known) = self.usage.lock() {
             known.insert(
@@ -252,6 +346,51 @@ impl nodes_server::Nodes for Nodes {
             );
         }
         Ok(Response::new(UsageAnswer {}))
+    }
+
+    async fn compact(
+        &self,
+        _request: Request<crate::proto::CompactRequest>,
+    ) -> Result<Response<crate::proto::CompactAnswer>, Status> {
+        let raft = self.proposer.raft.as_ref().ok_or_else(|| {
+            Status::unimplemented("this node keeps no copy of the cluster's state")
+        })?;
+        let applied = raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .map(|log| log.index)
+            .ok_or_else(|| Status::failed_precondition("nothing is applied yet"))?;
+        let fatal = |error: openraft::errors::Fatal<crate::raft::Types>| {
+            Status::internal(error.to_string())
+        };
+        raft.trigger().snapshot().await.map_err(fatal)?;
+        let patience = Some(std::time::Duration::from_secs(60));
+        raft.wait(patience)
+            .metrics(
+                |metrics| {
+                    metrics
+                        .snapshot
+                        .is_some_and(|snapshot| snapshot.index >= applied)
+                },
+                "the snapshot reaches what is applied",
+            )
+            .await
+            .map_err(|error| Status::deadline_exceeded(error.to_string()))?;
+        raft.trigger().purge_log(applied).await.map_err(fatal)?;
+        let purged = raft
+            .wait(patience)
+            .metrics(
+                |metrics| metrics.purged.is_some_and(|purged| purged.index >= applied),
+                "the log is purged up to the snapshot",
+            )
+            .await
+            .map_err(|error| Status::deadline_exceeded(error.to_string()))?;
+        tracing::info!(applied, "the log is purged up to a snapshot of the state");
+        Ok(Response::new(crate::proto::CompactAnswer {
+            snapshot: purged.snapshot.map_or(0, |log| log.index),
+            purged: purged.purged.map_or(0, |log| log.index),
+        }))
     }
 
     async fn keys(
@@ -274,6 +413,7 @@ impl nodes_server::Nodes for Nodes {
     async fn here(&self, request: Request<HereRequest>) -> Result<Response<HereAnswer>, Status> {
         let request = request.into_inner();
         self.saw(&request.from);
+        self.built(&request.from, &request.build);
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
         let config = request.config.unwrap_or_default();
         let held = self.held(&config.addresses);
@@ -316,5 +456,10 @@ pub(crate) fn nodes(
         seen,
         ranges,
         repository,
+        builds: Mutex::default(),
     }
 }
+
+#[cfg(test)]
+#[path = "proposer_tests.rs"]
+mod tests;

@@ -3,6 +3,10 @@ use virtax_machine::proto::Phase as Wire;
 
 use crate::state::{AnyLayer, Change, Phase, Placed};
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a report is made and handed on at once, never kept in numbers"
+)]
 pub enum Reporting {
     Reported(cluster::Reported),
     Lacking(&'static str),
@@ -48,6 +52,7 @@ pub fn granted(segment: &Placed, to: &AnyLayer) -> Reporting {
                 by: segment.by.0.clone(),
             },
         )),
+        ..Default::default()
     })
 }
 
@@ -113,7 +118,15 @@ pub fn reporting(change: &Change) -> Reporting {
             machine: machine.0.clone(),
             why: why.clone(),
         }),
-        Change::Taken { point, taken } => R::Taken(cluster::TakenHere {
+        Change::Waiting { machine, why } => R::Waiting(cluster::reported::Waiting {
+            machine: machine.0.clone(),
+            why: (!why.is_empty()).then(|| why.clone()),
+        }),
+        Change::Taken {
+            point,
+            machine,
+            taken,
+        } => R::Taken(cluster::TakenHere {
             point: point.0.clone(),
             of: Some(cluster::Taken {
                 memory: taken.memory.iter().map(memory_region).collect(),
@@ -126,7 +139,7 @@ pub fn reporting(change: &Change) -> Reporting {
                     })
                     .collect(),
             }),
-            machine: String::new(),
+            machine: machine.0.clone(),
         }),
         Change::Regions { machine, regions } => R::Regions(cluster::Regions {
             machine: machine.0.clone(),
@@ -136,12 +149,36 @@ pub fn reporting(change: &Change) -> Reporting {
     };
     Reporting::Reported(cluster::Reported {
         reported: Some(reported),
+        ..Default::default()
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_point_taken_names_the_machine_it_was_taken_of() {
+        let Reporting::Reported(reported) = reporting(&Change::Taken {
+            point: "m.sleep".into(),
+            machine: "m".into(),
+            taken: crate::state::Taken {
+                on: "worker-0".into(),
+                state: crate::state::Saved(Vec::new()),
+                memory: Vec::new(),
+                disks: Vec::new(),
+            },
+        }) else {
+            panic!("a taken point is reported");
+        };
+        let Some(cluster::reported::Reported::Taken(taken)) = reported.reported else {
+            panic!("as taken");
+        };
+        assert_eq!(
+            (taken.point.as_str(), taken.machine.as_str()),
+            ("m.sleep", "m")
+        );
+    }
 
     #[test]
     fn what_the_worker_saw_is_reported_as_the_cluster_names_it() {
@@ -167,7 +204,8 @@ mod tests {
             Reporting::Reported(cluster::Reported {
                 reported: Some(cluster::reported::Reported::Whole(cluster::StoredLayerName {
                     name: Some(cluster::stored_layer_name::Name::State(point))
-                }))
+                })),
+                ..
             }) if point == "p"
         ));
         assert!(matches!(
@@ -176,7 +214,8 @@ mod tests {
                 regions: Vec::new()
             }),
             Reporting::Reported(cluster::Reported {
-                reported: Some(cluster::reported::Reported::Regions(_))
+                reported: Some(cluster::reported::Reported::Regions(_)),
+                ..
             })
         ));
         assert!(matches!(
@@ -185,7 +224,8 @@ mod tests {
                 digest: "sha256:ab".into(),
             }),
             Reporting::Reported(cluster::Reported {
-                reported: Some(cluster::reported::Reported::Resolved(cluster::reported::Resolved { disk, digest }))
+                reported: Some(cluster::reported::Reported::Resolved(cluster::reported::Resolved { disk, digest })),
+                ..
             }) if disk == "dsk_a" && digest == "sha256:ab"
         ));
         assert!(matches!(
@@ -194,7 +234,8 @@ mod tests {
                 why: "two segments are its Map segment 0".into(),
             }),
             Reporting::Reported(cluster::Reported {
-                reported: Some(cluster::reported::Reported::Unreadable(cluster::reported::Unreadable { layer, why }))
+                reported: Some(cluster::reported::Reported::Unreadable(cluster::reported::Unreadable { layer, why })),
+                ..
             }) if layer == "image-ab-1" && why == "two segments are its Map segment 0"
         ));
         let segment = Placed {

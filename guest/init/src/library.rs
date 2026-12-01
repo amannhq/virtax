@@ -120,6 +120,7 @@ async fn serve(root: &Root) -> (Ended, Handoff) {
     crate::comeback::start();
     let listening = tokio::spawn(crate::comeback::listen());
     let onlining = tokio::spawn(crate::processors::online());
+    let fitting = tokio::spawn(Arc::clone(&machine).fit());
     let replacing = Arc::new(Notify::new());
     let swap = Swap {
         library: root.library.clone(),
@@ -164,6 +165,7 @@ async fn serve(root: &Root) -> (Ended, Handoff) {
     }
     listening.abort();
     onlining.abort();
+    fitting.abort();
     let reason = ended.borrow().unwrap_or(Ended::Ended);
     (reason, machine.hand_off().await)
 }

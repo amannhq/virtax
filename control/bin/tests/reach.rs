@@ -186,6 +186,7 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
                 change: Some(Change {
                     change: Some(change::Change::Reported(Reported {
                         reported: Some(what),
+                        ..Default::default()
                     })),
                 }),
             })

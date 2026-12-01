@@ -12,6 +12,8 @@ message State {
   repeated Device devices = 7;
   repeated uint32 present = 8;
   uint32 queues = 9;
+  uint32 possible = 10;
+  uint64 growth = 11;
 }
 
 enum Architecture {
@@ -68,6 +70,7 @@ enum Kind {
   VSOCK = 2;
   ASSETS = 3;
   MEMORY = 4;
+  BALLOON = 5;
 }
 
 message Device {
@@ -79,6 +82,7 @@ message Device {
   uint32 slot = 6;
   bytes device_config = 7;
   Plugged plugged = 8;
+  uint32 next_port = 9;
 }
 
 message Plugged {

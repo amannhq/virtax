@@ -205,8 +205,8 @@ pub fn gaining(
     async move {
         for (service, part) in missing {
             match super::gain(&mut orders, &part).await {
-                Ok(files) => {
-                    tracing::info!(%machine, service, files, "the machine's assets gained a guest service's files");
+                Ok(now) => {
+                    tracing::info!(%machine, service, now, "the machine's assets have a guest service's files");
                 }
                 Err(error) => {
                     super::said::machine_waits(

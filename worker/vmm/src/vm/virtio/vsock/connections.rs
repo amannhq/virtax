@@ -173,6 +173,16 @@ fn not_connected() -> io::Error {
 }
 
 impl Connections {
+    pub fn next_port(&self) -> u32 {
+        self.next_port
+    }
+
+    pub fn continue_from(&mut self, port: u32) {
+        if port >= FIRST_PORT {
+            self.next_port = port;
+        }
+    }
+
     pub fn ready(&mut self) {
         self.driver = Driver::Ready;
     }

@@ -60,6 +60,10 @@ pub enum Machine {
     Unplug(Unplug),
     #[command(about = "Say what a machine may send to the outside through one of its nets")]
     Egress(Egress),
+    #[command(
+        about = "Say the names other machines on the same network find one of a machine's nets by"
+    )]
+    Names(Names),
     #[command(about = "Connect to a running machine's serial port")]
     Console(Id),
     #[command(about = "Run a command inside a running machine")]
@@ -112,6 +116,7 @@ impl Machine {
             Self::Plug(command) => command.run(cx).await,
             Self::Unplug(command) => command.run(cx).await,
             Self::Egress(command) => command.run(cx).await,
+            Self::Names(command) => command.run(cx).await,
             Self::Console(id) => console(id, cx).await,
             Self::Exec(command) => command.run(cx).await,
             Self::Logs(command) => command.run(cx).await,
@@ -223,9 +228,15 @@ fn devices(machine: &Placed) -> Vec<String> {
             }
             device::Kind::Net(net) => {
                 let out = format!("out: {}", egress_shown(net.egress.as_ref()));
+                let names = if net.names.is_empty() {
+                    String::new()
+                } else {
+                    format!("names: {}", net.names.join(", "))
+                };
                 let mut parts = vec![net.name.as_str(), "net", net.network.as_str()];
                 parts.extend(net.address.as_deref());
                 parts.push(&out);
+                parts.push(&names);
                 parts
                     .into_iter()
                     .filter(|part| !part.is_empty())
@@ -329,6 +340,7 @@ pub fn machine_item(machine: &Placed) -> View {
             ("Name", present(machine.name.clone())),
             ("Kind", kind_word(shape.kind()).into()),
             ("Phase", phase(machine).into()),
+            ("Waiting for", machine.waiting.clone().into()),
             ("Worker", machine.on.clone().into()),
             ("Moving to", machine.moving.clone().into()),
             ("Processors", processors.into()),
@@ -466,7 +478,7 @@ impl Create {
         let request = api::CreateRequest {
             start: Some(start),
             described: Some(making::described(&self.describe)),
-            devices: self.making.devices(),
+            devices: self.making.devices()?,
             on: self.making.on.clone(),
             idle: None,
         };
@@ -791,6 +803,12 @@ pub struct Plug {
         help = "for a net: the address it has; one is picked, unless given"
     )]
     pub address: Option<String>,
+    #[arg(
+        long = "known-as",
+        value_name = "NAME",
+        help = "for a net: a name other machines on the same network find it by; give it once for each"
+    )]
+    pub known_as: Vec<String>,
 }
 
 fn has_devices(machine: &Placed) -> View {
@@ -804,6 +822,9 @@ fn has_devices(machine: &Placed) -> View {
 impl Plug {
     async fn run(self, cx: &mut Cx) -> Ran {
         let device = match self.kind {
+            DeviceKind::Block if !self.known_as.is_empty() => {
+                return Err(Failure::invalid("--known-as is for a net"));
+            }
             DeviceKind::Block => making::block(&words::BlockDevice {
                 name: self.name,
                 disk: self.thing,
@@ -815,7 +836,7 @@ impl Plug {
                     network: self.thing,
                     address: self.address,
                     egress: None,
-                    names: Vec::new(),
+                    names: self.known_as,
                 })),
             },
         };
@@ -929,6 +950,60 @@ impl Egress {
             "What the machine {} may send out: {nets}",
             machine.id
         ));
+        placed_answer(cx, &machine, view)
+    }
+}
+
+#[derive(Args)]
+pub struct Names {
+    #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
+    pub machine: String,
+    #[arg(help = "the net", add = completion::device_name())]
+    pub net: String,
+    #[arg(help = "each name, whole, as it is to be asked for; with none, the net has none")]
+    pub names: Vec<String>,
+}
+
+pub fn names_view(machine: &Placed) -> View {
+    let nets = machine
+        .shape
+        .as_ref()
+        .map(|shape| shape.devices.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|device| match device.kind.as_ref()? {
+            device::Kind::Net(net) if !net.names.is_empty() => {
+                Some(format!("{}: {}", net.name, net.names.join(", ")))
+            }
+            device::Kind::Net(_) | device::Kind::Block(_) => None,
+        })
+        .collect::<Vec<_>>();
+    View::Text(if nets.is_empty() {
+        format!("The machine {} has no names.", machine.id)
+    } else {
+        format!(
+            "The names of the machine {}: {}",
+            machine.id,
+            nets.join("; ")
+        )
+    })
+}
+
+impl Names {
+    async fn run(self, cx: &mut Cx) -> Ran {
+        let request = api::NamesRequest {
+            machine: self.machine,
+            net: self.net,
+            names: self.names,
+        };
+        let machine = cx
+            .control()
+            .await?
+            .machine
+            .names(request)
+            .await?
+            .into_inner();
+        let view = names_view(&machine);
         placed_answer(cx, &machine, view)
     }
 }

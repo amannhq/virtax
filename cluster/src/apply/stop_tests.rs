@@ -1,0 +1,149 @@
+use super::*;
+use prost::Message;
+
+fn change(change: Change) -> proto::Change {
+    proto::Change {
+        change: Some(change),
+    }
+}
+
+fn done<M: Message + Default>(outcome: Outcome) -> M {
+    match outcome {
+        Outcome::Done(answer) => answer.decode().unwrap(),
+        Outcome::Refused(refusal) => panic!("refused: {refusal:?}"),
+    }
+}
+
+fn report(state: &mut proto::State, reported: Reported) -> Outcome {
+    apply(
+        state,
+        change(Change::Reported(proto::Reported {
+            reported: Some(reported),
+            ..Default::default()
+        })),
+    )
+}
+
+fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+    done::<proto::Placed>(report(
+        state,
+        Reported::Transition(proto::Transition {
+            machine: String::from(machine),
+            to: to as i32,
+            on: String::from("w1"),
+        }),
+    ));
+}
+
+fn cluster() -> proto::State {
+    let mut state = proto::State::default();
+    done::<proto::Member>(apply(
+        &mut state,
+        change(Change::Join(proto::JoinNode {
+            name: String::from("w1"),
+            at: String::from("10.0.0.1"),
+            kind: proto::NodeKind::Worker as i32,
+        })),
+    ));
+    done::<model::Network>(apply(
+        &mut state,
+        change(Change::CreateNetwork(proto::CreateNetwork {
+            id: String::from("n1"),
+            made: None,
+            described: None,
+        })),
+    ));
+    state
+}
+
+fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
+    change(Change::CreateMachine(proto::CreateMachine {
+        id: String::from(id),
+        made: None,
+        start: Some(model::Start {
+            from: Some(model::start::From::Efi(model::FromEfi {
+                disk: String::from(disk),
+                size: Some(model::Size {
+                    cpus: 2,
+                    memory: 1 << 30,
+                    most: None,
+                }),
+            })),
+        }),
+        described: None,
+        devices: vec![proto::NewDevice {
+            kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+                name: String::from("eth0"),
+                network: String::from("n1"),
+                address: String::from(address),
+                egress: None,
+                names: Vec::new(),
+                pick_from: String::new(),
+                kept: Vec::new(),
+            })),
+        }],
+        on: String::from("w1"),
+        idle: None,
+    }))
+}
+
+fn disk(state: &mut proto::State, id: &str) {
+    done::<model::Disk>(apply(
+        state,
+        change(Change::CreateDisk(proto::CreateDisk {
+            id: String::from(id),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: format!("{id}-live"),
+            base: format!("{id}-base"),
+        })),
+    ));
+    done::<model::Disk>(report(
+        state,
+        Reported::Ready(proto::ReadyDisk {
+            disk: String::from(id),
+            size: 0,
+            says: None,
+        }),
+    ));
+}
+
+fn refused(outcome: Outcome) -> Refusal {
+    match outcome {
+        Outcome::Done(answer) => panic!("done: {answer:?}"),
+        Outcome::Refused(refusal) => refusal,
+    }
+}
+
+#[test]
+fn a_stop_that_is_not_forced_carries_how_long_the_machine_is_given() {
+    let mut state = cluster();
+    disk(&mut state, "d1");
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    transition(&mut state, "m1", Phase::Running);
+    let stop = |machine: &str, force: bool, grace: u64| {
+        change(Change::StopMachine(proto::StopMachine {
+            machine: String::from(machine),
+            force,
+            grace,
+        }))
+    };
+    let gentle: proto::Wanted = done(apply(&mut state, stop("m1", false, 30)));
+    assert_eq!(gentle.gently, Some(30));
+    assert_eq!(state.machines[0].gently, Some(30));
+    transition(&mut state, "m1", Phase::Stopped);
+    assert_eq!(state.machines[0].gently, None);
+    done::<proto::Removed>(apply(
+        &mut state,
+        change(Change::RemoveMachine(proto::RemoveMachine {
+            machine: String::from("m1"),
+        })),
+    ));
+    done::<proto::Placed>(apply(&mut state, efi_machine("m2", "d1", "10.1.0.3")));
+    transition(&mut state, "m2", Phase::Running);
+    let forced: proto::Wanted = done(apply(&mut state, stop("m2", true, 30)));
+    assert_eq!(forced.gently, None);
+    let twice = refused(apply(&mut state, stop("m2", false, 10)));
+    assert_eq!(twice.detail_type, "virtax.machine.WrongPhase");
+}

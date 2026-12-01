@@ -12,8 +12,8 @@ use crate::cluster::Cluster;
 use crate::names::*;
 use crate::reported::{self, Reporting};
 use crate::state::{
-    self, AnyLayer, Boot, Change, Disk, Kept, Layer, LayerIs, Machine, MemoryLayer, Net, Phase,
-    Placed, Point, Refused, Region, Shape, Source, State, Step, Stretch, Taken, Volume,
+    self, AnyLayer, Boot, Change, Disk, Kept, Layer, LayerIs, Machine, MemoryLayer, Most, Net,
+    Phase, Placed, Point, Refused, Region, Shape, Source, State, Step, Stretch, Taken, Volume,
 };
 
 const AGAIN: Duration = Duration::from_secs(1);
@@ -91,6 +91,7 @@ impl Fitted {
 }
 
 pub struct Real {
+    proof: virtax_cluster::proof::NodeProof,
     node: NodeName,
     cluster: Arc<virtax_cluster::Cluster>,
     stretches: Vec<Stretch>,
@@ -98,13 +99,15 @@ pub struct Real {
     changed: watch::Sender<u64>,
     granting: tokio::sync::Mutex<()>,
     granted: Mutex<BTreeSet<(PoolVolumeName, u64)>>,
-    usage: virtax_cluster::proto::nodes_client::NodesClient<
-        tonic::service::interceptor::InterceptedService<
-            tonic::transport::Channel,
-            virtax_cluster::proof::Carry,
-        >,
-    >,
+    usage: Mutex<BTreeMap<String, Nodes>>,
 }
+
+type Nodes = virtax_cluster::proto::nodes_client::NodesClient<
+    tonic::service::interceptor::InterceptedService<
+        tonic::transport::Channel,
+        virtax_cluster::proof::Carry,
+    >,
+>;
 
 impl Real {
     pub async fn start(
@@ -116,15 +119,9 @@ impl Real {
     ) -> anyhow::Result<Arc<Self>> {
         let name = NodeName::from(node.name().as_str());
         let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
-        let first = common
-            .controls
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("the configuration names no control node"))?;
-        tracing::info!(control = %first.name.as_str(), at = %first.at.as_str(), port = virtax_cluster::ports::NODES, "usage goes to the first control node");
-        let usage = virtax_cluster::proto::nodes_client::NodesClient::with_interceptor(
-            virtax_program::tcp_channel(first.at.as_str(), virtax_cluster::ports::NODES)?,
-            proof.carry(),
-        );
+        if common.controls.is_empty() {
+            anyhow::bail!("the configuration names no control node");
+        }
         let cluster = Arc::new(virtax_cluster::Cluster::start(node, common, keep).await?);
         let real = Arc::new(Self {
             node: name,
@@ -134,7 +131,8 @@ impl Real {
             changed: watch::Sender::new(0),
             granting: tokio::sync::Mutex::new(()),
             granted: Mutex::new(BTreeSet::new()),
-            usage,
+            usage: Mutex::new(BTreeMap::new()),
+            proof: proof.clone(),
         });
         if let Some(mut agreed) = real.cluster.repository().subscribe() {
             let changed = real.changed.clone();
@@ -204,6 +202,7 @@ fn after_refusal(
     };
     let Some(cluster::change::Change::Reported(cluster::Reported {
         reported: Some(R::Resolved(resolved)),
+        ..
     })) = &change.change
     else {
         return None;
@@ -217,6 +216,7 @@ fn after_refusal(
                     resolved.digest, refusal.reason
                 ),
             })),
+            ..Default::default()
         })),
     })
 }
@@ -344,6 +344,32 @@ impl Cluster for Real {
         Ok(placed)
     }
 
+    fn worker_at(&self, worker: &NodeName) -> Option<std::net::Ipv4Addr> {
+        self.cluster
+            .repository()
+            .state()
+            .members
+            .iter()
+            .find_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+                cluster::learner::Kind::Worker(found) if found.name == worker.0 => {
+                    found.at.parse().ok()
+                }
+                _ => None,
+            })
+    }
+
+    fn peer(&self, worker: &NodeName) -> Option<crate::peers::Client> {
+        let at = self.worker_at(worker)?;
+        let channel =
+            virtax_program::tcp_channel(&at.to_string(), virtax_cluster::ports::WORKERS).ok()?;
+        Some(
+            crate::proto::workers_client::WorkersClient::with_interceptor(
+                channel,
+                self.proof.carry(),
+            ),
+        )
+    }
+
     fn routes(&self, tap: &dyn Fn(&str, &str) -> String) -> Option<virtax_network::Routes> {
         let (at, agreed) = self.cluster.repository().agreed();
         let _ = agreed;
@@ -390,6 +416,10 @@ impl Cluster for Real {
         )
     }
 
+    fn directory(&self) -> crate::dns::Directory {
+        crate::dns::Directory::new(&self.cluster.repository().state())
+    }
+
     async fn usage(&self, usage: Usage) {
         let request = cluster::UsageRequest {
             from: self.node.0.clone(),
@@ -398,10 +428,47 @@ impl Cluster for Real {
                 cpu: usage.cpu,
                 memory: usage.memory,
             }),
+            build: virtax_cluster::BUILD.to_owned(),
         };
-        match self.usage.clone().usage(request).await {
-            Ok(_) => tracing::debug!(?usage, "the usage was taken"),
-            Err(status) => tracing::warn!(%status, "the usage was not taken"),
+        let Some(control) = self
+            .cluster
+            .leader()
+            .or_else(|| self.cluster.controls().first())
+            .cloned()
+        else {
+            return;
+        };
+        let client = {
+            let mut clients = self
+                .usage
+                .lock()
+                .expect("the usage clients are not poisoned");
+            match clients.get(control.name.as_str()) {
+                Some(client) => client.clone(),
+                None => {
+                    let Ok(channel) = virtax_program::tcp_channel(
+                        control.at.as_str(),
+                        virtax_cluster::ports::NODES,
+                    ) else {
+                        tracing::warn!(control = %control.name.as_str(), "the control node's address is unusable");
+                        return;
+                    };
+                    let client = virtax_cluster::proto::nodes_client::NodesClient::with_interceptor(
+                        channel,
+                        self.proof.carry(),
+                    );
+                    clients.insert(control.name.as_str().to_owned(), client.clone());
+                    client
+                }
+            }
+        };
+        match client.clone().usage(request).await {
+            Ok(_) => {
+                tracing::debug!(?usage, control = %control.name.as_str(), "the usage was taken")
+            }
+            Err(status) => {
+                tracing::warn!(%status, control = %control.name.as_str(), "the usage was not taken")
+            }
         }
     }
 }
@@ -735,6 +802,14 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
             placed.id.as_str().into(),
             Machine {
                 shape,
+                most: placed
+                    .shape
+                    .as_ref()
+                    .and_then(|shape| shape.most.as_ref())
+                    .map(|most| Most {
+                        cpus: most.cpus,
+                        memory: most.memory,
+                    }),
                 boot: fitted.boot(placed.shape.as_ref().map_or(0, |shape| shape.kind)),
                 disks,
                 on: placed.on.as_deref().map(NodeName::from),
@@ -1371,6 +1446,7 @@ mod tests {
         let reported = |reported: R| cluster::Change {
             change: Some(cluster::change::Change::Reported(cluster::Reported {
                 reported: Some(reported),
+                ..Default::default()
             })),
         };
         let resolved = reported(R::Resolved(cluster::reported::Resolved {
