@@ -1,0 +1,91 @@
+#!/bin/bash
+set -euo pipefail
+
+ingress=${VIRTAX_TRY_INGRESS:-ctl-0}
+worker=${VIRTAX_TRY_WORKER:-worker-1}
+ingress_address=10.20.63.10
+worker_address=10.20.63.21
+public=198.51.100.10
+caller=203.0.113.2
+here=$(cd "$(dirname "$0")" && pwd)
+work=/var/tmp/virtax-net
+
+"$here/bundle" "$ingress" "$worker"
+
+on() {
+    local host=$1
+    shift
+    ssh "$host" "sudo $(printf '%q ' "$@")"
+}
+say() { printf '\n== %s\n' "$*"; }
+
+say "on $ingress, the outside: a caller at $caller in a namespace of its own behind virtax-net-out, and the public address $public on virtax-net-pub"
+on "$ingress" sh -euc "
+ip netns add virtax-net-caller
+ip link add virtax-net-out type veth peer name virtax-net-in
+ip link set virtax-net-in netns virtax-net-caller
+ip addr add 203.0.113.1/24 dev virtax-net-out
+ip link set virtax-net-out up
+ip netns exec virtax-net-caller ip link set lo up
+ip netns exec virtax-net-caller ip addr add $caller/24 dev virtax-net-in
+ip netns exec virtax-net-caller ip link set virtax-net-in up
+ip netns exec virtax-net-caller ip route add default via 203.0.113.1
+ip link add virtax-net-pub type dummy
+ip addr add $public/32 dev virtax-net-pub
+ip link set virtax-net-pub up
+"
+
+ingressjson() {
+    cat <<JSON
+{
+  "gateway": "10.240.0.1", "this": "$ingress_address", "underlay": "$ingress_address", "mtu": 1450,
+  "edge": "virtax-net-out",
+  "nets": [{"address": "10.240.1.4", "network": "blue", "on": "$worker_address", "at": 1}],
+  "hosts": [{"address": "$worker_address", "underlay": "$worker_address", "kind": "worker"}],
+  "public": [{"address": "$public", "port": 8080, "protocol": "tcp", "to": {"address": "10.240.1.4", "port": 80}, "from": $1}]
+}
+JSON
+}
+workerjson() {
+    cat <<JSON
+{
+  "gateway": "10.240.0.1", "this": "$worker_address", "underlay": "$worker_address", "mtu": 1450, "name_servers": ["1.1.1.1"],
+  "nets": [{"address": "10.240.1.4", "network": "blue", "here": "virtax-net-d", "at": 1}],
+  "hosts": [{"address": "$ingress_address", "underlay": "$ingress_address", "kind": "ingress"}],
+  "replies": [{"address": "10.240.1.4", "protocol": "tcp", "port": 80, "ingress": "$ingress_address"}]
+}
+JSON
+}
+point() {
+    ingressjson "$1" | ssh "$ingress" "cat >$work/host.json"
+    on "$ingress" "$work/virtax-network-try" --host "$work/host.json" apply
+}
+workerjson | ssh "$worker" "cat >$work/host.json"
+on "$worker" "$work/virtax-network-try" --host "$work/host.json" tap virtax-net-d 10.240.1.4
+on "$worker" "$work/virtax-network-try" --host "$work/host.json" apply
+point null
+
+say "on $ingress the edge's programs are attached to virtax's own devices"
+on "$ingress" "$work/virtax-network-try" --host "$work/host.json" attached
+
+say "a machine on $worker answers on port 80, saying who called it"
+on "$worker" "$work/machine" start d virtax-net-d 10.240.1.4
+on "$worker" "$work/machine" type d "printf '%s\n' '#!/bin/sh' 'echo answer from \$(hostname) at 10.240.1.4:80' 'netstat -tn | grep \":80 \" | grep ESTABLISHED' >/answer && chmod +x /answer && (nc -lk -p 80 -e /answer &)"
+
+call() { on "$ingress" ip netns exec virtax-net-caller timeout 5 bash -c "exec 3<>/dev/tcp/$public/8080 && cat <&3"; }
+
+say "the caller reaches $public:8080, and the machine sees the caller's own address"
+call | sed 's/^/caller: /'
+
+say "the port allows only 192.0.2.0/24: the caller is kept out at the edge"
+point '["192.0.2.0/24"]'
+if call; then echo "the caller got through" >&2; exit 1; fi
+echo "caller: refused at the edge"
+
+say "the port allows 203.0.113.0/24: the caller is let in again"
+point '["203.0.113.0/24"]'
+call | sed 's/^/caller: /'
+
+say "nothing is left"
+"$here/down" "$worker"
+"$here/down" "$ingress"

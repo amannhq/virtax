@@ -6,8 +6,9 @@ use aya::programs::{SchedClassifier, TcAttachType};
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
 use virtax_network::{
-    Action, Block, CardName, Egress, HostKind, HostRoute, NetRoute, Network, NetworkId, Outside,
-    Place, Ports, Position, Protocol, ReplyRoute, Routes, Rule, Settings, TapName, Transport,
+    Action, Block, CardName, Edge, Egress, HostKind, HostRoute, NetRoute, Network, NetworkId,
+    Outside, Place, Ports, Position, Protocol, PublicRoute, ReplyRoute, Routes, Rule, Settings,
+    TapName, Target, Transport,
 };
 
 #[derive(Parser)]
@@ -38,6 +39,7 @@ struct Host {
     #[serde(default)]
     name_servers: Vec<Ipv4Addr>,
     outside: Option<String>,
+    edge: Option<String>,
     #[serde(default)]
     nets: Vec<Net>,
     #[serde(default)]
@@ -46,6 +48,25 @@ struct Host {
     services: Vec<Ipv4Addr>,
     #[serde(default)]
     replies: Vec<Reply>,
+    #[serde(default)]
+    public: Vec<Port>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Port {
+    address: Ipv4Addr,
+    port: u16,
+    protocol: Carried,
+    to: Aim,
+    from: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Aim {
+    address: Ipv4Addr,
+    port: u16,
 }
 
 #[derive(Deserialize)]
@@ -138,7 +159,20 @@ fn settings(host: &Host) -> anyhow::Result<Settings> {
             .as_deref()
             .map(|card| card.parse::<CardName>().map(|card| Outside { card }))
             .transpose()?,
+        edge: host
+            .edge
+            .as_deref()
+            .map(|card| card.parse::<CardName>().map(|card| Edge { card }))
+            .transpose()?,
     })
+}
+
+fn transport(protocol: Carried) -> anyhow::Result<Transport> {
+    match protocol {
+        Carried::Tcp => Ok(Transport::Tcp),
+        Carried::Udp => Ok(Transport::Udp),
+        Carried::Icmp => anyhow::bail!("a public port is tcp or udp"),
+    }
 }
 
 fn block(written: &str) -> anyhow::Result<Block> {
@@ -214,13 +248,29 @@ fn routes(host: &Host) -> anyhow::Result<Routes> {
             .map(|reply| {
                 Ok(ReplyRoute {
                     address: reply.address,
-                    protocol: match reply.protocol {
-                        Carried::Tcp => Transport::Tcp,
-                        Carried::Udp => Transport::Udp,
-                        Carried::Icmp => anyhow::bail!("a public port is tcp or udp"),
-                    },
+                    protocol: transport(reply.protocol)?,
                     port: reply.port,
                     ingress: reply.ingress,
+                })
+            })
+            .collect::<anyhow::Result<_>>()?,
+        public: host
+            .public
+            .iter()
+            .map(|port| {
+                Ok(PublicRoute {
+                    address: port.address,
+                    port: port.port,
+                    protocol: transport(port.protocol)?,
+                    to: Target {
+                        address: port.to.address,
+                        port: port.to.port,
+                    },
+                    from: port
+                        .from
+                        .as_ref()
+                        .map(|blocks| blocks.iter().map(|written| block(written)).collect())
+                        .transpose()?,
                 })
             })
             .collect::<anyhow::Result<_>>()?,
