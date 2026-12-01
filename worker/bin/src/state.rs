@@ -225,6 +225,8 @@ pub struct State {
     #[serde(default)]
     pub failed: BTreeMap<VolumeName, String>,
     #[serde(default)]
+    pub disks_waiting: BTreeMap<VolumeName, String>,
+    #[serde(default)]
     pub images: BTreeSet<LayerName>,
     #[serde(default)]
     pub occupied: BTreeSet<(PoolVolumeName, u64)>,
@@ -380,6 +382,11 @@ pub enum Change {
         disk: VolumeName,
         why: String,
     },
+    /// Why a disk being made waits, in words; none once it no longer does.
+    DiskWaiting {
+        disk: VolumeName,
+        why: Option<String>,
+    },
     Resolved {
         disk: VolumeName,
         digest: ImageDigest,
@@ -416,6 +423,7 @@ impl State {
             machines: BTreeMap::new(),
             making: BTreeMap::new(),
             failed: BTreeMap::new(),
+            disks_waiting: BTreeMap::new(),
             images: BTreeSet::new(),
             occupied: BTreeSet::new(),
         }
@@ -858,6 +866,13 @@ impl State {
                 Ok(())
             }
             Change::Unreadable { .. } => Ok(()),
+            Change::DiskWaiting { disk, why } => {
+                match why {
+                    Some(why) => self.disks_waiting.insert(disk.clone(), why.clone()),
+                    None => self.disks_waiting.remove(disk),
+                };
+                Ok(())
+            }
             Change::Moved { machine, to, from } => {
                 let found = self
                     .machines
