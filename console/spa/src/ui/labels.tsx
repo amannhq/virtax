@@ -64,7 +64,7 @@ export function Labels({ labels, tags, fit = "line" }: { labels?: Record<string,
     return () => watching.disconnect();
   }, [fit, chips.map((each) => each.key).join("\n")]);
 
-  if (chips.length === 0) return <span className="text-faint">—</span>;
+  if (chips.length === 0) return fit === "all" ? null : <span className="text-faint">—</span>;
 
   if (fit === "all") {
     return (
