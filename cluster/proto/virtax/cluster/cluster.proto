@@ -14,6 +14,7 @@ message Control {
   string name = 1;
   string at = 2;
   optional string build = 3;
+  optional string held = 4;
 }
 
 message Ingress {
@@ -73,6 +74,7 @@ message Member {
   optional uint64 put_away_room = 13;
   optional uint64 pool = 14;
   optional uint64 pool_free = 15;
+  optional string held = 16;
 }
 
 message WorkerPool {
@@ -170,6 +172,7 @@ message Change {
     CreateCredential create_credential = 108;
     UpdateCredential update_credential = 109;
     RemoveCredential remove_credential = 110;
+    NodeHeld node_held = 111;
     SetOwnNames set_own_names = 97;
     GivenCertificate given_certificate = 84;
     IssueCertificate issue_certificate = 85;

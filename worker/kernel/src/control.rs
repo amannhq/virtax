@@ -275,6 +275,8 @@ impl Control {
             in_memory: Bytes(argument.in_memory),
             put_away: Bytes(argument.put_away),
             room: Bytes(argument.room),
+            layers: argument.layers,
+            regions: argument.regions,
         })
     }
 }
@@ -290,4 +292,6 @@ pub struct Held {
     pub in_memory: Bytes,
     pub put_away: Bytes,
     pub room: Bytes,
+    pub layers: u64,
+    pub regions: u64,
 }

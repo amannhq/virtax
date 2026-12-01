@@ -17,6 +17,11 @@ pub type WriteDone = Box<dyn FnOnce(Result<(), PoolFailure>) + Send>;
 
 pub trait PoolIo: Send + Sync {
     fn size(&self) -> u64;
+    /// Asks the volume for its size again, as when it was made larger while in
+    /// use; the size only grows.
+    fn refresh(&self) -> Result<u64, PoolFailure> {
+        Ok(self.size())
+    }
     fn block(&self) -> u32;
     fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure>;
     fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure>;
@@ -51,7 +56,7 @@ enum Command {
 
 struct FileShared {
     file: File,
-    size: u64,
+    size: AtomicU64,
     block: u32,
     delay: AtomicU64,
     broken: AtomicBool,
@@ -68,11 +73,11 @@ impl FileShared {
                 "{len} bytes at {at} are not whole blocks of {block}"
             )));
         }
+        let size = self.size.load(Ordering::Acquire);
         match at.checked_add(len) {
-            Some(end) if end <= self.size => Ok(()),
+            Some(end) if end <= size => Ok(()),
             _ => Err(PoolFailure(format!(
-                "{len} bytes at {at} go past the end of the volume ({})",
-                self.size
+                "{len} bytes at {at} go past the end of the volume ({size})"
             ))),
         }
     }
@@ -137,7 +142,7 @@ impl FilePool {
     fn with(file: File, size: u64, block: u32, threads: usize) -> Self {
         let shared = Arc::new(FileShared {
             file,
-            size,
+            size: AtomicU64::new(size),
             block,
             delay: AtomicU64::new(0),
             broken: AtomicBool::new(false),
@@ -212,7 +217,25 @@ impl FilePool {
 
 impl PoolIo for FilePool {
     fn size(&self) -> u64 {
-        self.shared.size
+        self.shared.size.load(Ordering::Acquire)
+    }
+
+    fn refresh(&self) -> Result<u64, PoolFailure> {
+        let length = self
+            .shared
+            .file
+            .metadata()
+            .map_err(|error| PoolFailure(error.to_string()))?
+            .len();
+        let was = self.shared.size.fetch_max(length, Ordering::AcqRel);
+        if length < was {
+            tracing::error!(
+                size = was,
+                said = length,
+                "the pool volume's file is smaller than it was; the larger size is kept"
+            );
+        }
+        Ok(was.max(length))
     }
 
     fn block(&self) -> u32 {
@@ -278,6 +301,10 @@ fn failure(error: virtax_pool::PoolError) -> PoolFailure {
 impl PoolIo for virtax_pool::PoolVolume {
     fn size(&self) -> u64 {
         virtax_pool::PoolVolume::size(self)
+    }
+
+    fn refresh(&self) -> Result<u64, PoolFailure> {
+        virtax_pool::PoolVolume::refresh(self).map_err(failure)
     }
 
     fn block(&self) -> u32 {

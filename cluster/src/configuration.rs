@@ -461,6 +461,61 @@ pub struct Own {
     /// a number no less than 1, or "disabled"; 2 unless given.
     #[serde(default)]
     pub overcommit: Overcommit,
+    #[serde(default)]
+    pub put_away: Option<PutAway>,
+}
+
+/// Where a worker puts its machines' memory away, how much room it has there,
+/// and how much memory machines may hold before it does.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutAway {
+    pub file: PathBuf,
+    pub size: Size,
+    pub keep: Option<Size>,
+}
+
+/// A number of bytes, written as a number or as one followed by B, K, M, G or
+/// T, or KiB, MiB, GiB or TiB, for the same powers of 1024.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "Written")]
+pub struct Size(pub u64);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Written {
+    Bytes(u64),
+    Words(String),
+}
+
+impl TryFrom<Written> for Size {
+    type Error = String;
+
+    fn try_from(written: Written) -> Result<Self, String> {
+        let words = match written {
+            Written::Bytes(bytes) => return Ok(Self(bytes)),
+            Written::Words(words) => words,
+        };
+        let trimmed = words.trim();
+        let digits = trimmed
+            .find(|character: char| !character.is_ascii_digit())
+            .unwrap_or(trimmed.len());
+        let (number, unit) = trimmed.split_at(digits);
+        let shift = match unit.trim() {
+            "" | "B" => 0,
+            "K" | "KiB" => 10,
+            "M" | "MiB" => 20,
+            "G" | "GiB" => 30,
+            "T" | "TiB" => 40,
+            _ => return Err(format!("'{words}' is not a size, such as 64G or 512MiB")),
+        };
+        number
+            .parse::<u64>()
+            .ok()
+            .and_then(|number| number.checked_mul(1 << shift))
+            .map(Self)
+            .ok_or_else(|| format!("'{words}' is not a size, such as 64G or 512MiB"))
+    }
 }
 
 fn machine_addresses() -> AddressBlock {

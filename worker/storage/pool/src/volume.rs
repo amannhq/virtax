@@ -128,6 +128,8 @@ pub(crate) struct Shared {
     pub target: Target,
     pub timeout: Duration,
     pub namespace: Namespace,
+    size: AtomicU64,
+    asked: Mutex<Vec<mpsc::Sender<Result<u64, Fault>>>>,
     pub limits: Limits,
     pub zeroes: Bytes,
     pub completions: mpsc::Sender<Job>,
@@ -179,6 +181,8 @@ impl Shared {
         Ok(Arc::new(Self {
             target,
             timeout,
+            size: AtomicU64::new(namespace.size),
+            asked: Mutex::new(Vec::new()),
             namespace,
             limits,
             zeroes,
@@ -391,7 +395,65 @@ impl Shared {
         let mut controller = Controller::connect(&self.target, path, KATO, self.timeout, QUEUES)?;
         let found = controller.namespace(self.namespace.nsid)?;
         check_namespace(&self.namespace, &found)?;
+        self.grown(found.bytes());
         Ok(controller)
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size.load(Ordering::Acquire)
+    }
+
+    /// Takes a size the target gave for the namespace: a larger one from now
+    /// on, a smaller one never.
+    pub fn grown(&self, bytes: u64) -> u64 {
+        let was = self.size.fetch_max(bytes, Ordering::AcqRel);
+        if bytes > was {
+            tracing::info!(
+                nsid = self.namespace.nsid,
+                from = was,
+                to = bytes,
+                "the pool volume is larger"
+            );
+        } else if bytes < was {
+            tracing::error!(
+                nsid = self.namespace.nsid,
+                size = was,
+                said = bytes,
+                "the pool volume says it is smaller than it was; the larger size is kept"
+            );
+        }
+        was.max(bytes)
+    }
+
+    /// Asks a controller that is up for the namespace's size again, and waits
+    /// for its answer.
+    pub fn refresh(&self) -> Result<u64, PoolError> {
+        let (answer, answered) = mpsc::channel();
+        lock(&self.asked).push(answer);
+        for wake in &self.wakes {
+            wake.notify();
+        }
+        match answered.recv_timeout(self.timeout) {
+            Ok(Ok(size)) => Ok(size),
+            Ok(Err(fault)) => Err(PoolError::Lost(fault)),
+            Err(_) => Err(PoolError::Unavailable(self.timeout)),
+        }
+    }
+
+    fn answer_asked(&self, up: &mut Up) -> Result<(), Fault> {
+        let asked: Vec<_> = lock(&self.asked).drain(..).collect();
+        if asked.is_empty() {
+            return Ok(());
+        }
+        let found = up
+            .controller
+            .namespace(self.namespace.nsid)
+            .and_then(|found| check_namespace(&self.namespace, &found).map(|()| found));
+        let answer = found.as_ref().map(|found| self.grown(found.bytes()));
+        for asking in asked {
+            let _ = asking.send(answer.map_err(Clone::clone));
+        }
+        found.map(|_| ())
     }
 
     fn open_lane(self: &Arc<Self>, up: &Up, queue: u16) -> Result<(), Fault> {
@@ -447,6 +509,7 @@ impl Shared {
     }
 
     fn tend(self: &Arc<Self>, up: &mut Up) -> Result<(), Fault> {
+        self.answer_asked(up)?;
         let now = Instant::now();
         if now >= up.keep_alive_at {
             up.controller.keep_alive()?;
@@ -559,11 +622,13 @@ impl Shared {
     }
 }
 
+/// Whether `got` is the namespace `want` names: the same NGUID and block size.
+/// Its size may have grown since; [`Shared::grown`] takes that.
 pub(crate) fn check_namespace(want: &Namespace, got: &NamespaceIdentity) -> Result<(), Fault> {
     if got.nguid != want.nguid {
         return Err(Fault::NoNamespace);
     }
-    match got.block_shift == want.shift && got.bytes() == want.size {
+    match got.block_shift == want.shift {
         true => Ok(()),
         false => Err(Fault::Mismatch {
             bytes: want.size,

@@ -116,6 +116,11 @@ message UpdateCredential {
   virtax.machine.Described described = 5;
 }
 
+message NodeHeld {
+  string node = 1;
+  optional string held = 2;
+}
+
 message RemoveCredential {
   string credential = 1;
 }

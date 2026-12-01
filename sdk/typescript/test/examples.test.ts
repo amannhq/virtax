@@ -121,15 +121,12 @@ test("host-service: read the configuration; the runtime on a worker is not in th
   expect(await code(whoIsCalling("10.232.0.2"))).toBe("not-a-host-service");
 });
 
-test("ids: literals and a checked string; a disk's id where a machine's is wanted finds no machine", async () => {
-  const machine = await aMachine();
-  const disk = await client.disk.create({ size: GiB(1) });
-  cluster.state.machines.set("mch_8f3k2", { ...cluster.state.machines.get(machine.id), id: "mch_8f3k2" });
-  cluster.state.disks.set("dsk_a91xz", { ...cluster.state.disks.get(disk.id), id: "dsk_a91xz" });
-  process.env["MACHINE"] = machine.id;
-  expect(await code(byId(client))).toBe("no-such-machine");
-  expect((await client.machine.get(machine.id)).phase).toBe("hibernated");
-  expect((await client.node.list({ kind: "worker" })).find((node) => node.name === "worker-1")?.membership).toBe("drained");
+test("ids: ids of what it made and a checked string; a disk's id where a machine's is wanted finds no machine", async () => {
+  expect(await byId(client, network)).toBe("no-such-machine");
+  const [machine] = await client.machine.list({ name: "kept by id" });
+  expect(machine?.phase).toBe("hibernated");
+  expect(await client.disk.list({ name: "kept by id" })).toHaveLength(1);
+  expect((await client.node.list({ kind: "worker" })).every((node) => node.membership === "serving")).toBe(true);
 });
 
 test("ingress: ranges, the four ways to a public port, cutting over, a custom domain, certificates", async () => {
@@ -162,16 +159,25 @@ test("inside: addresses, a command, a shell, a tunnel, files, logs, a variable a
   expect([exit, new TextDecoder().decode(output)]).toEqual([0, "Linux fake 6.18.0 x86_64 GNU/Linux\n"]);
 });
 
-test("operate: nodes, the leader, growing a machine, moving it, and a worker leaving", async () => {
-  const machine = await aMachine();
-  await quietly(() => operate(client, "worker-1"));
-  expect(await client.machine.get(machine.id)).toMatchObject({ cpus: 6, memory: GiB(10), on: "worker-2" });
-  const left = [];
+test("operate: on a machine of its own, grown, given a disk and moved, and its worker drained and serving again", async () => {
+  const other = await aMachine();
+  const operated = await quietly(() => operate(client, "worker-1", network));
+  expect(operated).toMatchObject({ name: "operated", cpus: 5, memory: GiB(9), on: "worker-2" });
+  expect(await client.machine.get(other.id)).toMatchObject({ cpus: other.cpus, memory: other.memory });
+  expect(await client.disk.list({ name: "scratch" })).toEqual([]);
+  expect((await client.node.get("worker-1")).membership).toBe("serving");
+  const what: string[] = [];
   for await (const event of client.events.watch({ after: 0 })) {
-    left.push(event.what);
-    if (event.what === "node-left") break;
+    what.push(event.what);
+    if (event.what === "node-membership" && what.includes("machine-moved")) break;
   }
-  expect(left).toContain("machine-moved");
+  expect(what).toContain("machine-moved");
+  expect(what).not.toContain("node-left");
+});
+
+test("operate: a worker leaves only when told to", async () => {
+  await quietly(() => operate(client, "worker-1", network, { leave: true }));
+  expect((await client.node.list({ kind: "worker" })).map((node) => node.name)).not.toContain("worker-1");
 });
 
 test("rollback: a new machine from an older point, described as the old one", async () => {

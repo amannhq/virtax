@@ -1,16 +1,17 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::mem::DropGuard;
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::Instant;
 
 use virtax_host_module::Pages;
 
-use super::cluster::{AnyLayer, MemoryLayerName, PoolName, Segment, Told};
+use super::cluster::{AnyLayer, Asking, MemoryLayerName, PoolName, Segment, Told};
 use super::engine::{Engine, InUse};
 use super::format::{
-    BLOCK, BLOCK_U64, MemoryIndex, PIECE, Saving, SavingPlace, SegmentKind, data_crc, tag,
+    BLOCK, BLOCK_U64, MemoryHeader, MemoryIndex, PIECE, Saving, SavingPlace, SegmentKind, data_crc,
+    tag,
 };
 use super::place::{PoolPlace, Stream, flush_all};
 use super::store::escaped;
@@ -26,6 +27,43 @@ struct Gathering {
     failed: bool,
 }
 const FLUSH_EVERY: u64 = 64 << 20;
+
+/// One save of a layer of memory, whose answer every order to save the same
+/// layer meanwhile gets.
+#[derive(Default)]
+pub struct OneSave {
+    answer: Mutex<Option<Result<(), String>>>,
+    answered: Condvar,
+}
+
+impl OneSave {
+    fn answer(&self, answer: Result<(), String>) {
+        let mut held = self.answer.lock().unwrap_or_else(PoisonError::into_inner);
+        held.get_or_insert(answer);
+        drop(held);
+        self.answered.notify_all();
+    }
+
+    fn wait(&self) -> Result<(), String> {
+        let mut held = self.answer.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(answer) = held.as_ref() {
+                return answer.clone();
+            }
+            held = self
+                .answered
+                .wait(held)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// What the pool holds of a layer of memory.
+enum InThePool {
+    Nothing,
+    Whole,
+    Begun(BTreeMap<u32, PoolPlace>),
+}
 const MAX_INDEX: u64 = 1 << 30;
 
 struct Runs {
@@ -197,15 +235,60 @@ impl Engine {
             })
     }
 
+    /// Saves `layer` into the pool once: a layer that is whole there already
+    /// is not written again, and orders to save a layer that is being saved
+    /// get that save's answer.
     pub fn save_memory(
         &self,
         layer: &MemoryLayerName,
         source: &dyn PageSource,
     ) -> Result<(), EngineError> {
+        let (one, first) = {
+            let mut saves = self.saves.lock().map_err(|_| EngineError::Stopped)?;
+            match saves.get(layer) {
+                Some(one) => (Arc::clone(one), false),
+                None => {
+                    let one = Arc::new(OneSave::default());
+                    saves.insert(layer.clone(), Arc::clone(&one));
+                    (one, true)
+                }
+            }
+        };
+        if !first {
+            tracing::info!(%layer, "a layer of memory is being saved already; this order gets that save's answer");
+            return one.wait().map_err(EngineError::Invalid);
+        }
+        let _answered = DropGuard::new((), |()| {
+            self.saves
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(layer);
+            one.answer(Err(format!("the save of {layer} stopped")));
+        });
+        let saved = self.save_memory_alone(layer, source);
+        one.answer(saved.as_ref().map(|_| ()).map_err(ToString::to_string));
+        saved
+    }
+
+    fn save_memory_alone(
+        &self,
+        layer: &MemoryLayerName,
+        source: &dyn PageSource,
+    ) -> Result<(), EngineError> {
         let _saving = self.working_on(layer, InUse::Saved)?;
+        let begun = match self.in_the_pool(layer)? {
+            InThePool::Whole => {
+                tracing::info!(%layer, "a layer of memory is whole in the pool already; it is not saved again");
+                self.shared
+                    .tell(Told::Whole(AnyLayer::Memory(layer.clone())));
+                return Ok(());
+            }
+            InThePool::Begun(places) => places,
+            InThePool::Nothing => BTreeMap::new(),
+        };
         let mut tries = 0;
         loop {
-            match self.save_memory_once(layer, source) {
+            match self.save_memory_once(layer, source, &begun) {
                 Err(EngineError::Pool(failure)) if tries < 3 => {
                     tracing::warn!(%layer, %failure, "saving a layer of memory failed; carrying on from what is safe");
                     tries += 1;
@@ -215,10 +298,74 @@ impl Engine {
         }
     }
 
+    fn in_the_pool(&self, layer: &MemoryLayerName) -> Result<InThePool, EngineError> {
+        let segments = match self.shared.cluster.layer(layer) {
+            Ok(segments) => segments,
+            Err(Asking::No(_)) => return Ok(InThePool::Nothing),
+            Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
+        };
+        let places = self
+            .shared
+            .pools
+            .find(&AnyLayer::Memory(layer.clone()), &segments)?
+            .memory;
+        if places.is_empty() {
+            return Ok(InThePool::Nothing);
+        }
+        Ok(match self.whole_index(layer, &places) {
+            Ok(_) => InThePool::Whole,
+            Err(EngineError::NotWhole(_)) => InThePool::Begun(places),
+            Err(error) => return Err(error),
+        })
+    }
+
+    /// The index of `layer` in the pool, once it and every segment its data
+    /// lies in are there.
+    fn whole_index(
+        &self,
+        layer: &MemoryLayerName,
+        places: &BTreeMap<u32, PoolPlace>,
+    ) -> Result<(MemoryHeader, MemoryIndex), EngineError> {
+        let any = AnyLayer::Memory(layer.clone());
+        let layout = Stream {
+            segment: self.shared.segment,
+        };
+        let not_whole = || EngineError::NotWhole(any.clone());
+        if !places.contains_key(&0) {
+            return Err(not_whole());
+        }
+        let mut head = vec![0; BLOCK];
+        layout.read(places, 0, &mut head)?;
+        let header = MemoryIndex::decode_header(&head).map_err(|_| not_whole())?;
+        if header.tag != tag(layer.as_str()) {
+            return Err(not_whole());
+        }
+        if header.index_bytes() + BLOCK_U64 > header.data_at || header.data_at > MAX_INDEX {
+            return Err(not_whole());
+        }
+        let mut body = vec![0; (header.data_at - BLOCK_U64) as usize];
+        layout
+            .read(places, BLOCK_U64, &mut body)
+            .map_err(|_| not_whole())?;
+        let index = MemoryIndex::decode(&header, &body).map_err(|_| not_whole())?;
+        let total = Runs::new(index.pages.clone()).total;
+        let last = layout
+            .spans(header.data_at, total)
+            .last()
+            .map(|span| span.0);
+        if let Some(last) = last
+            && (0..=last).any(|ordinal| !places.contains_key(&ordinal))
+        {
+            return Err(not_whole());
+        }
+        Ok((header, index))
+    }
+
     fn save_memory_once(
         &self,
         layer: &MemoryLayerName,
         source: &dyn PageSource,
+        begun: &BTreeMap<u32, PoolPlace>,
     ) -> Result<(), EngineError> {
         let started = Instant::now();
         let pages = source.pages();
@@ -230,7 +377,9 @@ impl Engine {
             segment: self.shared.segment,
         };
         let any = AnyLayer::Memory(layer.clone());
-        let (mut done, mut places) = self.saving(layer, sum).unwrap_or_default();
+        let (mut done, mut places) = self
+            .saving(layer, sum)
+            .unwrap_or_else(|| (0, begun.clone()));
         done = done.min(runs.total) / PIECE * PIECE;
         for ordinal in 0..layout.segments_for(data_at + runs.total) {
             if let std::collections::btree_map::Entry::Vacant(vacant) = places.entry(ordinal) {
@@ -377,35 +526,9 @@ impl Engine {
         let layout = Stream {
             segment: self.shared.segment,
         };
-        let not_whole = || EngineError::NotWhole(any.clone());
-        if !places.contains_key(&0) {
-            return Err(not_whole());
-        }
-        let mut head = vec![0; BLOCK];
-        layout.read(&places, 0, &mut head)?;
-        let header = MemoryIndex::decode_header(&head).map_err(|_| not_whole())?;
-        if header.tag != tag(layer.as_str()) {
-            return Err(not_whole());
-        }
-        if header.index_bytes() + BLOCK_U64 > header.data_at || header.data_at > MAX_INDEX {
-            return Err(not_whole());
-        }
-        let mut body = vec![0; (header.data_at - BLOCK_U64) as usize];
-        layout
-            .read(&places, BLOCK_U64, &mut body)
-            .map_err(|_| not_whole())?;
-        let index = MemoryIndex::decode(&header, &body).map_err(|_| not_whole())?;
+        let (header, index) = self.whole_index(layer, &places)?;
         let runs = Runs::new(index.pages);
         let pieces = runs.total.div_ceil(PIECE);
-        let last = layout
-            .spans(header.data_at, runs.total)
-            .last()
-            .map(|span| span.0);
-        if let Some(last) = last
-            && (0..=last).any(|ordinal| !places.contains_key(&ordinal))
-        {
-            return Err(not_whole());
-        }
         let crcs = &index.crcs;
         let runs = &runs;
         let places = &places;

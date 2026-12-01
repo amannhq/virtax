@@ -53,6 +53,7 @@ pub struct Engine {
     pushing: Mutex<Vec<Arc<Layer>>>,
     forgetting: RwLock<()>,
     pub(super) memory_work: Mutex<HashMap<MemoryLayerName, InUse>>,
+    pub(super) saves: Mutex<HashMap<MemoryLayerName, Arc<super::memory::OneSave>>>,
 }
 
 impl From<StoreError> for EngineError {
@@ -118,6 +119,7 @@ impl Engine {
             pushing: Mutex::new(Vec::new()),
             forgetting: RwLock::new(()),
             memory_work: Mutex::new(HashMap::new()),
+            saves: Mutex::new(HashMap::new()),
         });
         let shared = Arc::clone(&engine.shared);
         engine

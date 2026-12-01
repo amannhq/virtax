@@ -88,6 +88,11 @@ worker_joined_up() {
         disabled) echo "overcommit = \"disabled\"" ;;
         *) echo "overcommit = $overcommit" ;;
         esac
+        if [ -n "${put_away:-}" ]; then
+            local away_file away_size away_keep
+            read -r away_file away_size away_keep <<<"$put_away"
+            echo "put_away = { file = \"$away_file\", size = \"$away_size\"${away_keep:+, keep = \"$away_keep\"} }"
+        fi
     } >"$directory/node.toml"
     chmod 600 "$directory/node.toml"
     run_kept "virtax-worker-$node" "$directory/worker.log" "$directory/worker.pid" \

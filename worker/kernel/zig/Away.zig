@@ -283,6 +283,12 @@ pub fn held(argument: *abi.Held) c_int {
     argument.in_memory = kernel.away.held() * page_size;
     argument.put_away = usedPages() * page_size;
     argument.room = roomPages() * page_size;
+    argument.layers = 0;
+    var layer = Layer.all;
+    while (layer) |found| : (layer = found.next) argument.layers += 1;
+    argument.regions = 0;
+    var region = Region.all;
+    while (region) |found| : (region = found.next) argument.regions += 1;
     return 0;
 }
 

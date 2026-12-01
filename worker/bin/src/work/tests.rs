@@ -554,6 +554,7 @@ struct Here {
     keeping_nothing: bool,
     refused_keeps: usize,
     unanswered_keeps: usize,
+    saves: usize,
 }
 
 type Told = Result<wire::TalkAnswer, Status>;
@@ -731,6 +732,9 @@ impl StorageLink for FakeStorage {
                     order: Some(order),
                 })) = message.from_worker
                 {
+                    if matches!(order, wire::ordered::Order::Save(_)) {
+                        storage.here.lock().unwrap().saves += 1;
+                    }
                     if storage.slow(&order) {
                         let (storage, saying) = (storage.clone(), saying.clone());
                         tokio::spawn(async move {

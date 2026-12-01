@@ -635,3 +635,29 @@ async fn a_called_off_hibernation_reports_the_machine_running_so_its_point_goes_
     );
     bench.end().await;
 }
+
+#[tokio::test]
+async fn a_save_the_storage_server_is_slow_on_is_never_ordered_twice() {
+    let bench = Bench::new().await;
+    bench.create("m-slow-save", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-slow-save", Phase::Running)).await;
+    bench.here.lock().unwrap().saving_slowly = true;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-slow-save".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        bench.here.lock().unwrap().saves,
+        1,
+        "a save is given once: a second one would write the layer into the pool again"
+    );
+    bench.here.lock().unwrap().saving_slowly = false;
+    want(&bench.local, phase_of("m-slow-save", Phase::Hibernated)).await;
+    assert_eq!(bench.here.lock().unwrap().saves, 1);
+    bench.end().await;
+}

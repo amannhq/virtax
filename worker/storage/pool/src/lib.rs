@@ -68,7 +68,7 @@ impl fmt::Debug for PoolVolume {
         let shared = &self.handle.shared;
         f.debug_struct("PoolVolume")
             .field("nsid", &shared.namespace.nsid)
-            .field("size", &shared.namespace.size)
+            .field("size", &shared.size())
             .field("block", &(1u32 << shared.namespace.shift))
             .finish_non_exhaustive()
     }
@@ -233,7 +233,18 @@ impl PoolVolume {
     }
 
     pub fn size(&self) -> u64 {
-        self.shared().namespace.size
+        self.shared().size()
+    }
+
+    /// Asks the target for the volume's size again, as when it was made larger
+    /// while in use: the size only grows; a smaller answer is logged, never
+    /// taken.
+    ///
+    /// # Errors
+    /// `Unavailable` when no controller answers within the timeout, `Lost` when
+    /// the one asked could not tell.
+    pub fn refresh(&self) -> Result<u64, PoolError> {
+        self.shared().refresh()
     }
 
     pub fn block(&self) -> u32 {

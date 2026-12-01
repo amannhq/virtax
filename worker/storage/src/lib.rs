@@ -63,6 +63,32 @@ pub enum Error {
     Room(#[source] std::io::Error),
 }
 
+const SIZES: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Asks every pool volume for its size again every minute, so that a volume
+/// made larger is larger here without a restart.
+async fn sizes(
+    pools: std::collections::HashMap<engine::PoolName, Arc<dyn engine::PoolIo>>,
+    stop: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(SIZES) => {}
+        }
+        for (name, pool) in &pools {
+            let pool = Arc::clone(pool);
+            match tokio::task::spawn_blocking(move || pool.refresh()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(failure)) => {
+                    tracing::warn!(pool = %name, %failure, "cannot read the pool volume's size again")
+                }
+                Err(_) => return,
+            }
+        }
+    }
+}
+
 pub async fn serve(
     config: Config,
     module: Arc<dyn memory::Module>,
@@ -70,10 +96,12 @@ pub async fn serve(
     stop: CancellationToken,
 ) -> Result<(), Error> {
     let link = link::Link::new();
+    let pools = pools::open(&config.pools)?;
+    tokio::spawn(sizes(pools.clone(), stop.clone()));
     let engine = engine::Engine::new(engine::EngineConfig {
         node: engine::NodeName::from(config.node.as_str()),
         local: config.local.clone(),
-        pools: pools::open(&config.pools)?,
+        pools,
         chunk: config.chunk,
         segment: engine::SEGMENT,
         cluster: link.clone(),
