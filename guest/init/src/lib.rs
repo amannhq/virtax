@@ -12,6 +12,7 @@ mod machine;
 #[allow(dead_code)]
 mod mount;
 mod spawn;
+mod tunnel;
 mod users;
 
 use std::ffi::c_uint;
