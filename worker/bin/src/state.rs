@@ -421,11 +421,13 @@ pub enum Change {
         to: NodeName,
         from: PointId,
     },
-    /// A move or a hibernation of the machine is called off, and why.
+    /// A move or a hibernation of the machine is called off, and why; a
+    /// hibernation is named by its point.
     Stayed {
         machine: MachineId,
         why: String,
         doing: Doing,
+        point: Option<PointId>,
     },
     Waiting {
         machine: MachineId,
@@ -1091,12 +1093,16 @@ impl State {
             Change::Stayed {
                 machine,
                 doing: Doing::Hibernation,
+                point,
                 ..
             } => {
                 let found = self
                     .machines
                     .get_mut(machine)
                     .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?;
+                if point.is_none() || found.from != *point {
+                    return Ok(());
+                }
                 if found.wanted == Phase::Hibernated
                     && matches!(found.phase, Phase::Running | Phase::Paused)
                 {
@@ -1149,15 +1155,11 @@ impl State {
         machine.phase = to;
         let disks = machine.disks.clone();
         let mut forgotten = None;
-        let called_off = matches!(to, Phase::Running | Phase::Paused)
-            && was != Phase::Hibernated
-            && machine.wanted == Phase::Hibernated;
-        if called_off {
-            machine.wanted = to;
-        }
         let open = match to {
             Phase::Running | Phase::Paused => {
-                forgotten = machine.from.take().filter(|_| was == Phase::Hibernated);
+                if was == Phase::Hibernated {
+                    forgotten = machine.from.take();
+                }
                 machine.on = Some(on.clone());
                 Some(on.clone())
             }
@@ -1177,24 +1179,11 @@ impl State {
                 volume.open = open.clone();
             }
         }
-        let mut gone: Vec<PointId> = forgotten.into_iter().collect();
-        if called_off {
-            gone.extend(
-                self.points
-                    .iter()
-                    .filter(|(_, point)| {
-                        point.of == *id
-                            && point.kept == Kept::ForTheMachineAlone
-                            && point.taken.is_some()
-                    })
-                    .map(|(point, _)| point.clone()),
-            );
-        }
-        for point in gone {
-            if let Some(gone) = self.points.remove(&point) {
-                for disk in gone.taken.into_iter().flat_map(|taken| taken.disks) {
-                    self.volumes.remove(&disk.volume);
-                }
+        if let Some(point) = forgotten
+            && let Some(gone) = self.points.remove(&point)
+        {
+            for disk in gone.taken.into_iter().flat_map(|taken| taken.disks) {
+                self.volumes.remove(&disk.volume);
             }
         }
         Ok(())

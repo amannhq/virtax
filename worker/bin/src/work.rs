@@ -230,7 +230,7 @@ struct Shared<C, P> {
     expecting: Mutex<BTreeMap<MachineId, Expected>>,
     using: Mutex<BTreeMap<MemoryLayerName, usize>>,
     routed: Mutex<Option<virtax_network::Routes>>,
-    called_off: Mutex<BTreeSet<MachineId>>,
+    called_off: Mutex<BTreeMap<MachineId, PointId>>,
     bringing: Mutex<BTreeMap<MemoryLayerName, Instant>>,
     silences: Silences,
     sent: Mutex<BTreeMap<PointId, Saved>>,
@@ -1753,7 +1753,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         wanted: &Machine,
     ) -> anyhow::Result<()> {
         let local = self.running.as_ref().map(|running| running.phase);
-        if wanted.wanted != Phase::Hibernated {
+        if wanted.wanted != Phase::Hibernated || !self.called_off(state, id) {
             lock(&self.called_off).remove(id);
         }
         use tracing::Instrument;
@@ -1878,7 +1878,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 res?;
             }
             (Some(phase @ (Phase::Running | Phase::Paused)), Phase::Hibernated)
-                if lock(&self.called_off).contains(id) =>
+                if lock(&self.called_off).contains_key(id) =>
             {
                 if phase == Phase::Running {
                     self.alter(state, id, wanted).await;
@@ -2706,7 +2706,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .is_none_or(|running| running.phase != Phase::Paused)
                 {
                     let error = anyhow!("it has run on since its state was taken");
-                    return self.call_off(state, id, &error).await;
+                    return self.call_off(state, id, &point, &error).await;
                 }
                 let sent = lock(&self.sent).get(&point).cloned();
                 match sent {
@@ -2716,7 +2716,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         match unless_stopped(&stopping, self.state_again()).await {
                             Ok(again) => taken.state = again,
                             Err(error) if stopping.is_cancelled() => return Err(error),
-                            Err(error) => return self.call_off(state, id, &error).await,
+                            Err(error) => return self.call_off(state, id, &point, &error).await,
                         }
                     }
                 }
@@ -2767,7 +2767,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             if self.stopping.is_cancelled() {
                 return Err(error);
             }
-            return self.call_off(state, id, &error).await;
+            return self.call_off(state, id, &point, &error).await;
         }
         self.give_up_machine(id, Leaving::Leaves).await?;
         lock(&self.sent).remove(&point);
@@ -2829,16 +2829,29 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 
+    /// Whether the hibernation of `id` that this worker called off is still
+    /// the one the cluster has: its point is still there. Once the cluster
+    /// has dropped it, a wish to hibernate the machine is a new one, though
+    /// the wish never read otherwise in between.
+    fn called_off(&self, state: &State, id: &MachineId) -> bool {
+        lock(&self.called_off)
+            .get(id)
+            .is_some_and(|point| state.points.contains_key(point))
+    }
+
     /// Calls off the hibernation of `id`, whose state could not be taken
     /// again: the machine goes on as the cluster last knew it, running or
-    /// paused, says why it is not hibernated, and reports that phase again,
-    /// by which the cluster drops the hibernation's point. The wish that stands is
-    /// not tried again on this worker; once the machine is wanted otherwise,
-    /// a later wish to hibernate it is.
+    /// paused, and the cluster is told, once, that the hibernation is called
+    /// off and why; by that the wish goes back to that phase and the
+    /// hibernation's point is dropped. Nothing else is reported of it: the
+    /// machine's phase in the cluster never changed while it was held, and a
+    /// second report that calls it off could land after a new wish to
+    /// hibernate and undo it.
     async fn call_off(
         &mut self,
         state: &State,
         id: &MachineId,
+        point: &PointId,
         why: &anyhow::Error,
     ) -> anyhow::Result<()> {
         let before = state
@@ -2858,11 +2871,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             machine: id.clone(),
             why: said.clone(),
             doing: crate::state::Doing::Hibernation,
+            point: Some(point.clone()),
         });
-        if matches!(before, Phase::Running | Phase::Paused) {
-            self.report(id, before);
-        }
-        lock(&self.called_off).insert(id.clone());
+        lock(&self.called_off).insert(id.clone(), point.clone());
         crate::metered::called_off(crate::metered::CalledOff::Hibernate);
         tracing::warn!(%id, "the hibernation is called off: {why:#}");
         bail!("its hibernation was called off: {said}")
@@ -3253,6 +3264,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             machine: id.clone(),
             why: why.to_owned(),
             doing: crate::state::Doing::Move,
+            point: None,
         });
         crate::metered::called_off(crate::metered::CalledOff::Move);
     }
