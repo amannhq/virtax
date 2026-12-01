@@ -130,6 +130,7 @@ struct Held {
     did: Vec<Did>,
     ran: bool,
     held_taps: Vec<String>,
+    boots: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,7 +177,7 @@ impl FakeVmm {
         Ok(Response::new(vmm::Busy {
             holding: Some(machine),
             phase,
-            boots: 0,
+            boots: held.boots,
         }))
     }
 
@@ -3683,4 +3684,67 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
             .contains(&NodeName::from("worker-0"))
     );
     stop.cancel();
+}
+
+#[tokio::test]
+async fn a_machine_that_restarted_itself_is_begun_again() {
+    let bench = Bench::new().await;
+    bench.create("m", "10.64.0.3").await;
+    bench
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.begin = Some(begin_of("m", &[]));
+            }
+        })
+        .unwrap();
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    let vmm_of_m = || {
+        bench
+            .processes
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, vmm)| vmm.0.clone())
+            .find(|held| {
+                held.lock()
+                    .unwrap()
+                    .holding
+                    .as_ref()
+                    .is_some_and(|(machine, _)| machine.id == "m")
+            })
+            .expect("m has a vmm")
+    };
+    let began = |held: &Arc<Mutex<Held>>| {
+        held.lock()
+            .unwrap()
+            .did
+            .iter()
+            .filter(|did| matches!(did, Did::Began { .. }))
+            .count()
+    };
+    let held = vmm_of_m();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while began(&held) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("init is told to begin");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        began(&held),
+        1,
+        "nothing is begun again while the machine has not restarted"
+    );
+    held.lock().unwrap().boots += 1;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while began(&held) < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a machine that booted again is begun again");
+    bench.end().await;
 }
