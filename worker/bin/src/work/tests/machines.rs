@@ -480,3 +480,54 @@ async fn a_vmm_that_said_its_machine_stopped_is_given_a_short_while_to_exit() {
     );
     bench.end().await;
 }
+
+#[tokio::test]
+async fn a_keep_the_storage_server_does_not_answer_is_ordered_again_after_a_silence() {
+    let bench = Bench::new().await;
+    bench.create("m-silent", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-silent", Phase::Running)).await;
+    bench.here.lock().unwrap().unanswered_keeps = 1;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-silent".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    want(&bench.local, phase_of("m-silent", Phase::Hibernated)).await;
+    let point = hibernation_of(&bench.local, "m-silent");
+    assert_eq!(
+        bench.kept.lock().unwrap().get(&point.0),
+        Some(&vec![7, 7, 7])
+    );
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn work_on_orders_the_storage_server_never_answers_fails_with_the_reason_after_a_few_silences()
+ {
+    let bench = Bench::new().await;
+    bench.create("m-mute", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-mute", Phase::Running)).await;
+    bench.here.lock().unwrap().unanswered_keeps = usize::MAX;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-mute".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    let why = reason_once(&MachineId::from("m-mute"), |why| {
+        why.contains("said nothing")
+    })
+    .await;
+    assert!(
+        why.starts_with("the machine stays held here, paused, until its hibernation is safe in the pool: the storage server said nothing for ")
+            && why.ends_with(" seconds, 3 times, while it was waited for (the machine's memory and state to be in the pool)"),
+        "{why}"
+    );
+    assert_eq!(bench.regions(), 1, "nothing of the machine is given up");
+    bench.end().await;
+}

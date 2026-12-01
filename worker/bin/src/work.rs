@@ -56,6 +56,19 @@ const AGAIN_AFTER: [Duration; 3] = [
     Duration::from_millis(400),
 ];
 const TRIES: u32 = 4;
+/// How long the storage server may say nothing at all while work waits on
+/// its orders, before they are taken as lost and ordered again; a save of
+/// memory says nothing until its layer is whole, so it is given longer.
+/// After [`SILENCES`] of them in a row the work fails.
+#[cfg(not(test))]
+const SILENCE: Duration = Duration::from_secs(60);
+#[cfg(not(test))]
+const SILENCE_SAVING: Duration = Duration::from_secs(300);
+#[cfg(test)]
+const SILENCE: Duration = Duration::from_millis(300);
+#[cfg(test)]
+const SILENCE_SAVING: Duration = Duration::from_millis(300);
+const SILENCES: u32 = 3;
 const ROUNDS: usize = 3;
 const SMALL: u64 = 64 << 20;
 
@@ -1137,26 +1150,61 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     ) -> anyhow::Result<()> {
         let mut changes = self.parts.cluster.changes();
         let mut failed = self.parts.link.heard.changes();
+        let heard = &self.parts.link.heard;
         let waiting = async {
+            let mut silences = 0;
+            let mut ordered_again = Instant::now();
             loop {
                 changes.mark_unchanged();
                 failed.mark_unchanged();
                 let state = self.parts.cluster.state();
-                if self.parts.link.heard.read(|heard| done(&state, heard)) {
+                if heard.read(|heard| done(&state, heard)) {
                     return Ok(());
                 }
-                if let Some((_, why)) = self.parts.link.heard.failure(&of) {
+                if let Some((_, why)) = heard.failure(&of) {
                     bail!("the storage server refused what was waited for ({what}): {why}");
+                }
+                let unanswered = heard.unanswered(&of);
+                let silence = match unanswered
+                    .iter()
+                    .any(|order| matches!(order, Order::Save(_)))
+                {
+                    true => SILENCE_SAVING,
+                    false => SILENCE,
+                };
+                let quiet = heard.silent_for().min(ordered_again.elapsed());
+                if !unanswered.is_empty() && quiet >= silence {
+                    silences += 1;
+                    if silences >= SILENCES {
+                        bail!(
+                            "the storage server said nothing for {} seconds, {SILENCES} times, while it was waited for ({what})",
+                            silence.as_secs()
+                        );
+                    }
+                    tracing::warn!(
+                        what,
+                        orders = unanswered.len(),
+                        "the storage server said nothing for {silence:?}; what it did not answer is ordered again"
+                    );
+                    for order in unanswered {
+                        self.parts.link.order(order);
+                    }
+                    ordered_again = Instant::now();
+                    continue;
+                }
+                if heard.silent_for() < silence {
+                    silences = 0;
                 }
                 tokio::select! {
                     _ = changes.changed() => {}
                     _ = failed.changed() => {}
+                    () = tokio::time::sleep(silence.saturating_sub(quiet)) => {}
                 }
             }
         };
         tokio::time::timeout(patience, waiting)
             .await
-            .map_err(|_| anyhow!("waited {patience:?} for {what}"))?
+            .map_err(|_| anyhow!("waited {} seconds for {what}", patience.as_secs()))?
     }
 
     async fn warm(&self, disks: &[Disk]) -> anyhow::Result<()> {

@@ -552,6 +552,7 @@ struct Here {
     keeping_fails: bool,
     keeping_nothing: bool,
     refused_keeps: usize,
+    unanswered_keeps: usize,
 }
 
 type Told = Result<wire::TalkAnswer, Status>;
@@ -607,6 +608,10 @@ impl FakeStorage {
                 vec![told(wire::told::Told::Dropped(wire::TellDropped {
                     volume: drop.volume,
                 }))]
+            }
+            O::Keep(_) if self.here.lock().unwrap().unanswered_keeps > 0 => {
+                self.here.lock().unwrap().unanswered_keeps -= 1;
+                Vec::new()
             }
             O::Keep(keep) if self.here.lock().unwrap().keeping_fails => {
                 vec![told(wire::told::Told::Failed(wire::TellFailed {
