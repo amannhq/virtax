@@ -45,6 +45,7 @@ impl Kind {
 pub(crate) enum Failure {
     At(Kind, Vec<u8>),
     BadPath,
+    NoSuchUser(String),
     SizeMismatch { said: u64, arrived: u64 },
 }
 
@@ -57,6 +58,14 @@ impl From<Failure> for Status {
                     "this is not a path: it is empty or has a zero byte in it",
                     "virtax.files.BadPath",
                     &proto::BadPath {},
+                );
+            }
+            Failure::NoSuchUser(user) => {
+                return failure(
+                    Code::InvalidArgument,
+                    "the machine has no such user",
+                    "virtax.files.NoSuchUser",
+                    &proto::NoSuchUser { user },
                 );
             }
             Failure::SizeMismatch { said, arrived } => {

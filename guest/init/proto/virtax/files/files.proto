@@ -55,6 +55,7 @@ message ReadRequest {
   bytes path = 1;
   optional uint64 offset = 2;
   optional uint64 length = 3;
+  optional string user = 4;
 }
 
 message WriteRequest {
@@ -62,24 +63,29 @@ message WriteRequest {
   optional uint32 mode = 2;
   optional uint64 size = 3;
   Chunk bytes = 4;
+  optional string user = 5;
 }
 
 message StatRequest {
   bytes path = 1;
+  optional string user = 2;
 }
 
 message ListRequest {
   bytes path = 1;
+  optional string user = 2;
 }
 
 message MkdirRequest {
   bytes path = 1;
   optional uint32 mode = 2;
+  optional string user = 3;
 }
 
 message RemoveRequest {
   bytes path = 1;
   optional bool recursive = 2;
+  optional string user = 3;
 }
 
 message RemoveAnswer {
@@ -90,10 +96,12 @@ message RenameRequest {
   bytes from = 1;
   bytes to = 2;
   optional bool overwrite = 3;
+  optional string user = 4;
 }
 
 message RealpathRequest {
   bytes path = 1;
+  optional string user = 2;
 }
 
 message RealpathAnswer {
@@ -149,6 +157,10 @@ message TooLong {
 }
 
 message BadPath {}
+
+message NoSuchUser {
+  string user = 1;
+}
 
 message SizeMismatch {
   uint64 said = 1;

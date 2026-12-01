@@ -1,5 +1,6 @@
 mod failure;
 mod ops;
+mod passwd;
 mod served;
 mod user;
 mod walk;
@@ -53,9 +54,10 @@ pub fn not_begun() -> Status {
 
 async fn once<T: Send + 'static>(
     place: Place,
+    user: Option<String>,
     work: impl FnOnce(&Place) -> Result<T, Failure> + Send + 'static,
 ) -> Result<Response<T>, Status> {
-    answer(as_user(place, move |place| {
+    answer(as_user(place, user, move |place| {
         work(place).map_err(Status::from)
     }))
     .await
@@ -64,10 +66,11 @@ async fn once<T: Send + 'static>(
 
 async fn streamed<T: Send + 'static>(
     place: Place,
+    user: Option<String>,
     work: impl FnOnce(&Place, &Items<T>) -> Result<(), Failure> + Send + 'static,
 ) -> Result<Response<BoxStream<T>>, Status> {
     let (items, mut taken) = mpsc::channel(8);
-    let answered = as_user(place, move |place| {
+    let answered = as_user(place, user, move |place| {
         if let Err(refused) = work(place, &items)
             && items.blocking_send(Err(refused.into())).is_err()
         {
@@ -100,10 +103,11 @@ impl virtax_init_proto::files::files_server::Files for Files {
             path,
             offset,
             length,
+            user,
         } = request.into_inner();
         let given = Given::parse(path)?;
         let offset = offset.unwrap_or(0);
-        streamed(self.place()?, move |place, items| {
+        streamed(self.place()?, user, move |place, items| {
             ops::read(place, &given, offset, length, items)
         })
         .await
@@ -119,11 +123,12 @@ impl virtax_init_proto::files::files_server::Files for Files {
             mode,
             size,
             bytes,
+            user,
         } = incoming.message().await?.ok_or(Failure::BadPath)?;
         let given = Given::parse(path)?;
         let place = self.place()?;
         let (arrivals, arrived) = mpsc::channel(8);
-        let answered = as_user(place, move |place| {
+        let answered = as_user(place, user, move |place| {
             ops::write(place, &given, mode, size, arrived)
         });
         let mut next = bytes.map(|chunk| {
@@ -158,35 +163,44 @@ impl virtax_init_proto::files::files_server::Files for Files {
     }
 
     async fn stat(&self, request: Request<StatRequest>) -> Result<Response<Entry>, Status> {
-        let given = Given::parse(request.into_inner().path)?;
-        once(self.place()?, move |place| ops::stat(place, &given)).await
+        let StatRequest { path, user } = request.into_inner();
+        let given = Given::parse(path)?;
+        once(self.place()?, user, move |place| ops::stat(place, &given)).await
     }
 
     async fn list(
         &self,
         request: Request<ListRequest>,
     ) -> Result<Response<BoxStream<Entry>>, Status> {
-        let given = Given::parse(request.into_inner().path)?;
-        streamed(self.place()?, move |place, items| {
+        let ListRequest { path, user } = request.into_inner();
+        let given = Given::parse(path)?;
+        streamed(self.place()?, user, move |place, items| {
             ops::list(place, &given, items)
         })
         .await
     }
 
     async fn mkdir(&self, request: Request<MkdirRequest>) -> Result<Response<Entry>, Status> {
-        let MkdirRequest { path, mode } = request.into_inner();
+        let MkdirRequest { path, mode, user } = request.into_inner();
         let given = Given::parse(path)?;
-        once(self.place()?, move |place| ops::mkdir(place, &given, mode)).await
+        once(self.place()?, user, move |place| {
+            ops::mkdir(place, &given, mode)
+        })
+        .await
     }
 
     async fn remove(
         &self,
         request: Request<RemoveRequest>,
     ) -> Result<Response<RemoveAnswer>, Status> {
-        let RemoveRequest { path, recursive } = request.into_inner();
+        let RemoveRequest {
+            path,
+            recursive,
+            user,
+        } = request.into_inner();
         let given = Given::parse(path)?;
         let recursive = recursive.unwrap_or(false);
-        once(self.place()?, move |place| {
+        once(self.place()?, user, move |place| {
             ops::remove(place, &given, recursive).map(|removed| RemoveAnswer { removed })
         })
         .await
@@ -197,11 +211,12 @@ impl virtax_init_proto::files::files_server::Files for Files {
             from,
             to,
             overwrite,
+            user,
         } = request.into_inner();
         let from = Given::parse(from)?;
         let to = Given::parse(to)?;
         let overwrite = overwrite.unwrap_or(true);
-        once(self.place()?, move |place| {
+        once(self.place()?, user, move |place| {
             ops::rename(place, &from, &to, overwrite)
         })
         .await
@@ -211,8 +226,9 @@ impl virtax_init_proto::files::files_server::Files for Files {
         &self,
         request: Request<RealpathRequest>,
     ) -> Result<Response<RealpathAnswer>, Status> {
-        let given = Given::parse(request.into_inner().path)?;
-        once(self.place()?, move |place| {
+        let RealpathRequest { path, user } = request.into_inner();
+        let given = Given::parse(path)?;
+        once(self.place()?, user, move |place| {
             ops::realpath(place, &given).map(|path| RealpathAnswer { path })
         })
         .await
