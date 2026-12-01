@@ -1,4 +1,4 @@
-import type { MachineId, Phase } from "./machine";
+import type { Bytes, MachineId, Phase } from "./machine";
 import type { Described, Inside, Made, Shape } from "./model";
 
 export type NodeName = string;
@@ -18,8 +18,15 @@ export type Draining = { membership: "draining" };
 export type Drained = { membership: "drained" };
 export type Placement = { placement: "included" | "excluded" };
 export type Health = { health: "alive" | "dead" };
+export type Size = {
+  cpus?: number;
+  memoryTotal?: Bytes;
+  memoryInUse?: Bytes;
+  memoryGiven?: Bytes;
+  overcommit?: number | "disabled";
+};
 export type Member<At extends Serving | Draining | Drained = Serving | Draining | Drained> =
-  | (Worker & At & Placement & Health)
+  | (Worker & At & Placement & Health & Size)
   | (Ingress & Extract<At, Serving> & Health);
 
 export type Position = number;
