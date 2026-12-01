@@ -352,11 +352,15 @@ fn issuer_seen(issuer: &cluster::IssuerSeen) -> IssuerSeen {
             kind: IssuerKind::Acme {
                 directory: acme.directory.clone(),
                 email: acme.email.clone(),
-                challenge: match acme.challenge() {
-                    cluster::Challenge::Http01 => "http-01",
-                    cluster::Challenge::Dns01 => "dns-01",
-                }
-                .to_owned(),
+                challenges: acme
+                    .challenges()
+                    .chain(acme.challenges.is_empty().then(|| acme.challenge()))
+                    .map(|challenge| match challenge {
+                        cluster::Challenge::Http01 => "http-01",
+                        cluster::Challenge::Dns01 => "dns-01",
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
             },
         },
         None => IssuerSeen {
@@ -407,7 +411,7 @@ pub enum IssuerKind {
     Acme {
         directory: String,
         email: Option<String>,
-        challenge: String,
+        challenges: String,
     },
 }
 
@@ -432,11 +436,11 @@ pub fn issuer_item(issuer: &IssuerSeen, default: bool) -> View {
         IssuerKind::Acme {
             directory,
             email,
-            challenge,
+            challenges,
         } => (
             Some(directory.clone()),
             email.clone(),
-            Some(challenge.clone()),
+            Some(challenges.clone()),
             None,
         ),
         IssuerKind::Ca { days } => (None, None, None, Some(days.unwrap_or(DAYS).to_string())),
@@ -447,7 +451,7 @@ pub fn issuer_item(issuer: &IssuerSeen, default: bool) -> View {
             ("Kind", issuer.kind.word().into()),
             ("Directory", directory.into()),
             ("Email", email.into()),
-            ("Challenge", challenge.into()),
+            ("Challenges", challenge.into()),
             ("Days", days.into()),
             ("Default", shown::yes(default).into()),
         ],

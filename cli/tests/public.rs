@@ -244,6 +244,7 @@ impl issuer::issuer_server::Issuer for Fake {
                         email: None,
                         account: None,
                         challenge: cluster::Challenge::Http01.into(),
+                        ..Default::default()
                     })),
                 },
                 cluster::IssuerSeen {
