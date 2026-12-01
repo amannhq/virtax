@@ -941,6 +941,9 @@ impl State {
         let called_off = matches!(to, Phase::Running | Phase::Paused)
             && was != Phase::Hibernated
             && machine.wanted == Phase::Hibernated;
+        if called_off {
+            machine.wanted = to;
+        }
         let open = match to {
             Phase::Running | Phase::Paused => {
                 forgotten = machine.from.take().filter(|_| was == Phase::Hibernated);
