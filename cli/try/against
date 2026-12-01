@@ -1,0 +1,85 @@
+#!/bin/sh
+set -u
+cd "$(dirname "$0")/../.."
+
+if [ -z "${VIRTAX_API:-}" ]; then
+    echo "set VIRTAX_API to the control API's name, and VIRTAX_API_KEY or vx login to prove the caller" >&2
+    exit 2
+fi
+
+cargo build -q -p virtax-cli || exit 1
+vx=${CARGO_TARGET_DIR:-target}/debug/vx
+failed=0
+
+run() {
+    echo "\$ vx $*"
+    "$vx" "$@"
+    code=$?
+    if [ "$code" -ne 0 ]; then
+        echo "(exit $code)"
+        failed=$((failed + 1))
+    fi
+    echo
+    return "$code"
+}
+
+phase() {
+    for _ in $(seq 1 120); do
+        "$vx" --json machine get "$1" 2>/dev/null | grep -q "\"phase\": \"PHASE_$2\"" && return 0
+        sleep 1
+    done
+    echo "(the machine $1 did not become $2)"
+    failed=$((failed + 1))
+    return 1
+}
+
+field() {
+    "$vx" --json "$@" 2>/dev/null | sed -n 's/^  "id": "\(.*\)",\{0,1\}$/\1/p' | head -n 1
+}
+
+run node list
+timeout 3 "$vx" cluster leader
+echo
+
+run network list
+network=$(field network create --name try-network --label try=yes)
+[ -n "$network" ] || failed=$((failed + 1))
+run network get "$network"
+run network update "$network" --name try-network-renamed --tag try
+run network list --tag try
+
+run disk list
+disk=$(field disk create 1G --name try-disk)
+[ -n "$disk" ] || failed=$((failed + 1))
+run disk wait "$disk"
+run disk get "$disk"
+run disk grow "$disk" 2G
+
+image=$(field disk from-image "${TRY_IMAGE:-docker.io/library/busybox:1.37}" --name try-image)
+[ -n "$image" ] || failed=$((failed + 1))
+run disk wait "$image"
+
+run machine list
+machine=$(field machine create "$image" --name try-machine --net "eth0=$network" --block "data=$disk:/data" -- sh -c 'echo hello from virtax; sleep 600')
+[ -n "$machine" ] || failed=$((failed + 1))
+phase "$machine" RUNNING
+run machine get "$machine"
+run machine list --network "$network"
+run machine pause "$machine"
+run machine resume "$machine"
+
+point=$(field machine capture "$machine" --name try-point)
+[ -n "$point" ] || failed=$((failed + 1))
+run point wait "$point"
+run point list --machine "$machine"
+
+run machine stop "$machine" --grace 5s
+phase "$machine" STOPPED
+run point remove "$point"
+run machine remove "$machine"
+run disk remove "$image"
+run disk remove "$disk"
+run network remove "$network"
+
+echo "$failed commands failed"
+[ "$failed" -eq 0 ]
