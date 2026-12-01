@@ -380,7 +380,11 @@ impl Vm {
         let host = arch::Host::new(&kvm)?;
         let vm = Arc::new(kvm.create_vm().context("cannot create a virtual machine")?);
         arch::create(&vm)?;
-        let memory::Made { guest, growth } = memory::make(backing, size, room.memory)?;
+        let memory::Made {
+            guest,
+            growth,
+            giver,
+        } = memory::make(backing, size, room.memory)?;
         room.memory = growth.as_ref().map_or(0, |growth| growth.size);
         memory::register(&vm, &guest)?;
         match beginning {
@@ -498,7 +502,7 @@ impl Vm {
                     kind: saved::Kind::Balloon,
                     name: "balloon".to_owned(),
                 },
-                Box::new(virtio::balloon::Balloon::new(given.clone())),
+                Box::new(virtio::balloon::Balloon::new(given.clone(), giver.clone())),
             )?;
         }
 
