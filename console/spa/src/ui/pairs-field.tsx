@@ -3,6 +3,8 @@ import { Button } from "@/ui/button";
 import { Under } from "@/ui/list-field";
 import { Inline, TextField, labelled } from "@/ui/text-field";
 
+export type Lay = "line" | "stacked";
+
 export function PairsField<Value>({
   label,
   holds,
@@ -14,6 +16,8 @@ export function PairsField<Value>({
   hint,
   problem,
   optional,
+  lay = "line",
+  beside,
 }: {
   label: string;
   holds: [string, Value][];
@@ -25,42 +29,67 @@ export function PairsField<Value>({
   hint?: string;
   problem?: string;
   optional?: boolean;
+  lay?: Lay;
+  beside?: (now: Value, set: (next: Value) => void) => ReactNode;
 }) {
+  const key = (name: string, at: number) => (
+    <TextField
+      label={named}
+      holds={name}
+      mono
+      set={(typed) => set(holds.map((pair, here) => (here === at ? [typed, pair[1]] : pair)))}
+      onPaste={(event) => {
+        const pasted = event.clipboardData.getData("text");
+        const lines = pasted.split(/\r?\n/).filter((line) => line.includes("="));
+        if (lines.length === 0) return;
+        event.preventDefault();
+        const pairs = lines.map((line): [string, Value] => {
+          const cut = line.indexOf("=");
+          return [line.slice(0, cut).trim(), typeof blank === "string" ? (line.slice(cut + 1) as Value) : blank];
+        });
+        const into = name === "" ? pairs : [holds[at] as [string, Value], ...pairs];
+        set([...holds.slice(0, at), ...into, ...holds.slice(at + 1)]);
+      }}
+    />
+  );
+  const change = (at: number) => (next: Value) => set(holds.map((pair, here) => (here === at ? [pair[0], next] : pair)));
+  const remove = (at: number) => (
+    <Button emphasis="quiet" size="small" does={() => set(holds.filter((_, here) => here !== at))}>
+      Remove
+    </Button>
+  );
+
   return (
     <div className="flex min-w-0 flex-col gap-xs">
       <span className="text-small text-muted">{labelled(label, optional)}</span>
-      <Inline.Provider value={true}>
-        <div className="flex flex-col gap-xs">
-          {holds.map(([name, now], at) => (
+      {lay === "line" ? (
+        <Inline.Provider value={true}>
+          <div className="flex flex-col gap-xs">
+            {holds.map(([name, now], at) => (
               <div key={at} className="flex min-w-0 items-center gap-xs">
-                <div className="w-1/3 min-w-0 shrink-0">
-                  <TextField
-                    label={named}
-                    holds={name}
-                    mono
-                    set={(typed) => set(holds.map((pair, here) => (here === at ? [typed, pair[1]] : pair)))}
-                    onPaste={(event) => {
-                      const pasted = event.clipboardData.getData("text");
-                      const lines = pasted.split(/\r?\n/).filter((line) => line.includes("="));
-                      if (lines.length === 0) return;
-                      event.preventDefault();
-                      const pairs = lines.map((line): [string, Value] => {
-                        const cut = line.indexOf("=");
-                        return [line.slice(0, cut).trim(), typeof blank === "string" ? (line.slice(cut + 1) as Value) : blank];
-                      });
-                      const into = name === "" ? pairs : [holds[at] as [string, Value], ...pairs];
-                      set([...holds.slice(0, at), ...into, ...holds.slice(at + 1)]);
-                    }}
-                  />
-                </div>
-                <div className="min-w-0 flex-1">{value(now, (next) => set(holds.map((pair, here) => (here === at ? [pair[0], next] : pair))))}</div>
-                <Button emphasis="quiet" size="small" does={() => set(holds.filter((_, here) => here !== at))}>
-                  Remove
-                </Button>
+                <div className="w-1/3 min-w-0 shrink-0">{key(name, at)}</div>
+                <div className="min-w-0 flex-1">{value(now, change(at))}</div>
+                {remove(at)}
               </div>
-          ))}
-        </div>
-      </Inline.Provider>
+            ))}
+          </div>
+        </Inline.Provider>
+      ) : (
+        holds.length > 0 && (
+          <div className="flex flex-col gap-m">
+            {holds.map(([name, now], at) => (
+              <div key={at} className="flex min-w-0 flex-col gap-s">
+                <div className="flex min-w-0 flex-wrap items-end gap-x-s gap-y-s">
+                  <div className="w-1/2 min-w-[160px] grow-0">{key(name, at)}</div>
+                  {beside && <div className="shrink-0">{beside(now, change(at))}</div>}
+                  <div className="ml-auto flex h-control shrink-0 items-center">{remove(at)}</div>
+                </div>
+                <div className="min-w-0">{value(now, change(at))}</div>
+              </div>
+            ))}
+          </div>
+        )
+      )}
       <div className="-ml-m">
         <Button emphasis="quiet" size="small" does={() => set([...holds, ["", blank]])}>
           {add}
