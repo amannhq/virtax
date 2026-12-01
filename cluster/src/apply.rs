@@ -1114,6 +1114,9 @@ fn hold_addresses(state: &mut proto::State, hold: proto::HoldAddresses) -> Appli
     noted()
 }
 
+#[cfg(test)]
+mod ranges_tests;
+
 fn never_ready(disk: &model::Disk) -> Result<(), Refusal> {
     match &disk.failed {
         Some(why) => Err(model::NeverReady {

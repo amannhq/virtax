@@ -547,6 +547,9 @@ impl RangeConfig {
 }
 
 #[cfg(test)]
+mod only_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
