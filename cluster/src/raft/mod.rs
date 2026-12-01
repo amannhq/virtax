@@ -60,6 +60,8 @@ pub enum Unstarted {
     Raft(#[source] anyhow::Error),
 }
 
+pub const ELECTION_TIMEOUT_MAX: u64 = 2000;
+
 pub async fn start(
     name: &NodeName,
     keep: &Path,
@@ -73,7 +75,7 @@ pub async fn start(
         cluster_name: "virtax".to_owned(),
         heartbeat_interval: 250,
         election_timeout_min: 1000,
-        election_timeout_max: 2000,
+        election_timeout_max: ELECTION_TIMEOUT_MAX,
         allow_log_reversion: Some(true),
         ..Default::default()
     }

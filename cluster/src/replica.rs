@@ -9,13 +9,16 @@ use crate::proto::{
     LearnAnswer, LearnRequest, RestoreAnswer, RestoreRequest, VoteAnswer, VoteRequest as Asked,
     replica_server,
 };
+use std::sync::Arc;
+
+use crate::heard::Heard;
 use crate::raft::{Raft, Types};
 
-pub struct Replica(Option<Raft>);
+pub struct Replica(Option<Raft>, Arc<Heard>);
 
 impl Replica {
-    pub(crate) fn new(raft: Option<Raft>) -> Self {
-        Self(raft)
+    pub(crate) fn new(raft: Option<Raft>, heard: Arc<Heard>) -> Self {
+        Self(raft, heard)
     }
 
     fn raft(&self) -> Result<&Raft, Status> {
@@ -43,6 +46,9 @@ impl replica_server::Replica for Replica {
             .append_entries(rpc)
             .await
             .map(crate::raft::Appended::from);
+        if matches!(result, Ok(crate::raft::Appended::Done(_))) {
+            self.1.now();
+        }
         let at = raft
             .metrics()
             .borrow_watched()
