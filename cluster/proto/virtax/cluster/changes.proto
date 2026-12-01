@@ -133,6 +133,7 @@ message NewNet {
   string address = 3;
   virtax.machine.Egress egress = 4;
   repeated string names = 5;
+  string pick_from = 6;
 }
 
 message SetNames {

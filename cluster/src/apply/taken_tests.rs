@@ -77,6 +77,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
                 address: String::from(address),
                 egress: None,
                 names: Vec::new(),
+                pick_from: String::new(),
             })),
         }],
         on: String::from("w1"),

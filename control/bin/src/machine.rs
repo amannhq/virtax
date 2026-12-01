@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::pin::Pin;
 
@@ -75,19 +74,6 @@ fn addresses(block: &str) -> Result<(Ipv4Addr, u32), Status> {
     Ok((Ipv4Addr::from(first + 2), size - 3))
 }
 
-fn taken_addresses(state: &State) -> BTreeSet<String> {
-    state
-        .machines
-        .iter()
-        .filter_map(|machine| machine.shape.as_ref())
-        .flat_map(|shape| &shape.devices)
-        .filter_map(|device| match &device.kind {
-            Some(device::Kind::Net(net)) => net.address.clone(),
-            _ => None,
-        })
-        .collect()
-}
-
 impl Api {
     fn place(&self, state: &State, point: Option<&Point>) -> Result<String, Status> {
         if let Some(point) = point.filter(|point| !point.ready)
@@ -118,33 +104,22 @@ impl Api {
             .ok_or_else(no_room)
     }
 
-    fn new_devices(&self, state: &State, devices: Vec<Device>) -> Result<Vec<NewDevice>, Status> {
-        let mut taken = taken_addresses(state);
-        let (first, count) = addresses(self.cluster.common().addresses.as_str())?;
-        let mut next = (0..count).map(move |offset| Ipv4Addr::from(u32::from(first) + offset));
+    fn new_devices(&self, _state: &State, devices: Vec<Device>) -> Result<Vec<NewDevice>, Status> {
+        let block = self.cluster.common().addresses.as_str().to_owned();
+        addresses(&block)?;
         devices
             .into_iter()
             .map(|device| {
                 let kind = match device.kind {
                     Some(device::Kind::Block(block)) => new_device::Kind::Block(block),
-                    Some(device::Kind::Net(net)) => {
-                        let address = match net.address {
-                            Some(address) => address,
-                            None => next
-                                .by_ref()
-                                .map(|address| address.to_string())
-                                .find(|address| !taken.contains(address))
-                                .ok_or_else(|| Status::resource_exhausted("no address is free"))?,
-                        };
-                        taken.insert(address.clone());
-                        new_device::Kind::Net(NewNet {
-                            name: net.name,
-                            network: net.network,
-                            address,
-                            egress: net.egress,
-                            names: crate::limits::names(&net.names)?,
-                        })
-                    }
+                    Some(device::Kind::Net(net)) => new_device::Kind::Net(NewNet {
+                        name: net.name,
+                        network: net.network,
+                        address: net.address.unwrap_or_default(),
+                        egress: net.egress,
+                        names: crate::limits::names(&net.names)?,
+                        pick_from: block.clone(),
+                    }),
                     None => return Err(Status::invalid_argument("a device is a block or a net")),
                 };
                 Ok(NewDevice { kind: Some(kind) })

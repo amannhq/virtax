@@ -178,6 +178,7 @@ failures! {
     proto::NoSuchKey => "virtax.cluster.NoSuchKey", Missing, "no such API key";
     proto::Malformed => "virtax.cluster.Malformed", Invalid, "the change does not carry what applying it needs";
     proto::NotWaiting => "virtax.cluster.NotWaiting", Missing, "nothing of that is waiting; it may have taken too long";
+    proto::NoAddressFree => "virtax.cluster.NoAddressFree", Exhausted, "no address of the machines' block is free";
     proto::NoSuchRange => "virtax.cluster.NoSuchRange", Missing, "no such range";
     proto::NoSuchPort => "virtax.cluster.NoSuchPort", Missing, "no such public port";
     proto::NotInRange => "virtax.cluster.NotInRange", Invalid, "the address is not one of the range's";
@@ -1257,6 +1258,40 @@ fn usable_disk(
     Ok(())
 }
 
+#[cfg(test)]
+mod address_tests;
+
+fn free_address(
+    state: &proto::State,
+    block: &str,
+    claimed: &HashSet<String>,
+) -> Result<String, Refusal> {
+    let unreadable = || malformed("an IPv4 block of addresses for machines");
+    let (address, prefix) = block.split_once('/').ok_or_else(unreadable)?;
+    let address: std::net::Ipv4Addr = address.parse().map_err(|_| unreadable())?;
+    let prefix: u32 = prefix.parse().map_err(|_| unreadable())?;
+    if !(1..=30).contains(&prefix) {
+        return Err(unreadable());
+    }
+    let size = 1u32 << (32 - prefix);
+    let first = (u32::from(address) & !(size - 1)) + 2;
+    let taken: HashSet<&str> = state
+        .machines
+        .iter()
+        .flat_map(|machine| nets(machine.shape.as_ref()))
+        .filter_map(|net| net.address.as_deref())
+        .collect();
+    (0..size - 3)
+        .map(|offset| std::net::Ipv4Addr::from(first + offset).to_string())
+        .find(|candidate| !taken.contains(candidate.as_str()) && !claimed.contains(candidate))
+        .ok_or_else(|| {
+            proto::NoAddressFree {
+                block: String::from(block),
+            }
+            .into()
+        })
+}
+
 fn usable_address(
     state: &proto::State,
     address: &str,
@@ -1289,11 +1324,15 @@ fn placed_device(
         }
         Some(proto::new_device::Kind::Net(net)) => {
             network_at(state, &net.network)?;
-            usable_address(state, &net.address, addresses)?;
+            let address = match net.address.as_str() {
+                "" => free_address(state, &net.pick_from, addresses)?,
+                given => String::from(given),
+            };
+            usable_address(state, &address, addresses)?;
             Ok(model::device::Kind::Net(model::NetDevice {
                 name: net.name,
                 network: net.network,
-                address: Some(net.address),
+                address: Some(address),
                 egress: Some(net.egress.unwrap_or(model::Egress {
                     egress: Some(model::egress::Egress::Everything(true)),
                 })),
@@ -2586,6 +2625,7 @@ mod tests {
                     address: String::from(address),
                     egress: None,
                     names: vec![String::from("db.backend.internal")],
+                    pick_from: String::new(),
                 })),
             }],
             on: String::from("w1"),
