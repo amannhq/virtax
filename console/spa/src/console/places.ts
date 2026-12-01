@@ -36,6 +36,7 @@ export type Place = (
   | { at: "secrets"; open?: string | "new" }
   | { at: "credentials"; open?: string | "new" }
   | { at: "nodes"; open?: string | "new" }
+  | { at: "storage" }
   | { at: "services"; open?: { host: string } | { guest: string } }
   | { at: "events"; machine?: string; node?: string }
   | { at: "keys"; open?: string | "new" }
@@ -44,7 +45,7 @@ export type Place = (
 
 export type At = Place["at"];
 
-const places: readonly At[] = ["machines", "disks", "networks", "points", "ports", "gateways", "hosts", "zones", "certificates", "ranges", "issuers", "secrets", "credentials", "nodes", "services", "events", "keys", "approve"];
+const places: readonly At[] = ["machines", "disks", "networks", "points", "ports", "gateways", "hosts", "zones", "certificates", "ranges", "issuers", "secrets", "credentials", "nodes", "storage", "services", "events", "keys", "approve"];
 const paths: Partial<Record<At, string>> = { credentials: "registry-credentials" };
 const tabs: readonly MachineTab[] = ["overview", "devices", "inside", "points", "reach", "console", "shell", "logs", "files", "events"];
 const forms = ["stop", "capture", "move", "resize", "describe", "plug", "environment", "services", "mkdir", "write"] as const;

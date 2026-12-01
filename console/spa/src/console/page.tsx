@@ -12,6 +12,7 @@ import { SignIn, coming } from "./access/sign-in";
 import { Events } from "./cluster/events";
 import { Nodes } from "./cluster/nodes";
 import { Services } from "./cluster/services";
+import { Storage } from "./cluster/storage";
 import { api, asked } from "./console";
 import { follow, useKept } from "./current";
 import { Disks } from "./disks/disks";
@@ -44,6 +45,7 @@ const words: Record<At, string> = {
   secrets: "Secrets",
   credentials: "Registry credentials",
   nodes: "Nodes",
+  storage: "Storage",
   services: "Services",
   events: "Events",
   keys: "API keys",
@@ -138,7 +140,7 @@ export function Console() {
     { places: [place("machines"), place("disks"), place("networks"), place("points")] },
     { heading: "From outside", places: [place("ports"), place("gateways"), place("hosts"), place("zones"), place("certificates"), place("ranges"), place("issuers")] },
     { heading: "Secrets", places: [place("secrets"), place("credentials")] },
-    { heading: "Cluster", places: [place("nodes"), place("services"), place("events")] },
+    { heading: "Cluster", places: [place("nodes"), place("storage"), place("services"), place("events")] },
     { heading: "You", places: [place("keys")] },
   ];
   const person: Person = me.value.person.email === "" && !me.value.person.name ? { ...me.value.person, email: me.value.person.id } : me.value.person;
@@ -180,6 +182,7 @@ export function Console() {
         {here.at === "secrets" && <Stores place={here} />}
         {here.at === "credentials" && <Credentials place={here} />}
         {here.at === "nodes" && <Nodes place={here} />}
+        {here.at === "storage" && <Storage />}
         {here.at === "services" && <Services place={here} />}
         {here.at === "events" && <Events place={here} />}
         {here.at === "keys" && <Keys place={here} />}

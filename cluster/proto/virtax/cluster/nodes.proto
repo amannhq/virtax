@@ -44,6 +44,13 @@ message Usage {
   repeated PoolStretch pool = 11;
   uint64 segment = 12;
   repeated PoolSeen volumes = 13;
+  // Bytes of the worker's own disk for local data: its size, what is in use
+  // on it, what is not in the pool yet and what is in the pool as well;
+  // absent means not said.
+  optional uint64 disk = 14;
+  optional uint64 disk_used = 15;
+  optional uint64 disk_unpushed = 16;
+  optional uint64 disk_cached = 17;
 }
 
 message UsageRequest {
