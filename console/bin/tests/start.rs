@@ -83,7 +83,12 @@ fn frames(mut bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
 
 #[tokio::test]
 async fn starts_answers_and_stops() {
-    let at = SocketAddr::new(loopback().into(), 7480);
+    let host = loopback();
+    let at = SocketAddr::new(host.into(), 7480);
+    drop(
+        std::net::TcpListener::bind(SocketAddr::new(host.into(), virtax_client::api::PORT))
+            .expect("no control API answers on the test's own address"),
+    );
     let config =
         std::env::temp_dir().join(format!("virtax-console-start-{}.toml", std::process::id()));
     std::fs::write(
@@ -91,13 +96,13 @@ async fn starts_answers_and_stops() {
         "[common]\ncontrols = []\nranges = []\nkek = \"kek\"\nnode_key = \"node\"\n\n[own]\nname = \"ctl-0\"\nat = \"127.0.0.1\"\n",
     )
     .expect("the configuration is written");
-    let mut running = Running::start(
+    let mut running = Running::start_alone(
         env!("CARGO_BIN_EXE_virtax-console"),
         &[
             "--listen",
             &at.to_string(),
             "--control",
-            "127.0.0.1",
+            &host.to_string(),
             "--config",
             &config.to_string_lossy(),
         ],
