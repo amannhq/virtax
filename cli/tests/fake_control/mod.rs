@@ -179,6 +179,7 @@ pub fn disk(id: &str) -> model::Disk {
             env: HashMap::from([("PATH".to_owned(), "/bin".to_owned())]),
             workdir: None,
             user: None,
+            ..Default::default()
         }),
         failed: None,
         name: "web".to_owned(),

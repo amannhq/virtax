@@ -92,6 +92,7 @@ fn says(says: virtax_images::ImageSays) -> virtax_machine::proto::ImageSays {
         env: says.env.into_iter().collect(),
         workdir: says.workdir,
         user: says.user,
+        stop_signal: None,
     }
 }
 

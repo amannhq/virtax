@@ -1481,6 +1481,9 @@ fn filled(
         if run.user.is_none() {
             run.user.clone_from(&says.user);
         }
+        if run.stop_signal.is_none() {
+            run.stop_signal.clone_from(&says.stop_signal);
+        }
     }
     if run.command.is_empty() && run.args.is_empty() {
         return Err(model::NothingToRun::default());
@@ -1491,6 +1494,9 @@ fn filled(
         services: inside.services,
     })
 }
+
+#[cfg(test)]
+mod filled_tests;
 
 struct Started {
     kind: Kind,

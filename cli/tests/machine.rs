@@ -74,6 +74,7 @@ fn placed() -> Placed {
                 workdir: None,
                 user: Some("www".to_owned()),
                 when_it_ends: Some(model::WhenItEnds::Restart.into()),
+                ..Default::default()
             }),
             environment: Some(model::Environment {
                 env: HashMap::from([(

@@ -1125,6 +1125,7 @@ mod tests {
                 workdir: None,
                 user: Some("www".into()),
                 when_it_ends: Some(machine::WhenItEnds::RestartOnFailure.into()),
+                ..Default::default()
             }),
             environment: Some(machine::Environment {
                 env: HashMap::from([
