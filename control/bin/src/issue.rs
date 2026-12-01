@@ -6,7 +6,8 @@ use rcgen::{CertificateParams, Issuer, KeyPair};
 use tokio_util::sync::CancellationToken;
 use virtax_cluster::configuration::{self, Ca};
 use virtax_cluster::proto::{
-    Certificate, CertificateFailed, CertificateIssued, KeptCertificate, certificate, change::Change,
+    Certificate, CertificateFailed, CertificateIssued, Health, KeptCertificate, RangeUse, State,
+    certificate, change::Change, learner,
 };
 use x509_parser::pem::parse_x509_pem;
 
@@ -91,6 +92,53 @@ async fn record(api: &Api, id: &str, change: Change) {
     }
 }
 
+fn under(name: &str, domain: &str) -> bool {
+    let name = name.trim_end_matches('.').to_lowercase();
+    let domain = domain.trim_end_matches('.').to_lowercase();
+    name == domain || name.ends_with(&format!(".{domain}"))
+}
+
+fn ingress_alive(state: &State) -> HashSet<&str> {
+    state
+        .members
+        .iter()
+        .filter(|member| member.health() == Health::Alive)
+        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+            learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
+            learner::Kind::Worker(_) => None,
+        })
+        .collect()
+}
+
+fn provable(state: &State, hostnames: &[String], challenge: configuration::Challenge) -> bool {
+    let alive = ingress_alive(state);
+    match challenge {
+        configuration::Challenge::Dns01 => {
+            let answered = state
+                .listeners
+                .iter()
+                .any(|listener| listener.dns.is_some() && alive.contains(listener.node.as_str()));
+            answered
+                && hostnames
+                    .iter()
+                    .all(|name| state.zones.iter().any(|zone| under(name, &zone.domain)))
+        }
+        configuration::Challenge::Http01 => state
+            .ranges
+            .iter()
+            .filter(|range| range.r#use() == RangeUse::Hosts)
+            .flat_map(|range| &range.held)
+            .any(|held| alive.contains(held.by.as_str())),
+    }
+}
+
+fn due(asked: bool, again: bool, since: Option<Duration>) -> bool {
+    asked || (again && since.is_none_or(|since| since >= AGAIN))
+}
+
+#[cfg(test)]
+mod order_tests;
+
 #[derive(Default)]
 struct Asking {
     busy: HashSet<String>,
@@ -108,7 +156,8 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
             continue;
         }
         let now = SystemTime::now();
-        for kept in api.state().certificates {
+        let whole = api.state();
+        for kept in whole.certificates.clone() {
             let running_out = running_out(&kept, now);
             let Some(Certificate {
                 id,
@@ -121,7 +170,8 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
                 continue;
             };
             let asked = state == certificate::State::Pending as i32 || kept.renewing;
-            if !asked && !running_out {
+            let failed = state == certificate::State::Failed as i32;
+            if !asked && !running_out && !failed {
                 continue;
             }
             let issuer = api
@@ -132,6 +182,7 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
                 .find(|issuer| issuer.name().as_str() == from.issuer)
                 .cloned();
             let change = match issuer {
+                Some(configuration::Issuer::Ca(_)) | None if !asked && !running_out => continue,
                 Some(configuration::Issuer::Ca(ca)) => match issued(&ca, &hostnames) {
                     Ok((chain, key, _)) => issued_change(&api, &id, chain, &key),
                     Err(error) => Change::CertificateFailed(CertificateFailed {
@@ -144,11 +195,17 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
                         let mut asking = asking
                             .lock()
                             .expect("the certificates asked for are not poisoned");
-                        let lately = asking
-                            .renewed
-                            .get(&id)
-                            .is_some_and(|at| at.elapsed() < AGAIN);
-                        if asking.busy.contains(&id) || (!asked && lately) {
+                        if asking.busy.contains(&id) {
+                            continue;
+                        }
+                        if failed && !asking.renewed.contains_key(&id) {
+                            asking.renewed.insert(id.clone(), Instant::now());
+                            continue;
+                        }
+                        let since = asking.renewed.get(&id).map(Instant::elapsed);
+                        if !due(asked, running_out || failed, since)
+                            || !provable(&whole, &hostnames, acme.challenge)
+                        {
                             continue;
                         }
                         asking.busy.insert(id.clone());

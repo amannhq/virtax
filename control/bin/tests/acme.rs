@@ -14,7 +14,11 @@ use tokio::net::UdpSocket;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
 use virtax_cluster::proto::certificate::State;
-use virtax_cluster::proto::{Certificate, RecordKind};
+use virtax_cluster::proto::nodes_client::NodesClient;
+use virtax_cluster::proto::{
+    Certificate, Dns, HereRequest, Ingress, IngressConfig, Learner, RecordKind, learner,
+};
+use virtax_cluster::{configuration::NodeKey, ports, proof::NodeProof};
 use virtax_control_api::certificate::certificate_client::CertificateClient;
 use virtax_control_api::cluster::cluster_client::ClusterClient;
 use virtax_control_api::proof::Proof;
@@ -253,6 +257,41 @@ async fn an_acme_issuer_proves_names_over_dns_and_gets_and_renews_certificates()
     })
     .await
     .expect("a leader is elected in time");
+    ClusterClient::with_interceptor(api.clone(), proof.clone())
+        .join(cluster::JoinRequest {
+            node: Some(Learner {
+                kind: Some(learner::Kind::Ingress(Ingress {
+                    name: "ingress-0".to_owned(),
+                    at: "127.0.0.1".to_owned(),
+                })),
+            }),
+        })
+        .await
+        .unwrap();
+    let key: NodeKey = toml::Value::String("node-key".to_owned())
+        .try_into()
+        .unwrap();
+    let nodes_at = tcp(&mut running, SocketAddr::new(address.into(), ports::NODES)).await;
+    let mut up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
+    let dns = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let _ = up
+                .here(HereRequest {
+                    from: "ingress-0".to_owned(),
+                    config: Some(IngressConfig {
+                        addresses: Vec::new(),
+                        dns: Some(Dns {
+                            address: dns.ip().to_string(),
+                            name: String::from("ns.example.test"),
+                        }),
+                    }),
+                    build: virtax_cluster::BUILD.to_owned(),
+                })
+                .await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
     let zones = ZoneClient::with_interceptor(api.clone(), proof.clone());
     let listener = tokio::net::TcpListener::bind(socket.local_addr().expect("the test is set up"))
         .await
