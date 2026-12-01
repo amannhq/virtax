@@ -638,7 +638,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 self.tell(id, wanted);
                 match wanted.wanted {
                     Phase::Paused => {
-                        self.order(id, Steer::Pause).await?;
+                        if self.running.get(id).map(|running| running.phase) != Some(Phase::Paused)
+                        {
+                            self.order(id, Steer::Pause).await?;
+                        }
                         self.report(id, Phase::Paused);
                     }
                     _ if wanted.begin.is_none() => self.report(id, wanted.wanted),
@@ -1179,7 +1182,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .await
                 .map_err(refused("take the machine"))?;
             let busy = orders
-                .start(vmm::StartRequest { paused: None })
+                .start(vmm::StartRequest {
+                    paused: (wanted.wanted == Phase::Paused).then_some(true),
+                })
                 .await
                 .map_err(refused("start the machine"))?
                 .into_inner();

@@ -121,6 +121,7 @@ struct Held {
     holding: Option<(machine::Machine, i32)>,
     taken_with_state: bool,
     did: Vec<Did>,
+    ran: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,8 +207,17 @@ impl Vmm for FakeVmm {
         self.busy()
     }
 
-    async fn start(&self, _: Request<vmm::StartRequest>) -> Result<Response<vmm::Busy>, Status> {
-        self.to(machine::Phase::Running)
+    async fn start(
+        &self,
+        request: Request<vmm::StartRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        match request.into_inner().paused {
+            Some(true) => self.to(machine::Phase::Paused),
+            Some(false) | None => {
+                self.0.lock().unwrap().ran = true;
+                self.to(machine::Phase::Running)
+            }
+        }
     }
 
     async fn stop(&self, _: Request<vmm::StopRequest>) -> Result<Response<vmm::Busy>, Status> {
@@ -219,6 +229,7 @@ impl Vmm for FakeVmm {
     }
 
     async fn resume(&self, _: Request<vmm::ResumeRequest>) -> Result<Response<vmm::Busy>, Status> {
+        self.0.lock().unwrap().ran = true;
         self.to(machine::Phase::Running)
     }
 
@@ -391,6 +402,15 @@ struct FakeProcesses {
 impl FakeProcesses {
     fn count(&self) -> usize {
         self.running.lock().unwrap().len()
+    }
+
+    fn ran(&self) -> usize {
+        self.running
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(_, vmm)| vmm.0.lock().unwrap().ran)
+            .count()
     }
 
     fn taken_with_state(&self) -> usize {
@@ -2482,4 +2502,109 @@ fn why_a_machine_waits_is_said_once_and_again_when_it_changes() {
     assert!(waits.over(&m), "what was said is over");
     assert!(!waits.over(&m), "and is said over once");
     assert!(waits.says(&m, "this worker has no room"));
+}
+
+#[tokio::test]
+async fn a_machine_wanted_paused_is_started_paused_and_never_runs() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let serving = {
+        let (at, stop, storage) = (
+            link_at.clone(),
+            stop.clone(),
+            FakeStorage {
+                cluster: local.clone(),
+                kept: Arc::default(),
+                here: Arc::default(),
+            },
+        );
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        })
+    };
+    let processes = Arc::new(FakeProcesses::default());
+    want(
+        &local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: eth0("10.64.0.3"),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+        },
+    )
+    .await;
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.begin = Some(begin_of("m", &[]));
+                m.wanted = Phase::Paused;
+            }
+        })
+        .unwrap();
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(link_at, local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let working = tokio::spawn(worker.work(stop.clone()));
+
+    want(&local, phase_of("m", Phase::Paused)).await;
+    assert_eq!(
+        processes.ran(),
+        0,
+        "a machine wanted paused never runs, not even for an instant"
+    );
+
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let _ = serving.await;
 }
