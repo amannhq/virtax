@@ -209,7 +209,7 @@ export function DataTable<Row>({
   const cell = "px-m";
 
   const head = (
-    <TableHeader className="sticky top-0 z-sticky bg-surface [&_tr]:border-b-0">
+    <TableHeader className="sticky top-0 z-sticky bg-[var(--behind,var(--surface))] [&_tr]:border-b-0">
       <TableRow className="border-0 hover:bg-transparent">
         {selecting && (
           <TableHead className="h-small w-[36px] border-b border-line pr-0 pl-m">
@@ -354,9 +354,9 @@ export function DataTable<Row>({
               return (
                 <TableCell
                   key={tableCell.id}
-                  className={cn(cell, "max-w-[480px] truncate py-0 text-body text-text", column.mono && "font-mono text-small", column.align === "end" && "text-right tabular-nums")}
+                  className={cn(cell, "py-0 whitespace-nowrap text-body text-text", column.mono && "font-mono text-small", column.align === "end" && "text-right tabular-nums")}
                 >
-                  {flexRender(tableCell.column.columnDef.cell, tableCell.getContext())}
+                  <div className={cn("max-w-[360px] truncate", column.align === "end" && "ml-auto")}>{flexRender(tableCell.column.columnDef.cell, tableCell.getContext())}</div>
                 </TableCell>
               );
             })}
@@ -373,8 +373,8 @@ export function DataTable<Row>({
   return (
     <div className="flex min-w-0 flex-col gap-m">
       {narrowing && narrow && seen ? <FilterBar narrowing={narrowing} set={narrow} seen={seen} noun={noun[1]} more={more} moreNarrowed={moreNarrowed} /> : more}
-      <div ref={box} tabIndex={0} onKeyDown={keys} onBlur={(event) => !box.current?.contains(event.relatedTarget as Node) && setCursor(undefined)} className="group/table min-w-0 rounded-s outline-none focus-visible:ring-[3px] focus-visible:ring-focus">
-        <table data-slot="table" className="w-full table-fixed border-separate border-spacing-0 text-body">
+      <div ref={box} tabIndex={0} onKeyDown={keys} onBlur={(event) => !box.current?.contains(event.relatedTarget as Node) && setCursor(undefined)} className="group/table min-w-0 overflow-x-auto rounded-s outline-none focus-visible:ring-[3px] focus-visible:ring-focus">
+        <table data-slot="table" className="w-full border-separate border-spacing-0 text-body">
           {head}
           <TableBody className="[&_td]:border-b [&_td]:border-line [&_tr:last-child_td]:border-b-0 [&_tr]:border-0">{body}</TableBody>
         </table>

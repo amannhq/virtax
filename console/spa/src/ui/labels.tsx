@@ -32,13 +32,17 @@ export function Labels({ labels, tags, fit = "line" }: { labels?: Record<string,
   const chips = chipsOf(labels, tags);
   const box = useRef<HTMLDivElement>(null);
   const [fits, setFits] = useState(chips.length);
+  const [natural, setNatural] = useState<number | undefined>(undefined);
 
   useLayoutEffect(() => {
     if (fit !== "line") return;
     const element = box.current;
     if (!element) return;
     const measure = () => {
-      const width = element.clientWidth;
+      const row = element.querySelector<HTMLElement>("[data-measure]");
+      const whole = row?.scrollWidth ?? 0;
+      setNatural(whole);
+      const width = Math.min(element.clientWidth || whole, whole, 320);
       const sizes = [...element.querySelectorAll<HTMLElement>("[data-measure] > [data-slot=badge]")].map((each) => each.offsetWidth);
       const more = 40;
       let used = 0;
@@ -56,7 +60,7 @@ export function Labels({ labels, tags, fit = "line" }: { labels?: Record<string,
     const watching = new ResizeObserver(measure);
     watching.observe(element);
     return () => watching.disconnect();
-  }, [fit, labels, tags]);
+  }, [fit, chips.map((each) => each.key).join("\n")]);
 
   if (chips.length === 0) return <span className="text-faint">—</span>;
 
@@ -72,7 +76,7 @@ export function Labels({ labels, tags, fit = "line" }: { labels?: Record<string,
 
   const rest = chips.length - fits;
   return (
-    <div ref={box} className="relative flex w-full min-w-0 items-center gap-xs overflow-hidden">
+    <div ref={box} style={{ width: natural === undefined ? undefined : Math.min(natural, 320) }} className="relative flex max-w-full min-w-0 items-center gap-xs overflow-hidden">
       <div data-measure aria-hidden className="invisible absolute top-0 left-0 flex gap-xs">
         {chips.map((each) => (
           <Chip key={each.key}>{each.shown}</Chip>

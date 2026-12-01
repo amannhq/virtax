@@ -71,7 +71,7 @@ export function Form({
           )}
           {children}
         </fieldset>
-        <div className="sticky bottom-0 z-sticky mt-xl flex items-center justify-end gap-s border-t border-line bg-surface py-m">
+        <div className="sticky -bottom-xl z-sticky mt-xl -mb-xl flex items-center justify-end gap-s border-t border-line bg-[var(--behind,var(--surface))] pt-m pb-[36px]">
           <Button emphasis="plain" does={cancel}>
             Cancel
           </Button>

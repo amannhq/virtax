@@ -1,0 +1,45 @@
+import type { Api } from "../api";
+import { accessArea } from "./access";
+import type { Ctx, Face } from "./answer";
+import { certificateArea, issuerArea } from "./certificates";
+import { clusterArea } from "./cluster";
+import { diskArea } from "./disk";
+import { fsArea } from "./fs";
+import { gatewayArea, portArea, rangeArea } from "./ingress";
+import { insideArea } from "./inside";
+import { enliven } from "./life";
+import { machineArea } from "./machine";
+import { hostArea, zoneArea } from "./names";
+import { networkArea } from "./network";
+import { pointArea } from "./point";
+import { secretArea } from "./secret";
+import { seedEmpty, seedRows } from "./seed";
+import { guestServiceArea, hostServiceArea } from "./services";
+
+export type { Face } from "./answer";
+
+export function fakeApi(face: () => Face): Api {
+  const rows = seedRows();
+  enliven(rows);
+  const ctx: Ctx = { face, rows, empty: seedEmpty() };
+  return {
+    cluster: clusterArea(ctx),
+    network: networkArea(ctx),
+    disk: diskArea(ctx),
+    machine: machineArea(ctx),
+    point: pointArea(ctx),
+    range: rangeArea(ctx),
+    port: portArea(ctx),
+    host: hostArea(ctx),
+    zone: zoneArea(ctx),
+    issuer: issuerArea(ctx),
+    certificate: certificateArea(ctx),
+    secret: secretArea(ctx),
+    access: accessArea(ctx),
+    inside: insideArea(ctx),
+    fs: fsArea(ctx),
+    gateway: gatewayArea(ctx),
+    hostService: hostServiceArea(ctx),
+    guestService: guestServiceArea(ctx),
+  };
+}

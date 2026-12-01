@@ -50,7 +50,7 @@ export function Sheet({
           onInteractOutside={(event) => {
             if (asking) event.preventDefault();
           }}
-          className={`fixed inset-y-0 right-0 z-sheet flex h-full max-w-[calc(100vw-40px)] flex-col border-l border-raised-border bg-raised text-text shadow-sheet outline-none duration-240 ease-settle data-[state=closed]:animate-out data-[state=closed]:slide-out-to-right data-[state=open]:animate-in data-[state=open]:slide-in-from-right ${
+          className={`fixed inset-y-0 right-0 z-sheet [--behind:var(--raised)] flex h-full max-w-[calc(100vw-40px)] flex-col border-l border-raised-border bg-raised text-text shadow-sheet outline-none duration-240 ease-settle data-[state=closed]:animate-out data-[state=closed]:slide-out-to-right data-[state=open]:animate-in data-[state=open]:slide-in-from-right ${
             breadth === "wide" ? "w-wide" : "w-sheet"
           }`}
         >

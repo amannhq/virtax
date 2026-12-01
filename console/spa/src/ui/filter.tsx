@@ -134,7 +134,10 @@ export function FilterBar({
       </Menu>
       {more}
       {Object.entries(narrowing.labels).map(([key, value]) => (
-        <Chip key={`label ${key}`} remove={() => toggleLabel(key, value)} removeLabel={`Remove ${key}=${value}`}>{`${key}=${value}`}</Chip>
+        <Chip key={`label ${key}`} remove={() => toggleLabel(key, value)} removeLabel={`Remove ${key}=${value}`}>
+          <span className="text-muted">{`${key}=`}</span>
+          {value}
+        </Chip>
       ))}
       {narrowing.tags.map((tag) => (
         <Chip key={`tag ${tag}`} remove={() => toggleTag(tag)} removeLabel={`Remove ${tag}`}>

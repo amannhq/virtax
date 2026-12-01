@@ -53,12 +53,12 @@ export function SelectionBar<Row>({
     if (count === 0) return;
     const press = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
-      if (!inSheet && opened()) return;
+      if (opened()) return;
       clear();
     };
     window.addEventListener("keydown", press);
     return () => window.removeEventListener("keydown", press);
-  }, [count, clear, inSheet]);
+  }, [count, clear]);
 
   const rows = count > 0 ? selected : last;
   const many = rows.length;

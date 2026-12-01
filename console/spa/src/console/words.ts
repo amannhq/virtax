@@ -1,0 +1,26 @@
+export type Described = { name?: string; labels?: Record<string, string>; tags?: string[] };
+
+export function shortened(id: string): string {
+  return id.length > 14 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id;
+}
+
+export function called(thing: Described, id: string): string {
+  return thing.name ? thing.name : shortened(id);
+}
+
+export function seen(things: Described[]): { labels: Record<string, string[]>; tags: string[] } {
+  const labels: Record<string, Set<string>> = {};
+  const tags = new Set<string>();
+  for (const thing of things) {
+    for (const [key, value] of Object.entries(thing.labels ?? {})) (labels[key] ??= new Set()).add(value);
+    for (const tag of thing.tags ?? []) tags.add(tag);
+  }
+  return {
+    labels: Object.fromEntries(Object.keys(labels).sort().map((key) => [key, [...labels[key]].sort()])),
+    tags: [...tags].sort(),
+  };
+}
+
+export function counted(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}

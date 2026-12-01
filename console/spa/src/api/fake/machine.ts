@@ -1,0 +1,377 @@
+import type { Api } from "../api";
+import type { NodeName, Placed } from "../types/cluster";
+import type { NoSuchNode, NotWorker } from "../types/control";
+import type { Chunk } from "../types/init";
+import type { BlockName, MachineAddress, MachineId, NetName, NoSuchMachine, Phase, WrongPhase } from "../types/machine";
+import type { AddressTaken, Size, Device, DiskFrozen, DiskInUse, Inside, NoRoom, NoSuchDisk, NoSuchNetwork, NoSuchSecret, NoSuchStore, NotReady, SecretRef } from "../types/model";
+import type { NoSuchGuestService } from "../types/services";
+import { read, stream, write, type Ctx } from "./answer";
+import { diskFrozen, noSuchDisk, secretMissing, user } from "./disk";
+import { bootLog, seedLogs, treeOf } from "./logs";
+import { noSuchNetwork } from "./network";
+import { noSuchPoint } from "./point";
+import { move, moving, place, want } from "./phases";
+import { shell } from "./shell";
+import { changed, describe, described, emit, id, later, matches, now, type World } from "./state";
+import { decode, encode } from "./tree";
+
+export const noSuchMachine = (machine: MachineId): NoSuchMachine => ({ failure: "missing", reason: "no such machine", machine });
+export const wrongPhase = (phase: Phase): WrongPhase => ({ failure: "conflict", reason: "the machine cannot do this in the phase it is in", phase });
+const noRoom: NoRoom = { failure: "exhausted", reason: "no worker has room for the machine" };
+
+export function addressTaken(world: World, address: MachineAddress): AddressTaken | undefined {
+  const taken = world.machines.some((machine) => machine.shape.devices.some((device) => device.kind === "net" && device.address === address));
+  return taken ? { failure: "conflict", reason: "another net in the cluster has the address", address } : undefined;
+}
+
+export function freeAddress(world: World): MachineAddress {
+  for (;;) {
+    const address = `10.20.${Math.floor(Math.random() * 4)}.${2 + Math.floor(Math.random() * 250)}`;
+    if (!addressTaken(world, address)) return address;
+  }
+}
+
+type DeviceTrouble = NoSuchDisk | NotReady | DiskInUse | DiskFrozen | NoSuchNetwork | AddressTaken;
+
+function checkDevice(world: World, device: Device, self?: MachineId): DeviceTrouble | undefined {
+  if (device.kind === "block") {
+    const disk = world.disks.find((each) => each.id === device.disk);
+    if (!disk) return noSuchDisk(device.disk);
+    if (!disk.ready) return { failure: "conflict", reason: "it is still being made", disk: disk.id };
+    if (disk.frozen) return diskFrozen(disk.id);
+    const machine = user(world, disk.id);
+    if (machine && machine !== self) return { failure: "conflict", reason: "a machine has the disk as a block", disk: disk.id, machine };
+    return undefined;
+  }
+  if (!world.networks.some((each) => each.id === device.network)) return noSuchNetwork(device.network);
+  if (device.address) return addressTaken(world, device.address);
+  return undefined;
+}
+
+function withAddress(world: World, device: Device): Device {
+  if (device.kind === "net" && !device.address) return { ...device, address: freeAddress(world) };
+  return { ...device };
+}
+
+function secretTrouble(world: World, inside: Inside | undefined): NoSuchStore | NoSuchSecret | NoSuchGuestService | undefined {
+  if (!inside) return undefined;
+  const refs: SecretRef[] = [];
+  for (const value of Object.values(inside.env ?? {})) if (typeof value !== "string") refs.push(value);
+  for (const file of inside.files ?? []) refs.push(file.secret);
+  for (const store of inside.envFrom ?? []) if (!world.stores.some((each) => each.id === store)) return { failure: "missing", reason: "no such secret store", store };
+  for (const ref of refs) {
+    if (!world.stores.some((each) => each.id === ref.store)) return { failure: "missing", reason: "no such secret store", store: ref.store };
+    const missing = secretMissing(world, ref);
+    if (missing) return missing;
+  }
+  for (const uses of inside.services ?? []) {
+    if (!world.guestServices.some((each) => each.name === uses.service)) return { failure: "missing", reason: "the configuration has no such guest service", service: uses.service };
+  }
+  return undefined;
+}
+
+function node(world: World, name: NodeName): NoSuchNode | NotWorker | undefined {
+  const member = world.members.find((each) => each.name === name);
+  if (member?.kind === "worker") return undefined;
+  if (member || world.controls.some((each) => each.name === name)) return { failure: "invalid", reason: "the node is not a worker", node: name };
+  return { failure: "missing", reason: "no such node", node: name };
+}
+
+export function found(world: World, machine: MachineId): Placed | NoSuchMachine {
+  return world.machines.find((each) => each.id === machine) ?? noSuchMachine(machine);
+}
+
+function phased(world: World, machine: MachineId, allowed: Phase[]): Placed | NoSuchMachine | WrongPhase {
+  const placed = world.machines.find((each) => each.id === machine);
+  if (!placed) return noSuchMachine(machine);
+  if (moving(placed) || !allowed.includes(placed.phase)) return wrongPhase(placed.phase);
+  return placed;
+}
+
+export function machineArea(ctx: Ctx): Api["machine"] {
+  return {
+    create: (request) =>
+      write(ctx, (world) => {
+        const extra = request.devices ?? [];
+        const names = new Set<BlockName | NetName>(["boot"]);
+        for (const device of extra) {
+          if (names.has(device.name)) return { failure: "invalid" as const, reason: "two devices of a machine have the same name" as const, name: device.name };
+          names.add(device.name);
+        }
+        const from = request.from;
+        const boot = world.disks.find((each) => each.id === from.disk);
+        if (!boot) return noSuchDisk(from.disk);
+        let kind: "oci" | "efi";
+        let size: { cpus: number; memory: number; most?: { cpus: number; memory: number } };
+        let inside: Inside | undefined;
+        let devices: Device[];
+        let inherit = {};
+        if ("point" in from) {
+          const point = world.points.find((each) => each.id === from.point);
+          if (!point) return noSuchPoint(from.point);
+          if (!point.ready && !world.machines.some((each) => each.id === point.of)) return { failure: "conflict" as const, reason: "it is still being made" as const, point: point.id };
+          kind = point.shape.kind;
+          size = { cpus: point.shape.cpus, memory: point.shape.memory, most: point.shape.most };
+          const source = world.machines.find((each) => each.id === point.of);
+          inside = source?.inside ? structuredClone(source.inside) : undefined;
+          inherit = { labels: point.labels, tags: point.tags };
+          for (const device of extra) {
+            const had = point.shape.devices.find((each) => each.name === device.name);
+            if (!had || had.kind !== device.kind) return { failure: "conflict" as const, reason: "the devices do not line up with the point the machine is to start from" as const, device: device.name };
+          }
+          devices = point.shape.devices.map((device) => {
+            const given = extra.find((each) => each.name === device.name);
+            if (device.name === "boot" && device.kind === "block") return { ...device, disk: from.disk };
+            if (given) return given;
+            if (device.kind === "net") return { ...device, address: undefined };
+            return device;
+          });
+        } else {
+          kind = from.kind;
+          const sized = request as Size;
+          size = { cpus: sized.cpus, memory: sized.memory, most: sized.most };
+          if (from.kind === "oci") {
+            const given = request as Inside;
+            if (!given.command && !boot.says) return { failure: "invalid" as const, reason: "no command was given, and the boot disk was not made from an image that says what to run" as const, disk: boot.id };
+            inside = {
+              ...given,
+              command: given.command ?? boot.says?.command,
+              args: given.args ?? (given.command ? [] : boot.says?.args),
+              ...(given.workdir ?? boot.says?.workdir ? { workdir: given.workdir ?? boot.says?.workdir } : {}),
+              ...(given.user ?? boot.says?.user ? { user: given.user ?? boot.says?.user } : {}),
+            };
+            for (const key of ["from", "cpus", "memory", "most", "devices", "on", "idle", "name", "labels", "tags"]) delete (inside as Record<string, unknown>)[key];
+          }
+          devices = [{ kind: "block", name: "boot", disk: boot.id }, ...extra];
+        }
+        for (const device of devices) {
+          const trouble = checkDevice(world, device);
+          if (trouble) return trouble;
+        }
+        const trouble = secretTrouble(world, inside);
+        if (trouble) return trouble;
+        if (request.on) {
+          const bad = node(world, request.on);
+          if (bad) return bad;
+        }
+        const on = request.on ?? place(world);
+        if (!on) return noRoom;
+        const machine: Placed = {
+          id: id("mch"),
+          ...described(request, inherit),
+          shape: { cpus: size.cpus, memory: size.memory, most: size.most ?? { cpus: size.cpus, memory: size.memory }, kind, devices: devices.map((device) => withAddress(world, device)) },
+          phase: "stopped",
+          wanted: "running",
+          on,
+          made: now(),
+        };
+        if (inside) machine.inside = inside;
+        if (request.idle) machine.idle = request.idle;
+        world.machines.push(machine);
+        emit(world, { what: "machine-created", machine: machine.id });
+        if (kind === "oci") seedLogs(world, machine, 0);
+        want(world, machine, "running");
+        return machine;
+      }),
+    get: (request) => read(ctx, (world) => found(world, request.machine)),
+    list: (request) =>
+      read(ctx, (world) => ({
+        machines: world.machines.filter(
+          (machine) =>
+            matches(machine, request) &&
+            (!request.on || machine.on === request.on) &&
+            (!request.phase || machine.phase === request.phase) &&
+            (!request.kind || machine.shape.kind === request.kind) &&
+            (!request.network || machine.shape.devices.some((device) => device.kind === "net" && device.network === request.network)) &&
+            (!request.disk || machine.shape.devices.some((device) => device.kind === "block" && device.disk === request.disk)),
+        ),
+      })),
+    update: (request) =>
+      write(ctx, (world) => {
+        const machine = found(world, request.machine);
+        if ("failure" in machine) return machine;
+        describe(machine, request);
+        changed(world, "machine", machine.id);
+        return machine;
+      }),
+    remove: (request) =>
+      write(ctx, (world) => {
+        const machine = phased(world, request.machine, ["stopped", "hibernated"]);
+        if ("failure" in machine) return machine;
+        world.machines = world.machines.filter((each) => each !== machine);
+        world.trees.delete(machine.id);
+        world.logs.delete(machine.id);
+        emit(world, { what: "machine-removed", machine: machine.id });
+        return { removed: machine.id };
+      }),
+    start: (request) =>
+      write(ctx, (world) => {
+        const machine = phased(world, request.machine, ["stopped"]);
+        if ("failure" in machine) return machine;
+        if (!place(world) && !machine.on) return noRoom;
+        return want(world, machine, "running");
+      }),
+    stop: (request) =>
+      write(ctx, (world) => {
+        const machine = world.machines.find((each) => each.id === request.machine);
+        if (!machine) return noSuchMachine(request.machine);
+        if (machine.wanted === "stopped") return wrongPhase(machine.phase);
+        return want(world, machine, "stopped");
+      }),
+    pause: (request) =>
+      write(ctx, (world) => {
+        const machine = phased(world, request.machine, ["running"]);
+        if ("failure" in machine) return machine;
+        return want(world, machine, "paused");
+      }),
+    resume: (request) =>
+      write(ctx, (world) => {
+        const machine = phased(world, request.machine, ["paused"]);
+        if ("failure" in machine) return machine;
+        return want(world, machine, "running");
+      }),
+    hibernate: (request) =>
+      write(ctx, (world) => {
+        const machine = phased(world, request.machine, ["running", "paused"]);
+        if ("failure" in machine) return machine;
+        return want(world, machine, "hibernated");
+      }),
+    wake: (request) =>
+      write(ctx, (world) => {
+        const machine = phased(world, request.machine, ["hibernated"]);
+        if ("failure" in machine) return machine;
+        if (!place(world)) return noRoom;
+        return want(world, machine, "running");
+      }),
+    idle: (request) =>
+      write(ctx, (world) => {
+        const machine = found(world, request.machine);
+        if ("failure" in machine) return machine;
+        if (request.idle) machine.idle = request.idle;
+        else delete machine.idle;
+        changed(world, "machine", machine.id);
+        return machine;
+      }),
+    capture: (request) =>
+      write(ctx, (world) => {
+        const machine = phased(world, request.machine, ["running", "paused", "hibernated"]);
+        if ("failure" in machine) return machine;
+        const disks = machine.shape.devices.flatMap((device) => {
+          if (device.kind !== "block") return [];
+          const source = world.disks.find((each) => each.id === device.disk);
+          const frozen = { id: id("dsk"), size: source?.size ?? 0, ready: true, frozen: true, ...described({}, machine), made: now(), ...(source?.says ? { says: structuredClone(source.says) } : {}) };
+          world.disks.push(frozen);
+          emit(world, { what: "disk-created", disk: frozen.id });
+          return [{ name: device.name, disk: frozen.id }];
+        });
+        const point = { id: id("pnt"), of: machine.id, ...described(request, machine), shape: structuredClone(machine.shape), disks, ready: false, made: now() };
+        world.points.push(point);
+        emit(world, { what: "point-captured", point: point.id, of: machine.id });
+        later(2500, 5000, () => {
+          const now = world.points.find((each) => each.id === point.id);
+          if (!now) return;
+          now.ready = true;
+          emit(world, { what: "point-ready", point: now.id, of: now.of });
+        });
+        return point;
+      }),
+    move: (request) =>
+      write(ctx, (world) => {
+        const machine = world.machines.find((each) => each.id === request.machine);
+        if (!machine) return noSuchMachine(request.machine);
+        if (request.to) {
+          const bad = node(world, request.to);
+          if (bad) return bad;
+        }
+        if (moving(machine) || machine.phase !== "running") return wrongPhase(machine.phase);
+        const to = request.to ?? place(world, machine.on);
+        if (!to) return noRoom;
+        move(world, machine, to);
+        return machine;
+      }),
+    resize: (request) =>
+      write(ctx, (world) => {
+        const machine = phased(world, request.machine, ["running"]);
+        if ("failure" in machine) return machine;
+        const most = machine.shape.most ?? { cpus: machine.shape.cpus, memory: machine.shape.memory };
+        if ((request.cpus ?? 0) > most.cpus || (request.memory ?? 0) > most.memory) return { failure: "invalid" as const, reason: "more than the machine can be grown to" as const, most };
+        if (request.cpus) machine.shape.cpus = request.cpus;
+        if (request.memory) machine.shape.memory = request.memory;
+        changed(world, "machine", machine.id);
+        return machine;
+      }),
+    plug: (request) =>
+      write(ctx, (world) => {
+        const machine = phased(world, request.machine, ["running", "stopped"]);
+        if ("failure" in machine) return machine;
+        if (machine.shape.devices.some((device) => device.name === request.device.name)) {
+          return { failure: "conflict" as const, reason: "the machine has a block or a net of this name already" as const, name: request.device.name };
+        }
+        const trouble = checkDevice(world, request.device, machine.id);
+        if (trouble) return trouble;
+        machine.shape.devices.push(withAddress(world, request.device));
+        changed(world, "machine", machine.id);
+        return machine;
+      }),
+    unplug: (request) =>
+      write(ctx, (world) => {
+        const machine = phased(world, request.machine, ["running", "stopped"]);
+        if ("failure" in machine) return machine;
+        if (request.name === "boot") return { failure: "conflict" as const, reason: "a machine cannot lose the block it starts from" as const, block: request.name };
+        if (!machine.shape.devices.some((device) => device.name === request.name)) return { failure: "missing" as const, reason: "the machine has no block or net of this name" as const, name: request.name };
+        machine.shape.devices = machine.shape.devices.filter((device) => device.name !== request.name);
+        changed(world, "machine", machine.id);
+        return machine;
+      }),
+    egress: (request) =>
+      write(ctx, (world) => {
+        const machine = found(world, request.machine);
+        if ("failure" in machine) return machine;
+        const net = machine.shape.devices.find((device) => device.kind === "net" && device.name === request.net);
+        if (!net || net.kind !== "net") return { failure: "missing" as const, reason: "the machine has no block or net of this name" as const, name: request.net };
+        net.egress = request.egress;
+        changed(world, "machine", machine.id);
+        return machine;
+      }),
+    console: (request) =>
+      stream<Chunk, Chunk, NoSuchMachine | WrongPhase>(ctx, (world, out) => {
+        const machine = world.machines.find((each) => each.id === request.machine);
+        if (!machine) return out.end(noSuchMachine(request.machine));
+        if (machine.phase !== "running") return out.end(wrongPhase(machine.phase));
+        const lines = bootLog(machine, machine.shape.kind === "efi");
+        const tree = treeOf(world, machine);
+        const write = (text: string): void => out.item({ bytes: encode(text) });
+        const pending: string[] = [];
+        let current: ReturnType<typeof shell> | undefined;
+        const open = (): void => {
+          current = shell(machine, tree, "root", { write, exit: () => out.after(600, open) });
+          for (const text of pending.splice(0)) current.type(text);
+        };
+        let index = 0;
+        const tick = (): void => {
+          if (index < lines.length) {
+            write(`${lines[index]}\r\n`);
+            index++;
+            out.after(index < 4 ? 60 : 30 + Math.floor(Math.random() * 120), tick);
+          } else open();
+        };
+        out.after(0, tick);
+        const watch = (): void => {
+          const now = world.machines.find((each) => each.id === machine.id);
+          if (!now) out.end(noSuchMachine(machine.id));
+          else if (now.phase !== "running" && now.phase !== "paused") {
+            write("\r\n[ virtax ] the machine stopped\r\n");
+            out.end();
+          }
+        };
+        out.every(800, 1200, watch);
+        return {
+          send: (chunk) => {
+            const text = decode(chunk.bytes);
+            if (current) current.type(text);
+            else pending.push(text);
+          },
+        };
+      }),
+  };
+}

@@ -13,6 +13,8 @@ function day(at: Date, withYear: boolean): string {
   return withYear ? `${at.getDate()} ${months[at.getMonth()]} ${at.getFullYear()}` : `${at.getDate()} ${months[at.getMonth()]}`;
 }
 
+const zoned = new Intl.DateTimeFormat("en-GB", { timeZoneName: "short" });
+
 export function ago(at: Date, now: number): string {
   const seconds = Math.round((at.getTime() - now) / 1000);
   const span = Math.abs(seconds);
@@ -39,7 +41,7 @@ export function written(at: Date, form: Form, now: number): string {
 }
 
 export function exactly(at: Date): string {
-  const zone = new Intl.DateTimeFormat("en-GB", { timeZoneName: "short" }).formatToParts(at).find((part) => part.type === "timeZoneName")?.value ?? "";
+  const zone = zoned.formatToParts(at).find((part) => part.type === "timeZoneName")?.value ?? "";
   return `${day(at, true)} ${two(at.getHours())}:${two(at.getMinutes())}:${two(at.getSeconds())} ${zone}`.trim();
 }
 

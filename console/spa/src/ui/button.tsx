@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
+import { cloneElement, createContext, useContext, useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { Loader2 } from "lucide-react";
 import { cn } from "@/ui/lib/utils";
 import { Button as ShadcnButton } from "@/ui/shadcn/button";
@@ -13,7 +13,21 @@ export type Size = "small" | "normal";
 export const InDialog = createContext(false);
 
 export function Hint({ says, children }: { says?: ReactNode; children: ReactElement }) {
+  const [armed, setArmed] = useState(false);
   if (says === undefined || says === null || says === false || says === "") return children;
+  if (!armed) {
+    const own = children.props as { onPointerEnter?: (event: unknown) => void; onFocus?: (event: unknown) => void };
+    return cloneElement(children as ReactElement<Record<string, unknown>>, {
+      onPointerEnter: (event: unknown) => {
+        own.onPointerEnter?.(event);
+        setArmed(true);
+      },
+      onFocus: (event: unknown) => {
+        own.onFocus?.(event);
+        setArmed(true);
+      },
+    });
+  }
   return (
     <TooltipProvider delayDuration={400}>
       <Tooltip>
