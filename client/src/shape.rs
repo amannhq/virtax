@@ -3,7 +3,7 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use prost::bytes::Bytes;
 use prost_reflect::{
     DescriptorPool, DynamicMessage, EnumDescriptor, FieldDescriptor, Kind, MapKey,
@@ -90,6 +90,10 @@ impl Failed {
     }
 }
 
+pub fn pool() -> &'static DescriptorPool {
+    &POOL
+}
+
 pub fn descriptor(full_name: &str) -> Option<MessageDescriptor> {
     POOL.get_message_by_name(full_name)
 }
@@ -97,17 +101,52 @@ pub fn descriptor(full_name: &str) -> Option<MessageDescriptor> {
 pub fn answer<M: prost::Message>(message: &M, full_name: &str) -> Value {
     descriptor(full_name)
         .and_then(|found| DynamicMessage::decode(found, message.encode_to_vec().as_slice()).ok())
-        .map_or(Value::Null, |dynamic| shape(&dynamic))
+        .map_or(Value::Null, |dynamic| answer_to_json(&dynamic))
 }
 
-pub fn shape(message: &DynamicMessage) -> Value {
+pub fn answer_to_json(message: &DynamicMessage) -> Value {
     write(message)
+}
+
+pub fn to_json(message: &DynamicMessage) -> Value {
+    match form(&message.descriptor()) {
+        Form::Answer(_) => {
+            let mut out = Map::new();
+            fields(message, &mut out);
+            Value::Object(out)
+        }
+        _ => write(message),
+    }
 }
 
 pub fn request(json: &Value, full_name: &str) -> Result<DynamicMessage, ShapeError> {
     let found =
         descriptor(full_name).ok_or_else(|| ShapeError::NoSuchMessage(full_name.to_owned()))?;
     read(&found, json)
+}
+
+pub fn from_json(descriptor: MessageDescriptor, json: Value) -> Result<DynamicMessage, ShapeError> {
+    read(&descriptor, &json)
+}
+
+pub fn case_from_json(
+    outer: MessageDescriptor,
+    case: &FieldDescriptor,
+    json: Value,
+) -> Result<DynamicMessage, ShapeError> {
+    let mut message = DynamicMessage::new(outer);
+    let value = match case.kind() {
+        Kind::Message(inner) if !case.is_list() && !case.is_map() => {
+            Wire::Message(read(&inner, &json)?)
+        }
+        _ => read_value(case, &json)?,
+    };
+    message.set_field(case, value);
+    Ok(message)
+}
+
+pub fn lone_oneof(descriptor: &MessageDescriptor) -> Option<OneofDescriptor> {
+    only_oneof(descriptor)
 }
 
 pub fn said(json: &Value, full_name: &str, at: Said) -> Result<DynamicMessage, ShapeError> {
@@ -124,23 +163,23 @@ pub fn said(json: &Value, full_name: &str, at: Said) -> Result<DynamicMessage, S
         .fields()
         .nth(index)
         .ok_or_else(|| ShapeError::NoSuchMessage(full_name.to_owned()))?;
-    let mut message = DynamicMessage::new(found);
     let value = match case.kind() {
-        Kind::Message(inner) => Wire::Message(read(&inner, json)?),
+        Kind::Message(_) => json.clone(),
         _ => {
             let object = object(json, case.json_name())?;
             if let Some(other) = object.keys().find(|key| *key != case.json_name()) {
                 return Err(ShapeError::Unknown(other.clone()));
             }
-            let given = object.get(case.json_name()).ok_or(ShapeError::Wrong {
-                field: case.json_name().to_owned(),
-                expected: "given",
-            })?;
-            read_value(&case, given)?
+            object
+                .get(case.json_name())
+                .cloned()
+                .ok_or(ShapeError::Wrong {
+                    field: case.json_name().to_owned(),
+                    expected: "given",
+                })?
         }
     };
-    message.set_field(&case, value);
-    Ok(message)
+    case_from_json(found, &case, value)
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -164,7 +203,7 @@ struct RpcStatus {
 fn detail(any: &Any) -> Option<Map<String, Value>> {
     let name = any.type_url.rsplit('/').next()?;
     let dynamic = DynamicMessage::decode(descriptor(name)?, any.value.as_slice()).ok()?;
-    match write(&dynamic) {
+    match to_json(&dynamic) {
         Value::Object(fields) => Some(fields),
         _ => None,
     }
@@ -616,7 +655,10 @@ fn take_field(
         }
         return Ok(());
     }
-    match given.remove(field.json_name()) {
+    let said = given
+        .remove(field.json_name())
+        .or_else(|| given.remove(field.name()));
+    match said {
         None | Some(Value::Null) => Ok(()),
         Some(value) => {
             message.set_field(field, read_value(field, &value)?);
@@ -895,21 +937,18 @@ fn read_single(kind: &Kind, json: &Value, name: &str) -> Result<Wire, ShapeError
             .as_f64()
             .map(|value| Wire::F32(value as f32))
             .ok_or(wrong("a number")),
-        Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => json
-            .as_i64()
+        Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => signed(json)
             .and_then(|value| i32::try_from(value).ok())
             .map(Wire::I32)
             .ok_or(wrong("a whole number")),
         Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 => {
-            json.as_i64().map(Wire::I64).ok_or(wrong("a whole number"))
+            signed(json).map(Wire::I64).ok_or(wrong("a whole number"))
         }
-        Kind::Uint32 | Kind::Fixed32 => json
-            .as_u64()
+        Kind::Uint32 | Kind::Fixed32 => unsigned(json)
             .and_then(|value| u32::try_from(value).ok())
             .map(Wire::U32)
             .ok_or(wrong("a whole number, not below 0")),
-        Kind::Uint64 | Kind::Fixed64 => json
-            .as_u64()
+        Kind::Uint64 | Kind::Fixed64 => unsigned(json)
             .map(Wire::U64)
             .ok_or(wrong("a whole number, not below 0")),
         Kind::Bool => json.as_bool().map(Wire::Bool).ok_or(wrong("true or false")),
@@ -919,10 +958,15 @@ fn read_single(kind: &Kind, json: &Value, name: &str) -> Result<Wire, ShapeError
             .ok_or(wrong("a string")),
         Kind::Bytes => json
             .as_str()
-            .and_then(|text| STANDARD.decode(text).ok())
+            .and_then(base64)
             .map(|bytes| Wire::Bytes(Bytes::from(bytes)))
             .ok_or(wrong("base64")),
         Kind::Enum(owner) => {
+            if let Some(number) = json.as_i64().and_then(|number| i32::try_from(number).ok())
+                && owner.get_value(number).is_some()
+            {
+                return Ok(Wire::EnumNumber(number));
+            }
             let word = json.as_str().ok_or(wrong("a name"))?;
             owner
                 .values()
@@ -935,6 +979,20 @@ fn read_single(kind: &Kind, json: &Value, name: &str) -> Result<Wire, ShapeError
         }
         Kind::Message(inner) => read(inner, json).map(Wire::Message),
     }
+}
+
+fn signed(json: &Value) -> Option<i64> {
+    json.as_i64().or_else(|| json.as_str()?.parse().ok())
+}
+
+fn unsigned(json: &Value) -> Option<u64> {
+    json.as_u64().or_else(|| json.as_str()?.parse().ok())
+}
+
+fn base64(text: &str) -> Option<Vec<u8>> {
+    [STANDARD, URL_SAFE, STANDARD_NO_PAD, URL_SAFE_NO_PAD]
+        .iter()
+        .find_map(|engine| engine.decode(text).ok())
 }
 
 #[cfg(test)]
@@ -1371,7 +1429,8 @@ mod tests {
                 },
             ]
         );
-        let shaped = shape(&request(&given, "virtax.control.machine.CreateRequest").expect("read"));
+        let shaped =
+            answer_to_json(&request(&given, "virtax.control.machine.CreateRequest").expect("read"));
         assert_eq!(shaped["from"], given["from"]);
         assert_eq!(shaped["env"], given["env"]);
         assert_eq!(shaped["devices"], given["devices"]);
@@ -1390,7 +1449,8 @@ mod tests {
                 disk: "dsk-2".into()
             }))
         );
-        let shaped = shape(&request(&given, "virtax.control.machine.CreateRequest").expect("read"));
+        let shaped =
+            answer_to_json(&request(&given, "virtax.control.machine.CreateRequest").expect("read"));
         assert_eq!(shaped, given);
     }
 
@@ -1497,7 +1557,7 @@ mod tests {
         )
         .expect("the start");
         assert_eq!(
-            shape(&to_port),
+            answer_to_json(&to_port),
             json!({"request": "start", "machine": "mac-1", "to": {"port": 22, "address": "127.0.0.1"}})
         );
         let to_socket = said(

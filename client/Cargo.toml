@@ -24,6 +24,7 @@ protox.workspace = true
 
 [dev-dependencies]
 virtax-machine.workspace = true
+virtax-program.workspace = true
 tokio-stream = { workspace = true, features = ["sync"] }
 
 [lints]
