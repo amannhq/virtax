@@ -101,6 +101,15 @@ impl worker::reach_server::Reach for FakeWorker {
         &self,
         request: Request<Streaming<worker::CallRequest>>,
     ) -> Result<Response<Answers<worker::Chunk>>, Status> {
+        if request
+            .metadata()
+            .get("authorization")
+            .is_none_or(|proof| proof.to_str().ok() != Some("Bearer node key"))
+        {
+            return Err(Status::permission_denied(
+                "the call does not carry the cluster's node key",
+            ));
+        }
         let mut said = request.into_inner();
         let Some(worker::CallRequest {
             request: Some(worker::call_request::Request::Start(start)),
@@ -110,8 +119,15 @@ impl worker::reach_server::Reach for FakeWorker {
                 "a call starts with its machine and method",
             ));
         };
-        if start.machine != "m1" {
-            return Err(Status::not_found("no such machine"));
+        match start.machine.as_str() {
+            "m1" => {}
+            "paused" => {
+                return Err(Status::failed_precondition(
+                    "the machine cannot do this in the phase it is in",
+                ));
+            }
+            "silent" => return Err(Status::unavailable("nothing inside the machine answers")),
+            _ => return Err(Status::not_found("no such machine")),
         }
         let path = PathAndQuery::try_from(start.method)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;

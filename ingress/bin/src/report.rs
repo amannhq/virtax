@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
+use virtax_cluster::proof::NodeProof;
 use virtax_cluster::proto::nodes_client::NodesClient;
 use virtax_cluster::proto::{Dns, HereRequest, IngressConfig as Config};
 use virtax_cluster::{Control, NodeName, ports};
@@ -26,14 +27,18 @@ pub async fn report(
     from: NodeName,
     config: IngressConfig,
     controls: Vec<Control>,
+    proof: NodeProof,
     stop: CancellationToken,
 ) {
     let request = here(&from, &config);
-    let clients: Vec<(Control, NodesClient<_>)> = controls
+    let clients: Vec<_> = controls
         .into_iter()
         .filter_map(|control| {
             match virtax_program::tcp_channel(control.at.as_str(), ports::NODES) {
-                Ok(channel) => Some((control, NodesClient::new(channel))),
+                Ok(channel) => Some((
+                    control,
+                    NodesClient::with_interceptor(channel, proof.carry()),
+                )),
                 Err(error) => {
                     tracing::warn!(control = %control.name, %error, "cannot reach a control node");
                     None

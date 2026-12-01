@@ -1,0 +1,83 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+host=ctl-0
+control_dir=${CONTROL_DIR:-/var/tmp/virtax-control}
+control_api=${CONTROL_API:-10.20.63.10:7400}
+place=/var/tmp/virtax-ingress/join
+name=virtax-ingress-try
+at=127.0.77.4
+
+say() {
+    printf '\n== %s\n' "$*"
+}
+
+remote() {
+    ssh "$host" "$@"
+}
+
+api() {
+    remote "cd $control_dir && ./grpcurl -plaintext -import-path proto -proto virtax/control/cluster.proto $([ -n "${2:-}" ] && printf -- "-d '%s'" "$2") $control_api virtax.control.cluster.Cluster/$1"
+}
+
+cleanup() {
+    say "cleaning up on $host"
+    api Leave "{\"node\": \"$name\"}" >/dev/null 2>&1 || true
+    remote bash -s -- "$place" <<'SCRIPT' || true
+set -u
+place=$1
+if [ -s "$place/ingress.pid" ]; then
+    pid=$(cat "$place/ingress.pid")
+    kill "$pid" 2>/dev/null
+    for _ in $(seq 100); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -9 "$pid" 2>/dev/null
+fi
+rm -rf "$place"
+rmdir --ignore-fail-on-non-empty "$(dirname "$place")" 2>/dev/null
+echo "the ingress node left the cluster and $place is gone"
+SCRIPT
+}
+
+say "building virtax-ingress"
+cargo build --release -p virtax-ingress
+
+trap cleanup EXIT
+remote "mkdir -p $place"
+scp -q target/release/virtax-ingress "$host:$place/virtax-ingress"
+
+say "the ingress node's configuration: the control node's common part, and its own"
+remote bash -s -- "$control_dir/ctl-0.toml" "$place" "$name" "$at" <<'SCRIPT'
+set -euo pipefail
+control=$1 place=$2 name=$3 at=$4
+{
+    sed -n '/^\[common\]/,/^\[/{/^\[own\]/d;p}' "$control"
+    printf '[own]\nname = "%s"\nat = "%s"\nlisten = "%s"\naddresses = []\nkeep = "%s/keep"\n' \
+        "$name" "$at" "$at" "$place"
+} > "$place/ingress.toml"
+chmod 600 "$place/ingress.toml"
+grep -v -E '^(kek|node_key) *=' "$place/ingress.toml"
+SCRIPT
+
+say "joining the cluster as an ingress node"
+api Join "{\"node\": {\"ingress\": {\"name\": \"$name\", \"at\": \"$at\"}}}"
+
+say "starting the ingress node"
+remote "cd $place && VIRTAX_LOG=info setsid nohup ./virtax-ingress --config ingress.toml < /dev/null > ingress.log 2>&1 & echo \$! > $place/ingress.pid"
+for _ in $(seq 100); do
+    remote "grep -q \"learned the cluster's state\" $place/ingress.log" && break
+    sleep 0.2
+done
+
+say "what it learned"
+remote "grep -E \"learned the cluster's state|listening|ERROR|WARN\" $place/ingress.log | sed 's/\x1b\[[0-9;]*m//g' | tail -5"
+
+say "the control node's nodes"
+api Nodes
+
+say "the ingress node's report reaches the control node: its health after $((report_wait = 12))s"
+sleep "$report_wait"
+api Node "{\"node\": \"$name\"}"

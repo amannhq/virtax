@@ -55,6 +55,45 @@ async fn run(handle: &Handle<Client>, command: &str) -> (Vec<u8>, Option<u32>) {
     (output, status)
 }
 
+fn free(address: IpAddr) -> u16 {
+    std::net::TcpListener::bind(SocketAddr::new(address, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+async fn refused(at: SocketAddr, host: &PrivateKey, known: &PrivateKey) -> (String, Option<u32>) {
+    let mut handle = client::connect(
+        Arc::new(client::Config::default()),
+        at,
+        Client(host.public_key().clone()),
+    )
+    .await
+    .unwrap();
+    let signed = handle
+        .authenticate_publickey(
+            "anyone",
+            PrivateKeyWithHashAlg::new(Arc::new(known.clone()), None),
+        )
+        .await
+        .unwrap();
+    assert!(signed.success());
+    let mut channel = handle.channel_open_session().await.unwrap();
+    channel.exec(true, "true").await.unwrap();
+    let mut errors = Vec::new();
+    let mut status = None;
+    while let Some(message) = channel.wait().await {
+        match message {
+            ChannelMsg::ExtendedData { data, .. } => errors.extend_from_slice(&data),
+            ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    (String::from_utf8(errors).unwrap(), status)
+}
+
 #[tokio::test]
 async fn reaches_init_through_the_worker_the_machine_is_on() {
     let directory = tempfile::tempdir().unwrap();
@@ -64,11 +103,10 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
     let on_worker = IpAddr::V4(loopback());
     worker::start(on_worker, root.clone()).await;
 
-    let port = std::net::TcpListener::bind(SocketAddr::new(address, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free(address);
+    let paused = free(address);
+    let silent = free(address);
+    let gone = free(address);
     let host = key(1);
     let known = key(2);
     let config = directory.path().join("ingress.toml");
@@ -110,16 +148,55 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
             on = "worker-0"
             phase = "running"
 
+            [[machines]]
+            id = "paused"
+            on = "worker-0"
+            phase = "running"
+
+            [[machines]]
+            id = "silent"
+            on = "worker-0"
+            phase = "running"
+
+            [[machines]]
+            id = "gone"
+            on = "worker-0"
+            phase = "running"
+
+            [[gateways]]
+            id = "to-paused"
+            address = "{address}"
+            port = {paused}
+            to = "paused"
+            host-key = """{host}"""
+            keys = [{{ id = "known", key = "{known}" }}]
+
+            [[gateways]]
+            id = "to-silent"
+            address = "{address}"
+            port = {silent}
+            to = "silent"
+            host-key = """{host}"""
+            keys = [{{ id = "known", key = "{known}" }}]
+
+            [[gateways]]
+            id = "to-gone"
+            address = "{address}"
+            port = {gone}
+            to = "gone"
+            host-key = """{host}"""
+            keys = [{{ id = "known", key = "{known}" }}]
+
             [[gateways]]
             id = "through-reach"
             address = "{address}"
             port = {port}
             to = "m1"
-            host-key = """{}"""
-            keys = [{{ id = "known", key = "{}" }}]
+            host-key = """{host}"""
+            keys = [{{ id = "known", key = "{known}" }}]
             "#,
-            host.to_openssh(LineEnding::LF).unwrap().as_str(),
-            known.public_key().to_openssh().unwrap()
+            host = host.to_openssh(LineEnding::LF).unwrap().as_str(),
+            known = known.public_key().to_openssh().unwrap(),
         ),
     )
     .unwrap();
@@ -148,7 +225,10 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
     .await
     .unwrap();
     let signed = handle
-        .authenticate_publickey("anyone", PrivateKeyWithHashAlg::new(Arc::new(known), None))
+        .authenticate_publickey(
+            "anyone",
+            PrivateKeyWithHashAlg::new(Arc::new(known.clone()), None),
+        )
         .await
         .unwrap();
     assert!(signed.success());
@@ -245,5 +325,16 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
 
     drop(stream);
     drop(handle);
+
+    let (said, status) = refused(SocketAddr::new(address, paused), &host, &known).await;
+    assert_eq!(said, "the machine cannot do this in the phase it is in\r\n");
+    assert_eq!(status, Some(1));
+    let (said, _) = refused(SocketAddr::new(address, silent), &host, &known).await;
+    assert_eq!(said, "nothing inside the machine answers\r\n");
+    let (said, _) = refused(SocketAddr::new(address, gone), &host, &known).await;
+    assert_eq!(
+        said,
+        "the machine is not on the worker it should be on; try again\r\n"
+    );
     assert!(running.stop().await.success());
 }

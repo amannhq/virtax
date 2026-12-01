@@ -448,7 +448,6 @@ pub type Learned = watch::Receiver<Arc<View>>;
 
 pub enum Source {
     File(PathBuf),
-    Cluster,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -471,10 +470,6 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 pub fn learn(source: Source, stop: CancellationToken) -> Result<Learned, Unreadable> {
     match source {
-        Source::Cluster => {
-            let (_, learned) = watch::channel(Arc::new(View::default()));
-            Ok(learned)
-        }
         Source::File(path) => {
             let text = read(&path)?;
             let (send, learned) = watch::channel(Arc::new(parse(&path, &text)?));

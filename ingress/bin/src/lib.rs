@@ -1,4 +1,5 @@
 pub mod addresses;
+pub mod cluster;
 pub mod configuration;
 pub mod dns;
 pub mod gateway;
@@ -8,8 +9,10 @@ pub mod state;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use tonic::transport::Server;
+use virtax_cluster::proof::NodeProof;
 use virtax_cluster::{Cluster, Ingress, Learner, Node, ports};
 
 use crate::configuration::Configuration;
@@ -32,17 +35,24 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         at: own.at,
     }));
     let controls = common.controls.clone();
-    let cluster = Cluster::new(node, common)?;
+    let proof = NodeProof::new(common.node_key.as_ref());
+    let kek = common.kek.clone();
 
     let stop = virtax_program::stop_on_signals()?;
-    let source = match flags.state {
-        Some(path) => Source::File(path),
-        None => Source::Cluster,
+    let (cluster, learned) = match flags.state {
+        Some(path) => (
+            Cluster::new(node, common)?,
+            state::learn(Source::File(path), stop.clone())?,
+        ),
+        None => {
+            let cluster = Cluster::start(node, common, &own.keep.join("ingress")).await?;
+            let learned = cluster::learn(Arc::clone(cluster.repository()), kek, stop.clone());
+            (cluster, learned)
+        }
     };
-    let learned = state::learn(source, stop.clone())?;
     let inside = match flags.fake_init {
         Some(root) => gateway::Backend::fake(root),
-        None => gateway::Backend::Reach(learned.clone()),
+        None => gateway::Backend::Reach(learned.clone(), proof.clone()),
     };
     tokio::spawn(gateway::serve(
         own.name.clone(),
@@ -58,6 +68,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         own.name.clone(),
         ingress,
         controls,
+        proof,
         stop.clone(),
     ));
 

@@ -1,0 +1,443 @@
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use tokio::sync::{broadcast, watch};
+use tokio_util::sync::CancellationToken;
+use virtax_cluster::configuration::SecretKey;
+use virtax_cluster::proto::{self, learner};
+use virtax_cluster::{NodeAddress, NodeName, Repository, kek};
+use virtax_machine::proto::device;
+use virtax_machine::{MachineId, Phase};
+
+use crate::addresses::AddressBlock;
+use crate::state::{
+    Certificate, CertificateId, Challenge, DnsName, DnsRecord, Gateway, GatewayId, Held, Host,
+    HostId, HostName, HostTarget, Learned, Machine, Mode, Range, RangeName, RangeUse, RecordKind,
+    SshKey, SshKeyId, View, Worker, Zone, ZoneId,
+};
+
+pub fn learn(
+    repository: Arc<Repository>,
+    kek: Option<SecretKey>,
+    stop: CancellationToken,
+) -> Learned {
+    let (send, learned) = watch::channel(Arc::new(view(&repository.state(), kek.as_ref())));
+    let Some(mut agreed) = repository.subscribe() else {
+        return learned;
+    };
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                next = agreed.recv() => match next {
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
+            }
+            while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) = agreed.try_recv() {}
+            let (at, _) = repository.agreed();
+            let view = view(&repository.state(), kek.as_ref());
+            tracing::info!(
+                at = at.0,
+                hosts = view.hosts.len(),
+                gateways = view.gateways.len(),
+                zones = view.zones.len(),
+                machines = view.machines.len(),
+                "learned the cluster's state"
+            );
+            send.send_replace(Arc::new(view));
+        }
+    });
+    learned
+}
+
+pub fn view(state: &proto::State, kek: Option<&SecretKey>) -> View {
+    View {
+        ranges: state.ranges.iter().filter_map(range).collect(),
+        workers: state.members.iter().filter_map(worker).collect(),
+        machines: state.machines.iter().map(machine).collect(),
+        hosts: state.hosts.iter().filter_map(host).collect(),
+        zones: state.zones.iter().filter_map(zone).collect(),
+        certificates: state
+            .certificates
+            .iter()
+            .filter_map(|kept| certificate(kept, kek))
+            .collect(),
+        gateways: state
+            .gateways
+            .iter()
+            .filter_map(|kept| gateway(kept, kek))
+            .collect(),
+        challenges: state
+            .challenges
+            .iter()
+            .map(|challenge| Challenge {
+                token: challenge.token.clone(),
+                answer: challenge.answer.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn skipped<T, E: std::fmt::Display>(what: &str, id: &str, read: Result<T, E>) -> Option<T> {
+    read.map_err(|error| tracing::warn!(what, id, %error, "left out of what this node serves"))
+        .ok()
+}
+
+fn blocks(written: &[String]) -> Result<Vec<AddressBlock>, crate::addresses::NotABlock> {
+    written.iter().map(|block| block.parse()).collect()
+}
+
+fn from(written: &[String]) -> Result<Option<Vec<AddressBlock>>, crate::addresses::NotABlock> {
+    match written {
+        [] => Ok(None),
+        written => blocks(written).map(Some),
+    }
+}
+
+fn address(written: &str) -> Result<IpAddr, String> {
+    written
+        .parse()
+        .map_err(|_| format!("not an address: {written}"))
+}
+
+fn range(range: &proto::Range) -> Option<Range> {
+    let read = (|| {
+        Ok::<_, String>(Range {
+            name: RangeName::from(range.name.as_str()),
+            range_use: match range.r#use() {
+                proto::RangeUse::Ports => RangeUse::Ports,
+                proto::RangeUse::Hosts => RangeUse::Hosts,
+            },
+            blocks: blocks(&range.blocks).map_err(|error| error.to_string())?,
+            held: range
+                .held
+                .iter()
+                .map(|held| {
+                    Ok(Held {
+                        address: address(&held.address)?,
+                        by: NodeName::from(held.by.clone()),
+                    })
+                })
+                .collect::<Result<_, String>>()?,
+        })
+    })();
+    skipped("range", &range.name, read)
+}
+
+fn worker(member: &proto::Member) -> Option<Worker> {
+    match member.node.as_ref()?.kind.as_ref()? {
+        learner::Kind::Worker(worker) => Some(Worker {
+            name: NodeName::from(worker.name.clone()),
+            at: NodeAddress::from(worker.at.clone()),
+        }),
+        learner::Kind::Ingress(_) => None,
+    }
+}
+
+fn machine(placed: &proto::Placed) -> Machine {
+    let first = placed.shape.as_ref().and_then(|shape| {
+        shape.devices.iter().find_map(|device| match &device.kind {
+            Some(device::Kind::Net(net)) => Some(net),
+            _ => None,
+        })
+    });
+    Machine {
+        id: MachineId::from(placed.id.as_str()),
+        address: first
+            .and_then(|net| net.address.as_deref())
+            .and_then(|written| written.parse().ok()),
+        on: placed.on.clone().map(NodeName::from),
+        phase: match placed.phase() {
+            virtax_machine::proto::Phase::Stopped => Phase::Stopped,
+            virtax_machine::proto::Phase::Running => Phase::Running,
+            virtax_machine::proto::Phase::Paused => Phase::Paused,
+            virtax_machine::proto::Phase::Hibernated => Phase::Hibernated,
+        },
+    }
+}
+
+fn host(host: &proto::Host) -> Option<Host> {
+    let read = (|| {
+        let certificate = || {
+            host.certificate
+                .as_deref()
+                .map(CertificateId::from)
+                .ok_or_else(|| "an http or tls host has no certificate".to_owned())
+        };
+        let to = host
+            .to
+            .as_ref()
+            .ok_or_else(|| "the host points at nothing".to_owned())?;
+        Ok::<_, String>(Host {
+            id: HostId::from(host.id.as_str()),
+            hostname: HostName::try_from(host.hostname.clone())
+                .map_err(|error| error.to_string())?,
+            mode: match host.mode() {
+                proto::Mode::Http => Mode::Http {
+                    certificate: certificate()?,
+                },
+                proto::Mode::Tls => Mode::Tls {
+                    certificate: certificate()?,
+                },
+                proto::Mode::Pass => Mode::Pass,
+            },
+            to: HostTarget {
+                machine: MachineId::from(to.machine.as_str()),
+                port: u16::try_from(to.port).map_err(|_| format!("not a port: {}", to.port))?,
+            },
+            from: from(&host.from).map_err(|error| error.to_string())?,
+            proxy_protocol: host.proxy_protocol.unwrap_or(false),
+        })
+    })();
+    skipped("host", &host.id, read)
+}
+
+fn zone(zone: &proto::Zone) -> Option<Zone> {
+    let read = (|| {
+        Ok::<_, String>(Zone {
+            id: ZoneId::from(zone.id.as_str()),
+            domain: zone
+                .domain
+                .parse::<DnsName>()
+                .map_err(|error| error.to_string())?,
+            name_servers: zone
+                .name_servers
+                .iter()
+                .map(|name| name.parse::<DnsName>().map_err(|error| error.to_string()))
+                .collect::<Result<_, _>>()?,
+            records: zone
+                .records
+                .iter()
+                .map(|record| {
+                    Ok(DnsRecord {
+                        name: HostName::try_from(record.name.clone())
+                            .map_err(|error| error.to_string())?,
+                        kind: match record.kind() {
+                            proto::RecordKind::A => RecordKind::A,
+                            proto::RecordKind::Aaaa => RecordKind::Aaaa,
+                            proto::RecordKind::Cname => RecordKind::Cname,
+                            proto::RecordKind::Txt => RecordKind::Txt,
+                            proto::RecordKind::Mx => RecordKind::Mx,
+                            proto::RecordKind::Caa => RecordKind::Caa,
+                        },
+                        values: record.values.clone(),
+                        ttl: u32::try_from(record.ttl).unwrap_or(u32::MAX),
+                    })
+                })
+                .collect::<Result<_, String>>()?,
+        })
+    })();
+    skipped("zone", &zone.id, read)
+}
+
+fn opened(kek: Option<&SecretKey>, sealed: &[u8]) -> Result<String, String> {
+    let kek = kek.ok_or_else(|| "the configuration has no kek".to_owned())?;
+    let plain = kek::open(kek, sealed).map_err(|error| error.to_string())?;
+    String::from_utf8(plain).map_err(|_| "the key is not PEM".to_owned())
+}
+
+fn certificate(kept: &proto::KeptCertificate, kek: Option<&SecretKey>) -> Option<Certificate> {
+    let described = kept.certificate.as_ref()?;
+    let read = (|| {
+        if kept.chain.is_empty() || kept.key.is_empty() {
+            return Err("not issued".to_owned());
+        }
+        Ok::<_, String>(Certificate {
+            id: CertificateId::from(described.id.as_str()),
+            hostnames: described
+                .hostnames
+                .iter()
+                .map(|name| HostName::try_from(name.clone()).map_err(|error| error.to_string()))
+                .collect::<Result<_, _>>()?,
+            chain: kept.chain.clone(),
+            key: opened(kek, &kept.key)?,
+        })
+    })();
+    skipped("certificate", &described.id, read)
+}
+
+fn gateway(kept: &proto::KeptGateway, kek: Option<&SecretKey>) -> Option<Gateway> {
+    let described = kept.gateway.as_ref()?;
+    let read = (|| {
+        Ok::<_, String>(Gateway {
+            id: GatewayId::from(described.id.as_str()),
+            address: address(&described.address)?,
+            port: u16::try_from(described.port)
+                .map_err(|_| format!("not a port: {}", described.port))?,
+            to: described.to.as_deref().map(MachineId::from),
+            from: from(&described.from).map_err(|error| error.to_string())?,
+            host_key: opened(kek, &kept.host_key)?,
+            keys: described
+                .keys
+                .iter()
+                .map(|key| SshKey {
+                    id: SshKeyId::from(key.id.as_str()),
+                    key: key.key.clone(),
+                    users: (!key.users.is_empty()).then(|| key.users.clone()),
+                })
+                .collect(),
+        })
+    })();
+    skipped("gateway", &described.id, read)
+}
+
+#[cfg(test)]
+mod tests {
+    use virtax_machine::proto::{Device, NetDevice, Shape};
+
+    use super::*;
+
+    fn kek() -> SecretKey {
+        toml::Value::String("kek".to_owned()).try_into().unwrap()
+    }
+
+    fn state() -> proto::State {
+        let kek = kek();
+        proto::State {
+            ranges: vec![proto::Range {
+                name: "web".to_owned(),
+                r#use: proto::RangeUse::Hosts.into(),
+                blocks: vec!["198.51.100.0/28".to_owned()],
+                held: vec![proto::range::Held {
+                    address: "198.51.100.1".to_owned(),
+                    by: "ingress-0".to_owned(),
+                }],
+            }],
+            members: vec![proto::Member {
+                node: Some(proto::Learner {
+                    kind: Some(learner::Kind::Worker(proto::Worker {
+                        name: "worker-0".to_owned(),
+                        at: "10.0.0.7".to_owned(),
+                    })),
+                }),
+                ..Default::default()
+            }],
+            machines: vec![proto::Placed {
+                id: "m1".to_owned(),
+                shape: Some(Shape {
+                    devices: vec![Device {
+                        kind: Some(device::Kind::Net(NetDevice {
+                            name: "eth0".to_owned(),
+                            address: Some("10.1.0.2".to_owned()),
+                            ..Default::default()
+                        })),
+                    }],
+                    ..Default::default()
+                }),
+                on: Some("worker-0".to_owned()),
+                phase: virtax_machine::proto::Phase::Running.into(),
+                ..Default::default()
+            }],
+            hosts: vec![
+                proto::Host {
+                    id: "h1".to_owned(),
+                    hostname: "*.app.example.test".to_owned(),
+                    mode: proto::Mode::Http.into(),
+                    to: Some(proto::HostTarget {
+                        machine: "m1".to_owned(),
+                        port: 8080,
+                    }),
+                    certificate: Some("c1".to_owned()),
+                    ..Default::default()
+                },
+                proto::Host {
+                    id: "h2".to_owned(),
+                    hostname: "broken.example.test".to_owned(),
+                    mode: proto::Mode::Tls.into(),
+                    ..Default::default()
+                },
+            ],
+            certificates: vec![proto::KeptCertificate {
+                certificate: Some(proto::Certificate {
+                    id: "c1".to_owned(),
+                    hostnames: vec!["*.app.example.test".to_owned()],
+                    ..Default::default()
+                }),
+                key: kek::seal(&kek, b"KEY PEM").unwrap(),
+                chain: "CHAIN PEM".to_owned(),
+                ..Default::default()
+            }],
+            gateways: vec![proto::KeptGateway {
+                gateway: Some(proto::Gateway {
+                    id: "g1".to_owned(),
+                    address: "198.51.100.4".to_owned(),
+                    port: 2200,
+                    to: Some("m1".to_owned()),
+                    keys: vec![proto::SshKey {
+                        id: "k1".to_owned(),
+                        key: "ssh-ed25519 AAAA".to_owned(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                host_key: kek::seal(&kek, b"HOST KEY PEM").unwrap(),
+            }],
+            zones: vec![proto::Zone {
+                id: "z1".to_owned(),
+                domain: "example.test".to_owned(),
+                name_servers: vec!["ns1.example.test".to_owned()],
+                records: vec![proto::DnsRecord {
+                    name: "*.app.example.test".to_owned(),
+                    kind: proto::RecordKind::A.into(),
+                    values: vec!["198.51.100.1".to_owned()],
+                    ttl: 60,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            challenges: vec![proto::Http01 {
+                token: "t".to_owned(),
+                answer: "t.print".to_owned(),
+                hostname: "a.example.test".to_owned(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reads_what_the_ingress_serves_from_the_clusters_state() {
+        let view = view(&state(), Some(&kek()));
+        let node = NodeName::from("ingress-0".to_owned());
+        assert_eq!(
+            view.held_by(&node).collect::<Vec<_>>(),
+            vec![("198.51.100.1".parse().unwrap(), RangeUse::Hosts)]
+        );
+        let machine = view.machine(&MachineId::from("m1")).unwrap();
+        assert_eq!(machine.address, Some("10.1.0.2".parse().unwrap()));
+        assert_eq!(machine.phase, Phase::Running);
+        assert_eq!(
+            view.worker(&NodeName::from("worker-0".to_owned()))
+                .unwrap()
+                .at
+                .as_str(),
+            "10.0.0.7"
+        );
+        assert_eq!(view.hosts.len(), 1);
+        let host = view
+            .host_for(&"b.app.example.test".parse().unwrap())
+            .unwrap();
+        assert_eq!(
+            host.mode,
+            Mode::Http {
+                certificate: CertificateId::from("c1")
+            }
+        );
+        let certificate = view.certificate(&CertificateId::from("c1")).unwrap();
+        assert_eq!(certificate.key, "KEY PEM");
+        assert_eq!(certificate.chain, "CHAIN PEM");
+        assert_eq!(view.gateways[0].host_key, "HOST KEY PEM");
+        assert_eq!(view.gateways[0].keys[0].users, None);
+        assert_eq!(view.zones[0].records.len(), 1);
+        assert_eq!(view.challenge("t").unwrap().answer, "t.print");
+    }
+
+    #[test]
+    fn leaves_out_keys_it_cannot_open() {
+        let other: SecretKey = toml::Value::String("other".to_owned()).try_into().unwrap();
+        let view = view(&state(), Some(&other));
+        assert!(view.certificates.is_empty());
+        assert!(view.gateways.is_empty());
+        assert_eq!(view.hosts.len(), 1);
+    }
+}
