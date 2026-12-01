@@ -18,6 +18,7 @@ members = [
     "worker/kernel",
     "worker/network",
     "worker/network/maps",
+    "worker/network/try",
     "worker/storage",
     "worker/storage/pool",
     "worker/storage/pool/try",

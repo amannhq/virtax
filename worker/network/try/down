@@ -1,0 +1,25 @@
+#!/bin/bash
+set -uo pipefail
+
+host=${1:-ctl-0}
+work=/var/tmp/virtax-net
+
+ssh "$host" sudo bash -s <<REMOTE
+set -uo pipefail
+if [ -d $work/machines ]; then
+    for place in $work/machines/*/; do
+        [ -d "\$place" ] && $work/machine stop "\$(basename "\$place")"
+    done
+fi
+if [ -x $work/virtax-network-try ] && [ -f $work/host.json ]; then
+    $work/virtax-network-try --host $work/host.json remove
+fi
+if [ -f $work/rp_filter ]; then
+    sysctl -qw net.ipv4.conf.all.rp_filter=\$(cat $work/rp_filter)
+fi
+rm -rf $work
+ip -br link | grep virtax-net
+ls /sys/fs/bpf | grep virtax-net
+nft list tables | grep virtax-net
+echo "down: nothing of virtax-net is left on \$(hostname)"
+REMOTE

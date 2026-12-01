@@ -1,0 +1,18 @@
+#!/bin/bash
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-net-try}
+work=/var/tmp/virtax-net
+
+"$here/guest" "$cache" >/dev/null
+cd "$repository"
+cargo build --release --package virtax-vmm --package virtax-network-try
+follower=$(cargo test --release --package virtax-vmm --test up --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/up-[^"]*"' | cut -d'"' -f4)
+for host in "$@"; do
+    ssh "$host" "sudo mkdir -p $work && sudo chown \$(id -u) $work"
+    scp -q target/release/virtax-vmm target/release/virtax-network-try "$cache/vmlinuz" "$cache/root.ext4" "$here/machine" "$host:$work/"
+    scp -q "$follower" "$host:$work/follower"
+done
