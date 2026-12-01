@@ -11,17 +11,11 @@ pub enum Source {
     Worker,
     /// A guest service of the machine cannot be started.
     GuestServices,
+    /// A net or a disk cannot be given to the running machine or taken from it.
+    Devices,
     /// A disk the state takes away is still in use inside the machine.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "alter says it when its disk changes come")
-    )]
     DiskInUse,
     /// The vmm refuses the size the state wants the machine to have.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "alter says it when its resize comes")
-    )]
     Resize,
     /// Init could not set some of the variables of the machine's command.
     #[cfg_attr(

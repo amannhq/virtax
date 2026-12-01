@@ -11,8 +11,9 @@ use super::{STILL_AFTER, Worker, phase, refused};
 use crate::cluster::Cluster;
 use crate::link::Order;
 use crate::names::*;
-use crate::state::{Change, Disk, Machine, Net, Phase, State};
+use crate::state::{Disk, Machine, Net, Phase, State};
 use crate::vmm::Processes;
+use crate::waiting::{self, Source};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Has {
@@ -26,7 +27,6 @@ pub struct Has {
 pub struct Altered {
     sizes: BTreeMap<VolumeName, u64>,
     asked: Option<(u32, u64)>,
-    waiting: Option<String>,
 }
 
 impl From<&machine::Machine> for Has {
@@ -84,29 +84,13 @@ impl Told {
 
 impl<C: Cluster, P: Processes> Worker<C, P> {
     pub(super) async fn alter(&mut self, state: &State, id: &MachineId, wanted: &Machine) {
-        let why = match self.change(state, id, wanted).await {
-            Ok(why) => why,
-            Err(error) => Some(format!("{error:#}")),
-        };
-        self.waiting(id, why);
-    }
-
-    fn waiting(&mut self, id: &MachineId, why: Option<String>) {
-        let Some(running) = self.running.get_mut(id) else {
-            return;
-        };
-        if running.altered.waiting == why {
-            return;
+        match self.change(state, id, wanted).await {
+            Ok(()) => waiting::over(id, Source::Devices),
+            Err(error) => {
+                tracing::warn!(%id, "the machine is not changed yet: {error:#}");
+                waiting::says(id, Source::Devices, format!("{error:#}"));
+            }
         }
-        match &why {
-            Some(why) => tracing::warn!(%id, %why, "the machine is not changed yet"),
-            None => tracing::info!(%id, "the machine is changed as it is wanted"),
-        }
-        self.parts.cluster.register(Change::Waiting {
-            machine: id.clone(),
-            why: why.clone(),
-        });
-        running.altered.waiting = why;
     }
 
     async fn change(
@@ -114,14 +98,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         state: &State,
         id: &MachineId,
         wanted: &Machine,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<()> {
         let Some(running) = self.running.get(id) else {
-            return Ok(None);
+            return Ok(());
         };
         if running.phase != Phase::Running {
-            return Ok(None);
+            return Ok(());
         }
-        let mut why = None;
+        let mut in_use = Vec::new();
         let had = running.has.clone();
         for net in had
             .nets
@@ -146,16 +130,22 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         .await
                         .with_context(|| format!("disk {} cannot be taken away", disk.name))?;
                 }
-                false if self.telling_for(id) > STILL_AFTER => {
-                    why = Some(format!(
-                        "disk {} is still in use inside the machine and cannot be taken away",
-                        disk.name
-                    ));
-                }
+                false if self.telling_for(id) > STILL_AFTER => in_use.push(disk.name.0.clone()),
                 false => {
                     tracing::info!(%id, block = %disk.name, "the block leaves once init has let go of it");
                 }
             }
+        }
+        match in_use.is_empty() {
+            true => waiting::over(id, Source::DiskInUse),
+            false => waiting::says(
+                id,
+                Source::DiskInUse,
+                format!(
+                    "disk {} is still in use inside the machine and cannot be taken away",
+                    in_use.join(", ")
+                ),
+            ),
         }
         let has = self.has(id);
         for net in wanted
@@ -199,8 +189,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.untap_left(id, wanted, &told);
         self.remember_volumes(id, wanted);
         self.grow(state, id);
-        self.resize(id, wanted).await?;
-        Ok(why)
+        match self.resize(id, wanted).await {
+            Ok(()) => waiting::over(id, Source::Resize),
+            Err(error) => {
+                tracing::warn!(%id, "the machine is not resized yet: {error:#}");
+                waiting::says(id, Source::Resize, format!("{error:#}"));
+            }
+        }
+        Ok(())
     }
 
     async fn resize(&mut self, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
