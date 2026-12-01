@@ -73,7 +73,10 @@ pub struct Making {
         help = "the directory the command starts in, in place of the image's"
     )]
     pub workdir: Option<String>,
-    #[arg(long, help = "the user the command runs as, in place of the image's")]
+    #[arg(
+        long,
+        help = "the user the command runs as, by name or number, in place of the image's; root when neither names one"
+    )]
     pub user: Option<String>,
     #[arg(
         long,
@@ -81,6 +84,12 @@ pub struct Making {
         help = "what happens when the command ends: the machine stops, which is what happens unless said; or init starts the command again in the same machine, always or only when it failed"
     )]
     pub when_it_ends: Option<WhenItEnds>,
+    #[arg(
+        long,
+        value_name = "SIGNAL",
+        help = "the signal that asks the command to end when the machine is stopped, by its name, such as TERM or RTMIN+3, in place of the one the image names; TERM when the image names none"
+    )]
+    pub stop_signal: Option<String>,
     #[arg(
         long,
         add = completion::thing(Thing::GuestService),
@@ -261,6 +270,7 @@ impl Making {
             ("--workdir", self.workdir.is_some()),
             ("--user", self.user.is_some()),
             ("--when-it-ends", self.when_it_ends.is_some()),
+            ("--stop-signal", self.stop_signal.is_some()),
             ("--service", !self.service.is_empty()),
             ("--config", !services.config.is_empty()),
             ("--env", !inner.env.is_empty()),
@@ -304,7 +314,7 @@ impl Making {
                 workdir: self.workdir.clone(),
                 user: self.user.clone(),
                 when_it_ends: self.when_it_ends.map(|when| when_it_ends(when).into()),
-                stop_signal: None,
+                stop_signal: self.stop_signal.clone(),
             }),
             environment: Some(environment(inner)?),
             services: self::services(&self.service, services)?,

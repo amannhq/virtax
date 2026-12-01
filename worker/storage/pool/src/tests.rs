@@ -379,3 +379,40 @@ fn a_callback_may_wait_for_the_volume() {
     assert!(first.expect("reads") == whole[..4096]);
     assert!(second.expect("reads inside the callback") == whole[4096..]);
 }
+
+#[test]
+fn a_read_into_a_given_buffer_hands_that_buffer_back_and_a_shared_write_lets_go_of_its_bytes() {
+    let f = fake(Options::default(), 2);
+    let v = connect(&f, 2, Duration::from_secs(5));
+    let size = 1 << 20;
+    let data = bytes::Bytes::from(pattern(3, size));
+    let ours = data.clone();
+    let (tx, rx) = mpsc::channel();
+    v.write_bytes_then(0, data.slice(..), move |r| {
+        let _ = tx.send(r);
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("the write finishes")
+        .expect("the write succeeds");
+    drop(data);
+    assert!(
+        ours.is_unique(),
+        "the volume holds no share of the bytes once the write is done"
+    );
+    let buffer = vec![0u8; size];
+    let at = buffer.as_ptr();
+    let (tx, rx) = mpsc::channel();
+    v.read_into_then(0, buffer, move |r| {
+        let _ = tx.send(r);
+    });
+    let back = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the read finishes")
+        .expect("the read succeeds");
+    assert_eq!(
+        back.as_ptr(),
+        at,
+        "the read is done into the buffer it was given"
+    );
+    assert!(back[..] == ours[..]);
+}

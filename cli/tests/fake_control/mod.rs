@@ -23,7 +23,8 @@ use virtax_control_api::access::{
 use virtax_control_api::cluster::cluster_server::{Cluster, ClusterServer};
 use virtax_control_api::cluster::{
     DiskReady, DrainRequest, Event, EventsRequest, LeadershipAnswer, LeadershipRequest,
-    MachinePhase, NodesAnswer, NodesRequest, VersionAnswer, VersionRequest, event,
+    MachinePhase, NodeAnswer, NodeRequest, NodesAnswer, NodesRequest, VersionAnswer,
+    VersionRequest, event, node_answer,
 };
 use virtax_control_api::disk::disk_server::{Disk, DiskServer};
 use virtax_control_api::disk::{GetRequest, ListAnswer, ListRequest, ReadyRequest};
@@ -127,6 +128,24 @@ impl Cluster for Answers {
                 ),
             ],
             leader: Some("c-1".to_owned()),
+        }))
+    }
+
+    async fn node(&self, request: Request<NodeRequest>) -> Result<Response<NodeAnswer>, Status> {
+        let name = request.into_inner().node;
+        let mut found = member(
+            worker(&name),
+            Membership::Serving,
+            Some(Placement::Included),
+        );
+        if name == "w-1" {
+            found.cpus = Some(8);
+            found.memory_total = Some(32 << 30);
+            found.memory_in_use = Some(10 << 30);
+            found.memory_given = Some(40 << 30);
+        }
+        Ok(Response::new(NodeAnswer {
+            node: Some(node_answer::Node::Member(found)),
         }))
     }
 

@@ -173,24 +173,42 @@ fn no_room(outcome: Outcome) {
     }
 }
 
-fn overcommit(state: &mut proto::State, most: proto::overcommit::Most) {
-    done::<proto::Noted>(apply(
+fn overcommit(state: &mut proto::State, name: &str, most: proto::overcommit::Most) {
+    let member = state
+        .members
+        .iter()
+        .find(|member| member_name(member) == Some(name))
+        .cloned()
+        .unwrap_or_default();
+    done::<proto::Member>(apply(
         state,
-        change(Change::SetOvercommit(proto::SetOvercommit {
+        change(Change::Capacity(proto::Capacity {
+            node: String::from(name),
+            cpus: member.cpus.unwrap_or(0),
+            memory_total: member.memory_total.unwrap_or(0),
             overcommit: Some(proto::Overcommit { most: Some(most) }),
+            ..Default::default()
         })),
     ));
 }
 
 fn strict(state: &mut proto::State) {
-    overcommit(state, proto::overcommit::Most::Times(1.0));
+    let sized: Vec<String> = state
+        .members
+        .iter()
+        .filter(|member| member.memory_total.is_some())
+        .filter_map(|member| member_name(member).map(String::from))
+        .collect();
+    for name in sized {
+        overcommit(state, &name, proto::overcommit::Most::Times(1.0));
+    }
 }
 
 fn two_workers() -> proto::State {
     let mut state = proto::State::default();
-    strict(&mut state);
     worker(&mut state, "big", 16, 20 << 30);
     worker(&mut state, "small", 8, 10 << 30);
+    strict(&mut state);
     state
 }
 
@@ -252,6 +270,7 @@ fn a_worker_a_caller_names_is_checked_and_a_move_goes_where_there_is_room() {
     no_room(apply(&mut state, moving("small")));
     no_room(apply(&mut state, moving("")));
     worker(&mut state, "other", 4, 1 << 30);
+    strict(&mut state);
     let moved: proto::Placed = done(apply(&mut state, moving("")));
     assert_eq!(moved.moving.as_deref(), Some("other"));
     no_room(apply(&mut state, bare_machine("m11", "d11", "other")));
@@ -304,8 +323,8 @@ fn a_worker_that_has_not_said_its_size_is_picked_only_when_no_other_has_room() {
             kind: proto::NodeKind::Worker as i32,
         })),
     ));
-    strict(&mut state);
     worker(&mut state, "said", 4, 1 << 30);
+    strict(&mut state);
     assert_eq!(state.members[0].cpus, None);
     assert_eq!(state.members[0].memory_total, None);
     disk(&mut state, "d0");
@@ -344,10 +363,10 @@ fn make(state: &mut proto::State, count: usize) -> Vec<Outcome> {
 
 fn one_worker(most: Option<proto::overcommit::Most>) -> proto::State {
     let mut state = proto::State::default();
-    if let Some(most) = most {
-        overcommit(&mut state, most);
-    }
     worker(&mut state, "w", 64, 10 << 30);
+    if let Some(most) = most {
+        overcommit(&mut state, "w", most);
+    }
     state
 }
 
@@ -415,5 +434,52 @@ fn a_changed_ratio_moves_and_stops_nothing() {
     let before = state.machines.clone();
     strict(&mut state);
     assert_eq!(state.machines, before);
+    no_room(make(&mut state, 1).remove(0));
+}
+
+#[test]
+fn each_worker_takes_what_its_own_ratio_allows() {
+    let mut state = proto::State::default();
+    worker(&mut state, "four", 64, 10 << 30);
+    worker(&mut state, "one", 64, 10 << 30);
+    overcommit(&mut state, "four", proto::overcommit::Most::Times(4.0));
+    overcommit(&mut state, "one", proto::overcommit::Most::Times(1.0));
+    let mut on = Vec::new();
+    for outcome in make(&mut state, 50) {
+        match outcome {
+            Outcome::Done(answer) => on.push(answer.decode::<proto::Placed>().unwrap().on.unwrap()),
+            Outcome::Refused(refusal) => panic!("refused: {refusal:?}"),
+        }
+    }
+    let count = |name: &str| on.iter().filter(|on| *on == name).count();
+    assert_eq!((count("four"), count("one")), (40, 10));
+    no_room(make(&mut state, 1).remove(0));
+}
+
+#[test]
+fn a_worker_with_the_ratio_disabled_beside_one_held_to_its_size() {
+    let mut state = proto::State::default();
+    worker(&mut state, "free", 64, 10 << 30);
+    worker(&mut state, "held", 64, 10 << 30);
+    overcommit(&mut state, "free", proto::overcommit::Most::Disabled(true));
+    overcommit(&mut state, "held", proto::overcommit::Most::Times(1.0));
+    let made = make(&mut state, 200);
+    assert!(
+        made.iter()
+            .all(|outcome| matches!(outcome, Outcome::Done(_)))
+    );
+    assert_eq!(super::place::given_to(&state, "held"), 10 << 30);
+    assert_eq!(super::place::given_to(&state, "free"), 190 << 30);
+}
+
+#[test]
+fn a_worker_that_has_not_said_a_ratio_counts_as_two() {
+    let mut state = one_worker(None);
+    assert_eq!(state.members[0].overcommit, None);
+    let made = make(&mut state, 20);
+    assert!(
+        made.iter()
+            .all(|outcome| matches!(outcome, Outcome::Done(_)))
+    );
     no_room(make(&mut state, 1).remove(0));
 }

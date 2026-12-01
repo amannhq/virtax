@@ -37,9 +37,9 @@ pub fn given_to(state: &proto::State, worker: &str) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-fn ratio(state: &proto::State) -> Option<f64> {
+fn ratio(member: &proto::Member) -> Option<f64> {
     use proto::overcommit::Most;
-    match state
+    match member
         .overcommit
         .as_ref()
         .and_then(|overcommit| overcommit.most)
@@ -70,7 +70,7 @@ fn takes(state: &proto::State, worker: &str, member: &proto::Member, cpus: u32, 
         clippy::cast_precision_loss,
         reason = "bytes of memory are far below 2^53"
     )]
-    let under = ratio(state).is_none_or(|times| given as f64 <= total as f64 * times);
+    let under = ratio(member).is_none_or(|times| given as f64 <= total as f64 * times);
     free && under
 }
 
@@ -149,6 +149,9 @@ pub fn capacity(state: &mut proto::State, change: proto::Capacity) -> Applied {
     member.memory_total = (change.memory_total != 0).then_some(change.memory_total);
     if change.memory_in_use.is_some() {
         member.memory_in_use = change.memory_in_use;
+    }
+    if change.overcommit.is_some() {
+        member.overcommit = change.overcommit;
     }
     Ok(Answer::of(&*member))
 }

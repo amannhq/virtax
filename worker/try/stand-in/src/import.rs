@@ -279,6 +279,7 @@ pub fn import(
         chunk: engine::CHUNK,
         segment: engine::SEGMENT,
         cluster: Arc::new(RecordCluster(cluster.clone())),
+        pieces: engine::PIECES,
     })?;
     let imported = engine.import(&layer.0.as_str().into(), file);
     engine.stop();
@@ -368,6 +369,7 @@ mod tests {
             chunk: engine::CHUNK,
             segment: engine::SEGMENT,
             cluster: Arc::new(RecordCluster(cluster.clone())),
+            pieces: engine::PIECES,
         })
         .unwrap();
         let disk = engine.warm(&"root".into()).unwrap();

@@ -211,6 +211,10 @@ impl Place {
     }
 
     fn worker_on(&self, node: &str, pool: Arc<dyn PoolIo>) -> Arc<Engine> {
+        self.worker_with(node, pool, virtax_storage::engine::PIECES)
+    }
+
+    fn worker_with(&self, node: &str, pool: Arc<dyn PoolIo>, pieces: usize) -> Arc<Engine> {
         let pools: HashMap<PoolName, Arc<dyn PoolIo>> =
             HashMap::from([(PoolName::from("pool-a"), pool)]);
         Engine::new(EngineConfig {
@@ -220,6 +224,7 @@ impl Place {
             chunk: self.chunk,
             segment: self.segment,
             cluster: self.record.view(node),
+            pieces,
         })
         .expect("an engine")
     }
@@ -881,6 +886,7 @@ fn a_flush_is_answered_while_nothing_has_reached_the_pool() {
         chunk: 2 * MIB,
         segment: 4 * MIB,
         cluster: record.view("worker-0"),
+        pieces: virtax_storage::engine::PIECES,
     })
     .expect("an engine");
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
@@ -1048,6 +1054,68 @@ impl PageSink for Sink {
     fn finish(&self) -> std::io::Result<()> {
         self.finished.store(true, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+#[test]
+fn memory_far_larger_than_the_pieces_an_engine_holds_is_saved_and_brought_back_whole_through_them()
+{
+    let place = Place::small();
+    let size = 96 * MIB;
+    let memory = pattern(31, size as usize);
+    let pages = vec![
+        Pages {
+            from: Bytes(0),
+            size: Bytes(3 * 4096),
+        },
+        Pages {
+            from: Bytes(MIB + 4096),
+            size: Bytes(90 * MIB),
+        },
+    ];
+    let layer = MemoryLayerName::try_from("point-burst").expect("a name");
+    let pieces = 4;
+    let saver = place.worker_with(
+        "worker-0",
+        Arc::clone(&place.pool) as Arc<dyn PoolIo>,
+        pieces,
+    );
+    let source = Source {
+        pages: pages.clone(),
+        memory: memory.clone(),
+        fail_after: None,
+        reads: AtomicU64::new(0),
+    };
+    saver.save_memory(&layer, &source).expect("save");
+    let (made, most_out) = saver.pieces();
+    assert!(
+        made <= pieces && most_out <= pieces,
+        "saving 90 MiB made {made} pieces, {most_out} out at once, for a pool of {pieces}"
+    );
+    let bringer = place.worker_with(
+        "worker-1",
+        Arc::clone(&place.pool) as Arc<dyn PoolIo>,
+        pieces,
+    );
+    let sink = Sink {
+        memory: Mutex::new(vec![0; size as usize]),
+        written: Mutex::new(Vec::new()),
+        finished: AtomicBool::new(false),
+    };
+    bringer.bring_memory(&layer, &sink).expect("bring");
+    assert!(sink.finished.load(Ordering::SeqCst));
+    let (made, most_out) = bringer.pieces();
+    assert!(
+        made <= pieces && most_out <= pieces,
+        "bringing 90 MiB made {made} pieces, {most_out} out at once, for a pool of {pieces}"
+    );
+    let brought = sink.memory.lock().expect("sink");
+    for run in &pages {
+        let (from, to) = (run.from.0 as usize, (run.from.0 + run.size.0) as usize);
+        assert!(
+            brought[from..to] == memory[from..to],
+            "the run at {from} came back whole"
+        );
     }
 }
 
@@ -1378,6 +1446,7 @@ fn on_the_pool() {
             chunk: 16 * MIB,
             segment: 64 * MIB,
             cluster: record.view(node),
+            pieces: virtax_storage::engine::PIECES,
         })
         .expect("an engine")
     };
@@ -1654,6 +1723,7 @@ fn bring_on_the_pool() {
             chunk: 16 * MIB,
             segment: 64 * MIB,
             cluster: record.view(node),
+            pieces: virtax_storage::engine::PIECES,
         })
         .expect("an engine")
     };

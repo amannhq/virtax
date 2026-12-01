@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use super::EngineError;
 use super::cluster::{AnyLayer, Asking, Cluster, PoolFull, Segment, Told};
+use super::pieces::Pieces;
 use super::place::Pools;
 use super::store::Stored;
 
@@ -17,6 +18,7 @@ pub struct Shared {
     pub segment: u64,
     pub chunk: u64,
     pub writer: Mutex<mpsc::Sender<Stored>>,
+    pub pieces: Pieces,
     stopped: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -29,6 +31,7 @@ impl Shared {
         cluster: Arc<dyn Cluster>,
         chunk: u64,
         writer: mpsc::Sender<Stored>,
+        pieces: Pieces,
     ) -> Self {
         Self {
             layers_root,
@@ -38,6 +41,7 @@ impl Shared {
             cluster,
             chunk,
             writer: Mutex::new(writer),
+            pieces,
             stopped: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
         }

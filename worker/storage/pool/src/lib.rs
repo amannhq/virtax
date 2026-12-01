@@ -20,7 +20,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 
 use crate::command::{Finish, Op, Work};
 use crate::controller::Controller;
@@ -297,11 +297,35 @@ impl PoolVolume {
         self.read_into(at, len, self.later(done));
     }
 
+    /// Reads `into.len()` bytes at `at` into `into`, and hands the same buffer
+    /// back filled: no buffer is allocated for the read. A failed read drops it.
+    /// `done` runs once, on one of the volume's few completion threads, never on the caller's.
+    pub fn read_into_then(
+        &self,
+        at: u64,
+        into: Vec<u8>,
+        done: impl FnOnce(Result<Vec<u8>, PoolError>) + Send + 'static,
+    ) {
+        self.read_into_buffer(at, BytesMut::from(Bytes::from(into)), self.later(done));
+    }
+
     /// `done` runs once, on one of the volume's few completion threads, never on the caller's.
     pub fn write_then(
         &self,
         at: u64,
         data: Arc<[u8]>,
+        done: impl FnOnce(Result<(), PoolError>) + Send + 'static,
+    ) {
+        self.write_from(at, Bytes::from_owner(data), self.later(done));
+    }
+
+    /// Writes `data` at `at` without copying it: the volume holds a share of
+    /// it until the write is done, and lets go of it before `done` is told.
+    /// `done` runs once, on one of the volume's few completion threads, never on the caller's.
+    pub fn write_bytes_then(
+        &self,
+        at: u64,
+        data: Bytes,
         done: impl FnOnce(Result<(), PoolError>) + Send + 'static,
     ) {
         self.write_from(at, data, self.later(done));
@@ -313,13 +337,22 @@ impl PoolVolume {
         len: usize,
         done: impl FnOnce(Result<Vec<u8>, PoolError>) + Send + 'static,
     ) {
+        self.read_into_buffer(at, BytesMut::zeroed(len), done);
+    }
+
+    fn read_into_buffer(
+        &self,
+        at: u64,
+        mut whole: BytesMut,
+        done: impl FnOnce(Result<Vec<u8>, PoolError>) + Send + 'static,
+    ) {
+        let len = whole.len();
         if let Err(e) = self.check(at, len as u64) {
             return done(Err(e));
         }
         if len == 0 {
-            return done(Ok(Vec::new()));
+            return done(Ok(Vec::from(whole)));
         }
-        let mut whole = BytesMut::zeroed(len);
         let works = self
             .pieces(at, len as u64, self.shared().limits.transfer)
             .map(|p| Work::Read {
@@ -334,7 +367,7 @@ impl PoolVolume {
     fn write_from(
         &self,
         at: u64,
-        data: Arc<[u8]>,
+        data: Bytes,
         done: impl FnOnce(Result<(), PoolError>) + Send + 'static,
     ) {
         if let Err(e) = self.check(at, data.len() as u64) {
@@ -411,7 +444,7 @@ impl PoolVolume {
     /// # Errors
     /// As [`PoolVolume::read`]. A write is safe only once a later [`PoolVolume::flush`] has succeeded.
     pub fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolError> {
-        let data: Arc<[u8]> = Arc::from(data);
+        let data = Bytes::copy_from_slice(data);
         wait(|done| self.write_from(at, data, done))
     }
 

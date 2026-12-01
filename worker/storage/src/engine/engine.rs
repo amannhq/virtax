@@ -67,6 +67,12 @@ impl From<StoreError> for EngineError {
 }
 
 impl Engine {
+    /// How many pieces of memory exist now, and the most that were ever out at
+    /// once: neither goes past the pieces the engine was given.
+    pub fn pieces(&self) -> (usize, usize) {
+        self.shared.pieces.counts()
+    }
+
     pub fn new(config: EngineConfig) -> Result<Arc<Engine>, EngineError> {
         let EngineConfig {
             node,
@@ -75,6 +81,7 @@ impl Engine {
             chunk,
             segment,
             cluster,
+            pieces,
         } = config;
         let valid = chunk >= BLOCK_U64
             && chunk.is_multiple_of(BLOCK_U64)
@@ -104,6 +111,7 @@ impl Engine {
                 cluster,
                 chunk,
                 writer,
+                super::pieces::Pieces::new(pieces.max(3), super::format::PIECE as usize),
             )),
             volumes: Arc::clone(&volumes),
             layers: Mutex::new(HashMap::new()),

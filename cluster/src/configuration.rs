@@ -346,8 +346,6 @@ pub struct Common {
     pub dead_after: Seconds,
     #[serde(default = "an_hour")]
     pub left_behind: Seconds,
-    #[serde(default)]
-    pub overcommit: Overcommit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
