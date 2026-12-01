@@ -579,6 +579,11 @@ impl Machine {
             return;
         };
         self.state().runs += 1;
+        match crate::locale::ensure(Path::new("/")) {
+            Ok(crate::locale::Wrote::Nothing) => {}
+            Ok(wrote) => tracing::info!(?wrote, "the image is given the locale C.UTF-8"),
+            Err(error) => tracing::warn!(%error, "cannot give the image a locale"),
+        }
         let machine = Arc::clone(self);
         let started = tokio::task::spawn_blocking(move || machine.start(&begun)).await;
         match started {

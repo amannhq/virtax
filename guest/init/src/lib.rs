@@ -12,6 +12,7 @@ mod handoff;
 mod hostname;
 mod kmsg;
 mod library;
+mod locale;
 mod log;
 mod machine;
 #[allow(dead_code)]
