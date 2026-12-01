@@ -386,7 +386,8 @@ export class Wire {
         const refused = await certificateOf(this.#outside, outside.port, outside.roots);
         if (refused !== undefined) throw this.#plain(refused);
       }
-      if (this.#closed || signal?.aborted || waiting.left() <= 0) throw this.#plain("does-not-answer");
+      if (signal?.aborted) throw signal.reason;
+      if (this.#closed || waiting.left() <= 0) throw this.#plain("does-not-answer");
       if (this.#outside === undefined) {
         if (this.#leader !== undefined) this.#leader = undefined;
         else this.#next += 1;
@@ -454,6 +455,7 @@ export class Wire {
         signal?.addEventListener("abort", abort, { once: true });
       };
       const give = (error: grpc.ServiceError) => {
+        if (signal?.aborted) return reject(signal.reason);
         const failure = this.#failed(error);
         watching?.failed(operation, failure);
         reject(failure);

@@ -39,6 +39,14 @@ pub trait Cluster: Send + Sync + 'static {
     fn secret(&self, _store: &str, _name: &str) -> Option<Vec<u8>> {
         None
     }
+
+    fn worker_at(&self, _worker: &NodeName) -> Option<std::net::Ipv4Addr> {
+        None
+    }
+
+    fn peer(&self, _worker: &NodeName) -> Option<crate::peers::Client> {
+        None
+    }
 }
 
 pub struct Local {

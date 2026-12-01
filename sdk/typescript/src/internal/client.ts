@@ -54,9 +54,9 @@ export class Client$ implements Client {
     this.events = new Events$(wire);
   }
 
-  async waitForReady<Thing extends Disk | Point>(thing: Thing, _options?: Cancel): Promise<Thing> {
-    if (thing.id.startsWith("dsk_")) return diskOut(await this.disk.readyRaw((thing as Disk).id)) as Thing;
-    return (await this.point.ready((thing as Point).id)) as Thing;
+  async waitForReady<Thing extends Disk | Point>(thing: Thing, options: Cancel = {}): Promise<Thing> {
+    if (thing.id.startsWith("dsk_")) return diskOut(await this.disk.readyRaw((thing as Disk).id, options)) as Thing;
+    return (await this.point.ready((thing as Point).id, options)) as Thing;
   }
 
   async close(): Promise<void> {
