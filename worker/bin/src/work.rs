@@ -2108,19 +2108,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 on: node.clone(),
             });
         }
-        let known = self
-            .until(
-                KNOWING,
-                "this worker's copy of the state to know the point",
-                |_| false,
-                |state, _| state.points.contains_key(point),
-            )
-            .await;
-        if let Err(error) = known {
-            tracing::warn!(%id, %point, "the point's state is not kept yet: {error:#}");
-        } else {
-            self.keep(point, &taken);
-        }
+        self.keep(point, &taken).await;
         let regions = lock(&self.held)
             .0
             .get(id)
@@ -2139,11 +2127,32 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.held_still(&found.of, point, &found.kept).await
     }
 
-    /// Orders the storage server to keep `point`'s state, once this worker's
-    /// copy of the state knows the point, so that it can answer for it.
-    fn keep(&self, point: &PointId, taken: &Taken) {
+    /// Orders the storage server to keep `point`'s state, once the cluster
+    /// has agreed that the point was taken, so that the worker can answer
+    /// for it when the storage server asks: this worker's own report of the
+    /// taking, still on its way, is not enough.
+    async fn keep(&self, point: &PointId, taken: &Taken) {
         if taken.state.0.is_empty() {
             tracing::error!(%point, "a point's state is not kept without its bytes");
+            return;
+        }
+        let cluster = Arc::clone(&self.parts.cluster);
+        let agreed = self
+            .until(
+                KNOWING,
+                "the cluster to have agreed on the point's taking",
+                |_| false,
+                |_, _| {
+                    cluster
+                        .agreed()
+                        .points
+                        .get(point)
+                        .is_some_and(|found| found.taken.is_some())
+                },
+            )
+            .await;
+        if let Err(error) = agreed {
+            tracing::warn!(%point, "the point's state is not kept yet: {error:#}");
             return;
         }
         self.parts.link.order(Order::Keep {
@@ -2178,7 +2187,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         Ok(again) => {
                             tracing::info!(%id, %point, "the hibernation's state is not kept yet; it is taken again from the vmm and the storage server is ordered to keep it");
                             taken.state = again;
-                            self.keep(&point, &taken);
+                            self.keep(&point, &taken).await;
                         }
                         Err(error) => return self.call_off(state, id, &error).await,
                     }

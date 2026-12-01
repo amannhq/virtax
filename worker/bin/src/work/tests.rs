@@ -528,6 +528,7 @@ struct Here {
     saving_slowly: bool,
     keeping_fails: bool,
     keeping_nothing: bool,
+    refused_keeps: usize,
 }
 
 type Told = Result<wire::TalkAnswer, Status>;
@@ -585,6 +586,22 @@ impl FakeStorage {
                 }))]
             }
             O::Keep(keep) if self.here.lock().unwrap().keeping_fails => {
+                vec![told(wire::told::Told::Failed(wire::TellFailed {
+                    order: Some(wire::Ordered {
+                        order: Some(O::Keep(keep.clone())),
+                    }),
+                    why: format!("no such point {}", keep.point),
+                }))]
+            }
+            O::Keep(keep)
+                if !self
+                    .cluster
+                    .state()
+                    .points
+                    .get(&PointId::from(keep.point.as_str()))
+                    .is_some_and(|point| point.taken.is_some()) =>
+            {
+                self.here.lock().unwrap().refused_keeps += 1;
                 vec![told(wire::told::Told::Failed(wire::TellFailed {
                     order: Some(wire::Ordered {
                         order: Some(O::Keep(keep.clone())),

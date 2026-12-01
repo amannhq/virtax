@@ -181,3 +181,196 @@ async fn a_machine_is_not_given_up_before_its_kept_state_reads_back_as_the_bytes
     assert_eq!(bench.regions(), 1, "its memory is not given up");
     bench.end().await;
 }
+
+/// A cluster that agrees on this worker's reports only some time after they
+/// are made, as a real one does: until then they are in its view of the
+/// state but not in what it has agreed.
+struct Slowly {
+    local: Arc<Local>,
+    pending: Arc<Mutex<VecDeque<Change>>>,
+    changed: tokio::sync::watch::Sender<u64>,
+    sending: mpsc::UnboundedSender<Change>,
+}
+
+impl Slowly {
+    fn new(local: Arc<Local>, delay: Duration) -> Arc<Self> {
+        let (sending, mut receiving) = mpsc::unbounded_channel::<Change>();
+        let changed = tokio::sync::watch::Sender::new(0);
+        let pending: Arc<Mutex<VecDeque<Change>>> = Arc::default();
+        {
+            let (local, pending, changed) = (local.clone(), pending.clone(), changed.clone());
+            tokio::spawn(async move {
+                while let Some(change) = receiving.recv().await {
+                    tokio::time::sleep(delay).await;
+                    local.register(change);
+                    pending.lock().unwrap().pop_front();
+                    changed.send_modify(|generation| *generation += 1);
+                }
+            });
+        }
+        {
+            let (mut watching, changed) = (local.changes(), changed.clone());
+            tokio::spawn(async move {
+                while watching.changed().await.is_ok() {
+                    changed.send_modify(|generation| *generation += 1);
+                }
+            });
+        }
+        Arc::new(Self {
+            local,
+            pending,
+            changed,
+            sending,
+        })
+    }
+}
+
+impl Cluster for Slowly {
+    fn node(&self) -> &NodeName {
+        self.local.node()
+    }
+
+    fn state(&self) -> State {
+        let mut state = self.local.state();
+        for change in self.pending.lock().unwrap().iter() {
+            let _ = state.apply(change);
+        }
+        state
+    }
+
+    fn agreed(&self) -> State {
+        self.local.state()
+    }
+
+    fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    fn position(&self) -> u64 {
+        *self.changed.borrow()
+    }
+
+    fn register(&self, change: Change) {
+        self.pending.lock().unwrap().push_back(change.clone());
+        self.changed.send_modify(|generation| *generation += 1);
+        let _ = self.sending.send(change);
+    }
+
+    async fn decide(&self, change: Change) -> Result<(), String> {
+        self.local.decide(change).await
+    }
+
+    async fn grant(
+        &self,
+        layer: &crate::state::AnyLayer,
+    ) -> Result<crate::state::Placed, crate::state::Refused> {
+        self.local.grant(layer).await
+    }
+
+    async fn usage(&self, usage: virtax_cluster::Usage) {
+        self.local.usage(usage).await;
+    }
+}
+
+#[tokio::test]
+async fn a_points_state_is_ordered_kept_only_once_the_cluster_has_agreed_on_the_point() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let slowly = Slowly::new(local.clone(), Duration::from_millis(300));
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let here: Arc<Mutex<Here>> = Arc::default();
+    let kept: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
+    let storage = FakeStorage {
+        cluster: local.clone(),
+        kept: kept.clone(),
+        here: here.clone(),
+        lives: Arc::default(),
+    };
+    let (at, serving_stop) = (link_at.clone(), stop.clone());
+    tokio::spawn(async move {
+        virtax_program::serve_unix(
+            tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+            &at,
+            serving_stop,
+        )
+        .await
+    });
+    let worker = Worker::new(Parts {
+        cluster: slowly.clone(),
+        link: Link::open(link_at, slowly.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: Arc::new(FakeProcesses::default()),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let working = tokio::spawn(worker.work(stop.clone()));
+    want(
+        &local,
+        Want::Volume {
+            volume: "m-agreed.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m-agreed".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: eth0("10.64.0.3"),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m-agreed.root".into(),
+            }],
+        },
+    )
+    .await;
+    want(&local, phase_of("m-agreed", Phase::Running)).await;
+    want(
+        &local,
+        Want::Want {
+            machine: "m-agreed".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    want(&local, phase_of("m-agreed", Phase::Hibernated)).await;
+    assert_eq!(
+        here.lock().unwrap().refused_keeps,
+        0,
+        "no Keep reached the storage server before the cluster agreed on its point"
+    );
+    let point = hibernation_of(&local, "m-agreed");
+    assert_eq!(kept.lock().unwrap().get(&point.0), Some(&vec![7, 7, 7]));
+    stop.cancel();
+    working.await.unwrap().unwrap();
+}

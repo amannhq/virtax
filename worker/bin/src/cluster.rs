@@ -14,6 +14,14 @@ pub trait Cluster: Send + Sync + 'static {
 
     fn state(&self) -> State;
 
+    /// The state as the cluster has agreed it, without this node's own
+    /// reports that are still on their way. What another program is told
+    /// to rely on, such as a point the storage server is to keep, is taken
+    /// from it.
+    fn agreed(&self) -> State {
+        self.state()
+    }
+
     fn changes(&self) -> watch::Receiver<u64>;
 
     fn position(&self) -> u64;
