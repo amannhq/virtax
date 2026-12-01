@@ -15,6 +15,7 @@ mod making;
 mod names;
 mod out;
 mod ports;
+mod registries;
 mod secrets;
 mod services;
 mod shown;
@@ -101,6 +102,11 @@ pub enum Command {
     Range(ports::Range),
     #[command(about = "Secrets and the stores that keep them", subcommand)]
     Secret(secrets::Secret),
+    #[command(
+        about = "Registry credentials: sign-ins for registries of private images",
+        subcommand
+    )]
+    RegistryCredential(registries::RegistryCredentials),
     #[command(about = "The host services every worker runs", subcommand)]
     HostService(services::HostService),
     #[command(about = "The guest services a machine can be given", subcommand)]
@@ -129,6 +135,7 @@ impl Command {
             Self::Issuer(command) => command.run(cx).await,
             Self::Range(command) => command.run(cx).await,
             Self::Secret(command) => command.run(cx).await,
+            Self::RegistryCredential(command) => command.run(cx).await,
             Self::HostService(command) => command.run(cx).await,
             Self::GuestService(command) => command.run(cx).await,
         }

@@ -6,6 +6,7 @@ import { Access$, Cluster$, Events$, GuestServices$, HostServices$, Nodes$, Plug
 import { Certificates$, Gateways$, Hosts$, Issuers$, Ports$, Ranges$, Zones$ } from "./ingress.js";
 import { Machines$ } from "./machines.js";
 import { Points$ } from "./points.js";
+import { RegistryCredentials$ } from "./registries.js";
 import { Disks$, Images$, Networks$, Secrets$, diskOut } from "./things.js";
 import type { Wire } from "./wire.js";
 
@@ -23,6 +24,7 @@ export class Client$ implements Client {
   readonly issuer: Issuers$;
   readonly certificate: Certificates$;
   readonly secret: Secrets$;
+  readonly registryCredential: RegistryCredentials$;
   readonly guestService: GuestServices$;
   readonly hostService: HostServices$;
   readonly plugin: Plugins$;
@@ -45,6 +47,7 @@ export class Client$ implements Client {
     this.issuer = new Issuers$(wire);
     this.certificate = new Certificates$(wire);
     this.secret = new Secrets$(wire);
+    this.registryCredential = new RegistryCredentials$(wire);
     this.guestService = new GuestServices$(wire);
     this.hostService = new HostServices$(wire);
     this.plugin = new Plugins$();

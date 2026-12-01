@@ -41,6 +41,17 @@ function matches(thing: W, request: W): boolean {
   return true;
 }
 
+function registryNamed(name: string): string {
+  const named = name.trim().replace(/\/+$/, "").toLowerCase();
+  return ["index.docker.io", "registry-1.docker.io", "registry.hub.docker.com"].includes(named) ? "docker.io" : named;
+}
+
+function registryOf(image: string): string {
+  const slash = image.indexOf("/");
+  const first = slash < 0 ? "" : image.slice(0, slash);
+  return first.includes(".") || first.includes(":") || first === "localhost" ? registryNamed(first) : "docker.io";
+}
+
 function missing(kind: string, id: string, reason = `no such ${kind}`): Failed {
   return new Failed("missing", reason, { [kind]: id });
 }
@@ -105,6 +116,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     zones: new Map<string, W>(),
     certificates: new Map<string, W>(),
     keys: new Map<string, W>(),
+    credentials: new Map<string, W>(),
     files: new Map<string, Map<string, W>>(),
     events: [] as W[],
     listeners: new Set<(event: W) => void>(),
@@ -136,6 +148,17 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     if (!found) throw new Failed("missing", "no such secret store", { store: id });
     return found;
   };
+  const credential = (id: string) => {
+    const found = state.credentials.get(id);
+    if (!found) throw new Failed("missing", "no such registry credential", { credential: id });
+    return found;
+  };
+  const secretOf = (ref: W) => {
+    const s = store(ref["store"]);
+    if (!s["secrets"].includes(ref["name"])) throw new Failed("missing", "no such secret", { secret: ref });
+  };
+  const referred = (storeId: string, name?: string) =>
+    [...state.credentials.values()].some((one) => one["secret"]?.["store"] === storeId && (name === undefined || one["secret"]["name"] === name));
   const running = (m: W, ...phases: string[]) => {
     if (!phases.includes(m["phase"])) throw new Failed("conflict", "the machine cannot do this in the phase it is in", { phase: m["phase"] });
   };
@@ -434,6 +457,14 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Disk.Create": ({ request }) => newDisk(request, { size: request["size"] }),
     "Disk.FromImage": ({ request }) => {
       const reference: string = request["image"];
+      if (request["credential"] && request["credentials"]) throw new Failed("invalid", "a disk from an image signs in with a credential or with a user name and a password, not both", {});
+      if (request["credentials"]?.["secret"]) secretOf(request["credentials"]["secret"]);
+      if (request["credential"]) {
+        const saved = credential(request["credential"]);
+        if (saved["registry"] !== registryOf(reference)) {
+          throw new Failed("invalid", "the credential is for another registry than the image's", { credential: saved["id"], registry: saved["registry"], image: reference });
+        }
+      }
       const name = reference.split("/").pop()!.split(":")[0]!;
       return newDisk(request, {
         size: 1024 ** 3,
@@ -675,14 +706,40 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Secret.Remove": ({ request }) => {
       const s = store(request["secret"]["store"]);
+      if (referred(s["id"], request["secret"]["name"])) throw new Failed("conflict", "something still refers to the secret", { secret: request["secret"] });
       if (!s["secrets"].includes(request["secret"]["name"])) throw new Failed("missing", "no such secret", { secret: request["secret"] });
       s["secrets"] = s["secrets"].filter((name: string) => name !== request["secret"]["name"]);
       return s;
     },
     "Secret.RemoveStore": ({ request }) => {
       store(request["store"]);
+      if (referred(request["store"])) throw new Failed("conflict", "something still refers to a secret in the store", { store: request["store"] });
       state.stores.delete(request["store"]);
       return { removed: request["store"] };
+    },
+
+    "RegistryCredential.Create": ({ request }) => {
+      if (request["secret"]) secretOf(request["secret"]);
+      const made: W = { id: newId("rgc"), registry: registryNamed(request["registry"]), username: request["username"], ...describedOf(request), made: now() };
+      if (request["secret"]) made["secret"] = { ...request["secret"] };
+      state.credentials.set(made["id"], made);
+      return made;
+    },
+    "RegistryCredential.Get": ({ request }) => credential(request["credential"]),
+    "RegistryCredential.List": ({ request }) => ({
+      credentials: listOf(state.credentials, request, (one) => !request["registry"] || one["registry"] === registryNamed(request["registry"])),
+    }),
+    "RegistryCredential.Update": ({ request }) => {
+      const one = credential(request["credential"]);
+      if (request["secret"]) secretOf(request["secret"]);
+      if (request["username"]) one["username"] = request["username"];
+      if (request["password"] === "secret") one["secret"] = { ...request["secret"] };
+      if (request["password"] === "text") delete one["secret"];
+      return redescribe(one, request);
+    },
+    "RegistryCredential.Remove": ({ request }) => {
+      state.credentials.delete(request["credential"]);
+      return { removed: request["credential"] };
     },
 
     "Inside.Exec": (call) =>

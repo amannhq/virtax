@@ -11,6 +11,7 @@ export * from "./fs.js";
 export * from "./dns.js";
 export * from "./tls.js";
 export * from "./secret.js";
+export * from "./registry.js";
 export * from "./plugin.js";
 export * from "./node.js";
 export * from "./events.js";

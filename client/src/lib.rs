@@ -73,6 +73,7 @@ services! {
     certificate: certificate::certificate_client::CertificateClient,
     secret: secret::secret_client::SecretClient,
     access: access::access_client::AccessClient,
+    registry: registry::registry_credential_client::RegistryCredentialClient,
     inside: inside::inside_client::InsideClient,
     fs: fs::fs_client::FsClient,
     gateway: gateway::gateway_client::GatewayClient,

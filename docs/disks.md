@@ -37,6 +37,15 @@ Variables: GOSU_VERSION
            PG_VERSION
 ```
 
+An image from a private registry needs a sign-in. Save it once as registry credentials, with the password read from standard input or kept in a secret, and name the credentials when you make a disk. The password is never shown again. An image named without a registry is Docker Hub's, written `docker.io`.
+
+```text
+$ vx registry-credential create ghcr.io --username robot --password sto_3f9a1c/ghcr --name builds
+$ vx disk from-image ghcr.io/team/app:1.4 --credentials rgc_7b21e0c94d3f4a68b2e5
+```
+
+For a single image, `--username` with `--password` or `--password-stdin` on `vx disk from-image` signs in without saving anything.
+
 `vx disk from-url` downloads a raw disk image byte for byte, such as a system for an efi machine to boot. The disk is as large as the image.
 
 `vx disk copy` makes a disk that holds what another one holds at this instant. Nothing is copied: the two share what was there, and each writes to a layer of its own from then on. A copy is ready at once and costs nothing until one of them writes.

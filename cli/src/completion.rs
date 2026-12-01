@@ -320,6 +320,7 @@ pub enum Thing {
     Certificate,
     Store,
     Key,
+    RegistryCredential,
     Node,
     Range,
     Issuer,
@@ -328,7 +329,7 @@ pub enum Thing {
 }
 
 impl Thing {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::Machine,
         Self::Disk,
         Self::Point,
@@ -340,6 +341,7 @@ impl Thing {
         Self::Certificate,
         Self::Store,
         Self::Key,
+        Self::RegistryCredential,
         Self::Node,
         Self::Range,
         Self::Issuer,
@@ -360,6 +362,7 @@ impl Thing {
             Self::Certificate => "certificate",
             Self::Store => "store",
             Self::Key => "key",
+            Self::RegistryCredential => "registry-credential",
             Self::Node => "node",
             Self::Range => "range",
             Self::Issuer => "issuer",
@@ -634,6 +637,18 @@ async fn list(thing: Thing, control: &mut Control) -> Result<Vec<Known>, Failure
             .map(|key| {
                 let beside = vec![key.name.clone()];
                 described_by(key.id, key.name, key.labels, key.tags, beside)
+            })
+            .collect(),
+        Thing::RegistryCredential => control
+            .registry
+            .list(api::registry::ListRequest::default())
+            .await?
+            .into_inner()
+            .credentials
+            .into_iter()
+            .map(|one| {
+                let beside = vec![one.name.clone(), one.registry, one.username];
+                described_by(one.id, one.name, one.labels, one.tags, beside)
             })
             .collect(),
         Thing::Node => {

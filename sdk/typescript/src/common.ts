@@ -14,6 +14,7 @@ export type PluginId = `plg_${string}`;
 export type CertificateId = `crt_${string}`;
 export type ZoneId = `zon_${string}`;
 export type StoreId = `sto_${string}`;
+export type CredentialId = `rgc_${string}`;
 export type KeyId = `key_${string}`;
 
 export type AnyId =
@@ -29,6 +30,7 @@ export type AnyId =
   | CertificateId
   | ZoneId
   | StoreId
+  | CredentialId
   | KeyId;
 
 export const id: {
@@ -44,8 +46,9 @@ export const id: {
   certificate(value: string): CertificateId;
   zone(value: string): ZoneId;
   store(value: string): StoreId;
+  credential(value: string): CredentialId;
   key(value: string): KeyId;
-  kind(value: string): "network" | "disk" | "machine" | "point" | "range" | "address" | "forward" | "host" | "plugin" | "issuer" | "certificate" | "zone" | "store" | undefined;
+  kind(value: string): "network" | "disk" | "machine" | "point" | "range" | "address" | "forward" | "host" | "plugin" | "issuer" | "certificate" | "zone" | "store" | "credential" | undefined;
 } = {
   network: (value) => checked("network", value),
   disk: (value) => checked("disk", value),
@@ -59,6 +62,7 @@ export const id: {
   certificate: (value) => checked("certificate", value),
   zone: (value) => checked("zone", value),
   store: (value) => checked("store", value),
+  credential: (value) => checked("credential", value),
   key: (value) => checked("key", value),
   kind(value) {
     const kind = kindOf(value);
@@ -72,6 +76,7 @@ export const id: {
       case "certificate":
       case "zone":
       case "store":
+      case "credential":
         return kind;
       default:
         return undefined;

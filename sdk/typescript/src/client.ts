@@ -13,6 +13,7 @@ import type { Networks } from "./network.js";
 import type { Cluster, Nodes } from "./node.js";
 import type { Plugins } from "./plugin.js";
 import type { Point, Points } from "./point.js";
+import type { RegistryCredentials } from "./registry.js";
 import type { Secrets } from "./secret.js";
 import type { GuestServices, HostServices } from "./services.js";
 import type { Certificates, Issuers } from "./tls.js";
@@ -32,6 +33,7 @@ export interface Client {
   readonly issuer: Issuers;
   readonly certificate: Certificates;
   readonly secret: Secrets;
+  readonly registryCredential: RegistryCredentials;
 
   readonly guestService: GuestServices;
   readonly hostService: HostServices;

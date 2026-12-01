@@ -3,8 +3,11 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::process::Output;
+use std::process::{Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use tokio::io::AsyncWriteExt;
 
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -27,8 +30,14 @@ use virtax_control_api::cluster::{
     VersionRequest, event, node_answer,
 };
 use virtax_control_api::disk::disk_server::{Disk, DiskServer};
-use virtax_control_api::disk::{GetRequest, ListAnswer, ListRequest, ReadyRequest};
+use virtax_control_api::disk::{
+    FromImageRequest, GetRequest, ListAnswer, ListRequest, ReadyRequest, credentials,
+};
 use virtax_control_api::point::point_server::{Point, PointServer};
+use virtax_control_api::registry::registry_credential_server::{
+    RegistryCredential, RegistryCredentialServer,
+};
+use virtax_control_api::registry::{self as registries, create_request, update_request};
 use virtax_machine::proto::{self as model, ImageSays, Phase, PointDisk, Shape};
 
 pub const SECOND: i64 = 1_798_761_600;
@@ -40,11 +49,24 @@ pub fn moment(seconds: i64) -> prost_types::Timestamp {
 pub struct Fake {
     pub at: String,
     pub home: PathBuf,
+    pub heard: Heard,
 }
+
+pub type Heard = Arc<Mutex<Vec<String>>>;
 
 #[derive(Clone)]
 struct Answers {
     at: String,
+    heard: Heard,
+}
+
+impl Answers {
+    fn heard(&self, what: String) {
+        self.heard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(what);
+    }
 }
 
 fn control(name: &str, at: &str) -> Control {
@@ -230,6 +252,40 @@ impl Disk for Answers {
         Ok(Response::new(ListAnswer { disks: Vec::new() }))
     }
 
+    async fn from_image(
+        &self,
+        request: Request<FromImageRequest>,
+    ) -> Result<Response<model::Disk>, Status> {
+        let request = request.into_inner();
+        let inline = request.credentials.map(|given| {
+            let password = match given.password {
+                Some(credentials::Password::Text(text)) => format!("text {text:?}"),
+                Some(credentials::Password::Secret(secret)) => {
+                    format!("secret {}/{}", secret.store, secret.name)
+                }
+                None => "none".to_owned(),
+            };
+            format!("{} {password}", given.username)
+        });
+        self.heard(format!(
+            "disk.from_image {} credential={:?} inline={inline:?}",
+            request.image, request.credential
+        ));
+        match request.credential.as_deref() {
+            Some("rgc-other") => Err(virtax_program::failure(
+                Code::InvalidArgument,
+                "the credential is for another registry than the image's",
+                "virtax.machine.OtherRegistry",
+                &model::OtherRegistry {
+                    credential: "rgc-other".to_owned(),
+                    registry: "quay.io".to_owned(),
+                    image: request.image,
+                },
+            )),
+            _ => Ok(Response::new(disk("d-8"))),
+        }
+    }
+
     async fn ready(&self, request: Request<ReadyRequest>) -> Result<Response<model::Disk>, Status> {
         let id = request.into_inner().disk;
         Ok(Response::new(model::Disk {
@@ -353,15 +409,149 @@ impl Access for Answers {
     }
 }
 
+fn no_such_credential(credential: &str) -> Status {
+    virtax_program::failure(
+        Code::NotFound,
+        "no such registry credential",
+        "virtax.machine.NoSuchCredential",
+        &model::NoSuchCredential {
+            credential: credential.to_owned(),
+        },
+    )
+}
+
+pub fn credential(id: &str, registry: &str) -> model::RegistryCredential {
+    model::RegistryCredential {
+        id: id.to_owned(),
+        registry: registry.to_owned(),
+        username: "robot".to_owned(),
+        secret: None,
+        name: String::new(),
+        labels: HashMap::new(),
+        tags: Vec::new(),
+        made: Some(moment(SECOND)),
+    }
+}
+
+fn password_heard(text: Option<String>, secret: Option<model::SecretRef>) -> String {
+    match (text, secret) {
+        (Some(text), _) => format!("text {text:?}"),
+        (None, Some(secret)) => format!("secret {}/{}", secret.store, secret.name),
+        (None, None) => "none".to_owned(),
+    }
+}
+
+#[tonic::async_trait]
+impl RegistryCredential for Answers {
+    async fn create(
+        &self,
+        request: Request<registries::CreateRequest>,
+    ) -> Result<Response<model::RegistryCredential>, Status> {
+        let request = request.into_inner();
+        let (text, secret) = match request.password {
+            Some(create_request::Password::Text(text)) => (Some(text), None),
+            Some(create_request::Password::Secret(secret)) => (None, Some(secret)),
+            None => (None, None),
+        };
+        self.heard(format!(
+            "registry.create {} {} {}",
+            request.registry,
+            request.username,
+            password_heard(text, secret.clone())
+        ));
+        let described = request.described.unwrap_or_default();
+        Ok(Response::new(model::RegistryCredential {
+            username: request.username,
+            secret,
+            name: described.name.unwrap_or_default(),
+            labels: described
+                .labels
+                .map(|labels| labels.labels)
+                .unwrap_or_default(),
+            tags: described.tags.map(|tags| tags.tags).unwrap_or_default(),
+            ..credential("rgc-1", &request.registry)
+        }))
+    }
+
+    async fn get(
+        &self,
+        request: Request<registries::GetRequest>,
+    ) -> Result<Response<model::RegistryCredential>, Status> {
+        match request.into_inner().credential.as_str() {
+            "rgc-1" => Ok(Response::new(model::RegistryCredential {
+                secret: Some(model::SecretRef {
+                    store: "sto-1".to_owned(),
+                    name: "ghcr".to_owned(),
+                }),
+                name: "builds".to_owned(),
+                ..credential("rgc-1", "ghcr.io")
+            })),
+            other => Err(no_such_credential(other)),
+        }
+    }
+
+    async fn list(
+        &self,
+        request: Request<registries::ListRequest>,
+    ) -> Result<Response<registries::ListAnswer>, Status> {
+        let registry = request.into_inner().registry;
+        let credentials = [
+            credential("rgc-1", "ghcr.io"),
+            credential("rgc-2", "docker.io"),
+        ]
+        .into_iter()
+        .filter(|one| registry.as_ref().is_none_or(|only| &one.registry == only))
+        .collect();
+        Ok(Response::new(registries::ListAnswer { credentials }))
+    }
+
+    async fn update(
+        &self,
+        request: Request<registries::UpdateRequest>,
+    ) -> Result<Response<model::RegistryCredential>, Status> {
+        let request = request.into_inner();
+        let (text, secret) = match request.password {
+            Some(update_request::Password::Text(text)) => (Some(text), None),
+            Some(update_request::Password::Secret(secret)) => (None, Some(secret)),
+            None => (None, None),
+        };
+        self.heard(format!(
+            "registry.update {} {:?} {}",
+            request.credential,
+            request.username,
+            password_heard(text, secret.clone())
+        ));
+        Ok(Response::new(model::RegistryCredential {
+            username: request.username.unwrap_or_else(|| "robot".to_owned()),
+            secret,
+            ..credential(&request.credential, "ghcr.io")
+        }))
+    }
+
+    async fn remove(
+        &self,
+        request: Request<registries::RemoveRequest>,
+    ) -> Result<Response<registries::RemoveAnswer>, Status> {
+        Ok(Response::new(registries::RemoveAnswer {
+            removed: request.into_inner().credential,
+        }))
+    }
+}
+
 pub async fn serve(at: &str) -> Fake {
     let address: SocketAddr = format!("{at}:7400").parse().expect("an address");
     let listener = TcpListener::bind(address).await.expect("a free address");
-    let answers = Answers { at: at.to_owned() };
+    let heard = Heard::default();
+    let answers = Answers {
+        at: at.to_owned(),
+        heard: heard.clone(),
+    };
     tokio::spawn(
         Server::builder()
             .add_service(ClusterServer::new(answers.clone()))
             .add_service(DiskServer::new(answers.clone()))
             .add_service(PointServer::new(answers.clone()))
+            .add_service(RegistryCredentialServer::new(answers.clone()))
             .add_service(AccessServer::new(answers))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
@@ -371,6 +561,7 @@ pub async fn serve(at: &str) -> Fake {
     Fake {
         at: at.to_owned(),
         home,
+        heard,
     }
 }
 
@@ -386,6 +577,29 @@ impl Fake {
             .env_remove("NO_COLOR")
             .kill_on_drop(true);
         command
+    }
+
+    pub fn heard(&self) -> Vec<String> {
+        self.heard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub async fn vx_in(&self, words: &[&str], input: &[u8]) -> Output {
+        let mut command = self.command(words);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().expect("vx runs");
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(input).await.expect("stdin takes the input");
+        drop(stdin);
+        tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+            .await
+            .expect("vx answers in time")
+            .expect("vx ends")
     }
 
     pub async fn vx(&self, words: &[&str]) -> Output {

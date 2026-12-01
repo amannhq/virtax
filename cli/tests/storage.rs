@@ -64,6 +64,7 @@ fn from_image_has_its_flags() {
     let usage = usage(&["disk", "from-image", "--help"]);
     for flag in [
         "<IMAGE>",
+        "--credentials",
         "--username",
         "--password",
         "--password-stdin",
@@ -92,6 +93,85 @@ fn point_list_narrows_by_machine() {
 fn a_password_needs_a_username() {
     let problem = invalid(&["disk", "from-image", "nginx", "--password-stdin"]);
     assert_eq!(problem, "error: a password needs --username\n");
+}
+
+#[test]
+fn saved_credentials_are_not_given_with_a_user() {
+    let problem = invalid(&[
+        "disk",
+        "from-image",
+        "ghcr.io/team/app",
+        "--credentials",
+        "rgc-1",
+        "--username",
+        "robot",
+    ]);
+    assert_eq!(
+        problem,
+        "error: give --credentials, or --username with a password, not both\n"
+    );
+}
+
+#[test]
+fn a_credential_takes_one_password() {
+    let problem = invalid(&[
+        "registry-credential",
+        "create",
+        "ghcr.io",
+        "--username",
+        "robot",
+        "--password",
+        "sto-1/ghcr",
+        "--password-stdin",
+    ]);
+    assert_eq!(
+        problem,
+        "error: give --password or --password-stdin, not both\n"
+    );
+    let problem = invalid(&[
+        "registry-credential",
+        "create",
+        "ghcr.io",
+        "--username",
+        "robot",
+    ]);
+    assert_eq!(
+        problem,
+        "error: give the password with --password or --password-stdin\n"
+    );
+    let problem = invalid(&[
+        "registry-credential",
+        "update",
+        "rgc-1",
+        "--password",
+        "sto-1/ghcr",
+        "--password-stdin",
+    ]);
+    assert_eq!(
+        problem,
+        "error: give --password or --password-stdin, not both\n"
+    );
+}
+
+#[test]
+fn registry_credentials_list_their_commands() {
+    let group = usage(&["registry-credential", "--help"]);
+    for command in ["create", "get", "list", "update", "remove"] {
+        assert!(group.contains(command), "{command}");
+    }
+    let create = usage(&["registry-credential", "create", "--help"]);
+    for flag in [
+        "<REGISTRY>",
+        "--username",
+        "--password",
+        "--password-stdin",
+        "--name",
+    ] {
+        assert!(create.contains(flag), "{flag}");
+    }
+    assert!(
+        usage(&["registry-credential", "list", "--help"]).contains("only those for this registry")
+    );
 }
 
 #[test]
@@ -159,5 +239,135 @@ async fn get_shows_a_point() {
     assert_eq!(
         text(&output.stdout),
         "        ID: p-1\n   Machine: m-1\n     Ready: no\n      Kind: oci\nProcessors: 2\n    Memory: 1 GiB\n     Disks: boot  d-7\n      Tags: nightly\n\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_from_an_image_names_saved_credentials() {
+    let fake = serve("127.41.0.6").await;
+    let output = fake
+        .vx(&[
+            "disk",
+            "from-image",
+            "ghcr.io/team/app:1",
+            "--credentials",
+            "rgc-1",
+        ])
+        .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let output = fake
+        .vx_in(
+            &[
+                "disk",
+                "from-image",
+                "ghcr.io/team/app:1",
+                "--username",
+                "robot",
+                "--password-stdin",
+            ],
+            b"hunter2\n",
+        )
+        .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        fake.heard(),
+        [
+            "disk.from_image ghcr.io/team/app:1 credential=Some(\"rgc-1\") inline=None",
+            "disk.from_image ghcr.io/team/app:1 credential=None inline=Some(\"robot text \\\"hunter2\\\"\")",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn credentials_for_another_registry_are_refused() {
+    let fake = serve("127.41.0.7").await;
+    let output = fake
+        .vx(&[
+            "disk",
+            "from-image",
+            "ghcr.io/team/app:1",
+            "--credentials",
+            "rgc-other",
+        ])
+        .await;
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        text(&output.stderr),
+        "error: the credential is for another registry than the image's\n  credential: rgc-other\n  image: ghcr.io/team/app:1\n  registry: quay.io\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn registry_credentials_are_saved_shown_and_removed() {
+    let fake = serve("127.41.0.8").await;
+    let output = fake
+        .vx_in(
+            &[
+                "registry-credential",
+                "create",
+                "ghcr.io",
+                "--username",
+                "robot",
+                "--password-stdin",
+                "--name",
+                "builds",
+            ],
+            b"s3cret\n",
+        )
+        .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let shown = text(&output.stdout);
+    assert!(shown.contains("Password: kept, never shown\n"), "{shown}");
+    assert!(shown.contains("User name: robot\n"), "{shown}");
+    assert!(!shown.contains("s3cret"), "{shown}");
+    let output = fake
+        .vx(&[
+            "registry-credential",
+            "update",
+            "rgc-1",
+            "--password",
+            "sto-1/ghcr",
+        ])
+        .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(text(&output.stdout).contains("Password: from the secret sto-1/ghcr\n"));
+    assert_eq!(
+        fake.heard(),
+        [
+            "registry.create ghcr.io robot text \"s3cret\"",
+            "registry.update rgc-1 None secret sto-1/ghcr",
+        ]
+    );
+    let output = fake.vx(&["registry-credential", "get", "rgc-1"]).await;
+    assert_eq!(
+        text(&output.stdout),
+        "       ID: rgc-1\n Registry: ghcr.io\nUser name: robot\n Password: from the secret sto-1/ghcr\n     Name: builds\n\n"
+    );
+    let output = fake
+        .vx(&["registry-credential", "get", "rgc-1", "--json"])
+        .await;
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(
+        answer["secret"],
+        serde_json::json!({"store": "sto-1", "name": "ghcr"})
+    );
+    assert_eq!(answer["username"], "robot");
+    let output = fake.vx(&["registry-credential", "get", "rgc-9"]).await;
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(
+        text(&output.stderr),
+        "error: no such registry credential\n  credential: rgc-9\n"
+    );
+    let output = fake
+        .vx(&["registry-credential", "list", "--registry", "docker.io"])
+        .await;
+    assert_eq!(
+        text(&output.stdout),
+        "ID     REGISTRY   USER   NAME\nrgc-2  docker.io  robot  \n"
+    );
+    let output = fake.vx(&["registry-credential", "remove", "rgc-2"]).await;
+    assert_eq!(
+        text(&output.stdout),
+        "Removed the registry credentials rgc-2.\n"
     );
 }

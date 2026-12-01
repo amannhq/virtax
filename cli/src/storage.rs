@@ -349,7 +349,13 @@ pub struct DiskFromImage {
     describe: Describe,
     #[arg(
         long,
-        help = "the user to fetch the image as, for a registry that wants one"
+        help = "registry credentials saved earlier, to fetch the image signed in with",
+        add = completion::thing(Thing::RegistryCredential)
+    )]
+    credentials: Option<String>,
+    #[arg(
+        long,
+        help = "the user to fetch the image as, for a registry that wants one and with no saved credentials"
     )]
     username: Option<String>,
     #[arg(
@@ -364,7 +370,7 @@ pub struct DiskFromImage {
 }
 
 impl DiskFromImage {
-    fn credentials(&self) -> Result<Option<disk::Credentials>, Failure> {
+    fn inline(&self) -> Result<Option<disk::Credentials>, Failure> {
         let password_given = self.password.is_some() || self.password_stdin;
         if self.username.is_none() && password_given {
             return Err(Failure::invalid("a password needs --username"));
@@ -372,6 +378,11 @@ impl DiskFromImage {
         if self.password.is_some() && self.password_stdin {
             return Err(Failure::invalid(
                 "give --password or --password-stdin, not both",
+            ));
+        }
+        if self.credentials.is_some() && (self.username.is_some() || password_given) {
+            return Err(Failure::invalid(
+                "give --credentials, or --username with a password, not both",
             ));
         }
         let Some(username) = self.username.clone() else {
@@ -392,7 +403,7 @@ impl DiskFromImage {
     }
 }
 
-fn standard_input() -> Result<String, Failure> {
+pub fn standard_input() -> Result<String, Failure> {
     let mut text = String::new();
     std::io::stdin()
         .read_to_string(&mut text)
@@ -478,7 +489,7 @@ fn never_ready(disk: &str, why: &str) -> Failure {
 impl Disk {
     pub async fn run(self, cx: &mut Cx) -> Ran {
         let credentials = match &self {
-            Self::FromImage(command) => command.credentials()?,
+            Self::FromImage(command) => command.inline()?,
             _ => None,
         };
         let out = cx.out;
@@ -495,7 +506,7 @@ impl Disk {
                 let request = disk::FromImageRequest {
                     image: command.image,
                     credentials,
-                    credential: None,
+                    credential: command.credentials,
                     described: Some(described(command.describe)),
                 };
                 (control.from_image(request).await?.into_inner(), disk_item)
