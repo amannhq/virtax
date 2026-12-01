@@ -147,9 +147,20 @@ if [ -n "$machine" ] && phase "$machine" running; then
 
     point=$(make point machine capture "$machine" --name try-point)
     if [ -n "$point" ] && waited point wait "$point"; then
-        frozen=$("$vx" --json point get "$point" | sed -n 's/^ *"disk": "\(.*\)",\{0,1\}$/\1/p' | head -n 1)
-        copy=$(make disk disk copy "$frozen" --name try-copy)
-        again=$(make machine machine create "$copy" --point "$point" --name try-from-point --net "eth0=$network")
+        frozen=$("$vx" --json point get "$point" | awk '
+            /^  "disks": \[/ { inside = 1; next }
+            inside && /^  \]/ { inside = 0 }
+            inside && /"disk":/ { gsub(/[",]/, "", $2); disk = $2 }
+            inside && /"name":/ { gsub(/[",]/, "", $2); print $2, disk }')
+        copy=$(make disk disk copy "$(printf '%s\n' "$frozen" | sed -n 's/^boot //p')" --name try-copy)
+        [ -n "$copy" ] && waited disk wait "$copy"
+        again_block=""
+        data=$(printf '%s\n' "$frozen" | sed -n 's/^data //p')
+        if [ -n "$data" ]; then
+            data_copy=$(make disk disk copy "$data" --name try-copy-data)
+            [ -n "$data_copy" ] && waited disk wait "$data_copy" && again_block="data=$data_copy:/data"
+        fi
+        again=$(make machine machine create "$copy" --point "$point" --name try-from-point --net "eth0=$network" ${again_block:+--block "$again_block"})
         [ -n "$again" ] && phase "$again" running && run machine exec "$again" -- cat /tmp/try
     fi
 
