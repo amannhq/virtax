@@ -11,7 +11,7 @@ use super::{STILL_AFTER, Worker, phase, refused};
 use crate::cluster::Cluster;
 use crate::link::Order;
 use crate::names::*;
-use crate::state::{Disk, Machine, Net, Phase, State};
+use crate::state::{Change, Disk, Machine, Net, Phase, State};
 use crate::vmm::Processes;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -102,6 +102,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             Some(why) => tracing::warn!(%id, %why, "the machine is not changed yet"),
             None => tracing::info!(%id, "the machine is changed as it is wanted"),
         }
+        self.parts.cluster.register(Change::Waiting {
+            machine: id.clone(),
+            why: why.clone(),
+        });
         running.altered.waiting = why;
     }
 
