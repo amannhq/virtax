@@ -215,3 +215,50 @@ async fn a_machine_whose_command_never_ran_has_no_logs() {
     assert_eq!(lines.message().await.unwrap(), None);
     assert!(running.stop().await.success());
 }
+
+#[tokio::test]
+async fn a_quiet_command_whose_caller_goes_away_is_ended() {
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let place = tempfile::tempdir().unwrap();
+    let marker = place.path().join("pid");
+    let script = format!("echo $$ > {}; exec sleep 60", marker.display());
+    let (send, receive) = mpsc::channel(16);
+    send.send(exec(&["sh", "-c", &script])).await.unwrap();
+    let answers = InitClient::new(channel)
+        .exec(ReceiverStream::new(receive))
+        .await
+        .unwrap()
+        .into_inner();
+    let started = std::time::Instant::now();
+    let pid = loop {
+        if let Ok(text) = std::fs::read_to_string(&marker)
+            && let Ok(pid) = text.trim().parse::<i32>()
+        {
+            break pid;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the command never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    drop(answers);
+    drop(send);
+    let gone = std::time::Instant::now();
+    while std::path::Path::new(&format!("/proc/{pid}")).exists()
+        && std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| !stat.contains(") Z "))
+    {
+        assert!(
+            gone.elapsed() < std::time::Duration::from_secs(8),
+            "the command still runs after its caller went away"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    println!(
+        "the command ended {:?} after its caller went away",
+        gone.elapsed()
+    );
+    assert!(running.stop().await.success());
+}
