@@ -82,11 +82,17 @@ pub struct Shape {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Boot {
-    pub kernel: PathBuf,
-    pub command_line: String,
-    #[serde(default)]
-    pub assets: Option<PathBuf>,
+#[serde(untagged)]
+pub enum Boot {
+    Kernel {
+        kernel: PathBuf,
+        command_line: String,
+        #[serde(default)]
+        assets: Option<PathBuf>,
+    },
+    Firmware {
+        firmware: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -962,7 +968,7 @@ mod tests {
                 boot: "root".into(),
                 nets: Vec::new(),
             },
-            boot: Boot {
+            boot: Boot::Kernel {
                 kernel: "/kernel".into(),
                 command_line: String::new(),
                 assets: None,

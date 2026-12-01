@@ -105,10 +105,11 @@ case "$action" in
 up)
     build
     guest
+    firmware
     from_the_control_node
     ship "$host"
     ship_control "$host"
-    echo "control_at=$control_at library=$library outside=${VIRTAX_TRY_OUTSIDE:-}" | ssh "$host" "cat >$remote/bin/node.env"
+    echo "control_at=$control_at library=$library outside=${VIRTAX_TRY_OUTSIDE:-} firmware=${firmware_url:+1}" | ssh "$host" "cat >$remote/bin/node.env"
     there node_up "$host" "${addresses[$host]}"
     ;;
 status)

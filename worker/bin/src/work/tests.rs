@@ -584,7 +584,7 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
                 boot: "root".into(),
                 nets: Vec::<Net>::new(),
             },
-            boot: Boot {
+            boot: Boot::Kernel {
                 kernel: "/kernel".into(),
                 command_line: String::new(),
                 assets: None,
@@ -762,7 +762,7 @@ async fn a_restarted_worker_finds_its_machines_and_spare_vmms_again() {
                 boot: "root".into(),
                 nets: Vec::new(),
             },
-            boot: Boot {
+            boot: Boot::Kernel {
                 kernel: "/kernel".into(),
                 command_line: String::new(),
                 assets: None,
@@ -1249,7 +1249,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
                 boot: "root".into(),
                 nets: eth0("10.64.0.3"),
             },
-            boot: Boot {
+            boot: Boot::Kernel {
                 kernel: "/kernel".into(),
                 command_line: String::new(),
                 assets: None,
@@ -1379,4 +1379,35 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
     stop.cancel();
     working.await.unwrap().unwrap();
     let _ = serving.await;
+}
+
+#[test]
+fn a_machine_booted_by_firmware_is_fitted_with_the_firmware_and_no_assets() {
+    let firmware = Boot::Firmware {
+        firmware: "/var/tmp/virtax-worker/bin/firmware.fd".into(),
+    };
+    assert_eq!(by(&firmware), machine::boot::By::Firmware);
+    assert_eq!(
+        fitted_boot(&firmware),
+        vmm::fittings::Boot::Firmware(vmm::FirmwareBoot {
+            firmware: "/var/tmp/virtax-worker/bin/firmware.fd".into(),
+        })
+    );
+    assert_eq!(assets(&firmware), None);
+    let kernel = Boot::Kernel {
+        kernel: "/kernel".into(),
+        command_line: "console=ttyS0".into(),
+        assets: Some("/assets".into()),
+    };
+    assert_eq!(by(&kernel), machine::boot::By::Kernel);
+    assert!(matches!(
+        fitted_boot(&kernel),
+        vmm::fittings::Boot::Kernel(_)
+    ));
+    assert_eq!(
+        assets(&kernel),
+        Some(vmm::Assets {
+            from: vec!["/assets".into()]
+        })
+    );
 }
