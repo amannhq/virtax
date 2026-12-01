@@ -1,8 +1,8 @@
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::{Error, TapName};
@@ -36,6 +36,17 @@ pub(crate) fn look_at_the_host() {
     if read("/proc/sys/net/ipv4/conf/all/rp_filter").as_deref() != Some("0") {
         tracing::warn!(
             "the host checks every packet's way back (conf.all.rp_filter is not 0): what a machine sends to the host or the outside is dropped"
+        );
+    }
+}
+
+pub(crate) fn look_at_the_tunnel(device: &str) {
+    let path = format!("/proc/sys/net/ipv4/conf/{device}/forwarding");
+    let forwards = std::fs::read_to_string(&path).is_ok_and(|value| value.trim() == "1");
+    if !forwards {
+        tracing::warn!(
+            path,
+            "forwarding is off on the tunnel: what machines send back cannot go out of the edge"
         );
     }
 }
@@ -132,4 +143,68 @@ pub(crate) fn is_bpf(path: &std::path::Path) -> Result<bool, Error> {
         return Err(failed(io::Error::last_os_error()));
     }
     Ok(found.f_type == libc::BPF_FS_MAGIC)
+}
+
+// BPF_OBJ_GET and BPF_LINK_DETACH in the bpf command enum of linux/bpf.h.
+const OBJECT_GET: libc::c_long = 7;
+const LINK_DETACH: libc::c_long = 34;
+
+#[repr(C)]
+struct ObjectGet {
+    pathname: u64,
+    bpf_fd: u32,
+    file_flags: u32,
+}
+
+#[repr(C)]
+struct LinkDetach {
+    link_fd: u32,
+}
+
+fn bpf<T>(command: libc::c_long, attributes: &mut T) -> io::Result<libc::c_long> {
+    let size = libc::c_uint::try_from(std::mem::size_of::<T>())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: attributes is one repr(C) value of the layout the command reads, living across the call.
+    let answer =
+        unsafe { libc::syscall(libc::SYS_bpf, command, std::ptr::from_mut(attributes), size) };
+    if answer < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(answer)
+}
+
+pub(crate) fn detach(pin: &Path) -> Result<(), Error> {
+    let failed = |action| {
+        move |source| Error::File {
+            action,
+            path: pin.to_owned(),
+            source,
+        }
+    };
+    let name = CString::new(pin.as_os_str().as_encoded_bytes())
+        .map_err(|_| failed("opening")(io::Error::from(io::ErrorKind::InvalidInput)))?;
+    let mut get = ObjectGet {
+        pathname: u64::try_from(name.as_ptr().addr())
+            .map_err(|_| failed("opening")(io::Error::from(io::ErrorKind::InvalidInput)))?,
+        bpf_fd: 0,
+        file_flags: 0,
+    };
+    let fd = match bpf(OBJECT_GET, &mut get) {
+        Ok(fd) => fd,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(failed("opening")(error)),
+    };
+    let fd = i32::try_from(fd)
+        .map_err(|_| failed("opening")(io::Error::from(io::ErrorKind::InvalidData)))?;
+    // SAFETY: BPF_OBJ_GET returned a new descriptor that nothing else owns.
+    let link = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut detach = LinkDetach {
+        link_fd: link.as_raw_fd().cast_unsigned(),
+    };
+    match bpf(LINK_DETACH, &mut detach) {
+        Ok(_) => {}
+        Err(error) if error.raw_os_error() == Some(libc::ENOLINK) => {}
+        Err(error) => return Err(failed("detaching the link at")(error)),
+    }
+    std::fs::remove_file(pin).map_err(failed("removing"))
 }

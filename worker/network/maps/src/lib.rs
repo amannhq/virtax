@@ -170,16 +170,6 @@ pub mod most {
     pub const PORTS: u32 = 65_536;
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct Trace {
-    pub action: u32,
-    pub ifindex: u32,
-    pub remote: Address,
-    pub wrapped: u32,
-    pub reason: u32,
-}
-
 pub mod reason {
     pub const NONE: u32 = 0;
     pub const SHORT: u32 = 1;
@@ -195,6 +185,18 @@ pub mod reason {
     pub const NOT_WRAPPED: u32 = 11;
     pub const WRAPPING: u32 = 12;
     pub const DHCP: u32 = 13;
+    pub const BLOCKED: u32 = 14;
+    pub const REWRITING: u32 = 15;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Trace {
+    pub action: u32,
+    pub ifindex: u32,
+    pub remote: Address,
+    pub wrapped: u32,
+    pub reason: u32,
 }
 
 #[cfg(feature = "user")]

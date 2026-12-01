@@ -16,7 +16,7 @@ use crate::entries::{self, Located};
 use crate::netlink::{Change, Kind, Netlink};
 use crate::outside;
 use crate::system::{self, Sysctl};
-use crate::{Error, HostKind, Place, Position, Routes, Settings, TapName, Transport};
+use crate::{CardName, Error, HostKind, Place, Position, Routes, Settings, TapName};
 
 pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
@@ -42,16 +42,27 @@ enum Program {
     AtTheMachine,
     FromOtherHosts,
     FromThisHost,
+    AtTheEdge,
+    BackOut,
 }
 
 impl Program {
-    const ALL: [Self; 3] = [Self::AtTheMachine, Self::FromOtherHosts, Self::FromThisHost];
+    const WORKER: [Self; 3] = [Self::AtTheMachine, Self::FromOtherHosts, Self::FromThisHost];
+    const EDGE: [Self; 2] = [Self::AtTheEdge, Self::BackOut];
+    const PINNED: [Self; 4] = [
+        Self::FromOtherHosts,
+        Self::FromThisHost,
+        Self::AtTheEdge,
+        Self::BackOut,
+    ];
 
     const fn name(self) -> &'static str {
         match self {
             Self::AtTheMachine => "at_the_machine",
             Self::FromOtherHosts => "from_other_hosts",
             Self::FromThisHost => "from_this_host",
+            Self::AtTheEdge => "at_the_edge",
+            Self::BackOut => "back_out",
         }
     }
 }
@@ -59,6 +70,7 @@ impl Program {
 pub struct Network {
     settings: Settings,
     pub(crate) ebpf: Ebpf,
+    pub(crate) edge: Option<Ebpf>,
     pub(crate) netlink: Netlink,
     tunnel: u32,
     device: u32,
@@ -85,46 +97,38 @@ impl Network {
         if !system::is_bpf(&settings.pins)? {
             return Err(Error::NotBpf(settings.pins));
         }
-        let pins: Vec<(&str, PathBuf)> = MAPS
-            .iter()
-            .map(|name| (*name, settings.pins.join(name)))
-            .collect();
-        let mut loader = EbpfLoader::new();
-        for (name, path) in &pins {
-            loader.map_pin_path(name, path.as_path());
-        }
-        let mut ebpf = loader.load(crate::programs()).map_err(Error::Load)?;
-        for program in Program::ALL {
-            classifier(&mut ebpf, program)?
-                .load()
-                .map_err(|source| Error::Program {
-                    name: program.name(),
-                    source,
-                })?;
-        }
+        let ebpf = load(&settings.pins, crate::programs(), &Program::WORKER)?;
         let mut network = Self {
             ebpf,
+            edge: None,
             netlink,
             tunnel,
             device,
             settings,
         };
         network.configure()?;
-        network.attach(
+        attach(
+            &mut network.ebpf,
             Program::FromOtherHosts,
-            tunnel,
-            TcAttachType::Ingress,
+            Hook::new(tunnel, TcAttachType::Ingress, Order::Last),
             &network.settings.pins.join(Program::FromOtherHosts.name()),
         )?;
-        network.attach(
+        attach(
+            &mut network.ebpf,
             Program::FromThisHost,
-            device,
-            TcAttachType::Egress,
+            Hook::new(device, TcAttachType::Egress, Order::Last),
             &network.settings.pins.join(Program::FromThisHost.name()),
         )?;
         if let Some(outside) = &network.settings.outside {
             outside::keep(&outside.card)?;
         }
+        network.edge = match &network.settings.edge {
+            Some(edge) => Some(open_edge(&network.settings.pins, &edge.card, tunnel)?),
+            None => {
+                take_the_edge_away(&network.settings.pins)?;
+                None
+            }
+        };
         info!(pins = %network.settings.pins.display(), tunnel, device, "the network is open");
         Ok(network)
     }
@@ -160,75 +164,6 @@ impl Network {
         array.set(0, &config, 0).map_err(failed)
     }
 
-    fn attach(
-        &mut self,
-        program: Program,
-        index: u32,
-        hook: TcAttachType,
-        pin: &Path,
-    ) -> Result<(), Error> {
-        let classifier = classifier(&mut self.ebpf, program)?;
-        let failed = |source| Error::Program {
-            name: program.name(),
-            source,
-        };
-        let replaced = if pin.exists() {
-            let link = PinnedLink::from_pin(pin)
-                .map_err(|source| Error::Link {
-                    path: pin.to_owned(),
-                    source,
-                })?
-                .unpin()
-                .map_err(|source| Error::File {
-                    action: "unpinning",
-                    path: pin.to_owned(),
-                    source,
-                })?;
-            let replaced = SchedClassifierLink::try_from(link)
-                .map_err(aya::programs::ProgramError::from)
-                .and_then(|link| classifier.attach_to_link(link));
-            match replaced {
-                Ok(id) => {
-                    debug!(
-                        program = program.name(),
-                        index, "the pinned link now runs the loaded program"
-                    );
-                    Some(id)
-                }
-                Err(error) => {
-                    warn!(program = program.name(), index, error = %error, "the pinned link could not take the program: attaching anew");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let id = match replaced {
-            Some(id) => id,
-            None => classifier
-                .attach(
-                    index,
-                    TcAttach::Tcx {
-                        attach_type: hook,
-                        order: LinkOrder::default(),
-                    },
-                )
-                .map_err(failed)?,
-        };
-        let link =
-            FdLink::try_from(classifier.take_link(id).map_err(failed)?).map_err(|source| {
-                Error::Link {
-                    path: pin.to_owned(),
-                    source,
-                }
-            })?;
-        link.pin(pin).map_err(|source| Error::Pin {
-            path: pin.to_owned(),
-            source,
-        })?;
-        Ok(())
-    }
-
     pub fn tap(&mut self, name: &TapName, address: Ipv4Addr) -> Result<u32, Error> {
         if system::index(name.as_str()).is_none() {
             system::make_tap(name)?;
@@ -244,7 +179,12 @@ impl Network {
             device: name.as_str(),
         })?;
         let pin = self.settings.pins.join(TAPS).join(name.as_str());
-        self.attach(Program::AtTheMachine, index, TcAttachType::Ingress, &pin)?;
+        attach(
+            &mut self.ebpf,
+            Program::AtTheMachine,
+            Hook::new(index, TcAttachType::Ingress, Order::Last),
+            &pin,
+        )?;
         table::<u32, maps::Tap>(&mut self.ebpf, names::TAPS)?
             .insert(
                 &index,
@@ -290,6 +230,10 @@ impl Network {
     }
 
     pub fn apply(&mut self, routes: &Routes) -> Result<(), Error> {
+        if self.edge.is_none() && !routes.public.is_empty() {
+            return Err(Error::NoEdge);
+        }
+        let (public, back) = entries::public_ports(&routes.public)?;
         let mut nets = HashMap::new();
         let mut egresses = HashMap::new();
         for net in &routes.nets {
@@ -332,17 +276,8 @@ impl Network {
             .replies
             .iter()
             .map(|reply| {
-                let protocol = match reply.protocol {
-                    Transport::Tcp => maps::protocol::TCP,
-                    Transport::Udp => maps::protocol::UDP,
-                };
                 (
-                    maps::PortKey {
-                        address: reply.address.octets(),
-                        port: reply.port.to_be_bytes(),
-                        protocol,
-                        _pad: 0,
-                    },
+                    entries::port_key(reply.address, reply.port, reply.protocol),
                     maps::Reply {
                         ingress: reply.ingress.octets(),
                     },
@@ -361,6 +296,10 @@ impl Network {
         )?;
         bring(&mut self.ebpf, names::SERVICES, &services, entries::always)?;
         bring(&mut self.ebpf, names::REPLIES, &replies, entries::always)?;
+        if let Some(edge) = &mut self.edge {
+            bring(edge, names::BACK, &back, entries::always)?;
+            bring(edge, names::PUBLIC, &public, entries::always)?;
+        }
 
         let routed: HashMap<Ipv4Addr, ()> = self
             .netlink
@@ -483,7 +422,10 @@ impl Network {
         }
         self.netlink.remove(self.tunnel)?;
         self.netlink.remove(self.device)?;
-        for program in [Program::FromOtherHosts, Program::FromThisHost] {
+        for program in Program::EDGE {
+            system::detach(&self.settings.pins.join(program.name()))?;
+        }
+        for program in Program::PINNED {
             unpin(&self.settings.pins.join(program.name()))?;
         }
         for name in MAPS {
@@ -499,6 +441,186 @@ impl Network {
         info!(pins = %self.settings.pins.display(), "the network is removed");
         Ok(())
     }
+}
+
+fn load(pins: &Path, object: &[u8], programs: &[Program]) -> Result<Ebpf, Error> {
+    let paths: Vec<(&str, PathBuf)> = MAPS.iter().map(|name| (*name, pins.join(name))).collect();
+    let mut loader = EbpfLoader::new();
+    for (name, path) in &paths {
+        loader.map_pin_path(name, path.as_path());
+    }
+    let mut ebpf = loader.load(object).map_err(Error::Load)?;
+    for program in programs {
+        classifier(&mut ebpf, *program)?
+            .load()
+            .map_err(|source| Error::Program {
+                name: program.name(),
+                source,
+            })?;
+    }
+    Ok(ebpf)
+}
+
+fn open_edge(pins: &Path, card: &CardName, tunnel: u32) -> Result<Ebpf, Error> {
+    let index = system::index(card.as_str()).ok_or_else(|| Error::NoDevice(card.to_string()))?;
+    system::look_at_the_tunnel(TUNNEL);
+    let mut edge = load(pins, crate::edge_programs(), &Program::EDGE)?;
+    attach(
+        &mut edge,
+        Program::BackOut,
+        Hook::new(tunnel, TcAttachType::Ingress, Order::First),
+        &pins.join(Program::BackOut.name()),
+    )?;
+    attach(
+        &mut edge,
+        Program::AtTheEdge,
+        Hook::new(index, TcAttachType::Ingress, Order::Last),
+        &pins.join(Program::AtTheEdge.name()),
+    )?;
+    info!(%card, index, tunnel, "the edge carries the public ports");
+    Ok(edge)
+}
+
+fn take_the_edge_away(pins: &Path) -> Result<(), Error> {
+    for program in Program::EDGE {
+        let path = pins.join(program.name());
+        if path.exists() {
+            system::detach(&path)?;
+            info!(program = program.name(), "no edge: detached");
+        }
+    }
+    for name in [names::PUBLIC, names::BACK] {
+        let path = pins.join(name);
+        if path.exists() {
+            unpin(&path)?;
+            info!(map = name, "no edge: unpinned");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Order {
+    First,
+    Last,
+}
+
+impl Order {
+    fn link(self) -> LinkOrder {
+        match self {
+            Self::First => LinkOrder::first(),
+            Self::Last => LinkOrder::last(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Hook {
+    index: u32,
+    kind: TcAttachType,
+    order: Order,
+}
+
+impl Hook {
+    const fn new(index: u32, kind: TcAttachType, order: Order) -> Self {
+        Self { index, kind, order }
+    }
+
+    fn holds(self, program: Program, link: &FdLink, pin: &Path) -> Result<bool, Error> {
+        let id = link
+            .info()
+            .map_err(|source| Error::Link {
+                path: pin.to_owned(),
+                source,
+            })?
+            .program_id();
+        let (_, attached) =
+            SchedClassifier::query_tcx(self.index, self.kind).map_err(|source| Error::Program {
+                name: program.name(),
+                source,
+            })?;
+        Ok(attached.iter().any(|program| program.id() == id))
+    }
+}
+
+fn pinned(program: Program, hook: Hook, pin: &Path) -> Result<Option<FdLink>, Error> {
+    if !pin.exists() {
+        return Ok(None);
+    }
+    let link = PinnedLink::from_pin(pin)
+        .map_err(|source| Error::Link {
+            path: pin.to_owned(),
+            source,
+        })?
+        .unpin()
+        .map_err(|source| Error::File {
+            action: "unpinning",
+            path: pin.to_owned(),
+            source,
+        })?;
+    if hook.holds(program, &link, pin)? {
+        return Ok(Some(link));
+    }
+    warn!(
+        program = program.name(),
+        index = hook.index,
+        "the pinned link is not on this device: attaching anew"
+    );
+    Ok(None)
+}
+
+fn attach(ebpf: &mut Ebpf, program: Program, hook: Hook, pin: &Path) -> Result<(), Error> {
+    let link = pinned(program, hook, pin)?;
+    let classifier = classifier(ebpf, program)?;
+    let failed = |source| Error::Program {
+        name: program.name(),
+        source,
+    };
+    let index = hook.index;
+    let replaced = match link {
+        Some(link) => {
+            let replaced = SchedClassifierLink::try_from(link)
+                .map_err(aya::programs::ProgramError::from)
+                .and_then(|link| classifier.attach_to_link(link));
+            match replaced {
+                Ok(id) => {
+                    debug!(
+                        program = program.name(),
+                        index, "the pinned link now runs the loaded program"
+                    );
+                    Some(id)
+                }
+                Err(error) => {
+                    warn!(program = program.name(), index, error = %error, "the pinned link could not take the program: attaching anew");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let id = match replaced {
+        Some(id) => id,
+        None => classifier
+            .attach(
+                index,
+                TcAttach::Tcx {
+                    attach_type: hook.kind,
+                    order: hook.order.link(),
+                },
+            )
+            .map_err(failed)?,
+    };
+    let link = FdLink::try_from(classifier.take_link(id).map_err(failed)?).map_err(|source| {
+        Error::Link {
+            path: pin.to_owned(),
+            source,
+        }
+    })?;
+    link.pin(pin).map_err(|source| Error::Pin {
+        path: pin.to_owned(),
+        source,
+    })?;
+    Ok(())
 }
 
 fn device(netlink: &mut Netlink, name: &str, kind: Kind) -> Result<u32, Error> {

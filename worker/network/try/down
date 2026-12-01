@@ -18,6 +18,10 @@ if [ -f $work/rp_filter ]; then
     sysctl -qw net.ipv4.conf.all.rp_filter=\$(cat $work/rp_filter)
 fi
 rm -rf $work
+ip netns del virtax-net-caller 2>/dev/null
+ip link del virtax-net-out 2>/dev/null
+ip link del virtax-net-pub 2>/dev/null
+ip netns list | grep virtax-net
 ip -br link | grep virtax-net
 ls /sys/fs/bpf | grep virtax-net
 nft list tables | grep virtax-net

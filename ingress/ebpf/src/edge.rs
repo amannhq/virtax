@@ -1,0 +1,81 @@
+use aya_ebpf::programs::TcContext;
+use virtax_network_maps::{Address, Config, MOST_BLOCKS, Net, Public, hardware, place};
+
+use crate::decision::{Outcome, Reason};
+use crate::flow::{End, Flow, Point, readdress};
+use crate::maps;
+
+enum Place {
+    Here { ifindex: u32 },
+    There { worker: Address },
+}
+
+impl Place {
+    fn of(net: &Net) -> Option<Self> {
+        match net.kind {
+            place::HERE => Some(Self::Here { ifindex: net.place }),
+            place::THERE => Some(Self::There {
+                worker: net.place.to_ne_bytes(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+pub fn at_the_edge(ctx: &TcContext, config: &Config) -> i32 {
+    decide(ctx, config).conclude(config)
+}
+
+fn decide(ctx: &TcContext, config: &Config) -> Outcome {
+    let Some(flow) = Flow::read(ctx) else {
+        return Outcome::pass();
+    };
+    let Some(public) = maps::public(&flow.key(End::Destination)) else {
+        return Outcome::pass();
+    };
+    if !allowed(public, flow.source.address) {
+        return Outcome::drop(Reason::Blocked);
+    }
+    let machine = Point {
+        address: public.address,
+        port: public.port,
+    };
+    let Some(place) = maps::net(machine.address).as_ref().and_then(Place::of) else {
+        return Outcome::drop(Reason::NoRoute);
+    };
+    if flow.rewrite(ctx, End::Destination, machine).is_err() {
+        return Outcome::drop(Reason::Rewriting);
+    }
+    let source = match place {
+        Place::Here { .. } => config.gateway,
+        Place::There { .. } => config.this,
+    };
+    if readdress(ctx, hardware(machine.address), hardware(source)).is_err() {
+        return Outcome::drop(Reason::Rewriting);
+    }
+    match place {
+        Place::Here { ifindex } => {
+            maps::seen(machine.address);
+            Outcome::redirect(ifindex, machine.address)
+        }
+        Place::There { worker } => Outcome::wrap(ctx, config, worker),
+    }
+}
+
+fn allowed(public: &Public, source: Address) -> bool {
+    if public.everyone != 0 {
+        return true;
+    }
+    let source = u32::from_ne_bytes(source);
+    let count = usize::from(public.count);
+    let mut at = 0;
+    while at < MOST_BLOCKS && at < count {
+        let block = &public.from[at];
+        let mask = u32::from_ne_bytes(block.mask);
+        if (source ^ u32::from_ne_bytes(block.address)) & mask == 0 {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
