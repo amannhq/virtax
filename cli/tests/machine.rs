@@ -230,6 +230,31 @@ fn written(written: i::written::Written) -> Result<i::Written, Status> {
 
 #[async_trait]
 impl i::inside_server::Inside for Fake {
+    async fn call(
+        &self,
+        request: Request<Streaming<i::CallRequest>>,
+    ) -> Result<Response<BoxStream<i::Chunk>>, Status> {
+        let mut said = request.into_inner();
+        let Some(i::CallRequest {
+            request: Some(i::call_request::Request::Start(start)),
+        }) = said.message().await?
+        else {
+            return Err(Status::invalid_argument("start first"));
+        };
+        let mut heard = Vec::new();
+        while let Some(message) = said.message().await? {
+            if let Some(i::call_request::Request::Chunk(chunk)) = message.request {
+                heard.extend(chunk.bytes);
+            }
+        }
+        let answer = format!("{} {} heard {}", start.service, start.method, text(&heard));
+        Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
+            i::Chunk {
+                bytes: answer.into_bytes(),
+            },
+        )]))))
+    }
+
     async fn exec(
         &self,
         request: Request<Streaming<i::ExecRequest>>,
@@ -865,5 +890,31 @@ async fn a_refusal_whose_field_says_its_reason_is_said_once() {
     assert_eq!(
         json["what"],
         "changing a running machine's processors and memory is not built yet"
+    );
+}
+
+#[tokio::test]
+async fn call_sends_what_it_reads_before_it_waits_for_an_answer() {
+    let api = serve(47).await;
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        vx(
+            api,
+            &[
+                "machine",
+                "call",
+                "mch_1",
+                "try-echo",
+                "/virtax.echo.Echo/Say",
+            ],
+            b"said",
+        ),
+    )
+    .await
+    .expect("vx answers a call whose service answers only once the request has ended");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "try-echo /virtax.echo.Echo/Say heard said"
     );
 }
