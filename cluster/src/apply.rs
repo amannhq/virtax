@@ -3289,6 +3289,99 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_moves_only_when_its_worker_says_so() {
+        let mut state = cluster();
+        done::<proto::Member>(apply(
+            &mut state,
+            change(Change::Join(proto::JoinNode {
+                name: String::from("w2"),
+                at: String::from("10.0.0.2"),
+                kind: proto::NodeKind::Worker as i32,
+            })),
+        ));
+        for worker in ["w1", "w2"] {
+            done::<proto::Member>(apply(
+                &mut state,
+                change(Change::Health(proto::FoundHealth {
+                    node: String::from(worker),
+                    found: proto::Found::Alive as i32,
+                })),
+            ));
+        }
+        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        transition(&mut state, "m1", Phase::Running);
+        let on = state.machines[0].on.clone().unwrap();
+        let other = if on == "w1" { "w2" } else { "w1" };
+        let move_to = |to: &str| {
+            change(Change::MoveMachine(proto::MoveMachine {
+                machine: String::from("m1"),
+                to: String::from(to),
+            }))
+        };
+        assert_eq!(
+            refused(apply(&mut state, move_to(&on))).detail_type,
+            "virtax.machine.NoRoom"
+        );
+        let asked: proto::Placed = done(apply(&mut state, move_to(other)));
+        assert_eq!(asked.moving.as_deref(), Some(other));
+        assert_eq!(
+            asked.on.as_deref(),
+            Some(on.as_str()),
+            "a wish alone never moves it"
+        );
+
+        done::<proto::Placed>(report(
+            &mut state,
+            Reported::Stayed(proto::reported::Stayed {
+                machine: String::from("m1"),
+                why: String::from("the other worker is full"),
+            }),
+        ));
+        assert_eq!(state.machines[0].moving, None);
+        assert_eq!(state.machines[0].on.as_deref(), Some(on.as_str()));
+
+        done::<proto::Placed>(apply(&mut state, move_to(other)));
+        taken(&mut state, "m1.move.1", "m1.a");
+        let moved: proto::Placed = done(report(
+            &mut state,
+            Reported::Moved(proto::reported::Moved {
+                machine: String::from("m1"),
+                to: String::from(other),
+                from: String::from("m1.move.1"),
+            }),
+        ));
+        assert_eq!(moved.on.as_deref(), Some(other));
+        assert_eq!(moved.from.as_deref(), Some("m1.move.1"));
+        assert_eq!(moved.phase(), Phase::Paused);
+        assert_eq!(
+            state.volumes[volume_at(&state, "d1").unwrap()]
+                .open
+                .as_deref(),
+            Some(other)
+        );
+        assert!(
+            state
+                .taken
+                .iter()
+                .any(|known| known.point == "m1.move.1" && known.machine == "m1")
+        );
+
+        done::<proto::Placed>(report(
+            &mut state,
+            Reported::Transition(proto::Transition {
+                machine: String::from("m1"),
+                to: Phase::Running as i32,
+                on: String::from(other),
+            }),
+        ));
+        let running = &state.machines[0];
+        assert_eq!(running.moving, None);
+        assert_eq!(running.from, None);
+        assert_eq!(running.on.as_deref(), Some(other));
+        assert!(state.taken.iter().all(|known| known.point != "m1.move.1"));
+    }
+
+    #[test]
     fn too_long_a_name_is_over_the_limit() {
         let mut state = proto::State::default();
         let refusal = refused(apply(

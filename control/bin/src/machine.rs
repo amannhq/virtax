@@ -6,9 +6,9 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming};
 use virtax_cluster::proto::{
     CaptureMachine, CapturedDisk, CreateMachine, HibernateMachine, IdleMachine, Member, Membership,
-    NewDevice, NewNet, PauseMachine, Placed, Placement, PlugDevice, RemoveMachine, Removed,
-    ResumeMachine, SetEgress, StartMachine, State, StopMachine, UnplugDevice, UpdateMachine,
-    WakeMachine, Wanted, change::Change, learner, new_device,
+    MoveMachine, NewDevice, NewNet, PauseMachine, Placed, Placement, PlugDevice, RemoveMachine,
+    Removed, ResumeMachine, SetEgress, StartMachine, State, StopMachine, UnplugDevice,
+    UpdateMachine, WakeMachine, Wanted, change::Change, learner, new_device,
 };
 use virtax_control_api::machine::machine_server::Machine as Service;
 use virtax_control_api::machine::{
@@ -350,8 +350,26 @@ impl Service for Api {
     }
 
     async fn r#move(&self, request: Request<MoveRequest>) -> Result<Response<Placed>, Status> {
-        self.machine(&request.into_inner().machine)?;
-        Err(not_built("moving a running machine is not built yet"))
+        let request = request.into_inner();
+        let machine = self.machine(&request.machine)?;
+        let state = self.state();
+        let to = match request.to {
+            Some(to) => to,
+            None => state
+                .members
+                .iter()
+                .filter(|member| takes_machines(member))
+                .filter_map(worker_name)
+                .find(|name| machine.on.as_deref() != Some(*name))
+                .map(str::to_owned)
+                .ok_or_else(no_room)?,
+        };
+        self.propose(Change::MoveMachine(MoveMachine {
+            machine: request.machine,
+            to,
+        }))
+        .await
+        .map(Response::new)
     }
 
     async fn resize(&self, request: Request<ResizeRequest>) -> Result<Response<Placed>, Status> {
