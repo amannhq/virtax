@@ -101,6 +101,16 @@ impl Fake {
         })
     }
 
+    /// Makes the namespace this many bytes, as a target does when a volume is
+    /// made larger, or smaller.
+    pub fn resize(&self, size: usize) {
+        self.state
+            .disk
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .resize(size, 0);
+    }
+
     pub fn trouble(&self, nth: u64, trouble: Trouble) {
         let now = self.state.commands.load(Ordering::SeqCst);
         lock(&self.state.troubles).insert(now + nth, trouble);
@@ -203,9 +213,9 @@ fn controller_identity(o: &Options) -> Vec<u8> {
     b
 }
 
-fn namespace_identity(o: &Options) -> Vec<u8> {
+fn namespace_identity(size: usize) -> Vec<u8> {
     let mut b = vec![0u8; pdu::IDENTIFY_DATA];
-    b[0..8].copy_from_slice(&((o.size >> SHIFT) as u64).to_le_bytes());
+    b[0..8].copy_from_slice(&((size >> SHIFT) as u64).to_le_bytes());
     b[104..120].copy_from_slice(&NGUID);
     b[128 + 2] = SHIFT;
     b
@@ -275,7 +285,13 @@ fn serve(state: &Arc<State>, mut s: TcpStream) -> io::Result<()> {
                                 l[0..4].copy_from_slice(&1u32.to_le_bytes());
                                 l
                             }
-                            0x00 => namespace_identity(&state.options),
+                            0x00 => namespace_identity(
+                                state
+                                    .disk
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .len(),
+                            ),
                             _ => vec![0u8; pdu::IDENTIFY_DATA],
                         };
                         send_data(&mut s, cid, &data, false)?;

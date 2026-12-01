@@ -2084,3 +2084,115 @@ fn the_layers_kept_here_are_listed_and_forgotten_unless_a_warm_volume_uses_them(
         vec![]
     );
 }
+
+#[test]
+fn a_pool_volume_made_larger_while_in_use_takes_segments_in_its_new_room() {
+    let place = Place::small();
+    let path = place.dir.path().join("growing");
+    let pool = Arc::new(FilePool::create(&path, 8 * MIB, 512).expect("a small pool"));
+    assert_eq!(pool.size(), 8 * MIB);
+    place.record.put("v", 64 * MIB, &[], Some("v-0"), None);
+    let engine = place.worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("the pool's file")
+        .set_len(512 * MIB)
+        .expect("made larger");
+    assert_eq!(pool.size(), 8 * MIB, "not known until it is read again");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(64 * MIB);
+    scribble(&mut model, &disk, 7, 600);
+    disk.flush().expect("a flush");
+    settle(&engine);
+    assert_eq!(
+        pool.size(),
+        512 * MIB,
+        "read again once a segment lay past it"
+    );
+    model.check(&disk);
+
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("the pool's file")
+        .set_len(256 * MIB)
+        .expect("made smaller");
+    assert_eq!(
+        pool.refresh().expect("read again"),
+        512 * MIB,
+        "never smaller"
+    );
+}
+
+struct Counted {
+    pool: Arc<FilePool>,
+    refreshed: std::sync::atomic::AtomicUsize,
+}
+
+impl PoolIo for Counted {
+    fn size(&self) -> u64 {
+        self.pool.size()
+    }
+
+    fn refresh(&self) -> Result<u64, PoolFailure> {
+        self.refreshed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.pool.refresh()
+    }
+
+    fn block(&self) -> u32 {
+        self.pool.block()
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.pool.read(at, into)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        self.pool.write(at, data)
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        self.pool.write_zeroes(at, len)
+    }
+
+    fn flush(&self) -> Result<(), PoolFailure> {
+        self.pool.flush()
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        self.pool.read_then(at, len, done);
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        self.pool.write_then(at, data, done);
+    }
+}
+
+#[test]
+fn a_place_past_a_pool_volume_that_did_not_grow_asks_its_size_once_however_often_it_is_tried() {
+    let place = Place::small();
+    let counted = Arc::new(Counted {
+        pool: Arc::new(
+            FilePool::create(&place.dir.path().join("short"), 8 * MIB, 512).expect("a small pool"),
+        ),
+        refreshed: std::sync::atomic::AtomicUsize::new(0),
+    });
+    place.record.put("v", 64 * MIB, &[], Some("v-0"), None);
+    let engine = place.worker_on("worker-0", Arc::clone(&counted) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(64 * MIB);
+    scribble(&mut model, &disk, 11, 600);
+    disk.flush().expect("a flush");
+    assert!(
+        !engine.settle(Duration::from_secs(3)),
+        "the pushes cannot all reach a pool that is too short"
+    );
+    assert_eq!(
+        counted.refreshed.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the size is asked once, not on every try"
+    );
+    model.check(&disk);
+}
