@@ -52,6 +52,10 @@ fn given(state: State) -> Vec<Member> {
             ) {
                 let name = member_name(&member).to_owned();
                 member.memory_given = Some(virtax_cluster::apply::memory_given(&state, &name));
+                if let Some((pool, free)) = virtax_cluster::apply::pool_of(&state, &name) {
+                    member.pool = Some(pool);
+                    member.pool_free = Some(free);
+                }
             }
             member
         })
