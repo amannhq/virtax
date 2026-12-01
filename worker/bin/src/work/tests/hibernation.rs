@@ -782,7 +782,13 @@ impl Staged {
     /// What the cluster says of the last move or hibernation of `machine`
     /// that was called off.
     fn said_called_off(&self, machine: &str) -> Option<cluster::CalledOff> {
-        self.placed(machine).and_then(|placed| placed.called_off)
+        self.control
+            .repository()
+            .agreed()
+            .1
+            .called_off
+            .get(machine)
+            .cloned()
     }
 
     async fn disk(&self, id: &str, size: u64) {
