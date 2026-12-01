@@ -484,10 +484,29 @@ fn image_step(
         .images
         .iter()
         .find(|found| found.digest == making.digest)
-        .filter(|found| found.maker == making.disk)
     else {
-        return Step::Wait;
+        return Step::Fail(format!(
+            "the cluster keeps no layer for the image's digest {}",
+            making.digest
+        ));
     };
+    if found.maker != making.disk {
+        let maker_is_made = agreed
+            .making
+            .iter()
+            .any(|other| other.disk == found.maker && other.digest == making.digest);
+        return match maker_is_made {
+            true => Step::Wait,
+            false if found.maker.is_empty() => Step::Fail(format!(
+                "no disk makes the layer {} of the image's digest {}",
+                found.layer, making.digest
+            )),
+            false => Step::Fail(format!(
+                "disk {} was to make the layer {} of the image's digest {} and is no longer being made",
+                found.maker, found.layer, making.digest
+            )),
+        };
+    }
     let layer = LayerName::from(found.layer.as_str());
     Step::Make {
         before: before(state, &layer, Some(found)),
@@ -1208,6 +1227,28 @@ mod tests {
         );
         assert_eq!(step("dsk_waiting"), Step::Wait);
         assert_eq!(state.images, [LayerName::from("image-a3ed-1")].into());
+    }
+
+    #[test]
+    fn a_resolved_disk_whose_image_layer_nobody_makes_fails_with_a_reason() {
+        let agreed = cluster::State {
+            volumes: vec![
+                image_volume("dsk_orphan", "image-a3ed-1"),
+                image_volume("dsk_lost", "image-b4fe-1"),
+            ],
+            images: vec![image_layer("image-a3ed-1", "dsk_removed")],
+            making: vec![
+                from_image("dsk_orphan", DIGEST),
+                from_image("dsk_lost", "sha256:b4fe"),
+            ],
+            ..Default::default()
+        };
+
+        let state = from_cluster(&agreed, &fitted());
+
+        let step = |disk: &str| state.making[&VolumeName::from(disk)].step.clone();
+        assert!(matches!(step("dsk_orphan"), Step::Fail(why) if why.contains("dsk_removed")));
+        assert!(matches!(step("dsk_lost"), Step::Fail(why) if why.contains("no layer")));
     }
 
     #[test]
