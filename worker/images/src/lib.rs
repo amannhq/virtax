@@ -1,5 +1,6 @@
 mod disk;
 mod e2fsprogs;
+mod files;
 mod go;
 
 use std::collections::BTreeMap;
@@ -15,6 +16,7 @@ pub use disk::{
     open_pools,
 };
 pub use e2fsprogs::{FinishError, Tool, finish};
+pub use files::{UnpackError, Unpacked, unpack, unpack_tar};
 
 /// Takes the bytes of a disk at the places they belong. A place never written
 /// must read as zero.

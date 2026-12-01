@@ -19,6 +19,7 @@ pub enum Reason {
     Egress = reason::EGRESS,
     NoRoute = reason::NO_ROUTE,
     NotWrapped = reason::NOT_WRAPPED,
+    NotLeftHere = reason::NOT_LEFT_HERE,
 }
 
 pub enum Decision {

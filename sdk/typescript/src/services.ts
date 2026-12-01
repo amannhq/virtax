@@ -1,4 +1,3 @@
-import { notInApi } from "./internal/wire.js";
 import type { Cancel, Json, MachineId, Ref, ServiceName } from "./common.js";
 import type { SecretRef, SecretStore } from "./secret.js";
 import type { Machine } from "./machine.js";
@@ -52,10 +51,27 @@ export interface HostServices {
 }
 
 export interface HostServiceRuntime {
+  readonly listen: string;
+  readonly config: Json;
   whoIs(address: string): Promise<Machine | undefined>;
   service(machine: MachineId, service: ServiceName): GuestChannel;
+  close(): void;
 }
 
-export async function hostServiceRuntime(): Promise<HostServiceRuntime> {
-  throw notInApi("hostServiceRuntime");
+export async function hostServiceRuntime(options: { args?: readonly string[] } = {}): Promise<HostServiceRuntime> {
+  const { Runtime$, startedWith } = await import("./internal/hosted.js");
+  return new Runtime$(startedWith(options.args ?? process.argv.slice(2)));
+}
+
+export interface ServedGuestService {
+  readonly socket: string;
+  close(): Promise<void>;
+}
+
+export async function serveGuestService(
+  contract: GuestServiceContract,
+  options: { args?: readonly string[]; methods?: Readonly<Record<string, (request: Uint8Array) => Promise<Uint8Array>>> } = {},
+): Promise<ServedGuestService> {
+  const { serveGuest } = await import("./internal/guest.js");
+  return serveGuest(contract, options.args ?? process.argv.slice(2), options.methods ?? {});
 }

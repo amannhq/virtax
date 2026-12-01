@@ -266,6 +266,35 @@ func virtax_images_from_image(image, digest, username, password *C.char, stallMi
 	return done
 }
 
+//export virtax_images_files
+func virtax_images_files(image, digest, username, password *C.char, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) C.int {
+	into := &sink{write: write, context: context}
+	reference, err := pinned(C.GoString(image), C.GoString(digest))
+	if err != nil {
+		return into.failed(err, reason)
+	}
+	img, err := fetch(reference, C.GoString(username), C.GoString(password))
+	if err != nil {
+		return into.failed(err, reason)
+	}
+	text, err := said(img)
+	if err != nil {
+		return into.failed(err, reason)
+	}
+	files := mutate.Extract(img)
+	defer files.Close()
+	from := &watched{from: files}
+	if _, err := io.CopyBuffer(into, from, make([]byte, 1<<20)); err != nil {
+		if from.err != nil && !into.refused {
+			err = from.err
+		}
+		return into.failed(err, reason)
+	}
+	*size = C.uint64_t(into.end)
+	*saysJSON = C.CString(string(text))
+	return done
+}
+
 //export virtax_images_empty
 func virtax_images_empty(write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, reason **C.char) C.int {
 	into := &sink{write: write, context: context}
