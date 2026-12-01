@@ -55,6 +55,10 @@ impl Block {
                 .is_some_and(|offset| offset < self.size)
     }
 
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.contains(other.at(0)) || other.contains(self.at(0))
+    }
+
     fn at(&self, offset: u128) -> IpAddr {
         let number = self.first.saturating_add(offset);
         if self.v6 {
@@ -83,10 +87,57 @@ impl Random {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Span {
+    first: u32,
+    last: u32,
+}
+
+impl Span {
+    fn of(from: u32, to: u32) -> Result<Self, Refusal> {
+        let (first, last) = (port_number(from)?, port_number(to)?);
+        if first > last {
+            return Err(malformed(
+                "a span of ports whose first is not after its last",
+            ));
+        }
+        Ok(Self { first, last })
+    }
+
+    fn count(self) -> u64 {
+        u64::from(self.last - self.first) + 1
+    }
+
+    fn holds(self, port: u32) -> bool {
+        (self.first..=self.last).contains(&port)
+    }
+
+    fn cut(self, to: Self) -> Option<Self> {
+        let (first, last) = (self.first.max(to.first), self.last.min(to.last));
+        (first <= last).then_some(Self { first, last })
+    }
+}
+
+const EVERY_PORT: Span = Span {
+    first: 1,
+    last: LAST_PORT,
+};
+
+fn given_ports(range: &proto::RangeConfig) -> Result<Vec<Span>, Refusal> {
+    if range.only.is_empty() {
+        return Ok(vec![EVERY_PORT]);
+    }
+    range
+        .only
+        .iter()
+        .map(|span| Span::of(span.from, span.to))
+        .collect()
+}
+
+#[derive(Debug, Clone)]
 enum Wanted {
     One(u32),
-    Within(u32, u32),
+    Within(Vec<Span>),
 }
 
 fn port_number(port: u32) -> Result<u32, Refusal> {
@@ -98,47 +149,119 @@ fn port_number(port: u32) -> Result<u32, Refusal> {
 }
 
 impl Wanted {
-    fn of(port: Option<&model::PortOrRange>) -> Result<Self, Refusal> {
+    fn of(port: Option<&model::PortOrRange>, range: &proto::RangeConfig) -> Result<Self, Refusal> {
         use model::port_or_range::PortOrRange;
+        let given = given_ports(range)?;
         match port.and_then(|port| port.port_or_range.as_ref()) {
-            None => Ok(Self::Within(1, LAST_PORT)),
-            Some(PortOrRange::Port(port)) => Ok(Self::One(port_number(*port)?)),
-            Some(PortOrRange::Ports(span)) => {
-                let (from, to) = (port_number(span.from)?, port_number(span.to)?);
-                if from > to {
-                    return Err(malformed(
-                        "a span of ports whose first is not after its last",
-                    ));
+            None => Ok(Self::Within(given)),
+            Some(PortOrRange::Port(port)) => {
+                let port = port_number(*port)?;
+                if !given.iter().any(|span| span.holds(port)) {
+                    return Err(proto::PortNotGiven {
+                        range: range.name.clone(),
+                        port,
+                    }
+                    .into());
                 }
-                Ok(Self::Within(from, to))
+                Ok(Self::One(port))
+            }
+            Some(PortOrRange::Ports(span)) => {
+                let asked = Span::of(span.from, span.to)?;
+                Ok(Self::Within(
+                    given.iter().filter_map(|span| span.cut(asked)).collect(),
+                ))
             }
         }
     }
 
-    fn none(self, address: Option<String>) -> Refusal {
+    fn none(&self, range: &str, address: Option<String>, kept: bool) -> Refusal {
         match self {
-            Self::One(port) => proto::PortTaken { port, address }.into(),
+            Self::One(port) if kept => proto::PortNotGiven {
+                range: range.to_owned(),
+                port: *port,
+            }
+            .into(),
+            Self::One(port) => proto::PortTaken {
+                port: *port,
+                address,
+            }
+            .into(),
             Self::Within(..) => proto::NoFreePort { address }.into(),
         }
     }
 
-    fn free(
-        self,
-        taken: &HashSet<(IpAddr, u32)>,
-        address: IpAddr,
-        random: &mut Random,
-    ) -> Option<u32> {
+    fn free(&self, open: impl Fn(u32) -> bool, random: &mut Random) -> Option<u32> {
         match self {
-            Self::One(port) => (!taken.contains(&(address, port))).then_some(port),
-            Self::Within(from, to) => {
-                let count = to - from + 1;
-                let start = u32::try_from(random.below(u128::from(count))).unwrap_or(0);
+            Self::One(port) => open(*port).then_some(*port),
+            Self::Within(spans) => {
+                let count: u64 = spans.iter().map(|span| span.count()).sum();
+                let start = u64::try_from(random.below(u128::from(count))).unwrap_or(0);
                 (0..count)
-                    .map(|step| from + (start + step) % count)
-                    .find(|port| !taken.contains(&(address, *port)))
+                    .filter_map(|step| nth_port(spans, (start + step) % count))
+                    .find(|port| open(*port))
             }
         }
     }
+}
+
+fn nth_port(spans: &[Span], mut index: u64) -> Option<u32> {
+    for span in spans {
+        if index < span.count() {
+            return u32::try_from(index).ok().map(|offset| span.first + offset);
+        }
+        index -= span.count();
+    }
+    None
+}
+
+const DNS_PORT: u32 = 53;
+const HOST_PORTS: [u32; 2] = [80, 443];
+
+struct Shared {
+    hosts: Vec<Block>,
+    dns: Vec<IpAddr>,
+    gateways: HashSet<(IpAddr, u32)>,
+}
+
+impl Shared {
+    fn of(state: &proto::State, protocol: proto::Protocol) -> Self {
+        Self {
+            hosts: state
+                .ranges
+                .iter()
+                .filter(|range| range.r#use() == proto::RangeUse::Hosts)
+                .flat_map(|range| range.blocks.iter())
+                .filter_map(|block| Block::parse(block))
+                .collect(),
+            dns: state
+                .listeners
+                .iter()
+                .filter_map(|listener| listener.dns.as_ref())
+                .filter_map(|dns| dns.address.parse().ok())
+                .collect(),
+            gateways: gateways(state, protocol).collect(),
+        }
+    }
+
+    fn keeps(&self, address: IpAddr, port: u32) -> bool {
+        let hosts = self.hosts.iter().any(|block| block.contains(address));
+        let dns = self.dns.contains(&address);
+        (hosts && HOST_PORTS.contains(&port))
+            || (dns && port == DNS_PORT)
+            || ((hosts || dns) && self.gateways.contains(&(address, port)))
+    }
+}
+
+fn gateways(
+    state: &proto::State,
+    protocol: proto::Protocol,
+) -> impl Iterator<Item = (IpAddr, u32)> + '_ {
+    state
+        .gateways
+        .iter()
+        .filter(move |_| protocol == proto::Protocol::Tcp)
+        .filter_map(|kept| kept.gateway.as_ref())
+        .filter_map(|gateway| Some((gateway.address.parse().ok()?, gateway.port)))
 }
 
 fn taken(state: &proto::State, protocol: proto::Protocol) -> HashSet<(IpAddr, u32)> {
@@ -147,13 +270,7 @@ fn taken(state: &proto::State, protocol: proto::Protocol) -> HashSet<(IpAddr, u3
         .iter()
         .filter(|port| port.protocol() == protocol)
         .filter_map(|port| Some((port.address.parse().ok()?, port.port)));
-    let gateways = state
-        .gateways
-        .iter()
-        .filter(|_| protocol == proto::Protocol::Tcp)
-        .filter_map(|kept| kept.gateway.as_ref())
-        .filter_map(|gateway| Some((gateway.address.parse().ok()?, gateway.port)));
-    ports.chain(gateways).collect()
+    ports.chain(gateways(state, protocol)).collect()
 }
 
 fn allocated(state: &proto::State, ask: &proto::Allocation) -> Result<(String, u32), Refusal> {
@@ -172,8 +289,17 @@ fn allocated(state: &proto::State, ask: &proto::Allocation) -> Result<(String, u
         .iter()
         .map(|text| Block::parse(text).ok_or_else(|| malformed("the range's address blocks")))
         .collect::<Result<Vec<_>, _>>()?;
-    let wanted = Wanted::of(ask.port.as_ref())?;
+    let wanted = Wanted::of(ask.port.as_ref(), range)?;
     let taken = taken(state, ask.protocol());
+    let shared = Shared::of(state, ask.protocol());
+    let open = |address: IpAddr| {
+        let (taken, shared) = (&taken, &shared);
+        move |port: u32| !taken.contains(&(address, port)) && !shared.keeps(address, port)
+    };
+    let kept = |address: IpAddr| match &wanted {
+        Wanted::One(port) => shared.keeps(address, *port),
+        Wanted::Within(..) => false,
+    };
     let mut random = Random(ask.seed);
     if let Some(text) = &ask.address {
         let not_in_range = || proto::NotInRange {
@@ -184,10 +310,11 @@ fn allocated(state: &proto::State, ask: &proto::Allocation) -> Result<(String, u
             return Err(not_in_range().into());
         }
         return wanted
-            .free(&taken, address, &mut random)
+            .free(open(address), &mut random)
             .map(|port| (address.to_string(), port))
-            .ok_or_else(|| wanted.none(Some(address.to_string())));
+            .ok_or_else(|| wanted.none(&range.name, Some(address.to_string()), kept(address)));
     }
+    let mut everywhere_kept = true;
     let total = blocks
         .iter()
         .fold(0u128, |sum, block| sum.saturating_add(block.size));
@@ -200,12 +327,13 @@ fn allocated(state: &proto::State, ask: &proto::Allocation) -> Result<(String, u
             offset - (total - start)
         };
         let address = nth(&blocks, index);
-        if let Some(port) = wanted.free(&taken, address, &mut random) {
+        if let Some(port) = wanted.free(open(address), &mut random) {
             return Ok((address.to_string(), port));
         }
+        everywhere_kept &= kept(address);
         offset += 1;
     }
-    Err(wanted.none(None))
+    Err(wanted.none(&range.name, None, everywhere_kept && total > 0))
 }
 
 fn nth(blocks: &[Block], mut index: u128) -> IpAddr {
@@ -1567,6 +1695,7 @@ mod tests {
                 address: String::from("198.51.100.10"),
                 by: String::from("ingress-0"),
             }],
+            only: Vec::new(),
         });
         state
     }
@@ -1576,6 +1705,7 @@ mod tests {
             name: String::from(name),
             r#use: use_ as i32,
             blocks: blocks.iter().map(|block| String::from(*block)).collect(),
+            only: Vec::new(),
         }
     }
 

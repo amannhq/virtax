@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::apply::public::Block;
 use crate::node::{Control, NodeAddress, NodeName};
 
 macro_rules! name {
@@ -86,12 +88,72 @@ pub enum RangeUse {
     Hosts,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "WrittenPorts")]
+pub struct Ports {
+    first: NonZeroU16,
+    last: NonZeroU16,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WrittenPorts {
+    from: NonZeroU16,
+    to: NonZeroU16,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("a span of ports from {from} to {to}: its first port is after its last")]
+pub struct Backwards {
+    from: u16,
+    to: u16,
+}
+
+impl TryFrom<WrittenPorts> for Ports {
+    type Error = Backwards;
+
+    fn try_from(written: WrittenPorts) -> Result<Self, Backwards> {
+        if written.from > written.to {
+            return Err(Backwards {
+                from: written.from.get(),
+                to: written.to.get(),
+            });
+        }
+        Ok(Self {
+            first: written.from,
+            last: written.to,
+        })
+    }
+}
+
+impl Ports {
+    pub fn first(self) -> u16 {
+        self.first.get()
+    }
+
+    pub fn last(self) -> u16 {
+        self.last.get()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RangeConfig {
     pub name: RangeName,
     pub r#use: RangeUse,
     pub blocks: Vec<AddressBlock>,
+    #[serde(default, deserialize_with = "spans")]
+    pub only: Option<Vec<Ports>>,
+}
+
+fn spans<'de, D: serde::Deserializer<'de>>(into: D) -> Result<Option<Vec<Ports>>, D::Error> {
+    let spans = Vec::<Ports>::deserialize(into)?;
+    if spans.is_empty() {
+        return Err(serde::de::Error::custom(
+            "only lists the spans of ports a range gives out, and a range for ports gives out at least one",
+        ));
+    }
+    Ok(Some(spans))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -371,6 +433,49 @@ pub enum Unreadable {
         #[source]
         source: toml::de::Error,
     },
+    #[error("cannot use {}", path.display())]
+    Unusable {
+        path: PathBuf,
+        #[source]
+        source: OnlyMissing,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sharer {
+    Hosts(RangeName),
+    Dns(OutsideAddress),
+}
+
+impl fmt::Display for Sharer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hosts(range) => write!(f, "carry the hosts of the range {range}"),
+            Self::Dns(address) => write!(f, "carry this node's DNS listener, {address}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the range {range} gives out ports on addresses that also {sharer}, so it must name the ports it gives out with only"
+)]
+pub struct OnlyMissing {
+    pub range: RangeName,
+    pub sharer: Sharer,
+}
+
+fn overlap(ours: &[AddressBlock], theirs: &[AddressBlock]) -> bool {
+    let parsed = |blocks: &[AddressBlock]| -> Vec<Block> {
+        blocks
+            .iter()
+            .filter_map(|block| Block::parse(block.as_str()))
+            .collect()
+    };
+    let theirs = parsed(theirs);
+    parsed(ours)
+        .iter()
+        .any(|ours| theirs.iter().any(|theirs| ours.overlaps(theirs)))
 }
 
 impl Configuration {
@@ -379,12 +484,70 @@ impl Configuration {
             path: path.to_owned(),
             source,
         })?;
-        toml::from_str(&text).map_err(|source| Unreadable::Parse {
+        let configuration: Self = toml::from_str(&text).map_err(|source| Unreadable::Parse {
             path: path.to_owned(),
             source,
-        })
+        })?;
+        configuration
+            .check()
+            .map_err(|source| Unreadable::Unusable {
+                path: path.to_owned(),
+                source,
+            })?;
+        Ok(configuration)
+    }
+
+    pub fn check(&self) -> Result<(), OnlyMissing> {
+        let unbounded = self
+            .common
+            .ranges
+            .iter()
+            .filter(|range| range.r#use == RangeUse::Ports && range.only.is_none());
+        for ports in unbounded {
+            let hosts = self.common.ranges.iter().find(|hosts| {
+                hosts.r#use == RangeUse::Hosts && overlap(&ports.blocks, &hosts.blocks)
+            });
+            if let Some(hosts) = hosts {
+                return Err(OnlyMissing {
+                    range: ports.name.clone(),
+                    sharer: Sharer::Hosts(hosts.name.clone()),
+                });
+            }
+            let dns = self.own.dns.as_ref().filter(|dns| {
+                dns.address.as_str().parse().is_ok_and(|address| {
+                    ports
+                        .blocks
+                        .iter()
+                        .filter_map(|block| Block::parse(block.as_str()))
+                        .any(|block| block.contains(address))
+                })
+            });
+            if let Some(dns) = dns {
+                return Err(OnlyMissing {
+                    range: ports.name.clone(),
+                    sharer: Sharer::Dns(dns.address.clone()),
+                });
+            }
+        }
+        Ok(())
     }
 }
+
+impl RangeConfig {
+    pub fn spans(&self) -> Vec<virtax_machine::proto::PortRange> {
+        self.only
+            .iter()
+            .flatten()
+            .map(|span| virtax_machine::proto::PortRange {
+                from: u32::from(span.first()),
+                to: u32::from(span.last()),
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod only_tests;
 
 #[cfg(test)]
 mod tests {

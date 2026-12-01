@@ -444,6 +444,7 @@ mod tests {
                     address: "198.51.100.1".to_owned(),
                     by: "ingress-0".to_owned(),
                 }],
+                only: Vec::new(),
             }],
             members: vec![proto::Member {
                 node: Some(proto::Learner {

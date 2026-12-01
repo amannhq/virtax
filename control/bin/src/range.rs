@@ -15,6 +15,7 @@ pub fn config(range: &RangeConfig) -> proto::RangeConfig {
         name: range.name.to_string(),
         r#use: used(range.r#use) as i32,
         blocks: range.blocks.iter().map(ToString::to_string).collect(),
+        only: range.spans(),
     }
 }
 
@@ -36,6 +37,7 @@ fn known(range: &RangeConfig, state: &State) -> proto::Range {
             .filter(|kept| kept.name == range.name.as_str())
             .flat_map(|kept| kept.held.iter().cloned())
             .collect(),
+        only: range.spans(),
     }
 }
 

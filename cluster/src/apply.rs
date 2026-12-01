@@ -184,6 +184,7 @@ failures! {
     proto::NoSuchPort => "virtax.cluster.NoSuchPort", Missing, "no such public port";
     proto::NotInRange => "virtax.cluster.NotInRange", Invalid, "the address is not one of the range's";
     proto::NotForPorts => "virtax.cluster.NotForPorts", Invalid, "the range's addresses are for hosts, and none of their ports is given out";
+    proto::PortNotGiven => "virtax.cluster.PortNotGiven", Invalid, "the range never gives out this port";
     proto::PortTaken => "virtax.cluster.PortTaken", Conflict, "the port is taken";
     proto::NoFreePort => "virtax.cluster.NoFreePort", Exhausted, "no port is free";
     proto::NoSuchGateway => "virtax.cluster.NoSuchGateway", Missing, "no such gateway";
@@ -1109,6 +1110,7 @@ fn hold_addresses(state: &mut proto::State, hold: proto::HoldAddresses) -> Appli
             Some(range) => {
                 range.r#use = held.r#use;
                 range.blocks = held.blocks;
+                range.only = held.only;
                 range.held.push(entry);
             }
             None => state.ranges.push(proto::Range {
@@ -1116,12 +1118,16 @@ fn hold_addresses(state: &mut proto::State, hold: proto::HoldAddresses) -> Appli
                 r#use: held.r#use,
                 blocks: held.blocks,
                 held: vec![entry],
+                only: held.only,
             }),
         }
     }
     public::refresh_hosts(state);
     noted()
 }
+
+#[cfg(test)]
+mod ranges_tests;
 
 fn never_ready(disk: &model::Disk) -> Result<(), Refusal> {
     match &disk.failed {
@@ -2671,7 +2677,7 @@ mod order;
 mod order_tests;
 mod place;
 mod pool;
-mod public;
+pub(crate) mod public;
 mod waiting;
 
 pub use public::proof_name;
