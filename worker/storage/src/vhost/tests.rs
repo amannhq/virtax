@@ -1,7 +1,8 @@
 use std::fs::File;
+use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -137,7 +138,7 @@ fn check_ring(file: &File, before_kick: impl FnOnce()) {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let serving = std::thread::spawn({
         let block = block.clone();
-        move || serve(theirs, block, id("gated"), 1)
+        move || serve(theirs, block, id("gated"), 1, &super::Channel::default())
     });
     let mut frontend = Frontend::from_stream(ours, 1);
     frontend.set_owner().unwrap();
@@ -262,4 +263,82 @@ fn the_host_module_s_memory_is_served_and_what_the_server_writes_is_counted_as_w
     }
     drop(memory);
     control.remove(&region.name).unwrap().unwrap();
+}
+
+struct Growing(AtomicU64);
+
+impl Block for Growing {
+    type Error = std::io::Error;
+
+    fn size(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn read(&self, _: u64, into: &mut [u8]) -> std::io::Result<()> {
+        into.fill(0);
+        Ok(())
+    }
+
+    fn write(&self, _: u64, _: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn write_zeroes(&self, _: u64, _: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn discard(&self, _: u64, _: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn capacity(frontend: &mut Frontend) -> u64 {
+    let (_, config) = frontend
+        .get_config(0, 8, VhostUserConfigFlags::WRITABLE, &[0; 8])
+        .unwrap();
+    u64::from_le_bytes(config.as_slice().try_into().unwrap())
+}
+
+#[test]
+fn a_frontend_that_gave_a_channel_is_told_on_it_when_the_disk_grows_and_reads_the_new_size() {
+    let block = Arc::new(Growing(AtomicU64::new(1 << 30)));
+    let told = Arc::new(super::Channel::default());
+    assert!(!told.config_changed().unwrap());
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let serving = std::thread::spawn({
+        let (block, told) = (block.clone(), told.clone());
+        move || serve(theirs, block, id("growing"), 1, &told)
+    });
+    let mut frontend = Frontend::from_stream(ours, 1);
+    frontend.set_owner().unwrap();
+    frontend.get_features().unwrap();
+    let protocol = vhost::vhost_user::VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
+    frontend.set_features(VERSION_1 | protocol).unwrap();
+    let offered = frontend.get_protocol_features().unwrap();
+    assert!(offered.contains(VhostUserProtocolFeatures::BACKEND_REQ));
+    frontend
+        .set_protocol_features(
+            VhostUserProtocolFeatures::CONFIG
+                | VhostUserProtocolFeatures::BACKEND_REQ
+                | VhostUserProtocolFeatures::REPLY_ACK,
+        )
+        .unwrap();
+    let (mut listening, given) = UnixStream::pair().unwrap();
+    frontend.set_backend_request_fd(&given).unwrap();
+    assert_eq!(capacity(&mut frontend), (1 << 30) / 512);
+
+    block.0.store(3 << 30, Ordering::Release);
+    assert!(told.config_changed().unwrap());
+    let mut message = [0u8; 12];
+    listening.read_exact(&mut message).unwrap();
+    assert_eq!(u32::from_le_bytes(message[..4].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(message[8..].try_into().unwrap()), 0);
+    assert_eq!(capacity(&mut frontend), (3 << 30) / 512);
+
+    drop(frontend);
+    serving.join().unwrap().unwrap();
 }

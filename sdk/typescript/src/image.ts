@@ -36,10 +36,12 @@ export interface EfiResume extends ImageCommon {
 export type Image = OciImage | EfiImage | OciResume | EfiResume;
 
 export interface Images {
+  /** Makes a disk from an OCI image, or reads one made before, and waits until the disk is ready: it answers with an image a machine can be made from at once. Give `signal` to stop waiting. */
   oci(reference: string, options?: { credentials?: { username: string; password: string | SecretRef } } & Described & Cancel): Promise<OciImage>;
   oci(disk: Ref<Disk>, options?: Cancel): Promise<OciImage>;
 
   efi(disk: Ref<Disk>): Promise<EfiImage>;
+  /** Makes a disk from a raw disk image at a URL and waits until it is ready. Give `signal` to stop waiting. */
   efi(from: { url: string }, options?: Described & Cancel): Promise<EfiImage>;
 
   point(point: OciPoint, options?: { disk?: Ref<Disk> }): Promise<OciResume>;

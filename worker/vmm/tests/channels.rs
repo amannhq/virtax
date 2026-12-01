@@ -468,3 +468,42 @@ async fn resizes_a_machine_not_yet_started_up_to_its_most() {
     let holding = busy.holding.unwrap();
     assert_eq!((holding.cpus, holding.memory), (3, 512 << 20));
 }
+
+#[tokio::test]
+async fn holds_taps_only_while_it_has_no_machine() {
+    let directory = tempfile::tempdir().unwrap();
+    let orders = directory.path().join("vmm.sock");
+    let blocks = directory.path().join("blocks.sock");
+    let mut running = Running::start(
+        env!("CARGO_BIN_EXE_virtax-vmm"),
+        &[
+            "--orders",
+            orders.to_str().unwrap(),
+            "--storage",
+            blocks.to_str().unwrap(),
+        ],
+    );
+    let mut vmm = VmmClient::new(unix(&mut running, &orders).await);
+    vmm.hold(HoldRequest { taps: Vec::new() }).await.unwrap();
+    let no_tap = failed(
+        vmm.hold(HoldRequest {
+            taps: vec!["virtax-none-0".into()],
+        })
+        .await,
+        Code::InvalidArgument,
+    );
+    let detail: machine::NoTap = failure_detail(&no_tap, "virtax.machine.NoTap").unwrap();
+    assert_eq!(detail.net, "virtax-none-0");
+    vmm.take(TakeRequest {
+        machine: Some(a_machine()),
+        fittings: Some(its_fittings()),
+    })
+    .await
+    .unwrap();
+    let occupied = failed(
+        vmm.hold(HoldRequest { taps: Vec::new() }).await,
+        Code::FailedPrecondition,
+    );
+    assert!(failure_detail::<Occupied>(&occupied, "virtax.vmm.Occupied").is_some());
+    assert!(running.stop().await.success());
+}

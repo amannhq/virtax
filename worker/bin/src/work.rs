@@ -34,6 +34,7 @@ const FETCHING: Duration = Duration::from_secs(120);
 const LOCAL_EVERY: Duration = Duration::from_secs(60);
 const STILL_AFTER: Duration = Duration::from_secs(10);
 const MOVING_ON: Duration = Duration::from_secs(120);
+const LEFT_BEHIND: Duration = Duration::from_secs(3600);
 
 pub type Sockets = Arc<RwLock<BTreeMap<MachineId, PathBuf>>>;
 
@@ -96,10 +97,12 @@ struct Running {
     orders: Orders,
     phase: Phase,
     has: alter::Has,
+    altered: alter::Altered,
     telling: Option<Telling>,
     begun: Arc<AtomicBool>,
     given: Given,
     after: After,
+    library_checked: Arc<AtomicBool>,
 }
 
 type Given = Arc<Mutex<BTreeSet<String>>>;
@@ -109,6 +112,11 @@ impl Running {
     fn reached(&self, wanted: &Machine) -> bool {
         wanted.begin.is_none() || self.begun.load(Ordering::Acquire)
     }
+}
+
+struct Expected {
+    from: NodeName,
+    nets: Vec<(String, std::net::Ipv4Addr)>,
 }
 
 struct Handed {
@@ -121,6 +129,7 @@ struct Handed {
 struct Telling {
     told: virtax_init_proto::init::BeginRequest,
     answered: Arc<AtomicBool>,
+    since: Instant,
     task: tokio::task::AbortHandle,
 }
 
@@ -153,9 +162,12 @@ pub struct Worker<C, P> {
     unmade: Started,
     routed: Option<virtax_network::Routes>,
     captured: BTreeSet<PointId>,
+    asked: Option<tokio::sync::mpsc::Receiver<crate::peers::Asking>>,
+    expecting: BTreeMap<MachineId, Expected>,
     asked_local: Instant,
     absent: Option<Absent>,
     guests: crate::services::Guests,
+    library: Option<crate::services::library::Library>,
 }
 
 struct Absent {
@@ -231,10 +243,21 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             unmade: Started::default(),
             routed: None,
             captured: BTreeSet::new(),
+            asked: None,
+            expecting: BTreeMap::new(),
             asked_local: Instant::now(),
             absent: None,
             guests: crate::services::Guests::default(),
+            library: None,
         })
+    }
+
+    /// The version of init's library every running oci machine here is to
+    /// use; none unless given.
+    #[must_use]
+    pub fn with_library(mut self, library: Option<crate::services::library::Library>) -> Self {
+        self.library = library;
+        self
     }
 
     /// The guest services whose files this worker gives the machines that
@@ -263,6 +286,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         }
     }
 
+    pub fn answering(mut self, asked: tokio::sync::mpsc::Receiver<crate::peers::Asking>) -> Self {
+        self.asked = Some(asked);
+        self
+    }
+
     pub async fn work(mut self, stop: CancellationToken) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.parts.paths.vmms)?;
         self.inventory().await?;
@@ -270,12 +298,133 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         loop {
             changes.mark_unchanged();
             self.pass().await;
-            tokio::select! {
-                _ = changes.changed() => {}
-                () = tokio::time::sleep(TICK) => {}
-                () = stop.cancelled() => return Ok(()),
+            let asking = {
+                let asked = async {
+                    match self.asked.as_mut() {
+                        Some(asked) => asked.recv().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    _ = changes.changed() => None,
+                    () = tokio::time::sleep(TICK) => None,
+                    asking = asked => asking,
+                    () = stop.cancelled() => return Ok(()),
+                }
+            };
+            if let Some(asking) = asking {
+                let answer = self.answer(asking.asked).await;
+                let _ = asking
+                    .answer
+                    .send(answer.map_err(|error| format!("{error:#}")));
             }
         }
+    }
+
+    async fn answer(&mut self, asked: crate::peers::Asked) -> anyhow::Result<()> {
+        use crate::peers::Asked;
+        match asked {
+            Asked::Expect { machine, from } => self.expect(&machine, from),
+            Asked::Bring(coming) => self.bring_coming(coming).await,
+            Asked::Forget { machine, from } => {
+                self.forget_coming(&machine, &from);
+                Ok(())
+            }
+        }
+    }
+
+    fn expect(&mut self, id: &MachineId, from: NodeName) -> anyhow::Result<()> {
+        let state = self.parts.cluster.state();
+        let machine = state
+            .machines
+            .get(id)
+            .ok_or_else(|| anyhow!("no such machine {id} is on its way here"))?;
+        if machine.moving.as_ref() != Some(&self.node()) {
+            bail!("machine {id} is not being moved to this worker");
+        }
+        let mut nets = Vec::new();
+        for net in &machine.shape.nets {
+            let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
+            let address: std::net::Ipv4Addr = net
+                .address
+                .parse()
+                .with_context(|| format!("net {} of {id} has no address", net.name))?;
+            match &self.parts.network {
+                Some(network) => {
+                    network
+                        .lock()
+                        .expect("the network is not poisoned")
+                        .tap(&tap.parse()?, address)?;
+                }
+                None => self.parts.processes.make_tap(&tap)?,
+            }
+            nets.push((tap, address));
+        }
+        tracing::info!(%id, %from, "a machine is expected here");
+        self.expecting.insert(id.clone(), Expected { from, nets });
+        Ok(())
+    }
+
+    async fn bring_coming(&mut self, coming: crate::proto::Coming) -> anyhow::Result<()> {
+        let id = MachineId::from(coming.machine.as_str());
+        if !self.expecting.contains_key(&id) {
+            bail!("no machine {id} is on its way here");
+        }
+        let state = self.parts.cluster.state();
+        let layers: Vec<MemoryLayerName> = coming
+            .memory
+            .iter()
+            .map(|layer| MemoryLayerName::from(layer.as_str()))
+            .filter(|layer| state.memory.get(layer).is_some_and(|found| found.whole))
+            .collect();
+        self.bring(&state, &layers).await?;
+        let Some(network) = self.parts.network.clone() else {
+            return Ok(());
+        };
+        let at = virtax_network::Position(self.parts.cluster.position());
+        let mut network = network.lock().expect("the network is not poisoned");
+        if let Some(connections) = &coming.connections {
+            network.carry(
+                &crate::peers::connections_of(connections),
+                Duration::from_millis(coming.left_behind_ms),
+            )?;
+        }
+        for (tap, address) in &self.expecting[&id].nets {
+            network.moved(
+                *address,
+                &virtax_network::Place::Here { tap: tap.parse()? },
+                at,
+            )?;
+        }
+        tracing::info!(%id, layers = layers.len(), "what of a coming machine is in the pool is here, and its packets come here");
+        Ok(())
+    }
+
+    fn forget_coming(&mut self, id: &MachineId, from: &NodeName) {
+        let Some(expected) = self.expecting.remove(id) else {
+            return;
+        };
+        let back = self.parts.cluster.worker_at(from);
+        for (tap, address) in &expected.nets {
+            match &self.parts.network {
+                Some(network) => {
+                    let mut network = network.lock().expect("the network is not poisoned");
+                    if let Some(worker) = back {
+                        let at = virtax_network::Position(self.parts.cluster.position());
+                        if let Err(error) =
+                            network.moved(*address, &virtax_network::Place::On { worker }, at)
+                        {
+                            tracing::warn!(%id, %address, "the net is not sent back: {error:#}");
+                        }
+                    }
+                    if let Err(error) = tap.parse().and_then(|tap| network.untap(&tap)) {
+                        tracing::warn!(%tap, "the tap stays: {error:#}");
+                    }
+                }
+                None => self.parts.processes.remove_tap(tap),
+            }
+        }
+        tracing::info!(%id, from = %expected.from, "a machine that was on its way here is not coming");
     }
 
     async fn inventory(&mut self) -> anyhow::Result<()> {
@@ -305,10 +454,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                             orders,
                             phase,
                             has,
+                            altered: alter::Altered::default(),
                             telling: None,
                             begun: Arc::new(AtomicBool::new(true)),
                             given: Given::default(),
                             after: After::default(),
+                            library_checked: Arc::default(),
                         },
                     );
                 }
@@ -338,6 +489,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     }
 
     async fn pass(&mut self) {
+        let running: BTreeSet<MachineId> = self.running.keys().cloned().collect();
+        self.expecting.retain(|id, _| !running.contains(id));
         let state = self.parts.cluster.state();
         let node = self.node();
         let ids: Vec<MachineId> = self.running.keys().cloned().collect();
@@ -489,21 +642,22 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             (Some(Phase::Paused), Phase::Running) => {
                 self.order(id, Steer::Resume).await?;
-                self.alter(id, wanted).await;
+                self.alter(state, id, wanted).await;
                 self.tell(id, wanted);
                 if self.reached(id, wanted) {
                     self.report(id, Phase::Running);
                 }
             }
-            (Some(Phase::Running), Phase::Running)
-                if wanted.moving.as_ref().is_some_and(|to| *to != self.node()) =>
+            (Some(phase @ (Phase::Running | Phase::Paused)), wanted_phase)
+                if phase == wanted_phase
+                    && wanted.moving.as_ref().is_some_and(|to| *to != self.node()) =>
             {
                 let to = wanted.moving.clone().expect("the machine is moving");
                 self.move_out(id, wanted, &to).await?;
             }
             (Some(phase @ (Phase::Running | Phase::Paused)), _) => {
                 if phase == Phase::Running {
-                    self.alter(id, wanted).await;
+                    self.alter(state, id, wanted).await;
                     self.tell(id, wanted);
                 }
                 if wanted.phase != phase && (phase == Phase::Paused || self.reached(id, wanted)) {
@@ -593,6 +747,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             running.orders.clone(),
             id.clone(),
         );
+        let library = self
+            .library
+            .clone()
+            .filter(|_| !running.library_checked.load(Ordering::Acquire));
+        let library_checked = Arc::clone(&running.library_checked);
         let begun = Arc::clone(&running.begun);
         let answered = Arc::new(AtomicBool::new(false));
         let answering = Arc::clone(&answered);
@@ -611,6 +770,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             gaining.await;
             telling.await;
             answering.store(true, Ordering::Release);
+            if let Some(library) = library {
+                match crate::services::library::ensure(&machine, &mut told_orders, &library).await {
+                    Ok(_) => library_checked.store(true, Ordering::Release),
+                    Err(error) => {
+                        tracing::warn!(%machine, "the machine's init library could not be checked: {error:#}");
+                    }
+                }
+            }
             let moment = after.lock().ok().and_then(|mut after| after.take());
             if let Some(moment) = moment {
                 crate::services::hooks::tell(&machine, &mut told_orders, moment).await;
@@ -624,6 +791,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         running.telling = Some(Telling {
             told,
             answered,
+            since: Instant::now(),
             task,
         });
     }
@@ -799,7 +967,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             Some(taken) => taken.memory.clone(),
             None => vec![Region {
                 at: 0,
-                size: wanted.shape.memory,
+                size: wanted.most().memory,
                 layers: Vec::new(),
             }],
         };
@@ -915,8 +1083,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 cpus: wanted.shape.cpus,
                 memory: wanted.shape.memory,
                 most: Some(machine::Most {
-                    cpus: wanted.shape.cpus,
-                    memory: wanted.shape.memory,
+                    cpus: wanted.most().cpus,
+                    memory: wanted.most().memory,
                 }),
                 blocks: wanted
                     .disks
@@ -986,12 +1154,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 orders,
                 phase,
                 has,
+                altered: alter::Altered::default(),
                 telling: None,
                 begun: Arc::new(AtomicBool::new(false)),
                 given: Arc::new(Mutex::new(
                     services.into_iter().map(|(service, _)| service).collect(),
                 )),
                 after: After::default(),
+                library_checked: Arc::default(),
             }),
             Err(error) => {
                 self.parts.processes.end(&socket).await?;
@@ -1244,13 +1414,27 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         to: &NodeName,
     ) -> anyhow::Result<()> {
         let point = PointId::from(fresh(&id.0));
+        if let Some(mut peer) = self.parts.cluster.peer(to) {
+            let expected = peer
+                .expect(crate::proto::ExpectRequest {
+                    machine: id.0.clone(),
+                    from: self.node().0,
+                })
+                .await;
+            if let Err(status) = expected {
+                let why = format!("{to} does not expect the machine: {}", status.message());
+                tracing::warn!(%id, %to, "the move is called off: {why}");
+                self.stay(id, wanted, to, &why).await;
+                return Ok(());
+            }
+        }
         let still = Instant::now();
         tracing::info!(%id, %to, "moving the machine: it is held still");
         let handed = match self.hand_over(id, wanted, to, &point, still).await {
             Ok(handed) => handed,
             Err(why) => {
                 tracing::warn!(%id, %to, "the move is called off: {why:#}");
-                self.stay(id, wanted, &format!("{why:#}")).await;
+                self.stay(id, wanted, to, &format!("{why:#}")).await;
                 return Ok(());
             }
         };
@@ -1261,7 +1445,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 |_| false,
                 |state, _| {
                     state.machines.get(id).is_some_and(|machine| {
-                        machine.on.as_ref() == Some(to) && machine.phase == Phase::Running
+                        machine.on.as_ref() == Some(to) && machine.phase == wanted.wanted
                     })
                 },
             )
@@ -1325,6 +1509,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .collect();
         self.drop_volumes(&volumes).await;
         let dropped = still.elapsed();
+        self.send_ahead(id, wanted, to, &layers, &volumes).await?;
         if dropped > STILL_AFTER {
             bail!(
                 "the machine would be held still for {} ms, more than {} ms",
@@ -1349,11 +1534,101 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         })
     }
 
-    async fn stay(&mut self, id: &MachineId, wanted: &Machine, why: &str) {
+    fn nets_of(&self, id: &MachineId, wanted: &Machine) -> Vec<(String, std::net::Ipv4Addr)> {
+        wanted
+            .shape
+            .nets
+            .iter()
+            .filter_map(|net| {
+                Some((
+                    crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0),
+                    net.address.parse().ok()?,
+                ))
+            })
+            .collect()
+    }
+
+    async fn send_ahead(
+        &mut self,
+        id: &MachineId,
+        wanted: &Machine,
+        to: &NodeName,
+        layers: &[MemoryLayerName],
+        volumes: &[VolumeName],
+    ) -> anyhow::Result<()> {
+        let nets = self.nets_of(id, wanted);
+        let connections = match &self.parts.network {
+            Some(network) => {
+                let mut network = network.lock().expect("the network is not poisoned");
+                let mut all = virtax_network::Connections::default();
+                for (_, address) in &nets {
+                    let found = network.connections(*address)?;
+                    all.public.extend(found.public);
+                    all.outside.extend(found.outside);
+                }
+                Some(crate::peers::connections_to_wire(&all))
+            }
+            None => None,
+        };
+        if let Some(mut peer) = self.parts.cluster.peer(to) {
+            peer.bring(crate::proto::Coming {
+                machine: id.0.clone(),
+                memory: layers.iter().map(|layer| layer.0.clone()).collect(),
+                volumes: volumes.iter().map(|volume| volume.0.clone()).collect(),
+                connections,
+                left_behind_ms: u64::try_from(LEFT_BEHIND.as_millis()).unwrap_or(u64::MAX),
+                from: self.node().0,
+            })
+            .await
+            .map_err(|status| {
+                anyhow!(
+                    "{to} did not take what of the machine is in the pool: {}",
+                    status.message()
+                )
+            })?;
+        }
+        if let (Some(network), Some(worker)) =
+            (&self.parts.network, self.parts.cluster.worker_at(to))
+        {
+            let at = virtax_network::Position(self.parts.cluster.position());
+            let mut network = network.lock().expect("the network is not poisoned");
+            for (_, address) in &nets {
+                network.moved(*address, &virtax_network::Place::On { worker }, at)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn stay(&mut self, id: &MachineId, wanted: &Machine, to: &NodeName, why: &str) {
+        if let Some(mut peer) = self.parts.cluster.peer(to) {
+            let forgotten = peer
+                .forget(crate::proto::ForgetRequest {
+                    machine: id.0.clone(),
+                    from: self.node().0,
+                })
+                .await;
+            if let Err(status) = forgotten {
+                tracing::warn!(%id, %to, "the worker it was going to did not forget it: {}", status.message());
+            }
+        }
+        if let Some(network) = &self.parts.network {
+            let at = virtax_network::Position(self.parts.cluster.position());
+            let mut network = network.lock().expect("the network is not poisoned");
+            for (tap, address) in self.nets_of(id, wanted) {
+                let back = tap.parse().map_err(anyhow::Error::from).and_then(|tap| {
+                    Ok(network.moved(address, &virtax_network::Place::Here { tap }, at)?)
+                });
+                if let Err(error) = back {
+                    tracing::warn!(%id, %address, "the net does not come back here: {error:#}");
+                }
+            }
+        }
         if let Err(error) = self.warm(&wanted.disks).await {
             tracing::error!(%id, "the volumes of a machine whose move was called off do not warm again: {error:#}");
         }
-        if let Err(error) = self.order(id, Steer::Resume).await {
+        if wanted.wanted == Phase::Running
+            && let Err(error) = self.order(id, Steer::Resume).await
+        {
             tracing::error!(%id, "a machine whose move was called off does not resume: {error:#}");
         }
         self.parts.cluster.register(Change::Stayed {

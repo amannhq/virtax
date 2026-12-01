@@ -30,6 +30,10 @@ pub trait Cluster: Send + Sync + 'static {
         None
     }
 
+    fn directory(&self) -> crate::dns::Directory {
+        crate::dns::Directory::default()
+    }
+
     /// The machine placed on this node that has `address` on one of its nets.
     fn placed_at(&self, _address: &str) -> Option<virtax_cluster::proto::Placed> {
         None
@@ -37,6 +41,14 @@ pub trait Cluster: Send + Sync + 'static {
 
     /// The value of the secret `name` of the store `store`, when it exists.
     fn secret(&self, _store: &str, _name: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn worker_at(&self, _worker: &NodeName) -> Option<std::net::Ipv4Addr> {
+        None
+    }
+
+    fn peer(&self, _worker: &NodeName) -> Option<crate::peers::Client> {
         None
     }
 }
