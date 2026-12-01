@@ -348,6 +348,13 @@ pub enum Refused {
     Wrong(String),
 }
 
+/// What a worker was doing for a machine when it called it off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Doing {
+    Move,
+    Hibernation,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
     Transition {
@@ -414,9 +421,11 @@ pub enum Change {
         to: NodeName,
         from: PointId,
     },
+    /// A move or a hibernation of the machine is called off, and why.
     Stayed {
         machine: MachineId,
         why: String,
+        doing: Doing,
     },
     Waiting {
         machine: MachineId,
@@ -1068,11 +1077,49 @@ impl State {
                 found.phase = Phase::Stopped;
                 Ok(())
             }
-            Change::Stayed { machine, .. } => {
+            Change::Stayed {
+                machine,
+                doing: Doing::Move,
+                ..
+            } => {
                 self.machines
                     .get_mut(machine)
                     .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?
                     .moving = None;
+                Ok(())
+            }
+            Change::Stayed {
+                machine,
+                doing: Doing::Hibernation,
+                ..
+            } => {
+                let found = self
+                    .machines
+                    .get_mut(machine)
+                    .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?;
+                if found.wanted == Phase::Hibernated
+                    && matches!(found.phase, Phase::Running | Phase::Paused)
+                {
+                    found.wanted = found.phase;
+                }
+                let own = found.from.take();
+                let gone: Vec<PointId> = self
+                    .points
+                    .iter()
+                    .filter(|(id, point)| {
+                        point.of == *machine
+                            && point.kept == Kept::ForTheMachineAlone
+                            && own.as_ref().is_none_or(|own| own == *id)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for point in gone {
+                    if let Some(gone) = self.points.remove(&point) {
+                        for disk in gone.taken.into_iter().flat_map(|taken| taken.disks) {
+                            self.volumes.remove(&disk.volume);
+                        }
+                    }
+                }
                 Ok(())
             }
             Change::Waiting { machine, .. } => self
