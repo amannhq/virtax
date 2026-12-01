@@ -24,6 +24,39 @@ pub struct Fitted {
     pub kernel: PathBuf,
     pub command_line: String,
     pub inside: Option<Inside>,
+    pub kek: Option<virtax_cluster::configuration::SecretKey>,
+}
+
+struct Stores<'a> {
+    kek: Option<&'a virtax_cluster::configuration::SecretKey>,
+    stores: &'a [cluster::KeptStore],
+}
+
+impl Stores<'_> {
+    fn sealed(&self, store: &str) -> Option<&cluster::KeptStore> {
+        self.stores
+            .iter()
+            .find(|kept| kept.store.as_ref().is_some_and(|found| found.id == store))
+    }
+}
+
+impl crate::inside::Secrets for Stores<'_> {
+    fn secret(&self, secret: &model::SecretRef) -> Option<Vec<u8>> {
+        let sealed = self.sealed(&secret.store)?.sealed.get(&secret.name)?;
+        virtax_cluster::kek::open(self.kek?, sealed).ok()
+    }
+
+    fn store(&self, store: &str) -> Vec<(String, Vec<u8>)> {
+        let (Some(kek), Some(kept)) = (self.kek, self.sealed(store)) else {
+            return Vec::new();
+        };
+        kept.sealed
+            .iter()
+            .filter_map(|(name, sealed)| {
+                Some((name.clone(), virtax_cluster::kek::open(kek, sealed).ok()?))
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -344,7 +377,7 @@ fn region(region: &cluster::MemoryRegion) -> Region {
     }
 }
 
-fn begin(placed: &cluster::Placed) -> Option<Vec<u8>> {
+fn begin(placed: &cluster::Placed, secrets: &Stores<'_>) -> Option<Vec<u8>> {
     let shape = placed.shape.as_ref()?;
     if model::Kind::try_from(shape.kind) != Ok(model::Kind::Oci) {
         return None;
@@ -365,7 +398,7 @@ fn begin(placed: &cluster::Placed) -> Option<Vec<u8>> {
             })
         })
         .collect();
-    Some(crate::inside::begin(&placed.id, inside, mounts))
+    Some(crate::inside::begin(&placed.id, inside, mounts, secrets))
 }
 
 pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
@@ -494,7 +527,13 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                 phase: phase(placed.phase),
                 wanted: phase(placed.wanted),
                 from: None,
-                begin: begin(placed),
+                begin: begin(
+                    placed,
+                    &Stores {
+                        kek: fitted.kek.as_ref(),
+                        stores: &agreed.stores,
+                    },
+                ),
                 regions: agreed
                     .regions
                     .iter()
@@ -676,6 +715,7 @@ mod tests {
                 assets: "/assets".into(),
                 library: "init-1".into(),
             }),
+            kek: None,
         };
         let state = from_cluster(&agreed, &fitted);
         let volume = &state.volumes[&VolumeName::from("dsk_a")];

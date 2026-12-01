@@ -27,20 +27,54 @@ fn run(run: &model::Run) -> init::Run {
     }
 }
 
-pub fn begin(machine: &str, inside: &model::Inside, mounts: Vec<init::Mount>) -> Vec<u8> {
-    let env = inside
-        .environment
-        .iter()
+pub trait Secrets {
+    fn secret(&self, secret: &model::SecretRef) -> Option<Vec<u8>>;
+
+    fn store(&self, store: &str) -> Vec<(String, Vec<u8>)>;
+}
+
+fn text(bytes: Vec<u8>) -> Option<String> {
+    String::from_utf8(bytes).ok()
+}
+
+pub fn begin(
+    machine: &str,
+    inside: &model::Inside,
+    mounts: Vec<init::Mount>,
+    secrets: &dyn Secrets,
+) -> Vec<u8> {
+    let environment = inside.environment.as_ref();
+    let from_stores = environment
+        .into_iter()
+        .flat_map(|environment| &environment.env_from)
+        .flat_map(|store| secrets.store(store))
+        .filter_map(|(key, value)| Some((key, text(value)?)));
+    let given = environment
+        .into_iter()
         .flat_map(|environment| &environment.env)
         .filter_map(|(key, value)| match value.env_value.as_ref()? {
             model::env_value::EnvValue::Value(value) => Some((key.clone(), value.clone())),
-            model::env_value::EnvValue::Secret(_) => None,
+            model::env_value::EnvValue::Secret(secret) => {
+                Some((key.clone(), text(secrets.secret(secret)?)?))
+            }
+        });
+    let env = from_stores.chain(given).collect();
+    let files = environment
+        .into_iter()
+        .flat_map(|environment| &environment.files)
+        .filter_map(|file| {
+            Some(init::File {
+                path: file.path.clone(),
+                bytes: secrets.secret(file.secret.as_ref()?)?,
+                mode: file.mode,
+                user: file.user.clone(),
+            })
         })
         .collect();
     init::BeginRequest {
         run: inside.run.as_ref().map(run),
         env,
-        files: Vec::new(),
+        files,
         mounts,
         services: inside
             .services
@@ -96,8 +130,20 @@ pub async fn tell(machine: String, socket: PathBuf, begin: Vec<u8>) {
 mod tests {
     use super::*;
 
+    struct OneSecret;
+
+    impl Secrets for OneSecret {
+        fn secret(&self, secret: &model::SecretRef) -> Option<Vec<u8>> {
+            (secret.name == "token").then(|| b"hidden".to_vec())
+        }
+
+        fn store(&self, _: &str) -> Vec<(String, Vec<u8>)> {
+            Vec::new()
+        }
+    }
+
     #[test]
-    fn init_is_told_what_the_machine_runs_with_its_plain_values() {
+    fn init_is_told_what_the_machine_runs_with_each_secret_s_value() {
         let inside = model::Inside {
             run: Some(model::Run {
                 command: vec!["/bin/sh".into()],
@@ -115,9 +161,10 @@ mod tests {
                     (
                         "HIDDEN".to_owned(),
                         model::EnvValue {
-                            env_value: Some(model::env_value::EnvValue::Secret(
-                                model::SecretRef::default(),
-                            )),
+                            env_value: Some(model::env_value::EnvValue::Secret(model::SecretRef {
+                                store: "sto_a".into(),
+                                name: "token".into(),
+                            })),
                         },
                     ),
                 ]
@@ -130,12 +177,15 @@ mod tests {
             block: "data".into(),
             at: "/data".into(),
         }];
-        let told = init::BeginRequest::decode(begin("mch_a", &inside, mounts.clone()).as_slice())
-            .expect("a begin request");
+        let told = init::BeginRequest::decode(
+            begin("mch_a", &inside, mounts.clone(), &OneSecret).as_slice(),
+        )
+        .expect("a begin request");
         assert_eq!(told.machine, "mch_a");
         assert_eq!(told.run.expect("a run").command, vec!["/bin/sh".to_owned()]);
-        assert_eq!(told.env.len(), 1);
+        assert_eq!(told.env.len(), 2);
         assert_eq!(told.env.get("PLAIN").map(String::as_str), Some("yes"));
+        assert_eq!(told.env.get("HIDDEN").map(String::as_str), Some("hidden"));
         assert_eq!(told.mounts, mounts);
     }
 }

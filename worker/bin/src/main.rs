@@ -473,6 +473,7 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
     let name = NodeName::from(own.name.as_str());
     let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
     let name_servers = common.name_servers.clone();
+    let kek = common.kek.clone();
     let node = Node::Learner(Learner::Worker(Worker {
         name: own.name.clone(),
         at: own.at.clone(),
@@ -505,6 +506,7 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
                         .clone()
                         .zip(flags.library.clone())
                         .map(|(assets, library)| real::Inside { assets, library }),
+                    kek: kek.clone(),
                 },
             )
             .await?;
