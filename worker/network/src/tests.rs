@@ -264,6 +264,11 @@ fn a_tap_carries_its_net_and_untap_takes_it_all_away() {
                 "IFLA_TUN {kind} is {value}: {tun:?}"
             );
         }
+        let ipv6 = std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
+        assert!(
+            !ipv6.lines().any(|line| line.ends_with(" vx-tap-1")),
+            "the tap makes no IPv6 address of its own: {ipv6}"
+        );
         let rp_filter = std::fs::read_to_string("/proc/sys/net/ipv4/conf/vx-tap-1/rp_filter")
             .expect("rp_filter");
         assert_eq!(rp_filter.trim(), "0");
