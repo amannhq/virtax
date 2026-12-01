@@ -20,7 +20,7 @@ pub use node::{Control, Ingress, Learner, Member, Node, NodeAddress, NodeName, W
 use openraft::BasicNode;
 use openraft::async_runtime::watch::WatchReceiver;
 pub use proposer::{NotProposed, Proposer, Seen, Usage, Usages, never_proposed};
-pub use repository::Repository;
+pub use repository::{Moves, Repository};
 
 use crate::proof::NodeProof;
 use crate::raft::Raft;

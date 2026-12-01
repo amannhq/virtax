@@ -209,3 +209,72 @@ async fn a_learner_whose_copy_was_lost_learns_everything_again() {
     .await
     .expect("the test finishes within two minutes");
 }
+
+async fn compact(common: &Common, address: Ipv4Addr) {
+    let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
+    let channel = virtax_program::tcp_channel(&address.to_string(), ports::NODES)
+        .expect("a channel to the control node");
+    let mut nodes =
+        virtax_cluster::proto::nodes_client::NodesClient::with_interceptor(channel, proof.carry());
+    let compacted = nodes
+        .compact(virtax_cluster::proto::CompactRequest {})
+        .await
+        .expect("the control node compacts its log")
+        .into_inner();
+    assert!(compacted.purged > 0, "the log is purged up to a snapshot");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_learner_on_an_empty_copy_is_told_of_the_state_a_snapshot_gives_it_with_nothing_agreed_after()
+ {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let keep = tempfile::tempdir().expect("a directory");
+        let all = addresses(12);
+        let common = common(&all[9..10]);
+        let control = up(&common, 0, keep.path()).await;
+        let at = all[11];
+        let worker = learner(&common, at, keep.path()).await;
+        propose(&control.cluster, network("net-0")).await;
+        control
+            .cluster
+            .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
+                name: virtax_cluster::NodeName::from("worker-0".to_owned()),
+                at: virtax_cluster::NodeAddress::from(at.to_string()),
+            }))
+            .await
+            .expect("the leader takes the learner");
+        let last = propose(&control.cluster, network("net-1")).await;
+        reached(&worker.cluster, last).await;
+        worker.stop.cancel();
+        drop(worker);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        std::fs::remove_dir_all(keep.path().join("worker-0")).expect("the copy is wiped");
+        compact(&common, all[9]).await;
+
+        let again = learner(&common, at, keep.path()).await;
+        let mut moves = again
+            .cluster
+            .repository()
+            .moves()
+            .expect("a learner keeps a copy");
+        let told = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let moved = moves.moved().await.expect("the learner goes on");
+                if moved >= last {
+                    return moved;
+                }
+            }
+        })
+        .await
+        .expect(
+            "the learner is told of the state the snapshot gave it, with nothing agreed after it",
+        );
+        assert!(told >= last);
+        let (_, state) = again.cluster.repository().agreed();
+        assert_eq!(state.networks.len(), 2);
+        again.stop.cancel();
+        control.stop.cancel();
+    })
+    .await
+    .expect("the test finishes within two minutes");
+}

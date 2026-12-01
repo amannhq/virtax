@@ -182,16 +182,11 @@ impl Real {
             overcommit: std::sync::OnceLock::new(),
             proof: proof.clone(),
         });
-        if let Some(mut agreed) = real.cluster.repository().subscribe() {
+        if let Some(mut moves) = real.cluster.repository().moves() {
             let changed = real.changed.clone();
             tokio::spawn(async move {
-                loop {
-                    match agreed.recv().await {
-                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            changed.send_modify(|generation| *generation += 1);
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-                    }
+                while moves.moved().await.is_some() {
+                    changed.send_modify(|generation| *generation += 1);
                 }
             });
         }
