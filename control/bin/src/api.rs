@@ -37,7 +37,7 @@ impl Api {
                 change: Some(change),
             })
             .await
-            .map_err(|_| failure::no_leader())?;
+            .map_err(|error| failure::not_proposed(&error))?;
         self.cluster.repository().reached(at).await;
         match outcome {
             Some(Outcome::Done(answer)) => answer

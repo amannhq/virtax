@@ -54,8 +54,11 @@ async fn propose(config: &Path, change: change::Change) -> anyhow::Result<Outcom
                 return serde_json::from_slice(&answer.into_inner().outcome)
                     .context("the control node's answer cannot be read");
             }
-            Err(status) if status.code() == tonic::Code::Unavailable => last = Some(status),
-            Err(status) => return Err(status).context("the control node did not take the change"),
+            Err(status) if virtax_cluster::never_proposed(&status) => last = Some(status),
+            Err(status) => {
+                return Err(status)
+                    .context("the control node may or may not have taken the change; look before trying again");
+            }
         }
     }
     match last {

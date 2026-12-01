@@ -394,6 +394,10 @@ mod tests {
         )));
         assert!(!no_leader(&headers("9", Some(NO_LEADER))));
         assert!(!no_leader(&HeaderMap::new()));
+        assert!(
+            !no_leader(&headers("14", Some("virtax.cluster.OutcomeUnknown"))),
+            "a change that may have been made is never made again by waiting"
+        );
     }
 
     #[test]

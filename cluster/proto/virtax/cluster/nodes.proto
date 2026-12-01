@@ -52,3 +52,7 @@ message KeysAnswer {
 }
 
 message NoLeader {}
+
+message OutcomeUnknown {
+  string why = 1;
+}

@@ -17,7 +17,7 @@ pub use configuration::{Common, Configuration, IngressConfig, Own, WorkerConfig}
 pub use node::{Control, Ingress, Learner, Member, Node, NodeAddress, NodeName, Worker};
 use openraft::BasicNode;
 use openraft::async_runtime::watch::WatchReceiver;
-pub use proposer::{NoLeader, Proposer, Seen, Usage, Usages};
+pub use proposer::{NotProposed, Proposer, Seen, Usage, Usages, never_proposed};
 pub use repository::Repository;
 
 use crate::proof::NodeProof;
