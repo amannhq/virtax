@@ -1,6 +1,7 @@
 pub mod arch;
 pub mod bus;
 pub mod comeback;
+pub mod hotplug;
 pub mod interrupts;
 pub mod memory;
 pub mod pci;
@@ -14,15 +15,16 @@ use std::sync::{Arc, Mutex};
 use anyhow::Context;
 use kvm_ioctls::{Kvm, VmFd};
 use tokio::sync::mpsc::UnboundedSender;
-use virtax_machine::Machine;
+use virtax_machine::{Block, HostFile, Machine, Net};
 use vm_memory::GuestMemoryBackend;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use crate::assets::Mapping;
-use crate::fitting::Fittings;
+use crate::fitting::{Fittings, Tap};
 use crate::proto::saved;
 use crate::storage::Storage;
 use bus::{Bus, lock};
+use hotplug::{Ejected, Hotplug};
 use interrupts::Routes;
 pub use memory::Backing;
 use vcpu::{Buses, Processors};
@@ -63,9 +65,145 @@ pub struct Vm {
     cpus: u8,
     size: u64,
     connector: virtio::vsock::Connector,
+    maker: Arc<Maker>,
+    hotplug: Arc<Hotplug>,
 }
 
 const BAR: u64 = 0x8000;
+pub const EJECT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub struct Maker {
+    routes: Arc<Routes>,
+    windows: Arc<Windows>,
+    guest: vm_memory::GuestMemoryMmap,
+    root: Arc<Mutex<pci::Root>>,
+    cpus: u8,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Unplugging {
+    #[error("the machine has no {0}")]
+    Missing(String),
+    #[error(transparent)]
+    Failed(#[from] std::io::Error),
+}
+
+impl Maker {
+    fn queues(&self) -> u16 {
+        u16::from(self.cpus)
+    }
+
+    fn place(&self, slot: usize, label: Label, device: Box<dyn Backend>) -> anyhow::Result<()> {
+        let bar = arch::bars() + (u64::try_from(slot)? - 1) * BAR;
+        let transport = Transport::new(
+            label,
+            device,
+            self.routes.clone(),
+            self.windows.clone(),
+            self.guest.clone(),
+            bar,
+        )?;
+        anyhow::ensure!(
+            lock(&self.root).place(slot, Box::new(transport)),
+            "the PCI slot {slot} is taken"
+        );
+        Ok(())
+    }
+
+    fn add(&self, label: Label, device: Box<dyn Backend>) -> anyhow::Result<usize> {
+        let slot = lock(&self.root)
+            .free()
+            .context("the machine has no free PCI slot")?;
+        self.place(slot, label, device)?;
+        Ok(slot)
+    }
+
+    fn block(
+        &self,
+        block: &Block,
+        file: Option<&HostFile>,
+        storage: &Storage,
+    ) -> anyhow::Result<(Label, Box<dyn Backend>)> {
+        let device: Box<dyn Backend> = match file {
+            Some(path) => {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path.as_path())
+                    .with_context(|| format!("cannot open {path} for the block {}", block.name))?;
+                Box::new(virtio::block::Block::new(&block.name, file, self.queues())?)
+            }
+            None => {
+                let lease = storage.attach(&block.volume, &block.name)?;
+                Box::new(
+                    virtio::vhost_user::VhostUserBlock::new(lease, self.queues()).with_context(
+                        || {
+                            format!(
+                                "cannot take the block {} from the storage server",
+                                block.name
+                            )
+                        },
+                    )?,
+                )
+            }
+        };
+        Ok((
+            Label {
+                kind: saved::Kind::Block,
+                name: block.name.to_string(),
+            },
+            device,
+        ))
+    }
+
+    fn net(&self, net: &Net, tap: &Tap) -> anyhow::Result<(Label, Box<dyn Backend>)> {
+        let address = net.address.as_str().parse().with_context(|| {
+            format!(
+                "the net {} has the address {}, which is not an IPv4 address",
+                net.name, net.address
+            )
+        })?;
+        let device = virtio::net::Net::new(
+            virtio::net::mac(address),
+            tap.largest.bytes(),
+            tap.tap.as_str(),
+            usize::from(self.cpus),
+        )
+        .with_context(|| {
+            format!(
+                "cannot open the tap {} for the net {}",
+                tap.tap.as_str(),
+                net.name
+            )
+        })?;
+        Ok((
+            Label {
+                kind: saved::Kind::Net,
+                name: net.name.to_string(),
+            },
+            Box::new(device),
+        ))
+    }
+}
+
+fn replace_stale(
+    maker: &Maker,
+    hotplug: &Hotplug,
+    slot: usize,
+    net: &Net,
+    tap: &Tap,
+) -> anyhow::Result<()> {
+    let ejected = hotplug.eject(slot, EJECT_PATIENCE)?;
+    tracing::info!(net = %net.name, ?ejected, "the net the machine was saved with is gone");
+    let (label, device) = maker.net(net, tap)?;
+    let new = lock(&maker.root)
+        .free_but(slot)
+        .context("the machine has no free PCI slot")?;
+    maker.place(new, label, device)?;
+    hotplug.plugged(new)?;
+    tracing::info!(net = %net.name, address = %net.address, slot = new, "the net is plugged in again under its new address");
+    Ok(())
+}
 
 fn fits(state: &saved::State, cpus: u8, size: u64, memory: &Backing) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -150,90 +288,29 @@ impl Vm {
 
         let windows = Arc::new(Windows(arch::windows(size)));
         let root = Arc::new(Mutex::new(pci::Root::new()));
-        let mut bar = arch::bars();
-        let queues = u16::from(cpus);
-        let mut add = |label: Label, device: Box<dyn Backend>| -> anyhow::Result<()> {
-            let transport = Transport::new(
-                label,
-                device,
-                routes.clone(),
-                windows.clone(),
-                guest.clone(),
-                bar,
-            )?;
-            lock(&root)
-                .add(Box::new(transport))
-                .context("the machine has no free PCI slot")?;
-            bar += BAR;
-            Ok(())
+        let maker = Arc::new(Maker {
+            routes: routes.clone(),
+            windows,
+            guest: guest.clone(),
+            root: root.clone(),
+            cpus,
+        });
+        let add = |label: Label, device: Box<dyn Backend>| -> anyhow::Result<()> {
+            maker.add(label, device).map(drop)
         };
         let mut blocks: Vec<_> = machine.blocks.iter().collect();
         blocks.sort_by_key(|block| block.name != machine.boot.block);
         for block in blocks {
-            let device: Box<dyn Backend> = match fittings.files.get(&block.name) {
-                Some(path) => {
-                    let file = OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(path.as_path())
-                        .with_context(|| {
-                            format!("cannot open {path} for the block {}", block.name)
-                        })?;
-                    Box::new(virtio::block::Block::new(&block.name, file, queues)?)
-                }
-                None => {
-                    let lease = storage.attach(&block.volume, &block.name)?;
-                    Box::new(
-                        virtio::vhost_user::VhostUserBlock::new(lease, queues).with_context(
-                            || {
-                                format!(
-                                    "cannot take the block {} from the storage server",
-                                    block.name
-                                )
-                            },
-                        )?,
-                    )
-                }
-            };
-            add(
-                Label {
-                    kind: saved::Kind::Block,
-                    name: block.name.to_string(),
-                },
-                device,
-            )?;
+            let (label, device) = maker.block(block, fittings.files.get(&block.name), storage)?;
+            add(label, device)?;
         }
         for net in &machine.nets {
             let tap = fittings
                 .taps
                 .get(&net.name)
                 .with_context(|| format!("the net {} has no tap", net.name))?;
-            let address = net.address.as_str().parse().with_context(|| {
-                format!(
-                    "the net {} has the address {}, which is not an IPv4 address",
-                    net.name, net.address
-                )
-            })?;
-            let device = virtio::net::Net::new(
-                virtio::net::mac(address),
-                tap.largest.bytes(),
-                tap.tap.as_str(),
-                usize::from(cpus),
-            )
-            .with_context(|| {
-                format!(
-                    "cannot open the tap {} for the net {}",
-                    tap.tap.as_str(),
-                    net.name
-                )
-            })?;
-            add(
-                Label {
-                    kind: saved::Kind::Net,
-                    name: net.name.to_string(),
-                },
-                Box::new(device),
-            )?;
+            let (label, device) = maker.net(net, tap)?;
+            add(label, device)?;
         }
         let vsock = virtio::vsock::Vsock::new().context("cannot make the machine's vsock")?;
         let connector = vsock.connector();
@@ -259,6 +336,11 @@ impl Vm {
             None => None,
         };
 
+        let hotplug = Arc::new(Hotplug::new(
+            root.clone(),
+            vm.clone(),
+            arch::EVENT_INTERRUPT,
+        ));
         let clock = Arc::new(Mutex::new(arch::Clock::default()));
         let mut ports = Bus::default();
         let mut mmio = Bus::default();
@@ -270,6 +352,11 @@ impl Vm {
             &root,
             clock.clone(),
             &endings,
+        );
+        mmio.insert(
+            arch::HOTPLUG,
+            hotplug::SIZE,
+            Arc::new(Mutex::new(hotplug::Registers(hotplug.clone()))),
         );
         let buses = Arc::new(Buses {
             ports,
@@ -320,7 +407,29 @@ impl Vm {
         };
         let processors = Processors::start(vcpus, buses.clone(), endings)?;
         if let Beginning::Carry(_) = beginning {
-            arch::tell(&vm).context("cannot tell the machine it was carried on")?;
+            arch::tell(&vm, &hotplug).context("cannot tell the machine it was carried on")?;
+            let stale = lock(&root).stale();
+            for (slot, label) in stale {
+                let Some(net) = machine
+                    .nets
+                    .iter()
+                    .find(|net| net.name.as_str() == label.name)
+                else {
+                    continue;
+                };
+                let Some(tap) = fittings.taps.get(&net.name) else {
+                    continue;
+                };
+                let (maker, hotplug, net, tap) =
+                    (maker.clone(), hotplug.clone(), net.clone(), tap.clone());
+                std::thread::Builder::new()
+                    .name("virtax-replug".into())
+                    .spawn(move || {
+                        if let Err(error) = replace_stale(&maker, &hotplug, slot, &net, &tap) {
+                            tracing::error!(net = %net.name, error = format!("{error:#}"), "cannot plug the net in again");
+                        }
+                    })?;
+            }
         }
         Ok(Self {
             processors,
@@ -335,7 +444,35 @@ impl Vm {
             cpus,
             size,
             connector,
+            maker,
+            hotplug,
         })
+    }
+
+    pub fn plug_block(
+        &self,
+        block: &Block,
+        file: Option<&HostFile>,
+        storage: &Storage,
+    ) -> anyhow::Result<()> {
+        let (label, device) = self.maker.block(block, file, storage)?;
+        let slot = self.maker.add(label, device)?;
+        self.hotplug.plugged(slot)?;
+        Ok(())
+    }
+
+    pub fn plug_net(&self, net: &Net, tap: &Tap) -> anyhow::Result<()> {
+        let (label, device) = self.maker.net(net, tap)?;
+        let slot = self.maker.add(label, device)?;
+        self.hotplug.plugged(slot)?;
+        Ok(())
+    }
+
+    pub fn unplug(&self, kind: saved::Kind, name: &str) -> Result<Ejected, Unplugging> {
+        let slot = lock(&self.maker.root)
+            .slot_of(kind, name)
+            .ok_or_else(|| Unplugging::Missing(name.to_owned()))?;
+        Ok(self.hotplug.eject(slot, EJECT_PATIENCE)?)
     }
 
     pub fn pause(&self) {

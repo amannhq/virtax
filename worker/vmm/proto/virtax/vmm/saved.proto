@@ -73,6 +73,8 @@ message Device {
   bytes config = 3;
   Transport transport = 4;
   Msix msix = 5;
+  uint32 slot = 6;
+  bytes device_config = 7;
 }
 
 message Transport {

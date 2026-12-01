@@ -1,7 +1,7 @@
-use acpi_tables::Aml;
 use acpi_tables::aml::{
-    self, AddressSpace, AddressSpaceCacheable, EISAName, IO, Interrupt, Memory32Fixed, Method,
-    Name, Notify, Package, Path, ResourceTemplate, Return,
+    self, AddressSpace, AddressSpaceCacheable, And, EISAName, Field, FieldAccessType, FieldEntry,
+    FieldLockRule, FieldUpdateRule, IO, If, Interrupt, Local, Memory32Fixed, Method, MethodCall,
+    Name, Notify, OpRegion, OpRegionSpace, Package, Path, ResourceTemplate, Return, Store, ZERO,
 };
 use acpi_tables::fadt::{FADTBuilder, Flags};
 use acpi_tables::gas::{AccessSize, AddressSpace as Space, GAS};
@@ -12,6 +12,7 @@ use acpi_tables::mcfg::MCFG;
 use acpi_tables::rsdp::Rsdp;
 use acpi_tables::sdt::Sdt;
 use acpi_tables::xsdt::XSDT;
+use acpi_tables::{Aml, AmlSink};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 use super::layout;
@@ -22,6 +23,88 @@ const TABLE: [u8; 8] = *b"VIRTAXVM";
 const REVISION: u32 = 1;
 const GENERATION: &str = "\\_SB_.VGEN";
 const GENERATION_CHANGED: u8 = 0x80;
+const SLOTS_EVENT: &str = "\\_SB_.PCI0.EVTS";
+const SLOTS_CHANGED: &str = "\\_SB_.PCI0.PCNT";
+const EJECTED: &str = "\\_SB_.PCI0.B0EJ";
+const DEVICE_CHECK: u8 = 1;
+const EJECT_REQUEST: u8 = 3;
+
+struct Raw(Vec<u8>);
+
+impl Aml for Raw {
+    fn to_aml_bytes(&self, sink: &mut dyn AmlSink) {
+        sink.vec(&self.0);
+    }
+}
+
+fn slot_name(slot: usize) -> String {
+    format!("S{slot:03X}")
+}
+
+fn hotplug() -> Raw {
+    let mut out = Vec::new();
+    let base = layout::HOTPLUG as u32;
+    let length = layout::HOTPLUG_SIZE as u32;
+    OpRegion::new("PCST".into(), OpRegionSpace::SystemMemory, &base, &length)
+        .to_aml_bytes(&mut out);
+    Field::new(
+        "PCST".into(),
+        FieldAccessType::DWord,
+        FieldLockRule::NoLock,
+        FieldUpdateRule::WriteAsZeroes,
+        vec![
+            FieldEntry::Named(*b"PCIU", 32),
+            FieldEntry::Named(*b"PCID", 32),
+            FieldEntry::Named(*b"B0EJ", 32),
+            FieldEntry::Named(*b"EVTS", 32),
+        ],
+    )
+    .to_aml_bytes(&mut out);
+    for slot in 1..crate::vm::pci::SLOTS {
+        let address = (slot as u32) << 16;
+        let number = slot as u32;
+        let mask = 1u32 << slot;
+        let ejected: Path = EJECTED.into();
+        let store = Store::new(&ejected, &mask);
+        let eject = Method::new("_EJ0".into(), 1, false, vec![&store]);
+        let names = [
+            Name::new("_ADR".into(), &address),
+            Name::new("_SUN".into(), &number),
+        ];
+        aml::Device::new(
+            slot_name(slot).as_str().into(),
+            vec![&names[0], &names[1], &eject],
+        )
+        .to_aml_bytes(&mut out);
+    }
+    let up = Local(0);
+    let down = Local(1);
+    let read_up: Path = "PCIU".into();
+    let read_down: Path = "PCID".into();
+    let store_up = Store::new(&up, &read_up);
+    let store_down = Store::new(&down, &read_down);
+    let mut checks = Vec::new();
+    for slot in 1..crate::vm::pci::SLOTS {
+        let mut check = Vec::new();
+        let mask = 1u32 << slot;
+        let path: Path = slot_name(slot).as_str().into();
+        If::new(
+            &And::new(&ZERO, &up, &mask),
+            vec![&Notify::new(&path, &DEVICE_CHECK)],
+        )
+        .to_aml_bytes(&mut check);
+        If::new(
+            &And::new(&ZERO, &down, &mask),
+            vec![&Notify::new(&path, &EJECT_REQUEST)],
+        )
+        .to_aml_bytes(&mut check);
+        checks.push(Raw(check));
+    }
+    let mut body: Vec<&dyn Aml> = vec![&store_up, &store_down];
+    body.extend(checks.iter().map(|check| check as &dyn Aml));
+    Method::new("PCNT".into(), 0, true, body).to_aml_bytes(&mut out);
+    Raw(out)
+}
 
 fn bytes(table: &dyn Aml) -> Vec<u8> {
     let mut sink = Vec::new();
@@ -58,10 +141,10 @@ fn dsdt(size: u64) -> Vec<u8> {
         Name::new("_BBN".into(), &0u32),
         Name::new("_CRS".into(), &pci_resources),
     ];
-    let pci = aml::Device::new(
-        "_SB_.PCI0".into(),
-        pci_names.iter().map(|name| name as &dyn Aml).collect(),
-    );
+    let slots = hotplug();
+    let mut pci_children: Vec<&dyn Aml> = pci_names.iter().map(|name| name as &dyn Aml).collect();
+    pci_children.push(&slots);
+    let pci = aml::Device::new("_SB_.PCI0".into(), pci_children);
 
     let serial_ports = IO::new(layout::SERIAL, layout::SERIAL, 1, 8);
     let serial_interrupt = Interrupt::new(true, true, false, false, layout::SERIAL_IRQ);
@@ -78,7 +161,9 @@ fn dsdt(size: u64) -> Vec<u8> {
     );
 
     let ecam = Memory32Fixed::new(false, layout::ECAM as u32, layout::ECAM_SIZE as u32);
-    let reserved_resources = ResourceTemplate::new(vec![&ecam]);
+    let hotplug_registers =
+        Memory32Fixed::new(true, layout::HOTPLUG as u32, layout::HOTPLUG_SIZE as u32);
+    let reserved_resources = ResourceTemplate::new(vec![&ecam, &hotplug_registers]);
     let reserved_hid = EISAName::new("PNP0C02");
     let reserved_names = [
         Name::new("_HID".into(), &reserved_hid),
@@ -119,11 +204,26 @@ fn dsdt(size: u64) -> Vec<u8> {
     ];
     let generation_path: Path = GENERATION.into();
     let changed = Notify::new(&generation_path, &GENERATION_CHANGED);
-    let event_method = Method::new("_EVT".into(), 1, false, vec![&changed]);
+    let events = Local(0);
+    let read_events: Path = SLOTS_EVENT.into();
+    let take_events = Store::new(&events, &read_events);
+    let generation_bit = crate::vm::hotplug::Event::Generation as u32;
+    let slots_bit = crate::vm::hotplug::Event::Slots as u32;
+    let is_generation = And::new(&ZERO, &events, &generation_bit);
+    let generation_event = If::new(&is_generation, vec![&changed]);
+    let slots_changed = MethodCall::new(SLOTS_CHANGED.into(), vec![]);
+    let is_slots = And::new(&ZERO, &events, &slots_bit);
+    let slots_event = If::new(&is_slots, vec![&slots_changed]);
+    let event_method = Method::new(
+        "_EVT".into(),
+        1,
+        true,
+        vec![&take_events, &generation_event, &slots_event],
+    );
     let mut event_children: Vec<&dyn Aml> =
         event_names.iter().map(|name| name as &dyn Aml).collect();
     event_children.push(&event_method);
-    let events = aml::Device::new("_SB_.GED_".into(), event_children);
+    let event_device = aml::Device::new("_SB_.GED_".into(), event_children);
 
     let sleep = Package::new(vec![&SLEEP_TYPE_OFF, &0u8, &0u8, &0u8]);
     let off = Name::new("_S5_".into(), &sleep);
@@ -134,7 +234,7 @@ fn dsdt(size: u64) -> Vec<u8> {
         &serial,
         &reserved,
         &generation,
-        &events,
+        &event_device,
     ] {
         item.to_aml_bytes(&mut body);
     }
@@ -210,4 +310,36 @@ pub fn write(memory: &GuestMemoryMmap, size: u64, cpus: u8) -> anyhow::Result<()
     let xsdt = place(bytes(&xsdt))?;
     memory.write_slice(&bytes(&Rsdp::new(OEM, xsdt)), GuestAddress(layout::ACPI))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has(table: &[u8], name: &[u8]) -> bool {
+        table.windows(name.len()).any(|window| window == name)
+    }
+
+    #[test]
+    fn every_slot_can_be_plugged_and_ejected() {
+        let table = dsdt(1 << 30);
+        for name in [
+            &b"PCST"[..],
+            b"PCIU",
+            b"PCID",
+            b"B0EJ",
+            b"EVTS",
+            b"PCNT",
+            b"_EJ0",
+            b"S001",
+            b"S01F",
+        ] {
+            assert!(
+                has(&table, name),
+                "the DSDT lacks {}",
+                String::from_utf8_lossy(name)
+            );
+        }
+        assert!(!has(&table, b"S020"));
+    }
 }

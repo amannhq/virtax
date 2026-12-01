@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::bus::{Device, Shared, lock, read_le, write_le};
+use super::virtio::Label;
 use crate::proto::saved;
 
 pub const CONFIG_SIZE: usize = 4096;
@@ -16,6 +17,10 @@ pub const CAPABILITY_EXPRESS: u8 = 0x10;
 pub const CAPABILITY_VENDOR: u8 = 0x09;
 
 pub trait Function: Send {
+    fn label(&self) -> &Label;
+    fn stale(&self) -> bool {
+        false
+    }
     fn config_read(&mut self, offset: usize, data: &mut [u8]);
     fn config_write(&mut self, offset: usize, data: &[u8]);
     fn bar(&self) -> Option<(u64, u64)>;
@@ -152,10 +157,45 @@ impl Root {
         }
     }
 
-    pub fn add(&mut self, function: Box<dyn Function>) -> Option<usize> {
-        let slot = (1..SLOTS).find(|slot| self.functions[*slot].is_none())?;
-        self.functions[slot] = Some(function);
-        Some(slot)
+    pub fn free(&self) -> Option<usize> {
+        (1..SLOTS).find(|slot| self.functions[*slot].is_none())
+    }
+
+    pub fn free_but(&self, not: usize) -> Option<usize> {
+        (1..SLOTS).find(|slot| *slot != not && self.functions[*slot].is_none())
+    }
+
+    pub fn place(&mut self, slot: usize, function: Box<dyn Function>) -> bool {
+        match self.functions.get_mut(slot) {
+            Some(place @ None) if slot > 0 => {
+                *place = Some(function);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn remove(&mut self, slot: usize) -> Option<Box<dyn Function>> {
+        self.functions.get_mut(slot).and_then(Option::take)
+    }
+
+    pub fn slot_of(&self, kind: saved::Kind, name: &str) -> Option<usize> {
+        self.functions.iter().position(|function| {
+            function.as_ref().is_some_and(|function| {
+                function.label().kind == kind && function.label().name == name
+            })
+        })
+    }
+
+    pub fn stale(&self) -> Vec<(usize, Label)> {
+        self.functions
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, function)| {
+                let function = function.as_ref()?;
+                function.stale().then(|| (slot, function.label().clone()))
+            })
+            .collect()
     }
 
     pub fn functions(&mut self) -> impl Iterator<Item = &mut Box<dyn Function>> {
@@ -179,12 +219,16 @@ impl Root {
     }
 
     pub fn save(&mut self) -> anyhow::Result<Vec<saved::Device>> {
-        self.functions()
-            .map(|function| {
+        self.functions
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(slot, function)| Some((slot, function.as_mut()?)))
+            .map(|(slot, function)| {
                 let started = std::time::Instant::now();
-                let saved = function.save();
+                let mut saved = function.save()?;
+                saved.slot = u32::try_from(slot)?;
                 tracing::debug!(took = ?started.elapsed(), "saved a device");
-                saved
+                Ok(saved)
             })
             .collect()
     }
@@ -196,9 +240,33 @@ impl Root {
             "the state has {} devices where the machine has {count}",
             devices.len()
         );
-        self.functions()
-            .zip(devices)
-            .try_for_each(|(function, device)| function.restore(device))
+        if devices.iter().all(|device| device.slot == 0) {
+            return self
+                .functions()
+                .zip(devices)
+                .try_for_each(|(function, device)| function.restore(device));
+        }
+        let mut taken: Vec<Box<dyn Function>> =
+            self.functions.iter_mut().filter_map(Option::take).collect();
+        for device in devices {
+            let name = &device.name;
+            let at = taken
+                .iter()
+                .position(|function| {
+                    function.label().kind == device.kind() && &function.label().name == name
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("the state has the device {name}, which the machine lacks")
+                })?;
+            let mut function = taken.swap_remove(at);
+            function.restore(device)?;
+            let slot = usize::try_from(device.slot)?;
+            anyhow::ensure!(
+                self.place(slot, function),
+                "the state puts {name} in slot {slot}, which is taken or out of range"
+            );
+        }
+        Ok(())
     }
 
     fn function(&mut self, bus: u64, slot: u64, number: u64) -> Option<&mut Box<dyn Function>> {
@@ -356,6 +424,110 @@ mod tests {
         assert_eq!(usize::from(byte[0]), second);
         config.read(second + 1, &mut byte);
         assert_eq!(byte[0], 0);
+    }
+
+    struct Fake {
+        label: Label,
+        restored: Option<u32>,
+    }
+
+    impl Fake {
+        fn boxed(kind: saved::Kind, name: &str) -> Box<dyn Function> {
+            Box::new(Self {
+                label: Label {
+                    kind,
+                    name: name.to_owned(),
+                },
+                restored: None,
+            })
+        }
+    }
+
+    impl Function for Fake {
+        fn label(&self) -> &Label {
+            &self.label
+        }
+        fn config_read(&mut self, _offset: usize, data: &mut [u8]) {
+            let slot = self.restored.unwrap_or(u32::MAX).to_le_bytes();
+            for (byte, value) in data.iter_mut().zip(slot) {
+                *byte = value;
+            }
+        }
+        fn config_write(&mut self, _offset: usize, _data: &[u8]) {}
+        fn bar(&self) -> Option<(u64, u64)> {
+            None
+        }
+        fn bar_read(&mut self, _offset: u64, _data: &mut [u8]) {}
+        fn bar_write(&mut self, _offset: u64, _data: &[u8]) {}
+        fn quiesce(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn thaw(&mut self) {}
+        fn save(&mut self) -> anyhow::Result<saved::Device> {
+            Ok(saved::Device {
+                kind: self.label.kind.into(),
+                name: self.label.name.clone(),
+                ..Default::default()
+            })
+        }
+        fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()> {
+            self.restored = Some(device.slot);
+            Ok(())
+        }
+    }
+
+    fn slot_seen(root: &mut Root, slot: u64) -> u32 {
+        let mut data = [0; 4];
+        root.config_read(0, slot, 0, 0, &mut data);
+        u32::from_le_bytes(data)
+    }
+
+    #[test]
+    fn a_device_is_found_removed_and_its_slot_given_again() {
+        let mut root = Root::new();
+        assert!(root.place(1, Fake::boxed(saved::Kind::Block, "boot")));
+        assert!(root.place(2, Fake::boxed(saved::Kind::Net, "eth0")));
+        assert!(!root.place(2, Fake::boxed(saved::Kind::Net, "eth1")));
+        assert!(!root.place(0, Fake::boxed(saved::Kind::Net, "eth1")));
+        assert_eq!(root.slot_of(saved::Kind::Net, "eth0"), Some(2));
+        assert_eq!(root.slot_of(saved::Kind::Block, "eth0"), None);
+        assert!(root.remove(2).is_some());
+        assert_eq!(root.slot_of(saved::Kind::Net, "eth0"), None);
+        assert_eq!(root.free(), Some(2));
+        assert_eq!(root.free_but(2), Some(3));
+    }
+
+    #[test]
+    fn a_saved_device_goes_back_to_its_slot() {
+        let mut root = Root::new();
+        assert!(root.place(1, Fake::boxed(saved::Kind::Block, "boot")));
+        assert!(root.place(3, Fake::boxed(saved::Kind::Net, "eth0")));
+        let saved = root.save().unwrap();
+        assert_eq!(
+            saved.iter().map(|device| device.slot).collect::<Vec<_>>(),
+            [1, 3]
+        );
+
+        let mut fresh = Root::new();
+        assert!(fresh.place(1, Fake::boxed(saved::Kind::Block, "boot")));
+        assert!(fresh.place(2, Fake::boxed(saved::Kind::Net, "eth0")));
+        fresh.restore(&saved).unwrap();
+        assert_eq!(fresh.slot_of(saved::Kind::Net, "eth0"), Some(3));
+        assert_eq!(slot_seen(&mut fresh, 3), 3);
+        assert_eq!(slot_seen(&mut fresh, 2), u32::MAX);
+    }
+
+    #[test]
+    fn a_state_without_slots_is_restored_in_order() {
+        let mut root = Root::new();
+        assert!(root.place(1, Fake::boxed(saved::Kind::Block, "boot")));
+        assert!(root.place(2, Fake::boxed(saved::Kind::Net, "eth0")));
+        let mut saved = root.save().unwrap();
+        for device in &mut saved {
+            device.slot = 0;
+        }
+        root.restore(&saved).unwrap();
+        assert_eq!(root.slot_of(saved::Kind::Net, "eth0"), Some(2));
     }
 
     #[test]

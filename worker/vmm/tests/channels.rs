@@ -126,8 +126,22 @@ async fn answers_orders_by_what_it_holds_and_stops() {
     );
     assert!(failure_detail::<Unoccupied>(&unoccupied, "virtax.vmm.Unoccupied").is_some());
     unimplemented(vmm.resize(ResizeRequest::default()).await);
-    unimplemented(vmm.plug(PlugRequest::default()).await);
-    unimplemented(vmm.unplug(UnplugRequest::default()).await);
+    failed(
+        vmm.plug(PlugRequest::default()).await,
+        Code::InvalidArgument,
+    );
+    failed(
+        vmm.unplug(UnplugRequest::default()).await,
+        Code::InvalidArgument,
+    );
+    let unoccupied = failed(
+        vmm.unplug(UnplugRequest {
+            unplug: Some(unplug_request::Unplug::Net("eth0".into())),
+        })
+        .await,
+        Code::FailedPrecondition,
+    );
+    assert!(failure_detail::<Unoccupied>(&unoccupied, "virtax.vmm.Unoccupied").is_some());
 
     let mut no_boot_block = a_machine();
     no_boot_block.boot.as_mut().unwrap().block = "other".into();
@@ -312,5 +326,79 @@ async fn gains_files_into_the_assets_of_a_machine_not_yet_started() {
     assert_eq!(images.len(), 1, "{images:?}");
 
     drop(vmm);
+    assert!(running.stop().await.success());
+}
+
+#[tokio::test]
+async fn plugs_and_unplugs_the_devices_of_a_machine_not_yet_started() {
+    let directory = tempfile::tempdir().unwrap();
+    let orders = directory.path().join("vmm.sock");
+    let blocks = directory.path().join("blocks.sock");
+    let mut running = Running::start(
+        env!("CARGO_BIN_EXE_virtax-vmm"),
+        &[
+            "--orders",
+            orders.to_str().unwrap(),
+            "--storage",
+            blocks.to_str().unwrap(),
+        ],
+    );
+    let mut vmm = VmmClient::new(unix(&mut running, &orders).await);
+    vmm.take(TakeRequest {
+        machine: Some(a_machine()),
+        fittings: Some(its_fittings()),
+    })
+    .await
+    .unwrap();
+    let plug = |name: &str| PlugRequest {
+        plug: Some(plug_request::Plug::Net(PlugNet {
+            net: Some(machine::Net {
+                name: name.into(),
+                address: "10.64.0.9".into(),
+            }),
+            tap: "virtax-tap1".into(),
+        })),
+    };
+    let busy = vmm.plug(plug("eth1")).await.unwrap().into_inner();
+    let nets: Vec<String> = busy
+        .holding
+        .unwrap()
+        .nets
+        .into_iter()
+        .map(|net| net.name)
+        .collect();
+    assert_eq!(nets, ["eth0", "eth1"]);
+    let in_use = failed(vmm.plug(plug("eth1")).await, Code::FailedPrecondition);
+    let detail: machine::NameInUse = failure_detail(&in_use, "virtax.machine.NameInUse").unwrap();
+    assert_eq!(detail.name, "eth1");
+    let stays = failed(
+        vmm.unplug(UnplugRequest {
+            unplug: Some(unplug_request::Unplug::Block("root".into())),
+        })
+        .await,
+        Code::FailedPrecondition,
+    );
+    assert!(
+        failure_detail::<machine::BootBlockStays>(&stays, "virtax.machine.BootBlockStays")
+            .is_some()
+    );
+    let missing = failed(
+        vmm.unplug(UnplugRequest {
+            unplug: Some(unplug_request::Unplug::Net("eth9".into())),
+        })
+        .await,
+        Code::NotFound,
+    );
+    assert!(
+        failure_detail::<machine::NoSuchDevice>(&missing, "virtax.machine.NoSuchDevice").is_some()
+    );
+    let busy = vmm
+        .unplug(UnplugRequest {
+            unplug: Some(unplug_request::Unplug::Net("eth1".into())),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(busy.holding.unwrap().nets.len(), 1);
     assert!(running.stop().await.success());
 }

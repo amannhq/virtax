@@ -22,9 +22,12 @@ pub const ARCHITECTURE: crate::proto::saved::Architecture =
 use crate::fitting::Boot;
 use crate::vm::Ending;
 use crate::vm::bus::{Bus, Shared, shared};
+use crate::vm::hotplug::{Event, Hotplug};
 use crate::vm::pci::{self, Root, Window};
 
 pub const SERIAL_INTERRUPT: u32 = layout::SERIAL_IRQ;
+pub const EVENT_INTERRUPT: u32 = layout::EVENT_IRQ;
+pub const HOTPLUG: u64 = layout::HOTPLUG;
 
 pub fn create(vm: &VmFd) -> anyhow::Result<()> {
     vm.set_tss_address(0xfffb_d000)?;
@@ -35,9 +38,8 @@ pub fn create(vm: &VmFd) -> anyhow::Result<()> {
 const FIRST_PROCESSOR: u32 = layout::LAPIC as u32;
 const NMI: u32 = 0b100 << 8;
 
-pub fn tell(vm: &VmFd) -> anyhow::Result<()> {
-    vm.set_irq_line(layout::EVENT_IRQ, true)?;
-    vm.set_irq_line(layout::EVENT_IRQ, false)?;
+pub fn tell(vm: &VmFd, hotplug: &Hotplug) -> anyhow::Result<()> {
+    hotplug.raise(Event::Generation)?;
     vm.signal_msi(kvm_msi {
         address_lo: FIRST_PROCESSOR,
         data: NMI,
