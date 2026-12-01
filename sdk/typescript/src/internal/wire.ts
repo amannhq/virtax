@@ -29,6 +29,7 @@ export function dialWith(next: Dialer | undefined): void {
 }
 
 export interface Watcher {
+  sending?(operation: string, request: object): object;
   started(operation: string): void;
   answered(operation: string, answer: unknown): void;
   failed(operation: string, error: VirtaxError): void;
@@ -247,6 +248,7 @@ export class Wire {
     const { call: options, signal } = this.#options(cancel);
     const operation = `${service}.${name}`;
     const watching = quiet ? undefined : watcher;
+    request = watching?.sending?.(operation, request) ?? request;
     watching?.started(operation);
     return new Promise((resolve, reject) => {
       const call = this.#client().makeUnaryRequest(found.path, found.requestSerialize, found.responseDeserialize, request, this.#metadata, options, (error, answer) => {
