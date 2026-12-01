@@ -5396,7 +5396,7 @@ dependencies = [
  "aya",
  "aya-obj",
  "clap",
- "nix",
+ "nix 0.32.0",
  "prost",
  "protox",
  "serde",
