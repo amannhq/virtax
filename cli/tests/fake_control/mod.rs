@@ -26,8 +26,8 @@ use virtax_control_api::access::{
 use virtax_control_api::cluster::cluster_server::{Cluster, ClusterServer};
 use virtax_control_api::cluster::{
     DiskReady, DrainRequest, Event, EventsRequest, LeadershipAnswer, LeadershipRequest,
-    MachinePhase, NodeAnswer, NodeRequest, NodesAnswer, NodesRequest, VersionAnswer,
-    VersionRequest, event, node_answer,
+    MachineCalledOff, MachinePhase, NodeAnswer, NodeRequest, NodesAnswer, NodesRequest,
+    VersionAnswer, VersionRequest, event, machine_called_off, node_answer,
 };
 use virtax_control_api::disk::disk_server::{Disk, DiskServer};
 use virtax_control_api::disk::{
@@ -213,6 +213,15 @@ impl Cluster for Answers {
                 time: Some(moment(SECOND + 1)),
                 what: Some(event::What::DiskReady(DiskReady {
                     disk: "d-1".to_owned(),
+                })),
+            }),
+            Ok(Event {
+                at: after + 3,
+                time: Some(moment(SECOND + 2)),
+                what: Some(event::What::MachineCalledOff(MachineCalledOff {
+                    machine: "m-1".to_owned(),
+                    doing: machine_called_off::Doing::Hibernation.into(),
+                    why: "the pool has no room for its memory".to_owned(),
                 })),
             }),
         ];

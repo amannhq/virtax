@@ -98,14 +98,15 @@ async fn events_are_lines_as_they_arrive() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(
         text(&output.stdout),
-        "2027-01-01 00:00:00Z  11  machine-phase  m-1 stopped → running\n2027-01-01 00:00:01Z  12  disk-ready  d-1\n"
+        "2027-01-01 00:00:00Z  11  machine-phase  m-1 stopped → running\n2027-01-01 00:00:01Z  12  disk-ready  d-1\n2027-01-01 00:00:02Z  13  machine-called-off  m-1 hibernation called off: the pool has no room for its memory\n"
     );
     let output = fake.vx(&["cluster", "events", "--json"]).await;
     let lines: Vec<serde_json::Value> = text(&output.stdout)
         .lines()
         .map(|line| serde_json::from_str(line).expect("a line of JSON"))
         .collect();
-    assert_eq!(lines.len(), 2);
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[2]["doing"], "hibernation");
     assert_eq!(lines[0]["what"], "machine-phase");
     assert_eq!(lines[0]["from"], "stopped");
     assert_eq!(lines[0]["to"], "running");

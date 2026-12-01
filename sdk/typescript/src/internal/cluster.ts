@@ -155,6 +155,9 @@ export function eventOut(wire: W): ClusterEvent | undefined {
     case "machine_moved":
       Object.assign(out, { machine: outward("machine", body["machine"]), from: body["from"], to: body["to"] });
       break;
+    case "machine_called_off":
+      Object.assign(out, { machine: outward("machine", body["machine"]), doing: word(body["doing"], "doing"), why: body["why"] ?? "" });
+      break;
     case "disk_created":
     case "disk_ready":
     case "disk_removed":
