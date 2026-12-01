@@ -590,8 +590,8 @@ async fn serve<C: cluster::Cluster>(
             largest: net::MTU,
             name_servers: net::name_servers(&nodes.common().name_servers),
         },
-        guests,
-    })?;
+    })?
+    .with_guests(guests);
     tokio::try_join!(
         async { replica.await?.map_err(anyhow::Error::from) },
         async {

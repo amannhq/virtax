@@ -1,4 +1,3 @@
-import type { Seconds } from "./cluster";
 import type { Conflict, Exhausted, Invalid, Missing, Rfc3339 } from "./failures";
 import type { AddressBlock, PortNumber, Ports } from "./ingress";
 import type { ImageName } from "./images";
@@ -111,11 +110,6 @@ export type UsesService = { service: ServiceName; config?: Json };
 
 export type Inside = Run & Environment & { services?: UsesService[] };
 
-export type Idle = {
-  pauseAfter?: Seconds;
-  hibernateAfter?: Seconds;
-  wakeOnConnection?: boolean;
-};
 
 export type Start =
   | ({ from: { kind: "oci"; disk: DiskId } } & Size & Inside)

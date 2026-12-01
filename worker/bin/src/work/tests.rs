@@ -20,6 +20,8 @@ use crate::maker::{Hooks, Made as MadeDisk, Maker};
 use crate::memory::Made;
 use crate::state::{Boot, Net, Shape, Source, Step, Stretch, Wanted};
 
+mod services;
+
 const MIB: u64 = 1 << 20;
 
 #[derive(Default)]
@@ -117,14 +119,14 @@ impl Memory for FakeMemory {
 struct Held {
     holding: Option<(String, i32)>,
     taken_with_state: bool,
-    assets: Vec<String>,
-    gained: Vec<String>,
 }
 
 type Begun = Arc<Mutex<Vec<init::BeginRequest>>>;
 
 #[derive(Clone, Default)]
-struct FakeVmm(Arc<Mutex<Held>>, Begun, Silent);
+struct FakeVmm(Arc<Mutex<Held>>, Begun, Silent, Stops);
+
+type Stops = Arc<Mutex<Vec<f64>>>;
 
 type Silent = Arc<std::sync::atomic::AtomicBool>;
 
@@ -183,12 +185,6 @@ impl Vmm for FakeVmm {
                 .fittings
                 .as_ref()
                 .is_some_and(|fittings| fittings.state.is_some());
-            held.assets = request
-                .fittings
-                .as_ref()
-                .and_then(|fittings| fittings.assets.clone())
-                .map(|assets| assets.from)
-                .unwrap_or_default();
             held.holding = Some((
                 request
                     .machine
@@ -214,14 +210,6 @@ impl Vmm for FakeVmm {
 
     async fn resume(&self, _: Request<vmm::ResumeRequest>) -> Result<Response<vmm::Busy>, Status> {
         self.to(machine::Phase::Running)
-    }
-
-    async fn gain(
-        &self,
-        request: Request<vmm::GainRequest>,
-    ) -> Result<Response<vmm::Busy>, Status> {
-        self.0.lock().unwrap().gained.push(request.into_inner().at);
-        self.busy()
     }
 
     async fn save(&self, _: Request<vmm::SaveRequest>) -> Result<Response<vmm::Saved>, Status> {
@@ -252,6 +240,19 @@ impl Vmm for FakeVmm {
             .into_inner()
             .message()
             .await?
+            .ok_or_else(|| Status::invalid_argument("init is asked nothing"))?;
+        if said.method == "/virtax.init.Init/Stop" {
+            let stop = init::StopRequest::decode(said.said.unwrap_or_default().bytes.as_slice())
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            self.3.lock().unwrap().push(stop.grace);
+            let answer = init::StopAnswer { stopped: true };
+            return Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
+                vmm::Characters {
+                    bytes: answer.encode_to_vec(),
+                },
+            )]))));
+        }
+        let said = Some(said)
             .filter(|said| said.method == "/virtax.init.Init/Begin")
             .and_then(|said| said.said)
             .ok_or_else(|| Status::invalid_argument("init is asked nothing it knows"))?;
@@ -274,6 +275,7 @@ struct FakeProcesses {
     running: Arc<Mutex<BTreeMap<PathBuf, (CancellationToken, FakeVmm)>>>,
     begun: Begun,
     silent: Silent,
+    stops: Stops,
 }
 
 impl FakeProcesses {
@@ -300,7 +302,12 @@ impl Processes for FakeProcesses {
 
     fn spawn(&self, socket: &Path) -> anyhow::Result<()> {
         let stop = CancellationToken::new();
-        let vmm = FakeVmm(Arc::default(), self.begun.clone(), self.silent.clone());
+        let vmm = FakeVmm(
+            Arc::default(),
+            self.begun.clone(),
+            self.silent.clone(),
+            self.stops.clone(),
+        );
         self.running
             .lock()
             .unwrap()
@@ -577,7 +584,6 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
         maker: Some(Arc::new(FakeMaker)),
         network: None,
         nets: nets(),
-        guests: crate::services::Guests::default(),
     })
     .unwrap();
     let working = tokio::spawn(worker.work(stop.clone()));
@@ -789,7 +795,6 @@ async fn a_restarted_worker_finds_its_machines_and_spare_vmms_again() {
             maker: None,
             network: None,
             nets: nets(),
-            guests: crate::services::Guests::default(),
         })
         .unwrap()
     };
@@ -956,6 +961,11 @@ impl Cluster for Recorded {
         self.local.register(change);
     }
 
+    async fn decide(&self, change: Change) -> Result<(), String> {
+        self.registered.lock().unwrap().push(change.clone());
+        self.local.decide(change).await
+    }
+
     async fn grant(
         &self,
         layer: &crate::state::AnyLayer,
@@ -1007,7 +1017,6 @@ fn maker_worker(
         maker: Some(maker),
         network: None,
         nets: nets(),
-        guests: crate::services::Guests::default(),
     })
     .unwrap()
 }
@@ -1341,7 +1350,6 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
         maker: None,
         network: None,
         nets: nets(),
-        guests: crate::services::Guests::default(),
     })
     .unwrap();
     let working = tokio::spawn(worker.work(stop.clone()));
@@ -1390,6 +1398,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
                     wanted: Phase::Running,
                     from: Some("p".into()),
                     regions: Vec::new(),
+                    moving: None,
                     begin: Some(begin_of("n", &[])),
                 },
             );
@@ -1450,8 +1459,7 @@ fn a_machine_booted_by_firmware_is_fitted_with_the_firmware_and_no_assets() {
             firmware: "/var/tmp/virtax-worker/bin/firmware.fd".into(),
         })
     );
-    let echo = [("echo".to_owned(), PathBuf::from("/services/echo/abc1"))];
-    assert_eq!(assets(&firmware, &echo), None);
+    assert_eq!(assets(&firmware), None);
     let kernel = Boot::Kernel {
         kernel: "/kernel".into(),
         command_line: "console=ttyS0".into(),
@@ -1463,15 +1471,9 @@ fn a_machine_booted_by_firmware_is_fitted_with_the_firmware_and_no_assets() {
         vmm::fittings::Boot::Kernel(_)
     ));
     assert_eq!(
-        assets(&kernel, &[]),
+        assets(&kernel),
         Some(vmm::Assets {
             from: vec!["/assets".into()]
-        })
-    );
-    assert_eq!(
-        assets(&kernel, &echo),
-        Some(vmm::Assets {
-            from: vec!["/assets".into(), "/services/echo/abc1".into()]
         })
     );
 }
@@ -1567,7 +1569,6 @@ async fn an_oci_machine_is_running_only_once_its_init_has_answered_begin() {
         maker: None,
         network: None,
         nets: nets(),
-        guests: crate::services::Guests::default(),
     })
     .unwrap();
     let working = tokio::spawn(worker.work(stop.clone()));
@@ -1642,6 +1643,7 @@ fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
         from: None,
         begin: None,
         regions: Vec::new(),
+        moving: None,
     };
     state
         .machines
@@ -1778,48 +1780,170 @@ async fn a_layer_absent_twice_while_the_cluster_moves_on_is_ordered_forgotten() 
     stop.cancel();
 }
 
-fn begin_with(machine: &str, services: &[&str]) -> Vec<u8> {
-    let mut begun = init::BeginRequest::decode(begin_of(machine, &[]).as_slice()).unwrap();
-    begun.services = services
-        .iter()
-        .map(|service| init::UsesService {
-            service: (*service).to_owned(),
-            config: None,
+#[tokio::test]
+async fn a_machine_moving_away_is_held_put_in_the_pool_handed_over_and_let_go_once_it_runs_there() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || {
+                State::new(
+                    64 * MIB,
+                    vec![Stretch {
+                        on: "pool".into(),
+                        from: 0,
+                        to: 1 << 30,
+                    }],
+                )
+            },
+        )
+        .unwrap(),
+    );
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let serving = {
+        let (at, stop, storage) = (
+            link_at.clone(),
+            stop.clone(),
+            FakeStorage {
+                cluster: local.clone(),
+                kept: Arc::default(),
+                here: Arc::default(),
+            },
+        );
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
         })
-        .collect();
-    begun.encode_to_vec()
-}
-
-fn service_part(root: &Path, service: &str) -> PathBuf {
-    let part = root.join(service);
-    std::fs::create_dir_all(part.join("services").join(service).join("bin")).unwrap();
-    std::fs::write(part.join("services").join(format!("{service}.json")), "{}").unwrap();
-    std::fs::write(
-        part.join("services").join(service).join("bin/service"),
-        "program",
+    };
+    let processes = Arc::new(FakeProcesses::default());
+    let memory = FakeMemory::default();
+    let sockets = Sockets::default();
+    want(
+        &local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
     )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: Vec::new(),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+        },
+    )
+    .await;
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(link_at, local.clone()),
+        memory: Arc::new(memory.clone()),
+        processes: processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: sockets.clone(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
     .unwrap();
-    part
-}
+    let working = tokio::spawn(worker.work(stop.clone()));
+    want(&local, phase_of("m", Phase::Running)).await;
 
-fn held_of(processes: &FakeProcesses, machine: &str) -> Option<(Vec<String>, Vec<String>)> {
-    processes
-        .running
-        .lock()
-        .unwrap()
-        .values()
-        .find_map(|(_, vmm)| {
-            let held = vmm.0.lock().unwrap();
-            held.holding
-                .as_ref()
-                .filter(|(id, _)| id == machine)
-                .map(|_| (held.assets.clone(), held.gained.clone()))
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.moving = Some("worker-1".into());
+            }
         })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while local.state().machines[&MachineId::from("m")].on != Some("worker-1".into()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the machine is handed over to worker-1");
+    let state = local.state();
+    let m = &state.machines[&MachineId::from("m")];
+    assert_eq!(m.moving, None);
+    let point = m
+        .from
+        .clone()
+        .expect("the machine is carried on from its own point");
+    let taken = state.points[&point]
+        .taken
+        .clone()
+        .expect("the point was taken");
+    assert!(
+        state.points[&point].kept_in_pool,
+        "the machine's state is in the pool"
+    );
+    assert!(
+        taken
+            .memory
+            .iter()
+            .flat_map(|region| &region.layers)
+            .all(|layer| state.memory[layer].whole),
+        "all of the machine's memory is in the pool"
+    );
+    assert_eq!(state.volumes[&VolumeName::from("m.root")].frozen.len(), 1);
+    assert!(
+        sockets.read().unwrap().contains_key(&MachineId::from("m")),
+        "it is held, not let go, until it runs there"
+    );
+
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.phase = Phase::Running;
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while sockets.read().unwrap().contains_key(&MachineId::from("m"))
+            || !memory.0.lock().unwrap().regions.is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker lets the machine go once it runs on the other worker");
+
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let _ = serving.await;
 }
 
 #[tokio::test]
-async fn a_machine_gets_its_guest_services_files_when_it_starts_and_gains_the_ones_it_is_given_later()
- {
+async fn an_oci_machine_is_shut_down_through_init_before_its_vmm_is_stopped() {
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -1850,11 +1974,6 @@ async fn a_machine_gets_its_guest_services_files_when_it_starts_and_gains_the_on
             .await
         })
     };
-    let parts = directory.path().join("services");
-    let echo = service_part(&parts, "echo");
-    let later = service_part(&parts, "later");
-    let guests = crate::services::Guests::default();
-    guests.put("echo", echo.clone());
     let processes = Arc::new(FakeProcesses::default());
     want(
         &local,
@@ -1878,7 +1997,7 @@ async fn a_machine_gets_its_guest_services_files_when_it_starts_and_gains_the_on
             boot: Boot::Kernel {
                 kernel: "/kernel".into(),
                 command_line: String::new(),
-                assets: Some("/assets".into()),
+                assets: None,
             },
             disks: vec![Disk {
                 name: "root".into(),
@@ -1890,7 +2009,7 @@ async fn a_machine_gets_its_guest_services_files_when_it_starts_and_gains_the_on
     local
         .change(|state| {
             if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
-                m.begin = Some(begin_with("m", &["echo"]));
+                m.begin = Some(begin_of("m", &[]));
             }
         })
         .unwrap();
@@ -1911,30 +2030,25 @@ async fn a_machine_gets_its_guest_services_files_when_it_starts_and_gains_the_on
         maker: None,
         network: None,
         nets: nets(),
-        guests: guests.clone(),
     })
     .unwrap();
     let working = tokio::spawn(worker.work(stop.clone()));
 
     want(&local, phase_of("m", Phase::Running)).await;
-    let (assets, gained) = held_of(&processes, "m").unwrap();
-    assert_eq!(assets, ["/assets".to_owned(), echo.display().to_string()]);
-    assert!(gained.is_empty(), "{gained:?}");
-
-    guests.put("later", later.clone());
-    local
-        .change(|state| {
-            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
-                m.begin = Some(begin_with("m", &["echo", "later"]));
-            }
-        })
-        .unwrap();
-    let told = told_times(&processes.begun, "m", 2).await;
-    assert_eq!(told[1].services.len(), 2);
-    let (_, gained) = held_of(&processes, "m").unwrap();
+    assert!(processes.stops.lock().unwrap().is_empty());
+    want(
+        &local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    want(&local, phase_of("m", Phase::Stopped)).await;
     assert_eq!(
-        gained,
-        ["services/later.json", "services/later/bin/service"]
+        processes.stops.lock().unwrap().as_slice(),
+        [crate::inside::GRACE.as_secs_f64()],
+        "init is asked to shut the machine down, with the grace, before it is ended"
     );
 
     stop.cancel();

@@ -12,7 +12,6 @@ import type {
   DeviceState,
   Environment,
   ExecOptions,
-  Idle,
   Kind,
   Machine,
   Machines,
@@ -189,22 +188,6 @@ function environmentOf(inside: W | undefined): Environment {
   };
 }
 
-function idleOut(wire: W): Idle {
-  const idle: { pauseAfter?: Seconds; hibernateAfter?: Seconds; wakeOnConnection?: boolean } = {};
-  if (present(wire, "pause_after")) idle.pauseAfter = wire["pause_after"];
-  if (present(wire, "hibernate_after")) idle.hibernateAfter = wire["hibernate_after"];
-  if (present(wire, "wake_on_connection")) idle.wakeOnConnection = wire["wake_on_connection"];
-  return idle;
-}
-
-function idleIn(idle: Idle): W {
-  return {
-    ...(idle.pauseAfter !== undefined ? { pause_after: idle.pauseAfter } : {}),
-    ...(idle.hibernateAfter !== undefined ? { hibernate_after: idle.hibernateAfter } : {}),
-    ...(idle.wakeOnConnection !== undefined ? { wake_on_connection: idle.wakeOnConnection } : {}),
-  };
-}
-
 export interface Around {
   disks: Map<string, number>;
   public: Map<string, ({ port: PortId } | { host: HostId })[]>;
@@ -246,7 +229,6 @@ export function machineOut(wire: W, around: Around): Machine {
     on: wire["on"] ?? "",
     phase: phaseOut(wire["phase"]),
     wanted: phaseOut(wire["wanted"]),
-    ...(present(wire, "idle") ? { idle: idleOut(wire["idle"]) } : {}),
   };
   if (shape.kind === "efi") return { ...common, kind: "efi" };
   const inside: W = wire["inside"] ?? {};
@@ -353,7 +335,6 @@ export class Machines$ implements Machines {
       devices: (options.devices ?? []).map((device, index) => deviceIn(named(device, index, options.devices ?? []))),
     };
     if (given["on"] !== undefined) request["on"] = given["on"];
-    if (given["idle"] !== undefined) request["idle"] = idleIn(given["idle"]);
     if ("point" in from) {
       for (const field of ["cpus", "memory", "most", "command", "args", "env", "envFrom", "files", "services"]) {
         if (given[field] !== undefined) throw new VirtaxError({ class: "invalid", code: "not-from-a-point", proposed: true, message: `a machine from a point takes no ${field}` });
@@ -457,10 +438,6 @@ export class Machines$ implements Machines {
 
   wake(machine: Ref<Machine>): Promise<Machine> {
     return this.#wanted("Wake", machine);
-  }
-
-  async setIdle(machine: Ref<Machine>, idle: Idle): Promise<Machine> {
-    return this.out(await this.wire.unary("Machine", "Idle", { machine: inward("machine", ref(machine)), idle: idleIn(idle) }));
   }
 
   capture(machine: any, options?: Described): Promise<any>;

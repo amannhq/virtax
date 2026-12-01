@@ -27,7 +27,6 @@ import { MakeDirectory } from "./file-mkdir";
 import { FileRename } from "./file-rename";
 import { WriteFile } from "./file-write";
 import { Files } from "./files";
-import { Idle } from "./idle";
 import { Inside } from "./inside";
 import { Logs } from "./logs";
 import { Move } from "./move";
@@ -135,7 +134,6 @@ export function MachineSheet({ id, tab, doing, path }: { id: string; tab: Machin
       {doing === "capture" && <Capture machine={it} back={back} />}
       {doing === "move" && <Move machine={it} back={back} />}
       {doing === "resize" && <Resize machine={it} back={back} />}
-      {doing === "idle" && <Idle machine={it} back={back} />}
       {doing === "plug" && <Plug machine={it} back={back} />}
       {typeof doing === "object" && "egress" in doing && <Egress machine={it} net={doing.egress} back={back} />}
       {typeof doing === "object" && "names" in doing && <Names machine={it} net={doing.names} back={back} />}
