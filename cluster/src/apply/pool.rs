@@ -156,6 +156,26 @@ fn named_first(layer: &proto::StoredLayerName) -> bool {
     matches!(layer.name, Some(Name::Disk(_)))
 }
 
+pub fn given_back(state: &mut proto::State, report: &proto::reported::GivenBack) -> super::Applied {
+    for named in &report.segments {
+        for segment in &mut state.segments {
+            let theirs = segment.on == named.on
+                && segment.at == named.at
+                && matches!(
+                    &segment.r#use,
+                    Some(Use::Held(held)) if held.by == report.node && held.layer == report.layer
+                );
+            if theirs {
+                segment.r#use = Some(Use::Free(proto::segment::Free {}));
+            }
+        }
+    }
+    Ok(super::Answer::of(&proto::Noted {}))
+}
+
+#[cfg(test)]
+mod given_back_tests;
+
 pub fn collect(state: &mut proto::State) {
     let points: HashSet<String> = state
         .points

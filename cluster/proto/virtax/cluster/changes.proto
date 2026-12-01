@@ -695,6 +695,11 @@ message RoomHanded {
 
 message PoolFull {}
 
+message SegmentAt {
+  string on = 1;
+  uint64 at = 2;
+}
+
 message PoolStretch {
   string pool = 1;
   uint64 from = 2;
