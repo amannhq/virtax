@@ -1023,6 +1023,19 @@ fn frozen_layers(state: &mut proto::State, disk: &str, live: &str) -> Vec<proto:
     chain
 }
 
+fn waiting(state: &mut proto::State, report: proto::reported::Waiting) -> Applied {
+    given(&report.why, "why the machine is not where it is wanted")?;
+    let at = machine_at(state, &report.machine)?;
+    let machine = &mut state.machines[at];
+    if machine.phase != machine.wanted {
+        machine.waiting = Some(report.why);
+    }
+    Ok(Answer::of(&*machine))
+}
+
+#[cfg(test)]
+mod waiting_tests;
+
 fn empty(state: &mut proto::State, layer: &str) -> Applied {
     given(layer, "the empty layer")?;
     let name = disk_layer(layer);
@@ -2241,6 +2254,7 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
         Some(Reported::Moved(report)) => moved(state, report),
         Some(Reported::Stayed(report)) => stayed(state, report),
         Some(Reported::Empty(layer)) => empty(state, &layer),
+        Some(Reported::Waiting(report)) => waiting(state, report),
         Some(Reported::Taken(taken)) => {
             given(&taken.point, "the point that was taken")?;
             let of = taken
@@ -2260,12 +2274,26 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
                 }),
             }
             let hidden = !state.points.iter().any(|point| point.id == taken.point);
-            if hidden
-                && let Some(machine) = state
-                    .machines
-                    .iter_mut()
-                    .find(|machine| machine.wanted() == Phase::Hibernated && machine.from.is_none())
-            {
+            let taken_of = match taken.machine.as_str() {
+                "" => taken
+                    .point
+                    .split_once('.')
+                    .map_or_else(String::new, |(machine, _)| String::from(machine)),
+                machine => String::from(machine),
+            };
+            let owner = state.machines.iter().position(|machine| {
+                machine.id == taken_of
+                    && machine.wanted() == Phase::Hibernated
+                    && machine.from.is_none()
+            });
+            if hidden && owner.is_none() {
+                tracing::info!(
+                    point = taken.point,
+                    machine = taken_of,
+                    "a hidden point is tied to no hibernating machine"
+                );
+            }
+            if hidden && let Some(machine) = owner.map(|at| &mut state.machines[at]) {
                 machine.from = Some(taken.point.clone());
                 let owner = machine.id.clone();
                 state
@@ -2347,6 +2375,9 @@ fn kept(state: &mut proto::State, point: String) -> Applied {
     noted()
 }
 
+#[cfg(test)]
+mod taken_tests;
+
 fn settle_points(state: &mut proto::State) {
     let whole: HashSet<String> = state
         .layers
@@ -2385,6 +2416,9 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
         machine.set_wanted(to);
     }
     machine.set_phase(to);
+    if machine.phase == machine.wanted {
+        machine.waiting = None;
+    }
     if to == Phase::Hibernated {
         machine.on = None;
     }
@@ -3137,6 +3171,7 @@ mod tests {
                     }],
                     disks: Vec::new(),
                 }),
+                machine: String::new(),
             }),
         ));
     }
@@ -3296,13 +3331,18 @@ mod tests {
             ));
         }
         assert_eq!(held(&state), Vec::<String>::new());
-        assert!(state.images.is_empty());
+        assert!(!state.images[0].made && state.images[0].maker.is_empty());
+        assert_ne!(
+            state.images[0].layer, ALPINE_LAYER,
+            "a name is never used twice"
+        );
         assert!(state.taken.is_empty());
         assert!(state.layers.iter().all(|layer| !layer.here.is_empty()));
         from_image(&mut state, "d7");
-        done::<model::Disk>(resolve(&mut state, "d7", ALPINE));
-        assert_eq!(state.images[0].layer, ALPINE_LAYER);
-        assert!(!state.images[0].made);
+        let made_again: model::Disk = done(resolve(&mut state, "d7", ALPINE));
+        assert!(!made_again.ready);
+        assert_eq!(state.images[0].maker, "d7");
+        assert_ne!(chain(&state, "d7")[0].0, ALPINE_LAYER);
     }
 
     #[test]
@@ -3546,6 +3586,59 @@ mod tests {
     }
 
     #[test]
+    fn an_image_made_again_after_its_only_disk_was_removed_is_made_under_a_new_name() {
+        let mut state = cluster();
+        let mut at = 0;
+        from_image(&mut state, "d5");
+        done::<model::Disk>(resolve(&mut state, "d5", ALPINE));
+        written(&mut state, &mut at, &disk_layer(ALPINE_LAYER));
+        made(&mut state, "d5", &alpine_says());
+        done::<proto::Removed>(apply(
+            &mut state,
+            change(Change::RemoveDisk(proto::RemoveDisk {
+                disk: String::from("d5"),
+            })),
+        ));
+        from_image(&mut state, "d6");
+        let waiting: model::Disk = done(resolve(&mut state, "d6", ALPINE));
+        assert!(!waiting.ready);
+        assert_eq!(
+            state.images[0].maker, "d6",
+            "the new disk is told to make it"
+        );
+        let layer = chain(&state, "d6")[0].0.clone();
+        assert_ne!(layer, ALPINE_LAYER, "a layer's name is never used twice");
+        written(&mut state, &mut at, &disk_layer(&layer));
+        let ready = made(&mut state, "d6", &alpine_says());
+        assert!(ready.ready);
+        from_image(&mut state, "d7");
+        assert!(done::<model::Disk>(resolve(&mut state, "d7", ALPINE)).ready);
+    }
+
+    #[test]
+    fn a_disk_stuck_on_a_layer_name_used_before_is_made_under_a_new_one() {
+        let mut state = cluster();
+        from_image(&mut state, "d9");
+        done::<model::Disk>(resolve(&mut state, "d9", ALPINE));
+        let old = "image-0123456789abcdef01234567-1";
+        let volume = volume_at(&state, "d9").unwrap();
+        state.volumes[volume].chain[0].layer = String::from(old);
+        state.images[0].layer = String::from(old);
+        done::<proto::Noted>(report(
+            &mut state,
+            Reported::Here(proto::reported::Here {
+                here: String::from("anything"),
+                on: String::from("w1"),
+            }),
+        ));
+        let renamed = chain(&state, "d9")[0].0.clone();
+        assert_ne!(renamed, old);
+        assert_eq!(state.images[0].layer, renamed);
+        assert_eq!(state.images[0].maker, "d9");
+        assert!(!state.images[0].made);
+    }
+
+    #[test]
     fn too_long_a_name_is_over_the_limit() {
         let mut state = proto::State::default();
         let refusal = refused(apply(
@@ -3737,7 +3830,7 @@ mod tests {
     }
 
     const ALPINE: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    const ALPINE_LAYER: &str = "image-0123456789abcdef01234567-1";
+    const ALPINE_LAYER: &str = "image-0123456789abcdef01234567-n1";
 
     fn from_image(state: &mut proto::State, id: &str) -> model::Disk {
         done(apply(
@@ -3885,13 +3978,16 @@ mod tests {
         );
         assert!(state.making.is_empty());
         assert_eq!(state.images[0].generation, 2);
-        assert_eq!(state.images[0].layer, "image-0123456789abcdef01234567-2");
+        assert_eq!(state.images[0].layer, "image-0123456789abcdef01234567-n2");
         assert!(state.images[0].maker.is_empty());
 
         from_image(&mut state, "d3");
         done::<model::Disk>(resolve(&mut state, "d3", ALPINE));
         assert_eq!(state.images[0].maker, "d3");
-        assert_eq!(chain(&state, "d3")[0].0, "image-0123456789abcdef01234567-2");
+        assert_eq!(
+            chain(&state, "d3")[0].0,
+            "image-0123456789abcdef01234567-n2"
+        );
     }
 
     #[test]
@@ -3947,7 +4043,10 @@ mod tests {
         let new: model::Disk = done(resolve(&mut state, "d4", ALPINE));
         assert!(!new.ready);
         assert_eq!(state.images[0].maker, "d4");
-        assert_eq!(chain(&state, "d4")[0].0, "image-0123456789abcdef01234567-2");
+        assert_eq!(
+            chain(&state, "d4")[0].0,
+            "image-0123456789abcdef01234567-n2"
+        );
     }
 
     #[test]

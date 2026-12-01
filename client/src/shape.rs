@@ -1027,6 +1027,7 @@ mod tests {
     fn placed() -> cluster::Placed {
         cluster::Placed {
             id: "mac-1".into(),
+            waiting: None,
             from: None,
             moving: None,
             shape: Some(machine::Shape {

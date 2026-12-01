@@ -159,7 +159,41 @@ fn apply(
 }
 
 impl Known {
+    fn forget_gone(&mut self, settings: &[NetSettings]) -> Result<(), Unset> {
+        let gone: Vec<String> = self
+            .set
+            .keys()
+            .filter(|net| !settings.iter().any(|wanted| &wanted.net == *net))
+            .cloned()
+            .collect();
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let mut netlink = Netlink::open().map_err(Unset::Listing)?;
+        for net in gone {
+            self.set.remove(&net);
+            let Some(index) = self.interfaces.remove(&net) else {
+                continue;
+            };
+            let forgotten = (|| {
+                for (address, prefix) in netlink.addresses(index)? {
+                    netlink.forget(index, address, prefix)?;
+                }
+                netlink.link(index, false)
+            })();
+            match forgotten {
+                Ok(()) => tracing::info!(%net, "the net is gone and forgotten"),
+                Err(error) if error.raw_os_error() == Some(libc::ENODEV) => {
+                    tracing::info!(%net, "the net is gone with its interface");
+                }
+                Err(error) => return Err(Unset::Io { net, error }),
+            }
+        }
+        Ok(())
+    }
+
     pub fn set(&mut self, settings: &[NetSettings]) -> Result<(), Unset> {
+        self.forget_gone(settings)?;
         if settings.is_empty() {
             return Ok(());
         }
@@ -410,6 +444,12 @@ mod tests {
         known
             .set(&[settings("10.64.0.2")])
             .expect("the same net again is fine");
+
+        known.set(&[]).expect("a net that went is forgotten");
+        let addresses = shown(&["-o", "-4", "addr", "show", &name]);
+        assert!(!addresses.contains("10.64.0.2"), "{addresses}");
+        let gone = shown(&["-o", "link", "show", &name]);
+        assert!(!gone.contains(",UP"), "{gone}");
     }
 
     #[test]

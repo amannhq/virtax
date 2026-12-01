@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")"
 repository=../..
-sources="$repository/control/api/proto $repository/machine/proto $repository/cluster/proto"
+sources="$repository/control/api/proto $repository/machine/proto $repository/cluster/proto $repository/guest/init/proto"
 
 rm -rf proto
 mkdir proto
