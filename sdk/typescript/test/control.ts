@@ -385,7 +385,6 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
       const start: W = request["start"];
       const m: W = {
         id: newId("mch"),
-        idle: request["idle"],
         on: request["on"] ?? "worker-1",
         phase: "PHASE_RUNNING",
         wanted: "PHASE_RUNNING",
@@ -486,11 +485,6 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
       running(m, "PHASE_HIBERNATED");
       m["on"] = "worker-2";
       return setPhase(m, "PHASE_RUNNING");
-    },
-    "Machine.Idle": ({ request }) => {
-      const m = machine(request["machine"]);
-      m["idle"] = request["idle"];
-      return m;
     },
     "Machine.Capture": ({ request }) => {
       const m = machine(request["machine"]);

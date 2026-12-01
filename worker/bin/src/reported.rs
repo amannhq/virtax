@@ -126,6 +126,7 @@ pub fn reporting(change: &Change) -> Reporting {
                     })
                     .collect(),
             }),
+            machine: String::new(),
         }),
         Change::Regions { machine, regions } => R::Regions(cluster::Regions {
             machine: machine.0.clone(),

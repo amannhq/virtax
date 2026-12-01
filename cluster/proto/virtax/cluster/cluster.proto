@@ -146,6 +146,7 @@ message Change {
     Pair pair = 101;
     ApprovePairing approve_pairing = 102;
     TakePairing take_pairing = 103;
+    SetNames set_names = 104;
     SetOwnNames set_own_names = 97;
     GivenCertificate given_certificate = 84;
     IssueCertificate issue_certificate = 85;
@@ -183,6 +184,7 @@ message Placed {
   repeated string tags = 12;
   google.protobuf.Timestamp made = 13;
   optional string from = 14;
+  optional string waiting = 17;
   optional string moving = 15;
 }
 
@@ -224,6 +226,7 @@ message State {
   repeated WaitingPairing pairings = 27;
   repeated Making making = 21;
   repeated ImageLayer images = 22;
+  uint64 image_names = 28;
   repeated Listener listeners = 23;
 }
 
@@ -278,6 +281,7 @@ message ReadyDisk {
 message TakenHere {
   string point = 1;
   Taken of = 2;
+  string machine = 3;
 }
 
 message Regions {
@@ -332,6 +336,10 @@ message Reported {
     string machine = 1;
     string why = 2;
   }
+  message Waiting {
+    string machine = 1;
+    string why = 2;
+  }
   oneof reported {
     Transition transition = 1;
     Granted granted = 2;
@@ -349,5 +357,7 @@ message Reported {
     Unreadable unreadable = 14;
     Moved moved = 15;
     Stayed stayed = 16;
+    string empty = 17;
+    Waiting waiting = 18;
   }
 }

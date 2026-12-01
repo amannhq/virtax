@@ -457,7 +457,11 @@ impl Worker {
             .await;
         let take = since.elapsed();
         let started = match taken {
-            Ok(_) => vmm.orders.start(vmm::StartRequest {}).await.map(|_| ()),
+            Ok(_) => vmm
+                .orders
+                .start(vmm::StartRequest { paused: None })
+                .await
+                .map(|_| ()),
             Err(status) => Err(status),
         };
         let start = since.elapsed() - take;

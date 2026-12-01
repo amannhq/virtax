@@ -148,7 +148,7 @@ impl TryFrom<wire::Ordered> for Order {
             },
             O::Fetch(fetch) => Order::Fetch(fetch.point.into()),
             O::Drop(drop) => Order::Drop(drop.volume.into()),
-            O::Forget(_) | O::Local(_) => return Err(()),
+            O::Forget(_) | O::Local(_) | O::Grow(_) => return Err(()),
         })
     }
 }

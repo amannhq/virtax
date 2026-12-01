@@ -32,6 +32,17 @@ unsafe extern "C" {
         says: *mut *mut c_char,
         reason: *mut *mut c_char,
     ) -> c_int;
+    fn virtax_images_files(
+        image: *const c_char,
+        digest: *const c_char,
+        username: *const c_char,
+        password: *const c_char,
+        write: Write,
+        context: *mut c_void,
+        size: *mut u64,
+        says: *mut *mut c_char,
+        reason: *mut *mut c_char,
+    ) -> c_int;
     fn virtax_images_empty(
         write: Write,
         context: *mut c_void,
@@ -203,6 +214,36 @@ pub(crate) fn from_image(
         // the outputs and calls `write` only before it returns.
         unsafe {
             virtax_images_from_image(
+                image.as_ptr(),
+                digest.as_ptr(),
+                username.as_ptr(),
+                password.as_ptr(),
+                write,
+                context,
+                &raw mut out.bytes,
+                &raw mut out.text.0,
+                &raw mut out.reason.0,
+            )
+        }
+    })
+}
+
+pub(crate) fn files(
+    image: &str,
+    digest: &str,
+    credentials: Option<&Credentials>,
+    sink: &mut dyn Sink,
+) -> Outcome {
+    let (username, password) = secret(credentials);
+    let [image, digest, username, password] = match words([image, digest, username, password]) {
+        Ok(words) => words,
+        Err(reason) => return Outcome::Unusable(reason),
+    };
+    run(sink, |context, out| {
+        // SAFETY: every pointer is alive for the call; Go reads the strings, writes
+        // the outputs and calls `write` only before it returns.
+        unsafe {
+            virtax_images_files(
                 image.as_ptr(),
                 digest.as_ptr(),
                 username.as_ptr(),

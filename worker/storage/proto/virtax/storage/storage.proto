@@ -230,6 +230,11 @@ message OrderForget {
 
 message OrderLocal {}
 
+message OrderGrow {
+  string volume = 1;
+  uint64 size = 2;
+}
+
 message Ordered {
   oneof order {
     OrderWarm warm = 1;
@@ -241,6 +246,7 @@ message Ordered {
     OrderDrop drop = 7;
     OrderForget forget = 8;
     OrderLocal local = 9;
+    OrderGrow grow = 10;
   }
 }
 

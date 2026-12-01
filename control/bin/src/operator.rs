@@ -5,7 +5,7 @@ use virtax_cluster::apply::Outcome;
 use virtax_cluster::proof::NodeProof;
 use virtax_cluster::proto::nodes_client::NodesClient;
 use virtax_cluster::proto::{
-    ApiKey, Change, CreateKey, KeysRequest, ProposeRequest, RevokeKey, change,
+    ApiKey, Change, CreateKey, KeysRequest, ProposeRequest, Reported, RevokeKey, change, reported,
 };
 use virtax_cluster::{Configuration, ports};
 use virtax_machine::proto::Described;
@@ -97,6 +97,23 @@ pub async fn keys(config: &Path) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+pub async fn empty(config: &Path, layer: String) -> anyhow::Result<()> {
+    let outcome = propose(
+        config,
+        change::Change::Reported(Reported {
+            reported: Some(reported::Reported::Empty(layer.clone())),
+        }),
+    )
+    .await?;
+    match outcome {
+        Outcome::Done(_) => {
+            eprintln!("the layer {layer} is recorded empty and whole");
+            Ok(())
+        }
+        Outcome::Refused(refusal) => bail!("the cluster refused: {}", refusal.reason),
+    }
 }
 
 pub async fn revoke(config: &Path, key: String) -> anyhow::Result<()> {

@@ -107,39 +107,6 @@ pub struct Making {
         help = "the worker it goes on; the one the cluster picks, unless given"
     )]
     pub on: Option<String>,
-    #[command(flatten)]
-    pub idle: IdleFlags,
-}
-
-#[derive(Args, Clone, Debug, Default)]
-pub struct IdleFlags {
-    #[arg(
-        long,
-        value_parser = words::span,
-        help = "pause it when it has been idle this long"
-    )]
-    pub pause_after: Option<u64>,
-    #[arg(
-        long,
-        value_parser = words::span,
-        help = "hibernate it when it has been idle this long"
-    )]
-    pub hibernate_after: Option<u64>,
-    #[arg(
-        long,
-        help = "wake it when it is hibernated and a connection arrives for it through a public port or a host"
-    )]
-    pub wake_on_connection: bool,
-}
-
-pub fn idle_of(flags: &IdleFlags) -> Option<proto::Idle> {
-    let given =
-        flags.pause_after.is_some() || flags.hibernate_after.is_some() || flags.wake_on_connection;
-    given.then_some(proto::Idle {
-        pause_after: flags.pause_after,
-        hibernate_after: flags.hibernate_after,
-        wake_on_connection: flags.wake_on_connection.then_some(true),
-    })
 }
 
 pub const ONE_GIB: u64 = 1 << 30;
@@ -227,6 +194,7 @@ pub fn net(device: &NetDevice) -> proto::Device {
             network: device.network.clone(),
             address: device.address.clone(),
             egress: Some(everything()),
+            names: Vec::new(),
         })),
     }
 }
