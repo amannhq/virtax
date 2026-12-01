@@ -123,6 +123,9 @@ impl std::fmt::Display for Phase {
 pub enum Kept {
     ForCallers,
     ForTheMachineAlone,
+    /// A point a move took of a running machine, which carries it on
+    /// elsewhere; never one to hibernate into or to capture.
+    WhileMoving,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

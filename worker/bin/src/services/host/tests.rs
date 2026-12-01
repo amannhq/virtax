@@ -73,10 +73,14 @@ impl Trial {
     }
 
     fn service(&self, more: &str) -> HostService {
+        self.service_at("127.0.0.1", more)
+    }
+
+    fn service_at(&self, at: &str, more: &str) -> HostService {
         toml::from_str(&format!(
             r#"
             name = "echo"
-            at = "10.70.0.1"
+            at = "{at}"
             image = "registry.test/echo:1"
             args = ["--own"]
             config = {{ greeting = "hi" }}
@@ -144,7 +148,7 @@ async fn a_host_service_starts_with_its_arguments_then_the_workers_and_its_varia
         started[0].lines().collect::<Vec<_>>(),
         [
             "--own".to_owned(),
-            "--listen=10.70.0.1".to_owned(),
+            "--listen=127.0.0.1".to_owned(),
             format!("--config={}", directory.join("config.json").display()),
             format!("--worker={}", directory.join("worker.sock").display()),
         ]
@@ -262,5 +266,69 @@ async fn as_root_a_host_service_runs_as_its_own_user_and_in_no_other_group() {
         std::os::unix::fs::MetadataExt::uid(&fs::metadata(directory.join("files")).unwrap()),
         NOBODY
     );
+    assert_eq!(capability(&directory.join("files/bin/serve")), low_ports());
     stop.cancel();
+}
+
+#[tokio::test]
+async fn a_host_service_whose_address_is_not_on_the_worker_waits_and_is_not_started() {
+    let trial = Trial::new();
+    trial
+        .secrets
+        .lock()
+        .unwrap()
+        .insert(("st".to_owned(), "tok".to_owned()), b"s".to_vec());
+    let stop = CancellationToken::new();
+    trial
+        .hosts()
+        .keep(&[trial.service_at("192.0.2.250", "")], &stop);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(trial.started("args").is_empty());
+    assert_eq!(trial.pid(), None);
+    let error = on_this_worker(&trial.service_at("192.0.2.250", "")).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("192.0.2.250 is not on this worker"),
+        "{error}"
+    );
+    on_this_worker(&trial.service("")).unwrap();
+    stop.cancel();
+}
+
+fn capability(program: &Path) -> Vec<u8> {
+    let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(program.as_os_str()))
+        .unwrap();
+    let mut value = vec![0u8; 64];
+    // SAFETY: the path and the name are NUL-terminated and live across the call,
+    // and the buffer is live and as long as the length given.
+    let read = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            c"security.capability".as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+        )
+    };
+    value.truncate(usize::try_from(read).unwrap_or(0));
+    value
+}
+
+#[test]
+fn a_program_that_leads_outside_the_services_files_gets_no_capability() {
+    let place = tempfile::tempdir().unwrap();
+    let files = place.path().join("files");
+    fs::create_dir_all(files.join("bin")).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/true", files.join("bin/away")).unwrap();
+    let refused = may_listen_on_low_ports(&files, &files.join("bin/away")).unwrap_err();
+    assert!(refused.to_string().contains("leads outside"), "{refused}");
+    assert!(capability(Path::new("/usr/bin/true")).is_empty());
+}
+
+#[test]
+fn the_capability_is_cap_net_bind_service_alone_permitted_and_effective() {
+    assert_eq!(
+        low_ports(),
+        [1, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
 }

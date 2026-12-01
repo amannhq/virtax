@@ -14,6 +14,7 @@ import { Sheet } from "@/ui/sheet";
 import { DataTable, type Order } from "@/ui/table";
 import { api } from "../console";
 import { Behind, settled, useKept } from "../current";
+import { about } from "../about";
 import { Describe } from "../describe";
 import { PointMark } from "../marks";
 import { close, go } from "../places";
@@ -37,15 +38,15 @@ function taken(id: PointId): boolean {
 const never = <T,>(): Promise<T> => new Promise<T>(() => {});
 
 export function PointSheet({ id }: { id: PointId }) {
-  const point = useKept(() => api.point.get({ point: id }), [{ changed: "point" }, "point-ready", "point-removed"], [id]);
+  const point = useKept(() => api.point.get({ point: id }), about.point, [id]);
   const [describing, setDescribing] = useState<boolean>(() => taken(id));
   const [diskOrder, setDiskOrder] = useState<Order>({ by: "Block", going: "up" });
   const [netOrder, setNetOrder] = useState<Order>({ by: "Net", going: "up" });
 
   const shown: Point | undefined = point.state === "ready" ? point.value : undefined;
   const of = shown?.of;
-  const owner = useKept(() => (of === undefined ? never<Awaited<ReturnType<typeof api.machine.get>>>() : api.machine.get({ machine: of })), [{ changed: "machine" }, "machine-removed"], [of]);
-  const networks = useKept(() => api.network.list({}), [{ changed: "network" }, "network-created", "network-removed"], []);
+  const owner = useKept(() => (of === undefined ? never<Awaited<ReturnType<typeof api.machine.get>>>() : api.machine.get({ machine: of })), about.machine, [of]);
+  const networks = useKept(() => api.network.list({}), about.network, []);
   const waiting = shown !== undefined && !shown.ready;
   useEffect(() => {
     if (waiting) settled(() => api.point.ready({ point: id }));

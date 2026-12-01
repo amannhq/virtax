@@ -13,6 +13,7 @@ import { StatusMark } from "@/ui/status";
 import { DataTable, type Column, type Order } from "@/ui/table";
 import { api } from "../console";
 import { useKept } from "../current";
+import { about } from "../about";
 import { Describe } from "../describe";
 import { ZoneMark } from "../marks";
 import { close, go, type Place } from "../places";
@@ -49,7 +50,7 @@ const columns: Column<DnsRecord>[] = [
 const idOf = (record: DnsRecord) => `${record.name} ${record.kind}`;
 
 export function ZoneSheet({ id }: { id: ZoneId }) {
-  const zone = useKept(() => api.zone.get({ zone: id }), [{ changed: "zone" }], [id]);
+  const zone = useKept(() => api.zone.get({ zone: id }), about.zone, [id]);
   const [doing, open] = useState<ZoneForm | undefined>(() => taken(id));
   const [order, sort] = useState<Order>({ by: "Name", going: "up" });
   const [selected, select] = useState<DnsRecord[]>([]);

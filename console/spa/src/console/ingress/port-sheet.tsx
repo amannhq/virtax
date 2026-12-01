@@ -14,6 +14,7 @@ import { Sheet } from "@/ui/sheet";
 import { StatusMark } from "@/ui/status";
 import { api } from "../console";
 import { Behind, useKept } from "../current";
+import { about } from "../about";
 import { Describe } from "../describe";
 import { close, go } from "../places";
 import { from } from "./blocks-field";
@@ -24,7 +25,7 @@ import { PortPoint } from "./port-point";
 
 export function PortSheet({ id, doing: opening }: { id: PortId; doing?: PortForm }) {
   useMachineNames();
-  const port = useKept(() => api.port.get({ port: id }), [{ changed: "port" }], [id]);
+  const port = useKept(() => api.port.get({ port: id }), about.port, [id]);
   const [doing, open] = useState<PortForm | undefined>(opening);
 
   const held = useLoading(port);

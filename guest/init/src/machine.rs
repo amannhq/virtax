@@ -22,15 +22,16 @@ use virtax_init_proto::init::{CallRequest, Hook, ToldAnswer, ToldRequest};
 
 use crate::children::Children;
 use crate::disks::{self, Devices};
+use crate::environment;
 use crate::files;
 use crate::handoff::{self, Handoff};
 use crate::log::{self, Log};
 use crate::services::{self, Services};
+use crate::signals::StopSignal;
 use crate::spawn::{self, Ending, Plan, Stdio};
 use crate::tunnel::Waiting;
 use crate::users::{self, User};
 
-const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const AGAIN: Duration = Duration::from_secs(1);
 const FIT: Duration = Duration::from_secs(2);
 
@@ -75,6 +76,7 @@ impl Changed {
         files: &[virtax_init_proto::init::File],
         nets: &[virtax_init_proto::init::NetSettings],
         host: &str,
+        before: Option<&str>,
     ) -> Result<(), Unmade> {
         crate::hostname::set(host)?;
         self.known.set(nets).map_err(io::Error::other)?;
@@ -83,6 +85,7 @@ impl Changed {
             disks::drop_into_image(&devices)?;
             self.dropped = true;
         }
+        crate::hostname::write(Path::new("/"), host, before)?;
         for mount in gone {
             match disks::unmount(Path::new(&mount.at)) {
                 Ok(how) => {
@@ -158,28 +161,6 @@ pub fn settable(given: impl IntoIterator<Item = (String, Vec<u8>)>) -> (Variable
     (set, unset)
 }
 
-pub fn environment(
-    machine: &Variables,
-    user: &User,
-    over: impl IntoIterator<Item = (String, String)>,
-) -> Variables {
-    let mut variables = Variables::from([
-        ("PATH".to_owned(), DEFAULT_PATH.as_bytes().to_vec()),
-        ("HOME".to_owned(), user.home.as_os_str().as_bytes().to_vec()),
-        ("USER".to_owned(), user.name.clone().into_bytes()),
-    ]);
-    variables.extend(
-        machine
-            .iter()
-            .map(|(name, value)| (name.clone(), value.clone())),
-    );
-    variables.extend(
-        over.into_iter()
-            .map(|(name, value)| (name, value.into_bytes())),
-    );
-    variables
-}
-
 pub fn program(name: &str, variables: &Variables) -> PathBuf {
     if name.contains('/') {
         return PathBuf::from(name);
@@ -188,7 +169,7 @@ pub fn program(name: &str, variables: &Variables) -> PathBuf {
         .get("PATH")
         .map(|path| String::from_utf8_lossy(path).into_owned());
     path.as_deref()
-        .unwrap_or(DEFAULT_PATH)
+        .unwrap_or(environment::STANDARD_PATH)
         .split(':')
         .map(|directory| Path::new(directory).join(name))
         .find(|candidate| {
@@ -229,6 +210,13 @@ pub fn plan(
         identity: user.identity,
         stdio,
     })
+}
+
+fn runtime_directory(user: &User) -> io::Result<()> {
+    let directory = PathBuf::from(format!("/run/user/{}", user.identity.uid));
+    std::fs::create_dir_all(&directory)?;
+    std::os::unix::fs::chown(&directory, Some(user.identity.uid), Some(user.identity.gid))?;
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
 }
 
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
@@ -509,18 +497,22 @@ impl Machine {
 
     async fn begin(self: &Arc<Self>, request: BeginRequest) -> Result<BeginAnswer, Status> {
         let _serial = self.serial.lock().await;
-        let (dropped, mounted, stopping, known) = {
+        let (dropped, mounted, stopping, known, before) = {
             let state = self.state();
             (
                 state.dropped,
                 state.mounted.clone(),
                 state.stopping,
                 state.known.clone(),
+                state.begun.as_ref().map(|begun| {
+                    crate::hostname::chosen(begun.name.as_deref(), &begun.machine).to_owned()
+                }),
             )
         };
         if stopping {
             return Err(Status::unavailable("the machine is stopping"));
         }
+        StopSignal::of(&request).map_err(|error| Status::invalid_argument(error.to_string()))?;
         let wanted: Vec<Mount> = request
             .mounts
             .iter()
@@ -542,7 +534,7 @@ impl Machine {
                 mounted: Vec::new(),
                 unmounted: Vec::new(),
             };
-            let done = changed.make(wanted, gone, &files, &nets, &host);
+            let done = changed.make(wanted, gone, &files, &nets, &host, before.as_deref());
             (changed, done)
         })
         .await
@@ -587,6 +579,11 @@ impl Machine {
             return;
         };
         self.state().runs += 1;
+        match crate::locale::ensure(Path::new("/")) {
+            Ok(crate::locale::Wrote::Nothing) => {}
+            Ok(wrote) => tracing::info!(?wrote, "the image is given the locale C.UTF-8"),
+            Err(error) => tracing::warn!(%error, "cannot give the image a locale"),
+        }
         let machine = Arc::clone(self);
         let started = tokio::task::spawn_blocking(move || machine.start(&begun)).await;
         match started {
@@ -608,7 +605,11 @@ impl Machine {
             |users::NoSuchUser(user)| io::Error::other(format!("the machine has no user {user}")),
         )?;
         let (machine, _) = settable(begun.env.clone());
-        let variables = environment(&machine, &user, []);
+        let host = crate::hostname::chosen(begun.name.as_deref(), &begun.machine);
+        let variables = environment::of_the_command(&machine, &user, host);
+        if user.identity.uid != 0 {
+            runtime_directory(&user)?;
+        }
         let command: Vec<String> = run.command.iter().chain(&run.args).cloned().collect();
         let cwd = PathBuf::from(run.workdir.as_deref().unwrap_or("/"));
         let (output, output_end) = pipe()?;
@@ -650,21 +651,28 @@ impl Machine {
         };
         self.ends.send_modify(|ends| *ends += 1);
         tracing::info!(?ending, "the command ended");
-        let again = match policy {
-            None => return,
-            Some(WhenItEnds::Restart) => true,
-            Some(WhenItEnds::RestartOnFailure) => ending.failed(),
-            Some(WhenItEnds::Stop) => false,
+        let Some(policy) = policy else {
+            return;
         };
-        if again {
-            tokio::time::sleep(AGAIN).await;
-            let _serial = self.serial.lock().await;
-            if !self.state().stopping {
-                Box::pin(self.run()).await;
+        let again = match (ending.asked(), policy) {
+            (Some(off), _) => Err(off),
+            (None, WhenItEnds::Restart) => Ok(()),
+            (None, WhenItEnds::RestartOnFailure) if ending.failed() => Ok(()),
+            (None, WhenItEnds::RestartOnFailure | WhenItEnds::Stop) => Err(disks::Off::PowerOff),
+        };
+        match again {
+            Ok(()) => {
+                tokio::time::sleep(AGAIN).await;
+                let _serial = self.serial.lock().await;
+                if !self.state().stopping {
+                    Box::pin(self.run()).await;
+                }
             }
-        } else {
-            self.release().await;
-            disks::power_off();
+            Err(off) => {
+                tracing::info!(?off, "the machine goes off");
+                self.release().await;
+                disks::turn(off);
+            }
         }
     }
 
@@ -695,16 +703,22 @@ impl Machine {
 
     async fn stop(&self, grace: f64) -> StopAnswer {
         let _serial = self.serial.lock().await;
-        let pid = {
+        let (pid, signal) = {
             let mut state = self.state();
             state.stopping = true;
-            state.command.as_ref().map(|running| running.pid)
+            let signal = state
+                .begun
+                .as_ref()
+                .and_then(|begun| StopSignal::of(begun).ok())
+                .unwrap_or(StopSignal::TERM);
+            (state.command.as_ref().map(|running| running.pid), signal)
         };
         if let Some(pid) = pid {
             let mut ends = self.ends.subscribe();
             let gone = |machine: &Self| machine.state().command.is_none();
+            // SAFETY: kill takes plain numbers.
+            unsafe { libc::kill(pid, signal.number()) };
             let pid = nix::unistd::Pid::from_raw(pid);
-            let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
             let grace = Duration::try_from_secs_f64(grace).unwrap_or_default();
             let waited = tokio::time::timeout(grace, async {
                 while !gone(self) {

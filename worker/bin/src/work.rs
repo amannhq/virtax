@@ -14,7 +14,7 @@ use crate::cluster::Cluster;
 use crate::config::Paths;
 use crate::link::{Heard, Link, LocalLayer, Order};
 use crate::maker::{ClusterHooks, Maker, Readability};
-use crate::memory::{Memory, Outcome};
+use crate::memory::{Memory, Outcome, Received};
 use crate::names::*;
 use crate::state::{
     Before, Boot, Change, Disk, Image, Kept, Machine, Phase, Point, Region, Saved, Source, State,
@@ -32,6 +32,7 @@ const LETTING_GO: Duration = Duration::from_secs(10);
 const WARMING: Duration = Duration::from_secs(120);
 const DROPPING: Duration = Duration::from_secs(60);
 const FETCHING: Duration = Duration::from_secs(120);
+const KNOWING: Duration = Duration::from_secs(30);
 const LOCAL_EVERY: Duration = Duration::from_secs(60);
 const STILL_AFTER: Duration = Duration::from_secs(10);
 const MOVING_ON: Duration = Duration::from_secs(120);
@@ -1047,7 +1048,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             return Ok(());
         }
         for (layer, size) in &lacking {
-            self.parts.memory.receive(layer, *size)?;
+            let received = self
+                .parts
+                .memory
+                .receive(layer, *size)
+                .with_context(|| format!("memory layer {layer} cannot be received"))?;
+            if received == Received::HeldAlready {
+                tracing::info!(%layer, "a layer of memory is here already from an earlier try; it is brought again whole");
+            }
         }
         let names: Vec<MemoryLayerName> = lacking.into_iter().map(|(layer, _)| layer).collect();
         self.parts.link.order(Order::Bring(names.clone()));
@@ -1491,10 +1499,19 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 on: node.clone(),
             });
         }
-        self.parts.link.order(Order::Keep {
-            point: point.clone(),
-            state: taken.state.clone(),
-        });
+        let known = self
+            .until(
+                KNOWING,
+                "this worker's copy of the state to know the point",
+                |_| false,
+                |state, _| state.points.contains_key(point),
+            )
+            .await;
+        if let Err(error) = known {
+            tracing::warn!(%id, %point, "the point's state is not kept yet: {error:#}");
+        } else {
+            self.keep(point, &taken);
+        }
         if let Some(entry) = self.held.0.get(id) {
             self.parts.cluster.register(Change::Regions {
                 machine: id.clone(),
@@ -1519,6 +1536,18 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.held_still(&found.of, point, &found.kept).await
     }
 
+    /// Orders the storage server to keep `point`'s state, once this worker's
+    /// copy of the state knows the point, so that it can answer for it.
+    fn keep(&self, point: &PointId, taken: &Taken) {
+        self.parts.link.order(Order::Keep {
+            point: point.clone(),
+            state: taken.state.clone(),
+        });
+    }
+
+    /// Hibernates `id` into a point of its own. The machine's region and vmm
+    /// are given up only once the point's state and every layer of its memory
+    /// are in the pool; until then it stays held, paused, and says why.
     async fn hibernate(&mut self, state: &State, id: &MachineId) -> anyhow::Result<()> {
         let (point, taken) = state
             .points
@@ -1527,7 +1556,22 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .map(|(point, found)| (point.clone(), found.taken.clone()))
             .unwrap_or_else(|| (PointId::from(fresh(&id.0)), None));
         let taken = match taken {
-            Some(taken) => taken,
+            Some(taken) => {
+                let kept = state
+                    .points
+                    .get(&point)
+                    .is_some_and(|found| found.kept_in_pool)
+                    || self
+                        .parts
+                        .link
+                        .heard
+                        .read(|heard| heard.kept.contains(&point));
+                if !kept {
+                    tracing::info!(%id, %point, "the hibernation's state is not kept yet; the storage server is ordered to keep it again");
+                    self.keep(&point, &taken);
+                }
+                taken
+            }
             None => {
                 self.held_still(id, &point, &Kept::ForTheMachineAlone)
                     .await?
@@ -1540,15 +1584,26 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .collect();
         self.until(
             SAVING,
-            "the machine's memory to be in the pool",
-            |order| matches!(order, Order::Save(layer) if layers.contains(layer)),
-            |state, _| {
+            "the machine's memory and state to be in the pool",
+            |order| {
+                matches!(order, Order::Save(layer) if layers.contains(layer))
+                    || matches!(order, Order::Keep { point: kept, .. } if *kept == point)
+            },
+            |state, heard| {
                 layers
                     .iter()
                     .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
+                    && (heard.kept.contains(&point)
+                        || state
+                            .points
+                            .get(&point)
+                            .is_some_and(|found| found.kept_in_pool))
             },
         )
-        .await?;
+        .await
+        .context(
+            "the machine stays held here, paused, until its hibernation is safe in the pool",
+        )?;
         self.give_up_machine(id, Leaving::Leaves).await?;
         self.report(id, Phase::Hibernated);
         Ok(())

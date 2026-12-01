@@ -1,4 +1,5 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Fills } from "./fill";
 import { PanelLeft } from "lucide-react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/ui/shadcn/dropdown-menu";
 import { Button, type Does } from "./button";
@@ -200,6 +201,7 @@ export function Frame({
   children: ReactNode;
 }) {
   const narrow = useNarrow();
+  const page = useRef<HTMLElement>(null);
   const [unfolded, setUnfolded] = useState(false);
   useShortcuts(groups);
 
@@ -252,8 +254,10 @@ export function Frame({
             <span>{warning.says}</span>
           </div>
         )}
-        <main className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto w-full max-w-[1440px] px-page pt-xl pb-page">{children}</div>
+        <main ref={page} data-fill-root className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
+          <div className="mx-auto w-full max-w-[1440px] px-page pt-xl pb-page">
+            <Fills top={page}>{children}</Fills>
+          </div>
         </main>
       </div>
       <Notices />

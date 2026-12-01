@@ -1177,7 +1177,16 @@ pub(super) fn settle_hosts(state: &mut proto::State) {
         .filter(|certificate| certificate.state() == proto::certificate::State::Issued)
         .map(|certificate| certificate.id.clone())
         .collect();
+    let handed: HashSet<String> = state
+        .zones
+        .iter()
+        .filter(|zone| zone.delegated)
+        .map(|zone| zone.id.clone())
+        .collect();
     for host in &mut state.hosts {
+        if let Some(proto::host::Dns::Cluster(by)) = &host.dns {
+            host.resolves = handed.contains(&by.zone);
+        }
         let shown = host.mode() == proto::Mode::Pass
             || host
                 .certificate
@@ -1186,6 +1195,9 @@ pub(super) fn settle_hosts(state: &mut proto::State) {
         host.ready = host.resolves && shown;
     }
 }
+
+#[cfg(test)]
+mod resolves_tests;
 
 pub(super) fn host_resolved(state: &mut proto::State, change: proto::HostResolved) -> Applied {
     let at = host_at(state, &change.host)?;
@@ -1322,8 +1334,11 @@ pub(super) fn create_host(state: &mut proto::State, change: proto::CreateHost) -
     };
     described(&mut host, by);
     keep_shown(state, &host.id, shown);
-    state.hosts.push(host.clone());
-    Ok(Answer::of(&host))
+    state.hosts.push(host);
+    settle_hosts(state);
+    Ok(Answer::of(
+        state.hosts.last().expect("the host was just added"),
+    ))
 }
 
 pub(super) fn update_host(state: &mut proto::State, change: proto::UpdateHost) -> Applied {

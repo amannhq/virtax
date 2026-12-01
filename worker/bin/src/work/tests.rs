@@ -84,13 +84,11 @@ impl Memory for FakeMemory {
         })
     }
 
-    fn receive(&self, layer: &MemoryLayerName, _: u64) -> anyhow::Result<()> {
-        match self.0.lock().unwrap().layers.insert(layer.clone()) {
-            true => Ok(()),
-            false => bail!(
-                "memory layer {layer} cannot be received: a layer of memory has this name already"
-            ),
-        }
+    fn receive(&self, layer: &MemoryLayerName, _: u64) -> anyhow::Result<crate::memory::Received> {
+        Ok(match self.0.lock().unwrap().layers.insert(layer.clone()) {
+            true => crate::memory::Received::Made,
+            false => crate::memory::Received::HeldAlready,
+        })
     }
 
     fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome> {
@@ -169,6 +167,7 @@ impl FakeVmm {
         Ok(Response::new(vmm::Busy {
             holding: Some(machine),
             phase,
+            boots: 0,
         }))
     }
 
@@ -508,6 +507,7 @@ struct Here {
     forgotten: Vec<wire::AnyLayer>,
     dropped: Vec<String>,
     grown: Vec<(String, u64)>,
+    keeping_fails: bool,
 }
 
 type Told = Result<wire::TalkAnswer, Status>;
@@ -551,6 +551,14 @@ impl FakeStorage {
                 self.here.lock().unwrap().dropped.push(drop.volume.clone());
                 vec![told(wire::told::Told::Dropped(wire::TellDropped {
                     volume: drop.volume,
+                }))]
+            }
+            O::Keep(keep) if self.here.lock().unwrap().keeping_fails => {
+                vec![told(wire::told::Told::Failed(wire::TellFailed {
+                    order: Some(wire::Ordered {
+                        order: Some(O::Keep(keep.clone())),
+                    }),
+                    why: format!("no such point {}", keep.point),
                 }))]
             }
             O::Keep(keep) => {
@@ -1914,6 +1922,7 @@ async fn a_layer_absent_twice_while_the_cluster_moves_on_is_ordered_forgotten() 
         forgotten: Vec::new(),
         dropped: Vec::new(),
         grown: Vec::new(),
+        keeping_fails: false,
     }));
     let storage = FakeStorage {
         cluster: Arc::new(
@@ -3169,4 +3178,239 @@ async fn a_live_layer_the_state_froze_under_a_running_machine_is_frozen_and_made
     stop.cancel();
     working.await.unwrap().unwrap();
     let _ = serving.await;
+}
+
+/// A worker of its own with a fake storage server whose answers `here` can
+/// change, and the fake module it holds memory in.
+struct Bench {
+    _directory: tempfile::TempDir,
+    local: Arc<Local>,
+    memory: FakeMemory,
+    here: Arc<Mutex<Here>>,
+    stop: CancellationToken,
+    working: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Bench {
+    async fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let local = Arc::new(
+            Local::open(
+                "worker-0".into(),
+                directory.path().join("record.json"),
+                || State::new(64 * MIB, Vec::new()),
+            )
+            .unwrap(),
+        );
+        let stop = CancellationToken::new();
+        let link_at = directory.path().join("link.sock");
+        let here: Arc<Mutex<Here>> = Arc::default();
+        let storage = FakeStorage {
+            cluster: local.clone(),
+            kept: Arc::default(),
+            here: here.clone(),
+            lives: Arc::default(),
+        };
+        let (at, serving_stop) = (link_at.clone(), stop.clone());
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                serving_stop,
+            )
+            .await
+        });
+        let memory = FakeMemory::default();
+        let worker = Worker::new(Parts {
+            cluster: local.clone(),
+            link: Link::open(link_at, local.clone()),
+            memory: Arc::new(memory.clone()),
+            processes: Arc::new(FakeProcesses::default()),
+            paths: Paths {
+                vmm: "virtax-vmm".into(),
+                vmms: directory.path().join("vmm"),
+                blocks: directory.path().join("blocks.sock"),
+                held: directory.path().join("held.json"),
+                taps: "vx".into(),
+            },
+            spare: 1,
+            sockets: Sockets::default(),
+            maker: None,
+            network: None,
+            nets: nets(),
+        })
+        .unwrap();
+        let working = tokio::spawn(worker.work(stop.clone()));
+        Self {
+            _directory: directory,
+            local,
+            memory,
+            here,
+            stop,
+            working,
+        }
+    }
+
+    async fn create(&self, machine: &str, address: &str) {
+        let volume = format!("{machine}.root");
+        want(
+            &self.local,
+            Want::Volume {
+                volume: volume.as_str().into(),
+                size: 64 * MIB,
+                over: Vec::new(),
+            },
+        )
+        .await;
+        want(
+            &self.local,
+            Want::Create {
+                machine: machine.into(),
+                shape: Shape {
+                    cpus: 1,
+                    memory: 64 * MIB,
+                    boot: "root".into(),
+                    nets: eth0(address),
+                },
+                boot: Boot::Kernel {
+                    kernel: "/kernel".into(),
+                    command_line: String::new(),
+                    assets: None,
+                },
+                disks: vec![Disk {
+                    name: "root".into(),
+                    volume: volume.as_str().into(),
+                }],
+            },
+        )
+        .await;
+    }
+
+    fn phase(&self, machine: &str) -> Phase {
+        self.local.state().machines[&MachineId::from(machine)].phase
+    }
+
+    fn regions(&self) -> usize {
+        self.memory.0.lock().unwrap().regions.len()
+    }
+
+    async fn end(self) {
+        self.stop.cancel();
+        self.working.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_hibernation_whose_state_is_not_kept_holds_the_machine_and_says_why_until_it_is() {
+    let bench = Bench::new().await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    assert_eq!(bench.regions(), 1);
+    bench.here.lock().unwrap().keeping_fails = true;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    let id = MachineId::from("m");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !crate::waiting::holds(&id, crate::waiting::Source::Worker) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine says why it is not hibernated");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_ne!(bench.phase("m"), Phase::Hibernated);
+    assert_eq!(
+        bench.regions(),
+        1,
+        "the machine's memory is not given up while its state is not kept"
+    );
+    bench.here.lock().unwrap().keeping_fails = false;
+    want(&bench.local, phase_of("m", Phase::Hibernated)).await;
+    assert_eq!(
+        bench.regions(),
+        0,
+        "the memory is given up once the state is kept"
+    );
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_whole() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let layer = MemoryLayerName::from("mch_a.18ed");
+    local
+        .change(|state| {
+            state.memory.insert(
+                layer.clone(),
+                crate::state::MemoryLayer {
+                    size: 64 * MIB,
+                    segments: Vec::new(),
+                    whole: true,
+                    here: BTreeSet::new(),
+                },
+            );
+        })
+        .unwrap();
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let storage = FakeStorage {
+        cluster: local.clone(),
+        kept: Arc::default(),
+        here: Arc::default(),
+        lives: Arc::default(),
+    };
+    let (at, serving_stop) = (link_at.clone(), stop.clone());
+    tokio::spawn(async move {
+        virtax_program::serve_unix(
+            tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+            &at,
+            serving_stop,
+        )
+        .await
+    });
+    let memory = FakeMemory::default();
+    memory.0.lock().unwrap().layers.insert(layer.clone());
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(link_at, local.clone()),
+        memory: Arc::new(memory.clone()),
+        processes: Arc::new(FakeProcesses::default()),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    worker
+        .bring(&local.state(), std::slice::from_ref(&layer))
+        .await
+        .expect("a layer the module holds already counts as received, and is brought again");
+    assert!(
+        local.state().memory[&layer]
+            .here
+            .contains(&NodeName::from("worker-0"))
+    );
+    stop.cancel();
 }

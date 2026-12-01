@@ -5,13 +5,14 @@ import { SelectField } from "@/ui/select-field";
 import { TextField } from "@/ui/text-field";
 import { api } from "../console";
 import { useKept } from "../current";
+import { about } from "../about";
 import { SecretField } from "../secret-field";
 import { called, shortened } from "../words";
 import { linedUpFor, useFreeDisks, type Boot, type Draft, type Origin } from "./draft";
 
 export function StartFrom({ draft, set }: { draft: Draft; set: (next: Draft) => void }) {
   const disks = useFreeDisks();
-  const listed = useKept(() => api.point.list({}), [{ changed: "point" }], []);
+  const listed = useKept(() => api.point.list({}), about.point, []);
   const points: Point[] = listed.state === "ready" ? listed.value.points : [];
   const point = points.find((one) => one.id === draft.point);
   const boot = draft.boot;

@@ -171,6 +171,7 @@ failures! {
     model::NameInUse => "virtax.machine.NameInUse", Conflict, "the machine has a block or a net of this name already";
     model::NoSuchDevice => "virtax.machine.NoSuchDevice", Missing, "the machine has no block or net of this name";
     model::OverMost => "virtax.machine.OverMost", Invalid, "more than the machine can be grown to";
+    model::NotAStep => "virtax.machine.NotAStep", Invalid, "a running machine's memory changes in steps of 128 MiB from what it started with";
     model::NotASignal => "virtax.machine.NotASignal", Invalid, "this is not the name of a signal";
     model::BootBlockStays => "virtax.machine.BootBlockStays", Conflict, "a machine cannot lose the block it starts from";
     proto::NoSuchNode => "virtax.cluster.NoSuchNode", Missing, "no such node";
@@ -422,6 +423,9 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
             )?;
             let at = machine_at(state, &change.machine)?;
             let machine = &mut state.machines[at];
+            if machine.phase() == Phase::Hibernated && machine.on.is_none() {
+                return stop_hibernated(state, change.machine);
+            }
             machine.gently = (!change.force).then_some(change.grace);
             match machine.gently {
                 Some(_) => Ok(wanted(machine)),
@@ -1535,13 +1539,37 @@ struct Started {
     from: Option<model::Point>,
 }
 
+const STEP: u64 = 128 << 20;
+
+fn stepped(memory: u64, most: u64) -> u64 {
+    match most.checked_sub(memory) {
+        Some(more) => memory + more / STEP * STEP,
+        None => most,
+    }
+}
+
+fn a_step(now: u64, asked: u64, most: u64) -> Result<(), Refusal> {
+    let off = i128::from(asked) - i128::from(now);
+    if off.rem_euclid(i128::from(STEP)) == 0 {
+        return Ok(());
+    }
+    let below = i128::from(now) + off.div_euclid(i128::from(STEP)) * i128::from(STEP);
+    let below = u64::try_from(below.max(0)).unwrap_or(0);
+    let above = below.checked_add(STEP).filter(|above| *above <= most);
+    Err(model::NotAStep { below, above }.into())
+}
+
+#[cfg(test)]
+mod steps_tests;
+
 fn started(state: &proto::State, start: Option<model::Start>) -> Result<Started, Refusal> {
     let sized = |size: Option<model::Size>| {
         let size = size.unwrap_or_default();
-        let most = size.most.unwrap_or(model::Most {
+        let mut most = size.most.unwrap_or(model::Most {
             cpus: size.cpus,
             memory: size.memory,
         });
+        most.memory = stepped(size.memory, most.memory);
         (size.cpus, size.memory, Some(most))
     };
     match start.and_then(|start| start.from) {
@@ -1591,11 +1619,13 @@ fn started(state: &proto::State, start: Option<model::Start>) -> Result<Started,
         Some(model::start::From::Point(from)) => {
             let point = state.points[point_at(state, &from.point)?].clone();
             let shape = point.shape.clone().unwrap_or_default();
-            let inside = state
-                .machines
-                .iter()
-                .find(|machine| machine.id == point.of)
-                .and_then(|machine| machine.inside.clone());
+            let inside = point.inside.clone().or_else(|| {
+                state
+                    .machines
+                    .iter()
+                    .find(|machine| machine.id == point.of)
+                    .and_then(|machine| machine.inside.clone())
+            });
             Ok(Started {
                 kind: shape.kind(),
                 cpus: shape.cpus,
@@ -1609,6 +1639,9 @@ fn started(state: &proto::State, start: Option<model::Start>) -> Result<Started,
         None => Err(malformed("what the machine starts from")),
     }
 }
+
+#[cfg(test)]
+mod point_inside_tests;
 
 fn lines_up(point: &model::Point, ours: &[model::device::Kind]) -> Result<(), Refusal> {
     let theirs: Vec<&model::device::Kind> = devices(point.shape.as_ref())
@@ -1716,7 +1749,7 @@ fn create_machine(state: &mut proto::State, change: proto::CreateMachine) -> App
         phase: Phase::Stopped as i32,
         wanted: Phase::Running as i32,
         made: change.made,
-        from: start.from.as_ref().map(|point| point.id.clone()),
+        from: start.from.as_ref().map(|point| carrier(state, &point.id)),
         ..Default::default()
     };
     described(&mut machine, by);
@@ -1750,7 +1783,10 @@ fn remove_machine(state: &mut proto::State, change: proto::RemoveMachine) -> App
     state
         .regions
         .retain(|region| region.machine != change.machine);
-    state.taken.retain(|known| known.machine != change.machine);
+    let carried: HashSet<String> = state.carried.values().cloned().collect();
+    state
+        .taken
+        .retain(|known| known.machine != change.machine || carried.contains(&known.point));
     public::forget_machine(state, &change.machine);
     settle_drains(state);
     Ok(removed(change.machine))
@@ -1837,8 +1873,12 @@ fn move_machine(state: &mut proto::State, change: proto::MoveMachine) -> Applied
         return Err(wrong_phase(wanted));
     }
     let from = state.machines[at].on.clone();
-    if from.as_deref() == Some(change.to.as_str()) {
-        return Err(model::NoRoom {}.into());
+    let machine = &state.machines[at];
+    if !change.to.is_empty()
+        && (from.as_deref() == Some(change.to.as_str())
+            || machine.moving.as_deref() == Some(change.to.as_str()))
+    {
+        return Ok(Answer::of(machine));
     }
     let need = place::Need::of(state.machines[at].shape.as_ref());
     let to = place::on(state, &change.to, need, from.as_deref())?;
@@ -1905,6 +1945,7 @@ fn resize(state: &mut proto::State, change: proto::ResizeMachine) -> Applied {
     if cpus > most.cpus || memory > most.memory {
         return Err(model::OverMost { most: Some(most) }.into());
     }
+    a_step(shape.memory, memory, most.memory)?;
     if let Some(on) = machine.on.clone() {
         place::grows(state, &on, cpus, memory.saturating_sub(shape.memory))?;
     }
@@ -2071,11 +2112,6 @@ fn capture(state: &mut proto::State, change: proto::CaptureMachine) -> Applied {
                 .iter()
                 .any(|taken| taken.point == *from && taken.kept)
         });
-    if let Some(from) = &kept_hibernation
-        && let Some(known) = state.points.iter().find(|point| point.id == *from)
-    {
-        return Ok(Answer::of(known));
-    }
     fresh_id(state, &change.point)?;
     let blocks: Vec<model::BlockDevice> = blocks(machine.shape.as_ref()).cloned().collect();
     let mut new = HashSet::new();
@@ -2122,17 +2158,29 @@ fn capture(state: &mut proto::State, change: proto::CaptureMachine) -> Applied {
         });
     }
     let mut point = model::Point {
-        id: kept_hibernation.clone().unwrap_or(change.point),
+        id: change.point.clone(),
         of: machine.id.clone(),
         shape: machine.shape.clone(),
+        inside: machine.inside.clone(),
         disks,
         ready: kept_hibernation.is_some(),
         made: change.made,
         ..Default::default()
     };
     described(&mut point, inherited(by, &machine.labels, &machine.tags));
+    if let Some(hidden) = kept_hibernation {
+        state.carried.insert(change.point, hidden);
+    }
     state.points.push(point.clone());
     Ok(Answer::of(&point))
+}
+
+fn carrier(state: &proto::State, point: &str) -> String {
+    state
+        .carried
+        .get(point)
+        .cloned()
+        .unwrap_or_else(|| String::from(point))
 }
 
 fn remove_point(state: &mut proto::State, change: proto::RemovePoint) -> Applied {
@@ -2164,6 +2212,7 @@ fn remove_point(state: &mut proto::State, change: proto::RemovePoint) -> Applied
         .volumes
         .retain(|volume| !frozen.contains(volume.name.as_str()));
     state.taken.retain(|taken| taken.point != point.id);
+    state.carried.remove(&point.id);
     pool::release(state, &layers, pool::Release::Sealed);
     Ok(removed(point.id))
 }
@@ -2654,6 +2703,24 @@ fn settle_points(state: &mut proto::State) {
     }
 }
 
+fn stop_hibernated(state: &mut proto::State, machine: String) -> Applied {
+    transitioned(
+        state,
+        proto::Transition {
+            machine: machine.clone(),
+            to: Phase::Stopped as i32,
+            on: String::new(),
+        },
+    )?;
+    let at = machine_at(state, &machine)?;
+    let machine = &mut state.machines[at];
+    machine.from = None;
+    Ok(wanted(machine))
+}
+
+#[cfg(test)]
+mod hibernated_stop_tests;
+
 fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Applied {
     let at = machine_at(state, &transition.machine)?;
     let to = transition.to();
@@ -2702,9 +2769,10 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
             .retain(|region| region.machine != transition.machine);
     }
     if to == Phase::Stopped {
+        let carried: HashSet<String> = state.carried.values().cloned().collect();
         state
             .taken
-            .retain(|known| known.machine != transition.machine);
+            .retain(|known| known.machine != transition.machine || carried.contains(&known.point));
     }
     if arrived && let Some(point) = carried {
         state
@@ -3758,10 +3826,8 @@ mod tests {
                 to: String::from(to),
             }))
         };
-        assert_eq!(
-            refused(apply(&mut state, move_to(&on))).detail_type,
-            "virtax.machine.NoRoom"
-        );
+        let here: proto::Placed = done(apply(&mut state, move_to(&on)));
+        assert_eq!(here.moving, None, "a move to where it is changes nothing");
         done::<proto::Wanted>(apply(
             &mut state,
             change(Change::PauseMachine(proto::PauseMachine {

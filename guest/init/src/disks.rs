@@ -343,45 +343,27 @@ pub fn drop_into_image(devices: &Devices) -> io::Result<()> {
     }
     devices.grow(&disk, Path::new("/"));
     let nosuid = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
-    system(c"proc", "/proc", c"proc", nosuid, c"");
-    system(c"sysfs", "/sys", c"sysfs", nosuid, c"");
-    system(
-        c"devtmpfs",
-        "/dev",
-        c"devtmpfs",
-        libc::MS_NOSUID,
-        c"mode=0755",
-    );
+    system(c"proc", "/proc", c"proc", 0, c"");
+    system(c"sysfs", "/sys", c"sysfs", 0, c"");
+    system(c"devtmpfs", "/dev", c"devtmpfs", 0, c"");
     system(
         c"devpts",
         "/dev/pts",
         c"devpts",
-        libc::MS_NOSUID | libc::MS_NOEXEC,
-        c"gid=5,mode=0620,ptmxmode=0666",
+        0,
+        c"newinstance,ptmxmode=0666,mode=0620,gid=5",
     );
     system(
         c"tmpfs",
         "/dev/shm",
         c"tmpfs",
-        libc::MS_NOSUID | libc::MS_NODEV,
-        c"mode=1777",
+        nosuid,
+        c"mode=1777,size=50%",
     );
     system(c"mqueue", "/dev/mqueue", c"mqueue", nosuid, c"");
     links(Path::new("/dev"));
-    system(
-        c"tmpfs",
-        "/run",
-        c"tmpfs",
-        libc::MS_NOSUID | libc::MS_NODEV,
-        c"mode=0755",
-    );
-    system(
-        c"tmpfs",
-        "/tmp",
-        c"tmpfs",
-        libc::MS_NOSUID | libc::MS_NODEV,
-        c"mode=1777",
-    );
+    system(c"tmpfs", "/run", c"tmpfs", 0, c"");
+    system(c"tmpfs", "/tmp", c"tmpfs", 0, c"");
     place(Path::new("/virtax"))?;
     mount::attach(assets.as_fd(), ASSETS)?;
     classic(c"", c"/", c"", libc::MS_REC | libc::MS_SHARED, c"")?;
@@ -442,12 +424,22 @@ pub fn let_go(at: &Path) -> io::Result<()> {
     classic(c"", &at, c"", libc::MS_REMOUNT | libc::MS_RDONLY, c"")
 }
 
-pub fn power_off() {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Off {
+    PowerOff,
+    Restart,
+}
+
+pub fn turn(off: Off) {
+    let how = match off {
+        Off::PowerOff => libc::RB_POWER_OFF,
+        Off::Restart => libc::RB_AUTOBOOT,
+    };
     // SAFETY: sync and reboot take no pointers; reboot only acts when this process is the machine's init.
     unsafe {
         libc::sync();
         if libc::getpid() == 1 {
-            libc::reboot(libc::RB_POWER_OFF);
+            libc::reboot(how);
         }
     }
 }

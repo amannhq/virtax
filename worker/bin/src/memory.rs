@@ -11,6 +11,14 @@ pub struct Made {
     pub own: MemoryLayerName,
 }
 
+/// How a layer to be received is found: made now, or held already from an
+/// earlier try, in which case it is filled again whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Received {
+    Made,
+    HeldAlready,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Done,
@@ -30,7 +38,7 @@ pub trait Memory: Send + Sync + 'static {
 
     fn freeze(&self, region: &RegionName, own: &MemoryLayerName) -> anyhow::Result<Made>;
 
-    fn receive(&self, layer: &MemoryLayerName, size: u64) -> anyhow::Result<()>;
+    fn receive(&self, layer: &MemoryLayerName, size: u64) -> anyhow::Result<Received>;
 
     fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome>;
 
@@ -95,11 +103,11 @@ impl Memory for Module {
             .into())
     }
 
-    fn receive(&self, name: &MemoryLayerName, size: u64) -> anyhow::Result<()> {
-        control()?
-            .receive(&layer(name)?, Bytes(size))?
-            .with_context(|| format!("memory layer {name} cannot be received"))?;
-        Ok(())
+    fn receive(&self, name: &MemoryLayerName, size: u64) -> anyhow::Result<Received> {
+        Ok(match control()?.receive(&layer(name)?, Bytes(size))? {
+            Ok(_) => Received::Made,
+            Err(module::LayerExists { .. }) => Received::HeldAlready,
+        })
     }
 
     fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome> {

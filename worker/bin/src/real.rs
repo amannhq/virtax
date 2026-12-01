@@ -946,19 +946,30 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
         {
             continue;
         }
-        let Some(placed) = agreed
+        let tied = agreed
             .machines
             .iter()
-            .find(|placed| placed.from.as_deref() == Some(found.point.as_str()))
-        else {
-            continue;
+            .find(|placed| placed.from.as_deref() == Some(found.point.as_str()));
+        let taken_of = match found.machine.as_str() {
+            "" => found
+                .point
+                .split_once('.')
+                .map_or("", |(machine, _)| machine),
+            machine => machine,
+        };
+        let (placed, kept) = match tied {
+            Some(placed) => (placed, Kept::ForTheMachineAlone),
+            None => match agreed.machines.iter().find(|placed| placed.id == taken_of) {
+                Some(placed) => (placed, Kept::WhileMoving),
+                None => continue,
+            },
         };
         let (shape, _) = shape(placed.shape.as_ref());
         state.points.insert(
             found.point.as_str().into(),
             Point {
                 of: placed.id.as_str().into(),
-                kept: Kept::ForTheMachineAlone,
+                kept,
                 shape,
                 boot: fitted.boot(placed.shape.as_ref().map_or(0, |shape| shape.kind)),
                 taken: found.taken.as_ref().map(made_of),
@@ -1257,6 +1268,36 @@ mod tests {
             .unwrap();
         assert_ne!(placed.at, 0);
         assert_eq!(state.state_segments(&point).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_point_a_move_took_is_known_here_so_that_its_state_can_be_kept() {
+        let agreed = cluster::State {
+            machines: vec![cluster::Placed {
+                id: "mch_a".into(),
+                ..Default::default()
+            }],
+            taken: vec![
+                cluster::PointTaken {
+                    point: "mch_a.18ed".into(),
+                    ..Default::default()
+                },
+                cluster::PointTaken {
+                    point: "mch_gone.18ed".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let state = from_cluster(&agreed, &fitted());
+        let moving = &state.points[&PointId::from("mch_a.18ed")];
+        assert_eq!(moving.of, MachineId::from("mch_a"));
+        assert_eq!(moving.kept, Kept::WhileMoving);
+        assert!(state.state_segments(&PointId::from("mch_a.18ed")).is_ok());
+        assert!(
+            !state.points.contains_key(&PointId::from("mch_gone.18ed")),
+            "a point of no machine the cluster has is not known here"
+        );
     }
 
     #[test]

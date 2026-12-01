@@ -1,4 +1,3 @@
-import type { Control } from "@/api/types/cluster";
 import type { Person } from "@/api/types/access";
 import { failed } from "@/kit/failure";
 import { fadeLength, fadesIn } from "@/ui/gives-way";
@@ -73,18 +72,18 @@ function useLook(): [Choosing, (look: Choosing) => void] {
   ];
 }
 
-function Leader() {
-  const [leader, setLeader] = useState<Control | undefined>(undefined);
+function NoLeader() {
+  const [leads, setLeads] = useState<boolean | undefined>(undefined);
   useEffect(() => {
     let connection: { close: () => void } | undefined;
     let stopped = false;
     const open = () => {
       connection = api.cluster.leadership({}).open({
         item: (item) => {
-          if (!failed(item)) setLeader(item.leader);
+          if (!failed(item)) setLeads(item.leader !== undefined);
         },
         end: () => {
-          setLeader(undefined);
+          setLeads(false);
           if (!stopped) window.setTimeout(open, 2000);
         },
       });
@@ -95,7 +94,7 @@ function Leader() {
       connection?.close();
     };
   }, []);
-  return leader ? <StatusMark tone="good" label={`Leader ${leader.name}`} /> : <StatusMark tone="bad" label="No leader" />;
+  return leads === false ? <StatusMark tone="bad" label="No leader" /> : null;
 }
 
 function useTried(): boolean {
@@ -147,7 +146,7 @@ export function Console() {
       <Frame
         title={`${words[here.at]} · virtax`}
         groups={groups}
-        top={<Leader />}
+        top={<NoLeader />}
         warning={
           tried
             ? {

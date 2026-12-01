@@ -13,6 +13,7 @@ use crate::names::*;
 use crate::state::{AnyLayer, Change, Saved, segment, wire_layer};
 
 const AGAIN: Duration = Duration::from_millis(500);
+const KNOWING: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LocalLayer {
@@ -246,6 +247,11 @@ async fn talk<C: Cluster>(
                     }
                 }
                 message = said.message() => match message {
+                    Ok(Some(wire::TalkAnswer {
+                        said: Some(wire::talk_answer::Said::Asked(asked)),
+                    })) if not_known_yet(cluster.as_ref(), &asked) => {
+                        tokio::spawn(answer_once_known(cluster.clone(), asked, sending.clone()));
+                    }
                     Ok(Some(wire::TalkAnswer { said: Some(said) })) => {
                         if let Some(answered) = hear(cluster.as_ref(), &heard, said).await {
                             let request = wire::TalkRequest {
@@ -399,6 +405,51 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
     })
 }
 
+/// Whether `asked` is about a point this worker's copy of the state does not
+/// know yet: one that a report of this worker names and the cluster has not
+/// applied here.
+fn not_known_yet<C: Cluster>(cluster: &C, asked: &wire::Asked) -> bool {
+    match &asked.ask {
+        Some(wire::asked::Ask::State(ask)) => cluster
+            .state()
+            .state_segments(&PointId::from(ask.point.as_str()))
+            .is_err(),
+        _ => false,
+    }
+}
+
+/// Answers a question about a point once this worker's copy of the state knows
+/// it, or after waiting long enough, without holding up anything else the
+/// storage server asks or is ordered meanwhile.
+async fn answer_once_known<C: Cluster>(
+    cluster: Arc<C>,
+    asked: wire::Asked,
+    sending: mpsc::Sender<wire::TalkRequest>,
+) {
+    let mut changes = cluster.changes();
+    let known = tokio::time::timeout(KNOWING, async {
+        loop {
+            changes.mark_unchanged();
+            if !not_known_yet(cluster.as_ref(), &asked) || changes.changed().await.is_err() {
+                return;
+            }
+        }
+    })
+    .await;
+    if known.is_err() {
+        tracing::warn!(
+            question = asked.question,
+            "waited {KNOWING:?} for this worker to know the point it was asked about"
+        );
+    }
+    let answered = answer(cluster.as_ref(), asked).await;
+    let _ = sending
+        .send(wire::TalkRequest {
+            from_worker: Some(wire::talk_request::FromWorker::Answered(answered)),
+        })
+        .await;
+}
+
 pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answered {
     use wire::answered::To;
     let question = asked.question;
@@ -477,5 +528,77 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
     wire::Answered {
         question,
         to: Some(to),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::Local;
+    use crate::state::{Boot, Kept, Point, Shape, State};
+
+    #[tokio::test]
+    async fn a_question_about_a_point_not_known_yet_is_answered_once_it_is() {
+        let directory = tempfile::tempdir().unwrap();
+        let local = Arc::new(
+            Local::open(
+                "worker-0".into(),
+                directory.path().join("record.json"),
+                || State::new(64 << 20, Vec::new()),
+            )
+            .unwrap(),
+        );
+        let asked = wire::Asked {
+            question: 7,
+            ask: Some(wire::asked::Ask::State(wire::AskState {
+                point: "mch_a.18ed".into(),
+            })),
+        };
+        assert!(not_known_yet(local.as_ref(), &asked));
+        let (sending, mut sent) = mpsc::channel(4);
+        tokio::spawn(answer_once_known(local.clone(), asked, sending));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            sent.try_recv().is_err(),
+            "nothing is answered while the point is not known here"
+        );
+        local
+            .change(|state| {
+                state.points.insert(
+                    PointId::from("mch_a.18ed"),
+                    Point {
+                        of: MachineId::from("mch_a"),
+                        kept: Kept::WhileMoving,
+                        shape: Shape {
+                            cpus: 1,
+                            memory: 64 << 20,
+                            boot: "root".into(),
+                            nets: Vec::new(),
+                        },
+                        boot: Boot::Firmware {
+                            firmware: "/firmware.fd".into(),
+                        },
+                        taken: None,
+                        kept_in_pool: false,
+                        segments: Vec::new(),
+                        disks: Vec::new(),
+                        ready: false,
+                    },
+                );
+            })
+            .unwrap();
+        let answered = tokio::time::timeout(Duration::from_secs(5), sent.recv())
+            .await
+            .expect("the question is answered once the point is known")
+            .unwrap();
+        let Some(wire::talk_request::FromWorker::Answered(answered)) = answered.from_worker else {
+            panic!("the worker answered nothing");
+        };
+        assert_eq!(answered.question, 7);
+        assert!(
+            matches!(answered.to, Some(wire::answered::To::State(_))),
+            "{:?}",
+            answered.to
+        );
     }
 }

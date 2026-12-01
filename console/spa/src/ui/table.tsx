@@ -10,6 +10,7 @@ import { Button } from "@/ui/button";
 import { EmptyState } from "@/ui/empty";
 import { FilterBar, narrows, nothing, type Narrowing } from "@/ui/filter";
 import { fadeLength, fadesIn, fadesOut } from "@/ui/gives-way";
+import { useFills } from "@/ui/fill";
 import { useLoading, type Loading } from "@/ui/loading";
 
 const lines = "[&_td]:border-b [&_td]:border-line [&_tr:last-child_td]:border-b-0 [&_tr]:border-0";
@@ -180,6 +181,8 @@ export function DataTable<Row>({
 
   const everyOn = shown.length > 0 && shown.every((row) => chosen.has(id(row)));
   const anySelected = chosen.size > 0;
+  const root = useRef<HTMLDivElement>(null);
+  useFills(root);
 
   const keys = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (typing(event.target) || face?.state !== "ready" || shown.length === 0) return;
@@ -364,9 +367,9 @@ export function DataTable<Row>({
     );
 
   return (
-    <div className="flex min-w-0 flex-col gap-m">
+    <div ref={root} data-table-root className="flex min-w-0 flex-col gap-m">
       {narrowing && narrow && seen ? <FilterBar narrowing={narrowing} set={narrow} seen={seen} noun={noun[1]} more={more} moreNarrowed={moreNarrowed} /> : more}
-      <div ref={box} tabIndex={0} onKeyDown={keys} onBlur={(event) => !box.current?.contains(event.relatedTarget as Node) && setCursor(undefined)} className="group/table min-w-0 overflow-x-auto rounded-s outline-none focus-visible:ring-[3px] focus-visible:ring-focus">
+      <div ref={box} tabIndex={0} onKeyDown={keys} onBlur={(event) => !box.current?.contains(event.relatedTarget as Node) && setCursor(undefined)} data-table-box className={cn("group/table min-w-0 overflow-x-auto rounded-s outline-none focus-visible:ring-[3px] focus-visible:ring-focus", anySelected && "[[data-fills]>&]:pb-[calc(var(--spacing-bar)+2*var(--spacing-xl))]")}>
         <div className="grid">
           <table data-slot="table" className="w-full border-separate border-spacing-0 text-body [grid-area:1/1]">
             {head}

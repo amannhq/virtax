@@ -10,6 +10,7 @@ import { Skeleton } from "@/ui/skeleton";
 import { Tabs, type Tab } from "@/ui/tabs";
 import { api } from "../console";
 import { Behind, useKept } from "../current";
+import { about } from "../about";
 import { Describe } from "../describe";
 import { PhaseMark } from "../marks";
 import { close, type MachineForm, type MachineTab } from "../places";
@@ -40,7 +41,7 @@ import { Shell } from "./shell";
 import { Stop } from "./stop";
 
 export function MachineSheet({ id, tab, doing, path }: { id: string; tab: MachineTab; doing?: MachineForm; path?: string }) {
-  const machine = useKept(() => api.machine.get({ machine: id }), [{ changed: "machine" }, "machine-phase", "machine-moved", "machine-removed"], [id]);
+  const machine = useKept(() => api.machine.get({ machine: id }), about.machine, [id]);
 
   const held = useLoading(machine);
   const waits = { phase: held.phase, waiting: <Skeleton shape="box" /> };

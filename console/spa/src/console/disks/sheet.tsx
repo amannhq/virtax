@@ -14,6 +14,7 @@ import { Sheet } from "@/ui/sheet";
 import { DataTable, type Order } from "@/ui/table";
 import { api } from "../console";
 import { Behind, settled, useKept } from "../current";
+import { about } from "../about";
 import { Describe } from "../describe";
 import { DiskMark, PhaseMark, PointMark } from "../marks";
 import { close, go } from "../places";
@@ -40,10 +41,10 @@ function blocksOn(machine: Placed, id: DiskId): string {
 }
 
 export function DiskSheet({ id }: { id: DiskId }) {
-  const disk = useKept(() => api.disk.get({ disk: id }), [{ changed: "disk" }, "disk-ready", "disk-removed"], [id]);
+  const disk = useKept(() => api.disk.get({ disk: id }), about.disk, [id]);
   const [doing, setDoing] = useState<DiskForm | undefined>(() => taken(id));
-  const machines = useKept(() => api.machine.list({ disk: id }), [{ changed: "machine" }, "machine-created", "machine-removed", "machine-phase"], [id]);
-  const points = useKept(() => api.point.list({}), [{ changed: "point" }, "point-captured", "point-ready", "point-removed"], []);
+  const machines = useKept(() => api.machine.list({ disk: id }), about.machine, [id]);
+  const points = useKept(() => api.point.list({}), about.point, []);
   const holding: Point[] = points.state === "ready" ? points.value.points.filter((point) => point.disks.some((one) => one.disk === id)) : [];
   const [machineOrder, setMachineOrder] = useState<Order>({ by: "Name", going: "up" });
   const [pointOrder, setPointOrder] = useState<Order>({ by: "Name", going: "up" });

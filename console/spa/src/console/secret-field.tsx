@@ -5,11 +5,12 @@ import { Awaits } from "@/ui/gives-way";
 import { Skeleton } from "@/ui/skeleton";
 import { api } from "./console";
 import { useKept } from "./current";
+import { about } from "./about";
 
 type Props = { label: string; holds: SecretRef | undefined; set: (ref: SecretRef | undefined) => void; hint?: string };
 
 export function SecretField(props: Props) {
-  const stores = useKept(() => api.secret.listStores({}), [{ changed: "store" }], []);
+  const stores = useKept(() => api.secret.listStores({}), about.store, []);
   return (
     <Awaits loading={stores} waiting={<Skeleton shape="button" />}>
       {(value) => <Stores {...props} all={value.stores} />}
