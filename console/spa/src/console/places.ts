@@ -10,6 +10,7 @@ export type MachineForm =
   | "describe"
   | "plug"
   | { egress: string }
+  | { names: string }
   | "environment"
   | "services"
   | { entry: string }
@@ -90,7 +91,7 @@ export function parse(path: string, search: string): Place {
       const doing = query.get("doing");
       const name = query.get("name") ?? "";
       const form: MachineForm | undefined =
-        doing === "egress" ? { egress: query.get("net") ?? "" } : doing === "entry" ? { entry: name } : doing === "rename" ? { rename: name } : (forms as readonly string[]).includes(doing ?? "") ? (doing as MachineForm) : undefined;
+        doing === "egress" ? { egress: query.get("net") ?? "" } : doing === "names" ? { names: query.get("net") ?? "" } : doing === "entry" ? { entry: name } : doing === "rename" ? { rename: name } : (forms as readonly string[]).includes(doing ?? "") ? (doing as MachineForm) : undefined;
       return { at, open, tab, doing: form, disk: id === "new" ? undefined : (disk ?? undefined), on: optional(query, "worker"), path: optional(query, "path"), narrowed };
     }
     case "disks": {
@@ -153,6 +154,9 @@ export function address(place: Place): string {
         else if ("egress" in doing) {
           query.set("doing", "egress");
           query.set("net", doing.egress);
+        } else if ("names" in doing) {
+          query.set("doing", "names");
+          query.set("net", doing.names);
         } else if ("entry" in doing) {
           query.set("doing", "entry");
           query.set("name", doing.entry);

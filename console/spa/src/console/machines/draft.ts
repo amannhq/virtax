@@ -16,7 +16,7 @@ export type Boot =
 
 export type LinedUp = { name: BlockName | NetName } & (
   | { kind: "block"; use: "copy" | "same" }
-  | { kind: "net"; network: NetworkId; address?: string; egress?: Egress }
+  | { kind: "net"; network: NetworkId; address?: string; egress?: Egress; names?: string[] }
 );
 
 export type Draft = {
@@ -59,7 +59,7 @@ export function blankFrom(from?: { point: PointId } | { disk: DiskId }): Draft {
 export function linedUpFor(point: Point): LinedUp[] {
   return point.shape.devices
     .filter((device) => !(device.kind === "block" && device.name === bootBlock))
-    .map((device): LinedUp => (device.kind === "block" ? { kind: "block", name: device.name, use: "copy" } : { kind: "net", name: device.name, network: device.network, egress: device.egress }));
+    .map((device): LinedUp => (device.kind === "block" ? { kind: "block", name: device.name, use: "copy" } : { kind: "net", name: device.name, network: device.network, egress: device.egress, ...(device.names?.length ? { names: device.names } : {}) }));
 }
 
 export type Step = { says: string; state: "waiting" | "doing" | "done" | "failed" };
@@ -161,7 +161,7 @@ export async function make(draft: Draft, told: (steps: Step[]) => void = () => {
     if (copying) mark(says.copies, "doing");
     for (const device of draft.linedUp) {
       if (device.kind === "net") {
-        blocks.push({ kind: "net", name: device.name, network: device.network, address: device.address, egress: device.egress });
+        blocks.push({ kind: "net", name: device.name, network: device.network, address: device.address, egress: device.egress, ...(device.names?.length ? { names: device.names } : {}) });
         continue;
       }
       if (device.use === "same") {

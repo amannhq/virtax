@@ -333,6 +333,18 @@ export function machineArea(ctx: Ctx): Api["machine"] {
         changed(world, "machine", machine.id);
         return machine;
       }),
+    names: (request) =>
+      write(ctx, (world) => {
+        const machine = found(world, request.machine);
+        if ("failure" in machine) return machine;
+        const net = machine.shape.devices.find((device) => device.kind === "net" && device.name === request.net);
+        if (!net || net.kind !== "net") return { failure: "missing" as const, reason: "the machine has no block or net of this name" as const, name: request.net };
+        if (request.names.length > 16) return { failure: "invalid" as const, reason: "a name, a label or a tag is longer than it may be, or there are too many" as const, what: "names" as const };
+        if (request.names.length === 0) delete net.names;
+        else net.names = request.names;
+        changed(world, "machine", machine.id);
+        return machine;
+      }),
     console: (request) =>
       stream<Chunk, Chunk, NoSuchMachine | WrongPhase>(ctx, (world, out) => {
         const machine = world.machines.find((each) => each.id === request.machine);

@@ -264,6 +264,7 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
         report(reported::Reported::Transition(Transition {
             machine: placed.id.clone(),
             to: Phase::Running as i32,
+            on: String::new(),
         }))
         .await;
         let entry = fs

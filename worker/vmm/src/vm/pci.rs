@@ -140,6 +140,7 @@ impl Config {
 
 pub struct Root {
     functions: Vec<Option<Box<dyn Function>>>,
+    host: Option<Config>,
     address: u32,
 }
 
@@ -153,7 +154,17 @@ impl Root {
     pub fn new() -> Self {
         Self {
             functions: (0..SLOTS).map(|_| None).collect(),
+            host: None,
             address: 0,
+        }
+    }
+
+    pub fn with_host_bridge(identity: &Identity) -> Self {
+        let mut host = Config::new(identity);
+        host.set16(0x06, 0);
+        Self {
+            host: Some(host),
+            ..Self::new()
         }
     }
 
@@ -279,6 +290,9 @@ impl Root {
     }
 
     fn config_read(&mut self, bus: u64, slot: u64, number: u64, offset: usize, data: &mut [u8]) {
+        if let (0, 0, 0, Some(host)) = (bus, slot, number, &self.host) {
+            return host.read(offset, data);
+        }
         match self.function(bus, slot, number) {
             Some(function) => function.config_read(offset, data),
             None => data.fill(0xff),
@@ -286,6 +300,9 @@ impl Root {
     }
 
     fn config_write(&mut self, bus: u64, slot: u64, number: u64, offset: usize, data: &[u8]) {
+        if let (0, 0, 0, Some(host)) = (bus, slot, number, &mut self.host) {
+            return host.write(offset, data);
+        }
         if let Some(function) = self.function(bus, slot, number) {
             function.config_write(offset, data);
         }
@@ -528,6 +545,25 @@ mod tests {
         }
         root.restore(&saved).unwrap();
         assert_eq!(root.slot_of(saved::Kind::Net, "eth0"), Some(2));
+    }
+
+    #[test]
+    fn a_host_bridge_answers_in_slot_0_and_takes_no_slot() {
+        let mut root = Root::with_host_bridge(&Identity {
+            vendor: 0x8086,
+            device: 0x0d57,
+            revision: 0,
+            class: 0x06_0000,
+            subsystem_vendor: 0,
+            subsystem: 0,
+        });
+        assert_eq!(slot_seen(&mut root, 0), 0x0d57_8086);
+        let mut class = [0; 4];
+        root.config_read(0, 0, 0, 0x08, &mut class);
+        assert_eq!(u32::from_le_bytes(class) >> 8, 0x06_0000);
+        assert_eq!(root.free(), Some(1));
+        assert!(root.save().unwrap().is_empty());
+        assert_eq!(slot_seen(&mut Root::new(), 0), u32::MAX);
     }
 
     #[test]

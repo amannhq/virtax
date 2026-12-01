@@ -287,7 +287,10 @@ impl Vm {
         let serial = Arc::new(Mutex::new(port));
 
         let windows = Arc::new(Windows(arch::windows(size)));
-        let root = Arc::new(Mutex::new(pci::Root::new()));
+        let root = Arc::new(Mutex::new(match arch::host_bridge(&fittings.boot) {
+            Some(identity) => pci::Root::with_host_bridge(&identity),
+            None => pci::Root::new(),
+        }));
         let maker = Arc::new(Maker {
             routes: routes.clone(),
             windows,
@@ -353,6 +356,7 @@ impl Vm {
             clock.clone(),
             &endings,
         );
+        arch::firmware_devices(&mut ports, &fittings.boot);
         mmio.insert(
             arch::HOTPLUG,
             hotplug::SIZE,
@@ -365,7 +369,7 @@ impl Vm {
 
         let vcpus = match beginning {
             Beginning::Boot => {
-                let entry = arch::boot(&guest, size, cpus, &fittings.boot)?;
+                let entry = arch::boot(&guest, size, cpus, &fittings.boot, machine.id.as_str())?;
                 (0..cpus)
                     .map(|id| {
                         let vcpu = vm.create_vcpu(u64::from(id))?;
@@ -407,7 +411,8 @@ impl Vm {
         };
         let processors = Processors::start(vcpus, buses.clone(), endings)?;
         if let Beginning::Carry(_) = beginning {
-            arch::tell(&vm, &hotplug).context("cannot tell the machine it was carried on")?;
+            arch::tell(&vm, &hotplug, &fittings.boot)
+                .context("cannot tell the machine it was carried on")?;
             let stale = match fittings.boot {
                 crate::fitting::Boot::Firmware { .. } => lock(&root).stale(),
                 crate::fitting::Boot::Kernel { .. } => Vec::new(),

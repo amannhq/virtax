@@ -135,28 +135,63 @@ impl Command {
     }
 }
 
+enum Read {
+    Run(bool, Command),
+    Usage(String),
+    Unreadable(Failure),
+}
+
+fn usage_of(path: &[String]) -> String {
+    let asked = path.iter().cloned().chain(["--help".to_owned()]);
+    match Vx::try_parse_from(asked) {
+        Err(help) if matches!(help.kind(), ErrorKind::DisplayHelp) => help.render().to_string(),
+        _ => Vx::command().render_help().to_string(),
+    }
+}
+
+fn read(words: &[String]) -> Read {
+    match Vx::try_parse_from(words) {
+        Ok(Vx {
+            command: Some(command),
+            json,
+            ..
+        }) => Read::Run(json, command),
+        Ok(Vx { command: None, .. }) => Read::Usage(Vx::command().render_help().to_string()),
+        Err(error) if matches!(error.kind(), ErrorKind::DisplayHelp) => {
+            Read::Usage(error.render().to_string())
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) && failure::is_group(Vx::command(), words) =>
+        {
+            Read::Usage(usage_of(&failure::group_path(Vx::command(), words)))
+        }
+        Err(error) => Read::Unreadable(Failure::unreadable_line(&error, Vx::command(), words)),
+    }
+}
+
 fn main() -> ExitCode {
     completion::complete();
     virtax_program::logs();
-    let json = std::env::args()
-        .take_while(|argument| argument != "--")
+    let words: Vec<String> = std::env::args().collect();
+    let json = words
+        .iter()
+        .take_while(|argument| *argument != "--")
         .any(|argument| argument == "--json");
-    let vx = match Vx::try_parse() {
-        Ok(vx) => vx,
-        Err(error) if matches!(error.kind(), ErrorKind::DisplayHelp) => {
-            out::write_out(error.render().to_string().as_bytes());
+    let (json, command) = match read(&words) {
+        Read::Run(json, command) => (json, command),
+        Read::Usage(usage) => {
+            out::write_out(usage.as_bytes());
             return ExitCode::SUCCESS;
         }
-        Err(error) => {
-            Out::new(json).problem(&Failure::unreadable(&error));
+        Read::Unreadable(failure) => {
+            Out::new(json).problem(&failure);
             return ExitCode::from(failure::Class::Invalid.exit());
         }
     };
-    let Some(command) = vx.command else {
-        out::write_out(Vx::command().render_help().to_string().as_bytes());
-        return ExitCode::SUCCESS;
-    };
-    let mut cx = Cx::new(Out::new(vx.json));
+    let mut cx = Cx::new(Out::new(json));
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -172,6 +207,67 @@ fn main() -> ExitCode {
         Err(failure) => {
             cx.out.problem(&failure);
             ExitCode::from(failure.class.exit())
+        }
+    }
+}
+
+#[cfg(test)]
+mod bare {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    fn groups(command: &clap::Command, path: Vec<String>, into: &mut Vec<Vec<String>>) {
+        if command.has_subcommands() {
+            into.push(path.clone());
+        }
+        for inner in command
+            .get_subcommands()
+            .filter(|inner| !inner.is_hide_set())
+        {
+            let mut deeper = path.clone();
+            deeper.push(inner.get_name().to_owned());
+            groups(inner, deeper, into);
+        }
+    }
+
+    #[test]
+    fn every_group_given_no_command_prints_its_usage_and_given_another_word_names_the_nearest() {
+        let mut all = Vec::new();
+        groups(&Vx::command(), vec!["vx".to_owned()], &mut all);
+        assert!(all.len() >= 20, "{all:?}");
+        assert!(all.contains(&vec![
+            "vx".to_owned(),
+            "machine".to_owned(),
+            "fs".to_owned()
+        ]));
+        for path in all {
+            let said = path.join(" ");
+            let Read::Usage(usage) = read(&path) else {
+                panic!("{said} given no command prints no usage");
+            };
+            let mut helped = path.clone();
+            helped.push("--help".to_owned());
+            let Read::Usage(help) = read(&helped) else {
+                panic!("{said} --help prints no usage");
+            };
+            assert_eq!(usage, help, "{said}");
+            assert!(usage.contains(&format!("Usage: {said}")), "{said}: {usage}");
+
+            let mut wrong = path.clone();
+            wrong.push("zzqx".to_owned());
+            let Read::Unreadable(failure) = read(&wrong) else {
+                panic!("{said} zzqx is read");
+            };
+            assert_eq!(failure.class, failure::Class::Invalid, "{said}");
+            assert_eq!(
+                failure.reason,
+                format!("'zzqx' is not one of the commands of {said}")
+            );
+            assert!(
+                failure.details.iter().any(|(name, _)| name == "nearest"),
+                "{said}"
+            );
         }
     }
 }

@@ -27,6 +27,14 @@ pub fn bytes(amount: u64) -> String {
     }
 }
 
+pub fn processors(count: u64) -> String {
+    if count == 1 {
+        "1 processor".to_owned()
+    } else {
+        format!("{count} processors")
+    }
+}
+
 pub fn span(seconds: u64) -> String {
     let Some(first) = SPAN_UNITS.iter().position(|(unit, _)| seconds >= *unit) else {
         return "0s".to_owned();
@@ -192,5 +200,12 @@ mod tests {
         );
         assert_eq!(egress(&Egress::Everything), "everything");
         assert_eq!(egress(&Egress::Nothing), "nothing");
+    }
+
+    #[test]
+    fn processors_are_counted_in_words() {
+        assert_eq!(processors(1), "1 processor");
+        assert_eq!(processors(2), "2 processors");
+        assert_eq!(processors(0), "0 processors");
     }
 }

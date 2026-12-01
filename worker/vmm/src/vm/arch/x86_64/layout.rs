@@ -11,6 +11,8 @@ pub const LAPIC: u64 = 0xfee0_0000;
 pub const MMIO64_SIZE: u64 = 64 << 30;
 pub const GDT: u64 = 0x500;
 pub const IDT: u64 = 0x520;
+pub const PVH_START: u64 = 0x6000;
+pub const PVH_MEMORY: u64 = 0x6100;
 pub const ZERO_PAGE: u64 = 0x7000;
 pub const STACK: u64 = 0x8ff0;
 pub const PML4: u64 = 0x9000;
@@ -22,7 +24,9 @@ pub const EBDA: u64 = 0x9fc00;
 pub const COMEBACK: u64 = 0xd_0000;
 pub const GENERATION: u64 = 0xd_1000;
 pub const ACPI: u64 = 0xe0000;
-pub const ACPI_END: u64 = 0xf_ff00;
+pub const ACPI_END: u64 = SMBIOS;
+pub const SMBIOS: u64 = 0xf_0000;
+pub const SMBIOS_END: u64 = 0xf_8000;
 pub const RESET_VECTOR: u64 = 0xf_fff0;
 pub const KERNEL: u64 = 0x10_0000;
 pub const SERIAL: u16 = 0x3f8;
@@ -30,6 +34,7 @@ pub const SERIAL_IRQ: u32 = 4;
 pub const EVENT_IRQ: u32 = 5;
 pub const I8042: u16 = 0x60;
 pub const POWER: u16 = 0x600;
+pub const ACPI_TIMER: u16 = 0x608;
 pub const CLOCK: u16 = 0x70;
 pub const PCI_PORTS: u16 = 0xcf8;
 
@@ -58,11 +63,14 @@ pub fn ram(size: u64) -> Vec<Stretch> {
 }
 
 pub fn mmio64(size: u64) -> u64 {
-    let end = ram(size)
+    top(size).next_multiple_of(1 << 30)
+}
+
+pub fn top(size: u64) -> u64 {
+    ram(size)
         .last()
         .map_or(HIGH, |stretch| stretch.at + stretch.size)
-        .max(HIGH);
-    end.next_multiple_of(1 << 30)
+        .max(HIGH)
 }
 
 pub fn assets(size: u64) -> u64 {

@@ -805,9 +805,9 @@ impl Resize {
             .into_inner();
         let shape = machine.shape.clone().unwrap_or_default();
         let view = View::Text(format!(
-            "The machine {} has {} processors and {} of memory.",
+            "The machine {} has {} and {} of memory.",
             machine.id,
-            shape.cpus,
+            shown::processors(u64::from(shape.cpus)),
             shown::bytes(shape.memory)
         ));
         placed_answer(cx, &machine, view)

@@ -5,16 +5,17 @@ use virtax_host_module::MemoryLayerName;
 use virtax_machine::VolumeName;
 
 use crate::blocks::Blocks;
-use crate::engine::{Engine, EngineError, LayerName, PointId, Told};
+use crate::engine::{Engine, EngineError, LayerName, LocalLayer, PointId, Refused, Told};
 use crate::link::Link;
 use crate::memory::Module;
-use crate::wire::Order;
+use crate::wire::{self, Order};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Subject {
     Volume(VolumeName),
     Memory(MemoryLayerName),
     Point(PointId),
+    Local,
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +27,8 @@ enum Job {
     Keep { point: PointId, state: Vec<u8> },
     Fetch(PointId),
     Drop(VolumeName),
+    Forget(Vec<LocalLayer>),
+    Local,
 }
 
 impl Job {
@@ -36,6 +39,7 @@ impl Job {
             }
             Self::Save(layer) | Self::Bring(layer) => Subject::Memory(layer.clone()),
             Self::Keep { point, .. } | Self::Fetch(point) => Subject::Point(point.clone()),
+            Self::Forget(_) | Self::Local => Subject::Local,
         }
     }
 
@@ -67,6 +71,10 @@ impl Job {
                 Self::Drop(volume) => crate::ordered::Order::Drop(crate::OrderDrop {
                     volume: volume.as_str().to_owned(),
                 }),
+                Self::Forget(layers) => crate::ordered::Order::Forget(crate::OrderForget {
+                    layers: layers.iter().map(wire::local_layer_out).collect(),
+                }),
+                Self::Local => crate::ordered::Order::Local(crate::OrderLocal {}),
             }),
         }
     }
@@ -118,6 +126,8 @@ impl Orders {
             Order::Keep { point, state } => vec![Job::Keep { point, state }],
             Order::Fetch(point) => vec![Job::Fetch(point)],
             Order::Drop(volume) => vec![Job::Drop(volume)],
+            Order::Forget(layers) => vec![Job::Forget(layers)],
+            Order::Local => vec![Job::Local],
         };
         for job in jobs {
             self.queue(job);
@@ -189,6 +199,18 @@ impl Orders {
                 self.engine.save_memory(layer, source.as_ref())?;
                 tracing::info!(%layer, "saved");
             }
+            Job::Local => {
+                self.link.tell(Told::Local(self.engine.local_layers()?));
+            }
+            Job::Forget(layers) => {
+                let refused = self.engine.forget(layers)?;
+                if !refused.is_empty() {
+                    self.link.refused(
+                        Job::Forget(refused_layers(&refused)).ordered(),
+                        in_use(&refused),
+                    );
+                }
+            }
             Job::Bring(layer) => {
                 let sink = self.module.incoming(layer).map_err(Failed::Module)?;
                 self.engine.bring_memory(layer, sink.as_ref())?;
@@ -198,6 +220,21 @@ impl Orders {
         }
         Ok(())
     }
+}
+
+fn refused_layers(refused: &[Refused]) -> Vec<LocalLayer> {
+    refused
+        .iter()
+        .map(|refused| refused.layer.clone())
+        .collect()
+}
+
+fn in_use(refused: &[Refused]) -> String {
+    let each: Vec<String> = refused
+        .iter()
+        .map(|Refused { layer, by }| format!("{layer} is {by}"))
+        .collect();
+    format!("still in use on this worker: {}", each.join(", "))
 }
 
 fn causes(error: &dyn std::error::Error) -> String {

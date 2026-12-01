@@ -855,6 +855,18 @@ impl State {
         memory && disks
     }
 
+    pub fn has_disk_layer(&self, layer: &LayerName) -> bool {
+        self.layers.contains_key(layer)
+            || self.images.contains(layer)
+            || self
+                .volumes
+                .values()
+                .any(|volume| volume.chain().any(|held| held == layer))
+            || self.making.values().any(
+                |making| matches!(&making.step, Step::Make { layer: made, .. } if made == layer),
+            )
+    }
+
     pub fn in_points(&self, layer: &MemoryLayerName) -> bool {
         self.points
             .values()
