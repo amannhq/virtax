@@ -131,6 +131,7 @@ struct Held {
     taken_with_state: bool,
     did: Vec<Did>,
     ran: bool,
+    held_taps: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +180,14 @@ impl FakeVmm {
 
 #[tonic::async_trait]
 impl Vmm for FakeVmm {
+    async fn hold(
+        &self,
+        request: Request<vmm::HoldRequest>,
+    ) -> Result<Response<vmm::Spare>, Status> {
+        self.0.lock().unwrap().held_taps = request.into_inner().taps;
+        Ok(Response::new(vmm::Spare {}))
+    }
+
     async fn holding(
         &self,
         _: Request<vmm::HoldingRequest>,
@@ -2389,6 +2398,15 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
         .await
         .expect("a machine moving here is expected");
     assert!(processes.taps.lock().unwrap().contains(&tap));
+    assert!(
+        processes
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .any(|(_, vmm)| vmm.0.lock().unwrap().held_taps == [tap.clone()]),
+        "a vmm holds the machine's taps from the moment it is expected"
+    );
 
     peers
         .forget(tonic::Request::new(crate::proto::ForgetRequest {

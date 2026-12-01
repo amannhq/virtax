@@ -138,6 +138,7 @@ impl Waits {
 struct Expected {
     from: NodeName,
     nets: Vec<(String, std::net::Ipv4Addr)>,
+    vmm: Option<PathBuf>,
 }
 
 struct Handed {
@@ -349,16 +350,16 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     async fn answer(&mut self, asked: crate::peers::Asked) -> anyhow::Result<()> {
         use crate::peers::Asked;
         match asked {
-            Asked::Expect { machine, from } => self.expect(&machine, from),
+            Asked::Expect { machine, from } => self.expect(&machine, from).await,
             Asked::Bring(coming) => self.bring_coming(coming).await,
             Asked::Forget { machine, from } => {
-                self.forget_coming(&machine, &from);
+                self.forget_coming(&machine, &from).await;
                 Ok(())
             }
         }
     }
 
-    fn expect(&mut self, id: &MachineId, from: NodeName) -> anyhow::Result<()> {
+    async fn expect(&mut self, id: &MachineId, from: NodeName) -> anyhow::Result<()> {
         let state = self.parts.cluster.state();
         let machine = state
             .machines
@@ -385,8 +386,25 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             nets.push((tap, address));
         }
-        tracing::info!(%id, %from, "a machine is expected here");
-        self.expecting.insert(id.clone(), Expected { from, nets });
+        let (socket, mut orders) = self.spare().await?;
+        let held = orders
+            .hold(vmm::HoldRequest {
+                taps: nets.iter().map(|(tap, _)| tap.clone()).collect(),
+            })
+            .await;
+        if let Err(status) = held {
+            self.spares.push(socket);
+            bail!("a vmm does not hold the taps of {id}: {}", status.message());
+        }
+        tracing::info!(%id, %from, "a machine is expected here: a vmm holds its taps");
+        self.expecting.insert(
+            id.clone(),
+            Expected {
+                from,
+                nets,
+                vmm: Some(socket),
+            },
+        );
         Ok(())
     }
 
@@ -425,10 +443,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         Ok(())
     }
 
-    fn forget_coming(&mut self, id: &MachineId, from: &NodeName) {
+    async fn forget_coming(&mut self, id: &MachineId, from: &NodeName) {
         let Some(expected) = self.expecting.remove(id) else {
             return;
         };
+        if let Some(socket) = &expected.vmm
+            && let Err(error) = self.parts.processes.end(socket).await
+        {
+            tracing::warn!(socket = %socket.display(), "the vmm held for a machine that is not coming does not end: {error:#}");
+        }
         let back = self.parts.cluster.worker_at(from);
         for (tap, address) in &expected.nets {
             match &self.parts.network {
@@ -1165,7 +1188,17 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         wanted: &Machine,
         state: Option<&Saved>,
     ) -> anyhow::Result<Running> {
-        let (socket, mut orders) = self.spare().await?;
+        let held_for_it = self
+            .expecting
+            .get_mut(id)
+            .and_then(|expected| expected.vmm.take());
+        let (socket, mut orders) = match held_for_it {
+            Some(socket) => {
+                let orders = crate::vmm::connect(&socket).await?;
+                (socket, orders)
+            }
+            None => self.spare().await?,
+        };
         let services = self.guests.of(wanted.begin.as_deref());
         let taps = self
             .held
