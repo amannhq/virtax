@@ -247,11 +247,23 @@ impl Engine {
         let pieces = runs.total.div_ceil(PIECE);
         let mut crcs = vec![0u32; pieces as usize];
         let resumed = done / PIECE;
-        let mut buffer = vec![0; PIECE as usize];
-        for piece in 0..resumed {
-            let len = runs.piece_len(piece) as usize;
-            layout.read(&places, data_at + piece * PIECE, &mut buffer[..len])?;
-            crcs[piece as usize] = data_crc(&buffer[..len]);
+        let pieces_held = &self.shared.pieces;
+        let stopped = || self.shared.is_stopped();
+        if resumed > 0 {
+            let mut buffer = pieces_held
+                .take(PIECE as usize, &stopped)
+                .ok_or(EngineError::Stopped)?;
+            let mut summed = Ok(());
+            for piece in 0..resumed {
+                let len = runs.piece_len(piece) as usize;
+                summed = layout.read(&places, data_at + piece * PIECE, &mut buffer[..len]);
+                if summed.is_err() {
+                    break;
+                }
+                crcs[piece as usize] = data_crc(&buffer[..len]);
+            }
+            pieces_held.give(buffer);
+            summed?;
         }
         let (sender, receiver) = mpsc::channel();
         let mut in_flight = 0usize;
@@ -259,32 +271,51 @@ impl Engine {
         let mut mark = self.shared.pools.mark();
         for piece in resumed..pieces {
             let len = runs.piece_len(piece);
-            let mut data = vec![0; len as usize];
-            for (from, offset, part) in runs.parts(piece * PIECE, len) {
-                source
-                    .read(from, &mut data[offset..offset + part])
-                    .map_err(|source| EngineError::Io {
-                        what: format!("reading {part} bytes at {from} of layer of memory {layer}"),
-                        source,
-                    })?;
+            let mut data = pieces_held
+                .take(len as usize, &stopped)
+                .ok_or(EngineError::Stopped)?;
+            let read =
+                runs.parts(piece * PIECE, len)
+                    .into_iter()
+                    .try_for_each(|(from, offset, part)| {
+                        source
+                            .read(from, &mut data[offset..offset + part])
+                            .map_err(|source| EngineError::Io {
+                                what: format!(
+                                    "reading {part} bytes at {from} of layer of memory {layer}"
+                                ),
+                                source,
+                            })
+                    });
+            if let Err(error) = read {
+                pieces_held.give(data);
+                return Err(error);
             }
             crcs[piece as usize] = data_crc(&data);
+            let data = bytes::Bytes::from(data);
             let mut offset = 0usize;
+            let mut issued = Ok(());
             for (ordinal, within, span) in layout.spans(data_at + piece * PIECE, len) {
-                let place = places.get(&ordinal).ok_or_else(|| {
-                    EngineError::Invalid(format!("no segment {ordinal} for {any}"))
-                })?;
-                let sender = sender.clone();
-                place.pool.write_then(
+                let Some(place) = places.get(&ordinal) else {
+                    issued = Err(EngineError::Invalid(format!(
+                        "no segment {ordinal} for {any}"
+                    )));
+                    break;
+                };
+                let (sender, shared) = (sender.clone(), Arc::clone(&self.shared));
+                place.pool.write_bytes_then(
                     place.at + within,
-                    Arc::from(&data[offset..offset + span as usize]),
+                    data.slice(offset..offset + span as usize),
                     Box::new(move |written| {
                         let _ = sender.send(written);
+                        shared.pieces.nudge();
                     }),
                 );
                 offset += span as usize;
                 in_flight += 1;
             }
+            pieces_held.lend(data);
+            issued?;
             while in_flight >= IN_FLIGHT {
                 receiver.recv().map_err(|_| EngineError::Stopped)??;
                 in_flight -= 1;
@@ -379,9 +410,11 @@ impl Engine {
         let runs = &runs;
         let places = &places;
         let any = &any;
+        let shared = &self.shared;
+        let stopped = || shared.is_stopped();
         let (arrived, pending) = mpsc::channel::<(u64, Result<Vec<u8>, EngineError>)>();
         let pending = Mutex::new(pending);
-        let (done, finished) = mpsc::channel::<Result<Vec<u8>, EngineError>>();
+        let (done, finished) = mpsc::channel::<Result<(), EngineError>>();
         let failure = thread::scope(|scope| {
             for _ in 0..BRING_WRITERS {
                 let done = done.clone();
@@ -396,22 +429,27 @@ impl Engine {
                             return;
                         };
                         let written = outcome.and_then(|data| {
-                            if data_crc(&data) != crcs[piece as usize] {
-                                return Err(EngineError::Corrupt(
+                            let handed = if data_crc(&data) == crcs[piece as usize] {
+                                runs.parts(piece * PIECE, data.len() as u64)
+                                    .into_iter()
+                                    .try_for_each(|(from, offset, part)| {
+                                        sink.write(from, &data[offset..offset + part]).map_err(
+                                            |source| EngineError::Io {
+                                                what: format!(
+                                                    "handing in {part} bytes at {from} of {any}"
+                                                ),
+                                                source,
+                                            },
+                                        )
+                                    })
+                            } else {
+                                Err(EngineError::Corrupt(
                                     any.clone(),
                                     format!("its piece {piece} does not match its checksum"),
-                                ));
-                            }
-                            for (from, offset, part) in runs.parts(piece * PIECE, data.len() as u64)
-                            {
-                                sink.write(from, &data[offset..offset + part]).map_err(
-                                    |source| EngineError::Io {
-                                        what: format!("handing in {part} bytes at {from} of {any}"),
-                                        source,
-                                    },
-                                )?;
-                            }
-                            Ok(data)
+                                ))
+                            };
+                            shared.pieces.give(data);
+                            handed
                         });
                         if done.send(written).is_err() {
                             return;
@@ -431,19 +469,30 @@ impl Engine {
                     if let [(ordinal, within, span)] = spans[..]
                         && let Some(place) = places.get(&ordinal)
                     {
-                        let arrived = arrived.clone();
-                        place.pool.read_then(
+                        let Some(into) = shared.pieces.take(span as usize, &stopped) else {
+                            failure = Some(EngineError::Stopped);
+                            break;
+                        };
+                        let (arrived, shared) = (arrived.clone(), Arc::clone(shared));
+                        place.pool.read_into_then(
                             place.at + within,
-                            span as usize,
+                            into,
                             Box::new(move |read| {
+                                if read.is_err() {
+                                    shared.pieces.lost();
+                                }
                                 let _ = arrived.send((piece, read.map_err(EngineError::from)));
                             }),
                         );
                         issued += 1;
                         continue;
                     }
+                    let Some(whole) = shared.pieces.take(len as usize, &stopped) else {
+                        failure = Some(EngineError::Stopped);
+                        break;
+                    };
                     let gathering = Arc::new(Mutex::new(Gathering {
-                        data: vec![0u8; len as usize],
+                        data: whole,
                         missing: spans.len(),
                         failed: false,
                     }));
@@ -453,36 +502,53 @@ impl Engine {
                         let arrived = arrived.clone();
                         let gathering = Arc::clone(&gathering);
                         let at = offset;
-                        let Some(place) = place else {
+                        let fail = |gathering: &Mutex<Gathering>, error: EngineError| {
                             let mut held = gathering.lock().unwrap_or_else(PoisonError::into_inner);
-                            if !held.failed {
-                                held.failed = true;
-                                drop(held);
-                                let _ =
-                                    arrived.send((piece, Err(EngineError::NotWhole(any.clone()))));
+                            if held.failed {
+                                return;
                             }
+                            held.failed = true;
+                            shared.pieces.give(std::mem::take(&mut held.data));
+                            drop(held);
+                            let _ = arrived.send((piece, Err(error)));
+                        };
+                        let Some(place) = place else {
+                            fail(&gathering, EngineError::NotWhole(any.clone()));
                             continue;
                         };
-                        place.pool.read_then(
+                        let Some(into) = shared.pieces.take(span as usize, &stopped) else {
+                            fail(&gathering, EngineError::Stopped);
+                            continue;
+                        };
+                        let shared = Arc::clone(shared);
+                        place.pool.read_into_then(
                             place.at + within,
-                            span as usize,
+                            into,
                             Box::new(move |read| {
                                 let mut held =
                                     gathering.lock().unwrap_or_else(PoisonError::into_inner);
-                                if held.failed {
-                                    return;
-                                }
                                 let outcome = match read {
+                                    Ok(data) if held.failed => {
+                                        shared.pieces.give(data);
+                                        return;
+                                    }
                                     Ok(data) => {
                                         held.data[at..at + data.len()].copy_from_slice(&data);
+                                        shared.pieces.give(data);
                                         held.missing -= 1;
                                         if held.missing > 0 {
                                             return;
                                         }
                                         Ok(std::mem::take(&mut held.data))
                                     }
+                                    Err(_) if held.failed => {
+                                        shared.pieces.lost();
+                                        return;
+                                    }
                                     Err(failure) => {
+                                        shared.pieces.lost();
                                         held.failed = true;
+                                        shared.pieces.give(std::mem::take(&mut held.data));
                                         Err(failure.into())
                                     }
                                 };
@@ -498,12 +564,7 @@ impl Engine {
                     break;
                 }
                 match finished.recv() {
-                    Ok(Ok(data)) => {
-                        // The pool client allocated this buffer on this thread; glibc frees it
-                        // fastest here, and freeing on the writers held a bring to 2 GB/s.
-                        drop(data);
-                        landed += 1;
-                    }
+                    Ok(Ok(())) => landed += 1,
                     Ok(Err(error)) => {
                         landed += 1;
                         failure.get_or_insert(error);

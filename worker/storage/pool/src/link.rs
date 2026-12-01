@@ -3,6 +3,8 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,7 +40,7 @@ struct Transfer {
     ttag: u16,
     offset: u32,
     len: u32,
-    data: Arc<[u8]>,
+    data: Bytes,
     start: usize,
 }
 

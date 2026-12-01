@@ -468,6 +468,7 @@ mod made {
                 size: made.size,
                 segments,
             }),
+            pieces: engine::PIECES,
         })
         .expect("an engine");
         let disk = engine.warm(&"root".into()).expect("the volume is warm");

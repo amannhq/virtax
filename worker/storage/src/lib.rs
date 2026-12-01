@@ -75,6 +75,7 @@ pub async fn serve(
         chunk: config.chunk,
         segment: engine::SEGMENT,
         cluster: link.clone(),
+        pieces: engine::PIECES,
     })?;
     let blocks = Arc::new(blocks::Blocks::new(
         engine.clone(),

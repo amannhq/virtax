@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use bytes::Bytes;
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the pool failed: {0}")]
 pub struct PoolFailure(pub String);
@@ -22,17 +24,27 @@ pub trait PoolIo: Send + Sync {
     fn flush(&self) -> Result<(), PoolFailure>;
     fn read_then(&self, at: u64, len: usize, done: ReadDone);
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone);
+
+    /// Reads `into.len()` bytes at `at` into `into` and hands it back filled.
+    fn read_into_then(&self, at: u64, into: Vec<u8>, done: ReadDone) {
+        self.read_then(at, into.len(), done);
+    }
+
+    /// Writes `data` at `at`, holding a share of it only until the write is done.
+    fn write_bytes_then(&self, at: u64, data: Bytes, done: WriteDone) {
+        self.write_then(at, Arc::from(&data[..]), done);
+    }
 }
 
 enum Command {
     Read {
         at: u64,
-        len: usize,
+        into: Vec<u8>,
         done: ReadDone,
     },
     Write {
         at: u64,
-        data: Arc<[u8]>,
+        data: Bytes,
         done: WriteDone,
     },
 }
@@ -149,11 +161,14 @@ impl FilePool {
                     let Ok(command) = command else { return };
                     let Some(shared) = weak.upgrade() else { return };
                     match command {
-                        Command::Read { at, len, done } => {
-                            let mut data = vec![0; len];
-                            done(shared.read(at, &mut data).map(|()| data));
+                        Command::Read { at, mut into, done } => {
+                            done(shared.read(at, &mut into).map(|()| into))
                         }
-                        Command::Write { at, data, done } => done(shared.write(at, &data)),
+                        Command::Write { at, data, done } => {
+                            let written = shared.write(at, &data);
+                            drop(data);
+                            done(written);
+                        }
                     }
                 }
             });
@@ -232,10 +247,26 @@ impl PoolIo for FilePool {
     }
 
     fn read_then(&self, at: u64, len: usize, done: ReadDone) {
-        self.send(Command::Read { at, len, done });
+        self.send(Command::Read {
+            at,
+            into: vec![0; len],
+            done,
+        });
     }
 
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        self.send(Command::Write {
+            at,
+            data: Bytes::from_owner(data),
+            done,
+        });
+    }
+
+    fn read_into_then(&self, at: u64, into: Vec<u8>, done: ReadDone) {
+        self.send(Command::Read { at, into, done });
+    }
+
+    fn write_bytes_then(&self, at: u64, data: Bytes, done: WriteDone) {
         self.send(Command::Write { at, data, done });
     }
 }
@@ -275,6 +306,18 @@ impl PoolIo for virtax_pool::PoolVolume {
 
     fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
         virtax_pool::PoolVolume::write_then(self, at, data, move |written| {
+            done(written.map_err(failure))
+        });
+    }
+
+    fn read_into_then(&self, at: u64, into: Vec<u8>, done: ReadDone) {
+        virtax_pool::PoolVolume::read_into_then(self, at, into, move |read| {
+            done(read.map_err(failure))
+        });
+    }
+
+    fn write_bytes_then(&self, at: u64, data: Bytes, done: WriteDone) {
+        virtax_pool::PoolVolume::write_bytes_then(self, at, data, move |written| {
             done(written.map_err(failure))
         });
     }
