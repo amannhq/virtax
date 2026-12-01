@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -92,6 +93,13 @@ struct Running {
     orders: Orders,
     phase: Phase,
     telling: Option<Telling>,
+    begun: Arc<AtomicBool>,
+}
+
+impl Running {
+    fn reached(&self, wanted: &Machine) -> bool {
+        wanted.begin.is_none() || self.begun.load(Ordering::Acquire)
+    }
 }
 
 struct Telling {
@@ -258,6 +266,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                             orders,
                             phase,
                             telling: None,
+                            begun: Arc::new(AtomicBool::new(true)),
                         },
                     );
                 }
@@ -368,10 +377,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             (None, Phase::Running | Phase::Paused) => {
                 self.start(state, id, wanted).await?;
                 self.tell(id, wanted);
-                if wanted.wanted == Phase::Paused {
-                    self.order(id, Steer::Pause).await?;
+                match wanted.wanted {
+                    Phase::Paused => {
+                        self.order(id, Steer::Pause).await?;
+                        self.report(id, Phase::Paused);
+                    }
+                    _ if wanted.begin.is_none() => self.report(id, wanted.wanted),
+                    _ => {}
                 }
-                self.report(id, wanted.wanted);
             }
             (None, Phase::Stopped) => {
                 if self
@@ -411,18 +424,27 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             (Some(Phase::Paused), Phase::Running) => {
                 self.order(id, Steer::Resume).await?;
-                self.report(id, Phase::Running);
+                self.tell(id, wanted);
+                if self.reached(id, wanted) {
+                    self.report(id, Phase::Running);
+                }
             }
             (Some(phase @ (Phase::Running | Phase::Paused)), _) => {
                 if phase == Phase::Running {
                     self.tell(id, wanted);
                 }
-                if wanted.phase != phase {
+                if wanted.phase != phase && (phase == Phase::Paused || self.reached(id, wanted)) {
                     self.report(id, phase);
                 }
             }
         }
         Ok(())
+    }
+
+    fn reached(&self, id: &MachineId, wanted: &Machine) -> bool {
+        self.running
+            .get(id)
+            .is_some_and(|running| running.reached(wanted))
     }
 
     fn tell(&mut self, id: &MachineId, wanted: &Machine) {
@@ -443,11 +465,26 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         {
             return;
         }
-        let task = tokio::spawn(crate::inside::tell(
-            id.0.clone(),
-            running.socket.clone(),
-            told.clone(),
-        ))
+        let telling = crate::inside::tell(id.0.clone(), running.socket.clone(), told.clone());
+        let begun = Arc::clone(&running.begun);
+        let report =
+            (wanted.wanted == Phase::Running && wanted.phase != Phase::Running).then(|| {
+                (
+                    Arc::clone(&self.parts.cluster),
+                    Change::Transition {
+                        machine: id.clone(),
+                        to: Phase::Running,
+                        on: self.parts.cluster.node().clone(),
+                    },
+                )
+            });
+        let task = tokio::spawn(async move {
+            telling.await;
+            begun.store(true, Ordering::Release);
+            if let Some((cluster, running)) = report {
+                cluster.register(running);
+            }
+        })
         .abort_handle();
         running.telling = Some(Telling { told, task });
     }
@@ -814,6 +851,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 orders,
                 phase,
                 telling: None,
+                begun: Arc::new(AtomicBool::new(false)),
             }),
             Err(error) => {
                 self.parts.processes.end(&socket).await?;
