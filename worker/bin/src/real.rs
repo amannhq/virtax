@@ -158,6 +158,10 @@ impl Cluster for Real {
         let maker = agreed
             .members
             .iter()
+            .filter(|member| {
+                member.health() == cluster::Health::Alive
+                    && member.membership() == cluster::Membership::Serving
+            })
             .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
                 cluster::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
                 cluster::learner::Kind::Ingress(_) => None,
