@@ -38,7 +38,7 @@ ip link set virtax-net-pub up
 ingressjson() {
     cat <<JSON
 {
-  "gateway": "10.240.0.1", "this": "$ingress_address", "underlay": "$ingress_address", "mtu": 1450,
+  "addresses": "10.240.0.0/16", "gateway": "10.240.0.1", "this": "$ingress_address", "underlay": "$ingress_address", "mtu": 1450,
   "edge": "virtax-net-out",
   "nets": [{"address": "10.240.1.4", "network": "blue", "on": "$worker_address", "at": 1}],
   "hosts": [{"address": "$worker_address", "underlay": "$worker_address", "kind": "worker"}],
@@ -49,7 +49,7 @@ JSON
 workerjson() {
     cat <<JSON
 {
-  "gateway": "10.240.0.1", "this": "$worker_address", "underlay": "$worker_address", "mtu": 1450, "name_servers": ["1.1.1.1"],
+  "addresses": "10.240.0.0/16", "gateway": "10.240.0.1", "this": "$worker_address", "underlay": "$worker_address", "mtu": 1450, "name_servers": ["1.1.1.1"],
   "nets": [{"address": "10.240.1.4", "network": "blue", "here": "virtax-net-d", "at": 1}],
   "hosts": [{"address": "$ingress_address", "underlay": "$ingress_address", "kind": "ingress"}],
   "replies": [{"address": "10.240.1.4", "protocol": "tcp", "port": 80, "ingress": "$ingress_address"}]

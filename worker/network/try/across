@@ -20,7 +20,7 @@ say() { printf '\n== %s\n' "$*"; }
 hostjson() {
     cat <<JSON
 {
-  "gateway": "10.240.0.1", "this": "$1", "underlay": "$1", "mtu": 1450, "name_servers": ["1.1.1.1"],
+  "addresses": "10.240.0.0/16", "gateway": "10.240.0.1", "this": "$1", "underlay": "$1", "mtu": 1450, "name_servers": ["1.1.1.1"],
   "nets": [
     {"address": "10.240.1.1", "network": "blue", $2, "at": 1},
     {"address": "10.240.1.4", "network": "blue", $3, "at": 1}

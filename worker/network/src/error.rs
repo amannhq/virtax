@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use virtax_network_maps::{MOST_BLOCKS, MOST_NAME_SERVERS, MOST_RULES};
 
-use crate::{TapName, Transport};
+use crate::{Block, TapName, Transport};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -12,6 +12,10 @@ pub enum Error {
     DeviceName(String),
     #[error("a block's prefix length is at most 32, not {0}")]
     Prefix(u8),
+    #[error("{0:?} is not an IPv4 block, an address and a prefix length such as 10.64.0.0/10")]
+    Block(String),
+    #[error("the gateway {gateway} is not a host address of the machines' range {addresses}")]
+    Gateway { gateway: Ipv4Addr, addresses: Block },
     #[error(
         "a span of ports goes from a port to the same or a later one, from 1, not {from} to {to}"
     )]

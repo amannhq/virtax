@@ -15,6 +15,7 @@ const TC_ACT_REDIRECT: u32 = 7;
 const LOOPBACK: u32 = 1;
 
 const GATEWAY: Address = [10, 10, 0, 1];
+const MASK: Address = [255, 192, 0, 0];
 const ADDRESS: Address = [10, 10, 3, 7];
 const NAME_SERVERS: [Address; 2] = [[10, 10, 0, 53], [9, 9, 9, 9]];
 const MTU: u16 = 1450;
@@ -127,11 +128,12 @@ fn request(requested: Address) -> Question {
     }
 }
 
-fn config(gateway: Address) -> Config {
+fn config(mask: Address) -> Config {
     let mut name_servers = [[0; 4]; 4];
     name_servers[..NAME_SERVERS.len()].copy_from_slice(&NAME_SERVERS);
     Config {
-        gateway,
+        gateway: GATEWAY,
+        mask,
         this: [192, 168, 0, 2],
         tunnel: 0,
         mtu: MTU,
@@ -304,32 +306,32 @@ fn settings(kind: u8, mask: Address) -> Vec<(u8, Vec<u8>)> {
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn a_discover_is_offered_the_nets_settings_by_unicast() -> io::Result<()> {
-    let ran = run(config(GATEWAY), ADDRESS, &discover(Delivery::Unicast))?;
+    let ran = run(config(MASK), ADDRESS, &discover(Delivery::Unicast))?;
     assert_eq!(ran.action, TC_ACT_REDIRECT);
     assert_answer(&ran.packet, hardware(ADDRESS), ADDRESS, ADDRESS);
     assert_eq!(ran.packet[BOOTP + 12..BOOTP + 16], [0; 4]);
-    assert_eq!(options(&ran.packet), settings(OFFER, [255, 255, 252, 0]));
+    assert_eq!(options(&ran.packet), settings(OFFER, MASK));
     Ok(())
 }
 
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn a_discover_asking_for_broadcast_is_offered_by_broadcast() -> io::Result<()> {
-    let ran = run(config(GATEWAY), ADDRESS, &discover(Delivery::Broadcast))?;
+    let ran = run(config(MASK), ADDRESS, &discover(Delivery::Broadcast))?;
     assert_eq!(ran.action, TC_ACT_REDIRECT);
     assert_answer(&ran.packet, [0xff; 6], [255; 4], ADDRESS);
     assert_eq!(ran.packet[BOOTP + 10..BOOTP + 12], [0x80, 0]);
-    assert_eq!(options(&ran.packet), settings(OFFER, [255, 255, 252, 0]));
+    assert_eq!(options(&ran.packet), settings(OFFER, MASK));
     Ok(())
 }
 
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn a_request_for_the_nets_address_is_acknowledged() -> io::Result<()> {
-    let ran = run(config(GATEWAY), ADDRESS, &request(ADDRESS))?;
+    let ran = run(config(MASK), ADDRESS, &request(ADDRESS))?;
     assert_eq!(ran.action, TC_ACT_REDIRECT);
     assert_answer(&ran.packet, hardware(ADDRESS), ADDRESS, ADDRESS);
-    assert_eq!(options(&ran.packet), settings(ACK, [255, 255, 252, 0]));
+    assert_eq!(options(&ran.packet), settings(ACK, MASK));
     Ok(())
 }
 
@@ -341,18 +343,18 @@ fn a_renewal_from_the_nets_address_is_acknowledged() -> io::Result<()> {
         ciaddr: ADDRESS,
         ..request(ADDRESS)
     };
-    let ran = run(config(GATEWAY), ADDRESS, &question)?;
+    let ran = run(config(MASK), ADDRESS, &question)?;
     assert_eq!(ran.action, TC_ACT_REDIRECT);
     assert_answer(&ran.packet, hardware(ADDRESS), ADDRESS, ADDRESS);
     assert_eq!(ran.packet[BOOTP + 12..BOOTP + 16], ADDRESS);
-    assert_eq!(options(&ran.packet), settings(ACK, [255, 255, 252, 0]));
+    assert_eq!(options(&ran.packet), settings(ACK, MASK));
     Ok(())
 }
 
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn a_request_for_another_address_is_refused_by_broadcast() -> io::Result<()> {
-    let ran = run(config(GATEWAY), ADDRESS, &request([10, 10, 3, 8]))?;
+    let ran = run(config(MASK), ADDRESS, &request([10, 10, 3, 8]))?;
     assert_eq!(ran.action, TC_ACT_REDIRECT);
     assert_answer(&ran.packet, [0xff; 6], [255; 4], [0; 4]);
     assert_eq!(
@@ -369,30 +371,30 @@ fn any_other_question_is_dropped() -> io::Result<()> {
         kind: RELEASE,
         ..request(ADDRESS)
     };
-    let ran = run(config(GATEWAY), ADDRESS, &question)?;
+    let ran = run(config(MASK), ADDRESS, &question)?;
     assert_eq!(ran.action, TC_ACT_SHOT);
     Ok(())
 }
 
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
-fn the_mask_is_the_longest_that_holds_the_address_and_the_gateway() -> io::Result<()> {
-    for (gateway, address, mask) in [
-        ([10, 0, 0, 1], [10, 0, 0, 2], [255, 255, 255, 252]),
-        ([10, 0, 0, 1], [10, 0, 0, 3], [255, 255, 255, 248]),
-        ([10, 0, 0, 1], [10, 0, 0, 4], [255, 255, 255, 248]),
-        ([10, 0, 0, 1], [10, 0, 1, 0], [255, 255, 254, 0]),
-        ([10, 0, 0, 1], [10, 1, 2, 3], [255, 254, 0, 0]),
-        ([169, 254, 0, 1], [10, 1, 2, 3], [0, 0, 0, 0]),
-    ] {
-        let ran = run(config(gateway), address, &discover(Delivery::Unicast))?;
-        assert_eq!(ran.action, TC_ACT_REDIRECT);
-        assert_eq!(ran.packet[BOOTP + 16..BOOTP + 20], address);
-        let found = options(&ran.packet);
-        assert!(
-            found.contains(&(1, mask.to_vec())),
-            "{gateway:?} {address:?}: {found:?}"
-        );
+fn every_machine_is_given_the_mask_of_the_machines_range() -> io::Result<()> {
+    for mask in [MASK, [255, 255, 0, 0]] {
+        for address in [
+            [10, 10, 0, 6],
+            [10, 10, 0, 7],
+            [10, 10, 3, 7],
+            [10, 10, 255, 254],
+        ] {
+            let ran = run(config(mask), address, &discover(Delivery::Unicast))?;
+            assert_eq!(ran.action, TC_ACT_REDIRECT);
+            assert_eq!(ran.packet[BOOTP + 16..BOOTP + 20], address);
+            let found = options(&ran.packet);
+            assert!(
+                found.contains(&(1, mask.to_vec())),
+                "{mask:?} {address:?}: {found:?}"
+            );
+        }
     }
     Ok(())
 }

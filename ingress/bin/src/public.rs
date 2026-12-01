@@ -32,9 +32,10 @@ fn at(node: &Worker) -> Option<Ipv4Addr> {
     node.at.as_str().parse().ok().and_then(v4)
 }
 
-pub fn settings(this: &str, card: CardName) -> Result<Settings, Unopened> {
+pub fn settings(this: &str, addresses: &str, card: CardName) -> Result<Settings, Unopened> {
     let this: Ipv4Addr = this.parse().map_err(|_| Unopened::NotV4(this.to_owned()))?;
     Ok(Settings {
+        addresses: addresses.parse()?,
         gateway: GATEWAY,
         this,
         mtu: MTU,

@@ -135,6 +135,7 @@ pub const MOST_NAME_SERVERS: usize = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     pub gateway: Address,
+    pub mask: Address,
     pub this: Address,
     pub tunnel: u32,
     pub mtu: u16,

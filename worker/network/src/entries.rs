@@ -403,6 +403,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_range_reads_as_an_address_and_a_prefix_and_holds_its_hosts() {
+        let range: Block = "10.64.0.0/10".parse().expect("a block");
+        assert_eq!(range.mask(), Ipv4Addr::new(255, 192, 0, 0));
+        assert_eq!(range.to_string(), "10.64.0.0/10");
+        assert!(range.holds_host(Ipv4Addr::new(10, 64, 0, 1)));
+        assert!(range.holds_host(Ipv4Addr::new(10, 127, 255, 254)));
+        assert!(!range.holds_host(Ipv4Addr::new(10, 64, 0, 0)));
+        assert!(!range.holds_host(Ipv4Addr::new(10, 127, 255, 255)));
+        assert!(!range.holds_host(Ipv4Addr::new(10, 128, 0, 1)));
+        for small in ["10.64.0.0/31", "10.64.0.0/32"] {
+            let small: Block = small.parse().expect("a block");
+            assert!(!small.holds_host(Ipv4Addr::new(10, 64, 0, 1)));
+        }
+        for unreadable in ["10.64.0.0", "10.64.0/10", "10.64.0.0/x", "10.64.0.0/33"] {
+            assert!(unreadable.parse::<Block>().is_err(), "{unreadable}");
+        }
+    }
+
     const HERE: Located = Located::Here { tap: 7 };
     const THERE: Located = Located::There {
         worker: Ipv4Addr::new(10, 50, 0, 2),
