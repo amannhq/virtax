@@ -136,6 +136,10 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
         pool_free: 48 * 1024 ** 3,
         memory_put_away: 2 * 1024 ** 3,
         put_away_room: 30 * 1024 ** 3,
+        disk: 1024 ** 4,
+        disk_used: 200 * 1024 ** 3,
+        disk_unpushed: 12 * 1024 ** 3,
+        disk_cached: 150 * 1024 ** 3,
         overcommit: { times: 1.5 },
       },
       { node: { worker: { name: "worker-2", at: "10.0.0.12" } }, membership: "MEMBERSHIP_SERVING", placement: "PLACEMENT_INCLUDED", health: "HEALTH_ALIVE" },
@@ -377,6 +381,21 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
   const handlers: Handlers = {
     "Cluster.Nodes": () => ({ controls: state.controls, members: state.members, leader: "control-1" }),
     "Cluster.Version": () => ({ build: "fake", differing: [] }),
+    "Cluster.Pool": () => ({
+      volumes: [
+        {
+          volume: "pool-0",
+          size: 4 * 1024 ** 4,
+          used: 100 * 1024 ** 3,
+          handed: 128 * 1024 ** 3,
+          by: [
+            { node: "worker-1", handed: 64 * 1024 ** 3, used: 60 * 1024 ** 3 },
+            { node: "worker-2", handed: 64 * 1024 ** 3, used: 40 * 1024 ** 3 },
+          ],
+        },
+      ],
+      reserve: 256 * 1024 ** 3,
+    }),
     "Cluster.Node": ({ request }) => {
       const control = state.controls.find((c: W) => c["name"] === request["node"]);
       if (control) return { control };
