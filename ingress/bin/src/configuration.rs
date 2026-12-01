@@ -82,6 +82,7 @@ impl Configuration {
                         virtax_cluster::configuration::RangeUse::Hosts => RangeUse::Hosts,
                     },
                     blocks: blocks(range.blocks.iter().map(|block| block.as_str()))?,
+                    only: Vec::new(),
                 })
             })
             .collect::<Result<_, Unusable>>()?;

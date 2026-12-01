@@ -115,6 +115,13 @@ pub fn routes(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Routes {
         .map(|(address, _)| address)
         .collect();
     let own = own(view, node, dns);
+    let given_out = |address: IpAddr, port: u16| {
+        view.ranges
+            .iter()
+            .filter(|range| matches!(range.range_use, RangeUse::Ports))
+            .filter(|range| range.blocks.iter().any(|block| block.contains(address)))
+            .any(|range| range.only.is_empty() || range.only.iter().any(|span| span.contains(port)))
+    };
     let public = view
         .ports
         .iter()
@@ -124,7 +131,11 @@ pub fn routes(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Routes {
             if taken {
                 tracing::warn!(address = %port.address, port = port.port, protocol = ?port.protocol, "a public port would take what this node serves there; it is not carried");
             }
-            !taken
+            let outside = !given_out(port.address, port.port);
+            if outside {
+                tracing::warn!(address = %port.address, port = port.port, protocol = ?port.protocol, "a public port is outside the ports its range gives out; it is not carried");
+            }
+            !taken && !outside
         })
         .filter_map(|port| {
             let to = port.to.as_ref()?;
@@ -286,6 +297,7 @@ mod tests {
         name = "public"
         use = "ports"
         blocks = ["203.0.113.7/32"]
+        only = [{ from = 20000, to = 20099 }, { from = 61000, to = 65535 }]
         held = [{ address = "203.0.113.7", by = "ingress-0" }]
 
         [[workers]]
@@ -342,6 +354,24 @@ mod tests {
         to = { machine = "mch_1", net = "eth0", port = 8080 }
 
         [[ports]]
+        address = "203.0.113.7"
+        port = 61001
+        protocol = "udp"
+        to = { machine = "mch_1", net = "eth0", port = 8080 }
+
+        [[ports]]
+        address = "203.0.113.7"
+        port = 22
+        protocol = "tcp"
+        to = { machine = "mch_1", net = "eth0", port = 22 }
+
+        [[ports]]
+        address = "203.0.113.7"
+        port = 40000
+        protocol = "tcp"
+        to = { machine = "mch_1", net = "eth0", port = 8080 }
+
+        [[ports]]
         address = "10.20.63.101"
         port = 20002
         protocol = "tcp"
@@ -349,7 +379,8 @@ mod tests {
     "#;
 
     #[test]
-    fn a_shared_address_carries_no_public_port_that_would_take_what_the_node_serves_there() {
+    fn a_shared_address_carries_no_public_port_that_would_take_what_the_node_serves_there_or_outside_its_spans()
+     {
         let view: View = toml::from_str(SHARED).unwrap();
         let routes = routes(
             &view,
@@ -361,6 +392,6 @@ mod tests {
             .iter()
             .map(|route| (route.port, route.protocol))
             .collect();
-        assert_eq!(carried, [(20001, Transport::Tcp)]);
+        assert_eq!(carried, [(20001, Transport::Tcp), (61001, Transport::Udp)]);
     }
 }

@@ -178,6 +178,22 @@ pub struct RangeConfig {
     #[serde(rename = "use")]
     pub range_use: RangeUse,
     pub blocks: Vec<AddressBlock>,
+    #[serde(default)]
+    pub only: Vec<Span>,
+}
+
+/// Every port from `from` to `to`, both included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Span {
+    pub from: u16,
+    pub to: u16,
+}
+
+impl Span {
+    pub fn contains(self, port: u16) -> bool {
+        (self.from..=self.to).contains(&port)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -194,6 +210,8 @@ pub struct Range {
     #[serde(rename = "use")]
     pub range_use: RangeUse,
     pub blocks: Vec<AddressBlock>,
+    #[serde(default)]
+    pub only: Vec<Span>,
     #[serde(default)]
     pub held: Vec<Held>,
 }

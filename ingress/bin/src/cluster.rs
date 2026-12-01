@@ -35,6 +35,7 @@ pub fn configured(view: View, ranges: &[RangeConfig]) -> View {
             name: configured.name.clone(),
             range_use: configured.range_use,
             blocks: configured.blocks.clone(),
+            only: configured.only.clone(),
             held: view
                 .ranges
                 .iter()
@@ -205,6 +206,7 @@ fn range(range: &proto::Range) -> Option<Range> {
                 proto::RangeUse::Hosts => RangeUse::Hosts,
             },
             blocks: blocks(&range.blocks).map_err(|error| error.to_string())?,
+            only: Vec::new(),
             held: range
                 .held
                 .iter()
@@ -606,6 +608,7 @@ mod tests {
             name: RangeName::from("web"),
             range_use: RangeUse::Hosts,
             blocks: vec!["198.51.100.0/28".parse().unwrap()],
+            only: Vec::new(),
         }];
         let view = configured(view(&state, Some(&kek())), &ranges);
         let node = NodeName::from("ingress-0".to_owned());
