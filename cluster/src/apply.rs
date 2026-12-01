@@ -372,6 +372,20 @@ pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
             public::settle_hosts(state);
             settle_copies(state);
             settle_unplaced(state);
+            let machines: HashSet<&str> = state
+                .machines
+                .iter()
+                .map(|machine| machine.id.as_str())
+                .collect();
+            let gone: Vec<String> = state
+                .called_off
+                .keys()
+                .filter(|machine| !machines.contains(machine.as_str()))
+                .cloned()
+                .collect();
+            for machine in gone {
+                state.called_off.remove(&machine);
+            }
             for disk in state.disks.iter_mut().filter(|disk| disk.ready) {
                 disk.waiting = None;
             }
@@ -2062,7 +2076,37 @@ fn moved(state: &mut proto::State, moved: proto::reported::Moved) -> Applied {
 
 fn stayed(state: &mut proto::State, stayed: proto::reported::Stayed) -> Applied {
     let at = machine_at(state, &stayed.machine)?;
-    state.machines[at].moving = None;
+    let doing = stayed.doing();
+    let machine = &mut state.machines[at];
+    let told = match doing {
+        proto::Doing::Move => {
+            machine.moving = None;
+            true
+        }
+        proto::Doing::Hibernation => matches!(machine.phase(), Phase::Running | Phase::Paused),
+    };
+    if !told {
+        return Ok(Answer::of(&*machine));
+    }
+    let hibernating = doing == proto::Doing::Hibernation && machine.wanted() == Phase::Hibernated;
+    if hibernating {
+        let phase = machine.phase();
+        machine.set_wanted(phase);
+        drop_hibernation(state, at);
+    }
+    let times = state
+        .called_off
+        .get(&stayed.machine)
+        .map_or(0, |called_off| called_off.times)
+        .saturating_add(1);
+    state.called_off.insert(
+        stayed.machine,
+        proto::CalledOff {
+            doing: doing.into(),
+            why: stayed.why,
+            times,
+        },
+    );
     Ok(Answer::of(&state.machines[at]))
 }
 
@@ -2868,6 +2912,32 @@ mod hibernated_stop_tests;
 #[cfg(test)]
 mod hibernation_called_off_tests;
 
+/// Drops what a called-off hibernation of the machine at `at` took: every
+/// point of it, kept or not, that no point or carried move names.
+fn drop_hibernation(state: &mut proto::State, at: usize) {
+    let machine = state.machines[at].id.clone();
+    let named: HashSet<String> = state
+        .points
+        .iter()
+        .map(|point| point.id.clone())
+        .chain(state.carried.values().cloned())
+        .collect();
+    let dropped: HashSet<String> = state
+        .taken
+        .iter()
+        .filter(|known| known.machine == machine && !named.contains(&known.point))
+        .map(|known| known.point.clone())
+        .collect();
+    state.taken.retain(|known| !dropped.contains(&known.point));
+    if state.machines[at]
+        .from
+        .as_ref()
+        .is_some_and(|from| dropped.contains(from))
+    {
+        state.machines[at].from = None;
+    }
+}
+
 fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Applied {
     let at = machine_at(state, &transition.machine)?;
     let to = transition.to();
@@ -2932,26 +3002,7 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
             .retain(|known| known.machine != transition.machine || carried.contains(&known.point));
     }
     if called_off {
-        let named: HashSet<String> = state
-            .points
-            .iter()
-            .map(|point| point.id.clone())
-            .chain(state.carried.values().cloned())
-            .collect();
-        let dropped: HashSet<String> = state
-            .taken
-            .iter()
-            .filter(|known| known.machine == transition.machine && !named.contains(&known.point))
-            .map(|known| known.point.clone())
-            .collect();
-        state.taken.retain(|known| !dropped.contains(&known.point));
-        if state.machines[at]
-            .from
-            .as_ref()
-            .is_some_and(|from| dropped.contains(from))
-        {
-            state.machines[at].from = None;
-        }
+        drop_hibernation(state, at);
     }
     if arrived && let Some(point) = carried {
         state

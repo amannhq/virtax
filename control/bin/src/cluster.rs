@@ -284,6 +284,7 @@ fn about(event: &Event, machine: Option<&str>, node: Option<&str>) -> bool {
         Some(What::MachineRemoved(e)) => (Some(&e.machine), vec![]),
         Some(What::MachinePhase(e)) => (Some(&e.machine), vec![]),
         Some(What::MachineMoved(e)) => (Some(&e.machine), vec![&e.from, &e.to]),
+        Some(What::MachineCalledOff(e)) => (Some(&e.machine), vec![]),
         Some(What::PointCaptured(e)) => (Some(&e.of), vec![]),
         Some(What::PointReady(e)) => (Some(&e.of), vec![]),
         Some(What::PointRemoved(e)) => (Some(&e.of), vec![]),
@@ -338,10 +339,10 @@ mod differences_tests;
 pub fn differences(before: &State, after: &State) -> Vec<event::What> {
     use event::What;
     use virtax_control_api::cluster::{
-        Changed, DiskCreated, DiskReady, DiskRemoved, MachineCreated, MachineMoved, MachinePhase,
-        MachineRemoved, NetworkCreated, NetworkRemoved, NodeHealth, NodeJoined, NodeLeft,
-        NodeMembership, NodePlacement, PointCaptured, PointReady, PointRemoved, changed,
-        node_health, node_membership, node_placement,
+        Changed, DiskCreated, DiskReady, DiskRemoved, MachineCalledOff, MachineCreated,
+        MachineMoved, MachinePhase, MachineRemoved, NetworkCreated, NetworkRemoved, NodeHealth,
+        NodeJoined, NodeLeft, NodeMembership, NodePlacement, PointCaptured, PointReady,
+        PointRemoved, changed, machine_called_off, node_health, node_membership, node_placement,
     };
     let mut events = Vec::new();
 
@@ -385,6 +386,23 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
         events.push(What::MachineRemoved(MachineRemoved {
             machine: id.to_string(),
         }));
+    }
+    for (machine, off) in &after.called_off {
+        let told = before
+            .called_off
+            .get(machine)
+            .is_some_and(|was| was.times == off.times);
+        if !told {
+            let doing = match off.doing() {
+                virtax_cluster::proto::Doing::Move => machine_called_off::Doing::Move,
+                virtax_cluster::proto::Doing::Hibernation => machine_called_off::Doing::Hibernation,
+            };
+            events.push(What::MachineCalledOff(MachineCalledOff {
+                machine: machine.clone(),
+                doing: doing.into(),
+                why: off.why.clone(),
+            }));
+        }
     }
 
     let (old, new) = (
