@@ -6,6 +6,10 @@ work=/var/tmp/virtax-net
 
 ssh "$host" sudo bash -s <<REMOTE
 set -uo pipefail
+if [ ! -d $work ]; then
+    echo "down: these scripts have nothing on \$(hostname)"
+    exit 0
+fi
 if [ -d $work/machines ]; then
     for place in $work/machines/*/; do
         [ -d "\$place" ] && $work/machine stop "\$(basename "\$place")"
