@@ -1,7 +1,7 @@
 use acpi_tables::Aml;
 use acpi_tables::aml::{
-    self, AddressSpace, AddressSpaceCacheable, EISAName, IO, Interrupt, Memory32Fixed, Name,
-    Package, ResourceTemplate,
+    self, AddressSpace, AddressSpaceCacheable, EISAName, IO, Interrupt, Memory32Fixed, Method,
+    Name, Notify, Package, Path, ResourceTemplate, Return,
 };
 use acpi_tables::fadt::{FADTBuilder, Flags};
 use acpi_tables::gas::{AccessSize, AddressSpace as Space, GAS};
@@ -20,6 +20,8 @@ use super::legacy::{RESET, RESET_VALUE, SLEEP_CONTROL, SLEEP_STATUS, SLEEP_TYPE_
 const OEM: [u8; 6] = *b"VIRTAX";
 const TABLE: [u8; 8] = *b"VIRTAXVM";
 const REVISION: u32 = 1;
+const GENERATION: &str = "\\_SB_.VGEN";
+const GENERATION_CHANGED: u8 = 0x80;
 
 fn bytes(table: &dyn Aml) -> Vec<u8> {
     let mut sink = Vec::new();
@@ -88,10 +90,52 @@ fn dsdt(size: u64) -> Vec<u8> {
         reserved_names.iter().map(|name| name as &dyn Aml).collect(),
     );
 
+    let generation_low = (layout::GENERATION & 0xffff_ffff) as u32;
+    let generation_high = (layout::GENERATION >> 32) as u32;
+    let generation_address = Package::new(vec![&generation_low, &generation_high]);
+    let generation_return = Return::new(&generation_address);
+    let generation_hid: aml::AmlStr = "VMGENCTR";
+    let generation_cid: aml::AmlStr = "VM_Gen_Counter";
+    let generation_names = [
+        Name::new("_HID".into(), &generation_hid),
+        Name::new("_CID".into(), &generation_cid),
+        Name::new("_DDN".into(), &generation_cid),
+    ];
+    let generation_method = Method::new("ADDR".into(), 0, false, vec![&generation_return]);
+    let mut generation_children: Vec<&dyn Aml> = generation_names
+        .iter()
+        .map(|name| name as &dyn Aml)
+        .collect();
+    generation_children.push(&generation_method);
+    let generation = aml::Device::new(GENERATION.into(), generation_children);
+
+    let event_interrupt = Interrupt::new(true, true, false, false, layout::EVENT_IRQ);
+    let event_resources = ResourceTemplate::new(vec![&event_interrupt]);
+    let event_hid: aml::AmlStr = "ACPI0013";
+    let event_names = [
+        Name::new("_HID".into(), &event_hid),
+        Name::new("_UID".into(), &0u32),
+        Name::new("_CRS".into(), &event_resources),
+    ];
+    let generation_path: Path = GENERATION.into();
+    let changed = Notify::new(&generation_path, &GENERATION_CHANGED);
+    let event_method = Method::new("_EVT".into(), 1, false, vec![&changed]);
+    let mut event_children: Vec<&dyn Aml> =
+        event_names.iter().map(|name| name as &dyn Aml).collect();
+    event_children.push(&event_method);
+    let events = aml::Device::new("_SB_.GED_".into(), event_children);
+
     let sleep = Package::new(vec![&SLEEP_TYPE_OFF, &0u8, &0u8, &0u8]);
     let off = Name::new("_S5_".into(), &sleep);
     let mut body = Vec::new();
-    for item in [&off as &dyn Aml, &pci, &serial, &reserved] {
+    for item in [
+        &off as &dyn Aml,
+        &pci,
+        &serial,
+        &reserved,
+        &generation,
+        &events,
+    ] {
         item.to_aml_bytes(&mut body);
     }
     let mut table = Sdt::new(*b"DSDT", 36, 6, OEM, TABLE, REVISION);
