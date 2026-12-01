@@ -97,6 +97,10 @@ pub fn up(net: &Net) -> io::Result<()> {
     ask(&control, libc::SIOCSIFFLAGS, &mut request)
 }
 
+pub fn loopback() -> io::Result<()> {
+    up(&Net("lo".to_owned()))
+}
+
 pub fn hardware(net: &Net) -> io::Result<Hardware> {
     let control = control()?;
     let mut request = named(net)?;
