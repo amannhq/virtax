@@ -942,6 +942,18 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             point: point.clone(),
             taken: taken.clone(),
         });
+        let node = self.node();
+        for layer in taken
+            .memory
+            .iter()
+            .flat_map(|region| &region.layers)
+            .collect::<BTreeSet<_>>()
+        {
+            self.parts.cluster.register(Change::Here {
+                layer: layer.clone(),
+                on: node.clone(),
+            });
+        }
         self.parts.link.order(Order::Keep {
             point: point.clone(),
             state: taken.state.clone(),

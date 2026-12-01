@@ -813,7 +813,7 @@ impl State {
                         size: region.size,
                         segments: Vec::new(),
                         whole: false,
-                        here: BTreeSet::from([taken.on.clone()]),
+                        here: BTreeSet::new(),
                     });
             }
         }

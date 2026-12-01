@@ -237,9 +237,17 @@ impl Network {
         let (public, back) = entries::public_ports(&routes.public)?;
         let mut nets = HashMap::new();
         let mut egresses = HashMap::new();
+        let mut untapped = None;
         for net in &routes.nets {
             let address = net.address.octets();
-            let located = Self::locate(&net.place)?;
+            let located = match Self::locate(&net.place) {
+                Ok(located) => located,
+                Err(Error::NoTap(tap)) => {
+                    untapped.get_or_insert(tap);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             nets.insert(
                 address,
                 entries::net(entries::number(&net.network), located, net.at, false),
@@ -349,7 +357,10 @@ impl Network {
         if self.settings.outside.is_some() {
             outside::translate(routes.nets.iter().map(|net| net.address))?;
         }
-        Ok(())
+        match untapped {
+            Some(tap) => Err(Error::NoTap(tap)),
+            None => Ok(()),
+        }
     }
 
     pub fn moved(&mut self, address: Ipv4Addr, place: &Place, at: Position) -> Result<(), Error> {
