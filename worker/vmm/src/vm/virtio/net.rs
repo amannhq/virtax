@@ -178,6 +178,16 @@ impl Backend for Net {
         }
     }
 
+    fn adopt(&mut self, saved: &[u8]) -> bool {
+        match saved.get(..6).and_then(|bytes| Mac::try_from(bytes).ok()) {
+            Some(was) if was != self.mac => {
+                self.mac = was;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
         self.reset();
         let features = activation.features;

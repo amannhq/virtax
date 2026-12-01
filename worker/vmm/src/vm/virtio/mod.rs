@@ -107,6 +107,9 @@ pub trait Backend: Send {
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()>;
     fn quiesce(&mut self) -> anyhow::Result<Positions>;
     fn reset(&mut self);
+    fn adopt(&mut self, _saved: &[u8]) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,8 +138,11 @@ impl Windows {
     }
 }
 
+const SAVED_CONFIG: usize = 64;
+
 pub struct Transport {
     label: Label,
+    stale: bool,
     held: Option<Positions>,
     config: Config,
     msix_at: usize,
@@ -211,6 +217,7 @@ impl Transport {
         let size = backend.queue_size();
         Ok(Self {
             label,
+            stale: false,
             held: None,
             config,
             msix_at,
@@ -524,6 +531,12 @@ impl Transport {
                 queues,
             }),
             msix: Some(self.msix.save()),
+            slot: 0,
+            device_config: {
+                let mut config = vec![0; SAVED_CONFIG];
+                self.backend.read_config(0, &mut config);
+                config
+            },
         })
     }
 
@@ -534,6 +547,7 @@ impl Transport {
             "the state has the device {} where the machine has {name}",
             device.name
         );
+        self.stale = self.backend.adopt(&device.device_config);
         let transport = device
             .transport
             .as_ref()
@@ -615,6 +629,14 @@ fn vendor(kind: u8, offset: u64, size: u64, multiplier: Option<u32>) -> Vec<u8> 
 }
 
 impl Function for Transport {
+    fn label(&self) -> &Label {
+        &self.label
+    }
+
+    fn stale(&self) -> bool {
+        self.stale
+    }
+
     fn config_read(&mut self, offset: usize, data: &mut [u8]) {
         self.config.read(offset, data);
     }

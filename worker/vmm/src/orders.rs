@@ -13,7 +13,7 @@ use virtax_machine::{CannotSave, CannotStart, Machine, NoBootBlock, Phase, Wrong
 use virtax_program::failure;
 
 use crate::assets::{Shown, Ungained, Unmade, Within};
-use crate::fitting::{Fittings, Mismatch, Saved};
+use crate::fitting::{Fittings, Largest, Mismatch, Saved, Tap, TapName};
 use crate::proto::{self, vmm_server};
 use crate::storage::Storage;
 use crate::vm::bus::lock;
@@ -589,4 +589,199 @@ impl vmm_server::Vmm for Orders {
         })
         .await
     }
+
+    async fn plug(
+        &self,
+        request: Request<proto::PlugRequest>,
+    ) -> Result<Response<proto::Busy>, Status> {
+        let plug = request
+            .into_inner()
+            .plug
+            .ok_or_else(|| Status::invalid_argument("the plug names no block and no net"))?;
+        self.blocking(move |shared| {
+            let mut holding = lock(&shared.holding);
+            let Holding::Busy(held) = &mut *holding else {
+                return Err(unoccupied());
+            };
+            let running = match (held.phase, &held.vm) {
+                (Phase::Running, Some(vm)) => Some(vm),
+                (Phase::Stopped, _) => None,
+                (phase, _) => return Err(wrong_phase(phase)),
+            };
+            match plug {
+                proto::plug_request::Plug::Block(proto::PlugBlock { block, file }) => {
+                    let block = block
+                        .ok_or_else(|| Status::invalid_argument("the plug's block is missing"))?;
+                    let block = virtax_machine::Block {
+                        name: block.name.into(),
+                        volume: block.volume.into(),
+                    };
+                    if in_use(&held.machine, block.name.as_str()) {
+                        return Err(name_in_use(block.name.as_str()));
+                    }
+                    let file = file.map(virtax_machine::HostFile::from);
+                    if let Some(vm) = running {
+                        vm.plug_block(&block, file.as_ref(), &shared.storage)
+                            .map_err(|error| {
+                                Status::unavailable(format!(
+                                    "cannot plug the block {}: {error:#}",
+                                    block.name
+                                ))
+                            })?;
+                    }
+                    if let Some(file) = file {
+                        held.fittings.files.insert(block.name.clone(), file);
+                    }
+                    held.machine.blocks.rest.push(block);
+                }
+                proto::plug_request::Plug::Net(proto::PlugNet { net, tap }) => {
+                    let net =
+                        net.ok_or_else(|| Status::invalid_argument("the plug's net is missing"))?;
+                    let net = virtax_machine::Net {
+                        name: net.name.into(),
+                        address: net.address.into(),
+                    };
+                    if in_use(&held.machine, net.name.as_str()) {
+                        return Err(name_in_use(net.name.as_str()));
+                    }
+                    let tap = Tap {
+                        tap: TapName::from(tap),
+                        largest: Largest::USUAL,
+                    };
+                    if let Some(vm) = running {
+                        vm.plug_net(&net, &tap).map_err(|error| {
+                            Status::unavailable(format!(
+                                "cannot plug the net {}: {error:#}",
+                                net.name
+                            ))
+                        })?;
+                    }
+                    held.fittings.taps.insert(net.name.clone(), tap);
+                    held.machine.nets.push(net);
+                }
+            }
+            let reply = busy(held);
+            shared.publish(&holding);
+            Ok(Response::new(reply))
+        })
+        .await
+    }
+
+    async fn unplug(
+        &self,
+        request: Request<proto::UnplugRequest>,
+    ) -> Result<Response<proto::Busy>, Status> {
+        let unplug = request
+            .into_inner()
+            .unplug
+            .ok_or_else(|| Status::invalid_argument("the unplug names no block and no net"))?;
+        self.blocking(move |shared| {
+            let mut holding = lock(&shared.holding);
+            let Holding::Busy(held) = &mut *holding else {
+                return Err(unoccupied());
+            };
+            let running = match (held.phase, &held.vm) {
+                (Phase::Running, Some(vm)) => Some(vm),
+                (Phase::Stopped, _) => None,
+                (phase, _) => return Err(wrong_phase(phase)),
+            };
+            let (kind, name) = match &unplug {
+                proto::unplug_request::Unplug::Block(name) => {
+                    if held.machine.boot.block.as_str() == name {
+                        return Err(failure(
+                            Code::FailedPrecondition,
+                            "the boot block stays",
+                            "virtax.machine.BootBlockStays",
+                            &virtax_machine::proto::BootBlockStays {
+                                block: name.clone(),
+                            },
+                        ));
+                    }
+                    if !held
+                        .machine
+                        .blocks
+                        .rest
+                        .iter()
+                        .any(|block| block.name.as_str() == name)
+                    {
+                        return Err(no_such_device(name));
+                    }
+                    (crate::proto::saved::Kind::Block, name)
+                }
+                proto::unplug_request::Unplug::Net(name) => {
+                    if !held
+                        .machine
+                        .nets
+                        .iter()
+                        .any(|net| net.name.as_str() == name)
+                    {
+                        return Err(no_such_device(name));
+                    }
+                    (crate::proto::saved::Kind::Net, name)
+                }
+            };
+            if let Some(vm) = running {
+                match vm.unplug(kind, name) {
+                    Ok(ejected) => tracing::info!(device = %name, ?ejected, "unplugged"),
+                    Err(crate::vm::Unplugging::Missing(_)) => {
+                        tracing::warn!(device = %name, "the machine had no such device to unplug")
+                    }
+                    Err(crate::vm::Unplugging::Failed(error)) => {
+                        return Err(Status::unavailable(format!(
+                            "cannot unplug {name}: {error}"
+                        )));
+                    }
+                }
+            }
+            match kind {
+                crate::proto::saved::Kind::Block => {
+                    held.machine
+                        .blocks
+                        .rest
+                        .retain(|block| block.name.as_str() != name);
+                    held.fittings
+                        .files
+                        .retain(|block, _| block.as_str() != name);
+                }
+                _ => {
+                    held.machine.nets.retain(|net| net.name.as_str() != name);
+                    held.fittings.taps.retain(|net, _| net.as_str() != name);
+                }
+            }
+            let reply = busy(held);
+            shared.publish(&holding);
+            Ok(Response::new(reply))
+        })
+        .await
+    }
+}
+
+fn in_use(machine: &Machine, name: &str) -> bool {
+    machine
+        .blocks
+        .iter()
+        .any(|block| block.name.as_str() == name)
+        || machine.nets.iter().any(|net| net.name.as_str() == name)
+}
+
+fn name_in_use(name: &str) -> Status {
+    failure(
+        Code::FailedPrecondition,
+        "the machine has a block or a net of this name already",
+        "virtax.machine.NameInUse",
+        &virtax_machine::proto::NameInUse {
+            name: name.to_owned(),
+        },
+    )
+}
+
+fn no_such_device(name: &str) -> Status {
+    failure(
+        Code::NotFound,
+        "the machine has no block or net of this name",
+        "virtax.machine.NoSuchDevice",
+        &virtax_machine::proto::NoSuchDevice {
+            name: name.to_owned(),
+        },
+    )
 }
