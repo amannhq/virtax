@@ -11,7 +11,7 @@ const face =
 const item =
   "cursor-pointer rounded-m px-m py-s text-body! text-text focus:bg-hover focus:text-text data-[off]:cursor-not-allowed data-[off]:text-faint data-[off]:focus:text-faint data-[variant=destructive]:text-danger data-[variant=destructive]:focus:bg-danger-soft data-[variant=destructive]:focus:text-danger dark:data-[variant=destructive]:focus:bg-danger-soft data-[off]:data-[variant=destructive]:text-faint";
 
-export function ActionMenu({ actions, label = "More" }: { actions: (Action | "line")[]; label?: string }) {
+export function ActionMenu({ actions, label = "More", side = "bottom" }: { actions: (Action | "line")[]; label?: string; side?: "top" | "bottom" }) {
   const [armed, setArmed] = useState(false);
   const [open, setOpen] = useState(false);
   const [working, setWorking] = useState(false);
@@ -68,6 +68,7 @@ export function ActionMenu({ actions, label = "More" }: { actions: (Action | "li
       </Hint>
       <DropdownMenuContent
         align="end"
+        side={side}
         sideOffset={4}
         onCloseAutoFocus={(event) => {
           if (!chosen.current) return;
