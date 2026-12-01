@@ -2594,3 +2594,96 @@ fn a_place_past_a_pool_volume_that_did_not_grow_asks_its_size_once_however_often
     );
     model.check(&disk);
 }
+
+fn on_disk(path: &std::path::Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => std::fs::read_dir(path)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| on_disk(&entry.path()))
+                    .sum()
+            })
+            .unwrap_or(0),
+        Ok(metadata) => metadata.blocks() * 512,
+        Err(_) => 0,
+    }
+}
+
+#[test]
+fn local_copies_of_what_is_in_the_pool_are_dropped_while_reads_go_on_and_read_back_from_the_pool() {
+    let place = Place::small();
+    let size = 16 * MIB;
+    let volume = VolumeName::from("v");
+    place.record.put("v", size, &[], Some("v-0"), None);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(size);
+    scribble(&mut model, &disk, 81, 200);
+    engine
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("freeze");
+    place.record.put("v", size, &["v-0"], Some("v-1"), None);
+    scribble(&mut model, &disk, 82, 200);
+    disk.flush().expect("a flush");
+    settle(&engine);
+    let layers = place.dir.path().join("worker-0").join("layers");
+    let before = on_disk(&layers);
+
+    let stop = AtomicBool::new(false);
+    let freed = thread::scope(|scope| {
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut rounds = 0;
+                    while !stop.load(Ordering::Acquire) || rounds == 0 {
+                        model.check(&disk);
+                        rounds += 1;
+                    }
+                })
+            })
+            .collect();
+        let freed = engine.make_room(u64::MAX);
+        stop.store(true, Ordering::Release);
+        for reader in readers {
+            reader.join().expect("every read in flight reads right");
+        }
+        freed
+    });
+    let after = on_disk(&layers);
+    assert!(freed > 0, "something was dropped");
+    assert!(
+        after + freed / 2 <= before,
+        "the local copies are gone from the disk: {before} bytes before, {after} after, {freed} said freed"
+    );
+    model.check(&disk);
+    settle(&engine);
+    model.check(&disk);
+    scribble(&mut model, &disk, 83, 50);
+    disk.flush().expect("a flush");
+    settle(&engine);
+    model.check(&disk);
+
+    place
+        .record
+        .put("v", size, &["v-0", "v-1"], None, Some("worker-1"));
+    drop(disk);
+    engine.drop_volume(&volume).expect("drop");
+    let other = place.worker("worker-1");
+    let read = other.warm(&volume).expect("warm on another worker");
+    model.check(&read);
+    drop(read);
+    other.stop();
+    drop(other);
+    let theirs = place.dir.path().join("worker-1").join("layers");
+    let cached = on_disk(&theirs);
+    assert!(cached > 0, "what another worker read is kept there");
+    let again = place.worker("worker-1");
+    let freed = again.make_room(u64::MAX);
+    assert!(
+        freed > 0 && on_disk(&theirs) < cached,
+        "layers nothing uses are dropped whole"
+    );
+    model.check(&again.warm(&volume).expect("warm again from the pool"));
+}

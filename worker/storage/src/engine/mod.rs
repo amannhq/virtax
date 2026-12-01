@@ -10,6 +10,7 @@ mod memory;
 mod pieces;
 mod place;
 mod pool;
+mod room;
 mod shared;
 mod state;
 mod store;
