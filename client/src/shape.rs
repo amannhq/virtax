@@ -364,6 +364,13 @@ fn beside(field: &FieldDescriptor) -> bool {
     )
 }
 
+fn unsaid(field: &FieldDescriptor) -> bool {
+    matches!(
+        (field.parent_message().full_name(), field.name()),
+        ("virtax.cluster.IssuerSeen.Acme", "challenge")
+    )
+}
+
 fn node_kind(message: &MessageDescriptor) -> Option<&'static str> {
     match message.full_name() {
         "virtax.cluster.Control" => Some("control"),
@@ -481,7 +488,10 @@ fn fields(message: &DynamicMessage, out: &mut Map<String, Value>) {
     if let Some(kind) = node_kind(&descriptor) {
         out.insert("kind".into(), kind.into());
     }
-    for field in descriptor.fields().filter(|field| !in_oneof(field)) {
+    for field in descriptor
+        .fields()
+        .filter(|field| !in_oneof(field) && !unsaid(field))
+    {
         if field.supports_presence() && !message.has_field(&field) {
             continue;
         }
@@ -1255,6 +1265,37 @@ mod tests {
         assert_eq!(
             answer(&got, "virtax.control.issuer.GetAnswer"),
             json!({"kind": "ca", "name": "inside", "certificate": "PEM", "days": 30, "default": true})
+        );
+    }
+
+    #[test]
+    fn an_acme_issuer_says_its_challenges_as_a_list_only() {
+        let got = api::issuer::GetAnswer {
+            issuer: Some(cluster::IssuerSeen {
+                kind: Some(cluster::issuer_seen::Kind::Acme(
+                    cluster::issuer_seen::Acme {
+                        name: "letsencrypt".into(),
+                        directory: "https://acme.example/directory".into(),
+                        challenge: cluster::Challenge::Dns01.into(),
+                        challenges: vec![
+                            cluster::Challenge::Dns01.into(),
+                            cluster::Challenge::Http01.into(),
+                        ],
+                        ..Default::default()
+                    },
+                )),
+            }),
+            default: true,
+        };
+        assert_eq!(
+            answer(&got, "virtax.control.issuer.GetAnswer"),
+            json!({
+                "kind": "acme",
+                "name": "letsencrypt",
+                "directory": "https://acme.example/directory",
+                "challenges": ["dns-01", "http-01"],
+                "default": true
+            })
         );
     }
 
