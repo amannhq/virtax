@@ -5393,8 +5393,6 @@ name = "virtax-worker"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "aya",
- "aya-obj",
  "clap",
  "nix 0.32.0",
  "prost",

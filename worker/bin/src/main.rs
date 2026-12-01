@@ -8,7 +8,6 @@ mod measure;
 mod memory;
 mod names;
 mod net;
-mod packets;
 mod reach;
 mod real;
 mod reported;
@@ -450,6 +449,7 @@ fn network(
         underlay,
         pins: PathBuf::from(virtax_network::PIN_DIRECTORY),
         outside,
+        edge: None,
     })?)
 }
 

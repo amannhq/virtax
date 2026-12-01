@@ -136,6 +136,7 @@ pub fn routes(
             .collect(),
         services: Vec::new(),
         replies: Vec::new(),
+        public: Vec::new(),
     }
 }
 
