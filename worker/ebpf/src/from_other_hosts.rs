@@ -1,8 +1,9 @@
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::{Config, wrapped};
+use virtax_network_maps::{Address, Config, place, wrapped};
 
 use crate::decision::{Decision, Reason};
-use crate::packet::{self, End, Frame, IPV4, same};
+use crate::egress::{self, Leaving};
+use crate::packet::{self, End, Frame, IPV4, Packet, same};
 use crate::wrap;
 use crate::{deliver, maps};
 
@@ -31,6 +32,9 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 2]) -> Decision {
         return Decision::Drop(Reason::Short);
     };
     let destination = packet.ip.destination;
+    if wrapping.wrapped == wrapped::LEFT {
+        return left_here(frame, &packet, config, wrapping.source);
+    }
     let Some(net) = maps::net(destination) else {
         return if maps::is_this_host(destination) {
             deliver::to_the_host(frame, config)
@@ -56,4 +60,23 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 2]) -> Decision {
         Some(sender) if sender.network != net.network => Decision::Drop(Reason::OtherNetwork),
         _ => deliver::to_net(frame, config, &net, destination, wrapped::NORMAL),
     }
+}
+
+fn left_here(frame: Frame, packet: &Packet, config: &Config, wrapper: Address) -> Decision {
+    let source = packet.ip.source;
+    let destination = packet.ip.destination;
+    let moved_there = maps::net(source)
+        .is_some_and(|net| net.kind == place::THERE && net.place == u32::from_ne_bytes(wrapper));
+    let outside = maps::net(destination).is_none()
+        && maps::host(destination).is_none()
+        && !maps::is_this_host(destination);
+    if !moved_there || !outside {
+        return Decision::Drop(Reason::NotLeftHere);
+    }
+    let leaving = Leaving::of(packet);
+
+    if !egress::allows(maps::egress(source), &leaving) {
+        return Decision::Drop(Reason::Egress);
+    }
+    deliver::to_the_host(frame, config)
 }

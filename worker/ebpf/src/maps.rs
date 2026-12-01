@@ -3,8 +3,10 @@ use aya_ebpf::helpers::bpf_ktime_get_ns;
 use aya_ebpf::macros::map;
 use aya_ebpf::maps::{Array, HashMap, LruHashMap};
 use virtax_network_maps::{
-    Address, Config, Egress, FlowKey, Host, Net, Tap, Through, Trace, flags, host, most,
+    Address, Config, Egress, FlowKey, Host, Left, Net, Tap, Through, Trace, flags, host, most,
 };
+
+use crate::packet::tcp;
 
 #[map(name = "VIRTAX_NETS")]
 static NETS: HashMap<Address, Net> = HashMap::pinned(most::NETS, 0);
@@ -23,6 +25,12 @@ static SERVICES: HashMap<Address, u8> = HashMap::pinned(most::SERVICES, 0);
 
 #[map(name = "VIRTAX_FLOWS")]
 static FLOWS: LruHashMap<FlowKey, Through> = LruHashMap::pinned(most::FLOWS, 0);
+
+#[map(name = "VIRTAX_OPENED")]
+static OPENED: LruHashMap<FlowKey, u64> = LruHashMap::pinned(most::FLOWS, 0);
+
+#[map(name = "VIRTAX_LEFT")]
+static LEFT: LruHashMap<FlowKey, Left> = LruHashMap::pinned(most::LEFT, 0);
 
 #[map(name = "VIRTAX_EGRESS")]
 static EGRESS: HashMap<Address, Egress> = HashMap::pinned(most::NETS, BPF_F_NO_PREALLOC);
@@ -78,6 +86,38 @@ pub fn entered(key: &FlowKey, through: Address) {
 pub fn through(key: &FlowKey) -> Option<Address> {
     // SAFETY: as in net.
     unsafe { FLOWS.get(key).map(|through| through.ingress) }
+}
+
+pub fn opened(key: &FlowKey) {
+    // SAFETY: bpf_ktime_get_ns has no preconditions.
+    let now = unsafe { bpf_ktime_get_ns() };
+    match OPENED.get_ptr_mut(key) {
+        // SAFETY: the pointer is the map's value for this key, valid for the program's run; an 8-byte store cannot tear.
+        Some(at) => unsafe { at.write_volatile(now) },
+        None => {
+            let _ = OPENED.insert(key, &now, u64::from(BPF_ANY));
+        }
+    }
+}
+
+pub fn left_behind(key: &FlowKey, flags: u8) -> Option<Address> {
+    const CLOSING: u64 = 120_000_000_000;
+    let at = LEFT.get_ptr_mut(key)?;
+    // SAFETY: bpf_ktime_get_ns has no preconditions.
+    let now = unsafe { bpf_ktime_get_ns() };
+    // SAFETY: the pointer is the map's value for this key, valid for the program's run.
+    let (worker, until) = unsafe { ((*at).worker, (*at).until) };
+    if now >= until {
+        let _ = LEFT.remove(key);
+        return None;
+    }
+    if flags & tcp::RST != 0 {
+        let _ = LEFT.remove(key);
+    } else if flags & tcp::FIN != 0 && until > now + CLOSING {
+        // SAFETY: as above; an 8-byte store cannot tear.
+        unsafe { (&raw mut (*at).until).write_volatile(now + CLOSING) };
+    }
+    Some(worker)
 }
 
 pub fn egress(address: Address) -> Option<&'static Egress> {
