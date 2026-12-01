@@ -51,6 +51,14 @@ pub fn granted(segment: &Placed, to: &AnyLayer) -> Reporting {
     })
 }
 
+fn memory_region(region: &crate::state::Region) -> cluster::MemoryRegion {
+    cluster::MemoryRegion {
+        at: region.at,
+        size: region.size,
+        layers: region.layers.iter().map(|layer| layer.0.clone()).collect(),
+    }
+}
+
 pub fn reporting(change: &Change) -> Reporting {
     use cluster::reported::Reported as R;
     let reported = match change {
@@ -87,8 +95,24 @@ pub fn reporting(change: &Change) -> Reporting {
             failed: disk.0.clone(),
             why: why.clone(),
         }),
-        Change::Taken { .. } => return Reporting::Lacking("what a point is made of"),
-        Change::Regions { .. } => return Reporting::Lacking("a machine's regions"),
+        Change::Taken { point, taken } => R::Taken(cluster::TakenHere {
+            point: point.0.clone(),
+            of: Some(cluster::Taken {
+                memory: taken.memory.iter().map(memory_region).collect(),
+                disks: taken
+                    .disks
+                    .iter()
+                    .map(|disk| cluster::TakenDisk {
+                        name: disk.name.0.clone(),
+                        volume: disk.volume.0.clone(),
+                    })
+                    .collect(),
+            }),
+        }),
+        Change::Regions { machine, regions } => R::Regions(cluster::Regions {
+            machine: machine.0.clone(),
+            are: regions.iter().map(memory_region).collect(),
+        }),
         Change::Pushed { .. } => return Reporting::Unreported,
     };
     Reporting::Reported(cluster::Reported {
@@ -129,7 +153,9 @@ mod tests {
                 machine: "m".into(),
                 regions: Vec::new()
             }),
-            Reporting::Lacking(_)
+            Reporting::Reported(cluster::Reported {
+                reported: Some(cluster::reported::Reported::Regions(_))
+            })
         ));
         let segment = Placed {
             on: "pool".into(),

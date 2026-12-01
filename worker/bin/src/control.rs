@@ -207,6 +207,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                                 taken: None,
                                 kept_in_pool: false,
                                 segments: Vec::new(),
+                                disks: Vec::new(),
                                 ready: false,
                             },
                         );
@@ -246,6 +247,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                         taken: None,
                         kept_in_pool: false,
                         segments: Vec::new(),
+                        disks: Vec::new(),
                         ready: false,
                     },
                 );

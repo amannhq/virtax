@@ -799,10 +799,27 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow!("{id} has no memory here"))?;
+        let made = state
+            .points
+            .get(point)
+            .map(|known| known.disks.clone())
+            .unwrap_or_default();
         let lives: Vec<(VolumeName, LayerName)> = found
             .disks
             .iter()
-            .map(|disk| (disk.volume.clone(), LayerName::from(fresh(&disk.volume.0))))
+            .map(|disk| {
+                let named = match made.is_empty() {
+                    true => None,
+                    false => state
+                        .volumes
+                        .get(&disk.volume)
+                        .and_then(|volume| volume.live.clone()),
+                };
+                (
+                    disk.volume.clone(),
+                    named.unwrap_or_else(|| LayerName::from(fresh(&disk.volume.0))),
+                )
+            })
             .collect();
         let running = self
             .running
@@ -857,13 +874,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 FREEZING,
                 "the storage server to say each disk is frozen",
                 |order| matches!(order, Order::Freeze { live, .. } if lives.iter().any(|(_, ours)| ours == live)),
-                |state, _| {
-                    lives.iter().all(|(volume, live)| {
-                        state
-                            .volumes
-                            .get(volume)
-                            .is_some_and(|found| found.live.as_ref() == Some(live))
-                    })
+                |_, heard| {
+                    lives
+                        .iter()
+                        .all(|(volume, live)| heard.frozen.get(volume) == Some(live))
                 },
             )
             .await;
@@ -906,7 +920,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .iter()
                 .map(|disk| Disk {
                     name: disk.name.clone(),
-                    volume: VolumeName::from(format!("{point}.{}", disk.name)),
+                    volume: made
+                        .iter()
+                        .find(|known| known.name == disk.name)
+                        .map_or_else(
+                            || VolumeName::from(format!("{point}.{}", disk.name)),
+                            |known| known.volume.clone(),
+                        ),
                 })
                 .collect(),
         };
@@ -948,7 +968,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .iter()
             .find(|(_, point)| point.of == *id && point.kept == Kept::ForTheMachineAlone)
             .map(|(point, found)| (point.clone(), found.taken.clone()))
-            .ok_or_else(|| anyhow!("{id} is wanted hibernated, with no point to keep it in"))?;
+            .unwrap_or_else(|| (PointId::from(fresh(&id.0)), None));
         let taken = match taken {
             Some(taken) => taken,
             None => {

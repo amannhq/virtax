@@ -547,7 +547,7 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                 on: placed.on.as_deref().map(NodeName::from),
                 phase: phase(placed.phase),
                 wanted: phase(placed.wanted),
-                from: None,
+                from: placed.from.as_deref().map(PointId::from),
                 begin: begin(placed, &secrets),
                 regions: agreed
                     .regions
@@ -571,6 +571,19 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
         .iter()
         .map(|taken| (taken.point.as_str(), taken))
         .collect();
+    let made_of = |found: &cluster::Taken| Taken {
+        on: NodeName::from(""),
+        state: state::Saved(Vec::new()),
+        memory: found.memory.iter().map(region).collect(),
+        disks: found
+            .disks
+            .iter()
+            .map(|disk| Disk {
+                name: disk.name.as_str().into(),
+                volume: disk.volume.as_str().into(),
+            })
+            .collect(),
+    };
     for point in &agreed.points {
         let found = taken.get(point.id.as_str());
         let (shape, _) = shape(point.shape.as_ref());
@@ -581,24 +594,48 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                 kept: Kept::ForCallers,
                 shape,
                 boot: fitted.boot(point.shape.as_ref().map_or(0, |shape| shape.kind)),
-                taken: found
-                    .and_then(|found| found.taken.as_ref())
-                    .map(|taken| Taken {
-                        on: NodeName::from(""),
-                        state: state::Saved(taken.state.clone()),
-                        memory: taken.memory.iter().map(region).collect(),
-                        disks: taken
-                            .disks
-                            .iter()
-                            .map(|disk| Disk {
-                                name: disk.name.as_str().into(),
-                                volume: disk.volume.as_str().into(),
-                            })
-                            .collect(),
-                    }),
+                taken: found.and_then(|found| found.taken.as_ref()).map(made_of),
                 kept_in_pool: found.is_some_and(|found| found.kept),
                 segments: Vec::new(),
                 ready: point.ready,
+                disks: point
+                    .disks
+                    .iter()
+                    .map(|disk| Disk {
+                        name: disk.name.as_str().into(),
+                        volume: disk.disk.as_str().into(),
+                    })
+                    .collect(),
+            },
+        );
+    }
+    for found in &agreed.taken {
+        if state
+            .points
+            .contains_key(&PointId::from(found.point.as_str()))
+        {
+            continue;
+        }
+        let Some(placed) = agreed
+            .machines
+            .iter()
+            .find(|placed| placed.from.as_deref() == Some(found.point.as_str()))
+        else {
+            continue;
+        };
+        let (shape, _) = shape(placed.shape.as_ref());
+        state.points.insert(
+            found.point.as_str().into(),
+            Point {
+                of: placed.id.as_str().into(),
+                kept: Kept::ForTheMachineAlone,
+                shape,
+                boot: fitted.boot(placed.shape.as_ref().map_or(0, |shape| shape.kind)),
+                taken: found.taken.as_ref().map(made_of),
+                kept_in_pool: found.kept,
+                segments: Vec::new(),
+                ready: found.kept,
+                disks: Vec::new(),
             },
         );
     }

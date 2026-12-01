@@ -146,6 +146,8 @@ pub struct Point {
     #[serde(default)]
     pub segments: Vec<Placed>,
     #[serde(default)]
+    pub disks: Vec<Disk>,
+    #[serde(default)]
     pub ready: bool,
 }
 
@@ -954,6 +956,7 @@ mod tests {
                 taken: None,
                 kept_in_pool: false,
                 segments: Vec::new(),
+                disks: Vec::new(),
                 ready: false,
             },
         );
@@ -1024,6 +1027,7 @@ mod tests {
                 taken: None,
                 kept_in_pool: false,
                 segments: Vec::new(),
+                disks: Vec::new(),
                 ready: false,
             },
         );

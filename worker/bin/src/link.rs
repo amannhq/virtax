@@ -79,6 +79,7 @@ pub struct Heard {
     pub warm: BTreeSet<VolumeName>,
     pub dropped: BTreeSet<VolumeName>,
     pub fetched: BTreeMap<PointId, Saved>,
+    pub frozen: BTreeMap<VolumeName, LayerName>,
 }
 
 #[derive(Default)]
@@ -257,6 +258,16 @@ async fn hear<C: Cluster>(
                             .fetched
                             .insert(fetched.point.into(), Saved(fetched.state));
                     });
+                }
+                T::Frozen(frozen) => {
+                    let (volume, live) = (
+                        VolumeName::from(frozen.volume),
+                        LayerName::from(frozen.live),
+                    );
+                    heard.change(|heard| {
+                        heard.frozen.insert(volume.clone(), live.clone());
+                    });
+                    cluster.register(Change::Frozen { volume, live });
                 }
                 told => match change(told, cluster.node()) {
                     Some(change) => cluster.register(change),
