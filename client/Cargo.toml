@@ -7,12 +7,15 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
+bytes.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
 prost.workspace = true
 prost-reflect.workspace = true
 prost-types.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 tonic = { workspace = true, features = ["tls-ring", "tls-native-roots"] }
 tracing.workspace = true
 virtax-cluster.workspace = true
@@ -25,6 +28,7 @@ protox.workspace = true
 [dev-dependencies]
 rcgen.workspace = true
 rustls.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls.workspace = true
 virtax-machine.workspace = true
 virtax-program.workspace = true

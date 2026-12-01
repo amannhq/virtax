@@ -2,6 +2,7 @@ mod name;
 mod proof;
 mod route;
 pub mod shape;
+mod wait;
 
 use std::io;
 use std::net::SocketAddr;
@@ -14,6 +15,7 @@ pub use proof::{Carry, InvalidProof, Proof};
 pub use route::Route;
 pub use virtax_cluster::proto::Control;
 pub use virtax_control_api as api;
+pub use wait::LEADER_WAIT;
 
 pub type Link = InterceptedService<Route, Carry>;
 
@@ -90,6 +92,10 @@ impl Services {
     pub fn route(&self) -> Route {
         self.route.clone()
     }
+
+    pub fn waiting_for_leader(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.route.waiting_for_leader()
+    }
 }
 
 impl Api {
@@ -119,7 +125,20 @@ pub async fn reach(api: &ApiName, proof: Option<Proof>) -> Result<Services, Unre
             api: Api::Own(api.clone()),
         });
     }
-    Ok(reach_addresses(known, proof))
+    let silent = match api.as_str().parse::<std::net::IpAddr>() {
+        Ok(address) => format!(
+            "no control node of the API answers: {address} is the address of one control node, through which no other can be reached; the API's name in DNS answers with every control node"
+        ),
+        Err(_) => NO_NODE.to_owned(),
+    };
+    Ok(follow(known, silent, proof))
+}
+
+const NO_NODE: &str = "no control node of the API answers";
+
+fn follow(known: Vec<SocketAddr>, silent: String, proof: Option<Proof>) -> Services {
+    let carry = Carry::new(proof);
+    Services::over(Route::follow(known, silent, &carry), carry)
 }
 
 pub async fn reach_outside(
@@ -177,6 +196,5 @@ async fn reach_outside_on(
 
 #[doc(hidden)]
 pub fn reach_addresses(known: Vec<SocketAddr>, proof: Option<Proof>) -> Services {
-    let carry = Carry::new(proof);
-    Services::over(Route::follow(known, &carry), carry)
+    follow(known, NO_NODE.to_owned(), proof)
 }
