@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use tokio::net::TcpStream;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use virtax_cluster::{Control, raft};
 
 use super::machine::{self, Preface, Unanswered};
@@ -9,6 +10,8 @@ use super::machine::{self, Preface, Unanswered};
 pub const API: u16 = 7400;
 pub const CONSOLE: u16 = 7480;
 const PATIENCE: Duration = Duration::from_secs(2);
+const WAIT: Duration = Duration::from_secs(10);
+const AGAIN: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 pub struct Controls {
@@ -31,19 +34,32 @@ impl Controls {
     }
 
     pub async fn dial(&self, port: u16) -> Result<TcpStream, Unanswered> {
+        let until = Instant::now() + WAIT;
         let mut last = Unanswered::NoControl;
-        for control in self.in_order() {
-            match machine::dial_within(format!("{}:{port}", control.at), Preface::Nothing, PATIENCE)
-                .await
-            {
-                Ok(stream) => return Ok(stream),
-                Err(unanswered) => {
-                    tracing::debug!(control = %control.name, port, error = %unanswered, "a control node did not answer");
-                    last = unanswered;
+        if self.all.is_empty() {
+            return Err(last);
+        }
+        loop {
+            for control in self.in_order() {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(last);
+                }
+                let at = format!("{}:{port}", control.at);
+                match machine::dial_within(at, Preface::Nothing, PATIENCE.min(left)).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(unanswered) => {
+                        tracing::debug!(control = %control.name, port, error = %unanswered, "a control node did not answer");
+                        last = unanswered;
+                    }
                 }
             }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(last);
+            }
+            tokio::time::sleep(AGAIN.min(left)).await;
         }
-        Err(last)
     }
 }
 
