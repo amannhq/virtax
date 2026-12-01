@@ -1,66 +1,38 @@
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use anyhow::Context;
 use virtax_vmm as vmm;
 
+use super::guest::SERVICES;
 use crate::vmm::Orders;
 
 const ALREADY_THERE: &str = "virtax.vmm.AlreadyThere";
 
-/// Every regular file under `root`, with the path under `root` it has.
-fn files(root: &Path) -> anyhow::Result<Vec<(PathBuf, String)>> {
-    let mut found = Vec::new();
-    let mut directories = vec![root.to_path_buf()];
-    while let Some(directory) = directories.pop() {
-        let mut entries: Vec<_> = fs::read_dir(&directory)
-            .with_context(|| format!("{} cannot be read", directory.display()))?
-            .collect::<Result<_, _>>()?;
-        entries.sort_by_key(fs::DirEntry::file_name);
-        for entry in entries {
-            let kind = entry.file_type()?;
-            let path = entry.path();
-            if kind.is_dir() {
-                directories.push(path);
-            } else if kind.is_file() {
-                let at = path
-                    .strip_prefix(root)?
-                    .to_str()
-                    .with_context(|| format!("{} is no UTF-8 path", path.display()))?
-                    .to_owned();
-                found.push((path, at));
-            }
+/// Adds a guest service's part of the assets, `root`, to the assets of the
+/// machine of `orders` in one order: the tree `root/services` under
+/// `services`, which merges with what the assets have there. Says whether it
+/// was added now; a service whose files are there already is left as it is.
+pub async fn gain(orders: &mut Orders, root: &Path) -> anyhow::Result<bool> {
+    let tree = root.join(SERVICES);
+    let answer = orders
+        .gain(vmm::GainRequest {
+            file: tree.display().to_string(),
+            at: SERVICES.to_owned(),
+        })
+        .await;
+    match answer {
+        Ok(_) => Ok(true),
+        Err(status)
+            if virtax_program::failure_detail::<vmm::AlreadyThere>(&status, ALREADY_THERE)
+                .is_some() =>
+        {
+            Ok(false)
         }
+        Err(status) => Err(anyhow::anyhow!(
+            "{} could not be gained: {}",
+            tree.display(),
+            status.message()
+        )),
     }
-    Ok(found)
-}
-
-/// Adds every regular file of the assets part `root` to the assets of the
-/// machine of `orders`, at the same path; a file already there is left as it
-/// is. Directories come with their files, and symlinks are not added.
-pub async fn gain(orders: &mut Orders, root: &Path) -> anyhow::Result<usize> {
-    let mut gained = 0;
-    for (file, at) in files(root)? {
-        let answer = orders
-            .gain(vmm::GainRequest {
-                file: file.display().to_string(),
-                at: at.clone(),
-            })
-            .await;
-        match answer {
-            Ok(_) => gained += 1,
-            Err(status)
-                if virtax_program::failure_detail::<vmm::AlreadyThere>(&status, ALREADY_THERE)
-                    .is_some() => {}
-            Err(status) => {
-                return Err(anyhow::anyhow!(
-                    "{at} could not be gained: {}",
-                    status.message()
-                ));
-            }
-        }
-    }
-    Ok(gained)
 }
 
 #[cfg(test)]
@@ -75,7 +47,7 @@ mod tests {
     use super::*;
 
     #[derive(Clone, Default)]
-    struct Gaining(Arc<Mutex<BTreeSet<String>>>);
+    struct Gaining(Arc<Mutex<BTreeSet<(String, String)>>>);
 
     #[tonic::async_trait]
     impl Vmm for Gaining {
@@ -84,7 +56,12 @@ mod tests {
             request: Request<vmm::GainRequest>,
         ) -> Result<Response<vmm::Busy>, Status> {
             let request = request.into_inner();
-            if !self.0.lock().unwrap().insert(request.at.clone()) {
+            if !self
+                .0
+                .lock()
+                .unwrap()
+                .insert((request.file.clone(), request.at.clone()))
+            {
                 return Err(virtax_program::failure(
                     tonic::Code::FailedPrecondition,
                     "already there",
@@ -97,12 +74,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_file_of_a_part_is_gained_once_and_gaining_again_changes_nothing() {
+    async fn a_services_part_is_gained_in_one_order_and_gaining_it_again_changes_nothing() {
         let part = tempfile::tempdir().unwrap();
-        fs::create_dir_all(part.path().join("services/echo/bin")).unwrap();
-        fs::write(part.path().join("services/echo.json"), "{}").unwrap();
-        fs::write(part.path().join("services/echo/bin/service"), "program").unwrap();
-        std::os::unix::fs::symlink("service", part.path().join("services/echo/bin/alias")).unwrap();
         let socket = tempfile::tempdir().unwrap();
         let at = socket.path().join("vmm.sock");
         let gaining = Gaining::default();
@@ -118,7 +91,7 @@ mod tests {
             .await
         });
         let mut orders = crate::vmm::connect(&at).await.unwrap();
-        assert_eq!(gain(&mut orders, part.path()).await.unwrap(), 2);
+        assert!(gain(&mut orders, part.path()).await.unwrap());
         assert_eq!(
             gaining
                 .0
@@ -127,9 +100,12 @@ mod tests {
                 .iter()
                 .cloned()
                 .collect::<Vec<_>>(),
-            ["services/echo.json", "services/echo/bin/service"]
+            [(
+                part.path().join("services").display().to_string(),
+                "services".to_owned()
+            )]
         );
-        assert_eq!(gain(&mut orders, part.path()).await.unwrap(), 0);
+        assert!(!gain(&mut orders, part.path()).await.unwrap());
         stop.cancel();
     }
 }
