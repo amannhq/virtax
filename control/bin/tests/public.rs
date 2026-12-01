@@ -194,7 +194,6 @@ async fn machine(
                 })),
             }],
             on: None,
-            idle: None,
         })
         .await
         .expect("the machine is made")

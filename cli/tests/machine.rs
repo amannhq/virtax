@@ -88,11 +88,6 @@ fn placed() -> Placed {
             services: Vec::new(),
         }),
         ended: None,
-        idle: Some(model::Idle {
-            pause_after: Some(600),
-            hibernate_after: None,
-            wake_on_connection: Some(true),
-        }),
         on: Some("worker-1".to_owned()),
         phase: model::Phase::Stopped.into(),
         wanted: model::Phase::Running.into(),

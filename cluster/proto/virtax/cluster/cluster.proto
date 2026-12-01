@@ -64,6 +64,8 @@ message Member {
 }
 
 message Change {
+  reserved 29;
+  reserved "idle_machine";
   oneof change {
     Reported reported = 1;
     JoinNode join = 2;
@@ -93,7 +95,6 @@ message Change {
     ResumeMachine resume_machine = 26;
     HibernateMachine hibernate_machine = 27;
     WakeMachine wake_machine = 28;
-    IdleMachine idle_machine = 29;
     CaptureMachine capture_machine = 30;
     MoveMachine move_machine = 31;
     ResizeMachine resize_machine = 32;
@@ -175,7 +176,8 @@ message Placed {
     int32 code = 4;
     string signal = 5;
   }
-  virtax.machine.Idle idle = 6;
+  reserved 6;
+  reserved "idle";
   optional string on = 7;
   virtax.machine.Phase phase = 8;
   virtax.machine.Phase wanted = 9;

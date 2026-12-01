@@ -479,7 +479,6 @@ impl Create {
             described: Some(making::described(&self.describe)),
             devices: self.making.devices()?,
             on: self.making.on.clone(),
-            idle: None,
         };
         let made = cx
             .control()

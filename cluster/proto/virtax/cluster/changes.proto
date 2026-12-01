@@ -155,7 +155,8 @@ message CreateMachine {
   virtax.machine.Described described = 4;
   repeated NewDevice devices = 5;
   string on = 6;
-  virtax.machine.Idle idle = 7;
+  reserved 7;
+  reserved "idle";
 }
 
 message UpdateMachine {
@@ -192,11 +193,6 @@ message HibernateMachine {
 message WakeMachine {
   string machine = 1;
   string on = 2;
-}
-
-message IdleMachine {
-  string machine = 1;
-  virtax.machine.Idle idle = 2;
 }
 
 message CapturedDisk {
