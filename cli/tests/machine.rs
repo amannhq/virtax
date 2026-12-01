@@ -139,6 +139,39 @@ impl m::machine_server::Machine for Fake {
         Ok(Response::new(m::ListAnswer { machines }))
     }
 
+    async fn create(&self, request: Request<m::CreateRequest>) -> Result<Response<Placed>, Status> {
+        let mut machine = placed();
+        if let Some(shape) = machine.shape.as_mut() {
+            shape.devices = request.into_inner().devices;
+        }
+        Ok(Response::new(machine))
+    }
+
+    async fn plug(&self, request: Request<m::PlugRequest>) -> Result<Response<Placed>, Status> {
+        let mut machine = placed();
+        if let Some(shape) = machine.shape.as_mut() {
+            shape.devices.extend(request.into_inner().device);
+        }
+        Ok(Response::new(machine))
+    }
+
+    async fn names(&self, request: Request<m::NamesRequest>) -> Result<Response<Placed>, Status> {
+        let request = request.into_inner();
+        let mut machine = placed();
+        for device in machine
+            .shape
+            .iter_mut()
+            .flat_map(|shape| shape.devices.iter_mut())
+        {
+            if let Some(model::device::Kind::Net(net)) = device.kind.as_mut()
+                && net.name == request.net
+            {
+                net.names.clone_from(&request.names);
+            }
+        }
+        Ok(Response::new(machine))
+    }
+
     async fn start(&self, request: Request<m::StartRequest>) -> Result<Response<Wanted>, Status> {
         Ok(Response::new(Wanted {
             machine: request.into_inner().machine,
@@ -353,6 +386,7 @@ fn the_group_lists_its_commands() {
         "plug",
         "unplug",
         "egress",
+        "names",
         "console",
         "exec",
         "logs",
@@ -571,4 +605,150 @@ async fn logs_and_a_tunnel_on_standard_streams() {
     let output = vx(api, &["machine", "tunnel", "m-1", "22"], b"ssh-2.0").await;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(text(&output.stdout), "SSH-2.0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn names_are_given_shown_and_taken_away() {
+    let api = serve(41).await;
+    let output = vx(
+        api,
+        &[
+            "machine",
+            "names",
+            "m-1",
+            "eth0",
+            "db",
+            "db.backend.internal",
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "The names of the machine m-1: eth0: db, db.backend.internal\n"
+    );
+    let output = vx(api, &["machine", "names", "m-1", "eth0"], b"").await;
+    assert_eq!(text(&output.stdout), "The machine m-1 has no names.\n");
+
+    let output = vx(
+        api,
+        &[
+            "--json",
+            "machine",
+            "create",
+            "d-1",
+            "--net",
+            "eth0=n-1",
+            "--known-as",
+            "eth0=db",
+            "--known-as",
+            "eth0=api",
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        json["shape"]["devices"][0]["names"],
+        serde_json::json!(["db", "api"])
+    );
+
+    let output = vx(
+        api,
+        &[
+            "machine",
+            "plug",
+            "m-1",
+            "net",
+            "eth1",
+            "n-2",
+            "--known-as",
+            "cache",
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let output = vx(
+        api,
+        &[
+            "--json",
+            "machine",
+            "plug",
+            "m-1",
+            "net",
+            "eth1",
+            "n-2",
+            "--known-as",
+            "cache",
+            "--known-as",
+            "kv",
+        ],
+        b"",
+    )
+    .await;
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        json["shape"]["devices"][2]["names"],
+        serde_json::json!(["cache", "kv"])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_shows_a_nets_names() {
+    let api = serve(42).await;
+    let output = vx(
+        api,
+        &[
+            "machine",
+            "create",
+            "d-1",
+            "--net",
+            "eth0=n-1",
+            "--known-as",
+            "eth0=db",
+            "--known-as",
+            "eth0=api",
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("eth0  net  n-1  out: everything  names: db, api\n"),
+        "{}",
+        text(&output.stdout)
+    );
+}
+
+#[test]
+fn known_as_names_a_net_the_machine_is_given() {
+    let output = offline(&[
+        "machine",
+        "create",
+        "d-1",
+        "--net",
+        "eth0=n-1",
+        "--known-as",
+        "eth1=db",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        text(&output.stderr),
+        "error: --known-as names a net that no --net gives\n  net: eth1\n"
+    );
+    let output = offline(&[
+        "machine",
+        "plug",
+        "m-1",
+        "block",
+        "data",
+        "d-2",
+        "--known-as",
+        "db",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(text(&output.stderr), "error: --known-as is for a net\n");
 }

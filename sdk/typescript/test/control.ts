@@ -143,7 +143,7 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
       for (const other of state.machines.values()) {
         if (other["shape"]["devices"].some((d: W) => d["net"]?.["address"] === address)) throw new Failed("conflict", "another net in the cluster has the address", { address });
       }
-      m["shape"]["devices"].push({ net: { name: net["name"], network: net["network"], address, egress: net["egress"] ?? { everything: true } } });
+      m["shape"]["devices"].push({ net: { name: net["name"], network: net["network"], address, egress: net["egress"] ?? { everything: true }, names: [...(net["names"] ?? [])] } });
     }
   };
 
@@ -533,6 +533,13 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
       const net = m["shape"]["devices"].find((d: W) => d["net"]?.["name"] === request["net"]);
       if (!net) throw new Failed("missing", "the machine has no block or net of this name", { name: request["net"] });
       net["net"]["egress"] = request["egress"];
+      return m;
+    },
+    "Machine.Names": ({ request }) => {
+      const m = machine(request["machine"]);
+      const net = m["shape"]["devices"].find((d: W) => d["net"]?.["name"] === request["net"]);
+      if (!net) throw new Failed("missing", "the machine has no block or net of this name", { name: request["net"] });
+      net["net"]["names"] = [...(request["names"] ?? [])];
       return m;
     },
     "Machine.Console": (call) =>

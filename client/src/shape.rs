@@ -1072,7 +1072,7 @@ mod tests {
                 "kind": "oci",
                 "devices": [
                     {"kind": "block", "name": "boot", "disk": "dsk-1"},
-                    {"kind": "net", "name": "eth0", "network": "net-1", "address": "10.0.0.2", "egress": false},
+                    {"kind": "net", "name": "eth0", "network": "net-1", "address": "10.0.0.2", "egress": false, "names": []},
                 ],
             },
             "ended": {"code": 3},
@@ -1368,6 +1368,7 @@ mod tests {
                 "name": "eth0",
                 "network": "net-1",
                 "egress": [{"action": "deny", "to": "10.0.0.0/8", "protocol": "tcp", "ports": [22, {"from": 8000, "to": 8100}]}],
+                "names": ["db", "db.backend.internal"],
             }],
             "idle": {"pauseAfter": 600},
         });
