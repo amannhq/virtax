@@ -6,6 +6,8 @@ use crate::configuration::SecretKey;
 
 const NONCE: usize = 12;
 
+pub const CONSOLE_COOKIE: &str = "console cookie";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Unopened {
     #[error("what was sealed is too short to be sealed")]
@@ -17,6 +19,14 @@ pub enum Unopened {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("cannot seal")]
 pub struct Unsealed;
+
+pub fn derive(key: &SecretKey, purpose: &str) -> SecretKey {
+    let mut derived = [0u8; 32];
+    hkdf::Hkdf::<Sha256>::new(Some(b"virtax"), key.expose().as_bytes())
+        .expand(purpose.as_bytes(), &mut derived)
+        .expect("32 bytes is a length HKDF-SHA256 can give");
+    SecretKey::made(derived.iter().map(|byte| format!("{byte:02x}")).collect())
+}
 
 fn cipher(key: &SecretKey) -> Aes256Gcm {
     let digest = Sha256::digest(key.expose().as_bytes());
@@ -54,5 +64,21 @@ mod tests {
         assert_eq!(open(&key("other"), &sealed), Err(Unopened::Wrong));
         assert_eq!(open(&key("kek"), &sealed[..4]), Err(Unopened::Short));
         assert_ne!(seal(&key("kek"), b"secret").unwrap(), sealed);
+    }
+
+    #[test]
+    fn a_derived_key_is_the_same_for_the_same_kek_and_purpose_only() {
+        let console = derive(&key("kek"), CONSOLE_COOKIE);
+        assert_eq!(console, derive(&key("kek"), CONSOLE_COOKIE));
+        assert_ne!(console, derive(&key("other"), CONSOLE_COOKIE));
+        assert_ne!(console, derive(&key("kek"), "something else"));
+        assert_ne!(console.expose(), "kek");
+        assert_eq!(console.expose().len(), 64);
+        let sealed = seal(&console, b"session").unwrap();
+        assert_eq!(
+            open(&derive(&key("kek"), CONSOLE_COOKIE), &sealed).unwrap(),
+            b"session"
+        );
+        assert_eq!(open(&key("kek"), &sealed), Err(Unopened::Wrong));
     }
 }

@@ -69,6 +69,12 @@ macro_rules! hidden {
 
 hidden!(SecretKey, NodeKey, ClientSecret);
 
+impl SecretKey {
+    pub(crate) fn made(text: String) -> Self {
+        Self(text)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(transparent)]
 pub struct Seconds(pub u64);

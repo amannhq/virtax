@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 aes-gcm.workspace = true
+hkdf.workspace = true
 anyhow.workspace = true
 fjall.workspace = true
 openraft.workspace = true
