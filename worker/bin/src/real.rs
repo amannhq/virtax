@@ -123,6 +123,8 @@ fn usage_request(
             overcommit: Some(overcommit.proto()),
             memory_put_away: None,
             put_away_room: None,
+            pool: Vec::new(),
+            segment: 0,
         }),
         build: virtax_cluster::BUILD.to_owned(),
     }

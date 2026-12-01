@@ -2439,6 +2439,7 @@ fn noted() -> Applied {
 
 fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
     match reported.reported {
+        Some(Reported::DiskWaiting(_)) => Err(malformed("a report this build does not apply yet")),
         Some(Reported::Transition(transition)) => transitioned(state, transition),
         Some(Reported::Granted(granted)) => {
             let (Some(segment), Some(layer)) = (granted.granted, granted.to) else {
