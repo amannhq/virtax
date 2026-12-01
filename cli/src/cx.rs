@@ -1,4 +1,4 @@
-use virtax_client::{ApiName, Proof};
+use virtax_client::{Api, Proof};
 
 use crate::api;
 use crate::failure::Failure;
@@ -28,17 +28,15 @@ impl Cx {
         Ok(self.control.insert(control))
     }
 
-    pub async fn unproven(&self, api: &ApiName) -> Result<Control, Failure> {
+    pub async fn unproven(&self, api: &Api) -> Result<Control, Failure> {
         reach(api, None).await
     }
 }
 
-async fn reach(api: &ApiName, proof: Option<Proof>) -> Result<Control, Failure> {
-    virtax_client::reach(api, proof)
-        .await
-        .map_err(|unreachable| {
-            Failure::unavailable(unreachable.to_string()).detail("api", api.as_str())
-        })
+async fn reach(api: &Api, proof: Option<Proof>) -> Result<Control, Failure> {
+    api.reach(proof).await.map_err(|unreachable| {
+        Failure::unavailable(unreachable.to_string()).detail("api", api.to_string())
+    })
 }
 
 #[cfg(test)]
@@ -94,7 +92,7 @@ mod tests {
                 .add_service(AccessServer::new(Fake))
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         );
-        let api: ApiName = at.parse().expect("an API name");
+        let api: Api = at.parse().expect("an API name");
 
         let mut proven = reach(&api, Some("k-1".parse().expect("a proof")))
             .await

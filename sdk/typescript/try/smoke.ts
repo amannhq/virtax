@@ -1,5 +1,5 @@
 import { existsSync, writeFileSync } from "node:fs";
-import { api, describeFailure, reach, watchCalls } from "./reach.js";
+import { api, describeFailure, reach, shown, watchCalls } from "./reach.js";
 
 let target = api();
 const flag = process.argv.indexOf("--create-key");
@@ -13,7 +13,7 @@ if (keyFile !== undefined && existsSync(keyFile)) {
   process.exit(2);
 }
 const calls = watchCalls();
-console.log(`smoke: ${target.host}:${target.port}, ${target.key === undefined ? "no API key" : "with an API key"}`);
+console.log(`smoke: ${shown(target)}, ${target.key === undefined ? "no API key" : "with an API key"}`);
 
 let failures = 0;
 let client = await reach(target).catch((error: unknown) => {

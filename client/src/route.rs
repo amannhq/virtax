@@ -14,17 +14,27 @@ use tonic::codegen::{BoxFuture, Service, StdError};
 use tonic::transport::{Channel, Endpoint};
 
 use crate::Control;
+use crate::OutsideApi;
 use crate::api;
 use crate::api::cluster::cluster_client::ClusterClient;
 use crate::api::cluster::{LeadershipAnswer, LeadershipRequest};
 use crate::proof::Carry;
 
-const CONNECT_WITHIN: Duration = Duration::from_secs(5);
+pub(crate) const CONNECT_WITHIN: Duration = Duration::from_secs(5);
 const FIRST_PAUSE: Duration = Duration::from_millis(250);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
-pub struct Route {
+pub struct Route(Reaching);
+
+#[derive(Clone)]
+enum Reaching {
+    Following(Following),
+    Outside(OutsideApi, Channel),
+}
+
+#[derive(Clone)]
+struct Following {
     shared: Arc<Shared>,
     _followers: Arc<Followers>,
 }
@@ -63,6 +73,30 @@ struct Followers(Vec<AbortHandle>);
 
 impl Route {
     pub(crate) fn follow(known: Vec<SocketAddr>, carry: &Carry) -> Self {
+        Self(Reaching::Following(Following::new(known, carry)))
+    }
+
+    pub(crate) fn outside(api: OutsideApi, channel: Channel) -> Self {
+        Self(Reaching::Outside(api, channel))
+    }
+
+    pub(crate) fn known(&self) -> &[SocketAddr] {
+        match &self.0 {
+            Reaching::Following(following) => &following.shared.known,
+            Reaching::Outside(..) => &[],
+        }
+    }
+
+    pub(crate) fn leading(&self) -> Option<Control> {
+        match &self.0 {
+            Reaching::Following(following) => following.leading(),
+            Reaching::Outside(..) => None,
+        }
+    }
+}
+
+impl Following {
+    fn new(known: Vec<SocketAddr>, carry: &Carry) -> Self {
         let state = State {
             nodes: known.iter().map(|&at| (at, Node::Trying)).collect(),
             leading: None,
@@ -84,11 +118,7 @@ impl Route {
         }
     }
 
-    pub(crate) fn known(&self) -> &[SocketAddr] {
-        &self.shared.known
-    }
-
-    pub(crate) fn leading(&self) -> Option<Control> {
+    fn leading(&self) -> Option<Control> {
         self.shared
             .lock()
             .leading
@@ -107,7 +137,17 @@ impl Service<Request<Body>> for Route {
     }
 
     fn call(&mut self, request: Request<Body>) -> Self::Future {
-        let mut way = self.shared.way.subscribe();
+        let following = match &self.0 {
+            Reaching::Following(following) => following,
+            Reaching::Outside(_, channel) => {
+                let mut channel = channel.clone();
+                return Box::pin(async move {
+                    poll_fn(|cx| channel.poll_ready(cx)).await?;
+                    Ok(channel.call(request).await?)
+                });
+            }
+        };
+        let mut way = following.shared.way.subscribe();
         Box::pin(async move {
             let mut channel = way
                 .wait_for(|way| !matches!(way, Way::Searching))
@@ -122,10 +162,14 @@ impl Service<Request<Body>> for Route {
 
 impl fmt::Debug for Route {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Route")
-            .field("known", &self.shared.known)
-            .field("leading", &self.leading())
-            .finish()
+        match &self.0 {
+            Reaching::Following(following) => f
+                .debug_struct("Route")
+                .field("known", &following.shared.known)
+                .field("leading", &following.leading())
+                .finish(),
+            Reaching::Outside(api, _) => f.debug_struct("Route").field("outside", api).finish(),
+        }
     }
 }
 

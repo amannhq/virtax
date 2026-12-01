@@ -1,6 +1,6 @@
 use clap::{Args, Subcommand};
 use serde_json::Value;
-use virtax_client::ApiName;
+use virtax_client::Api;
 use virtax_cluster::proto::ApiKey;
 use virtax_control_api::access::{self as api, me_answer};
 
@@ -40,16 +40,16 @@ pub struct Login {
     #[arg(
         long,
         value_parser = here::name,
-        help = "the API's name in DNS; else VIRTAX_API, else the API signed in to last"
+        help = "the API's name in DNS, or https:// and the name it has outside the cluster; else VIRTAX_API, else the API signed in to last"
     )]
-    api: Option<ApiName>,
+    api: Option<Api>,
 }
 
 impl Login {
     pub async fn run(self, cx: &mut Cx) -> Ran {
         let to = match self.api {
             Some(to) => to,
-            None => here::api()?,
+            None => here::api_to_sign_in_to()?,
         };
         let mut unproven = cx.unproven(&to).await?;
         let pairing = unproven

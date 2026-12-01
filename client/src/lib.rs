@@ -7,8 +7,9 @@ use std::io;
 use std::net::SocketAddr;
 
 use tonic::service::interceptor::InterceptedService;
+use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
 
-pub use name::{ApiName, InvalidApiName};
+pub use name::{Api, ApiName, InvalidApi, InvalidApiName, InvalidOutsideApi, OutsideApi};
 pub use proof::{Carry, InvalidProof, Proof};
 pub use route::Route;
 pub use virtax_cluster::proto::Control;
@@ -16,16 +17,24 @@ pub use virtax_control_api as api;
 
 pub type Link = InterceptedService<Route, Carry>;
 
+pub const OUTSIDE_PORT: u16 = 443;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Unreachable {
     #[error("{api} cannot be looked up in DNS")]
     Lookup {
-        api: ApiName,
+        api: Api,
         #[source]
         source: io::Error,
     },
     #[error("{api} has no addresses in DNS")]
-    NoAddresses { api: ApiName },
+    NoAddresses { api: Api },
+    #[error("TLS to {api} cannot be set up")]
+    Tls {
+        api: Api,
+        #[source]
+        source: tonic::transport::Error,
+    },
 }
 
 macro_rules! services {
@@ -83,11 +92,20 @@ impl Services {
     }
 }
 
+impl Api {
+    pub async fn reach(&self, proof: Option<Proof>) -> Result<Services, Unreachable> {
+        match self {
+            Self::Own(api) => reach(api, proof).await,
+            Self::Outside(api) => reach_outside(api, proof).await,
+        }
+    }
+}
+
 pub async fn reach(api: &ApiName, proof: Option<Proof>) -> Result<Services, Unreachable> {
     let found = tokio::net::lookup_host((api.as_str(), api::PORT))
         .await
         .map_err(|source| Unreachable::Lookup {
-            api: api.clone(),
+            api: Api::Own(api.clone()),
             source,
         })?;
     let mut known = Vec::new();
@@ -97,9 +115,64 @@ pub async fn reach(api: &ApiName, proof: Option<Proof>) -> Result<Services, Unre
         }
     }
     if known.is_empty() {
-        return Err(Unreachable::NoAddresses { api: api.clone() });
+        return Err(Unreachable::NoAddresses {
+            api: Api::Own(api.clone()),
+        });
     }
     Ok(reach_addresses(known, proof))
+}
+
+pub async fn reach_outside(
+    api: &OutsideApi,
+    proof: Option<Proof>,
+) -> Result<Services, Unreachable> {
+    let tls = ClientTlsConfig::new().with_native_roots();
+    reach_outside_on(api, OUTSIDE_PORT, tls, proof).await
+}
+
+#[doc(hidden)]
+pub async fn reach_outside_trusting(
+    api: &OutsideApi,
+    port: u16,
+    authority: &[u8],
+    proof: Option<Proof>,
+) -> Result<Services, Unreachable> {
+    let tls = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(authority));
+    reach_outside_on(api, port, tls, proof).await
+}
+
+async fn reach_outside_on(
+    api: &OutsideApi,
+    port: u16,
+    tls: ClientTlsConfig,
+    proof: Option<Proof>,
+) -> Result<Services, Unreachable> {
+    let named = || Api::Outside(api.clone());
+    let found = tokio::net::lookup_host((api.host(), port))
+        .await
+        .map_err(|source| Unreachable::Lookup {
+            api: named(),
+            source,
+        })?
+        .next();
+    if found.is_none() {
+        return Err(Unreachable::NoAddresses { api: named() });
+    }
+    let uri = if port == OUTSIDE_PORT {
+        format!("https://{}", api.host())
+    } else {
+        format!("https://{}:{port}", api.host())
+    };
+    let channel = Endpoint::from_shared(uri)
+        .and_then(|endpoint| endpoint.tls_config(tls.domain_name(api.host())))
+        .map_err(|source| Unreachable::Tls {
+            api: named(),
+            source,
+        })?
+        .connect_timeout(route::CONNECT_WITHIN)
+        .connect_lazy();
+    let carry = Carry::new(proof);
+    Ok(Services::over(Route::outside(api.clone(), channel), carry))
 }
 
 #[doc(hidden)]

@@ -4,7 +4,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use virtax_client::{ApiName, Proof};
+use virtax_client::{Api, Proof};
 
 use crate::failure::{Class, Failure};
 
@@ -96,29 +96,43 @@ pub fn forget() {
     }
 }
 
-pub fn name(word: &str) -> Result<ApiName, String> {
+pub fn name(word: &str) -> Result<Api, String> {
     word.parse().map_err(|_| {
-        format!("'{word}' is not an API's name in DNS or an IP address, written without a port")
+        format!(
+            "'{word}' is not an API's name in DNS or an IP address, written without a port, nor https:// and a name in DNS"
+        )
     })
 }
 
-pub fn api() -> Result<ApiName, Failure> {
-    api_of(variable(API), remembered())
+const NO_API: &str =
+    "vx does not know which API to call: sign in with vx login --api NAME, or set VIRTAX_API";
+const NO_API_TO_SIGN_IN_TO: &str = "vx login does not know which API to sign in to: name it with vx login --api NAME, such as vx login --api https://api.virtax.example.com";
+
+pub fn api() -> Result<Api, Failure> {
+    api_of(variable(API), remembered(), NO_API)
 }
 
-fn api_of(variable: Option<String>, remembered: Option<Remembered>) -> Result<ApiName, Failure> {
+pub fn api_to_sign_in_to() -> Result<Api, Failure> {
+    api_of(variable(API), remembered(), NO_API_TO_SIGN_IN_TO)
+}
+
+fn api_of(
+    variable: Option<String>,
+    remembered: Option<Remembered>,
+    none: &str,
+) -> Result<Api, Failure> {
     let word = variable
         .or_else(|| remembered.map(|remembered| remembered.api))
-        .ok_or_else(|| Failure::invalid("vx does not know which API to call: sign in with vx login --api NAME, or set VIRTAX_API"))?;
+        .ok_or_else(|| Failure::invalid(none))?;
     name(&word).map_err(Failure::invalid)
 }
 
-pub fn proof(to: &ApiName) -> Result<Proof, Failure> {
+pub fn proof(to: &Api) -> Result<Proof, Failure> {
     proof_of(to, variable(KEY), remembered(), jiff::Timestamp::now())
 }
 
 fn proof_of(
-    to: &ApiName,
+    to: &Api,
     key: Option<String>,
     remembered: Option<Remembered>,
     now: jiff::Timestamp,
@@ -135,10 +149,10 @@ fn proof_of(
             Class::Forbidden,
             "nothing proves who is calling: sign in with vx login, or set VIRTAX_API_KEY",
         )
-        .detail("api", to.as_str())
+        .detail("api", to.to_string())
     };
     let remembered = remembered.ok_or_else(not_signed_in)?;
-    if remembered.api != to.as_str() {
+    if remembered.api != to.to_string() {
         return Err(not_signed_in());
     }
     if remembered.session.until <= now {
@@ -146,7 +160,7 @@ fn proof_of(
             Class::Forbidden,
             "the session has ended: sign in again with vx login",
         )
-        .detail("api", to.as_str())
+        .detail("api", to.to_string())
         .detail("person", remembered.session.person.id));
     }
     remembered
@@ -182,36 +196,59 @@ mod tests {
     #[test]
     fn the_api_is_the_variable_else_the_remembered_one() {
         assert_eq!(
-            api_of(Some("10.0.0.1".into()), Some(session()))
+            api_of(Some("10.0.0.1".into()), Some(session()), NO_API)
                 .unwrap()
-                .as_str(),
+                .to_string(),
             "10.0.0.1"
         );
         assert_eq!(
-            api_of(None, Some(session())).unwrap().as_str(),
+            api_of(None, Some(session()), NO_API).unwrap().to_string(),
             "api.example.com"
         );
-        let none = api_of(None, None).unwrap_err();
+        assert_eq!(
+            api_of(Some("https://api.example.com".into()), None, NO_API).unwrap(),
+            "https://api.example.com".parse().unwrap()
+        );
+        let none = api_of(None, None, NO_API).unwrap_err();
         assert_eq!(none.class, Class::Invalid);
         assert_eq!(
             none.reason,
             "vx does not know which API to call: sign in with vx login --api NAME, or set VIRTAX_API"
         );
-        assert!(
-            api_of(Some("api:7400".into()), None)
-                .unwrap_err()
-                .reason
-                .contains("'api:7400'")
+        for wrong in ["api:7400", "https://api.example.com:8443"] {
+            assert!(
+                api_of(Some(wrong.into()), None, NO_API)
+                    .unwrap_err()
+                    .reason
+                    .contains(&format!("'{wrong}'"))
+            );
+        }
+    }
+
+    #[test]
+    fn vx_login_without_an_api_says_to_name_one_with_api() {
+        let none = api_of(None, None, NO_API_TO_SIGN_IN_TO).unwrap_err();
+        assert_eq!(none.class, Class::Invalid);
+        assert_eq!(
+            none.reason,
+            "vx login does not know which API to sign in to: name it with vx login --api NAME, such as vx login --api https://api.virtax.example.com"
         );
     }
 
     #[test]
     fn a_key_proves_anywhere_and_a_session_only_where_it_was_made() {
-        let here: ApiName = "api.example.com".parse().unwrap();
-        let there: ApiName = "other.example.com".parse().unwrap();
+        let here: Api = "api.example.com".parse().unwrap();
+        let there: Api = "other.example.com".parse().unwrap();
+        let outside: Api = "https://api.example.com".parse().unwrap();
         let now = at("2026-12-01T00:00:00Z");
         assert!(proof_of(&there, Some("k".into()), None, now).is_ok());
         assert!(proof_of(&here, None, Some(session()), now).is_ok());
+        assert_eq!(
+            proof_of(&outside, None, Some(session()), now)
+                .unwrap_err()
+                .class,
+            Class::Forbidden
+        );
         let elsewhere = proof_of(&there, None, Some(session()), now).unwrap_err();
         assert_eq!(elsewhere.class, Class::Forbidden);
         assert_eq!(
