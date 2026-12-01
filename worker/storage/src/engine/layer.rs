@@ -1011,7 +1011,10 @@ fn clean_segment(
             let sectors = (run.sectors - done).min(CLEAN_READ / 512);
             let offset = data.len();
             data.resize(offset + (sectors * 512) as usize, 0);
-            layer.store.read(place + done * 512, &mut data[offset..])?;
+            {
+                let _reading = layer.reading();
+                layer.store.read(place + done * 512, &mut data[offset..])?;
+            }
             moving.push(Moving {
                 sector: run.sector + done,
                 sectors,
