@@ -14,6 +14,7 @@ import { SelectField } from "@/ui/select-field";
 import { DataTable, type Column, type Order } from "@/ui/table";
 import { api } from "../console";
 import { Behind, useKept } from "../current";
+import { about } from "../about";
 import { PhaseMark } from "../marks";
 import { go, replace, type Narrowed, type Place } from "../places";
 import { called, seen } from "../words";
@@ -90,12 +91,12 @@ export function Machines({ place }: { place: AtMachines }) {
   const tags = narrowing.tags;
   const machines = useKept(
     () => api.machine.list({ phase, kind, on, network, disk, labels, tags }),
-    [{ changed: "machine" }, "machine-created", "machine-removed", "machine-phase", "machine-moved"],
+    about.machine,
     [phase, kind, on, network, disk, JSON.stringify(labels), tags.join("\n")],
   );
-  const networks = useKept(() => api.network.list({}), [{ changed: "network" }, "network-created", "network-removed"], []);
-  const nodes = useKept(() => api.cluster.nodes({}), [{ changed: "node" }, "node-joined", "node-left"], []);
-  const named = useKept(async () => (disk === undefined ? undefined : api.disk.get({ disk })), [{ changed: "disk" }], [disk]);
+  const networks = useKept(() => api.network.list({}), about.network, []);
+  const nodes = useKept(() => api.cluster.nodes({}), about.node, []);
+  const named = useKept(async () => (disk === undefined ? undefined : api.disk.get({ disk })), about.disk, [disk]);
 
   const workers: NodeName[] = nodes.state === "ready" ? nodes.value.members.filter((member) => member.kind === "worker").map((member) => member.name) : [];
   const listedMachines: Placed[] = machines.state === "ready" ? machines.value.machines : [];

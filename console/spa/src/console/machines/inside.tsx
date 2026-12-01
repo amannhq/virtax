@@ -7,6 +7,7 @@ import { Section } from "@/ui/section";
 import { DataTable, type Column } from "@/ui/table";
 import { api } from "../console";
 import { useKept } from "../current";
+import { about } from "../about";
 import { go } from "../places";
 import { called } from "../words";
 import { doing } from "./actions";
@@ -55,7 +56,7 @@ export function Inside({ machine }: { machine: Placed }) {
   const inside: Runs = machine.inside ?? {};
   const change = (form: "environment" | "services") => doing(machine.id, form, "inside");
   const envFrom = inside.envFrom ?? [];
-  const stores = useKept(async () => (envFrom.length > 0 ? api.secret.listStores({}) : { stores: [] }), [{ changed: "store" }], [envFrom.join("\n")]);
+  const stores = useKept(async () => (envFrom.length > 0 ? api.secret.listStores({}) : { stores: [] }), about.store, [envFrom.join("\n")]);
   const storeCalled = (id: string) => {
     const store = stores.state === "ready" ? stores.value.stores.find((one) => one.id === id) : undefined;
     return store ? called(store, store.id) : id;

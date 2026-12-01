@@ -11,12 +11,13 @@ import { Awaits } from "@/ui/gives-way";
 import { Skeleton } from "@/ui/skeleton";
 import { api } from "../console";
 import { useKept } from "../current";
+import { about } from "../about";
 import { called } from "../words";
 import { gatewayCalled } from "./gateway-actions";
 import { machineCalled, useMachineNames } from "./machine-name";
 
 export function OciMachineField({ holds, set, optional }: { holds: MachineId | undefined; set: (machine: MachineId | undefined) => void; optional?: boolean }) {
-  const all = useKept(() => api.machine.list({ kind: "oci" }), [{ changed: "machine" }, "machine-created", "machine-removed"], []);
+  const all = useKept(() => api.machine.list({ kind: "oci" }), about.machine, []);
   return (
     <Awaits loading={all} waiting={<Skeleton shape="button" />}>
       {(value) => <OciMachines holds={holds} set={set} optional={optional} machines={value.machines.filter((one) => one.shape.kind === "oci")} />}

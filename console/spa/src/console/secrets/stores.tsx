@@ -9,6 +9,7 @@ import { PageHeading } from "@/ui/page-heading";
 import { DataTable, type Order } from "@/ui/table";
 import { api } from "../console";
 import { Behind, useKept } from "../current";
+import { about } from "../about";
 import { go, replace, type Place } from "../places";
 import { called, seen } from "../words";
 import { forEachStore, storeActions, type StoreForm } from "./actions";
@@ -23,7 +24,7 @@ export function Stores({ place }: { place: Extract<Place, { at: "secrets" }> }) 
   const labels = Object.keys(narrowing.labels).length > 0 ? narrowing.labels : undefined;
   const tags = narrowing.tags.length > 0 ? narrowing.tags : undefined;
 
-  const stores = useKept(() => api.secret.listStores({ labels, tags }), [{ changed: "store" }], [JSON.stringify(labels), JSON.stringify(tags)]);
+  const stores = useKept(() => api.secret.listStores({ labels, tags }), about.store, [JSON.stringify(labels), JSON.stringify(tags)]);
   const all = stores.state === "ready" ? stores.value.stores : [];
 
   const toSheet = (store: SecretStore) => go({ at: "secrets", open: store.id, narrowed: place.narrowed });

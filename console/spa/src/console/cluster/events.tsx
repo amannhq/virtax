@@ -9,10 +9,10 @@ import { SelectField } from "@/ui/select-field";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../console";
 import { useKept } from "../current";
+import { about as listens } from "../about";
 import { replace, type Place } from "../places";
 import { called } from "../words";
 import { EventWords, stress } from "./event";
-import { aboutNodes } from "./nodes";
 
 export { EventWords, stress };
 
@@ -101,9 +101,9 @@ export function Events({ place }: { place: Here }) {
   const [following, setFollowing] = useState(true);
   const followed = useEvents({ machine, node });
   const events: Loading<Event[]> = followed.state === "ready" && kind !== undefined ? { ...followed, value: followed.value.filter((event) => about(event) === kind) } : followed;
-  const listed = useKept(() => api.machine.list({}), [{ changed: "machine" }, "machine-created", "machine-removed"], []);
+  const listed = useKept(() => api.machine.list({}), listens.machine, []);
   const machines: Placed[] = listed.state === "ready" ? listed.value.machines : [];
-  const nodes = useKept(() => api.cluster.nodes({}), aboutNodes, []);
+  const nodes = useKept(() => api.cluster.nodes({}), listens.node, []);
   const members: Member[] = nodes.state === "ready" ? nodes.value.members : [];
 
   const narrowed = (about: About | undefined) => {

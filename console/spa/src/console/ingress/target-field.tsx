@@ -7,6 +7,7 @@ import { Awaits } from "@/ui/gives-way";
 import { Skeleton } from "@/ui/skeleton";
 import { api } from "../console";
 import { useKept } from "../current";
+import { about } from "../about";
 import { called } from "../words";
 
 export type Aim = { machine?: MachineId; net?: NetName; port?: number };
@@ -22,7 +23,7 @@ export function aimed(aim: Aim): { machine: MachineId; net: NetName; port: numbe
 type Props = { holds: Aim; set: (next: Aim) => void; nets: boolean; optional?: boolean };
 
 export function MachinePortField(props: Props) {
-  const all = useKept(() => api.machine.list({}), [{ changed: "machine" }, "machine-created", "machine-removed"], []);
+  const all = useKept(() => api.machine.list({}), about.machine, []);
   return (
     <Awaits loading={all} waiting={<Skeleton shape="button" />}>
       {(value) => <Machines {...props} machines={value.machines} />}

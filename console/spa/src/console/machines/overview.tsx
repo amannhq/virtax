@@ -9,6 +9,7 @@ import { Moment } from "@/ui/moment";
 import { Section } from "@/ui/section";
 import { api } from "../console";
 import { useKept } from "../current";
+import { about } from "../about";
 import { PhaseMark } from "../marks";
 import { go } from "../places";
 import { called } from "../words";
@@ -16,7 +17,7 @@ import { doing } from "./actions";
 
 export function Overview({ machine }: { machine: Placed }) {
   const boot = machine.shape.devices.find((device): device is BlockDevice => device.kind === "block" && device.name === bootBlock);
-  const disk = useKept(async () => (boot ? api.disk.get({ disk: boot.disk }) : undefined), [{ changed: "disk" }, "disk-ready", "disk-removed"], [boot?.disk]);
+  const disk = useKept(async () => (boot ? api.disk.get({ disk: boot.disk }) : undefined), about.disk, [boot?.disk]);
   const efi = machine.shape.kind === "efi";
   const running = machine.phase === "running";
   return (

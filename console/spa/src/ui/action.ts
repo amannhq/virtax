@@ -31,6 +31,18 @@ const most = 8;
 
 let acting: Acting = { busy: new Set() };
 const listeners = new Set<() => void>();
+const answered = new Set<() => void>();
+
+export function whenAnswered(heard: () => void): () => void {
+  answered.add(heard);
+  return () => {
+    answered.delete(heard);
+  };
+}
+
+export function acted(): void {
+  for (const heard of answered) heard();
+}
 
 function change(next: Acting) {
   acting = next;
@@ -61,6 +73,7 @@ export async function act(action: Action): Promise<void> {
   const going = action.asks ? await confirm(action.asks) : true;
   if (!going) return;
   const answer = await answerOf(action.does);
+  acted();
   if (failed(answer)) {
     tell({ tone: "failed", says: `${action.label} did not work`, failures: [answer as Failure] });
     return;
@@ -93,6 +106,7 @@ export async function actOnEach<Row>(action: ForEach<Row>, rows: Row[]): Promise
   };
   await Promise.all(Array.from({ length: Math.min(most, taken.length) }, worker));
   change({ busy: acting.busy });
+  acted();
 
   const worked = taken.filter((_, index) => !failed(answers[index]));
   const missed = taken.filter((_, index) => failed(answers[index]));

@@ -13,6 +13,7 @@ import { Sheet } from "@/ui/sheet";
 import { Skeleton } from "@/ui/skeleton";
 import { api } from "../console";
 import { settled, useKept } from "../current";
+import { about } from "../about";
 import { Describe } from "../describe";
 import { CertificateMark, HostMark } from "../marks";
 import { close, go, type Place } from "../places";
@@ -43,13 +44,13 @@ function taken(id: HostId): HostForm | undefined {
 }
 
 export function HostSheet({ id }: { id: HostId }) {
-  const host = useKept(() => api.host.get({ host: id }), [{ changed: "host" }], [id]);
+  const host = useKept(() => api.host.get({ host: id }), about.host, [id]);
   const [doing, open] = useState<HostForm | undefined>(() => taken(id));
   const it = host.state === "ready" ? host.value : undefined;
   const certificateId = it && it.mode !== "pass" ? it.certificate : undefined;
   const certificate = useKept(
     () => (certificateId === undefined ? Promise.resolve(undefined) : api.certificate.get({ certificate: certificateId })),
-    [{ changed: "certificate" }],
+    about.certificate,
     [certificateId],
   );
   useMachineNames();
