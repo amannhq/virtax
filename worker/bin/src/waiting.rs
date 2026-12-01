@@ -76,14 +76,6 @@ fn waiting() -> &'static Waiting {
 }
 
 fn set(machine: &MachineId, source: Source, why: Option<String>) {
-    #[cfg(test)]
-    if let Some(why) = &why {
-        said().lock().unwrap_or_else(PoisonError::into_inner).push((
-            machine.clone(),
-            source,
-            why.clone(),
-        ));
-    }
     let waiting = waiting();
     let mut reasons = waiting
         .reasons
@@ -124,25 +116,6 @@ pub fn holds(machine: &MachineId, source: Source) -> bool {
         .0
         .get(machine)
         .is_some_and(|reasons| reasons.contains_key(&source))
-}
-
-#[cfg(test)]
-fn said() -> &'static Mutex<Vec<(MachineId, Source, String)>> {
-    static SAID: OnceLock<Mutex<Vec<(MachineId, Source, String)>>> = OnceLock::new();
-    SAID.get_or_init(Mutex::default)
-}
-
-/// Everything `source` said held `machine` back, in the order said, what
-/// is over included.
-#[cfg(test)]
-pub fn ever_said(machine: &MachineId, source: Source) -> Vec<String> {
-    said()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .filter(|(of, by, _)| of == machine && *by == source)
-        .map(|(_, _, why)| why.clone())
-        .collect()
 }
 
 /// What `source` says holds `machine` back.
