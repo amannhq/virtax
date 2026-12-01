@@ -58,6 +58,7 @@ message NoSuchMachine {
 
 message WrongPhase {
   Phase phase = 1;
+  optional Phase toward = 2;
 }
 
 message NameInUse {
