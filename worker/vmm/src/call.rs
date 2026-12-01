@@ -82,39 +82,87 @@ pub async fn call(
     channel: Channel,
     said: impl Stream<Item = Result<CallRequest, Status>> + Send + 'static,
 ) -> Result<Response<Answers>, Status> {
+    call_with_parent(channel, said, None).await
+}
+
+pub async fn call_with_parent(
+    channel: Channel,
+    said: impl Stream<Item = Result<CallRequest, Status>> + Send + 'static,
+    parent: Option<opentelemetry::Context>,
+) -> Result<Response<Answers>, Status> {
+    use tracing::Instrument;
+    use tracing_opentelemetry::OpenTelemetrySpanExt;
+    use virtax_program::telemetry::grpc::{
+        GuestCallKind, classify_guest_method, finish_grpc_span, split_grpc_path,
+    };
+
     let mut said = Box::pin(said);
     let first =
         said.next().await.transpose()?.ok_or_else(|| {
             Status::invalid_argument("a call names its method in its first message")
         })?;
     let path = method(&first.method)?;
-    let messages = tokio_stream::iter(first.said)
-        .chain(
-            said.map_while(Result::ok)
-                .filter_map(|request| request.said),
-        )
-        .map(|characters| Bytes::from(characters.bytes));
-    let mut client = tonic::client::Grpc::new(channel)
-        .max_decoding_message_size(usize::MAX)
-        .max_encoding_message_size(usize::MAX);
-    client
-        .ready()
-        .await
-        .map_err(|error| Status::unavailable(format!("the machine cannot be reached: {error}")))?;
-    let (metadata, answers, _) = client
-        .streaming(tonic::Request::new(messages), path, Raw)
-        .await?
-        .into_parts();
-    let answers: Answers = Box::pin(answers.map(|answer| {
-        answer.map(|bytes| Characters {
-            bytes: bytes.to_vec(),
-        })
-    }));
-    Ok(Response::from_parts(
-        metadata,
-        answers,
-        tonic::Extensions::default(),
-    ))
+    let span = match classify_guest_method(&first.method) {
+        GuestCallKind::Traced => {
+            let (service, op) = split_grpc_path(&first.method);
+            let name = format!("{service}/{op}");
+            let span = tracing::info_span!(
+                parent: None,
+                "grpc.server",
+                otel.name = %name,
+                otel.kind = "server",
+                rpc.system = "grpc",
+                rpc.service = %service,
+                rpc.method = %op,
+            );
+            if let Some(parent) = parent {
+                let _ = span.set_parent(parent);
+            }
+            Some(span)
+        }
+        GuestCallKind::Streaming => None,
+    };
+    let run = async move {
+        let messages = tokio_stream::iter(first.said)
+            .chain(
+                said.map_while(Result::ok)
+                    .filter_map(|request| request.said),
+            )
+            .map(|characters| Bytes::from(characters.bytes));
+        let mut client = tonic::client::Grpc::new(channel)
+            .max_decoding_message_size(usize::MAX)
+            .max_encoding_message_size(usize::MAX);
+        client.ready().await.map_err(|error| {
+            Status::unavailable(format!("the machine cannot be reached: {error}"))
+        })?;
+        let (metadata, answers, _) = client
+            .streaming(tonic::Request::new(messages), path, Raw)
+            .await?
+            .into_parts();
+        let answers: Answers = Box::pin(answers.map(|answer| {
+            answer.map(|bytes| Characters {
+                bytes: bytes.to_vec(),
+            })
+        }));
+        Ok(Response::from_parts(
+            metadata,
+            answers,
+            tonic::Extensions::default(),
+        ))
+    };
+    let result: Result<Response<Answers>, Status> = match &span {
+        Some(span) => run.instrument(span.clone()).await,
+        None => run.await,
+    };
+    if let Some(span) = &span {
+        match &result {
+            Ok(_) => finish_grpc_span(span, 0, None, true),
+            Err(status) => {
+                finish_grpc_span(span, status.code() as i32, Some(status.message()), true)
+            }
+        }
+    }
+    result
 }
 
 #[cfg(test)]

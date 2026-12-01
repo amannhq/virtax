@@ -45,6 +45,7 @@ impl From<Order> for wire::Ordered {
                 Order::Fetch(point) => O::Fetch(wire::OrderFetch { point: point.0 }),
                 Order::Drop(volume) => O::Drop(wire::OrderDrop { volume: volume.0 }),
             }),
+            trace: None,
         }
     }
 }

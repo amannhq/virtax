@@ -289,6 +289,14 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
                     }
                     let (api, asking) = (api.clone(), asking.clone());
                     tokio::spawn(async move {
+                        use tracing::Instrument;
+                        let span = tracing::info_span!(
+                            parent: None,
+                            "virtax.certificate.obtain",
+                            otel.name = virtax_program::telemetry::metrics::spans::CERTIFICATE_OBTAIN,
+                            "virtax.certificate.id" = %id,
+                        );
+                        async move {
                         tracing::info!(
                             certificate = id,
                             issuer = acme.name.as_str(),
@@ -312,6 +320,9 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
                             .expect("the certificates asked for are not poisoned")
                             .busy
                             .remove(&id);
+                        }
+                        .instrument(span)
+                        .await;
                     });
                     continue;
                 }

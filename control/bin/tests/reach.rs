@@ -189,6 +189,7 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
                         ..Default::default()
                     })),
                 }),
+                trace: None,
             })
             .await
             .unwrap();

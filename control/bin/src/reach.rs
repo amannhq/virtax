@@ -149,8 +149,16 @@ impl Api {
                 }
             }
         });
+        let mut req = tonic::Request::new(ReceiverStream::new(receive));
+        if virtax_program::telemetry::grpc::classify_guest_method(method)
+            == virtax_program::telemetry::grpc::GuestCallKind::Traced
+        {
+            use tracing_opentelemetry::OpenTelemetrySpanExt;
+            let cx = tracing::Span::current().context();
+            virtax_program::telemetry::propagate::inject_grpc(&cx, req.metadata_mut());
+        }
         let answered = reach
-            .call(ReceiverStream::new(receive))
+            .call(req)
             .await
             .map_err(|status| {
                 if lost(&status) {

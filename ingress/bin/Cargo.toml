@@ -37,7 +37,8 @@ virtax-cluster.workspace = true
 virtax-init-proto.workspace = true
 virtax-machine.workspace = true
 virtax-network.workspace = true
-virtax-program.workspace = true
+opentelemetry.workspace = true
+virtax-program = { workspace = true, features = ["otel"] }
 
 [build-dependencies]
 protox.workspace = true

@@ -346,6 +346,7 @@ pub struct Common {
     pub dead_after: Seconds,
     #[serde(default = "an_hour")]
     pub left_behind: Seconds,
+    pub telemetry: Option<virtax_program::telemetry::TelemetryConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -571,6 +572,12 @@ pub enum Unreadable {
         #[source]
         source: OnlyMissing,
     },
+    #[error("invalid telemetry configuration in {}", path.display())]
+    Telemetry {
+        path: PathBuf,
+        #[source]
+        source: virtax_program::telemetry::ConfigError,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -620,6 +627,14 @@ impl Configuration {
             path: path.to_owned(),
             source,
         })?;
+        if let Some(telemetry) = &configuration.common.telemetry {
+            virtax_program::telemetry::config::validate_config(telemetry).map_err(|source| {
+                Unreadable::Telemetry {
+                    path: path.to_owned(),
+                    source,
+                }
+            })?;
+        }
         configuration
             .check()
             .map_err(|source| Unreadable::Unusable {

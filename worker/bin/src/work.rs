@@ -165,6 +165,7 @@ struct Running {
     altered: alter::Altered,
     telling: Option<Telling>,
     begun: Arc<AtomicBool>,
+    begun_since: Arc<Mutex<Option<Instant>>>,
     given: Given,
     after: After,
     library_checked: Arc<AtomicBool>,
@@ -235,6 +236,8 @@ struct Shared<C, P> {
     sent: Mutex<BTreeMap<PointId, Saved>>,
     guests: crate::services::Guests,
     library: Option<crate::services::library::Library>,
+    vmm_telemetry: Option<virtax_program::telemetry::VmmForwarder>,
+    telemetry_attached: Arc<Mutex<BTreeSet<PathBuf>>>,
     wake: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
@@ -362,6 +365,7 @@ fn found_running(
         altered: alter::Altered::default(),
         telling: None,
         begun: Arc::new(AtomicBool::new(true)),
+        begun_since: Arc::new(Mutex::new(None)),
         given: Given::default(),
         after: After::default(),
         library_checked: Arc::default(),
@@ -381,7 +385,7 @@ async fn found_again<C: Cluster, P: Processes>(
         .expect("the sockets are not poisoned")
         .get(id)
         .cloned()?;
-    let mut orders = vmm::vmm_client::VmmClient::new(virtax_program::unix_channel(&socket));
+    let mut orders = crate::vmm::orders(&socket);
     match holding(&mut orders).await {
         Ok(Holding::Machine(held, phase, has, boots)) if held == *id => {
             Some(found_running(socket, orders, phase, has, boots))
@@ -473,6 +477,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 sent: Mutex::default(),
                 guests: crate::services::Guests::default(),
                 library: None,
+                vmm_telemetry: None,
+                telemetry_attached: Arc::new(Mutex::new(BTreeSet::new())),
                 wake,
             }),
             slots: BTreeMap::new(),
@@ -496,6 +502,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     #[must_use]
     pub fn with_library(mut self, library: Option<crate::services::library::Library>) -> Self {
         self.shared_mut().library = library;
+        self
+    }
+
+    pub fn with_vmm_telemetry(
+        mut self,
+        vmm_telemetry: Option<virtax_program::telemetry::VmmForwarder>,
+    ) -> Self {
+        self.shared_mut().vmm_telemetry = vmm_telemetry;
         self
     }
 
@@ -569,14 +583,16 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .collect();
         sockets.sort();
         for socket in sockets {
-            let mut orders = vmm::vmm_client::VmmClient::new(virtax_program::unix_channel(&socket));
+            let mut orders = crate::vmm::orders(&socket);
             match holding(&mut orders).await {
                 Ok(Holding::Nothing) => {
                     tracing::info!(socket = %socket.display(), "found a spare vmm");
+                    self.shared.attach_vmm_telemetry(&socket, orders);
                     lock(&self.shared.spares).push(socket);
                 }
                 Ok(Holding::Machine(id, phase, has, boots)) => {
                     tracing::info!(%id, %phase, socket = %socket.display(), "found a machine running");
+                    self.shared.attach_vmm_telemetry(&socket, orders.clone());
                     self.shared.sockets_insert(&id, &socket);
                     let slot = self.slots.entry(id).or_default();
                     slot.seen = Some(Seen {
@@ -792,6 +808,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         if let Err(error) = self.stock().await {
             tracing::error!("{error:#}");
         }
+        record_machine_counts(&state, &node);
     }
 
     /// The disks of every machine this worker has or works on, as the state
@@ -1010,39 +1027,78 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         }
         let (cluster, making_now) = (self.shared.parts.cluster.clone(), self.making.clone());
         let (disk, source, layer) = (disk.clone(), source.clone(), layer.clone());
+        let trace = cluster.disk_trace(&disk);
+        let position = cluster.position();
+        let source_kind = match &source {
+            Source::Empty { .. } => "empty",
+            Source::Image { .. } => "image",
+            Source::Url { .. } => "url",
+        };
+        let is_image = matches!(source, Source::Image { .. });
+        let pos = trace.as_ref().map_or(position, |(at, _)| *at);
+        let span = tracing::info_span!(
+            parent: None,
+            "virtax.disk.make",
+            otel.name = virtax_program::telemetry::metrics::spans::DISK_MAKE,
+            "virtax.disk.id" = %disk,
+            "virtax.disk.source" = source_kind,
+            "virtax.raft.position" = pos as i64,
+        );
+        if let Some((_, tc)) = trace {
+            virtax_program::telemetry::propagate::link_span(&span, Some(&tc));
+        }
         tokio::spawn(async move {
-            tracing::info!(%disk, ?source, %layer, "making a disk");
-            let hooks = Arc::new(ClusterHooks {
-                cluster: cluster.clone(),
-                runtime: tokio::runtime::Handle::current(),
-                disk: disk.clone(),
-                meanwhile: crate::maker::meanwhile(&source),
-                short: std::sync::atomic::AtomicBool::new(false),
-            });
-            if hooks.meanwhile.is_some() {
-                hooks.waiting(hooks.meanwhile.clone());
+            use tracing::Instrument;
+            async move {
+                tracing::info!(%disk, ?source, %layer, "making a disk");
+                let started = Instant::now();
+                let hooks = Arc::new(ClusterHooks {
+                    cluster: cluster.clone(),
+                    runtime: tokio::runtime::Handle::current(),
+                    disk: disk.clone(),
+                    meanwhile: crate::maker::meanwhile(&source),
+                    short: std::sync::atomic::AtomicBool::new(false),
+                });
+                if hooks.meanwhile.is_some() {
+                    hooks.waiting(hooks.meanwhile.clone());
+                }
+                let making = Arc::clone(&hooks);
+                let made = tokio::task::spawn_blocking(move || maker.make(&source, &layer, making))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|made| made);
+                hooks.done();
+                if is_image {
+                    let outcome = if made.is_ok() { "ok" } else { "error" };
+                    opentelemetry::global::meter("virtax-worker")
+                        .f64_histogram(
+                            virtax_program::telemetry::metrics::worker::IMAGE_CONVERT_DURATION,
+                        )
+                        .with_unit("s")
+                        .build()
+                        .record(
+                            started.elapsed().as_secs_f64(),
+                            &[opentelemetry::KeyValue::new("virtax.outcome", outcome)],
+                        );
+                }
+                cluster.register(match made {
+                    Ok(made) => Change::DiskReady {
+                        disk: disk.clone(),
+                        size: made.size,
+                        says: made.says,
+                    },
+                    Err(error) => Change::DiskFailed {
+                        disk: disk.clone(),
+                        why: format!("{error:#}"),
+                    },
+                });
+                making_now
+                    .lock()
+                    .expect("the disks being made are not poisoned")
+                    .remove(&disk);
             }
-            let making = Arc::clone(&hooks);
-            let made = tokio::task::spawn_blocking(move || maker.make(&source, &layer, making))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|made| made);
-            hooks.done();
-            cluster.register(match made {
-                Ok(made) => Change::DiskReady {
-                    disk: disk.clone(),
-                    size: made.size,
-                    says: made.says,
-                },
-                Err(error) => Change::DiskFailed {
-                    disk: disk.clone(),
-                    why: format!("{error:#}"),
-                },
-            });
-            making_now
-                .lock()
-                .expect("the disks being made are not poisoned")
-                .remove(&disk);
+            .instrument(span)
+            .await;
         });
     }
 
@@ -1144,7 +1200,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .vmms
                 .join(format!("{}.sock", fresh("vmm")));
             self.shared.parts.processes.spawn(&socket)?;
-            crate::vmm::connect(&socket).await?;
+            let orders = crate::vmm::connect(&socket).await?;
+            self.shared.attach_vmm_telemetry(&socket, orders);
             tracing::info!(socket = %socket.display(), "a spare vmm is started");
             lock(&self.shared.spares).push(socket);
         }
@@ -1155,6 +1212,17 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 impl<C: Cluster, P: Processes> Shared<C, P> {
     fn node(&self) -> NodeName {
         self.parts.cluster.node().clone()
+    }
+
+    fn attach_vmm_telemetry(&self, socket: &Path, orders: Orders) {
+        if let Some(forwarder) = &self.vmm_telemetry {
+            crate::vmm::spawn_telemetry_pump(
+                orders,
+                forwarder.clone(),
+                socket.to_path_buf(),
+                Arc::clone(&self.telemetry_attached),
+            );
+        }
     }
 
     fn report(&self, machine: &MachineId, to: Phase) {
@@ -1357,9 +1425,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             let Some(socket) = popped else {
                 break;
             };
-            let mut orders = vmm::vmm_client::VmmClient::new(virtax_program::unix_channel(&socket));
+            let mut orders = crate::vmm::orders(&socket);
             match holding(&mut orders).await {
-                Ok(Holding::Nothing) => return Ok((socket, orders)),
+                Ok(Holding::Nothing) => {
+                    self.attach_vmm_telemetry(&socket, orders.clone());
+                    return Ok((socket, orders));
+                }
                 Ok(Holding::Machine(..)) | Err(_) => {
                     tracing::warn!(socket = %socket.display(), "a spare vmm is not spare any more");
                 }
@@ -1368,6 +1439,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let socket = self.parts.paths.vmms.join(format!("{}.sock", fresh("vmm")));
         self.parts.processes.spawn(&socket)?;
         let orders = crate::vmm::connect(&socket).await?;
+        self.attach_vmm_telemetry(&socket, orders.clone());
         Ok((socket, orders))
     }
 
@@ -1432,10 +1504,30 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     }
                 }
                 for (point, found) in captures {
+                    use tracing::Instrument;
                     if self.running.is_none() {
                         break;
                     }
-                    match self.capture(&point, &found).await {
+                    let trace = self
+                        .parts
+                        .cluster
+                        .point_trace(&point)
+                        .or_else(|| self.parts.cluster.machine_trace(&found.of));
+                    let pos = trace
+                        .as_ref()
+                        .map_or(self.parts.cluster.position(), |(at, _)| *at);
+                    let span = tracing::info_span!(
+                        parent: None,
+                        "virtax.machine.capture",
+                        otel.name = virtax_program::telemetry::metrics::spans::MACHINE_CAPTURE,
+                        "virtax.machine.id" = %found.of,
+                        "virtax.point.id" = %point,
+                        "virtax.raft.position" = pos as i64,
+                    );
+                    if let Some((_, tc)) = trace {
+                        virtax_program::telemetry::propagate::link_span(&span, Some(&tc));
+                    }
+                    match self.capture(&point, &found).instrument(span).await {
                         Ok(_) => {
                             tracing::info!(%point, machine = %found.of, "captured");
                             captured.push(point);
@@ -1628,21 +1720,69 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if wanted.wanted != Phase::Hibernated {
             lock(&self.called_off).remove(id);
         }
+        use tracing::Instrument;
+        let machine_span =
+            |name: &'static str, extra_point: Option<&PointId>, extra_node: Option<&NodeName>| {
+                let trace = self.parts.cluster.machine_trace(id);
+                let pos = trace
+                    .as_ref()
+                    .map_or(self.parts.cluster.position(), |(at, _)| *at);
+                let span = match (extra_point, extra_node) {
+                    (Some(point), _) => tracing::info_span!(
+                        parent: None,
+                        "virtax.machine",
+                        otel.name = name,
+                        "virtax.machine.id" = %id,
+                        "virtax.point.id" = %point,
+                        "virtax.raft.position" = pos as i64,
+                    ),
+                    (None, Some(node)) => tracing::info_span!(
+                        parent: None,
+                        "virtax.machine",
+                        otel.name = name,
+                        "virtax.machine.id" = %id,
+                        "virtax.node.name" = %node,
+                        "virtax.raft.position" = pos as i64,
+                    ),
+                    (None, None) => tracing::info_span!(
+                        parent: None,
+                        "virtax.machine",
+                        otel.name = name,
+                        "virtax.machine.id" = %id,
+                        "virtax.raft.position" = pos as i64,
+                    ),
+                };
+                if let Some((_, tc)) = trace {
+                    virtax_program::telemetry::propagate::link_span(&span, Some(&tc));
+                }
+                span
+            };
         match (local, wanted.wanted) {
             (None, Phase::Running | Phase::Paused) => {
-                self.start(state, id, wanted).await?;
-                self.tell(id, wanted);
-                match wanted.wanted {
-                    Phase::Paused => {
-                        if self.running.as_ref().map(|running| running.phase) != Some(Phase::Paused)
-                        {
-                            self.order(Steer::Pause).await?;
+                let span_name = match &wanted.from {
+                    Some(_) => virtax_program::telemetry::metrics::spans::MACHINE_CARRY_ON,
+                    None => virtax_program::telemetry::metrics::spans::MACHINE_START,
+                };
+                let span = machine_span(span_name, wanted.from.as_ref(), None);
+                async {
+                    self.start(state, id, wanted).await?;
+                    self.tell(id, wanted);
+                    match wanted.wanted {
+                        Phase::Paused => {
+                            if self.running.as_ref().map(|running| running.phase)
+                                != Some(Phase::Paused)
+                            {
+                                self.order(Steer::Pause).await?;
+                            }
+                            self.report(id, Phase::Paused);
                         }
-                        self.report(id, Phase::Paused);
+                        _ if wanted.begin.is_none() => self.report(id, wanted.wanted),
+                        _ => {}
                     }
-                    _ if wanted.begin.is_none() => self.report(id, wanted.wanted),
-                    _ => {}
+                    Ok::<_, anyhow::Error>(())
                 }
+                .instrument(span)
+                .await?;
             }
             (None, Phase::Stopped) => {
                 let holds = lock(&self.held)
@@ -1668,17 +1808,27 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 self.report(id, Phase::Stopped);
             }
             (Some(phase), Phase::Stopped) => {
-                let gently = wanted.gently.filter(|_| phase == Phase::Running);
-                let power_button = match (gently, &wanted.begin) {
-                    (Some(grace), Some(_)) => {
-                        self.shut_down(id, grace).await;
-                        None
-                    }
-                    (gently, _) => gently,
-                };
-                self.order(Steer::Stop { power_button }).await?;
-                self.give_up_machine(id, Leaving::Stays).await?;
-                self.report(id, Phase::Stopped);
+                let span = machine_span(
+                    virtax_program::telemetry::metrics::spans::MACHINE_STOP,
+                    None,
+                    None,
+                );
+                async {
+                    let gently = wanted.gently.filter(|_| phase == Phase::Running);
+                    let power_button = match (gently, &wanted.begin) {
+                        (Some(grace), Some(_)) => {
+                            self.shut_down(id, grace).await;
+                            None
+                        }
+                        (gently, _) => gently,
+                    };
+                    self.order(Steer::Stop { power_button }).await?;
+                    self.give_up_machine(id, Leaving::Stays).await?;
+                    self.report(id, Phase::Stopped);
+                    Ok::<_, anyhow::Error>(())
+                }
+                .instrument(span)
+                .await?;
             }
             (Some(phase @ (Phase::Running | Phase::Paused)), Phase::Hibernated)
                 if lock(&self.called_off).contains(id) =>
@@ -1689,19 +1839,44 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
             (Some(_), Phase::Hibernated) => {
-                self.hibernate(state, id).await?;
+                let span = machine_span(
+                    virtax_program::telemetry::metrics::spans::MACHINE_HIBERNATE,
+                    None,
+                    None,
+                );
+                self.hibernate(state, id).instrument(span).await?;
             }
             (Some(Phase::Running), Phase::Paused) => {
-                self.order(Steer::Pause).await?;
-                self.report(id, Phase::Paused);
+                let span = machine_span(
+                    virtax_program::telemetry::metrics::spans::MACHINE_PAUSE,
+                    None,
+                    None,
+                );
+                async {
+                    self.order(Steer::Pause).await?;
+                    self.report(id, Phase::Paused);
+                    Ok::<_, anyhow::Error>(())
+                }
+                .instrument(span)
+                .await?;
             }
             (Some(Phase::Paused), Phase::Running) => {
-                self.order(Steer::Resume).await?;
-                self.alter(state, id, wanted).await;
-                self.tell(id, wanted);
-                if self.reached(wanted) {
-                    self.report(id, Phase::Running);
+                let span = machine_span(
+                    virtax_program::telemetry::metrics::spans::MACHINE_RESUME,
+                    None,
+                    None,
+                );
+                async {
+                    self.order(Steer::Resume).await?;
+                    self.alter(state, id, wanted).await;
+                    self.tell(id, wanted);
+                    if self.reached(wanted) {
+                        self.report(id, Phase::Running);
+                    }
+                    Ok::<_, anyhow::Error>(())
                 }
+                .instrument(span)
+                .await?;
             }
             (Some(phase @ (Phase::Running | Phase::Paused)), wanted_phase)
                 if phase == wanted_phase
@@ -1711,7 +1886,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         .is_some_and(|to| *to != self.shared.node()) =>
             {
                 let to = wanted.moving.clone().expect("the machine is moving");
-                self.move_out(id, wanted, &to).await?;
+                let span = machine_span(
+                    virtax_program::telemetry::metrics::spans::MACHINE_MOVE,
+                    None,
+                    Some(&to),
+                );
+                self.move_out(id, wanted, &to).instrument(span).await?;
             }
             (Some(phase @ (Phase::Running | Phase::Paused)), _) => {
                 if phase == Phase::Running {
@@ -1773,6 +1953,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .filter(|_| !running.library_checked.load(Ordering::Acquire));
         let library_checked = Arc::clone(&running.library_checked);
         let begun = Arc::clone(&running.begun);
+        let begun_since = Arc::clone(&running.begun_since);
         let answered = Arc::new(AtomicBool::new(false));
         let answering = Arc::clone(&answered);
         let report =
@@ -1786,9 +1967,26 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     },
                 )
             });
+        let current_span = tracing::Span::current();
         let task = tokio::spawn(async move {
+            use tracing::Instrument;
+            async move {
             gaining.await;
             telling.await;
+            if let Some(since) = begun_since
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            {
+                opentelemetry::global::meter("virtax-worker")
+                    .f64_histogram(virtax_program::telemetry::metrics::worker::MACHINE_BEGIN_DURATION)
+                    .with_unit("s")
+                    .build()
+                    .record(
+                        since.elapsed().as_secs_f64(),
+                        &[opentelemetry::KeyValue::new("virtax.outcome", "ok")],
+                    );
+            }
             answering.store(true, Ordering::Release);
             if let Some(library) = library {
                 match crate::services::library::ensure(&machine, &mut told_orders, &library).await {
@@ -1806,6 +2004,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             if let Some((cluster, running)) = report {
                 cluster.register(running);
             }
+            }
+            .instrument(current_span)
+            .await;
         })
         .abort_handle();
         running.telling = Some(Telling {
@@ -2107,16 +2308,51 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 assets: crate::services::guest::with_parts(assets(&wanted.boot), &services),
             }),
         };
+        let machine_kind = match (&wanted.boot, &wanted.begin) {
+            (_, Some(_)) => "oci",
+            (Boot::Firmware { .. }, None) => "efi",
+            (Boot::Kernel { .. }, None) => "kernel",
+        };
+        let mut begin_started_at = None;
         let started = async {
             orders
                 .take(request)
                 .await
                 .map_err(refused("take the machine"))?;
-            let busy = orders
+            let vmm_start_at = Instant::now();
+            if wanted.begin.is_some() {
+                begin_started_at = Some(vmm_start_at);
+            }
+            let start_res = orders
                 .start(vmm::StartRequest {
                     paused: (wanted.wanted == Phase::Paused).then_some(true),
                 })
-                .await
+                .await;
+            let outcome = if start_res.is_ok() { "ok" } else { "error" };
+            opentelemetry::global::meter("virtax-worker")
+                .f64_histogram(virtax_program::telemetry::metrics::worker::VMM_START_DURATION)
+                .with_unit("s")
+                .build()
+                .record(
+                    vmm_start_at.elapsed().as_secs_f64(),
+                    &[
+                        opentelemetry::KeyValue::new("virtax.machine.kind", machine_kind),
+                        opentelemetry::KeyValue::new("virtax.outcome", outcome),
+                    ],
+                );
+            if start_res.is_err() && wanted.begin.is_some() {
+                opentelemetry::global::meter("virtax-worker")
+                    .f64_histogram(
+                        virtax_program::telemetry::metrics::worker::MACHINE_BEGIN_DURATION,
+                    )
+                    .with_unit("s")
+                    .build()
+                    .record(
+                        vmm_start_at.elapsed().as_secs_f64(),
+                        &[opentelemetry::KeyValue::new("virtax.outcome", "error")],
+                    );
+            }
+            let busy = start_res
                 .map_err(refused("start the machine"))?
                 .into_inner();
             Ok::<_, anyhow::Error>((
@@ -2139,6 +2375,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 altered: alter::Altered::default(),
                 telling: None,
                 begun: Arc::new(AtomicBool::new(false)),
+                begun_since: Arc::new(Mutex::new(begin_started_at)),
                 given: Arc::new(Mutex::new(
                     services.into_iter().map(|(service, _)| service).collect(),
                 )),
@@ -3036,6 +3273,36 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 enum Stage {
     Resolve,
     Make,
+}
+
+fn record_machine_counts(state: &State, node: &NodeName) {
+    let mut running = 0u64;
+    let mut paused = 0u64;
+    let mut hibernated = 0u64;
+    let mut stopped = 0u64;
+    for (_, machine) in state.here(node) {
+        match machine.phase {
+            Phase::Running => running += 1,
+            Phase::Paused => paused += 1,
+            Phase::Hibernated => hibernated += 1,
+            Phase::Stopped => stopped += 1,
+        }
+    }
+    let gauge = opentelemetry::global::meter("virtax-worker")
+        .u64_gauge(virtax_program::telemetry::metrics::worker::MACHINES)
+        .with_unit("{machine}")
+        .build();
+    for (phase, count) in [
+        ("running", running),
+        ("paused", paused),
+        ("hibernated", hibernated),
+        ("stopped", stopped),
+    ] {
+        gauge.record(
+            count,
+            &[opentelemetry::KeyValue::new("virtax.machine.phase", phase)],
+        );
+    }
 }
 
 #[derive(Debug, Default)]

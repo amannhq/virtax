@@ -128,13 +128,25 @@ pub fn told(begin: &[u8], nets: Vec<init::NetSettings>) -> anyhow::Result<init::
     Ok(told)
 }
 
-async fn called(socket: &PathBuf, method: &str, request: Vec<u8>) -> anyhow::Result<Vec<u8>> {
-    let mut orders = vmm::vmm_client::VmmClient::new(virtax_program::unix_channel(socket));
+async fn called(
+    socket: &std::path::Path,
+    method: &str,
+    request: Vec<u8>,
+) -> anyhow::Result<Vec<u8>> {
+    let mut orders = crate::vmm::orders(socket);
     let said = tokio_stream::iter([vmm::CallRequest {
         method: method.to_owned(),
         said: Some(vmm::Characters { bytes: request }),
     }]);
-    let mut answer = orders.call(said).await?.into_inner();
+    let mut req = tonic::Request::new(said);
+    if virtax_program::telemetry::grpc::classify_guest_method(method)
+        == virtax_program::telemetry::grpc::GuestCallKind::Traced
+    {
+        use tracing_opentelemetry::OpenTelemetrySpanExt;
+        let cx = tracing::Span::current().context();
+        virtax_program::telemetry::propagate::inject_grpc(&cx, req.metadata_mut());
+    }
+    let mut answer = orders.call(req).await?.into_inner();
     let mut bytes = Vec::new();
     while let Some(chunk) = answer.next().await {
         bytes.extend(chunk?.bytes);
@@ -142,13 +154,13 @@ async fn called(socket: &PathBuf, method: &str, request: Vec<u8>) -> anyhow::Res
     Ok(bytes)
 }
 
-async fn once(socket: &PathBuf, begin: &[u8]) -> anyhow::Result<init::BeginAnswer> {
+async fn once(socket: &std::path::Path, begin: &[u8]) -> anyhow::Result<init::BeginAnswer> {
     let bytes = called(socket, BEGIN, begin.to_vec()).await?;
     init::BeginAnswer::decode(bytes.as_slice())
         .context("init answered something that is no BeginAnswer")
 }
 
-pub async fn stop(socket: &PathBuf, grace: Duration) -> anyhow::Result<()> {
+pub async fn stop(socket: &std::path::Path, grace: Duration) -> anyhow::Result<()> {
     let request = init::StopRequest {
         grace: grace.as_secs_f64(),
     }

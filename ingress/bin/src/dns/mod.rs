@@ -176,6 +176,12 @@ fn respond(authority: &Authority, question: &[u8], transport: Transport) -> Opti
     if request.metadata.message_type == MessageType::Response {
         return None;
     }
+    let started = std::time::Instant::now();
+    let question_type = request
+        .queries
+        .first()
+        .map(|q| q.query_type().to_string())
+        .unwrap_or_else(|| "NONE".to_owned());
     let mut response = Message::response(request.metadata.id, request.metadata.op_code);
     response.metadata = Metadata::response_from_request(&request.metadata);
     response.add_queries(request.queries.iter().cloned());
@@ -207,6 +213,27 @@ fn respond(authority: &Authority, question: &[u8], transport: Transport) -> Opti
         (OpCode::Query, _) => response.metadata.response_code = ResponseCode::FormErr,
         _ => response.metadata.response_code = ResponseCode::NotImp,
     }
+    let rcode = response.metadata.response_code.to_string();
+    let meter = opentelemetry::global::meter("virtax-ingress");
+    meter
+        .u64_counter(virtax_program::telemetry::metrics::ingress::DNS_QUERIES)
+        .with_unit("{query}")
+        .build()
+        .add(
+            1,
+            &[
+                opentelemetry::KeyValue::new("dns.question.type", question_type),
+                opentelemetry::KeyValue::new("dns.response.code", rcode.clone()),
+            ],
+        );
+    meter
+        .f64_histogram(virtax_program::telemetry::metrics::ingress::DNS_DURATION)
+        .with_unit("s")
+        .build()
+        .record(
+            started.elapsed().as_secs_f64(),
+            &[opentelemetry::KeyValue::new("dns.response.code", rcode)],
+        );
     encoded(&response, limit)
 }
 

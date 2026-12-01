@@ -20,6 +20,21 @@ service Vmm {
   rpc Console(stream ConsoleRequest) returns (stream Characters);
   rpc Call(stream CallRequest) returns (stream Characters);
   rpc Gain(GainRequest) returns (Busy);
+  rpc Telemetry(TelemetryRequest) returns (stream TelemetryBatch);
+}
+
+message TelemetryRequest {
+  bool traces = 1;
+  bool logs = 2;
+}
+
+message TelemetryBatch {
+  enum Kind {
+    KIND_TRACES = 0;
+    KIND_LOGS = 1;
+  }
+  Kind kind = 1;
+  bytes bytes = 2;
 }
 
 message HoldingRequest {}

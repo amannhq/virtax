@@ -17,21 +17,39 @@ struct Flags {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    virtax_program::logs();
     let Flags {
         config,
         state,
         fake_init,
         edge,
     } = Flags::parse();
-    match virtax_ingress::run(virtax_ingress::Flags {
+    let loaded = match virtax_ingress::configuration::Configuration::load(&config) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let telemetry = match virtax_program::telemetry::init(
+        virtax_program::telemetry::Service::Ingress,
+        Some(loaded.cluster.own.name.as_str()),
+        loaded.cluster.common.telemetry.as_ref(),
+    ) {
+        Ok(telemetry) => telemetry,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let ran = virtax_ingress::run(virtax_ingress::Flags {
         config,
         state,
         fake_init,
         edge,
     })
-    .await
-    {
+    .await;
+    telemetry.shutdown();
+    match ran {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!("{error:#}");

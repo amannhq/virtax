@@ -25,7 +25,8 @@ tonic.workspace = true
 tonic-prost.workspace = true
 virtax-machine.workspace = true
 tracing.workspace = true
-virtax-program.workspace = true
+opentelemetry.workspace = true
+virtax-program = { workspace = true, features = ["otel"] }
 
 [dev-dependencies]
 libc.workspace = true

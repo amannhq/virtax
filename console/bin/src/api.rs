@@ -253,6 +253,11 @@ impl Api {
         let mut grpc = self.ready().await?;
         let mut request = Request::new(request);
         prove(&mut request, proof)?;
+        {
+            use tracing_opentelemetry::OpenTelemetrySpanExt;
+            let cx = tracing::Span::current().context();
+            virtax_program::telemetry::propagate::inject_grpc(&cx, request.metadata_mut());
+        }
         let answer = grpc
             .unary(request, path(&method)?, Dynamic(method.output()))
             .await

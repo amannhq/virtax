@@ -91,19 +91,44 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    virtax_program::logs();
     let flags = Flags::parse();
     let Some(config) = flags.config.clone() else {
-        tracing::error!("--config names the node's configuration");
+        eprintln!("--config names the node's configuration");
         return ExitCode::from(2);
     };
     let ran = match flags.command {
-        Some(Command::Key { name }) => operator::key(&config, name).await,
-        Some(Command::Keys) => operator::keys(&config).await,
-        Some(Command::Revoke { key }) => operator::revoke(&config, key).await,
-        Some(Command::Compact) => operator::compact(&config).await,
-        Some(Command::Empty { layer }) => operator::empty(&config, layer).await,
-        None => run(config).await,
+        Some(command) => {
+            virtax_program::logs();
+            match command {
+                Command::Key { name } => operator::key(&config, name).await,
+                Command::Keys => operator::keys(&config).await,
+                Command::Revoke { key } => operator::revoke(&config, key).await,
+                Command::Compact => operator::compact(&config).await,
+                Command::Empty { layer } => operator::empty(&config, layer).await,
+            }
+        }
+        None => match Configuration::load(&config) {
+            Ok(loaded) => {
+                let telemetry = match virtax_program::telemetry::init(
+                    virtax_program::telemetry::Service::Control,
+                    Some(loaded.own.name.as_str()),
+                    loaded.common.telemetry.as_ref(),
+                ) {
+                    Ok(telemetry) => telemetry,
+                    Err(error) => {
+                        eprintln!("error: {error:#}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let result = run(loaded).await;
+                telemetry.shutdown();
+                result
+            }
+            Err(error) => {
+                eprintln!("error: {error:#}");
+                return ExitCode::FAILURE;
+            }
+        },
     };
     match ran {
         Ok(()) => ExitCode::SUCCESS,
@@ -114,8 +139,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(config: PathBuf) -> anyhow::Result<()> {
-    let Configuration { common, own } = Configuration::load(&config)?;
+async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()> {
     let node = Node::Control(Control {
         name: own.name,
         at: own.at,
@@ -127,6 +151,18 @@ async fn run(config: PathBuf) -> anyhow::Result<()> {
     let api = Api::new(Arc::new(cluster));
 
     let gate = gate::Gate::new(api.clone());
+    let api_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
+        virtax_program::telemetry::grpc::GrpcTrust::AuthenticatedOnly,
+        virtax_program::telemetry::grpc::control_trace_mode,
+    );
+    let nodes_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
+        virtax_program::telemetry::grpc::GrpcTrust::Internal,
+        virtax_program::telemetry::grpc::nodes_trace_mode,
+    );
+    let replica_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
+        virtax_program::telemetry::grpc::GrpcTrust::Excluded,
+        virtax_program::telemetry::grpc::metrics_only,
+    );
     let stop = virtax_program::stop_on_signals()?;
     tokio::spawn(health::check(api.clone(), stop.clone()));
     tokio::spawn(issue::obtain(api.clone(), stop.clone()));
@@ -141,35 +177,37 @@ async fn run(config: PathBuf) -> anyhow::Result<()> {
     tokio::try_join!(
         virtax_program::serve_tcp(
             virtax_program::server()
-                .add_service(gate.layer(ClusterServer::new(api.clone())))
-                .add_service(gate.layer(NetworkServer::new(api.clone())))
-                .add_service(gate.layer(DiskServer::new(api.clone())))
-                .add_service(gate.layer(MachineServer::new(api.clone())))
-                .add_service(gate.layer(PointServer::new(api.clone())))
-                .add_service(gate.layer(RangeServer::new(api.clone())))
-                .add_service(gate.layer(PortServer::new(api.clone())))
-                .add_service(gate.layer(GatewayServer::new(api.clone())))
-                .add_service(gate.layer(HostServer::new(api.clone())))
-                .add_service(gate.layer(ZoneServer::new(api.clone())))
-                .add_service(gate.layer(IssuerServer::new(api.clone())))
-                .add_service(gate.layer(CertificateServer::new(api.clone())))
-                .add_service(gate.layer(SecretServer::new(api.clone())))
-                .add_service(gate.layer(RegistryCredentialServer::new(api.clone())))
-                .add_service(gate.layer(AccessServer::new(api.clone())))
-                .add_service(gate.layer(HostServiceServer::new(api.clone())))
-                .add_service(gate.layer(GuestServiceServer::new(api.clone())))
-                .add_service(gate.layer(InsideServer::new(api.clone())))
-                .add_service(gate.layer(FsServer::new(api))),
+                .add_service(gate.layer(api_layer.layer(ClusterServer::new(api.clone()))))
+                .add_service(gate.layer(api_layer.layer(NetworkServer::new(api.clone()))))
+                .add_service(gate.layer(api_layer.layer(DiskServer::new(api.clone()))))
+                .add_service(gate.layer(api_layer.layer(MachineServer::new(api.clone()))))
+                .add_service(gate.layer(api_layer.layer(PointServer::new(api.clone()))))
+                .add_service(gate.layer(api_layer.layer(RangeServer::new(api.clone()))))
+                .add_service(gate.layer(api_layer.layer(PortServer::new(api.clone()))))
+                .add_service(gate.layer(api_layer.layer(GatewayServer::new(api.clone()))))
+                .add_service(gate.layer(api_layer.layer(HostServer::new(api.clone()))))
+                .add_service(gate.layer(api_layer.layer(ZoneServer::new(api.clone()))))
+                .add_service(gate.layer(api_layer.layer(IssuerServer::new(api.clone()))))
+                .add_service(gate.layer(api_layer.layer(CertificateServer::new(api.clone()))))
+                .add_service(gate.layer(api_layer.layer(SecretServer::new(api.clone()))))
+                .add_service(
+                    gate.layer(api_layer.layer(RegistryCredentialServer::new(api.clone())))
+                )
+                .add_service(gate.layer(api_layer.layer(AccessServer::new(api.clone()))))
+                .add_service(gate.layer(api_layer.layer(HostServiceServer::new(api.clone()))))
+                .add_service(gate.layer(api_layer.layer(GuestServiceServer::new(api.clone()))))
+                .add_service(gate.layer(api_layer.layer(InsideServer::new(api.clone()))))
+                .add_service(gate.layer(api_layer.layer(FsServer::new(api)))),
             SocketAddr::new(own.listen, virtax_control_api::PORT),
             stop.clone(),
         ),
         virtax_program::serve_tcp(
-            virtax_program::server().add_service(nodes),
+            virtax_program::server().add_service(nodes_layer.layer(nodes)),
             SocketAddr::new(own.listen, ports::NODES),
             stop.clone(),
         ),
         virtax_program::serve_tcp(
-            virtax_program::server().add_service(replica),
+            virtax_program::server().add_service(replica_layer.layer(replica)),
             SocketAddr::new(own.listen, ports::REPLICA),
             stop,
         ),

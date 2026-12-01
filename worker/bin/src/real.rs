@@ -102,6 +102,9 @@ pub struct Real {
     usage: Mutex<BTreeMap<String, Nodes>>,
     overcommit: std::sync::OnceLock<virtax_cluster::Overcommit>,
     flag_ignored: std::sync::atomic::AtomicBool,
+    machine_traces: Arc<Mutex<BTreeMap<MachineId, (u64, virtax_program::TraceContext)>>>,
+    point_traces: Arc<Mutex<BTreeMap<PointId, (u64, virtax_program::TraceContext)>>>,
+    disk_traces: Arc<Mutex<BTreeMap<VolumeName, (u64, virtax_program::TraceContext)>>>,
 }
 
 /// What a worker tells the control nodes of itself: its usage, its size, how
@@ -196,12 +199,40 @@ impl Real {
             overcommit: std::sync::OnceLock::new(),
             flag_ignored: std::sync::atomic::AtomicBool::new(false),
             proof: proof.clone(),
+            machine_traces: Arc::new(Mutex::new(BTreeMap::new())),
+            point_traces: Arc::new(Mutex::new(BTreeMap::new())),
+            disk_traces: Arc::new(Mutex::new(BTreeMap::new())),
         });
         if let Some(mut moves) = real.cluster.repository().moves() {
             let changed = real.changed.clone();
             tokio::spawn(async move {
                 while moves.moved().await.is_some() {
                     changed.send_modify(|generation| *generation += 1);
+                }
+            });
+        }
+        if let Some(mut agreed) = real.cluster.repository().subscribe() {
+            let machine_traces = Arc::clone(&real.machine_traces);
+            let point_traces = Arc::clone(&real.point_traces);
+            let disk_traces = Arc::clone(&real.disk_traces);
+            tokio::spawn(async move {
+                loop {
+                    match agreed.recv().await {
+                        Ok(item) => {
+                            if let Some(trace) = item.trace {
+                                record_agreed_trace(
+                                    &item.change,
+                                    item.at.0,
+                                    trace,
+                                    &machine_traces,
+                                    &point_traces,
+                                    &disk_traces,
+                                );
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    }
                 }
             });
         }
@@ -523,12 +554,40 @@ impl Cluster for Real {
         let at = self.worker_at(worker)?;
         let channel =
             virtax_program::tcp_channel(&at.to_string(), virtax_cluster::ports::WORKERS).ok()?;
+        let traced = virtax_program::telemetry::grpc::traced_channel(
+            channel,
+            virtax_program::telemetry::grpc::always_traced,
+        );
         Some(
             crate::proto::workers_client::WorkersClient::with_interceptor(
-                channel,
+                traced,
                 self.proof.carry(),
             ),
         )
+    }
+
+    fn machine_trace(&self, id: &MachineId) -> Option<(u64, virtax_program::TraceContext)> {
+        self.machine_traces
+            .lock()
+            .expect("the machine traces are not poisoned")
+            .get(id)
+            .cloned()
+    }
+
+    fn point_trace(&self, id: &PointId) -> Option<(u64, virtax_program::TraceContext)> {
+        self.point_traces
+            .lock()
+            .expect("the point traces are not poisoned")
+            .get(id)
+            .cloned()
+    }
+
+    fn disk_trace(&self, id: &VolumeName) -> Option<(u64, virtax_program::TraceContext)> {
+        self.disk_traces
+            .lock()
+            .expect("the disk traces are not poisoned")
+            .get(id)
+            .cloned()
     }
 
     fn routes(&self, tap: &dyn Fn(&str, &str) -> String) -> Option<virtax_network::Routes> {
@@ -623,6 +682,67 @@ impl Cluster for Real {
                 tracing::warn!(%status, control = %control.name.as_str(), "the usage was not taken")
             }
         }
+    }
+}
+
+fn record_agreed_trace(
+    change: &cluster::Change,
+    at: u64,
+    trace: virtax_program::TraceContext,
+    machine_traces: &Mutex<BTreeMap<MachineId, (u64, virtax_program::TraceContext)>>,
+    point_traces: &Mutex<BTreeMap<PointId, (u64, virtax_program::TraceContext)>>,
+    disk_traces: &Mutex<BTreeMap<VolumeName, (u64, virtax_program::TraceContext)>>,
+) {
+    use cluster::change::Change as C;
+    let Some(kind) = &change.change else {
+        return;
+    };
+    let record_machine = |id: &str| {
+        if !id.is_empty() {
+            machine_traces
+                .lock()
+                .expect("the machine traces are not poisoned")
+                .insert(MachineId::from(id), (at, trace.clone()));
+        }
+    };
+    let record_disk = |id: &str| {
+        if !id.is_empty() {
+            disk_traces
+                .lock()
+                .expect("the disk traces are not poisoned")
+                .insert(VolumeName::from(id), (at, trace.clone()));
+        }
+    };
+    match kind {
+        C::CreateDisk(c) => record_disk(&c.id),
+        C::DiskFromImage(c) => record_disk(&c.id),
+        C::DiskFromUrl(c) => record_disk(&c.id),
+        C::CopyDisk(c) => record_disk(&c.id),
+        C::CreateMachine(c) => record_machine(&c.id),
+        C::RemoveMachine(c) => record_machine(&c.machine),
+        C::StartMachine(c) => record_machine(&c.machine),
+        C::StopMachine(c) => record_machine(&c.machine),
+        C::PauseMachine(c) => record_machine(&c.machine),
+        C::ResumeMachine(c) => record_machine(&c.machine),
+        C::HibernateMachine(c) => record_machine(&c.machine),
+        C::WakeMachine(c) => record_machine(&c.machine),
+        C::MoveMachine(c) => record_machine(&c.machine),
+        C::ResizeMachine(c) => record_machine(&c.machine),
+        C::PlugDevice(c) => record_machine(&c.machine),
+        C::UnplugDevice(c) => record_machine(&c.machine),
+        C::SetEgress(c) => record_machine(&c.machine),
+        C::SetEnvironment(c) => record_machine(&c.machine),
+        C::SetServices(c) => record_machine(&c.machine),
+        C::CaptureMachine(c) => {
+            record_machine(&c.machine);
+            if !c.point.is_empty() {
+                point_traces
+                    .lock()
+                    .expect("the point traces are not poisoned")
+                    .insert(PointId::from(c.point.as_str()), (at, trace));
+            }
+        }
+        _ => {}
     }
 }
 

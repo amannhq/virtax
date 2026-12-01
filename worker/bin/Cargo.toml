@@ -28,7 +28,10 @@ virtax-images.workspace = true
 virtax-init-proto.workspace = true
 virtax-machine.workspace = true
 virtax-network = { path = "../network" }
-virtax-program.workspace = true
+opentelemetry.workspace = true
+tower.workspace = true
+tracing-opentelemetry.workspace = true
+virtax-program = { workspace = true, features = ["otel"] }
 virtax-storage.workspace = true
 virtax-vmm.workspace = true
 

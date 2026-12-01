@@ -30,6 +30,8 @@ pub enum ConfigError {
     NoTarget(String),
     #[error("a chunk is a multiple of 4096 bytes: {0}")]
     Chunk(u64),
+    #[error("invalid telemetry configuration: {0}")]
+    Telemetry(#[from] virtax_program::telemetry::ConfigError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +78,7 @@ pub struct Config {
     pub chunk: u64,
     pub queues: NonZero<u16>,
     pub pools: BTreeMap<String, PoolSource>,
+    pub telemetry: Option<virtax_program::telemetry::TelemetryConfig>,
 }
 
 #[derive(Deserialize)]
@@ -88,6 +91,7 @@ struct Written {
     target: Option<WrittenTarget>,
     #[serde(default)]
     pools: BTreeMap<String, WrittenPool>,
+    telemetry: Option<virtax_program::telemetry::TelemetryConfig>,
 }
 
 #[derive(Deserialize)]
@@ -160,6 +164,10 @@ impl Config {
         if chunk == 0 || !chunk.is_multiple_of(4096) {
             return Err(ConfigError::Chunk(chunk).into());
         }
+        if let Some(telemetry) = &written.telemetry {
+            virtax_program::telemetry::config::validate_config(telemetry)
+                .map_err(ConfigError::Telemetry)?;
+        }
         Ok(Self {
             node: written.node,
             local: written.local,
@@ -168,6 +176,7 @@ impl Config {
                 .queues
                 .unwrap_or(NonZero::new(QUEUES).expect("the default is not zero")),
             pools,
+            telemetry: written.telemetry,
         })
     }
 }

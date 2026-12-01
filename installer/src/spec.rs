@@ -79,6 +79,100 @@ pub struct ClusterConfig {
     /// Optional guest services (`[[cluster.guest_services]]`)
     #[serde(default)]
     pub guest_services: Vec<toml::Value>,
+    /// Optional OpenTelemetry configuration (`[cluster.telemetry]`)
+    pub telemetry: Option<TelemetrySpec>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetrySpec {
+    pub endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traces: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_every: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resource: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for TelemetrySpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let headers: BTreeMap<&str, &str> = self
+            .headers
+            .keys()
+            .map(|k| (k.as_str(), "<redacted>"))
+            .collect();
+        f.debug_struct("TelemetrySpec")
+            .field("endpoint", &self.endpoint)
+            .field("protocol", &self.protocol)
+            .field("headers", &headers)
+            .field("traces", &self.traces)
+            .field("metrics", &self.metrics)
+            .field("logs", &self.logs)
+            .field("sample", &self.sample)
+            .field("metrics_every", &self.metrics_every)
+            .field("resource", &self.resource)
+            .finish()
+    }
+}
+
+impl TelemetrySpec {
+    pub fn validate(&self) -> Result<()> {
+        let parsed = reqwest::Url::parse(&self.endpoint).with_context(|| {
+            format!(
+                "cluster.telemetry.endpoint {:?} is not a valid URL",
+                self.endpoint
+            )
+        })?;
+        match parsed.scheme() {
+            "http" | "https" => {}
+            scheme => bail!(
+                "cluster.telemetry.endpoint must use http or https, got {:?}",
+                scheme
+            ),
+        }
+        if parsed.host_str().is_none() {
+            bail!(
+                "cluster.telemetry.endpoint {:?} must include a host",
+                self.endpoint
+            );
+        }
+        if let Some(protocol) = &self.protocol
+            && !matches!(protocol.as_str(), "grpc" | "http")
+        {
+            bail!(
+                "cluster.telemetry.protocol must be 'grpc' or 'http', got {:?}",
+                protocol
+            );
+        }
+        if let Some(sample) = self.sample
+            && (!sample.is_finite() || !(0.0..=1.0).contains(&sample))
+        {
+            bail!(
+                "cluster.telemetry.sample must be between 0 and 1, got {}",
+                sample
+            );
+        }
+        if let Some(0) = self.metrics_every {
+            bail!("cluster.telemetry.metrics_every must be positive");
+        }
+        for key in self.headers.keys() {
+            if key.trim().is_empty() {
+                bail!("cluster.telemetry.headers cannot have an empty header name");
+            }
+        }
+        Ok(())
+    }
 }
 
 fn default_name_servers() -> Vec<String> {
@@ -261,6 +355,10 @@ impl ClusterSpec {
         }
         if self.release.version.trim().is_empty() {
             bail!("release.version cannot be empty");
+        }
+
+        if let Some(telemetry) = &self.cluster.telemetry {
+            telemetry.validate()?;
         }
 
         if self.control.len() != 1 && self.control.len() != 3 {

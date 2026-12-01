@@ -48,13 +48,56 @@ impl Reached {
             .ok_or_else(|| no_such_machine(machine))
     }
 
-    fn orders(
-        &self,
-        machine: &str,
-    ) -> Result<vmm::vmm_client::VmmClient<tonic::transport::Channel>, Status> {
-        Ok(vmm::vmm_client::VmmClient::new(
-            virtax_program::unix_channel(self.socket(machine)?),
-        ))
+    fn orders(&self, machine: &str) -> Result<crate::vmm::Orders, Status> {
+        Ok(crate::vmm::orders(&self.socket(machine)?))
+    }
+}
+
+struct TracedChunks {
+    inner: Streaming<vmm::Characters>,
+    span: Option<tracing::Span>,
+}
+
+impl Stream for TracedChunks {
+    type Item = Result<Chunk, Status>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match std::pin::Pin::new(&mut self.inner).poll_next(cx) {
+            std::task::Poll::Ready(Some(Ok(characters))) => {
+                std::task::Poll::Ready(Some(Ok(Chunk {
+                    bytes: characters.bytes,
+                })))
+            }
+            std::task::Poll::Ready(Some(Err(status))) => {
+                if let Some(span) = self.span.take() {
+                    virtax_program::telemetry::grpc::finish_grpc_span(
+                        &span,
+                        status.code() as i32,
+                        Some(status.message()),
+                        true,
+                    );
+                }
+                std::task::Poll::Ready(Some(Err(status)))
+            }
+            std::task::Poll::Ready(None) => {
+                if let Some(span) = self.span.take() {
+                    virtax_program::telemetry::grpc::finish_grpc_span(&span, 0, None, true);
+                }
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl Drop for TracedChunks {
+    fn drop(&mut self) {
+        if let Some(span) = self.span.take() {
+            virtax_program::telemetry::grpc::finish_grpc_span(&span, 0, None, true);
+        }
     }
 }
 
@@ -101,6 +144,17 @@ impl Reach for Reached {
         &self,
         request: Request<Streaming<CallRequest>>,
     ) -> Result<Response<Chunks>, Status> {
+        use tracing::Instrument;
+        use tracing_opentelemetry::OpenTelemetrySpanExt;
+        use virtax_program::telemetry::grpc::{
+            ExtractedContext, GuestCallKind, classify_guest_method, finish_grpc_span,
+        };
+        use virtax_program::telemetry::propagate::inject_grpc;
+
+        let parent = request
+            .extensions()
+            .get::<ExtractedContext>()
+            .map(|extracted| extracted.0.clone());
         let mut said = request.into_inner();
         let CallStart { machine, method } = started(match said.message().await? {
             Some(CallRequest {
@@ -108,7 +162,33 @@ impl Reach for Reached {
             }) => Some(start),
             _ => None,
         })?;
-        let mut orders = self.orders(&machine)?;
+        let traced = classify_guest_method(&method) == GuestCallKind::Traced;
+        let span = traced.then(|| {
+            let span = tracing::info_span!(
+                parent: None,
+                "grpc.server",
+                otel.name = "virtax.worker.Reach/Call",
+                otel.kind = "server",
+                rpc.system = "grpc",
+                rpc.service = "virtax.worker.Reach",
+                rpc.method = "Call",
+                "virtax.guest.method" = %method,
+                "virtax.machine.id" = %machine,
+            );
+            if let Some(parent) = parent {
+                let _ = span.set_parent(parent);
+            }
+            span
+        });
+        let mut orders = match self.orders(&machine) {
+            Ok(orders) => orders,
+            Err(status) => {
+                if let Some(span) = &span {
+                    finish_grpc_span(span, status.code() as i32, Some(status.message()), true);
+                }
+                return Err(status);
+            }
+        };
         let opened = vmm::CallRequest { method, said: None };
         let rest = said
             .map_while(Result::ok)
@@ -119,9 +199,30 @@ impl Reach for Reached {
                 }),
                 Some(call_request::Request::Start(_)) | None => None,
             });
-        let said = tokio_stream::iter([opened]).chain(rest);
-        let answer = orders.call(said).await?.into_inner();
-        Ok(Response::new(chunks(answer)))
+        let mut out = Request::new(tokio_stream::iter([opened]).chain(rest));
+        if let Some(span) = &span {
+            inject_grpc(&span.context(), out.metadata_mut());
+        }
+        let called = match &span {
+            Some(span) => orders.call(out).instrument(span.clone()).await,
+            None => orders.call(out).await,
+        };
+        let answer = match called {
+            Ok(response) => response.into_inner(),
+            Err(status) => {
+                if let Some(span) = &span {
+                    finish_grpc_span(span, status.code() as i32, Some(status.message()), true);
+                }
+                return Err(status);
+            }
+        };
+        match span {
+            Some(span) => Ok(Response::new(Box::pin(TracedChunks {
+                inner: answer,
+                span: Some(span),
+            }))),
+            None => Ok(Response::new(chunks(answer))),
+        }
     }
 }
 

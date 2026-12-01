@@ -19,8 +19,33 @@ struct Flags {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    virtax_program::logs();
-    match run(Flags::parse()).await {
+    let flags = Flags::parse();
+    let loaded = match flags.config.as_deref() {
+        Some(path) => match Configuration::load(path) {
+            Ok(cfg) => Some(cfg),
+            Err(error) => {
+                eprintln!("error: {}: {error}", path.display());
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let telemetry = match virtax_program::telemetry::init(
+        virtax_program::telemetry::Service::Console,
+        loaded.as_ref().map(|cfg| cfg.own.name.as_str()),
+        loaded
+            .as_ref()
+            .and_then(|cfg| cfg.common.telemetry.as_ref()),
+    ) {
+        Ok(telemetry) => telemetry,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let ran = run(flags).await;
+    telemetry.shutdown();
+    match ran {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!("{error:#}");

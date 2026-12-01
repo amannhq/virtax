@@ -76,6 +76,27 @@ pub trait Cluster: Send + Sync + 'static {
     fn peer(&self, _worker: &NodeName) -> Option<crate::peers::Client> {
         None
     }
+
+    fn machine_trace(
+        &self,
+        _id: &crate::names::MachineId,
+    ) -> Option<(u64, virtax_program::TraceContext)> {
+        None
+    }
+
+    fn point_trace(
+        &self,
+        _id: &crate::names::PointId,
+    ) -> Option<(u64, virtax_program::TraceContext)> {
+        None
+    }
+
+    fn disk_trace(
+        &self,
+        _id: &crate::names::VolumeName,
+    ) -> Option<(u64, virtax_program::TraceContext)> {
+        None
+    }
 }
 
 pub struct Local {

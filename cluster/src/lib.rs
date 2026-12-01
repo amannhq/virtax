@@ -42,6 +42,7 @@ pub struct Position(pub u64);
 pub struct Agreed {
     pub change: proto::Change,
     pub at: Position,
+    pub trace: Option<virtax_program::TraceContext>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -62,6 +63,7 @@ pub struct Cluster {
     usage: Usages,
     seen: Seen,
     heard: Arc<heard::Heard>,
+    _raft_metrics: Option<raft::metrics::MetricsGuard>,
 }
 
 impl Cluster {
@@ -78,6 +80,7 @@ impl Cluster {
             usage: Usages::default(),
             seen: Seen::default(),
             heard: Arc::default(),
+            _raft_metrics: None,
         })
     }
 
@@ -96,16 +99,19 @@ impl Cluster {
             }
         }
         let proposer = Proposer::new(node.name().clone(), &common, &proof, Some(raft.clone()))?;
+        let repository = Arc::new(Repository::new(Some(shared)));
+        let raft_metrics = raft::metrics::observe(&raft, &common.controls, Arc::clone(&repository));
         Ok(Self {
             node,
             common,
             proof,
             raft: Some(raft),
-            repository: Arc::new(Repository::new(Some(shared))),
+            repository,
             proposer: Arc::new(proposer),
             usage: Usages::default(),
             seen: Seen::default(),
             heard: Arc::default(),
+            _raft_metrics: Some(raft_metrics),
         })
     }
 

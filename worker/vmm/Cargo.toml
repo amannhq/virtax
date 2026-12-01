@@ -27,7 +27,9 @@ tower.workspace = true
 tracing.workspace = true
 virtax-host-module.workspace = true
 virtax-machine.workspace = true
-virtax-program.workspace = true
+opentelemetry.workspace = true
+tracing-opentelemetry.workspace = true
+virtax-program = { workspace = true, features = ["otel-vmm"] }
 virtax-storage.workspace = true
 vhost.workspace = true
 virtio-bindings.workspace = true

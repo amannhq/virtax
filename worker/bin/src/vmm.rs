@@ -4,8 +4,13 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+
 use anyhow::{Context, bail};
 use tonic::transport::Channel;
+use virtax_program::telemetry::grpc::{GrpcClientService, measured_channel, orders_trace_mode};
+use virtax_program::telemetry::{BatchKind, VmmBatch, VmmForwarder};
 use virtax_vmm::vmm_client::VmmClient;
 
 const STARTING: Duration = Duration::from_secs(20);
@@ -16,7 +21,75 @@ pub const ENDING: Duration = Duration::from_secs(10);
 pub const STOPPED: Duration = Duration::from_secs(1);
 const DEVICE_NAME: usize = 15;
 
-pub type Orders = VmmClient<Channel>;
+pub type Orders = VmmClient<GrpcClientService<Channel>>;
+
+pub fn orders(socket: &Path) -> Orders {
+    VmmClient::new(measured_channel(
+        virtax_program::unix_channel(socket),
+        orders_trace_mode,
+    ))
+}
+
+pub fn spawn_telemetry_pump(
+    mut orders: Orders,
+    forwarder: VmmForwarder,
+    socket: PathBuf,
+    attached: Arc<Mutex<BTreeSet<PathBuf>>>,
+) {
+    {
+        let mut guard = attached
+            .lock()
+            .expect("the attached vmm telemetry sockets are not poisoned");
+        if !guard.insert(socket.clone()) {
+            return;
+        }
+    }
+    tokio::spawn(async move {
+        let request = virtax_vmm::TelemetryRequest {
+            traces: forwarder.traces(),
+            logs: forwarder.logs(),
+        };
+        match orders.telemetry(request).await {
+            Ok(response) => {
+                let mut stream = response.into_inner();
+                loop {
+                    match stream.message().await {
+                        Ok(Some(batch)) => {
+                            let kind = match batch.kind() {
+                                virtax_vmm::telemetry_batch::Kind::Traces => BatchKind::Traces,
+                                virtax_vmm::telemetry_batch::Kind::Logs => BatchKind::Logs,
+                            };
+                            forwarder.submit(VmmBatch {
+                                kind,
+                                bytes: batch.bytes,
+                            });
+                        }
+                        Ok(None) => break,
+                        Err(status) => {
+                            tracing::debug!(
+                                socket = %socket.display(),
+                                %status,
+                                "vmm telemetry stream ended"
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(status) => {
+                tracing::debug!(
+                    socket = %socket.display(),
+                    %status,
+                    "vmm telemetry stream failed to open"
+                );
+            }
+        }
+        attached
+            .lock()
+            .expect("the attached vmm telemetry sockets are not poisoned")
+            .remove(&socket);
+    });
+}
 
 pub trait Processes: Send + Sync + 'static {
     fn spawn(&self, socket: &Path) -> anyhow::Result<()>;
@@ -99,7 +172,7 @@ pub async fn connect(socket: &Path) -> anyhow::Result<Orders> {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    Ok(VmmClient::new(virtax_program::unix_channel(socket)))
+    Ok(orders(socket))
 }
 
 fn peer(socket: &Path) -> anyhow::Result<nix::unistd::Pid> {

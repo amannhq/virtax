@@ -111,7 +111,7 @@ impl Hosted for Answering {
                 }),
                 Some(hosted_call_request::Request::Start(_)) | None => None,
             });
-        let mut orders = vmm::vmm_client::VmmClient::new(virtax_program::unix_channel(socket));
+        let mut orders = crate::vmm::orders(&socket);
         let answer = orders
             .call(tokio_stream::iter([first]).chain(rest))
             .await?
@@ -132,8 +132,14 @@ pub async fn serve(answering: Answering, at: PathBuf, stop: CancellationToken) {
         let at = at.clone();
         tokio::spawn(async move { reachable(&at).await })
     };
+    use tower::Layer;
+    let hosted_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
+        virtax_program::telemetry::grpc::GrpcTrust::Excluded,
+        virtax_program::telemetry::grpc::metrics_only,
+    );
     let served = virtax_program::serve_unix(
-        tonic::transport::Server::builder().add_service(HostedServer::new(answering)),
+        tonic::transport::Server::builder()
+            .add_service(hosted_layer.layer(HostedServer::new(answering))),
         &at,
         stop,
     )

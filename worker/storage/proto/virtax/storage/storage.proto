@@ -253,6 +253,11 @@ message OrderGrow {
   uint64 size = 2;
 }
 
+message TraceContext {
+  string traceparent = 1;
+  optional string tracestate = 2;
+}
+
 message Ordered {
   oneof order {
     OrderWarm warm = 1;
@@ -266,6 +271,7 @@ message Ordered {
     OrderLocal local = 9;
     OrderGrow grow = 10;
   }
+  optional TraceContext trace = 11;
 }
 
 message TalkRequest {

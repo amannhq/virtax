@@ -96,7 +96,8 @@ pub struct Usage {
     pub put_away_room: Option<u64>,
 }
 
-type Up = NodesClient<InterceptedService<Channel, Carry>>;
+type TracedChannel = virtax_program::telemetry::grpc::GrpcClientService<Channel>;
+type Up = NodesClient<InterceptedService<TracedChannel, Carry>>;
 
 pub struct Proposer {
     from: NodeName,
@@ -116,6 +117,10 @@ impl Proposer {
             .iter()
             .map(|control| {
                 virtax_program::tcp_channel(control.at.as_str(), ports::NODES).map(|channel| {
+                    let channel = virtax_program::telemetry::grpc::traced_channel(
+                        channel,
+                        virtax_program::telemetry::grpc::nodes_trace_mode,
+                    );
                     (
                         id(&control.name),
                         NodesClient::with_interceptor(channel, proof.carry()),
@@ -142,9 +147,20 @@ impl Proposer {
         from: &str,
         change: Change,
     ) -> Result<(Position, Option<Outcome>), NotProposed> {
+        let trace = virtax_program::telemetry::propagate::current_trace_context();
+        self.propose_from_traced(from, change, trace).await
+    }
+
+    pub(crate) async fn propose_from_traced(
+        &self,
+        from: &str,
+        change: Change,
+        trace: Option<virtax_program::TraceContext>,
+    ) -> Result<(Position, Option<Outcome>), NotProposed> {
         let proposal = Proposal {
             from: from.to_owned(),
             change: change.encode_to_vec(),
+            trace: trace.clone().map(Into::into),
         };
         if let Some(raft) = &self.raft
             && raft.is_leader()
@@ -175,6 +191,10 @@ impl Proposer {
             let request = ProposeRequest {
                 from: from.to_owned(),
                 change: Some(change.clone()),
+                trace: trace.as_ref().map(|t| crate::proto::TraceContext {
+                    traceparent: t.traceparent.clone(),
+                    tracestate: t.tracestate.clone(),
+                }),
             };
             match up.clone().propose(request).await {
                 Ok(answer) => {
@@ -490,11 +510,19 @@ impl nodes_server::Nodes for Nodes {
             .flatten();
         let (at, outcome) = match unchanged {
             Some(outcome) => (agreed, Some(outcome)),
-            None => self
-                .proposer
-                .propose_from(&request.from, change)
-                .await
-                .map_err(|error| error.status())?,
+            None => {
+                let trace = request
+                    .trace
+                    .map(|t| virtax_program::TraceContext {
+                        traceparent: t.traceparent,
+                        tracestate: t.tracestate,
+                    })
+                    .or_else(virtax_program::telemetry::propagate::current_trace_context);
+                self.proposer
+                    .propose_from_traced(&request.from, change, trace)
+                    .await
+                    .map_err(|error| error.status())?
+            }
         };
         if let (Some(kind), Some(Outcome::Refused(refusal))) = (&kind, &outcome) {
             tracing::info!(

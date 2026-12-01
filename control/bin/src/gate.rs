@@ -123,14 +123,12 @@ impl<S: tonic::server::NamedService> tonic::server::NamedService for Gated<S> {
 
 type Answer<R, E> = Pin<Box<dyn Future<Output = Result<R, E>> + Send>>;
 
-impl<S, B> Service<http::Request<B>> for Gated<S>
+impl<S, B, ResBody> Service<http::Request<B>> for Gated<S>
 where
-    S: Service<http::Request<B>, Response = http::Response<tonic::body::Body>>
-        + Clone
-        + Send
-        + 'static,
+    S: Service<http::Request<B>, Response = http::Response<ResBody>> + Clone + Send + 'static,
     S::Future: Send + 'static,
     B: Send + 'static,
+    ResBody: From<tonic::body::Body> + Send + 'static,
 {
     type Response = S::Response;
     type Error = S::Error;
@@ -153,10 +151,21 @@ where
         match found {
             Some(caller) => {
                 request.extensions_mut().insert(caller);
+                request
+                    .extensions_mut()
+                    .insert(virtax_program::telemetry::grpc::TrustedTrace);
             }
             None if open => {}
             None => {
-                let refused = unproven().into_http();
+                let (service, method) =
+                    virtax_program::telemetry::grpc::split_grpc_path(request.uri().path());
+                virtax_program::telemetry::grpc::record_server_metrics(
+                    service,
+                    method,
+                    tonic::Code::PermissionDenied as i32,
+                    0.0,
+                );
+                let refused = unproven().into_http().map(ResBody::from);
                 return Box::pin(async move { Ok(refused) });
             }
         }

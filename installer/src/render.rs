@@ -5,7 +5,8 @@ use serde::Serialize;
 use virtax_cluster::Configuration;
 
 use crate::spec::{
-    ClusterSpec, ControlNode, IngressNode, NamespacePoolSpec, NvmeTargetSpec, WorkerNode,
+    ClusterSpec, ControlNode, IngressNode, NamespacePoolSpec, NvmeTargetSpec, TelemetrySpec,
+    WorkerNode,
 };
 use crate::state::ClusterState;
 
@@ -53,7 +54,7 @@ pub fn render_all(spec: &ClusterSpec, state: &ClusterState) -> Result<RenderedCl
     for node in &spec.worker {
         let worker_toml = render_node_toml(&common, own_for_worker(node))?;
         validate_virtax_config(&node.name, &worker_toml)?;
-        let storage_toml = render_storage_toml(node)?;
+        let storage_toml = render_storage_toml(node, spec.cluster.telemetry.as_ref())?;
         let worker_env = render_worker_env(node)?;
         workers.push(RenderedWorker {
             worker_toml,
@@ -148,6 +149,9 @@ fn build_common_table(
             "guest_services".to_owned(),
             toml::Value::Array(spec.cluster.guest_services.clone()),
         );
+    }
+    if let Some(telemetry) = &spec.cluster.telemetry {
+        common.insert("telemetry".to_owned(), toml::Value::try_from(telemetry)?);
     }
 
     if spec.cluster.issuers.is_empty() {
@@ -280,16 +284,19 @@ struct StorageToml<'a> {
     chunk: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     queues: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    telemetry: Option<&'a TelemetrySpec>,
     target: &'a NvmeTargetSpec,
     pools: &'a BTreeMap<String, NamespacePoolSpec>,
 }
 
-fn render_storage_toml(node: &WorkerNode) -> Result<String> {
+fn render_storage_toml(node: &WorkerNode, telemetry: Option<&TelemetrySpec>) -> Result<String> {
     let storage = StorageToml {
         node: &node.name,
         local: &node.storage.local,
         chunk: node.storage.chunk,
         queues: node.storage.queues.map(std::num::NonZero::get),
+        telemetry,
         target: &node.storage.target,
         pools: &node.storage.pools,
     };
