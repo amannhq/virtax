@@ -377,6 +377,36 @@ fn region(region: &cluster::MemoryRegion) -> Region {
     }
 }
 
+fn before(
+    agreed: &cluster::State,
+    state: &State,
+    layer: &LayerName,
+    disk: &VolumeName,
+) -> state::Before {
+    use prost::Message;
+    let Some(found) = state.layers.get(layer) else {
+        return state::Before::Nothing;
+    };
+    match (found.is_whole(), found.segments.is_empty()) {
+        (false, true) => state::Before::Nothing,
+        (false, false) => state::Before::Half,
+        (true, _) => agreed
+            .disks
+            .iter()
+            .filter(|known| known.ready && known.id != disk.0)
+            .find(|known| {
+                state
+                    .volumes
+                    .get(&VolumeName::from(known.id.as_str()))
+                    .is_some_and(|volume| volume.frozen.first() == Some(layer))
+            })
+            .map_or(state::Before::Unknown, |known| state::Before::Whole {
+                size: known.size,
+                says: known.says.as_ref().map(Message::encode_to_vec),
+            }),
+    }
+}
+
 fn credentials_of(
     credentials: &cluster::ImageCredentials,
     secrets: &Stores<'_>,
@@ -505,7 +535,11 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
             Some(AnyLayer::State(_)) | None => {}
         }
     }
+    let mut seen = BTreeSet::new();
     for segment in &agreed.segments {
+        if !seen.insert((segment.on.as_str(), segment.at)) {
+            continue;
+        }
         let (by, layer) = match &segment.r#use {
             Some(segment::Use::Held(held)) => (held.by.as_str(), held.layer.as_ref()),
             Some(segment::Use::Sealed(sealed)) => ("", sealed.layer.as_ref()),
@@ -668,12 +702,14 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
         else {
             continue;
         };
+        let before = before(agreed, &state, &layer, &volume);
         state.making.insert(
             volume,
             state::Making {
                 source,
                 on: NodeName::from(""),
                 layer,
+                before,
             },
         );
     }
@@ -800,6 +836,112 @@ mod tests {
                 size: 0,
                 credentials: None,
             }
+        );
+    }
+
+    fn fitted() -> Fitted {
+        Fitted {
+            kernel: "/kernel".into(),
+            command_line: String::new(),
+            inside: None,
+            kek: None,
+        }
+    }
+
+    fn image_volume(name: &str, layer: &str) -> cluster::Volume {
+        cluster::Volume {
+            name: name.into(),
+            size: 0,
+            chain: vec![
+                ChainLayer {
+                    layer: layer.into(),
+                    is: chain_layer::Is::Frozen.into(),
+                },
+                ChainLayer {
+                    layer: format!("{name}-live"),
+                    is: chain_layer::Is::Live.into(),
+                },
+            ],
+            open: None,
+        }
+    }
+
+    fn sealed(at: u64, layer: &str) -> cluster::Segment {
+        cluster::Segment {
+            on: "storage-1".into(),
+            at,
+            r#use: Some(segment::Use::Sealed(segment::Sealed {
+                layer: disk_name(layer),
+            })),
+        }
+    }
+
+    #[test]
+    fn a_segment_listed_twice_is_answered_once() {
+        let agreed = cluster::State {
+            volumes: vec![image_volume("dsk_a", "image")],
+            segments: vec![sealed(0, "image"), sealed(64, "image"), sealed(0, "image")],
+            layers: vec![cluster::StoredLayer {
+                layer: disk_name("image"),
+                whole: true,
+                here: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let state = from_cluster(&agreed, &fitted());
+        let (_, segments) = state.volume(&VolumeName::from("dsk_a")).unwrap();
+        assert_eq!(segments.len(), 2);
+    }
+
+    #[test]
+    fn a_layer_made_before_is_not_made_again() {
+        let made = |disk: &str, from: &str| cluster::Making {
+            disk: disk.into(),
+            from: Some(cluster::making::From::Image(from.into())),
+            credentials: None,
+        };
+        let agreed = cluster::State {
+            volumes: vec![
+                image_volume("dsk_old", "image"),
+                image_volume("dsk_new", "image"),
+                image_volume("dsk_half", "half"),
+            ],
+            segments: vec![
+                sealed(0, "image"),
+                cluster::Segment {
+                    on: "storage-1".into(),
+                    at: 64,
+                    r#use: Some(segment::Use::Held(segment::Held {
+                        by: "worker-0".into(),
+                        layer: disk_name("half"),
+                    })),
+                },
+            ],
+            layers: vec![cluster::StoredLayer {
+                layer: disk_name("image"),
+                whole: true,
+                here: Vec::new(),
+            }],
+            disks: vec![model::Disk {
+                id: "dsk_old".into(),
+                size: 11 << 30,
+                ready: true,
+                ..Default::default()
+            }],
+            making: vec![made("dsk_new", "alpine"), made("dsk_half", "alpine")],
+            ..Default::default()
+        };
+        let state = from_cluster(&agreed, &fitted());
+        assert_eq!(
+            state.making[&VolumeName::from("dsk_new")].before,
+            state::Before::Whole {
+                size: 11 << 30,
+                says: None
+            }
+        );
+        assert_eq!(
+            state.making[&VolumeName::from("dsk_half")].before,
+            state::Before::Half
         );
     }
 }

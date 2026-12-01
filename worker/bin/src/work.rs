@@ -15,7 +15,9 @@ use crate::link::{Heard, Link, Order};
 use crate::maker::{ClusterHooks, Maker};
 use crate::memory::{Memory, Outcome};
 use crate::names::*;
-use crate::state::{Change, Disk, Kept, Machine, Phase, Point, Region, Saved, State, Taken};
+use crate::state::{
+    Before, Change, Disk, Kept, Machine, Phase, Point, Region, Saved, State, Taken,
+};
 use crate::vmm::{Orders, Processes};
 
 const TICK: Duration = Duration::from_secs(5);
@@ -1087,6 +1089,37 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         disk: disk.clone(),
                         why: "the disk has no frozen layer to be made into".into(),
                     });
+                }
+                continue;
+            }
+            let known = match &making.before {
+                Before::Nothing => None,
+                Before::Whole { size, says } => Some(Change::DiskReady {
+                    disk: disk.clone(),
+                    size: *size,
+                    says: says.as_deref().and_then(|says| {
+                        <virtax_machine::proto::ImageSays as prost::Message>::decode(says).ok()
+                    }),
+                }),
+                Before::Unknown => Some(Change::DiskFailed {
+                    disk: disk.clone(),
+                    why: format!(
+                        "the layer {} is whole in the pool already, and no ready disk says how large it is",
+                        making.layer
+                    ),
+                }),
+                Before::Half => Some(Change::DiskFailed {
+                    disk: disk.clone(),
+                    why: format!(
+                        "the layer {} was left half made in the pool by an earlier try",
+                        making.layer
+                    ),
+                }),
+            };
+            if let Some(known) = known {
+                if self.unmade.insert(disk.clone()) {
+                    tracing::info!(%disk, layer = %making.layer, "the disk's layer was made before");
+                    self.parts.cluster.register(known);
                 }
                 continue;
             }

@@ -229,6 +229,21 @@ pub struct Making {
     pub source: Source,
     pub on: NodeName,
     pub layer: LayerName,
+    #[serde(default)]
+    pub before: Before,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Before {
+    #[default]
+    Nothing,
+    Whole {
+        size: u64,
+        says: Option<Vec<u8>>,
+    },
+    Unknown,
+    Half,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -357,6 +372,7 @@ impl State {
                 source,
                 on,
                 layer: layer.clone(),
+                before: Before::Nothing,
             },
         );
         Ok(layer)
@@ -511,6 +527,7 @@ impl State {
                 is: wire::layer::Is::Live.into(),
             }))
             .collect();
+        let mut seen = BTreeSet::new();
         let segments = volume
             .chain()
             .filter_map(|name| self.layers.get(name).map(|layer| (name, layer)))
@@ -518,8 +535,10 @@ impl State {
                 layer
                     .segments
                     .iter()
-                    .map(move |placed| segment(placed, wire_disk(name), layer.is_whole()))
+                    .map(move |placed| (placed, name, layer.is_whole()))
             })
+            .filter(|(placed, _, _)| seen.insert((placed.on.clone(), placed.at)))
+            .map(|(placed, name, whole)| segment(placed, wire_disk(name), whole))
             .collect();
         Ok((
             wire::Volume {
@@ -537,9 +556,11 @@ impl State {
             .memory
             .get(name)
             .ok_or_else(|| Refused::NoSuchMemoryLayer(name.clone()))?;
+        let mut seen = BTreeSet::new();
         Ok(layer
             .segments
             .iter()
+            .filter(|placed| seen.insert((placed.on.clone(), placed.at)))
             .map(|placed| segment(placed, wire_memory(name), layer.whole))
             .collect())
     }
