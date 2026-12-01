@@ -7,7 +7,7 @@ use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-pub use erofs::{Image, Refused, Room, Store, Unwritable};
+pub use erofs::{Addition, Image, Refused, Room, Store, Unwritable};
 pub use shown::{Mapping, Outside, Shown, Ungained, Within};
 pub use tree::{Meta, Node, Unreadable};
 
