@@ -224,7 +224,12 @@ fn change(told: wire::told::Told) -> Option<Change> {
         T::Whole(whole) => Change::Whole(layer(whole.layer)?),
         T::Here(here) => Change::Here(here.layer.into()),
         T::Kept(kept) => Change::Kept(kept.point.into()),
-        T::Failed(_) | T::Warm(_) | T::Dropped(_) | T::Fetched(_) | T::Local(_) => return None,
+        T::Failed(_)
+        | T::Warm(_)
+        | T::Dropped(_)
+        | T::Fetched(_)
+        | T::Local(_)
+        | T::GivenBack(_) => return None,
     })
 }
 

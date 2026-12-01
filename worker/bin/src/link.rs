@@ -589,6 +589,15 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
             on: node.clone(),
         },
         T::Kept(kept) => Change::Kept(kept.point.into()),
+        T::GivenBack(given) => Change::GivenBack {
+            layer: given.layer.into(),
+            segments: given
+                .segments
+                .into_iter()
+                .map(|segment| (segment.on.into(), segment.at))
+                .collect(),
+            by: node.clone(),
+        },
         T::Failed(_) | T::Warm(_) | T::Dropped(_) | T::Fetched(_) | T::Local(_) => return None,
     })
 }

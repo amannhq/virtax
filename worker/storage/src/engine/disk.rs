@@ -209,6 +209,7 @@ impl Disk {
             return Ok(());
         }
         let chain = self.chain();
+        let _reading: Vec<_> = chain.top_down().map(|layer| layer.reading()).collect();
         let first = at / SECTOR;
         let mut holes = vec![(first, into.len() as u64 / SECTOR)];
         let mut steps = Vec::new();

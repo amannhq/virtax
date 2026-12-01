@@ -248,6 +248,19 @@ pub fn told(told: &Told) -> crate::Told {
             Told::Local(layers) => crate::told::Told::Local(crate::TellLocal {
                 layers: layers.iter().map(local_layer_out).collect(),
             }),
+            Told::GivenBack { layer, segments } => {
+                crate::told::Told::GivenBack(crate::TellGivenBack {
+                    layer: layer.as_str().to_owned(),
+                    segments: segments
+                        .iter()
+                        .map(|(on, at)| crate::Segment {
+                            on: on.as_str().to_owned(),
+                            at: *at,
+                            r#use: None,
+                        })
+                        .collect(),
+                })
+            }
         }),
     }
 }
