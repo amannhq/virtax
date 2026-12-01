@@ -348,6 +348,17 @@ message KeptCertificate {
   bool renewing = 5;
 }
 
+message OwnName {
+  enum Program {
+    PROGRAM_API = 0;
+    PROGRAM_CONSOLE = 1;
+  }
+  Program program = 1;
+  string hostname = 2;
+  string certificate = 3;
+  repeated string from = 4;
+}
+
 message Http01 {
   string token = 1;
   string answer = 2;
