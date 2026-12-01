@@ -1103,6 +1103,101 @@ fn a_log_cleaned_while_it_is_written_and_stopped_in_the_middle_reads_the_same_ev
     );
 }
 
+/// Opens volume "v" on `node`, checks it against `model`, writes `region`
+/// MiB at `at` MiB and flushes it while the pool takes no writes, so that
+/// the write is on this worker's disk alone, and stops.
+fn write_kept_locally(place: &Place, node: &str, model: &mut Model, at: u64, seed: u64) {
+    let engine = place.worker(node);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    model.check(&disk);
+    place.pool.set_broken(true);
+    model.write(&disk, at * MIB, &pattern(seed, MIB as usize));
+    disk.flush().expect("a flush, kept on this worker's disk");
+    engine.stop();
+    place.pool.set_broken(false);
+}
+
+fn open_on(place: &Place, node: &str) {
+    place.record.put("v", 8 * MIB, &[], Some("v-0"), Some(node));
+}
+
+fn pushed_on(place: &Place, node: &str, model: &mut Model, at: u64, seed: u64) {
+    let engine = place.worker(node);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    model.check(&disk);
+    model.write(&disk, at * MIB, &pattern(seed, MIB as usize));
+    disk.flush().expect("a flush");
+    settle(&engine);
+    engine.stop();
+}
+
+#[test]
+fn a_flushed_write_survives_a_restart_on_the_worker_a_live_layer_moved_to() {
+    let place = Place::small();
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    pushed_on(&place, "worker-0", &mut model, 0, 1);
+    open_on(&place, "worker-1");
+    write_kept_locally(&place, "worker-1", &mut model, 2, 2);
+    let engine = place.worker("worker-1");
+    model.check(
+        &engine
+            .warm(&VolumeName::from("v"))
+            .expect("warm on worker-1 after a restart"),
+    );
+}
+
+#[test]
+fn a_live_layer_that_comes_back_to_a_worker_is_not_read_from_what_that_worker_kept_before() {
+    let place = Place::small();
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    pushed_on(&place, "worker-0", &mut model, 0, 11);
+    open_on(&place, "worker-1");
+    pushed_on(&place, "worker-1", &mut model, 1, 12);
+    open_on(&place, "worker-0");
+    pushed_on(&place, "worker-0", &mut model, 3, 13);
+    write_kept_locally(&place, "worker-0", &mut model, 4, 14);
+    let engine = place.worker("worker-0");
+    model.check(
+        &engine
+            .warm(&VolumeName::from("v"))
+            .expect("warm on worker-0 after a restart"),
+    );
+    engine.stop();
+    open_on(&place, "worker-2");
+    let third = place.worker("worker-2");
+    model.check(
+        &third
+            .warm(&VolumeName::from("v"))
+            .expect("warm on worker-2"),
+    );
+}
+
+#[test]
+fn a_worker_that_restarts_before_it_writes_to_a_layer_it_took_over_goes_on_in_its_own_segments() {
+    let place = Place::small();
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    pushed_on(&place, "worker-0", &mut model, 0, 21);
+    open_on(&place, "worker-1");
+    {
+        let engine = place.worker("worker-1");
+        model.check(&engine.warm(&VolumeName::from("v")).expect("warm"));
+        engine.stop();
+    }
+    pushed_on(&place, "worker-1", &mut model, 5, 22);
+    write_kept_locally(&place, "worker-1", &mut model, 6, 23);
+    pushed_on(&place, "worker-1", &mut model, 7, 24);
+    open_on(&place, "worker-2");
+    let third = place.worker("worker-2");
+    model.check(
+        &third
+            .warm(&VolumeName::from("v"))
+            .expect("warm on worker-2"),
+    );
+}
+
 #[test]
 fn a_frozen_layer_left_unfinished_is_finished_after_a_restart() {
     let place = Place::small();
