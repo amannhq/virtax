@@ -97,16 +97,21 @@ test("an id of the wrong kind is refused before anything is called", async () =>
 });
 
 test("calls go to the leader once it is known", async () => {
-  const leader = await serve({ "Network.Get": () => network }, { address: "127.0.0.1", dial: false });
-  const other = await serve(
-    {
-      "Cluster.Nodes": () => ({ controls: [{ name: "c1", at: "127.0.0.1" }, { name: "c2", at: "127.0.0.2" }], members: [], leader: "c1" }),
-      "Network.Get": () => network,
-    },
-    { address: "127.0.0.2", port: leader.port },
-  );
+  const twoAddresses = async (): Promise<[Fake, Fake]> => {
+    for (;;) {
+      const leader = await serve({ "Network.Get": () => network }, { address: "127.0.0.1", dial: false });
+      const other = await serve(
+        {
+          "Cluster.Nodes": () => ({ controls: [{ name: "c1", at: "127.0.0.1" }, { name: "c2", at: "127.0.0.2" }], members: [], leader: "c1" }),
+          "Network.Get": () => network,
+        },
+        { address: "127.0.0.2", port: leader.port },
+      ).catch(() => undefined);
+      if (other) return [leader, other];
+    }
+  };
+  const [leader, other] = await twoAddresses();
   const c = await client();
-  await Bun.sleep(100);
   await c.network.get("net_n1");
   expect(leader.calls.map((call) => call.method)).toContain("Network.Get");
   expect(other.calls.map((call) => call.method)).toEqual(["Cluster.Nodes"]);
