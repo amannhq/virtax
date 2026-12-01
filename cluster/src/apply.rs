@@ -148,6 +148,7 @@ failures! {
     model::NoSuchNetwork => "virtax.machine.NoSuchNetwork", Missing, "no such network";
     model::NoSuchDisk => "virtax.machine.NoSuchDisk", Missing, "no such disk";
     model::NoSuchPoint => "virtax.machine.NoSuchPoint", Missing, "no such point";
+    model::NoRoom => "virtax.machine.NoRoom", Exhausted, "no worker has room for the machine";
     model::NetworkInUse => "virtax.machine.NetworkInUse", Conflict, "machines still have nets on the network";
     model::DiskInUse => "virtax.machine.DiskInUse", Conflict, "a machine has the disk as a block";
     model::DiskFrozen => "virtax.machine.DiskFrozen", Conflict, "a frozen disk can be copied, and no machine can have it as a block";
@@ -1576,9 +1577,62 @@ fn running(machine: &proto::Placed) -> Result<(), Refusal> {
 fn move_machine(state: &mut proto::State, change: proto::MoveMachine) -> Applied {
     let at = machine_at(state, &change.machine)?;
     running(&state.machines[at])?;
-    worker_at(state, &change.to)?;
-    state.machines[at].on = Some(change.to);
-    settle_drains(state);
+    let worker = worker_at(state, &change.to)?;
+    let member = &state.members[worker];
+    let takes = member.membership() == proto::Membership::Serving
+        && member.health() == proto::Health::Alive
+        && member
+            .placement
+            .is_none_or(|placement| placement == proto::Placement::Included as i32);
+    if !takes || state.machines[at].on.as_deref() == Some(change.to.as_str()) {
+        return Err(model::NoRoom {}.into());
+    }
+    state.machines[at].moving = Some(change.to);
+    Ok(Answer::of(&state.machines[at]))
+}
+
+fn moved(state: &mut proto::State, moved: proto::reported::Moved) -> Applied {
+    given(&moved.to, "the worker the machine moved to")?;
+    given(&moved.from, "the point the machine carries on from")?;
+    let at = machine_at(state, &moved.machine)?;
+    worker_at(state, &moved.to)?;
+    if state.machines[at].moving.as_deref() != Some(moved.to.as_str()) {
+        return Err(malformed(
+            "a move to the worker the machine is being moved to",
+        ));
+    }
+    if !state.taken.iter().any(|taken| taken.point == moved.from) {
+        return Err(model::NoSuchPoint { point: moved.from }.into());
+    }
+    let machine = &mut state.machines[at];
+    machine.on = Some(moved.to.clone());
+    machine.from = Some(moved.from.clone());
+    machine.set_phase(Phase::Stopped);
+    let disks: HashSet<String> = blocks(machine.shape.as_ref())
+        .map(|block| block.disk.clone())
+        .collect();
+    let answer = Answer::of(&*machine);
+    for volume in &mut state.volumes {
+        if disks.contains(&volume.name) {
+            volume.open = Some(moved.to.clone());
+        }
+    }
+    if let Some(taken) = state
+        .taken
+        .iter_mut()
+        .find(|taken| taken.point == moved.from)
+    {
+        taken.machine.clone_from(&moved.machine);
+    }
+    state
+        .regions
+        .retain(|region| region.machine != moved.machine);
+    Ok(answer)
+}
+
+fn stayed(state: &mut proto::State, stayed: proto::reported::Stayed) -> Applied {
+    let at = machine_at(state, &stayed.machine)?;
+    state.machines[at].moving = None;
     Ok(Answer::of(&state.machines[at]))
 }
 
@@ -2130,9 +2184,8 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
         Some(Reported::Failed(failed)) => images::disk_failed(state, failed),
         Some(Reported::Resolved(resolved)) => images::resolved(state, resolved),
         Some(Reported::Unreadable(unreadable)) => images::unreadable(state, unreadable),
-        Some(Reported::Moved(_) | Reported::Stayed(_)) => {
-            Err(malformed("a move, which the cluster does not apply yet"))
-        }
+        Some(Reported::Moved(report)) => moved(state, report),
+        Some(Reported::Stayed(report)) => stayed(state, report),
         Some(Reported::Taken(taken)) => {
             given(&taken.point, "the point that was taken")?;
             let of = taken
@@ -2280,6 +2333,14 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     if to == Phase::Hibernated {
         machine.on = None;
     }
+    if matches!(to, Phase::Running | Phase::Paused) && !transition.on.is_empty() {
+        machine.on = Some(transition.on.clone());
+    }
+    let arrived = to == Phase::Running && machine.moving.is_some() && machine.moving == machine.on;
+    let carried = machine.from.clone();
+    if arrived {
+        machine.moving = None;
+    }
     if to == Phase::Running && machine.wanted() == Phase::Running {
         machine.from = None;
     }
@@ -2305,6 +2366,11 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
         state
             .taken
             .retain(|known| known.machine != transition.machine);
+    }
+    if arrived && let Some(point) = carried {
+        state
+            .taken
+            .retain(|known| known.point != point || known.machine != transition.machine);
     }
     settle_drains(state);
     Ok(answer)
@@ -3225,6 +3291,100 @@ mod tests {
         assert!(is_free(&state, 1));
         let refusal = refused(report(&mut state, Reported::Kept(String::from("p2"))));
         assert_eq!(refusal.detail_type, "virtax.machine.NoSuchPoint");
+    }
+
+    #[test]
+    fn a_machine_moves_only_when_its_worker_says_so() {
+        let mut state = cluster();
+        done::<proto::Member>(apply(
+            &mut state,
+            change(Change::Join(proto::JoinNode {
+                name: String::from("w2"),
+                at: String::from("10.0.0.2"),
+                kind: proto::NodeKind::Worker as i32,
+            })),
+        ));
+        for worker in ["w1", "w2"] {
+            done::<proto::Member>(apply(
+                &mut state,
+                change(Change::Health(proto::FoundHealth {
+                    node: String::from(worker),
+                    found: proto::Found::Alive as i32,
+                })),
+            ));
+        }
+        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        transition(&mut state, "m1", Phase::Running);
+        let on = state.machines[0].on.clone().unwrap();
+        let other = if on == "w1" { "w2" } else { "w1" };
+        let move_to = |to: &str| {
+            change(Change::MoveMachine(proto::MoveMachine {
+                machine: String::from("m1"),
+                to: String::from(to),
+            }))
+        };
+        assert_eq!(
+            refused(apply(&mut state, move_to(&on))).detail_type,
+            "virtax.machine.NoRoom"
+        );
+        let asked: proto::Placed = done(apply(&mut state, move_to(other)));
+        assert_eq!(asked.moving.as_deref(), Some(other));
+        assert_eq!(
+            asked.on.as_deref(),
+            Some(on.as_str()),
+            "a wish alone never moves it"
+        );
+
+        done::<proto::Placed>(report(
+            &mut state,
+            Reported::Stayed(proto::reported::Stayed {
+                machine: String::from("m1"),
+                why: String::from("the other worker is full"),
+            }),
+        ));
+        assert_eq!(state.machines[0].moving, None);
+        assert_eq!(state.machines[0].on.as_deref(), Some(on.as_str()));
+
+        done::<proto::Placed>(apply(&mut state, move_to(other)));
+        taken(&mut state, "m1.move.1", "m1.a");
+        let moved: proto::Placed = done(report(
+            &mut state,
+            Reported::Moved(proto::reported::Moved {
+                machine: String::from("m1"),
+                to: String::from(other),
+                from: String::from("m1.move.1"),
+            }),
+        ));
+        assert_eq!(moved.on.as_deref(), Some(other));
+        assert_eq!(moved.from.as_deref(), Some("m1.move.1"));
+        assert_eq!(moved.phase(), Phase::Stopped);
+        assert_eq!(moved.wanted(), Phase::Running);
+        assert_eq!(
+            state.volumes[volume_at(&state, "d1").unwrap()]
+                .open
+                .as_deref(),
+            Some(other)
+        );
+        assert!(
+            state
+                .taken
+                .iter()
+                .any(|known| known.point == "m1.move.1" && known.machine == "m1")
+        );
+
+        done::<proto::Placed>(report(
+            &mut state,
+            Reported::Transition(proto::Transition {
+                machine: String::from("m1"),
+                to: Phase::Running as i32,
+                on: String::from(other),
+            }),
+        ));
+        let running = &state.machines[0];
+        assert_eq!(running.moving, None);
+        assert_eq!(running.from, None);
+        assert_eq!(running.on.as_deref(), Some(other));
+        assert!(state.taken.iter().all(|known| known.point != "m1.move.1"));
     }
 
     #[test]

@@ -532,6 +532,12 @@ impl Engine {
             }
             self.warm(volume)?;
         }
+        if let Some(disk) = self.disk(volume)
+            && let Some(live) = disk.chain().live.clone()
+            && live.written()
+        {
+            self.freeze(volume, fresh_live(volume))?;
+        }
         let slot = self
             .volumes
             .lock()
@@ -737,6 +743,13 @@ fn remove_dir(dir: &Path, name: &LayerName) -> Result<(), EngineError> {
             source,
         }),
     }
+}
+
+fn fresh_live(volume: &VolumeName) -> LayerName {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    LayerName::from(format!("{volume}.{nanos:x}"))
 }
 
 fn remove_layer_dir(layer: &Layer) -> Result<(), EngineError> {
