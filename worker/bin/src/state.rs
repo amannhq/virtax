@@ -677,6 +677,18 @@ impl State {
                     .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?
                     .regions
                     .clone_from(regions);
+                for region in regions {
+                    for layer in &region.layers {
+                        self.memory
+                            .entry(layer.clone())
+                            .or_insert_with(|| MemoryLayer {
+                                size: region.size,
+                                segments: Vec::new(),
+                                whole: false,
+                                here: BTreeSet::new(),
+                            });
+                    }
+                }
                 Ok(())
             }
             Change::Frozen { volume, live } => {
