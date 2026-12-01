@@ -361,6 +361,8 @@ pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
 fn applied(state: &mut proto::State, change: Change) -> Applied {
     match change {
         Change::HoldAddresses(hold) => hold_addresses(state, hold),
+        Change::CertificateIssued(issued) => public::certificate_issued(state, issued),
+        Change::CertificateFailed(failed) => public::certificate_failed(state, failed),
         Change::Reported(reported) => self::reported(state, reported),
         Change::Join(change) => join(state, change),
         Change::Drain(change) => membership(state, &change.node, proto::Membership::Draining),

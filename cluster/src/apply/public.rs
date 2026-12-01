@@ -687,6 +687,34 @@ fn certificates(state: &proto::State) -> impl Iterator<Item = &proto::Certificat
         .filter_map(|kept| kept.certificate.as_ref())
 }
 
+pub(super) fn certificate_issued(state: &mut proto::State, issued: proto::CertificateIssued) -> Applied {
+    let at = certificate_at(state, &issued.certificate)?;
+    if issued.chain.is_empty() || issued.key.is_empty() {
+        return Err(malformed("the issued chain and its sealed key"));
+    }
+    let kept = &mut state.certificates[at];
+    kept.chain = issued.chain;
+    kept.key = issued.key;
+    kept.renewing = false;
+    let certificate = kept.certificate.get_or_insert_with(Default::default);
+    certificate.set_state(proto::certificate::State::Issued);
+    certificate.why = None;
+    certificate.expires = issued.expires;
+    Ok(Answer::of(&*certificate))
+}
+
+pub(super) fn certificate_failed(state: &mut proto::State, failed: proto::CertificateFailed) -> Applied {
+    let at = certificate_at(state, &failed.certificate)?;
+    let kept = &mut state.certificates[at];
+    kept.renewing = false;
+    let certificate = kept.certificate.get_or_insert_with(Default::default);
+    if certificate.state() != proto::certificate::State::Issued {
+        certificate.set_state(proto::certificate::State::Failed);
+    }
+    certificate.why = Some(failed.why);
+    Ok(Answer::of(&*certificate))
+}
+
 fn certificate_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
     state
         .certificates
