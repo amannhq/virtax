@@ -138,6 +138,9 @@ fn blocks<'a>(written: impl Iterator<Item = &'a str>) -> Result<Vec<AddressBlock
 }
 
 #[cfg(test)]
+mod only_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
