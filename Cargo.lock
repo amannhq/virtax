@@ -5028,6 +5028,7 @@ dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
  "fjall",
+ "hkdf",
  "openraft",
  "prost",
  "prost-types",
