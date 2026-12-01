@@ -197,6 +197,7 @@ async fn type_in(
     terminal: Option<Arc<AsyncFd<OwnedFd>>>,
     first: Option<Typed>,
     mut requests: Streaming<ExecRequest>,
+    keep: bool,
 ) {
     let mut input = input;
     let mut pending = first;
@@ -210,6 +211,7 @@ async fn type_in(
                 },
                 _ => {
                     match &terminal {
+                        Some(_) if keep => {}
                         Some(terminal) => {
                             let _ = channel::write_all(terminal, &[END_OF_TEXT]).await;
                         }
@@ -282,7 +284,7 @@ async fn session(
         } => (Some(input), Arc::new(output), Some(errors), None),
         Io::Terminal(terminal) => (None, Arc::clone(&terminal), None, Some(terminal)),
     };
-    let typing = tokio::spawn(type_in(pid, input, terminal, first, requests));
+    let typing = tokio::spawn(type_in(pid, input, terminal, first, requests, keep));
     let deadline = async {
         match timeout {
             Some(timeout) => tokio::time::sleep(timeout).await,
