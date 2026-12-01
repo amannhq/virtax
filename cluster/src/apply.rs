@@ -136,6 +136,7 @@ named! {
     proto::SignInAttempt => "virtax.cluster.SignInAttempt",
     proto::WaitingPairing => "virtax.cluster.WaitingPairing",
     proto::Noted => "virtax.cluster.Noted",
+    proto::RoomHanded => "virtax.cluster.RoomHanded",
     proto::PublicPort => "virtax.cluster.PublicPort",
     proto::Gateway => "virtax.cluster.Gateway",
     proto::SshKey => "virtax.cluster.SshKey",
@@ -741,6 +742,7 @@ fn leave(state: &mut proto::State, change: proto::LeaveNode) -> Applied {
         return Err(proto::NotDrained { node: change.node }.into());
     }
     state.members.remove(at);
+    state.pools.remove(&change.node);
     state.reported.retain(|known| known.node != change.node);
     if state
         .listeners
@@ -2549,10 +2551,9 @@ fn noted() -> Applied {
 fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
     match reported.reported {
         Some(Reported::DiskWaiting(report)) => disk_waiting(state, report),
+        Some(Reported::RoomWanted(report)) => room::wanted(state, report),
+        Some(Reported::RoomGiven(report)) => room::given_back(state, report),
         Some(Reported::GivenBack(report)) => pool::given_back(state, &report),
-        Some(Reported::RoomWanted(_) | Reported::RoomGiven(_)) => {
-            Err(malformed("a report this build does not apply yet"))
-        }
         Some(Reported::Transition(transition)) => transitioned(state, transition),
         Some(Reported::Granted(granted)) => {
             let (Some(segment), Some(layer)) = (granted.granted, granted.to) else {
@@ -2968,6 +2969,9 @@ mod order;
 mod order_tests;
 mod place;
 mod registries;
+mod room;
+#[cfg(test)]
+mod room_tests;
 pub use registries::{registry, registry_of};
 #[cfg(test)]
 mod registries_tests;
