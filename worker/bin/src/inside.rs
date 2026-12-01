@@ -29,6 +29,7 @@ fn run(run: &model::Run) -> init::Run {
             model::WhenItEnds::RestartOnFailure => init::WhenItEnds::RestartOnFailure,
         }
         .into(),
+        stop_signal: None,
     }
 }
 

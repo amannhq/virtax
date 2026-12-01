@@ -26,6 +26,7 @@ use crate::files;
 use crate::handoff::{self, Handoff};
 use crate::log::{self, Log};
 use crate::services::{self, Services};
+use crate::signals::StopSignal;
 use crate::spawn::{self, Ending, Plan, Stdio};
 use crate::tunnel::Waiting;
 use crate::users::{self, User};
@@ -521,6 +522,7 @@ impl Machine {
         if stopping {
             return Err(Status::unavailable("the machine is stopping"));
         }
+        StopSignal::of(&request).map_err(|error| Status::invalid_argument(error.to_string()))?;
         let wanted: Vec<Mount> = request
             .mounts
             .iter()
@@ -695,16 +697,22 @@ impl Machine {
 
     async fn stop(&self, grace: f64) -> StopAnswer {
         let _serial = self.serial.lock().await;
-        let pid = {
+        let (pid, signal) = {
             let mut state = self.state();
             state.stopping = true;
-            state.command.as_ref().map(|running| running.pid)
+            let signal = state
+                .begun
+                .as_ref()
+                .and_then(|begun| StopSignal::of(begun).ok())
+                .unwrap_or(StopSignal::TERM);
+            (state.command.as_ref().map(|running| running.pid), signal)
         };
         if let Some(pid) = pid {
             let mut ends = self.ends.subscribe();
             let gone = |machine: &Self| machine.state().command.is_none();
+            // SAFETY: kill takes plain numbers.
+            unsafe { libc::kill(pid, signal.number()) };
             let pid = nix::unistd::Pid::from_raw(pid);
-            let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
             let grace = Duration::try_from_secs_f64(grace).unwrap_or_default();
             let waited = tokio::time::timeout(grace, async {
                 while !gone(self) {
