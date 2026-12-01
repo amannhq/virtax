@@ -57,7 +57,7 @@ fn at(node: &Worker) -> Option<Ipv4Addr> {
     node.at.as_str().parse().ok().and_then(v4)
 }
 
-pub fn settings(this: &str, addresses: &str, card: CardName) -> Result<Settings, Unopened> {
+pub fn settings(this: &str, addresses: &str, cards: Vec<CardName>) -> Result<Settings, Unopened> {
     let this: Ipv4Addr = this.parse().map_err(|_| Unopened::NotV4(this.to_owned()))?;
     Ok(Settings {
         addresses: addresses.parse()?,
@@ -68,7 +68,7 @@ pub fn settings(this: &str, addresses: &str, card: CardName) -> Result<Settings,
         underlay: this,
         pins: PathBuf::from(virtax_network::PIN_DIRECTORY),
         outside: None,
-        edges: vec![Edge { card }],
+        edges: cards.into_iter().map(|card| Edge { card }).collect(),
     })
 }
 
@@ -393,5 +393,22 @@ mod tests {
             .map(|route| (route.port, route.protocol))
             .collect();
         assert_eq!(carried, [(20001, Transport::Tcp), (61001, Transport::Udp)]);
+    }
+
+    #[test]
+    fn every_card_given_carries_the_public_ports() {
+        let cards: Vec<CardName> = ["eno2.2063", "eno1"]
+            .iter()
+            .map(|card| card.parse().unwrap())
+            .collect();
+        let settings = settings("10.20.63.11", "10.64.0.0/10", cards.clone()).unwrap();
+        assert_eq!(
+            settings
+                .edges
+                .iter()
+                .map(|edge| edge.card.clone())
+                .collect::<Vec<_>>(),
+            cards
+        );
     }
 }

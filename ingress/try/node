@@ -65,7 +65,7 @@ SCRIPT
     say "starting the ingress node"
     stop_node
     remote "sudo rm -f /sys/fs/bpf/virtax-net/VIRTAX_CONFIG"
-    remote "cd $place && sudo setsid -f env VIRTAX_LOG=info ./virtax-ingress --config ingress.toml ${EDGE:+--edge $EDGE} < /dev/null > ingress.log 2>&1; sleep 0.5; pgrep -f '^./virtax-ingress --config ingress.toml' | head -1 > $place/ingress.pid"
+    remote "cd $place && sudo setsid -f env VIRTAX_LOG=info ./virtax-ingress --config ingress.toml $(for card in ${EDGE:-}; do printf -- '--edge %s ' "$card"; done) < /dev/null > ingress.log 2>&1; sleep 0.5; pgrep -f '^./virtax-ingress --config ingress.toml' | head -1 > $place/ingress.pid"
     sleep 3
     status
 }
