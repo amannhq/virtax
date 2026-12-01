@@ -126,6 +126,7 @@ impl Cluster for Fake {
             "ctl-0" => node_answer::Node::Control(Control {
                 name: node,
                 at: "10.0.0.1".to_owned(),
+                ..Default::default()
             }),
             _ => node_answer::Node::Member(Member {
                 node: Some(Learner {

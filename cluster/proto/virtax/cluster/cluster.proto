@@ -13,6 +13,7 @@ import "virtax/cluster/changes.proto";
 message Control {
   string name = 1;
   string at = 2;
+  optional string build = 3;
 }
 
 message Ingress {
@@ -61,6 +62,7 @@ message Member {
   Membership membership = 2;
   optional Placement placement = 3;
   Health health = 4;
+  optional string build = 7;
   uint32 cpus = 5;
   uint64 memory_total = 6;
 }
@@ -150,6 +152,7 @@ message Change {
     ApprovePairing approve_pairing = 102;
     TakePairing take_pairing = 103;
     SetNames set_names = 104;
+    Built built = 106;
     Capacity capacity = 105;
     SetOwnNames set_own_names = 97;
     GivenCertificate given_certificate = 84;
@@ -235,6 +238,7 @@ message State {
   repeated ImageLayer images = 22;
   uint64 image_names = 28;
   repeated Listener listeners = 23;
+  map<string, string> control_builds = 30;
   repeated ReportsUpTo reported = 29;
 }
 

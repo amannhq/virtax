@@ -15,7 +15,8 @@ use virtax_control_api::cluster::cluster_server::Cluster as Service;
 use virtax_control_api::cluster::{
     DrainRequest, Event, EventsRequest, ExcludeRequest, IncludeRequest, JoinRequest,
     LeadershipAnswer, LeadershipRequest, LeaveAnswer, LeaveRequest, NoSuchNode, NodeAnswer,
-    NodeRequest, NodesAnswer, NodesRequest, UndrainRequest, changed, event, node_answer,
+    NodeRequest, NodesAnswer, NodesRequest, UndrainRequest, VersionAnswer, VersionRequest, changed,
+    event, node_answer,
 };
 
 use crate::api::Api;
@@ -41,12 +42,14 @@ fn member_name(member: &Member) -> &str {
 }
 
 fn controls(api: &Api) -> Vec<Control> {
+    let builds = api.state().control_builds;
     api.cluster
         .controls()
         .iter()
         .map(|control| Control {
             name: control.name.to_string(),
             at: control.at.to_string(),
+            build: builds.get(control.name.as_str()).cloned(),
         })
         .collect()
 }
@@ -122,6 +125,35 @@ impl Service for Api {
         Ok(Response::new(LeaveAnswer { left: left.left }))
     }
 
+    async fn version(
+        &self,
+        _request: Request<VersionRequest>,
+    ) -> Result<Response<VersionAnswer>, Status> {
+        let state = self.state();
+        let build = virtax_cluster::BUILD;
+        let controls = state
+            .control_builds
+            .iter()
+            .filter(|(_, theirs)| theirs.as_str() != build)
+            .map(|(name, _)| name.clone());
+        let members = state
+            .members
+            .iter()
+            .filter(|member| {
+                member
+                    .build
+                    .as_deref()
+                    .is_some_and(|theirs| theirs != build)
+            })
+            .map(|member| member_name(member).to_owned());
+        let mut differing: Vec<String> = controls.chain(members).collect();
+        differing.sort();
+        Ok(Response::new(VersionAnswer {
+            build: String::from(build),
+            differing,
+        }))
+    }
+
     async fn nodes(
         &self,
         _request: Request<NodesRequest>,
@@ -177,6 +209,7 @@ impl Service for Api {
                         leader: Some(Control {
                             name: control.name.to_string(),
                             at: control.at.to_string(),
+                            ..Default::default()
                         }),
                     };
                     if send.send(Ok(answer)).await.is_err() {

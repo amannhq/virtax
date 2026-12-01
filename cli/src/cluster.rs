@@ -63,6 +63,7 @@ struct Row {
     membership: Option<&'static str>,
     placement: Option<&'static str>,
     health: Option<&'static str>,
+    build: Option<String>,
 }
 
 fn membership(member: &model::Member) -> Option<&'static str> {
@@ -95,6 +96,7 @@ fn control_row(control: &model::Control) -> Row {
         membership: None,
         placement: None,
         health: None,
+        build: control.build.clone(),
     }
 }
 
@@ -115,6 +117,7 @@ fn member_row(member: &model::Member) -> Row {
         membership: membership(member),
         placement: placement(member),
         health: health(member),
+        build: member.build.clone(),
     }
 }
 
@@ -131,6 +134,10 @@ fn shown(word: Option<&'static str>) -> Shown {
     word.map_or(Shown::None, Shown::from)
 }
 
+fn build(node: &Row) -> Shown {
+    node.build.as_deref().map_or(Shown::None, Shown::from)
+}
+
 fn node_table(nodes: &[Row]) -> View {
     View::Table(Table {
         headings: vec![
@@ -140,6 +147,7 @@ fn node_table(nodes: &[Row]) -> View {
             "MEMBERSHIP",
             "PLACEMENT",
             "HEALTH",
+            "BUILD",
         ],
         rows: nodes
             .iter()
@@ -151,6 +159,7 @@ fn node_table(nodes: &[Row]) -> View {
                     shown(node.membership),
                     shown(node.placement),
                     shown(node.health),
+                    build(node),
                 ]
             })
             .collect(),
@@ -167,6 +176,7 @@ fn node_item(node: &Row) -> View {
             ("Membership", shown(node.membership)),
             ("Placement", shown(node.placement)),
             ("Health", shown(node.health)),
+            ("Build", build(node)),
         ],
     })
 }
@@ -418,8 +428,27 @@ pub struct ClusterEvents {
     node: Option<String>,
 }
 
+#[derive(Args)]
+pub struct ClusterVersion {}
+
+fn version(answer: &api::VersionAnswer) -> View {
+    let mut lines = vec![View::Text(format!(
+        "The cluster runs build {}.",
+        answer.build
+    ))];
+    if !answer.differing.is_empty() {
+        lines.push(View::Text(format!(
+            "These nodes run another build: {}.",
+            answer.differing.join(", ")
+        )));
+    }
+    View::Column(lines)
+}
+
 #[derive(Subcommand)]
 pub enum Cluster {
+    #[command(about = "Show which build of virtax the cluster runs")]
+    Version(ClusterVersion),
     #[command(about = "Show which control node leads, and each new leader as it is elected")]
     Leader(ClusterLeader),
     #[command(about = "Show what happens in the cluster, as it happens")]
@@ -432,6 +461,13 @@ impl Cluster {
         let control = &mut cx.control().await?.cluster;
         let streamed = async {
             match self {
+                Self::Version(_) => {
+                    let answer = control.version(api::VersionRequest {}).await?.into_inner();
+                    out.item(
+                        json::of(&answer, "virtax.control.cluster.VersionAnswer"),
+                        version(&answer),
+                    );
+                }
                 Self::Leader(_) => {
                     let mut leaders = control
                         .leadership(api::LeadershipRequest {})

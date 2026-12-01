@@ -638,6 +638,11 @@ message RangeHeld {
   repeated string blocks = 4;
 }
 
+message Built {
+  string node = 1;
+  string build = 2;
+}
+
 message Capacity {
   string node = 1;
   uint32 cpus = 2;

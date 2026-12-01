@@ -1314,6 +1314,7 @@ mod tests {
             node: Some(api::cluster::node_answer::Node::Control(cluster::Control {
                 name: "control-1".into(),
                 at: "10.0.0.9".into(),
+                ..Default::default()
             })),
         };
         let shaped = answer(&control, "virtax.control.cluster.NodeAnswer");

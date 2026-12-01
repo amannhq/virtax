@@ -17,6 +17,7 @@ service Cluster {
   rpc Undrain(UndrainRequest) returns (virtax.cluster.Member);
   rpc Leadership(LeadershipRequest) returns (stream LeadershipAnswer);
   rpc Events(EventsRequest) returns (stream Event);
+  rpc Version(VersionRequest) returns (VersionAnswer);
 }
 
 message NoSuchNode {
@@ -76,6 +77,13 @@ message NodeAnswer {
 
 message UndrainRequest {
   string node = 1;
+}
+
+message VersionRequest {}
+
+message VersionAnswer {
+  string build = 1;
+  repeated string differing = 2;
 }
 
 message LeadershipRequest {}

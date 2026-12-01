@@ -153,3 +153,18 @@ async fn leader_goes_on_until_interrupted() {
     assert_eq!(status.code(), Some(130));
     assert_eq!(lines.next_line().await.expect("the end"), None);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn version_says_the_build_and_the_nodes_of_another() {
+    let fake = serve("127.42.0.6").await;
+    let output = fake
+        .command(&["cluster", "version"])
+        .output()
+        .await
+        .expect("vx runs");
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "The cluster runs build b-1.\nThese nodes run another build: w-2, i-1.\n"
+    );
+}

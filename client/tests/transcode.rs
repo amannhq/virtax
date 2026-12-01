@@ -123,6 +123,7 @@ fn an_answer_that_is_one_of_several_is_that_one() {
         node: Some(node_answer::Node::Control(Control {
             name: "ctl-0".to_owned(),
             at: "10.0.0.1".to_owned(),
+            ..Default::default()
         })),
     };
     let member = NodeAnswer {

@@ -13,6 +13,7 @@ use crate::api::Api;
 mod access;
 mod acme;
 mod api;
+mod build;
 mod certificate;
 mod channels;
 mod cluster;
@@ -135,6 +136,7 @@ async fn run(config: PathBuf) -> anyhow::Result<()> {
     tokio::spawn(Arc::clone(&api.events).leaders(Arc::clone(&api.cluster), stop.clone()));
     tokio::spawn(world::watch(api.clone(), stop.clone()));
     tokio::spawn(own::keep(api.clone(), stop.clone()));
+    tokio::spawn(build::tell(api.clone(), stop.clone()));
     tokio::try_join!(
         virtax_program::serve_tcp(
             Server::builder()

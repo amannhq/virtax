@@ -372,6 +372,7 @@ pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
 fn applied(state: &mut proto::State, change: Change) -> Applied {
     match change {
         Change::HoldAddresses(hold) => hold_addresses(state, hold),
+        Change::Built(built) => self::built(state, built),
         Change::Capacity(change) => place::capacity(state, change),
         Change::CertificateIssued(issued) => public::certificate_issued(state, issued),
         Change::CertificateFailed(failed) => public::certificate_failed(state, failed),
@@ -1064,6 +1065,20 @@ fn empty(state: &mut proto::State, layer: &str) -> Applied {
     settle_points(state);
     noted()
 }
+
+fn built(state: &mut proto::State, built: proto::Built) -> Applied {
+    given(&built.node, "the node whose build is told")?;
+    match member_at(state, &built.node) {
+        Ok(at) => state.members[at].build = Some(built.build),
+        Err(_) => {
+            state.control_builds.insert(built.node, built.build);
+        }
+    }
+    Ok(Answer::of(&proto::Noted {}))
+}
+
+#[cfg(test)]
+mod built_tests;
 
 fn hold_addresses(state: &mut proto::State, hold: proto::HoldAddresses) -> Applied {
     given(&hold.node, "the node that holds the addresses")?;
