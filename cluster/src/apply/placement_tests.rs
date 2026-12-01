@@ -124,3 +124,114 @@ fn a_machine_is_made_only_on_a_worker_that_takes_machines() {
         Outcome::Done(answer) => panic!("a draining worker took a machine: {answer:?}"),
     }
 }
+
+fn worker(state: &mut proto::State, name: &str, cpus: u32, memory_total: u64) {
+    done::<proto::Member>(apply(
+        state,
+        change(Change::Join(proto::JoinNode {
+            name: String::from(name),
+            at: String::from("10.0.0.9"),
+            kind: proto::NodeKind::Worker as i32,
+        })),
+    ));
+    done::<proto::Member>(apply(
+        state,
+        change(Change::Capacity(proto::Capacity {
+            node: String::from(name),
+            cpus,
+            memory_total,
+        })),
+    ));
+}
+
+fn bare_machine(id: &str, disk: &str, on: &str) -> proto::Change {
+    change(Change::CreateMachine(proto::CreateMachine {
+        id: String::from(id),
+        made: None,
+        start: Some(model::Start {
+            from: Some(model::start::From::Efi(model::FromEfi {
+                disk: String::from(disk),
+                size: Some(model::Size {
+                    cpus: 2,
+                    memory: 1 << 30,
+                    most: None,
+                }),
+            })),
+        }),
+        described: None,
+        devices: Vec::new(),
+        on: String::from(on),
+        idle: None,
+    }))
+}
+
+fn no_room(outcome: Outcome) {
+    match outcome {
+        Outcome::Refused(refusal) => assert_eq!(refusal.detail_type, "virtax.machine.NoRoom"),
+        Outcome::Done(answer) => panic!("placed where there is no room: {answer:?}"),
+    }
+}
+
+fn two_workers() -> proto::State {
+    let mut state = proto::State::default();
+    worker(&mut state, "big", 16, 20 << 30);
+    worker(&mut state, "small", 8, 10 << 30);
+    state
+}
+
+#[test]
+fn creates_made_at_the_same_moment_spread_over_the_workers_by_room_until_none_is_left() {
+    let mut state = two_workers();
+    for at in 0..31 {
+        disk(&mut state, &format!("d{at}"));
+    }
+    let creates: Vec<_> = (0..31)
+        .map(|at| bare_machine(&format!("m{at}"), &format!("d{at}"), ""))
+        .collect();
+    let mut on = Vec::new();
+    for create in creates.iter().take(30).cloned() {
+        let placed: proto::Placed = done(apply(&mut state, create));
+        on.push(placed.on.unwrap());
+    }
+    let count = |name: &str| on.iter().filter(|on| *on == name).count();
+    assert_eq!((count("big"), count("small")), (20, 10));
+    assert_eq!(on[..10].iter().filter(|on| *on == "big").count(), 10);
+    no_room(apply(&mut state, creates[30].clone()));
+}
+
+#[test]
+fn a_worker_a_caller_names_is_checked_and_a_move_goes_where_there_is_room() {
+    let mut state = two_workers();
+    for at in 0..12 {
+        disk(&mut state, &format!("d{at}"));
+    }
+    for at in 0..10 {
+        done::<proto::Placed>(apply(
+            &mut state,
+            bare_machine(&format!("m{at}"), &format!("d{at}"), "small"),
+        ));
+    }
+    no_room(apply(&mut state, bare_machine("m10", "d10", "small")));
+    let placed: proto::Placed = done(apply(&mut state, bare_machine("m10", "d10", "big")));
+    assert_eq!(placed.on.as_deref(), Some("big"));
+    done::<proto::Placed>(report(
+        &mut state,
+        Reported::Transition(proto::Transition {
+            machine: String::from("m10"),
+            to: Phase::Running as i32,
+            on: String::from("big"),
+        }),
+    ));
+    let moving = |to: &str| {
+        change(Change::MoveMachine(proto::MoveMachine {
+            machine: String::from("m10"),
+            to: String::from(to),
+        }))
+    };
+    no_room(apply(&mut state, moving("small")));
+    no_room(apply(&mut state, moving("")));
+    worker(&mut state, "other", 4, 1 << 30);
+    let moved: proto::Placed = done(apply(&mut state, moving("")));
+    assert_eq!(moved.moving.as_deref(), Some("other"));
+    no_room(apply(&mut state, bare_machine("m11", "d11", "other")));
+}

@@ -169,6 +169,7 @@ message RemoveMachine {
 
 message StartMachine {
   string machine = 1;
+  string on = 2;
 }
 
 message StopMachine {
@@ -632,6 +633,12 @@ message RangeHeld {
   string address = 2;
   RangeUse use = 3;
   repeated string blocks = 4;
+}
+
+message Capacity {
+  string node = 1;
+  uint32 cpus = 2;
+  uint64 memory_total = 3;
 }
 
 message HoldAddresses {
