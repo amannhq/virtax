@@ -572,3 +572,13 @@ message SegmentTaken {
   string on = 1;
   uint64 at = 2;
 }
+
+message RangeHeld {
+  string range = 1;
+  string address = 2;
+}
+
+message HoldAddresses {
+  string node = 1;
+  repeated RangeHeld held = 2;
+}

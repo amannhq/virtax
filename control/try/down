@@ -28,7 +28,7 @@ if [ -e added-addresses ]; then
     while read -r address; do sudo ip addr del "\$address/24" dev $device || true; done <added-addresses
     rm -f added-addresses
 fi
-if [ "\$1" = --forget ]; then
+if [ "\${1:-}" = --forget ]; then
     cd /
     rm -rf $work
 fi

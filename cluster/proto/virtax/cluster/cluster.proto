@@ -144,6 +144,7 @@ message Change {
     UpdateCertificate update_certificate = 86;
     RenewCertificate renew_certificate = 87;
     RemoveCertificate remove_certificate = 88;
+    HoldAddresses hold_addresses = 90;
   }
 }
 
