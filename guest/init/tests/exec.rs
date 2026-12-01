@@ -308,3 +308,50 @@ async fn a_command_kept_runs_on_when_its_caller_goes_away() {
     unsafe { libc::kill(pid, libc::SIGKILL) };
     assert!(running.stop().await.success());
 }
+
+#[tokio::test]
+async fn a_command_kept_with_a_terminal_reads_on_when_its_caller_goes_away() {
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let place = tempfile::tempdir().unwrap();
+    let marker = place.path().join("pid");
+    let script = format!("echo $$ > {}; exec cat", marker.display());
+    let mut request = exec(&["sh", "-c", &script]);
+    request.keep = Some(true);
+    request.terminal = Some(Terminal {
+        columns: 80,
+        rows: 24,
+    });
+    let (send, receive) = mpsc::channel(16);
+    send.send(request).await.unwrap();
+    let answers = InitClient::new(channel)
+        .exec(ReceiverStream::new(receive))
+        .await
+        .unwrap()
+        .into_inner();
+    let started = std::time::Instant::now();
+    let pid = loop {
+        if let Ok(text) = std::fs::read_to_string(&marker)
+            && let Ok(pid) = text.trim().parse::<i32>()
+        {
+            break pid;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the command never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    drop(answers);
+    drop(send);
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    let alive = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|stat| !stat.contains(") Z "));
+    assert!(
+        alive,
+        "a command said to be kept was given the end of its input when its caller went away"
+    );
+    // SAFETY: kill takes plain numbers; the pid is the test's own child's.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    assert!(running.stop().await.success());
+}
