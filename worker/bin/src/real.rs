@@ -257,11 +257,7 @@ impl Cluster for Real {
                     });
                 state.grant_avoiding(layer, &self.node, &granted)?
             }
-            AnyLayer::State(_) => {
-                return Err(Refused::Wrong(
-                    "the cluster keeps no segments of a point's state".into(),
-                ));
-            }
+            AnyLayer::State(_) => state.grant_avoiding(layer, &self.node, &granted)?,
         };
         granted.insert((placed.on.clone(), placed.at));
         *self.granted.lock().expect("the grants are not poisoned") = granted;
@@ -539,6 +535,7 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
         }
     }
     let mut seen = BTreeSet::new();
+    let mut states: Vec<(PointId, Placed)> = Vec::new();
     for segment in &agreed.segments {
         if !seen.insert((segment.on.as_str(), segment.at)) {
             continue;
@@ -570,7 +567,8 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                     found.segments.push(placed);
                 }
             }
-            Some(AnyLayer::State(_)) | None => {}
+            Some(AnyLayer::State(point)) => states.push((point, placed)),
+            None => {}
         }
     }
     for placed in &agreed.machines {
@@ -675,6 +673,11 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                 disks: Vec::new(),
             },
         );
+    }
+    for (point, placed) in states {
+        if let Some(found) = state.points.get_mut(&point) {
+            found.segments.push(placed);
+        }
     }
     for making in &agreed.making {
         let Some(from) = &making.from else {
@@ -877,6 +880,48 @@ mod tests {
                 layer: disk_name(layer),
             })),
         }
+    }
+
+    #[test]
+    fn a_point_s_state_keeps_its_segments_and_takes_more() {
+        let state_of = |point: &str| {
+            Some(cluster::StoredLayerName {
+                name: Some(stored_layer_name::Name::State(point.into())),
+            })
+        };
+        let agreed = cluster::State {
+            machines: vec![cluster::Placed {
+                id: "mch_a".into(),
+                from: Some("pnt_a".into()),
+                ..Default::default()
+            }],
+            taken: vec![cluster::PointTaken {
+                point: "pnt_a".into(),
+                kept: true,
+                ..Default::default()
+            }],
+            segments: vec![cluster::Segment {
+                on: "storage-1".into(),
+                at: 0,
+                r#use: Some(segment::Use::Sealed(segment::Sealed {
+                    layer: state_of("pnt_a"),
+                })),
+            }],
+            ..Default::default()
+        };
+        let mut state = from_cluster(&agreed, &fitted());
+        let point = PointId::from("pnt_a");
+        assert_eq!(state.state_segments(&point).unwrap().len(), 1);
+        state.pools = vec![Stretch {
+            on: "storage-1".into(),
+            from: 0,
+            to: 4 * state.segment,
+        }];
+        let placed = state
+            .grant(&AnyLayer::State(point.clone()), &NodeName::from("worker-1"))
+            .unwrap();
+        assert_ne!(placed.at, 0);
+        assert_eq!(state.state_segments(&point).unwrap().len(), 2);
     }
 
     #[test]
