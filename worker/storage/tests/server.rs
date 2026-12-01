@@ -602,6 +602,16 @@ async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_an
     let asked = worker.asked().await;
     assert_eq!(
         asked.ask,
+        Some(asked::Ask::Layer(virtax_storage::AskLayer {
+            layer: "point-1".to_owned(),
+        })),
+        "a save first asks whether the pool has the layer already"
+    );
+    let to = worker.cluster.answer(asked.ask.expect("a question"), 0);
+    worker.answer(asked.question, to);
+    let asked = worker.asked().await;
+    assert_eq!(
+        asked.ask,
         Some(asked::Ask::Segment(virtax_storage::AskSegment {
             layer: Some(memory("point-1")),
         }))

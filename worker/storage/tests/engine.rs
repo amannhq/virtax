@@ -1169,6 +1169,85 @@ fn memory_far_larger_than_the_pieces_an_engine_holds_is_saved_and_brought_back_w
     }
 }
 
+fn segments_of(record: &Record, layer: &AnyLayer) -> usize {
+    let state = record.state.lock().expect("record");
+    state
+        .segments
+        .iter()
+        .filter(|segment| segment.layer() == Some(layer))
+        .count()
+}
+
+fn brought_whole(engine: &Engine, layer: &MemoryLayerName, memory: &[u8]) {
+    let sink = Sink {
+        memory: Mutex::new(vec![0; memory.len()]),
+        written: Mutex::new(Vec::new()),
+        finished: AtomicBool::new(false),
+    };
+    engine.bring_memory(layer, &sink).expect("bring");
+    assert!(sink.finished.load(Ordering::SeqCst));
+    assert!(
+        *sink.memory.lock().expect("sink") == memory,
+        "{layer} differs"
+    );
+}
+
+#[test]
+fn a_layer_of_memory_saved_twice_one_after_the_other_or_at_once_is_in_the_pool_once() {
+    let place = Place::small();
+    let size = 24 * MIB;
+    let memory = pattern(5, size as usize);
+    let pages = vec![Pages {
+        from: Bytes(0),
+        size: Bytes(size),
+    }];
+    let source = || Source {
+        pages: pages.clone(),
+        memory: memory.clone(),
+        fail_after: None,
+        reads: AtomicU64::new(0),
+    };
+    let engine = place.worker("worker-0");
+    let once = MemoryLayerName::try_from("once").expect("a name");
+    engine.save_memory(&once, &source()).expect("save once");
+    let segments = segments_of(&place.record, &AnyLayer::Memory(once.clone()));
+    assert!(segments > 1);
+
+    let after = MemoryLayerName::try_from("one-after-the-other").expect("a name");
+    engine
+        .save_memory(&after, &source())
+        .expect("the first save");
+    let again = source();
+    engine.save_memory(&after, &again).expect("the second save");
+    assert_eq!(
+        again.reads.load(Ordering::SeqCst),
+        0,
+        "the second save read the memory again"
+    );
+    assert_eq!(
+        segments_of(&place.record, &AnyLayer::Memory(after.clone())),
+        segments
+    );
+
+    let together = MemoryLayerName::try_from("at-once").expect("a name");
+    let (first, second) = (source(), source());
+    thread::scope(|scope| {
+        let one = scope.spawn(|| engine.save_memory(&together, &first));
+        let two = scope.spawn(|| engine.save_memory(&together, &second));
+        one.join().expect("a save").expect("one save");
+        two.join().expect("a save").expect("the other save");
+    });
+    assert_eq!(
+        segments_of(&place.record, &AnyLayer::Memory(together.clone())),
+        segments
+    );
+
+    let other = place.worker("worker-1");
+    for layer in [&once, &after, &together] {
+        brought_whole(&other, layer, &memory);
+    }
+}
+
 #[test]
 fn a_layer_of_memory_goes_into_the_pool_and_comes_back_whole() {
     let place = Place::small();
