@@ -32,7 +32,7 @@ export function MachinePoints({ machine }: { machine: Placed }) {
   return (
     <div className="flex flex-col gap-l">
       <div className="flex items-center justify-between gap-l">
-        <p className="text-body text-muted">Points of this machine. Each one records the whole machine at a single moment, and new machines can start from it.</p>
+        <p className="text-body text-muted">Points of this machine. New machines can start from each.</p>
         <div className="shrink-0">
           <Button size="small" does={capture} off={machine.phase === "stopped" && "A stopped machine cannot be captured"}>
             Capture a point

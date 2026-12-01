@@ -192,7 +192,7 @@ export function Machines({ place }: { place: AtMachines }) {
         }
         empty={{
           title: "No machines yet",
-          says: "A machine is a virtual computer. An oci machine runs a command from an OCI image, much like a container. An efi machine boots a complete system of its own from a disk. Either kind can be captured as a point, and new machines can start from it.",
+          says: "A virtual computer. It runs a command from an image, or boots its own system from a disk.",
           first: { label: "New machine", does: newMachine },
         }}
         again={machines.again}

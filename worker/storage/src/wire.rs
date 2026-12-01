@@ -335,16 +335,19 @@ mod tests {
             order: Some(crate::ordered::Order::Forget(crate::OrderForget {
                 layers: local.layers,
             })),
+            trace: None,
         };
         assert_eq!(order(forget), Ok(Order::Forget(kept())));
         let local = crate::Ordered {
             order: Some(crate::ordered::Order::Local(crate::OrderLocal {})),
+            trace: None,
         };
         assert_eq!(order(local), Ok(Order::Local));
         let state = crate::Ordered {
             order: Some(crate::ordered::Order::Forget(crate::OrderForget {
                 layers: vec![any_layer_out(&AnyLayer::State(PointId::from("p1")))],
             })),
+            trace: None,
         };
         assert!(order(state).is_err());
     }

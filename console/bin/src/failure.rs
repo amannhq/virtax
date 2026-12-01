@@ -60,8 +60,14 @@ impl Failure {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct FailureReason(pub String);
+
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
-        (status(self.class), Json(self.to_json())).into_response()
+        let reason = self.reason.clone();
+        let mut response = (status(self.class), Json(self.to_json())).into_response();
+        response.extensions_mut().insert(FailureReason(reason));
+        response
     }
 }

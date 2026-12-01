@@ -261,3 +261,115 @@ fn init_writes_valid_template_and_guards_existing_file() {
 
     write_starter_config(&path, true).expect("init with --force should overwrite");
 }
+
+#[test]
+fn renders_cluster_telemetry_into_node_and_storage_configs_and_redacts_debug() {
+    let input = r#"
+[cluster.telemetry]
+endpoint = "https://otel.example.com:4317"
+protocol = "http"
+headers = { Authorization = "Bearer super-secret-token" }
+traces = true
+metrics = true
+logs = false
+sample = 0.25
+metrics_every = 15
+resource = { "deployment.environment.name" = "staging" }
+
+[[control]]
+name = "ctl-0"
+ssh = "ubuntu@10.0.0.1"
+at = "10.0.0.1"
+
+[[worker]]
+name = "worker-0"
+ssh = "ubuntu@10.0.0.2"
+at = "10.0.0.2"
+outside = "eth0"
+stretches = ["storage-1:0..512GiB"]
+
+[worker.storage.target]
+paths = ["10.0.0.10:4420"]
+subsystem = "nqn.2024-08.example:block"
+host_nqn = "nqn.2014-08.example:worker-0"
+host_id = "9927973b-576a-4b2a-a9dc-46476fbd21e1"
+
+[worker.storage.pools.storage-1]
+nguid = "ce523a37-6d45-4c82-8c87-26be7a23ffe0"
+
+[[ingress]]
+name = "ingress-0"
+ssh = "ubuntu@10.0.0.3"
+at = "10.0.0.3"
+addresses = ["203.0.113.10"]
+"#;
+    let spec = ClusterSpec::parse(input).expect("valid telemetry spec");
+    let debug = format!("{:?}", spec.cluster.telemetry);
+    assert!(
+        !debug.contains("super-secret-token"),
+        "telemetry Debug output leaked secret header: {debug}"
+    );
+    let temp = TempDir::new().expect("temp dir");
+    let state = ClusterState::load_or_init(temp.path(), true).expect("init state");
+    let rendered = render_all(&spec, &state).expect("render with telemetry");
+
+    assert!(
+        rendered.controls[0]
+            .control_toml
+            .contains("[common.telemetry]")
+    );
+    assert!(
+        rendered.controls[0]
+            .control_toml
+            .contains("https://otel.example.com:4317")
+    );
+    assert!(
+        rendered.workers[0]
+            .worker_toml
+            .contains("[common.telemetry]")
+    );
+    assert!(
+        rendered.ingress[0]
+            .ingress_toml
+            .contains("[common.telemetry]")
+    );
+    assert!(rendered.workers[0].storage_toml.contains("[telemetry]"));
+    assert!(
+        rendered.workers[0]
+            .storage_toml
+            .contains("https://otel.example.com:4317")
+    );
+    assert!(
+        rendered.workers[0]
+            .storage_toml
+            .contains("metrics_every = 15")
+    );
+}
+
+#[test]
+fn rejects_invalid_cluster_telemetry() {
+    let bad = r#"
+[cluster.telemetry]
+endpoint = "ftp://otel.example.com"
+
+[[control]]
+name = "ctl-0"
+ssh = "ubuntu@10.0.0.1"
+at = "10.0.0.1"
+"#;
+    let err = ClusterSpec::parse(bad).expect_err("ftp endpoint must be rejected");
+    assert!(err.to_string().contains("http or https"));
+
+    let bad_sample = r#"
+[cluster.telemetry]
+endpoint = "https://otel.example.com:4317"
+sample = 1.5
+
+[[control]]
+name = "ctl-0"
+ssh = "ubuntu@10.0.0.1"
+at = "10.0.0.1"
+"#;
+    let err = ClusterSpec::parse(bad_sample).expect_err("sample > 1 must be rejected");
+    assert!(err.to_string().contains("between 0 and 1"));
+}

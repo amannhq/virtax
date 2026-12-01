@@ -397,6 +397,7 @@ impl StorageLink for Between {
             while let Ok(Some(mut said)) = from_worker.message().await {
                 if let Some(wire::talk_request::FromWorker::Ordered(wire::Ordered {
                     order: Some(O::Keep(keep)),
+                    ..
                 })) = &mut said.from_worker
                 {
                     if take_one(&refusing) {
@@ -405,6 +406,7 @@ impl StorageLink for Between {
                                 told: Some(wire::told::Told::Failed(wire::TellFailed {
                                     order: Some(wire::Ordered {
                                         order: Some(O::Keep(keep.clone())),
+                                        trace: None,
                                     }),
                                     why: format!("no such point {}", keep.point),
                                 })),

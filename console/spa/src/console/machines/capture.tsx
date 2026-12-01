@@ -34,7 +34,7 @@ export function Capture({ machine, back }: { machine: Placed; back: () => void }
       >
         <Section title="What a point is">
           <p className="text-body text-text">
-            A point records the whole machine at a single moment: its memory, processors, devices and every disk. A running machine is held for that instant and then keeps running; no data is copied. Any number of new machines can start from the point, and the original machine is not changed.
+            A point records the whole machine at one moment. It keeps running, and new machines can start from the point.
           </p>
         </Section>
         <Describing described={described} set={setDescribed} />

@@ -115,6 +115,12 @@ tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 tower = "0.5"
 tracing = "0.1"
+opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs"] }
+opentelemetry-appender-tracing = "0.33"
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "grpc-tonic", "tls-ring", "tls-roots", "http-proto", "reqwest-client"] }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace", "logs"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime", "experimental_logs_batch_log_processor_with_async_runtime", "experimental_metrics_periodicreader_with_async_runtime"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 vhost = { version = "0.18", features = ["vhost-net", "vhost-kern", "vhost-user-frontend"] }
 virtio-bindings = "0.2"

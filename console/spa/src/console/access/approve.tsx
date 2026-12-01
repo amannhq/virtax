@@ -18,7 +18,7 @@ import type { Place } from "../places";
 
 type Waiting = { what?: string; since: Date };
 
-const again = "Check the code against the one the program shows. Codes are only valid for a short time; if this one has expired, start the sign-in again from the program.";
+const again = "Check the code against the one the program shows. If it has expired, start the sign-in again from the program.";
 
 export function Approve({ place }: { place: Extract<Place, { at: "approve" }> }) {
   const [code, setCode] = useState(place.code ?? "");
@@ -55,7 +55,7 @@ export function Approve({ place }: { place: Extract<Place, { at: "approve" }> })
     <div className="flex max-w-form flex-col">
       <PageHeading
         title="Approve a program"
-        says="Programs that cannot open a browser, such as vx on another computer, sign in by showing a code and the address of this page. Type that code here to sign the program in as you."
+        says="A program without a browser, such as vx, shows a code. Type it here to sign the program in as you."
       />
       <div className="flex flex-col gap-l">
         <Awaits loading={me} waiting={<Skeleton shape="line" />} failed={() => <p className="text-body text-text">{`You are signed in as ${who}. The program will be signed in as ${who} as well.`}</p>}>
@@ -109,7 +109,7 @@ export function Approve({ place }: { place: Extract<Place, { at: "approve" }> })
                 },
                 asks: {
                   title: waiting?.state === "ready" && waiting.value.what ? `Sign in ${waiting.value.what}?` : `Sign in the program showing ${code}?`,
-                  says: `Only approve a code shown by a program you started yourself. The program will be able to do everything ${who} can until its session ends, and its session cannot be ended from the console.`,
+                  says: `Only approve a code from a program you started. It can do everything ${who} can until its session ends.`,
                   confirm: "Approve",
                 },
                 done: `Approved the program showing ${code}`,

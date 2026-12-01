@@ -3,6 +3,7 @@ pub mod cluster;
 pub mod configuration;
 pub mod dns;
 pub mod gateway;
+mod metered;
 pub mod proxy;
 pub mod public;
 pub mod report;
@@ -13,8 +14,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tonic::transport::Server;
+use tower::Layer;
 use virtax_cluster::proof::NodeProof;
 use virtax_cluster::{Cluster, Ingress, Learner, Node, ports};
+use virtax_program::telemetry::grpc::{GrpcServerLayer, GrpcTrust, metrics_only};
 
 use crate::configuration::Configuration;
 use crate::state::Source;
@@ -97,8 +100,13 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         stop.clone(),
     ));
 
+    let replica_layer = GrpcServerLayer::new(
+        GrpcTrust::Excluded,
+        virtax_cluster::proto::METHODS,
+        metrics_only,
+    );
     virtax_program::serve_tcp(
-        Server::builder().add_service(cluster.replica()),
+        Server::builder().add_service(replica_layer.layer(cluster.replica())),
         SocketAddr::new(own.listen, ports::REPLICA),
         stop,
     )

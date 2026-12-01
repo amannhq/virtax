@@ -102,6 +102,7 @@ pub struct Real {
     usage: Mutex<BTreeMap<String, Nodes>>,
     overcommit: std::sync::OnceLock<virtax_cluster::Overcommit>,
     flag_ignored: std::sync::atomic::AtomicBool,
+    triggers: Option<crate::triggers::Triggers>,
 }
 
 /// What a worker tells the control nodes of itself: its usage, its size, how
@@ -175,6 +176,10 @@ impl Real {
             anyhow::bail!("the configuration names no control node");
         }
         let cluster = Arc::new(virtax_cluster::Cluster::start(node, common, keep).await?);
+        let triggers = cluster
+            .repository()
+            .subscribe()
+            .map(crate::triggers::Triggers::new);
         let changed = watch::Sender::new(0);
         let (reports, queued) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(report_in_order(
@@ -196,6 +201,7 @@ impl Real {
             overcommit: std::sync::OnceLock::new(),
             flag_ignored: std::sync::atomic::AtomicBool::new(false),
             proof: proof.clone(),
+            triggers,
         });
         if let Some(mut moves) = real.cluster.repository().moves() {
             let changed = real.changed.clone();
@@ -258,6 +264,7 @@ impl Real {
             reported,
             registered: Some(change),
             done: None,
+            trace: virtax_program::telemetry::propagate::current_trace_context(),
         };
         if self.reports.send(queued).is_err() {
             tracing::error!("the worker's reports are no longer proposed");
@@ -269,6 +276,7 @@ struct Queued {
     reported: cluster::Reported,
     registered: Option<cluster::Change>,
     done: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    trace: Option<virtax_program::TraceContext>,
 }
 
 fn stamped(
@@ -307,7 +315,10 @@ async fn report_in_order(
             sequence += 1;
             let stamped = stamped(&report.reported, &by, incarnation, sequence);
             let outcome = loop {
-                match proposer.propose(stamped.clone()).await {
+                match proposer
+                    .propose_traced(stamped.clone(), report.trace.clone())
+                    .await
+                {
                     Ok((at, outcome)) => {
                         repository.reached(at).await;
                         break outcome;
@@ -335,6 +346,7 @@ async fn report_in_order(
                         reported,
                         registered: Some(follow),
                         done: None,
+                        trace: report.trace.clone(),
                     });
                 }
             }
@@ -386,6 +398,7 @@ impl Real {
                 reported,
                 registered: None,
                 done: Some(done),
+                trace: virtax_program::telemetry::propagate::current_trace_context(),
             })
             .map_err(|_| String::from("the worker's reports are no longer proposed"))?;
         decided
@@ -523,12 +536,35 @@ impl Cluster for Real {
         let at = self.worker_at(worker)?;
         let channel =
             virtax_program::tcp_channel(&at.to_string(), virtax_cluster::ports::WORKERS).ok()?;
+        let traced = virtax_program::telemetry::grpc::traced_channel(
+            channel,
+            crate::proto::METHODS,
+            virtax_program::telemetry::grpc::always_traced,
+        );
         Some(
             crate::proto::workers_client::WorkersClient::with_interceptor(
-                channel,
+                traced,
                 self.proof.carry(),
             ),
         )
+    }
+
+    async fn triggered(
+        &self,
+        of: &crate::triggers::Subject,
+        through: u64,
+    ) -> Option<crate::triggers::Triggered> {
+        self.triggers.as_ref()?.take(of, through).await
+    }
+
+    async fn keep_triggers(
+        &self,
+        through: u64,
+        relevant: &(dyn Fn(&crate::triggers::Subject) -> bool + Sync),
+    ) {
+        if let Some(triggers) = &self.triggers {
+            triggers.keep(through, relevant).await;
+        }
     }
 
     fn routes(&self, tap: &dyn Fn(&str, &str) -> String) -> Option<virtax_network::Routes> {

@@ -4,13 +4,15 @@ use std::path::{Path, PathBuf};
 use tokio::runtime::Handle;
 use tonic::Code;
 use tonic::transport::Channel;
+use tracing::Instrument;
 use virtax_machine::{BlockName, VolumeName};
+use virtax_program::telemetry::grpc::{GrpcClientService, always_traced, traced_channel};
 use virtax_storage::storage_client::StorageClient;
 use virtax_storage::{AttachRequest, DetachRequest};
 
 #[derive(Clone)]
 pub struct Storage {
-    client: StorageClient<Channel>,
+    client: StorageClient<GrpcClientService<Channel>>,
     vhost: PathBuf,
     runtime: Handle,
 }
@@ -51,9 +53,10 @@ where
     F: Future + Send,
     F::Output: Send,
 {
+    let span = tracing::Span::current();
     std::thread::scope(|scope| {
         scope
-            .spawn(|| runtime.block_on(future))
+            .spawn(|| runtime.block_on(future.instrument(span)))
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
@@ -67,7 +70,11 @@ impl Storage {
         );
         let client = {
             let _entered = runtime.enter();
-            StorageClient::new(virtax_program::unix_channel(blocks))
+            StorageClient::new(traced_channel(
+                virtax_program::unix_channel(blocks),
+                virtax_storage::METHODS,
+                always_traced,
+            ))
         };
         Self {
             client,

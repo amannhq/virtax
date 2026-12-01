@@ -88,7 +88,7 @@ export function KeySheet({ id }: { id: KeyId }) {
           Expires: (one) => (one.expires ? <Moment at={new Date(one.expires)} form="date" /> : "never"),
           "Last used": (one) => (one.used ? <Moment at={new Date(one.used)} form="ago" /> : "never"),
           "May do": () => "everything you can do: the cluster has no roles yet, so every key can call every operation",
-          Secret: () => "shown once, when the key was made; the cluster does not store the secret itself, so it cannot be shown again",
+          Secret: () => "Shown only once, when the key was made",
         }}
       />
     </Sheet>

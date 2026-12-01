@@ -1,6 +1,8 @@
 pub mod proto {
     tonic::include_proto!("virtax.vmm");
 
+    pub const METHODS: &[(&str, &[&str])] = include!(concat!(env!("OUT_DIR"), "/methods.rs"));
+
     pub mod saved {
         tonic::include_proto!("virtax.vmm.saved");
     }

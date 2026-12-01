@@ -38,7 +38,7 @@ export function SetSecret({ store, name, close }: { store: SecretStore; name?: S
         )}
         {replacing && (
           <Callout tone="warning" title="This replaces the value the secret has">
-            Everything that refers to the secret uses the new value from now on: a machine's command and anything started in it afterwards, a certificate, registry credentials. Processes that are already running keep the value they were given.
+            Everything that refers to the secret uses the new value from now on. Running processes keep the old one.
           </Callout>
         )}
         <TextField label="Value" holds={value} set={setValue} hidden mono lines="many" hint="Stored encrypted. It is not shown again, here or anywhere else." />

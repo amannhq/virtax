@@ -71,7 +71,7 @@ export function Networks({ place }: { place: Extract<Place, { at: "networks" }> 
         seen={seen(networks.state === "ready" ? networks.value.networks : [])}
         empty={{
           title: "No networks yet",
-          says: "A network connects machines. Each machine joins it with a net that has its own address. Machines on the same network can reach each other, and machines on other networks cannot. Traffic to the outside leaves through each machine's worker.",
+          says: "A network connects machines. Machines on it reach each other; machines on other networks cannot.",
           first: { label: "New network", does: () => go({ ...place, open: "new" }) },
         }}
         again={networks.again}

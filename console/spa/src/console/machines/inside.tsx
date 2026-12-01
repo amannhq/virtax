@@ -137,7 +137,7 @@ export function Inside({ machine }: { machine: Placed }) {
           columns={serviceColumns}
           empty={{
             title: "No guest services",
-            says: "A guest service is a program that runs inside the machine alongside its command. It is reached through virtax, so the machine does not need to open a port.",
+            says: "A program that runs inside the machine beside its command, reached through virtax without opening a port.",
             first: { label: "Add a guest service", does: () => change("services") },
           }}
           again={nothingToAsk}

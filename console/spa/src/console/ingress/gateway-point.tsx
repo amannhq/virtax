@@ -61,7 +61,7 @@ export function GatewayPoint({ gateway, done }: { gateway: Gateway; done: () => 
         cancel={done}
         failure={failure}
       >
-        <p className="text-body text-muted">Open sessions on the machine it currently points at are ended. The host key stays the same, so clients that already trust the gateway keep trusting it.</p>
+        <p className="text-body text-muted">Open sessions on the current machine end. The host key stays, so clients keep trusting the gateway.</p>
         <OciMachineField holds={to} set={setTo} optional />
       </Form>
     </Sheet>

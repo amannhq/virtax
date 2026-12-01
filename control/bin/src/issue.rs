@@ -289,29 +289,40 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
                     }
                     let (api, asking) = (api.clone(), asking.clone());
                     tokio::spawn(async move {
-                        tracing::info!(
-                            certificate = id,
-                            issuer = acme.name.as_str(),
-                            "asking the ACME authority for a certificate"
+                        use tracing::Instrument;
+                        let span = tracing::info_span!(
+                            parent: None,
+                            "virtax.certificate.obtain",
+                            otel.name = virtax_program::telemetry::metrics::spans::CERTIFICATE_OBTAIN,
+                            "virtax.certificate.id" = %id,
                         );
-                        let change = match acme::obtain(&api, &acme, &id, &hostnames, challenge)
-                            .await
-                        {
-                            Ok(got) => issued_change(&api, &id, got.chain, &got.key),
-                            Err(why) => {
-                                tracing::warn!(certificate = id, %why, "the ACME authority gave no certificate");
-                                Change::CertificateFailed(CertificateFailed {
-                                    certificate: id.clone(),
-                                    why,
-                                })
-                            }
-                        };
-                        record(&api, &id, change).await;
-                        asking
-                            .lock()
-                            .expect("the certificates asked for are not poisoned")
-                            .busy
-                            .remove(&id);
+                        async move {
+                            tracing::info!(
+                                certificate = id,
+                                issuer = acme.name.as_str(),
+                                "asking the ACME authority for a certificate"
+                            );
+                            let change = match acme::obtain(&api, &acme, &id, &hostnames, challenge)
+                                .await
+                            {
+                                Ok(got) => issued_change(&api, &id, got.chain, &got.key),
+                                Err(why) => {
+                                    tracing::warn!(certificate = id, %why, "the ACME authority gave no certificate");
+                                    Change::CertificateFailed(CertificateFailed {
+                                        certificate: id.clone(),
+                                        why,
+                                    })
+                                }
+                            };
+                            record(&api, &id, change).await;
+                            asking
+                                .lock()
+                                .expect("the certificates asked for are not poisoned")
+                                .busy
+                                .remove(&id);
+                        }
+                        .instrument(span)
+                        .await;
                     });
                     continue;
                 }

@@ -145,7 +145,7 @@ export function DiskSheet({ id }: { id: DiskId }) {
               order={machineOrder}
               sort={setMachineOrder}
               open={(machine) => go({ at: "machines", open: machine.id, tab: "devices" })}
-              empty={{ title: "No machine has this disk", says: "A disk that no machine uses can be given to one, as its boot disk or as an extra block, or it can be removed." }}
+              empty={{ title: "No machine has this disk", says: "Give it to a machine as its boot disk or an extra block, or remove it." }}
               again={machines.again}
             />
           </Section>

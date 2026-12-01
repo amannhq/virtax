@@ -48,6 +48,8 @@ struct FetchState {
 
 pub struct Fetch {
     chunk: u64,
+    started: Instant,
+    recorded: std::sync::atomic::AtomicBool,
     state: Mutex<FetchState>,
     arrived: Condvar,
 }
@@ -548,6 +550,8 @@ impl LayerStore {
         let grains = self.chunk.div_ceil(GRAIN) as usize;
         let fetch = Arc::new(Fetch {
             chunk,
+            started: Instant::now(),
+            recorded: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(FetchState {
                 data: vec![0; self.chunk as usize],
                 pieces: vec![PieceState::Waiting; grains],
@@ -579,6 +583,7 @@ impl LayerStore {
             return;
         };
         let first = (from / GRAIN) as usize;
+        let mut fetched = None;
         let whole = match read {
             Ok(data) => {
                 let at = from as usize;
@@ -588,19 +593,36 @@ impl LayerStore {
                 for grain in &mut state.pieces[first..last] {
                     *grain = PieceState::Here;
                 }
-                state
+                let done = state
                     .pieces
                     .iter()
-                    .all(|piece| matches!(piece, PieceState::Here))
+                    .all(|piece| matches!(piece, PieceState::Here));
+                if done
+                    && !fetch
+                        .recorded
+                        .swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    fetched = Some(crate::metered::Moved::Bytes(self.chunk));
+                }
+                done
             }
             Err(failure) => {
                 tracing::warn!(layer = self.name, chunk = fetch.chunk, %failure, "a piece of a chunk did not come");
+                if !fetch
+                    .recorded
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    fetched = Some(crate::metered::Moved::Failed);
+                }
                 state.pieces[first] = PieceState::Failed(failure);
                 self.fetch_ended(fetch.chunk);
                 false
             }
         };
         drop(state);
+        if let Some(fetched) = fetched {
+            crate::metered::fetched(fetched, fetch.started);
+        }
         fetch.arrived.notify_all();
         if whole {
             let stored = Stored {

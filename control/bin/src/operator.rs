@@ -47,6 +47,7 @@ async fn propose(config: &Path, change: change::Change) -> anyhow::Result<Outcom
                 change: Some(Change {
                     change: Some(change.clone()),
                 }),
+                trace: None,
             })
             .await;
         match answer {
