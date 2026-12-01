@@ -393,3 +393,141 @@ async fn only_the_people_the_configuration_admits_are_let_in() {
     }
     running.stop().await;
 }
+
+#[tokio::test]
+async fn a_sign_in_and_a_pairing_outlast_a_restart_of_the_control_node() {
+    let directory = tempfile::tempdir().unwrap();
+    let address = loopback();
+    let listener = tokio::net::TcpListener::bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0))
+        .await
+        .unwrap();
+    let provider = Provider {
+        issuer: format!("http://{}", listener.local_addr().unwrap()),
+        nonces: Arc::default(),
+        people: Arc::default(),
+    };
+    let routes = Router::new()
+        .route("/.well-known/openid-configuration", get(discovery))
+        .route("/token", post(token))
+        .with_state(provider.clone());
+    tokio::spawn(async move { axum::serve(listener, routes).await });
+    let config = directory.path().join("control.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+            [common]
+            controls = [{{ name = "ctl-0", at = "{address}" }}]
+            kek = "kek"
+            node_key = "node-key"
+
+            [common.sign_in]
+            issuer = "{issuer}"
+            client = "{CLIENT}"
+            console = "{CONSOLE}"
+
+            [own]
+            name = "ctl-0"
+            at = "{address}"
+            listen = "{address}"
+            keep = "{keep}"
+            "#,
+            issuer = provider.issuer,
+            keep = directory.path().join("keep").display()
+        ),
+    )
+    .unwrap();
+    let program = env!("CARGO_BIN_EXE_virtax-control");
+    let start = || Running::start(program, &["--config", config.to_str().unwrap()]);
+    let led = |api: Channel| async move {
+        let mut open = AccessClient::new(api);
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                match open.begin(access::BeginRequest {}).await {
+                    Ok(begun) => return begun.into_inner(),
+                    Err(status) if status.code() == Code::Unavailable => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    Err(status) => panic!("begin failed: {status}"),
+                }
+            }
+        })
+        .await
+        .unwrap()
+    };
+
+    let mut running = start();
+    let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+    let begun = led(api.clone()).await;
+    let at = url::Url::parse(&begun.at).unwrap();
+    let asked: HashMap<String, String> = at.query_pairs().into_owned().collect();
+    provider
+        .nonces
+        .lock()
+        .unwrap()
+        .insert("code-1".to_owned(), asked["nonce"].clone());
+    drop(api);
+    assert!(running.stop().await.success());
+
+    let mut running = start();
+    let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+    led(api.clone()).await;
+    let mut open = AccessClient::new(api.clone());
+    let session = open
+        .finish(access::FinishRequest {
+            attempt: begun.attempt.clone(),
+            answer: format!("{CONSOLE}/?code=code-1&state={}", begun.attempt),
+        })
+        .await
+        .expect("a sign-in begun before the restart finishes after it")
+        .into_inner();
+    let pairing = open
+        .pair(access::PairRequest {
+            what: Some("vx on build-7".to_owned()),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    drop((api, open));
+    assert!(running.stop().await.success());
+
+    let mut running = start();
+    let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+    led(api.clone()).await;
+    let mut signed_in = access(&api, &session.token);
+    let waiting = signed_in
+        .pairing(access::PairingRequest {
+            code: pairing.code.clone(),
+        })
+        .await
+        .expect("a pairing made before the restart is known after it")
+        .into_inner();
+    assert_eq!(waiting.what.as_deref(), Some("vx on build-7"));
+    let mut paired = AccessClient::new(api.clone());
+    let paired = tokio::spawn(async move {
+        paired
+            .paired(access::PairedRequest {
+                pairing: pairing.pairing,
+            })
+            .await
+    });
+    signed_in
+        .approve(access::ApproveRequest { code: pairing.code })
+        .await
+        .unwrap();
+    let program = paired.await.unwrap().unwrap().into_inner();
+    networks(&api, &program.token)
+        .list(network::ListRequest::default())
+        .await
+        .unwrap();
+    let again = AccessClient::new(api.clone())
+        .finish(access::FinishRequest {
+            attempt: begun.attempt.clone(),
+            answer: format!("{CONSOLE}/?code=code-1&state={}", begun.attempt),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(again.code(), Code::NotFound);
+    drop((api, signed_in));
+    assert!(running.stop().await.success());
+}

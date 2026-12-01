@@ -141,6 +141,11 @@ message Change {
     RemoveZone remove_zone = 83;
     ZoneDelegated zone_delegated = 96;
     HostResolved host_resolved = 98;
+    BeginSignIn begin_sign_in = 99;
+    TakeSignIn take_sign_in = 100;
+    Pair pair = 101;
+    ApprovePairing approve_pairing = 102;
+    TakePairing take_pairing = 103;
     SetOwnNames set_own_names = 97;
     GivenCertificate given_certificate = 84;
     IssueCertificate issue_certificate = 85;
@@ -213,6 +218,8 @@ message State {
   repeated PointTaken taken = 18;
   repeated MachineRegion regions = 19;
   repeated KeptSession sessions = 20;
+  repeated SignInAttempt attempts = 26;
+  repeated WaitingPairing pairings = 27;
   repeated Making making = 21;
   repeated ImageLayer images = 22;
   repeated Listener listeners = 23;

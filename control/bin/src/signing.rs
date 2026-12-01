@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use base64::Engine;
@@ -13,7 +12,7 @@ use virtax_control_api::access::{NoSuchAttempt, NotAdmitted, Refused};
 use crate::api::{Kind, new_id};
 use crate::failure;
 
-const ATTEMPT_LASTS: Duration = Duration::from_secs(600);
+pub const ATTEMPT_LASTS: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Deserialize)]
 struct Discovered {
@@ -82,15 +81,8 @@ fn not_admitted(email: &str) -> Status {
     )
 }
 
-#[derive(Debug, Clone)]
-struct Attempt {
-    nonce: String,
-    since: SystemTime,
-}
-
 #[derive(Clone, Default)]
 pub struct Signing {
-    attempts: Arc<Mutex<BTreeMap<String, Attempt>>>,
     http: reqwest::Client,
 }
 
@@ -104,7 +96,7 @@ fn refused(why: impl std::fmt::Display) -> Status {
     )
 }
 
-fn no_such_attempt() -> Status {
+pub fn no_such_attempt() -> Status {
     failure::failure(
         Code::NotFound,
         "no such sign-in is under way; it may have taken too long",
@@ -134,7 +126,7 @@ impl Signing {
             .map_err(unreachable)
     }
 
-    pub async fn begin(&self, provider: &Provider) -> Result<(String, String), Status> {
+    pub async fn begin(&self, provider: &Provider) -> Result<(String, String, String), Status> {
         let discovered = self.discover(provider).await?;
         let attempt = new_id(Kind::Attempt);
         let nonce = new_id(Kind::Nonce);
@@ -146,33 +138,16 @@ impl Signing {
             .append_pair("scope", "openid email profile")
             .append_pair("state", &attempt)
             .append_pair("nonce", &nonce);
-        if let Ok(mut attempts) = self.attempts.lock() {
-            attempts
-                .retain(|_, attempt| attempt.since.elapsed().is_ok_and(|age| age < ATTEMPT_LASTS));
-            attempts.insert(
-                attempt.clone(),
-                Attempt {
-                    nonce,
-                    since: SystemTime::now(),
-                },
-            );
-        }
-        Ok((attempt, at.to_string()))
+        Ok((attempt, at.to_string(), nonce))
     }
 
     pub async fn finish(
         &self,
         provider: &Provider,
         attempt: &str,
+        nonce: &str,
         answer: &str,
     ) -> Result<Person, Status> {
-        let started = self
-            .attempts
-            .lock()
-            .ok()
-            .and_then(|mut attempts| attempts.remove(attempt))
-            .filter(|attempt| attempt.since.elapsed().is_ok_and(|age| age < ATTEMPT_LASTS))
-            .ok_or_else(no_such_attempt)?;
         let answer = url::Url::parse(answer).map_err(refused)?;
         let query: BTreeMap<String, String> = answer.query_pairs().into_owned().collect();
         if query.get("state").map(String::as_str) != Some(attempt) {
@@ -217,7 +192,7 @@ impl Signing {
         if claims.iss != discovered.issuer
             || !claims.aud.has(&provider.client)
             || claims.exp <= now
-            || claims.nonce.as_deref() != Some(started.nonce.as_str())
+            || claims.nonce.as_deref() != Some(nonce)
         {
             return Err(refused("the id token is not for this sign-in"));
         }

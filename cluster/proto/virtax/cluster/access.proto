@@ -27,3 +27,26 @@ message ApiKey {
   map<string, string> labels = 7;
   repeated string tags = 8;
 }
+
+message SignInAttempt {
+  string id = 1;
+  string nonce = 2;
+  google.protobuf.Timestamp until = 3;
+}
+
+message ApprovedPairing {
+  Person person = 1;
+  google.protobuf.Timestamp until = 2;
+  bytes token = 3;
+}
+
+message WaitingPairing {
+  string id = 1;
+  string code = 2;
+  optional string what = 3;
+  google.protobuf.Timestamp since = 4;
+  google.protobuf.Timestamp until = 5;
+  ApprovedPairing approved = 6;
+}
+
+message NotWaiting {}

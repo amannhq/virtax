@@ -132,6 +132,8 @@ named! {
     proto::Revoked => "virtax.cluster.Revoked",
     proto::SignedOut => "virtax.cluster.SignedOut",
     proto::Started => "virtax.cluster.Started",
+    proto::SignInAttempt => "virtax.cluster.SignInAttempt",
+    proto::WaitingPairing => "virtax.cluster.WaitingPairing",
     proto::Noted => "virtax.cluster.Noted",
     proto::PublicPort => "virtax.cluster.PublicPort",
     proto::Gateway => "virtax.cluster.Gateway",
@@ -174,6 +176,7 @@ failures! {
     proto::NotWorker => "virtax.cluster.NotWorker", Invalid, "the node is not a worker";
     proto::NoSuchKey => "virtax.cluster.NoSuchKey", Missing, "no such API key";
     proto::Malformed => "virtax.cluster.Malformed", Invalid, "the change does not carry what applying it needs";
+    proto::NotWaiting => "virtax.cluster.NotWaiting", Missing, "nothing of that is waiting; it may have taken too long";
     proto::NoSuchRange => "virtax.cluster.NoSuchRange", Missing, "no such range";
     proto::NoSuchPort => "virtax.cluster.NoSuchPort", Missing, "no such public port";
     proto::NotInRange => "virtax.cluster.NotInRange", Invalid, "the address is not one of the range's";
@@ -495,6 +498,11 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::RemoveZone(change) => public::remove_zone(state, change),
         Change::ZoneDelegated(change) => public::zone_delegated(state, change),
         Change::HostResolved(change) => public::host_resolved(state, change),
+        Change::BeginSignIn(change) => waiting::begin_sign_in(state, change),
+        Change::TakeSignIn(change) => waiting::take_sign_in(state, change),
+        Change::Pair(change) => waiting::pair(state, change),
+        Change::ApprovePairing(change) => waiting::approve_pairing(state, change),
+        Change::TakePairing(change) => waiting::take_pairing(state, change),
         Change::SetOwnNames(change) => public::set_own_names(state, change),
         Change::GivenCertificate(change) => public::given_certificate(state, change),
         Change::IssueCertificate(change) => public::issue_certificate(state, change),
@@ -2278,6 +2286,7 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
 mod images;
 mod pool;
 mod public;
+mod waiting;
 
 pub use public::proof_name;
 

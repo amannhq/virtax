@@ -1,12 +1,11 @@
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use tokio::sync::watch;
 use tonic::{Code, Request, Response, Status};
 use virtax_cluster::proto::{
-    ApiKey, CreateKey, Person, RevokeKey, Revoked, SignOut, SignedOut, StartSession, Started,
-    UpdateKey, change::Change,
+    ApiKey, ApprovePairing, BeginSignIn, CreateKey, Pair, Person, RevokeKey, Revoked,
+    SignInAttempt, SignOut, SignedOut, StartSession, Started, TakePairing, TakeSignIn, UpdateKey,
+    WaitingPairing, change::Change,
 };
 use virtax_control_api::access::access_server::Access as Service;
 use virtax_control_api::access::{
@@ -70,38 +69,6 @@ fn person_caller(caller: &Caller) -> Result<&str, Status> {
     match caller.with {
         With::Session(_) => Ok(&caller.person),
         With::Key(_) => Err(needs_person()),
-    }
-}
-
-#[derive(Debug, Clone)]
-enum Waiting {
-    Asked,
-    Approved(Session),
-    Taken,
-}
-
-#[derive(Debug, Clone)]
-struct Pairing {
-    code: String,
-    what: Option<String>,
-    since: SystemTime,
-    state: watch::Sender<Waiting>,
-}
-
-#[derive(Clone, Default)]
-pub struct Pairings(Arc<Mutex<BTreeMap<String, Pairing>>>);
-
-impl Pairings {
-    fn by_code(&self, code: &str) -> Option<(String, Pairing)> {
-        let pairings = self.0.lock().ok()?;
-        pairings
-            .iter()
-            .find(|(_, pairing)| {
-                pairing.code == code
-                    && matches!(*pairing.state.borrow(), Waiting::Asked)
-                    && pairing.since.elapsed().is_ok_and(|age| age < PAIRING_LASTS)
-            })
-            .map(|(id, pairing)| (id.clone(), pairing.clone()))
     }
 }
 
@@ -177,10 +144,20 @@ impl Service for Api {
             .sign_in
             .clone()
             .ok_or_else(no_provider)?;
-        self.signing
-            .begin(&provider)
-            .await
-            .map(|(attempt, at)| Response::new(BeginAnswer { attempt, at }))
+        let (attempt, at, nonce) = self.signing.begin(&provider).await?;
+        let _: SignInAttempt = self
+            .propose(Change::BeginSignIn(BeginSignIn {
+                attempt: Some(SignInAttempt {
+                    id: attempt.clone(),
+                    nonce,
+                    until: Some(prost_types::Timestamp::from(
+                        SystemTime::now() + crate::signing::ATTEMPT_LASTS,
+                    )),
+                }),
+                made: Some(now()),
+            }))
+            .await?;
+        Ok(Response::new(BeginAnswer { attempt, at }))
     }
 
     async fn finish(&self, request: Request<FinishRequest>) -> Result<Response<Session>, Status> {
@@ -191,9 +168,19 @@ impl Service for Api {
             .clone()
             .ok_or_else(no_provider)?;
         let request = request.into_inner();
+        let taken: SignInAttempt = self
+            .propose(Change::TakeSignIn(TakeSignIn {
+                attempt: request.attempt.clone(),
+                made: Some(now()),
+            }))
+            .await
+            .map_err(|status| match status.code() {
+                Code::NotFound => crate::signing::no_such_attempt(),
+                _ => status,
+            })?;
         let person = self
             .signing
-            .finish(&provider, &request.attempt, &request.answer)
+            .finish(&provider, &request.attempt, &taken.nonce, &request.answer)
             .await?;
         self.sign_in(person).await.map(Response::new)
     }
@@ -201,24 +188,35 @@ impl Service for Api {
     async fn pair(&self, request: Request<PairRequest>) -> Result<Response<PairAnswer>, Status> {
         let provider = self.cluster.common().sign_in.clone();
         let console = provider.ok_or_else(no_provider)?.console;
-        let pairing = new_id(Kind::Pairing);
-        let code = random_hex(4).to_uppercase();
-        let at = format!("{}/approve?code={code}", console.trim_end_matches('/'));
-        let (state, _) = watch::channel(Waiting::Asked);
-        if let Ok(mut pairings) = self.pairings.0.lock() {
-            pairings
-                .retain(|_, pairing| pairing.since.elapsed().is_ok_and(|age| age < PAIRING_LASTS));
-            pairings.insert(
-                pairing.clone(),
-                Pairing {
-                    code: code.clone(),
-                    what: request.into_inner().what,
-                    since: SystemTime::now(),
-                    state,
-                },
-            );
+        let what = request.into_inner().what;
+        let since = SystemTime::now();
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let pairing = new_id(Kind::Pairing);
+            let code = random_hex(4).to_uppercase();
+            let paired: Result<WaitingPairing, Status> = self
+                .propose(Change::Pair(Pair {
+                    pairing: Some(WaitingPairing {
+                        id: pairing.clone(),
+                        code: code.clone(),
+                        what: what.clone(),
+                        since: Some(prost_types::Timestamp::from(since)),
+                        until: Some(prost_types::Timestamp::from(since + PAIRING_LASTS)),
+                        approved: None,
+                    }),
+                    made: Some(now()),
+                }))
+                .await;
+            match paired {
+                Ok(_) => {
+                    let at = format!("{}/approve?code={code}", console.trim_end_matches('/'));
+                    return Ok(Response::new(PairAnswer { pairing, code, at }));
+                }
+                Err(status) if status.code() == Code::InvalidArgument && tries < 3 => {}
+                Err(status) => return Err(status),
+            }
         }
-        Ok(Response::new(PairAnswer { pairing, code, at }))
     }
 
     async fn pairing(
@@ -226,13 +224,23 @@ impl Service for Api {
         request: Request<PairingRequest>,
     ) -> Result<Response<PairingAnswer>, Status> {
         person_caller(&gate::of(&request)?)?;
-        let (_, pairing) = self
+        let code = request.into_inner().code;
+        let now = prost_types::Timestamp::from(SystemTime::now());
+        let pairing = self
+            .state()
             .pairings
-            .by_code(&request.into_inner().code)
+            .into_iter()
+            .find(|pairing| {
+                pairing.code == code
+                    && pairing.approved.is_none()
+                    && pairing.until.as_ref().is_some_and(|until| {
+                        (until.seconds, until.nanos) > (now.seconds, now.nanos)
+                    })
+            })
             .ok_or_else(no_such_pairing)?;
         Ok(Response::new(PairingAnswer {
             what: pairing.what,
-            since: Some(prost_types::Timestamp::from(pairing.since)),
+            since: pairing.since,
         }))
     }
 
@@ -242,47 +250,67 @@ impl Service for Api {
     ) -> Result<Response<ApproveAnswer>, Status> {
         let caller = gate::of(&request)?;
         let person = person_caller(&caller)?.to_owned();
-        let (_, pairing) = self
-            .pairings
-            .by_code(&request.into_inner().code)
-            .ok_or_else(no_such_pairing)?;
-        let session = self.sign_in(person_of(self, &person)).await?;
-        pairing.state.send_replace(Waiting::Approved(session));
+        let code = request.into_inner().code;
+        let token = secret("vxs");
+        let lasts = Duration::from_secs(self.cluster.common().sessions_last.0);
+        let _: Started = self
+            .propose(Change::ApprovePairing(ApprovePairing {
+                code,
+                session: Some(StartSession {
+                    person: Some(person_of(self, &person)),
+                    hash: gate::hash(&token),
+                    until: Some(prost_types::Timestamp::from(SystemTime::now() + lasts)),
+                }),
+                token: self.seal(token.as_bytes())?,
+                made: Some(now()),
+            }))
+            .await
+            .map_err(|status| match status.code() {
+                Code::NotFound => no_such_pairing(),
+                _ => status,
+            })?;
         Ok(Response::new(ApproveAnswer { approved: person }))
     }
 
     async fn paired(&self, request: Request<PairedRequest>) -> Result<Response<Session>, Status> {
         let id = request.into_inner().pairing;
-        let mut waiting = self
-            .pairings
-            .0
-            .lock()
-            .ok()
-            .and_then(|pairings| pairings.get(&id).map(|pairing| pairing.state.subscribe()))
-            .ok_or_else(no_such_pairing)?;
-        let found = tokio::time::timeout(PAIRING_LASTS, async {
-            loop {
-                let now = waiting.borrow_and_update().clone();
-                match now {
-                    Waiting::Approved(session) => return Some(session),
-                    Waiting::Taken => return None,
-                    Waiting::Asked => {}
-                }
-                if waiting.changed().await.is_err() {
-                    return None;
-                }
-            }
+        let repository = Arc::clone(self.cluster.repository());
+        let approved = tokio::time::timeout(PAIRING_LASTS, async {
+            repository
+                .until(
+                    |state| match state.pairings.iter().find(|pairing| pairing.id == id) {
+                        None => Some(false),
+                        Some(pairing) if pairing.approved.is_some() => Some(true),
+                        Some(_) => None,
+                    },
+                )
+                .await
         })
         .await
         .ok()
         .flatten()
-        .ok_or_else(no_such_pairing)?;
-        if let Ok(mut pairings) = self.pairings.0.lock()
-            && let Some(pairing) = pairings.remove(&id)
-        {
-            pairing.state.send_replace(Waiting::Taken);
+        .unwrap_or(false);
+        if !approved {
+            return Err(no_such_pairing());
         }
-        Ok(Response::new(found))
+        let taken: WaitingPairing = self
+            .propose(Change::TakePairing(TakePairing {
+                pairing: id,
+                made: Some(now()),
+            }))
+            .await
+            .map_err(|status| match status.code() {
+                Code::NotFound => no_such_pairing(),
+                _ => status,
+            })?;
+        let approved = taken.approved.ok_or_else(no_such_pairing)?;
+        let token = String::from_utf8(self.open(&approved.token)?)
+            .map_err(|_| Status::internal("the pairing's session cannot be read"))?;
+        Ok(Response::new(Session {
+            token,
+            person: approved.person,
+            until: approved.until,
+        }))
     }
 
     async fn me(&self, request: Request<MeRequest>) -> Result<Response<MeAnswer>, Status> {
