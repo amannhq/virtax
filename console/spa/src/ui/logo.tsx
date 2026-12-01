@@ -1,37 +1,34 @@
-export type LogoForm = "head" | "alone";
+import lockup from "./logo.svg?raw";
+import lines from "./logo-mark.svg?raw";
 
-const drawings = import.meta.glob<string>("./logo.svg", { query: "?raw", import: "default", eager: true });
-export const drawing: string | undefined = drawings["./logo.svg"];
+export type LogoForm = "head" | "alone" | "mark";
 
-const heights: Record<LogoForm, string> = { head: "h-xl", alone: "h-[40px]" };
+function silent(svg: string): string {
+  return svg.replace(/<svg\b[^>]*>/, (open) => open.replace(/\s(role|aria-label)="[^"]*"/g, "").replace("<svg", '<svg aria-hidden="true" focusable="false"'));
+}
+
+const drawings: Record<LogoForm, string> = { head: silent(lockup), alone: silent(lockup), mark: silent(lines) };
+const heights: Record<LogoForm, string> = { head: "h-[40px]", alone: "h-[72px]", mark: "h-[24px]" };
 
 export function Logo({ form }: { form: LogoForm }) {
-  if (drawing === undefined)
-    return (
-      <span role="img" aria-label="virtax" className={`inline-flex items-center font-mono font-strong text-text ${form === "alone" ? "text-title" : "text-large"} ${heights[form]}`}>
-        virtax
-      </span>
-    );
   return (
     <span
       role="img"
       aria-label="virtax"
-      className={`inline-flex text-text [&>svg]:h-full [&>svg]:w-auto ${heights[form]}`}
-      dangerouslySetInnerHTML={{ __html: drawing }}
+      className={`inline-flex shrink-0 text-text [&>svg]:h-full [&>svg]:w-auto ${heights[form]}`}
+      dangerouslySetInnerHTML={{ __html: drawings[form] }}
     />
   );
 }
 
 function icon(svg: string): string {
   const look = "<style>svg{color:#16181d}@media (prefers-color-scheme:dark){svg{color:#ecedef}}</style>";
-  const shown = svg.replace(/<svg\b[^>]*>/, (open) => `${open}${look}`);
-  return `data:image/svg+xml,${encodeURIComponent(shown)}`;
+  return `data:image/svg+xml,${encodeURIComponent(svg.replace(/<svg\b[^>]*>/, (open) => `${open}${look}`))}`;
 }
 
 export function showIcon() {
-  if (drawing === undefined) return;
   const link = document.querySelector<HTMLLinkElement>("link[rel='icon']") ?? document.head.appendChild(document.createElement("link"));
   link.rel = "icon";
   link.type = "image/svg+xml";
-  link.href = icon(drawing);
+  link.href = icon(lines);
 }

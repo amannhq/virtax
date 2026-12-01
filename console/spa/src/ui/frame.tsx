@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Fills } from "./fill";
 import { Logo } from "./logo";
-import { PanelLeft } from "lucide-react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/ui/shadcn/dropdown-menu";
 import { Button, type Does } from "./button";
 import { Confirms } from "./confirm";
@@ -257,9 +256,9 @@ export function Frame({
               aria-label="Navigation"
               aria-expanded={unfolded}
               onClick={() => setUnfolded(true)}
-              className="-ml-s flex size-control items-center justify-center rounded-m text-muted transition-colors duration-quick outline-none hover:bg-hover hover:text-text focus-visible:ring-[3px] focus-visible:ring-focus"
+              className="-ml-s flex size-control items-center justify-center rounded-m transition-colors duration-quick outline-none hover:bg-hover focus-visible:ring-[3px] focus-visible:ring-focus"
             >
-              <PanelLeft className="size-4" aria-hidden />
+              <Logo form="mark" />
             </button>
           )}
           <div className="ml-auto flex min-w-0 items-center gap-m">{top}</div>
