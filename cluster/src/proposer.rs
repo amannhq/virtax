@@ -381,6 +381,14 @@ pub(crate) fn capacity_told(
         true => (usage.memory_put_away, usage.put_away_room),
         false => (None, None),
     };
+    let disk_moved = |recorded: Option<u64>, told: Option<u64>| {
+        told.is_some_and(|told| in_use_moved(recorded, told, usage.disk.unwrap_or(0)))
+    };
+    let disk = usage.disk.is_some()
+        && (member.disk != usage.disk
+            || disk_moved(member.disk_used, usage.disk_used)
+            || disk_moved(member.disk_unpushed, usage.disk_unpushed)
+            || disk_moved(member.disk_cached, usage.disk_cached));
     let overcommit = usage
         .overcommit
         .filter(|told| member.overcommit.as_ref() != Some(told));
@@ -390,7 +398,7 @@ pub(crate) fn capacity_told(
             .get(&volume.pool)
             .is_none_or(|size| volume.size > *size)
     });
-    (sized || memory || away || overcommit.is_some() || pool || grown).then(|| {
+    (sized || memory || away || overcommit.is_some() || pool || grown || disk).then(|| {
         crate::proto::Capacity {
             node: from.to_owned(),
             cpus: usage.cpus,
@@ -407,6 +415,10 @@ pub(crate) fn capacity_told(
             } else {
                 Vec::new()
             },
+            disk: usage.disk.filter(|_| disk),
+            disk_used: usage.disk_used.filter(|_| disk),
+            disk_unpushed: usage.disk_unpushed.filter(|_| disk),
+            disk_cached: usage.disk_cached.filter(|_| disk),
         }
     })
 }

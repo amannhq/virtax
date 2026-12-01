@@ -213,3 +213,67 @@ fn memory_put_away_and_its_room_are_recorded_together_when_either_moves() {
         "first said"
     );
 }
+
+#[test]
+fn a_worker_s_own_disk_is_recorded_when_first_said_and_when_it_moves_by_more_than_a_little() {
+    let told = |member: &crate::proto::Member, used: u64| {
+        capacity_told(
+            member,
+            None,
+            &Default::default(),
+            "w",
+            &crate::proto::Usage {
+                disk: Some(1000 * GIB),
+                disk_used: Some(used),
+                disk_unpushed: Some(used / 2),
+                disk_cached: Some(used / 4),
+                ..usage(None)
+            },
+        )
+    };
+    let first = told(&member(None), 100 * GIB).expect("first said");
+    assert_eq!(
+        (
+            first.disk,
+            first.disk_used,
+            first.disk_unpushed,
+            first.disk_cached
+        ),
+        (
+            Some(1000 * GIB),
+            Some(100 * GIB),
+            Some(50 * GIB),
+            Some(25 * GIB)
+        )
+    );
+    let mut state = crate::proto::State::default();
+    let joined = crate::apply::apply(
+        &mut state,
+        crate::proto::Change {
+            change: Some(crate::proto::change::Change::Join(crate::proto::JoinNode {
+                name: String::from("w"),
+                at: String::from("10.0.0.1"),
+                kind: crate::proto::NodeKind::Worker as i32,
+            })),
+        },
+    );
+    assert!(matches!(joined, crate::apply::Outcome::Done(_)));
+    let applied = crate::apply::apply(
+        &mut state,
+        crate::proto::Change {
+            change: Some(crate::proto::change::Change::Capacity(first)),
+        },
+    );
+    assert!(matches!(applied, crate::apply::Outcome::Done(_)));
+    let recorded = state.members[0].clone();
+    assert_eq!(recorded.disk_used, Some(100 * GIB));
+    assert_eq!(recorded.disk_cached, Some(25 * GIB));
+    assert!(
+        told(&recorded, 105 * GIB).is_none(),
+        "five GiB of a thousand is not told"
+    );
+    assert_eq!(
+        told(&recorded, 120 * GIB).and_then(|capacity| capacity.disk_used),
+        Some(120 * GIB)
+    );
+}
