@@ -2895,6 +2895,9 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     }
     let called_off =
         matches!(to, Phase::Running | Phase::Paused) && machine.wanted() == Phase::Hibernated;
+    if called_off {
+        machine.set_wanted(to);
+    }
     let arrived = to == Phase::Running && machine.moving.is_some() && machine.moving == machine.on;
     let carried = machine.from.clone();
     if arrived {
@@ -2937,9 +2940,7 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
         let dropped: HashSet<String> = state
             .taken
             .iter()
-            .filter(|known| {
-                known.machine == transition.machine && !known.kept && !named.contains(&known.point)
-            })
+            .filter(|known| known.machine == transition.machine && !named.contains(&known.point))
             .map(|known| known.point.clone())
             .collect();
         state.taken.retain(|known| !dropped.contains(&known.point));
