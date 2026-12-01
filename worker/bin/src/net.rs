@@ -12,6 +12,14 @@ use crate::names::NodeName;
 pub const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 64, 0, 1);
 pub const MTU: u16 = 1450;
 
+pub fn name_servers(given: &[String]) -> Vec<Ipv4Addr> {
+    given
+        .iter()
+        .filter_map(|server| server.parse().ok())
+        .take(4)
+        .collect()
+}
+
 fn address(text: &str) -> Option<Ipv4Addr> {
     text.parse().ok()
 }
@@ -302,6 +310,24 @@ mod tests {
                 port: 8443,
                 ingress: Ipv4Addr::new(10, 1, 0, 9),
             }]
+        );
+    }
+
+    #[test]
+    fn machines_are_told_at_most_four_name_servers_of_the_configuration_that_are_ipv4_addresses() {
+        let given = [
+            "9.9.9.9",
+            "dns.example",
+            "2620:fe::fe",
+            "1.1.1.1",
+            "8.8.8.8",
+            "8.8.4.4",
+            "4.4.4.4",
+        ]
+        .map(String::from);
+        assert_eq!(
+            name_servers(&given),
+            [[9, 9, 9, 9], [1, 1, 1, 1], [8, 8, 8, 8], [8, 8, 4, 4]].map(Ipv4Addr::from)
         );
     }
 }
