@@ -9,6 +9,7 @@ mod memory;
 mod names;
 mod packets;
 mod reach;
+mod real;
 mod reported;
 mod state;
 mod vmm;
@@ -37,10 +38,10 @@ use proto::workers_server::{self, WorkersServer};
 use crate::cluster::Local;
 use crate::control::{Answer, Awaited, Request};
 use crate::names::*;
-use crate::state::{Boot, Disk, Net, Phase, Shape, Source, State};
+use crate::state::{Boot, Disk, Net, Phase, Shape, Source, State, Stretch};
 
 const VMMS: &str = "/run/virtax/vmm";
-const RECORD: &str = "/var/lib/virtax/worker/record.json";
+const COMMAND_LINE: &str = "console=ttyS0 root=/dev/vda rw panic=-1";
 const HELD: &str = "/var/lib/virtax/worker/held.json";
 const TAPS: &str = "vx";
 const MIB: u64 = 1 << 20;
@@ -84,8 +85,14 @@ struct NodeFlags {
     vmm: Option<PathBuf>,
     #[arg(long, default_value = virtax_storage::BLOCKS)]
     blocks: PathBuf,
-    #[arg(long, default_value = RECORD)]
-    record: PathBuf,
+    #[arg(long)]
+    record: Option<PathBuf>,
+    #[arg(long, value_parser = stretch)]
+    stretch: Vec<Stretch>,
+    #[arg(long)]
+    kernel: Option<PathBuf>,
+    #[arg(long, default_value = COMMAND_LINE)]
+    command_line: String,
     #[arg(long, default_value = control::AT)]
     control: PathBuf,
     #[arg(long, default_value = HELD)]
@@ -207,6 +214,22 @@ fn disk(text: &str) -> Result<Disk, String> {
         name: name.into(),
         volume: volume.into(),
     })
+}
+
+fn stretch(text: &str) -> Result<Stretch, String> {
+    let mut parts = text.split(':');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(on), Some(from), Some(to), None) => Ok(Stretch {
+            on: on.into(),
+            from: from
+                .parse()
+                .map_err(|_| format!("{from:?} is not a number of bytes"))?,
+            to: to
+                .parse()
+                .map_err(|_| format!("{to:?} is not a number of bytes"))?,
+        }),
+        _ => Err(format!("a stretch is POOL:FROM:TO in bytes, not {text:?}")),
+    }
 }
 
 fn net(text: &str) -> Result<Net, String> {
@@ -367,19 +390,54 @@ fn vmm_program(given: Option<PathBuf>) -> anyhow::Result<PathBuf> {
 
 async fn run(flags: NodeFlags) -> anyhow::Result<()> {
     let stop = virtax_program::stop_on_signals()?;
-    let config = flags.config.context("the node's configuration")?;
+    let config = flags.config.clone().context("the node's configuration")?;
     let Configuration { common, own } = Configuration::load(&config)?;
-    let worker = own.worker();
     let name = NodeName::from(own.name.as_str());
     let node = Node::Learner(Learner::Worker(Worker {
-        name: own.name,
-        at: own.at,
+        name: own.name.clone(),
+        at: own.at.clone(),
     }));
-    let replica = virtax_cluster::Cluster::new(node, common)?.replica();
-    let local = Arc::new(Local::open(name, flags.record, || {
-        State::new(virtax_storage::engine::SEGMENT, Vec::new())
-    })?);
-    let link = link::Link::open(flags.link, local.clone());
+    match flags.record.clone() {
+        Some(record) => {
+            let nodes = virtax_cluster::Cluster::new(node, common)?;
+            let local = Arc::new(Local::open(name, record, || {
+                State::new(virtax_storage::engine::SEGMENT, Vec::new())
+            })?);
+            let control = control::serve(local.clone(), flags.control.clone(), stop.clone());
+            let serving = serve(local, &nodes, &own, flags, stop);
+            tokio::try_join!(control, serving)?;
+        }
+        None => {
+            let kernel = flags
+                .kernel
+                .clone()
+                .context("a worker of the cluster is given --kernel")?;
+            let real = real::Real::start(
+                node,
+                common,
+                &own.keep.join("worker"),
+                flags.stretch.clone(),
+                real::Fitted {
+                    kernel,
+                    command_line: flags.command_line.clone(),
+                },
+            )
+            .await?;
+            let nodes = real.clone();
+            serve(real, nodes.cluster(), &own, flags, stop).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn serve<C: cluster::Cluster>(
+    cluster: Arc<C>,
+    nodes: &virtax_cluster::Cluster,
+    own: &virtax_cluster::Own,
+    flags: NodeFlags,
+    stop: tokio_util::sync::CancellationToken,
+) -> anyhow::Result<()> {
+    let link = link::Link::open(flags.link, cluster.clone());
     let sockets = work::Sockets::default();
     let paths = config::Paths {
         vmm: vmm_program(flags.vmm)?,
@@ -393,19 +451,19 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
         blocks: paths.blocks.clone(),
     });
     let worker = work::Worker::new(work::Parts {
-        cluster: local.clone(),
+        cluster: cluster.clone(),
         link,
         memory: Arc::new(memory::Module),
         processes,
         paths,
-        spare: usize::try_from(worker.spare)?,
+        spare: usize::try_from(own.worker().spare)?,
         sockets: sockets.clone(),
         maker: None,
     })?;
     tokio::try_join!(
         async {
             virtax_program::serve_tcp(
-                Server::builder().add_service(replica),
+                Server::builder().add_service(nodes.replica()),
                 SocketAddr::new(own.listen, ports::REPLICA),
                 stop.clone(),
             )
@@ -423,10 +481,9 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
             .await
             .map_err(anyhow::Error::from)
         },
-        control::serve(local.clone(), flags.control, stop.clone()),
         worker.work(stop.clone()),
         async {
-            measure::measure(local.clone(), stop.clone()).await;
+            measure::measure(cluster.clone(), stop.clone()).await;
             anyhow::Ok(())
         },
     )?;

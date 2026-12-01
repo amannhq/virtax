@@ -14,7 +14,7 @@ use virtax_vmm::vmm_server::{Vmm, VmmServer};
 use super::*;
 use crate::cluster::Local;
 use crate::control::{Awaited, Request as Want};
-use crate::maker::{Hooks, Maker};
+use crate::maker::{Hooks, Made as MadeDisk, Maker};
 use crate::memory::Made;
 use crate::state::{Boot, Net, Shape, Source, Stretch};
 
@@ -369,14 +369,17 @@ impl Maker for FakeMaker {
         source: &Source,
         layer: &LayerName,
         hooks: Arc<dyn Hooks>,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<MadeDisk> {
         match source {
             Source::Empty { size } => {
                 for _ in 0..2 {
                     hooks.grant(layer)?;
                 }
                 hooks.whole(layer);
-                Ok(*size)
+                Ok(MadeDisk {
+                    size: *size,
+                    says: None,
+                })
             }
             Source::Image { .. } | Source::Url { .. } => bail!("no such image"),
         }

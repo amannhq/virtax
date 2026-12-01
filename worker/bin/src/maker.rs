@@ -19,13 +19,18 @@ pub trait Hooks: Send + Sync {
     fn whole(&self, layer: &LayerName);
 }
 
+pub struct Made {
+    pub size: u64,
+    pub says: Option<virtax_machine::proto::ImageSays>,
+}
+
 pub trait Maker: Send + Sync + 'static {
     fn make(
         &self,
         source: &Source,
         layer: &LayerName,
         hooks: Arc<dyn Hooks>,
-    ) -> anyhow::Result<u64>;
+    ) -> anyhow::Result<Made>;
 }
 
 #[cfg_attr(

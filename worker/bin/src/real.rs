@@ -1,0 +1,521 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::watch;
+use virtax_cluster::proto::{self as cluster, ChainLayer, chain_layer, segment, stored_layer_name};
+use virtax_cluster::{Common, Usage};
+use virtax_machine::proto::{self as model, device};
+
+use crate::cluster::Cluster;
+use crate::names::*;
+use crate::reported::{self, Reporting};
+use crate::state::{
+    self, AnyLayer, Boot, Change, Disk, Kept, Layer, LayerIs, Machine, MemoryLayer, Net, Phase,
+    Placed, Point, Refused, Region, Shape, Source, State, Stretch, Taken, Volume,
+};
+
+const AGAIN: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone)]
+pub struct Fitted {
+    pub kernel: PathBuf,
+    pub command_line: String,
+}
+
+pub struct Real {
+    node: NodeName,
+    cluster: Arc<virtax_cluster::Cluster>,
+    stretches: Vec<Stretch>,
+    fitted: Fitted,
+    changed: watch::Sender<u64>,
+    granting: tokio::sync::Mutex<()>,
+    granted: Mutex<BTreeSet<(PoolVolumeName, u64)>>,
+    usage: virtax_cluster::proto::nodes_client::NodesClient<
+        tonic::service::interceptor::InterceptedService<
+            tonic::transport::Channel,
+            virtax_cluster::proof::Carry,
+        >,
+    >,
+}
+
+impl Real {
+    pub async fn start(
+        node: virtax_cluster::Node,
+        common: Common,
+        keep: &Path,
+        stretches: Vec<Stretch>,
+        fitted: Fitted,
+    ) -> anyhow::Result<Arc<Self>> {
+        let name = NodeName::from(node.name().as_str());
+        let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
+        let first = common
+            .controls
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("the configuration names no control node"))?;
+        let usage = virtax_cluster::proto::nodes_client::NodesClient::with_interceptor(
+            virtax_program::tcp_channel(first.at.as_str(), virtax_cluster::ports::NODES)?,
+            proof.carry(),
+        );
+        let cluster = Arc::new(virtax_cluster::Cluster::start(node, common, keep).await?);
+        let real = Arc::new(Self {
+            node: name,
+            cluster,
+            stretches,
+            fitted,
+            changed: watch::Sender::new(0),
+            granting: tokio::sync::Mutex::new(()),
+            granted: Mutex::new(BTreeSet::new()),
+            usage,
+        });
+        if let Some(mut agreed) = real.cluster.repository().subscribe() {
+            let changed = real.changed.clone();
+            tokio::spawn(async move {
+                loop {
+                    match agreed.recv().await {
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            changed.send_modify(|generation| *generation += 1);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    }
+                }
+            });
+        }
+        Ok(real)
+    }
+
+    pub fn cluster(&self) -> &virtax_cluster::Cluster {
+        &self.cluster
+    }
+
+    fn propose(&self, reported: cluster::Reported) {
+        let change = cluster::Change {
+            change: Some(cluster::change::Change::Reported(reported)),
+        };
+        let repository = Arc::clone(self.cluster.repository());
+        repository.register(change.clone());
+        self.changed.send_modify(|generation| *generation += 1);
+        let proposer = Arc::clone(self.cluster.proposer());
+        let changed = self.changed.clone();
+        tokio::spawn(async move {
+            loop {
+                match proposer.propose(change.clone()).await {
+                    Ok((at, outcome)) => {
+                        tracing::debug!(?change, ?outcome, "the cluster took a change");
+                        repository.reached(at).await;
+                        repository.forget(&change);
+                        changed.send_modify(|generation| *generation += 1);
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "proposing again");
+                        tokio::time::sleep(AGAIN).await;
+                    }
+                }
+            }
+        });
+    }
+}
+
+impl Cluster for Real {
+    fn node(&self) -> &NodeName {
+        &self.node
+    }
+
+    fn state(&self) -> State {
+        let mut state = from_cluster(&self.cluster.repository().state(), &self.fitted);
+        state.pools.clone_from(&self.stretches);
+        let agreed = self.cluster.repository().state();
+        let maker = agreed
+            .members
+            .iter()
+            .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+                cluster::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
+                cluster::learner::Kind::Ingress(_) => None,
+            })
+            .min();
+        match maker == Some(self.node.0.as_str()) {
+            true => state
+                .making
+                .values_mut()
+                .for_each(|making| making.on = self.node.clone()),
+            false => state.making.clear(),
+        }
+        state
+    }
+
+    fn changes(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    fn register(&self, change: Change) {
+        match reported::reporting(&change) {
+            Reporting::Reported(reported) => self.propose(reported),
+            Reporting::Lacking(what) => {
+                tracing::warn!(
+                    what,
+                    ?change,
+                    "the cluster has no change for this; it is lost"
+                )
+            }
+            Reporting::Unreported => {}
+        }
+    }
+
+    async fn grant(&self, layer: &AnyLayer) -> Result<Placed, Refused> {
+        let _turn = self.granting.lock().await;
+        let mut state = self.state();
+        let mut granted = self
+            .granted
+            .lock()
+            .expect("the grants are not poisoned")
+            .clone();
+        let placed = match layer {
+            AnyLayer::Disk(name) => {
+                state.layers.entry(name.clone()).or_insert_with(|| Layer {
+                    is: LayerIs::Live { pushed: 0 },
+                    segments: Vec::new(),
+                });
+                state.grant_avoiding(layer, &self.node, &granted)?
+            }
+            AnyLayer::Memory(name) => {
+                state
+                    .memory
+                    .entry(name.clone())
+                    .or_insert_with(|| MemoryLayer {
+                        size: 0,
+                        segments: Vec::new(),
+                        whole: false,
+                        here: BTreeSet::new(),
+                    });
+                state.grant_avoiding(layer, &self.node, &granted)?
+            }
+            AnyLayer::State(_) => {
+                return Err(Refused::Wrong(
+                    "the cluster keeps no segments of a point's state".into(),
+                ));
+            }
+        };
+        granted.insert((placed.on.clone(), placed.at));
+        *self.granted.lock().expect("the grants are not poisoned") = granted;
+        match reported::granted(&placed, layer) {
+            Reporting::Reported(reported) => self.propose(reported),
+            Reporting::Lacking(what) => tracing::warn!(what, "a grant the cluster cannot hold"),
+            Reporting::Unreported => {}
+        }
+        Ok(placed)
+    }
+
+    async fn usage(&self, usage: Usage) {
+        let request = cluster::UsageRequest {
+            from: self.node.0.clone(),
+            usage: Some(cluster::Usage {
+                load: usage.load,
+                cpu: usage.cpu,
+                memory: usage.memory,
+            }),
+        };
+        if let Err(status) = self.usage.clone().usage(request).await {
+            tracing::debug!(%status, "the usage was not taken");
+        }
+    }
+}
+
+fn phase(value: i32) -> Phase {
+    match model::Phase::try_from(value) {
+        Ok(model::Phase::Running) => Phase::Running,
+        Ok(model::Phase::Paused) => Phase::Paused,
+        Ok(model::Phase::Hibernated) => Phase::Hibernated,
+        Ok(model::Phase::Stopped) | Err(_) => Phase::Stopped,
+    }
+}
+
+fn shape(shape: Option<&model::Shape>) -> (Shape, Vec<Disk>) {
+    let devices = shape
+        .map(|shape| shape.devices.as_slice())
+        .unwrap_or_default();
+    let disks: Vec<Disk> = devices
+        .iter()
+        .filter_map(|device| match &device.kind {
+            Some(device::Kind::Block(block)) => Some(Disk {
+                name: block.name.as_str().into(),
+                volume: block.disk.as_str().into(),
+            }),
+            Some(device::Kind::Net(_)) | None => None,
+        })
+        .collect();
+    let nets = devices
+        .iter()
+        .filter_map(|device| match &device.kind {
+            Some(device::Kind::Net(net)) => Some(Net {
+                name: net.name.as_str().into(),
+                address: net.address.clone().unwrap_or_default(),
+            }),
+            Some(device::Kind::Block(_)) | None => None,
+        })
+        .collect();
+    (
+        Shape {
+            cpus: shape.map_or(1, |shape| shape.cpus),
+            memory: shape.map_or(0, |shape| shape.memory),
+            boot: disks
+                .first()
+                .map_or_else(|| BlockName::from("root"), |disk| disk.name.clone()),
+            nets,
+        },
+        disks,
+    )
+}
+
+fn layer_name(name: Option<&cluster::StoredLayerName>) -> Option<AnyLayer> {
+    match name?.name.as_ref()? {
+        stored_layer_name::Name::Disk(name) => Some(AnyLayer::Disk(name.as_str().into())),
+        stored_layer_name::Name::Memory(name) => Some(AnyLayer::Memory(name.as_str().into())),
+    }
+}
+
+fn chain(chain: &[ChainLayer]) -> (Vec<LayerName>, Option<LayerName>) {
+    let frozen = chain
+        .iter()
+        .filter(|layer| layer.is() == chain_layer::Is::Frozen)
+        .map(|layer| LayerName::from(layer.layer.as_str()))
+        .collect();
+    let live = chain
+        .iter()
+        .find(|layer| layer.is() == chain_layer::Is::Live)
+        .map(|layer| LayerName::from(layer.layer.as_str()));
+    (frozen, live)
+}
+
+fn region(region: &cluster::MemoryRegion) -> Region {
+    Region {
+        at: region.at,
+        size: region.size,
+        layers: region
+            .layers
+            .iter()
+            .map(|layer| layer.as_str().into())
+            .collect(),
+    }
+}
+
+pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
+    let mut state = State::new(virtax_storage::engine::SEGMENT, Vec::new());
+    for volume in &agreed.volumes {
+        let (frozen, live) = chain(&volume.chain);
+        for layer in &frozen {
+            state.layers.insert(
+                layer.clone(),
+                Layer {
+                    is: LayerIs::Frozen { whole: false },
+                    segments: Vec::new(),
+                },
+            );
+        }
+        if let Some(layer) = &live {
+            state.layers.insert(
+                layer.clone(),
+                Layer {
+                    is: LayerIs::Live { pushed: 0 },
+                    segments: Vec::new(),
+                },
+            );
+        }
+        state.volumes.insert(
+            volume.name.as_str().into(),
+            Volume {
+                size: volume.size,
+                frozen,
+                live,
+                open: volume.open.as_deref().map(NodeName::from),
+            },
+        );
+    }
+    let sizes: BTreeMap<MemoryLayerName, u64> = agreed
+        .taken
+        .iter()
+        .filter_map(|taken| taken.taken.as_ref())
+        .flat_map(|taken| taken.memory.iter().map(region))
+        .chain(agreed.regions.iter().map(|found| {
+            Region {
+                at: found.at,
+                size: found.size,
+                layers: found
+                    .layers
+                    .iter()
+                    .map(|layer| layer.as_str().into())
+                    .collect(),
+            }
+        }))
+        .flat_map(|region| {
+            let size = region.size;
+            region.layers.into_iter().map(move |layer| (layer, size))
+        })
+        .collect();
+    for stored in &agreed.layers {
+        match layer_name(stored.layer.as_ref()) {
+            Some(AnyLayer::Disk(name)) => {
+                let entry = state.layers.entry(name).or_insert_with(|| Layer {
+                    is: LayerIs::Frozen { whole: false },
+                    segments: Vec::new(),
+                });
+                if stored.whole {
+                    entry.is = LayerIs::Frozen { whole: true };
+                }
+            }
+            Some(AnyLayer::Memory(name)) => {
+                let size = sizes.get(&name).copied().unwrap_or(0);
+                state.memory.insert(
+                    name,
+                    MemoryLayer {
+                        size,
+                        segments: Vec::new(),
+                        whole: stored.whole,
+                        here: stored
+                            .here
+                            .iter()
+                            .map(|node| node.as_str().into())
+                            .collect(),
+                    },
+                );
+            }
+            Some(AnyLayer::State(_)) | None => {}
+        }
+    }
+    for segment in &agreed.segments {
+        let (by, layer) = match &segment.r#use {
+            Some(segment::Use::Held(held)) => (held.by.as_str(), held.layer.as_ref()),
+            Some(segment::Use::Sealed(sealed)) => ("", sealed.layer.as_ref()),
+            Some(segment::Use::Free(_)) | None => continue,
+        };
+        let placed = Placed {
+            on: segment.on.as_str().into(),
+            at: segment.at,
+            by: by.into(),
+        };
+        match layer_name(layer) {
+            Some(AnyLayer::Disk(name)) => {
+                state
+                    .layers
+                    .entry(name)
+                    .or_insert_with(|| Layer {
+                        is: LayerIs::Frozen { whole: false },
+                        segments: Vec::new(),
+                    })
+                    .segments
+                    .push(placed);
+            }
+            Some(AnyLayer::Memory(name)) => {
+                if let Some(found) = state.memory.get_mut(&name) {
+                    found.segments.push(placed);
+                }
+            }
+            Some(AnyLayer::State(_)) | None => {}
+        }
+    }
+    let boot = Boot {
+        kernel: fitted.kernel.clone(),
+        command_line: fitted.command_line.clone(),
+    };
+    for placed in &agreed.machines {
+        let (shape, disks) = shape(placed.shape.as_ref());
+        state.machines.insert(
+            placed.id.as_str().into(),
+            Machine {
+                shape,
+                boot: boot.clone(),
+                disks,
+                on: placed.on.as_deref().map(NodeName::from),
+                phase: phase(placed.phase),
+                wanted: phase(placed.wanted),
+                from: None,
+                regions: agreed
+                    .regions
+                    .iter()
+                    .filter(|region| region.machine == placed.id)
+                    .map(|found| Region {
+                        at: found.at,
+                        size: found.size,
+                        layers: found
+                            .layers
+                            .iter()
+                            .map(|layer| layer.as_str().into())
+                            .collect(),
+                    })
+                    .collect(),
+            },
+        );
+    }
+    let taken: BTreeMap<&str, &cluster::PointTaken> = agreed
+        .taken
+        .iter()
+        .map(|taken| (taken.point.as_str(), taken))
+        .collect();
+    for point in &agreed.points {
+        let found = taken.get(point.id.as_str());
+        let (shape, _) = shape(point.shape.as_ref());
+        state.points.insert(
+            point.id.as_str().into(),
+            Point {
+                of: point.of.as_str().into(),
+                kept: Kept::ForCallers,
+                shape,
+                boot: boot.clone(),
+                taken: found
+                    .and_then(|found| found.taken.as_ref())
+                    .map(|taken| Taken {
+                        on: NodeName::from(""),
+                        state: state::Saved(taken.state.clone()),
+                        memory: taken.memory.iter().map(region).collect(),
+                        disks: taken
+                            .disks
+                            .iter()
+                            .map(|disk| Disk {
+                                name: disk.name.as_str().into(),
+                                volume: disk.volume.as_str().into(),
+                            })
+                            .collect(),
+                    }),
+                kept_in_pool: found.is_some_and(|found| found.kept),
+                segments: Vec::new(),
+                ready: point.ready,
+            },
+        );
+    }
+    for making in &agreed.making {
+        let Some(from) = &making.from else {
+            continue;
+        };
+        let size = agreed
+            .disks
+            .iter()
+            .find(|disk| disk.id == making.disk)
+            .map_or(0, |disk| disk.size);
+        let source = match from {
+            cluster::making::From::Image(image) => Source::Image {
+                image: image.clone(),
+                size,
+            },
+            cluster::making::From::Url(url) => Source::Url { url: url.clone() },
+            cluster::making::From::Empty(size) => Source::Empty { size: *size },
+        };
+        let volume = VolumeName::from(making.disk.as_str());
+        let Some(layer) = state
+            .volumes
+            .get(&volume)
+            .and_then(|found| found.frozen.first().or(found.live.as_ref()).cloned())
+        else {
+            continue;
+        };
+        state.making.insert(
+            volume,
+            state::Making {
+                source,
+                on: NodeName::from(""),
+                layer,
+            },
+        );
+    }
+    state
+}

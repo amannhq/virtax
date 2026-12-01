@@ -988,6 +988,19 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     fn make_disks(&mut self, state: &State) {
         let node = self.node();
         for (disk, making) in state.making.iter().filter(|(_, making)| making.on == node) {
+            if state
+                .volumes
+                .get(disk)
+                .is_some_and(|volume| volume.live.as_ref() == Some(&making.layer))
+            {
+                if self.unmade.insert(disk.clone()) {
+                    self.parts.cluster.register(Change::DiskFailed {
+                        disk: disk.clone(),
+                        why: "the disk has no frozen layer to be made into".into(),
+                    });
+                }
+                continue;
+            }
             let Some(maker) = self.parts.maker.clone() else {
                 if self.unmade.insert(disk.clone()) {
                     tracing::error!(%disk, "this worker cannot make disks");
@@ -1016,9 +1029,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     .map_err(anyhow::Error::from)
                     .and_then(|made| made);
                 cluster.register(match made {
-                    Ok(size) => Change::DiskReady {
+                    Ok(made) => Change::DiskReady {
                         disk: disk.clone(),
-                        size,
+                        size: made.size,
+                        says: made.says,
                     },
                     Err(error) => Change::DiskFailed {
                         disk: disk.clone(),

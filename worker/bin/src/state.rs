@@ -239,7 +239,7 @@ pub enum Refused {
     Wrong(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Change {
     Transition {
         machine: MachineId,
@@ -275,6 +275,7 @@ pub enum Change {
     DiskReady {
         disk: VolumeName,
         size: u64,
+        says: Option<virtax_machine::proto::ImageSays>,
     },
     DiskFailed {
         disk: VolumeName,
@@ -408,8 +409,9 @@ impl State {
             .collect()
     }
 
-    fn free(&self) -> Option<(PoolVolumeName, u64)> {
-        let used = self.used();
+    fn free(&self, also: &BTreeSet<(PoolVolumeName, u64)>) -> Option<(PoolVolumeName, u64)> {
+        let mut used = self.used();
+        used.extend(also.iter().map(|(on, at)| (on, *at)));
         self.pools.iter().find_map(|stretch| {
             let first = stretch.from.next_multiple_of(self.segment);
             (0..)
@@ -421,7 +423,16 @@ impl State {
     }
 
     pub fn grant(&mut self, layer: &AnyLayer, by: &NodeName) -> Result<Placed, Refused> {
-        let (on, at) = self.free().ok_or(Refused::PoolFull)?;
+        self.grant_avoiding(layer, by, &BTreeSet::new())
+    }
+
+    pub fn grant_avoiding(
+        &mut self,
+        layer: &AnyLayer,
+        by: &NodeName,
+        also: &BTreeSet<(PoolVolumeName, u64)>,
+    ) -> Result<Placed, Refused> {
+        let (on, at) = self.free(also).ok_or(Refused::PoolFull)?;
         let placed = Placed {
             on,
             at,
@@ -611,7 +622,7 @@ impl State {
                 }
                 Ok(())
             }
-            Change::DiskReady { disk, size } => {
+            Change::DiskReady { disk, size, .. } => {
                 let making = self
                     .making
                     .remove(disk)

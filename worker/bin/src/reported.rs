@@ -78,7 +78,11 @@ pub fn reporting(change: &Change) -> Reporting {
             on: on.0.clone(),
         }),
         Change::Kept(point) => R::Kept(point.0.clone()),
-        Change::DiskReady { disk, .. } => R::Ready(disk.0.clone()),
+        Change::DiskReady { disk, size, says } => R::Ready(cluster::ReadyDisk {
+            disk: disk.0.clone(),
+            size: *size,
+            says: says.clone(),
+        }),
         Change::DiskFailed { disk, why } => R::Failed(cluster::reported::Failed {
             failed: disk.0.clone(),
             why: why.clone(),
