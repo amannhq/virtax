@@ -7,6 +7,7 @@ use crate::Error;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
+    pub addresses: Block,
     pub gateway: Ipv4Addr,
     pub this: Ipv4Addr,
     pub mtu: u16,
@@ -184,6 +185,39 @@ impl Block {
                 .checked_shl(u32::from(Self::MOST - self.prefix))
                 .unwrap_or(0),
         )
+    }
+
+    pub fn contains(self, address: Ipv4Addr) -> bool {
+        address & self.mask() == self.address & self.mask()
+    }
+
+    pub fn holds_host(self, address: Ipv4Addr) -> bool {
+        const MOST_FOR_HOSTS: u8 = 30;
+        let first = self.address & self.mask();
+        let last = first | !self.mask();
+        self.prefix <= MOST_FOR_HOSTS
+            && self.contains(address)
+            && address != first
+            && address != last
+    }
+}
+
+impl FromStr for Block {
+    type Err = Error;
+
+    fn from_str(block: &str) -> Result<Self, Error> {
+        let unreadable = || Error::Block(block.to_owned());
+        let (address, prefix) = block.split_once('/').ok_or_else(unreadable)?;
+        Self::new(
+            address.parse().map_err(|_| unreadable())?,
+            prefix.parse().map_err(|_| unreadable())?,
+        )
+    }
+}
+
+impl fmt::Display for Block {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}/{}", self.address, self.prefix)
     }
 }
 

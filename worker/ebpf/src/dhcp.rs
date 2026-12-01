@@ -52,7 +52,6 @@ const ACK: u8 = 5;
 const NAK: u8 = 6;
 
 const MOST_OPTIONS: usize = 64;
-const MOST_PREFIX: u32 = 30;
 const EVERYWHERE: Address = [255; 4];
 const NOWHERE: Address = [0; 4];
 const EVERYONE: Hardware = [0xff; 6];
@@ -221,11 +220,11 @@ fn write(
         ctx.store(SNAME + part * ZEROS, &zeros, 0).ok()?;
     }
 
-    let vendor = vendor(config, address, answer);
+    let vendor = vendor(config, answer);
     ctx.store(COOKIE, &vendor, 0).ok()
 }
 
-fn vendor(config: &Config, address: Address, answer: Answer) -> [u8; VENDOR] {
+fn vendor(config: &Config, answer: Answer) -> [u8; VENDOR] {
     let mut vendor = [0u8; VENDOR];
     vendor[..4].copy_from_slice(&MAGIC);
     vendor[4..7].copy_from_slice(&[MESSAGE_TYPE, 1, answer.kind()]);
@@ -238,7 +237,7 @@ fn vendor(config: &Config, address: Address, answer: Answer) -> [u8; VENDOR] {
     vendor[13..15].copy_from_slice(&[LEASE_TIME, 4]);
     vendor[15..19].copy_from_slice(&FOREVER);
     vendor[19..21].copy_from_slice(&[SUBNET_MASK, 4]);
-    vendor[21..25].copy_from_slice(&mask(address, config.gateway));
+    vendor[21..25].copy_from_slice(&config.mask);
     vendor[25..27].copy_from_slice(&[ROUTER, 4]);
     vendor[27..31].copy_from_slice(&config.gateway);
     vendor[31..33].copy_from_slice(&[INTERFACE_MTU, 2]);
@@ -258,25 +257,6 @@ fn vendor(config: &Config, address: Address, answer: Answer) -> [u8; VENDOR] {
         *last = END;
     }
     vendor
-}
-
-fn mask(address: Address, gateway: Address) -> Address {
-    let address = u32::from_be_bytes(address);
-    let gateway = u32::from_be_bytes(gateway);
-    let length = (address ^ gateway)
-        .leading_zeros()
-        .min(MOST_PREFIX)
-        .min(31u32.saturating_sub(uniform(address)))
-        .min(31u32.saturating_sub(uniform(gateway)));
-    u32::MAX.checked_shl(32 - length).unwrap_or(0).to_be_bytes()
-}
-
-const fn uniform(address: u32) -> u32 {
-    if address & 1 == 0 {
-        address.trailing_zeros()
-    } else {
-        address.trailing_ones()
-    }
 }
 
 fn checksum(header: &[u8; 20]) -> [u8; 2] {

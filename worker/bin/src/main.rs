@@ -427,6 +427,7 @@ fn maker(
 fn network(
     flags: &NodeFlags,
     own: &virtax_cluster::Own,
+    addresses: &str,
     name_servers: &[String],
 ) -> anyhow::Result<virtax_network::Network> {
     let underlay: std::net::Ipv4Addr = own.at.as_str().parse().with_context(|| {
@@ -442,6 +443,7 @@ fn network(
         None => None,
     };
     Ok(virtax_network::Network::open(virtax_network::Settings {
+        addresses: addresses.parse()?,
         gateway: flags.gateway,
         this: underlay,
         mtu: net::MTU,
@@ -474,6 +476,7 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
     let name = NodeName::from(own.name.as_str());
     let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
     let name_servers = common.name_servers.clone();
+    let addresses = common.addresses.clone();
     let kek = common.kek.clone();
     let node = Node::Learner(Learner::Worker(Worker {
         name: own.name.clone(),
@@ -515,6 +518,7 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
                 true => Some(Arc::new(std::sync::Mutex::new(network(
                     &flags,
                     &own,
+                    addresses.as_str(),
                     &name_servers,
                 )?))),
                 false => None,

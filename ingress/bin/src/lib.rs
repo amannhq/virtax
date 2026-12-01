@@ -40,6 +40,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
     let controls = common.controls.clone();
     let proof = NodeProof::new(common.node_key.as_ref());
     let kek = common.kek.clone();
+    let addresses = common.addresses.clone();
 
     let stop = virtax_program::stop_on_signals()?;
     let (cluster, learned) = match flags.state {
@@ -56,7 +57,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
     };
     let _carried = match flags.edge {
         Some(card) => Some(public::serve(
-            public::settings(&this, card.parse()?)?,
+            public::settings(&this, addresses.as_str(), card.parse()?)?,
             own.name.clone(),
             learned.clone(),
             stop.clone(),

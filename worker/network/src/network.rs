@@ -81,6 +81,12 @@ impl Network {
         if settings.name_servers.len() > MOST_NAME_SERVERS {
             return Err(Error::NameServers(settings.name_servers.len()));
         }
+        if !settings.addresses.holds_host(settings.gateway) {
+            return Err(Error::Gateway {
+                gateway: settings.gateway,
+                addresses: settings.addresses,
+            });
+        }
         let mut netlink = Netlink::open()?;
         system::look_at_the_host();
         let tunnel = device(&mut netlink, TUNNEL, Kind::Tunnel { port: GENEVE_PORT })?;
@@ -144,6 +150,7 @@ impl Network {
         }
         let config = maps::Config {
             gateway: self.settings.gateway.octets(),
+            mask: self.settings.addresses.mask().octets(),
             this: self.settings.this.octets(),
             tunnel: self.tunnel,
             mtu: self.settings.mtu,

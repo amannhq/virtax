@@ -198,6 +198,7 @@ impl Kernel {
     fn fill(&mut self) {
         let config = Config {
             gateway: GATEWAY,
+            mask: [255, 192, 0, 0],
             this: THIS_HOST,
             tunnel: TUNNEL,
             mtu: 1450,

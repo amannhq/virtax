@@ -32,6 +32,7 @@ enum Command {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Host {
+    addresses: String,
     gateway: Ipv4Addr,
     this: Ipv4Addr,
     underlay: Ipv4Addr,
@@ -148,6 +149,7 @@ struct Reply {
 
 fn settings(host: &Host) -> anyhow::Result<Settings> {
     Ok(Settings {
+        addresses: host.addresses.parse()?,
         gateway: host.gateway,
         this: host.this,
         mtu: host.mtu,

@@ -14,9 +14,9 @@ use virtax_network_maps::{self as maps, Address, names};
 use crate::netlink::{Change, Netlink};
 use crate::network::{TAPS, table};
 use crate::{
-    Action, Block, CardName, DEVICE, Egress, HostKind, HostRoute, NetRoute, Network, NetworkId,
-    Outside, Place, Ports, Position, Protocol, ReplyRoute, Routes, Rule, Settings, TUNNEL, TapName,
-    Transport, entries, system,
+    Action, Block, CardName, DEVICE, Egress, Error, HostKind, HostRoute, NetRoute, Network,
+    NetworkId, Outside, Place, Ports, Position, Protocol, ReplyRoute, Routes, Rule, Settings,
+    TUNNEL, TapName, Transport, entries, system,
 };
 
 const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
@@ -74,6 +74,7 @@ fn isolated<T: Send>(name: &str, test: impl FnOnce(Settings) -> T + Send) -> T {
         std::process::id()
     )));
     let settings = Settings {
+        addresses: "10.0.0.0/16".parse().expect("a block"),
         gateway: GATEWAY,
         this: THIS,
         mtu: 1450,
@@ -161,6 +162,31 @@ fn programs(hooks: &[(u32, TcAttachType)]) -> Vec<u32> {
 }
 
 #[test]
+fn the_network_opens_only_with_a_gateway_among_the_hosts_of_the_range() {
+    for (addresses, gateway) in [
+        ("10.64.0.0/10", Ipv4Addr::new(10, 128, 0, 1)),
+        ("10.64.0.0/10", Ipv4Addr::new(10, 64, 0, 0)),
+        ("10.64.0.0/31", Ipv4Addr::new(10, 64, 0, 1)),
+    ] {
+        let opened = Network::open(Settings {
+            addresses: addresses.parse().expect("a block"),
+            gateway,
+            this: THIS,
+            mtu: 1450,
+            name_servers: Vec::new(),
+            underlay: THIS,
+            pins: PathBuf::from("/nowhere"),
+            outside: None,
+            edge: None,
+        });
+        assert!(
+            matches!(opened, Err(Error::Gateway { .. })),
+            "{addresses} {gateway}"
+        );
+    }
+}
+
+#[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn open_makes_the_devices_pins_the_maps_and_links_and_writes_the_configuration() {
     isolated("open", |settings| {
@@ -206,6 +232,7 @@ fn open_makes_the_devices_pins_the_maps_and_links_and_writes_the_configuration()
             config,
             maps::Config {
                 gateway: GATEWAY.octets(),
+                mask: [255, 255, 0, 0],
                 this: THIS.octets(),
                 tunnel,
                 mtu: 1450,
