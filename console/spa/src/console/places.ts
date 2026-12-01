@@ -6,7 +6,6 @@ export type MachineForm =
   | "capture"
   | "move"
   | "resize"
-  | "idle"
   | "describe"
   | "plug"
   | { egress: string }
@@ -46,7 +45,7 @@ export type At = Place["at"];
 
 const places: readonly At[] = ["machines", "disks", "networks", "points", "ports", "gateways", "hosts", "zones", "certificates", "ranges", "issuers", "secrets", "nodes", "services", "events", "keys", "approve"];
 const tabs: readonly MachineTab[] = ["overview", "devices", "inside", "points", "reach", "console", "shell", "logs", "files", "events"];
-const forms = ["stop", "capture", "move", "resize", "idle", "describe", "plug", "environment", "services", "mkdir", "write"] as const;
+const forms = ["stop", "capture", "move", "resize", "describe", "plug", "environment", "services", "mkdir", "write"] as const;
 
 function narrowedFrom(query: URLSearchParams): Narrowed | undefined {
   const narrowed: Narrowed = {};
