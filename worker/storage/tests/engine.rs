@@ -2751,3 +2751,60 @@ fn a_disk_short_of_room_has_its_cache_dropped_and_what_reads_fetch_is_not_kept_u
         thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn a_live_layer_whose_local_copies_are_dropped_while_reads_go_on_reads_back_whole_after_a_restart()
+{
+    let place = Place::small();
+    let size = 64 * MIB;
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        for round in 0..6 {
+            scribble(&mut model, &disk, 90 + round, 300);
+            disk.flush().expect("a flush");
+            settle(&engine);
+            let stop = AtomicBool::new(false);
+            thread::scope(|scope| {
+                let readers: Vec<_> = (0..3)
+                    .map(|reader| {
+                        let (stop, model, disk) = (&stop, &model, &disk);
+                        scope.spawn(move || {
+                            let mut seed = reader + 7;
+                            let mut rounds = 0;
+                            while !stop.load(Ordering::Acquire) || rounds < 20 {
+                                seed = next(seed);
+                                let at = (seed >> 11) % (size / MIB) * MIB;
+                                let mut read = vec![0; MIB as usize];
+                                disk.read(at, &mut read).expect("a read");
+                                assert!(
+                                    read[..] == model.bytes[at as usize..(at + MIB) as usize],
+                                    "a read while local copies are dropped differs at {at}"
+                                );
+                                rounds += 1;
+                            }
+                        })
+                    })
+                    .collect();
+                for _ in 0..4 {
+                    engine.make_room(8 * MIB);
+                    thread::sleep(Duration::from_millis(2));
+                }
+                stop.store(true, Ordering::Release);
+                for reader in readers {
+                    reader.join().expect("every read in flight reads right");
+                }
+            });
+        }
+        model.check(&disk);
+        engine.stop();
+    }
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm after a restart");
+    model.check(&disk);
+}
