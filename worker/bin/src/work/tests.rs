@@ -21,6 +21,7 @@ use crate::memory::Made;
 use crate::state::{Boot, Net, Shape, Source, Step, Stretch, Wanted};
 
 mod alter;
+mod disks;
 mod machines;
 mod services;
 
@@ -1171,6 +1172,7 @@ struct CountingMaker {
     resolved: std::sync::atomic::AtomicUsize,
     made: Mutex<Vec<(Source, LayerName)>>,
     unreadable: Option<String>,
+    patient: bool,
 }
 
 impl CountingMaker {
@@ -1200,7 +1202,17 @@ impl Maker for CountingMaker {
             .lock()
             .unwrap()
             .push((source.clone(), layer.clone()));
-        hooks.grant(layer)?;
+        loop {
+            match hooks.grant(layer) {
+                Err(crate::state::Refused::PoolFull) if self.patient => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                granted => {
+                    granted?;
+                    break;
+                }
+            }
+        }
         hooks.whole(layer);
         Ok(MadeDisk {
             size: 1 << 30,
@@ -1223,6 +1235,7 @@ impl Maker for CountingMaker {
 struct Recorded {
     local: Local,
     registered: Mutex<Vec<Change>>,
+    full: std::sync::atomic::AtomicBool,
 }
 
 impl Cluster for Recorded {
@@ -1256,6 +1269,9 @@ impl Cluster for Recorded {
         &self,
         layer: &crate::state::AnyLayer,
     ) -> Result<crate::state::Placed, crate::state::Refused> {
+        if self.full.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::state::Refused::PoolFull);
+        }
         self.local.grant(layer).await
     }
 
@@ -1278,6 +1294,7 @@ fn recorded(directory: &Path) -> Arc<Recorded> {
         })
         .unwrap(),
         registered: Mutex::new(Vec::new()),
+        full: std::sync::atomic::AtomicBool::new(false),
     })
 }
 

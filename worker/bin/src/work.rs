@@ -964,11 +964,19 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             let hooks = Arc::new(ClusterHooks {
                 cluster: cluster.clone(),
                 runtime: tokio::runtime::Handle::current(),
+                disk: disk.clone(),
+                meanwhile: crate::maker::meanwhile(&source),
+                short: std::sync::atomic::AtomicBool::new(false),
             });
-            let made = tokio::task::spawn_blocking(move || maker.make(&source, &layer, hooks))
+            if hooks.meanwhile.is_some() {
+                hooks.waiting(hooks.meanwhile.clone());
+            }
+            let making = Arc::clone(&hooks);
+            let made = tokio::task::spawn_blocking(move || maker.make(&source, &layer, making))
                 .await
                 .map_err(anyhow::Error::from)
                 .and_then(|made| made);
+            hooks.done();
             cluster.register(match made {
                 Ok(made) => Change::DiskReady {
                     disk: disk.clone(),

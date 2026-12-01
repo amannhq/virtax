@@ -101,6 +101,10 @@ pub fn reporting(change: &Change) -> Reporting {
             failed: disk.0.clone(),
             why: why.clone(),
         }),
+        Change::DiskWaiting { disk, why } => R::DiskWaiting(cluster::reported::DiskWaiting {
+            disk: disk.0.clone(),
+            why: why.clone(),
+        }),
         Change::Resolved { disk, digest } => R::Resolved(cluster::reported::Resolved {
             disk: disk.0.clone(),
             digest: digest.0.clone(),
