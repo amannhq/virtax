@@ -4,7 +4,7 @@ import { connect as tcp, type AddressInfo, type Server as TcpServer } from "node
 import { createServer } from "node:tls";
 import { connect, failed, VirtaxError, type Client } from "@virtax/sdk";
 import { outsideWith } from "../src/internal/wire.js";
-import { fake, type Fake } from "./fake.js";
+import { fake, type Fake } from "../src/testing/fake.js";
 
 const fixture = (name: string) => readFileSync(new URL(`./tls/${name}`, import.meta.url));
 

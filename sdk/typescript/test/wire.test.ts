@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { connect, failed, VirtaxError, type Client } from "@virtax/sdk";
-import { fake, Failed, type Fake } from "./fake.js";
+import { fake, Failed, type Fake } from "../src/testing/fake.js";
 
 const open: Fake[] = [];
 const clients: Client[] = [];
