@@ -447,7 +447,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 self.give_up_machine(id, Leaving::Stays).await?;
                 self.report(id, Phase::Stopped);
             }
-            (Some(_), Phase::Stopped) => {
+            (Some(phase), Phase::Stopped) => {
+                if phase == Phase::Running && wanted.begin.is_some() {
+                    self.shut_down(id).await;
+                }
                 self.order(id, Steer::Stop).await?;
                 self.give_up_machine(id, Leaving::Stays).await?;
                 self.report(id, Phase::Stopped);
@@ -499,6 +502,21 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         for volume in idle {
             tracing::info!(%volume, "no machine here uses this warm volume; it is dropped");
             self.parts.link.order(Order::Drop(volume));
+        }
+    }
+
+    async fn shut_down(&self, id: &MachineId) {
+        let Some(running) = self.running.get(id) else {
+            return;
+        };
+        let started = Instant::now();
+        match crate::inside::stop(&running.socket, crate::inside::GRACE).await {
+            Ok(()) => {
+                tracing::info!(%id, took_ms = started.elapsed().as_millis(), "init shut the machine down")
+            }
+            Err(error) => {
+                tracing::warn!(%id, "the machine is ended without init having shut it down: {error:#}")
+            }
         }
     }
 
