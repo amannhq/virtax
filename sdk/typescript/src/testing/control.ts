@@ -1,3 +1,4 @@
+import * as grpc from "@grpc/grpc-js";
 import { fake, Failed, type Fake, type Handlers } from "./fake.js";
 
 type W = Record<string, any>;
@@ -220,7 +221,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     certificate["hostnames"].some((covered: string) => covered === name || (covered.startsWith("*.") && name.endsWith(covered.slice(1)) && !name.slice(0, -covered.length + 1).includes(".")));
 
   const ranges = [
-    { name: "public", use: "RANGE_USE_PORTS", blocks: ["198.51.100.0/29"], held: [0, 1, 2, 3, 4, 5, 6, 7].map((n) => ({ address: `198.51.100.${n}`, by: "ingress-1" })) },
+    { name: "public", use: "RANGE_USE_PORTS", blocks: ["198.51.100.0/29"], only: [{ from: 20000, to: 29999 }, { from: 61000, to: 65535 }], held: [0, 1, 2, 3, 4, 5, 6, 7].map((n) => ({ address: `198.51.100.${n}`, by: "ingress-1" })) },
     { name: "web", use: "RANGE_USE_HOSTS", blocks: ["203.0.113.10/32"], held: [{ address: "203.0.113.10", by: "ingress-1" }] },
   ];
 
@@ -263,6 +264,12 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
   const listOf = (map: Map<string, W>, request: W, extra: (thing: W) => boolean = () => true) => [...map.values()].filter((thing) => matches(thing, request) && extra(thing));
 
   const shell = (call: any, command: string[], terminal: boolean) => {
+    if (!terminal) {
+      call.write({ output: encoder.encode(command.join(" ") === "uname -a" ? "Linux fake 6.18.0 x86_64 GNU/Linux\n" : `${command.join(" ")}\n`) });
+      call.write({ exited: { code: 0 } });
+      call.end();
+      return;
+    }
     let typed = "";
     call.on("data", (request: W) => {
       if (request["start"]) return;
@@ -418,6 +425,8 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Network.Update": ({ request }) => redescribe(get("network", state.networks, request["network"]), request),
     "Network.Remove": ({ request }) => {
       get("network", state.networks, request["network"]);
+      const using = [...state.machines.values()].filter((m: W) => (m["shape"]?.["devices"] ?? []).some((d: W) => d["net"]?.["network"] === request["network"]));
+      if (using.length > 0) throw new Failed("conflict", "machines still have nets on the network", { network: request["network"] }, "virtax.machine.NetworkInUse");
       state.networks.delete(request["network"]);
       return { removed: request["network"] };
     },
@@ -614,6 +623,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Machine.Console": (call) =>
       new Promise<void>((resolve) => {
+        call.sendMetadata(new grpc.Metadata());
         call.on("data", (request: W) => {
           if (request["machine"]) {
             machine(request["machine"]);
@@ -677,6 +687,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
 
     "Inside.Exec": (call) =>
       new Promise<void>((resolve, reject) => {
+        call.sendMetadata(new grpc.Metadata());
         call.once("data", (request: W) => {
           try {
             const m = machine(request["start"]["machine"]);
@@ -694,6 +705,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       }),
     "Inside.Tunnel": (call) =>
       new Promise<void>((resolve, reject) => {
+        call.sendMetadata(new grpc.Metadata());
         call.on("data", (request: W) => {
           if (request["start"]) {
             try {
@@ -714,6 +726,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Inside.Call": (call) =>
       new Promise<void>((resolve) => {
+        call.sendMetadata(new grpc.Metadata());
         const said: Uint8Array[] = [];
         call.on("data", (request: W) => {
           if (request["start"]) machine(request["start"]["machine"]);
