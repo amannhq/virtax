@@ -59,6 +59,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         Some(card) => Some(public::serve(
             public::settings(&this, addresses.as_str(), card.parse()?)?,
             own.name.clone(),
+            ingress.dns.as_ref().map(|dns| dns.address),
             learned.clone(),
             stop.clone(),
         )?),

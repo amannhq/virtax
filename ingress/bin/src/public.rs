@@ -8,10 +8,35 @@ use virtax_network::{
     PublicRoute, Routes, Settings, Target, Transport,
 };
 
-use crate::state::{Learned, Protocol, View, Worker};
+use crate::state::{Learned, Protocol, RangeUse, View, Worker};
 
 const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 64, 0, 1);
 const MTU: u16 = 1450;
+const HTTP: u16 = 80;
+const HTTPS: u16 = 443;
+const DNS: u16 = 53;
+
+/// What this node serves itself on its own addresses: a public port may never
+/// take it, whatever was given out.
+fn own(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Vec<(IpAddr, u16, Protocol)> {
+    let hosts = view
+        .held_by(node)
+        .filter(|(_, range_use)| matches!(range_use, RangeUse::Hosts))
+        .flat_map(|(address, _)| {
+            [
+                (address, HTTP, Protocol::Tcp),
+                (address, HTTPS, Protocol::Tcp),
+            ]
+        });
+    let listener = dns
+        .into_iter()
+        .flat_map(|address| [(address, DNS, Protocol::Tcp), (address, DNS, Protocol::Udp)]);
+    let gateways = view
+        .gateways
+        .iter()
+        .map(|gateway| (gateway.address, gateway.port, Protocol::Tcp));
+    hosts.chain(listener).chain(gateways).collect()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Unopened {
@@ -47,7 +72,7 @@ pub fn settings(this: &str, addresses: &str, card: CardName) -> Result<Settings,
     })
 }
 
-pub fn routes(view: &View, node: &NodeName) -> Routes {
+pub fn routes(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Routes {
     let position = Position(view.at);
     let nets = view
         .machines
@@ -84,11 +109,23 @@ pub fn routes(view: &View, node: &NodeName) -> Routes {
             })
         })
         .collect();
-    let held: Vec<IpAddr> = view.held_by(node).map(|(address, _)| address).collect();
+    let held: Vec<IpAddr> = view
+        .held_by(node)
+        .filter(|(_, range_use)| matches!(range_use, RangeUse::Ports))
+        .map(|(address, _)| address)
+        .collect();
+    let own = own(view, node, dns);
     let public = view
         .ports
         .iter()
         .filter(|port| held.contains(&port.address))
+        .filter(|port| {
+            let taken = own.contains(&(port.address, port.port, port.protocol));
+            if taken {
+                tracing::warn!(address = %port.address, port = port.port, protocol = ?port.protocol, "a public port would take what this node serves there; it is not carried");
+            }
+            !taken
+        })
         .filter_map(|port| {
             let to = port.to.as_ref()?;
             let machine = view.machine(&to.machine)?;
@@ -126,6 +163,7 @@ pub fn routes(view: &View, node: &NodeName) -> Routes {
 pub fn serve(
     settings: Settings,
     node: NodeName,
+    dns: Option<IpAddr>,
     mut learned: Learned,
     stop: CancellationToken,
 ) -> Result<std::thread::JoinHandle<()>, Unopened> {
@@ -134,7 +172,7 @@ pub fn serve(
     Ok(std::thread::spawn(move || {
         loop {
             let view = learned.borrow_and_update().clone();
-            let routes = routes(&view, &node);
+            let routes = routes(&view, &node, dns);
             match network.apply(&routes) {
                 Ok(()) => tracing::info!(
                     public = routes.public.len(),
@@ -206,7 +244,7 @@ mod tests {
     #[test]
     fn carries_the_public_ports_of_the_addresses_this_node_holds() {
         let view: View = toml::from_str(VIEW).unwrap();
-        let routes = routes(&view, &NodeName::from("ingress-0".to_owned()));
+        let routes = routes(&view, &NodeName::from("ingress-0".to_owned()), None);
         assert_eq!(
             routes.public,
             vec![PublicRoute {
@@ -233,5 +271,96 @@ mod tests {
             }]
         );
         assert_eq!(routes.hosts.len(), 2);
+    }
+
+    const SHARED: &str = r#"
+        at = 3
+
+        [[ranges]]
+        name = "hosts"
+        use = "hosts"
+        blocks = ["203.0.113.7/32", "10.20.63.101/32"]
+        held = [{ address = "203.0.113.7", by = "ingress-0" }, { address = "10.20.63.101", by = "ingress-0" }]
+
+        [[ranges]]
+        name = "public"
+        use = "ports"
+        blocks = ["203.0.113.7/32"]
+        held = [{ address = "203.0.113.7", by = "ingress-0" }]
+
+        [[workers]]
+        name = "worker-1"
+        at = "10.20.63.21"
+
+        [[machines]]
+        id = "mch_1"
+        on = "worker-1"
+        phase = "running"
+        nets = [{ name = "eth0", network = "net_1", address = "10.0.0.2" }]
+
+        [[gateways]]
+        id = "gtw_1"
+        address = "203.0.113.7"
+        port = 20022
+        to = "mch_1"
+        host-key = "key"
+
+        [[ports]]
+        address = "203.0.113.7"
+        port = 80
+        protocol = "tcp"
+        to = { machine = "mch_1", net = "eth0", port = 80 }
+
+        [[ports]]
+        address = "203.0.113.7"
+        port = 443
+        protocol = "tcp"
+        to = { machine = "mch_1", net = "eth0", port = 443 }
+
+        [[ports]]
+        address = "203.0.113.7"
+        port = 53
+        protocol = "udp"
+        to = { machine = "mch_1", net = "eth0", port = 53 }
+
+        [[ports]]
+        address = "203.0.113.7"
+        port = 53
+        protocol = "tcp"
+        to = { machine = "mch_1", net = "eth0", port = 53 }
+
+        [[ports]]
+        address = "203.0.113.7"
+        port = 20022
+        protocol = "tcp"
+        to = { machine = "mch_1", net = "eth0", port = 22 }
+
+        [[ports]]
+        address = "203.0.113.7"
+        port = 20001
+        protocol = "tcp"
+        to = { machine = "mch_1", net = "eth0", port = 8080 }
+
+        [[ports]]
+        address = "10.20.63.101"
+        port = 20002
+        protocol = "tcp"
+        to = { machine = "mch_1", net = "eth0", port = 8080 }
+    "#;
+
+    #[test]
+    fn a_shared_address_carries_no_public_port_that_would_take_what_the_node_serves_there() {
+        let view: View = toml::from_str(SHARED).unwrap();
+        let routes = routes(
+            &view,
+            &NodeName::from("ingress-0".to_owned()),
+            Some("203.0.113.7".parse().unwrap()),
+        );
+        let carried: Vec<(u16, Transport)> = routes
+            .public
+            .iter()
+            .map(|route| (route.port, route.protocol))
+            .collect();
+        assert_eq!(carried, [(20001, Transport::Tcp)]);
     }
 }
