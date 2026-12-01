@@ -27,16 +27,20 @@ export interface FsEntry {
 
 type Inside = OciMachine | MachineId;
 
+export interface As {
+  readonly user?: string;
+}
+
 export interface MachineFs {
-  read(machine: Inside, path: FsPath, options?: { offset?: number; length?: number }): Promise<Uint8Array>;
-  readStream(machine: Inside, path: FsPath, options?: { offset?: number; length?: number }): AsyncIterable<Uint8Array>;
-  readText(machine: Inside, path: FsPath): Promise<string>;
-  write(machine: Inside, path: FsPath, data: FsWriteData, options?: { mode?: number }): Promise<FsEntry>;
-  stat(machine: Inside, path: FsPath): Promise<FsEntry>;
-  exists(machine: Inside, path: FsPath): Promise<boolean>;
-  list(machine: Inside, path: FsPath): Promise<FsEntry[]>;
-  mkdir(machine: Inside, path: FsPath, options?: { mode?: number }): Promise<void>;
-  remove(machine: Inside, path: FsPath, options?: { recursive?: boolean }): Promise<void>;
-  rename(machine: Inside, from: FsPath, to: FsPath, options?: { overwrite?: boolean }): Promise<FsEntry>;
-  realpath(machine: Inside, path: FsPath): Promise<string>;
+  read(machine: Inside, path: FsPath, options?: { offset?: number; length?: number } & As): Promise<Uint8Array>;
+  readStream(machine: Inside, path: FsPath, options?: { offset?: number; length?: number } & As): AsyncIterable<Uint8Array>;
+  readText(machine: Inside, path: FsPath, options?: As): Promise<string>;
+  write(machine: Inside, path: FsPath, data: FsWriteData, options?: { mode?: number } & As): Promise<FsEntry>;
+  stat(machine: Inside, path: FsPath, options?: As): Promise<FsEntry>;
+  exists(machine: Inside, path: FsPath, options?: As): Promise<boolean>;
+  list(machine: Inside, path: FsPath, options?: As): Promise<FsEntry[]>;
+  mkdir(machine: Inside, path: FsPath, options?: { mode?: number } & As): Promise<void>;
+  remove(machine: Inside, path: FsPath, options?: { recursive?: boolean } & As): Promise<void>;
+  rename(machine: Inside, from: FsPath, to: FsPath, options?: { overwrite?: boolean } & As): Promise<FsEntry>;
+  realpath(machine: Inside, path: FsPath, options?: As): Promise<string>;
 }

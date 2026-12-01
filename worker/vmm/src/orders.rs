@@ -233,6 +233,13 @@ impl Shared {
 
     fn boot(self: &Arc<Self>, held: &mut Held, state: Option<&Saved>) -> anyhow::Result<()> {
         let run = self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let named: Vec<&str> = held
+            .fittings
+            .taps
+            .values()
+            .map(|tap| tap.tap.as_str())
+            .collect();
+        crate::vm::virtio::tap::keep_only(&named);
         let (endings, mut ended) = mpsc::unbounded_channel();
         let assets = held
             .shown(&self.assets)
@@ -341,6 +348,37 @@ impl vmm_server::Vmm for Orders {
         _request: Request<proto::HoldingRequest>,
     ) -> Result<Response<proto::HoldingAnswer>, Status> {
         Ok(Response::new(answer(&lock(&self.shared.holding))))
+    }
+
+    async fn hold(
+        &self,
+        request: Request<proto::HoldRequest>,
+    ) -> Result<Response<proto::Spare>, Status> {
+        let taps = request.into_inner().taps;
+        self.blocking(move |shared| {
+            let holding = lock(&shared.holding);
+            if matches!(*holding, Holding::Busy(_)) {
+                return Err(failure(
+                    Code::FailedPrecondition,
+                    "this vmm already has a machine",
+                    "virtax.vmm.Occupied",
+                    &proto::Occupied {},
+                ));
+            }
+            for tap in &taps {
+                if let Err(error) = crate::vm::virtio::tap::hold(tap) {
+                    return Err(failure(
+                        Code::InvalidArgument,
+                        format!("the tap {tap} cannot be opened: {error}"),
+                        "virtax.machine.NoTap",
+                        &virtax_machine::proto::NoTap { net: tap.clone() },
+                    ));
+                }
+                tracing::info!(%tap, "a tap is held for the machine on its way");
+            }
+            Ok(Response::new(proto::Spare {}))
+        })
+        .await
     }
 
     async fn take(

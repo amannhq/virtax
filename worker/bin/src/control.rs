@@ -163,6 +163,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                 state.machines.insert(
                     machine.clone(),
                     Machine {
+                        most: None,
                         shape,
                         boot,
                         disks,
@@ -280,6 +281,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                 state.machines.insert(
                     machine.clone(),
                     Machine {
+                        most: None,
                         shape: found.shape,
                         boot: found.boot,
                         disks,

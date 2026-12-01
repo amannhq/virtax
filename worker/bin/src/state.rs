@@ -166,9 +166,17 @@ impl Point {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Most {
+    pub cpus: u32,
+    pub memory: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Machine {
     pub shape: Shape,
+    #[serde(default)]
+    pub most: Option<Most>,
     pub boot: Boot,
     pub disks: Vec<Disk>,
     pub on: Option<NodeName>,
@@ -181,6 +189,15 @@ pub struct Machine {
     pub begin: Option<Vec<u8>>,
     #[serde(default)]
     pub moving: Option<NodeName>,
+}
+
+impl Machine {
+    pub fn most(&self) -> Most {
+        self.most.unwrap_or(Most {
+            cpus: self.shape.cpus,
+            memory: self.shape.memory,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,6 +334,7 @@ pub enum Change {
     },
     Taken {
         point: PointId,
+        machine: MachineId,
         taken: Taken,
     },
     Kept(PointId),
@@ -641,7 +659,7 @@ impl State {
     fn applied(&mut self, change: &Change) -> Result<(), Refused> {
         match change {
             Change::Transition { machine, to, on } => self.transition(machine, *to, on),
-            Change::Taken { point, taken } => self.taken(point, taken),
+            Change::Taken { point, taken, .. } => self.taken(point, taken),
             Change::Kept(point) | Change::Whole(AnyLayer::State(point)) => {
                 self.points
                     .get_mut(point)
@@ -1023,6 +1041,7 @@ mod tests {
 
     fn machine(disks: Vec<Disk>) -> Machine {
         Machine {
+            most: None,
             shape: Shape {
                 cpus: 1,
                 memory: MIB,
@@ -1129,6 +1148,7 @@ mod tests {
         state
             .apply(&Change::Taken {
                 point: "p".into(),
+                machine: "m".into(),
                 taken: taken.clone(),
             })
             .unwrap();
@@ -1187,6 +1207,7 @@ mod tests {
         state
             .apply(&Change::Taken {
                 point: "m.sleep".into(),
+                machine: "m".into(),
                 taken: Taken {
                     on: node(),
                     state: Saved(Vec::new()),

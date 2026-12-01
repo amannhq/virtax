@@ -1,3 +1,4 @@
+mod channel;
 mod queue;
 mod request;
 #[cfg(test)]
@@ -26,6 +27,8 @@ use queue::{Call, Running, Serving};
 pub use request::ID_BYTES;
 use request::{LARGEST, SECTOR};
 use workers::Workers;
+
+pub use channel::Channel;
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -99,6 +102,7 @@ fn protocol_features() -> VhostUserProtocolFeatures {
     VhostUserProtocolFeatures::MQ
         | VhostUserProtocolFeatures::CONFIG
         | VhostUserProtocolFeatures::REPLY_ACK
+        | VhostUserProtocolFeatures::BACKEND_REQ
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -555,10 +559,15 @@ pub fn serve<B: Block>(
     disk: Arc<B>,
     id: [u8; ID_BYTES],
     queues: u16,
+    channel: &Channel,
 ) -> std::io::Result<()> {
+    let peeking = stream.try_clone()?;
     let device = Arc::new(Mutex::new(Device::new(disk, id, queues)?));
     let mut handler = BackendReqHandler::from_stream(stream, device.clone());
     let outcome = loop {
+        if let Err(error) = channel.peek(&peeking) {
+            tracing::debug!(%error, "cannot look at the frontend's next request");
+        }
         match handler.handle_request() {
             Ok(()) => {}
             Err(error) if ended(&error) => break error,
