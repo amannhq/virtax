@@ -279,6 +279,7 @@ message ReadyDisk {
 message TakenHere {
   string point = 1;
   Taken of = 2;
+  string machine = 3;
 }
 
 message Regions {
