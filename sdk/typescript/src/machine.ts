@@ -87,6 +87,7 @@ interface MachineCommon extends Described {
   readonly on: NodeName;
   readonly phase: Phase;
   readonly wanted: Phase;
+  readonly waiting?: string;
 }
 
 export interface OciMachine extends MachineCommon {
