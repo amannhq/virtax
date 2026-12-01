@@ -1,3 +1,4 @@
+mod away;
 mod cluster;
 mod config;
 mod console;
@@ -605,6 +606,13 @@ async fn serve<C: cluster::Cluster>(
             .collect();
         dns::serve(gateway, upstream, cluster.clone(), stop.clone())
     });
+    let putting_away = match &own.put_away {
+        Some(put_away) => {
+            away::settle(put_away, measure::host_memory())?;
+            true
+        }
+        None => false,
+    };
     let worker = work::Worker::new(work::Parts {
         cluster: cluster.clone(),
         link,
@@ -645,7 +653,7 @@ async fn serve<C: cluster::Cluster>(
         },
         worker.work(stop.clone()),
         async {
-            measure::measure(cluster.clone(), stop.clone()).await;
+            measure::measure(cluster.clone(), stop.clone(), putting_away).await;
             anyhow::Ok(())
         },
         async {

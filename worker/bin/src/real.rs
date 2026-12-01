@@ -121,8 +121,8 @@ fn usage_request(
             memory_in_use: usage.memory_in_use,
             memory_reclaimable: usage.memory_reclaimable,
             overcommit: Some(overcommit.proto()),
-            memory_put_away: None,
-            put_away_room: None,
+            memory_put_away: usage.memory_put_away,
+            put_away_room: usage.put_away_room,
         }),
         build: virtax_cluster::BUILD.to_owned(),
     }
@@ -1656,6 +1656,8 @@ mod tests {
                     memory_total: 32 << 30,
                     memory_in_use: None,
                     memory_reclaimable: None,
+                    memory_put_away: None,
+                    put_away_room: None,
                 },
                 overcommit,
             )
@@ -1740,6 +1742,8 @@ mod tests {
             memory_total: 32 << 30,
             memory_in_use: Some(24 << 30),
             memory_reclaimable: Some(600 << 30),
+            memory_put_away: Some(3 << 30),
+            put_away_room: Some(61 << 30),
         })
         .await;
         let sent = usages.lock().unwrap().get("worker-0").copied();
@@ -1753,6 +1757,8 @@ mod tests {
                 memory_total: 32 << 30,
                 memory_in_use: Some(24 << 30),
                 memory_reclaimable: Some(600 << 30),
+                memory_put_away: Some(3 << 30),
+                put_away_room: Some(61 << 30),
             })
         );
         stop.cancel();

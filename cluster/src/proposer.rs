@@ -92,6 +92,8 @@ pub struct Usage {
     pub memory_total: u64,
     pub memory_in_use: Option<u64>,
     pub memory_reclaimable: Option<u64>,
+    pub memory_put_away: Option<u64>,
+    pub put_away_room: Option<u64>,
 }
 
 type Up = NodesClient<InterceptedService<Channel, Carry>>;
@@ -441,6 +443,8 @@ impl nodes_server::Nodes for Nodes {
                     memory_total: usage.memory_total,
                     memory_in_use: usage.memory_in_use,
                     memory_reclaimable: usage.memory_reclaimable,
+                    memory_put_away: usage.memory_put_away,
+                    put_away_room: usage.put_away_room,
                 },
             );
         }
