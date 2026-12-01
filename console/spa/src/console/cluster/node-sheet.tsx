@@ -1,0 +1,145 @@
+import type { Member, NodeName } from "@/api/types/cluster";
+import type { Event } from "@/api/types/control";
+import type { OutsideAddress, RangeName } from "@/api/types/ingress";
+import { Button } from "@/ui/button";
+import { CopyText } from "@/ui/copy";
+import { Details } from "@/ui/details";
+import { Feed } from "@/ui/feed";
+import type { Loading } from "@/ui/loading";
+import { ActionMenu } from "@/ui/menu";
+import { Problem } from "@/ui/problem";
+import { Section } from "@/ui/section";
+import { Sheet } from "@/ui/sheet";
+import { StatusMark } from "@/ui/status";
+import { DataTable, type Order } from "@/ui/table";
+import { Tabs } from "@/ui/tabs";
+import { useState } from "react";
+import { api } from "../console";
+import { Behind, useKept } from "../current";
+import { HealthMark, MembershipMark, PlacementMark } from "../marks";
+import { close, go } from "../places";
+import { EventWords, stress } from "./event";
+import { useEvents } from "./events";
+import { nodeActions } from "./node-actions";
+import { aboutNodes } from "./nodes";
+
+type Held = { address: OutsideAddress; range: RangeName };
+
+function HeldAddresses({ name }: { name: NodeName }) {
+  const ranges = useKept(() => api.range.list({}), [], [name]);
+  const [heldOrder, setHeldOrder] = useState<Order>({ by: "Address", going: "up" });
+  const held: Loading<Held[]> =
+    ranges.state === "ready"
+      ? { ...ranges, value: ranges.value.ranges.flatMap((range) => range.held.filter((one) => one.by === name).map((one) => ({ address: one.address, range: range.name }))) }
+      : ranges;
+  return (
+    <Section title="Outside addresses it holds" says="Its own configuration names them; the outside sends them to this node.">
+      <Behind since={ranges.behind} />
+      <DataTable<Held>
+        rows={held}
+        noun={["address", "addresses"]}
+        id={(one) => one.address}
+        columns={[
+          { heading: "Address", shows: (one) => <CopyText value={one.address} />, sorts: (one) => one.address, waits: "id", mono: true },
+          { heading: "Range", shows: (one) => one.range, sorts: (one) => one.range, waits: "word" },
+        ]}
+        order={heldOrder}
+        sort={setHeldOrder}
+        open={(one) => go({ at: "ranges", open: one.range })}
+        empty={{ title: "It holds no addresses", says: "Its configuration names none of the ranges' addresses, so nothing from outside reaches the cluster through it." }}
+        again={ranges.again}
+      />
+    </Section>
+  );
+}
+
+function NodeEvents({ name }: { name: NodeName }) {
+  const [following, setFollowing] = useState(true);
+  const events = useEvents({ node: name });
+  return (
+    <div className="h-full min-h-[320px]">
+      <Feed<Event>
+        entries={events}
+        at={(event) => new Date(event.time)}
+        shows={(event) => <EventWords event={event} />}
+        stress={stress}
+        following={following}
+        follow={setFollowing}
+        noun="events"
+        empty={{ title: "Nothing has happened to this node yet", says: "When it joins, leaves, drains, is excluded or included, or is found dead or alive again, it shows here as it happens." }}
+        again={events.again}
+      />
+    </div>
+  );
+}
+
+export function NodeSheet({ name }: { name: NodeName }) {
+  const nodes = useKept(() => api.cluster.node({ node: name }), aboutNodes, [name]);
+  const member: Member | undefined = nodes.state === "ready" && nodes.value.kind !== "control" ? nodes.value : undefined;
+  const [tab, setTab] = useState<"overview" | "events">("overview");
+
+  if (nodes.state === "failed") {
+    return (
+      <Sheet title={name} close={close}>
+        <Problem of={nodes.failure} />
+      </Sheet>
+    );
+  }
+  if (nodes.state === "ready" && nodes.value.kind === "control") {
+    return (
+      <Sheet title={name} id={<CopyText value={nodes.value.at} />} mark={<StatusMark tone="good" label="control node" />} close={close}>
+        <p className="text-body text-text">
+          A control node votes on every change and is the only kind that writes them; the leader is always one of them. The control nodes come from the cluster's configuration, so there is nothing to do to one here.
+        </p>
+      </Sheet>
+    );
+  }
+
+  return (
+    <Sheet
+      title={name}
+      id={member && <CopyText value={member.at} />}
+      mark={member && <HealthMark health={member.health} />}
+      actions={member && <ActionMenu actions={nodeActions(member)} />}
+      tabs={
+        <Tabs<"overview" | "events">
+          tabs={[
+            { key: "overview", label: "Overview" },
+            { key: "events", label: "Events" },
+          ]}
+          current={tab}
+          choose={setTab}
+        />
+      }
+      close={close}
+    >
+      {tab === "overview" ? (
+        <div className="flex flex-col gap-xxl">
+          <div className="flex flex-col">
+            <Behind since={nodes.behind} />
+            <Details<Member>
+              of={member}
+              fields={{
+                Kind: (one) => (one.kind === "worker" ? "Worker: it runs machines" : "Ingress node: the outside reaches the cluster through it"),
+                Address: (one) => <CopyText value={one.at} />,
+                Health: (one) => <HealthMark health={one.health} />,
+                Membership: (one) => <MembershipMark member={one} />,
+                Placement: (one) => (one.kind === "worker" ? <PlacementMark placement={one.placement} /> : "Not placed on: it runs no machines"),
+              }}
+            />
+          </div>
+          {member?.kind === "worker" && (
+            <Section title="Machines">
+              <div>
+                <Button does={() => go({ at: "machines", on: name })}>Show the machines on this worker</Button>
+              </div>
+            </Section>
+          )}
+          {member?.kind === "ingress" && <HeldAddresses name={name} />}
+        </div>
+      ) : (
+        <NodeEvents name={name} />
+      )}
+    </Sheet>
+  );
+}

@@ -128,7 +128,7 @@ export function Console() {
     { heading: "Cluster", places: [place("nodes"), place("services"), place("events")] },
     { heading: "You", places: [place("keys"), place("approve")] },
   ];
-  const person: Person = me.value.person;
+  const person: Person = me.value.person.email === "" && !me.value.person.name ? { ...me.value.person, email: me.value.person.id } : me.value.person;
 
   return (
     <Frame
