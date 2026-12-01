@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::addresses::{AddressBlock, NotABlock};
-use crate::state::{DnsName, NotAName, RangeConfig, RangeName, RangeUse};
+use crate::state::{DnsName, NotAName, RangeConfig, RangeName, RangeUse, Span};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -84,7 +84,15 @@ impl Configuration {
                         virtax_cluster::configuration::RangeUse::Hosts => RangeUse::Hosts,
                     },
                     blocks: blocks(range.blocks.iter().map(|block| block.as_str()))?,
-                    only: Vec::new(),
+                    only: range
+                        .only
+                        .iter()
+                        .flatten()
+                        .map(|ports| Span {
+                            from: ports.first(),
+                            to: ports.last(),
+                        })
+                        .collect(),
                 })
             })
             .collect::<Result<_, Unusable>>()?;
@@ -193,5 +201,47 @@ mod tests {
             "{RANGES}\n[own]\nname = \"i\"\nat = \"10.0.0.5\"\naddresses = []\nlistens = 1"
         ));
         assert!(refused.is_err());
+    }
+
+    #[test]
+    fn a_ports_range_brings_the_spans_it_gives_out() {
+        let configuration = Configuration::parse(
+            r#"
+            [common]
+            controls = [{ name = "ctl-0", at = "10.0.0.1" }]
+            kek = "kek"
+            node_key = "node key"
+            ranges = [
+                { name = "web", use = "hosts", blocks = ["203.0.113.7/32"] },
+                { name = "public", use = "ports", blocks = ["203.0.113.7/32"], only = [{ from = 20000, to = 29999 }, { from = 61000, to = 65535 }] },
+            ]
+
+            [own]
+            name = "ingress-0"
+            at = "10.0.0.5"
+            addresses = ["203.0.113.7"]
+            dns = { address = "203.0.113.7", name = "ns1.example.com" }
+            "#,
+        )
+        .unwrap()
+        .unwrap();
+        let public = configuration
+            .ranges
+            .iter()
+            .find(|range| range.name.as_str() == "public")
+            .unwrap();
+        assert_eq!(
+            public.only,
+            [
+                Span {
+                    from: 20000,
+                    to: 29999
+                },
+                Span {
+                    from: 61000,
+                    to: 65535
+                }
+            ]
+        );
     }
 }
