@@ -2,7 +2,7 @@
 . "$(dirname "$0")/demo/common"
 . "$(dirname "$0")/joined"
 remote=/var/tmp/virtax-worker
-kept=/var/tmp/virtax-worker-keep
+keeps=/var/tmp/virtax-worker-keep
 action=${1:-}
 host=${2:-worker-1}
 
@@ -17,7 +17,7 @@ esac
 node_up() {
     local node=$1 at=$2
     . "$bin/node.env"
-    keep_dir=$kept/$node
+    keep_dir=$keeps/$node
     module_up
     identity "$node"
     storage_up "$node"
@@ -56,10 +56,10 @@ node_down() {
         . "$bin/node.env"
         if api cluster Leave "{\"node\": \"$node\"}" >/dev/null 2>&1; then
             say "$node left the cluster"
-            rm -rf "$kept/$node"
-            rmdir "$kept" 2>/dev/null
+            rm -rf "$keeps/$node"
+            rmdir "$keeps" 2>/dev/null
         else
-            say "$node is still a member of the cluster (it has machines placed on it): its copy of the cluster's state stays in $kept/$node for the next 'node up'"
+            say "$node is still a member of the cluster (it has machines placed on it): its copy of the cluster's state stays in $keeps/$node for the next 'node up'"
         fi
     fi
     ended "$directory/worker.pid"
@@ -94,7 +94,7 @@ there() {
         echo "over_the_limit= memory_mib=$memory_mib touch_mib=0"
         sed "s|/var/tmp/virtax-stand-in|$remote|g" "$demo/on-host"
         echo "trap - EXIT"
-        echo "kept=$kept"
+        echo "keeps=$keeps"
         declare -f $joined_helpers node_up node_status node_down
         printf '%q ' "$steps" "$@"
         echo
