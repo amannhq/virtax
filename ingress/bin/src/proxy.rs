@@ -19,6 +19,10 @@ use virtax_cluster::NodeName;
 use crate::state::{Learned, RangeUse};
 
 pub use control::Controls;
+
+/// How much one direction of a connection passed through as it is carries
+/// at a time.
+const BUFFER: usize = 256 * 1024;
 pub use preface::Ends;
 
 const RETRY: Duration = Duration::from_secs(1);
