@@ -218,3 +218,15 @@ pub fn collect(state: &mut proto::State) {
         !known.here.is_empty()
     });
 }
+
+pub fn seal(state: &mut proto::State, layer: &proto::StoredLayerName) {
+    for segment in &mut state.segments {
+        if let Some(Use::Held(held)) = &segment.r#use
+            && held.layer.as_ref() == Some(layer)
+        {
+            segment.r#use = Some(Use::Sealed(proto::segment::Sealed {
+                layer: Some(layer.clone()),
+            }));
+        }
+    }
+}
