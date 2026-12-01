@@ -1,5 +1,5 @@
 use clap::{Args, Subcommand, ValueEnum};
-use virtax_cluster::proto::{self as model, Health, Membership, Placement, learner};
+use virtax_cluster::proto::{self as model, Health, Membership, Placement, learner, overcommit};
 use virtax_control_api::cluster::{self as api, event::What};
 use virtax_machine::proto::Phase;
 
@@ -68,6 +68,7 @@ struct Row {
     memory: Option<u64>,
     memory_in_use: Option<u64>,
     memory_given: Option<u64>,
+    overcommit: Option<String>,
 }
 
 fn membership(member: &model::Member) -> Option<&'static str> {
@@ -105,6 +106,7 @@ fn control_row(control: &model::Control) -> Row {
         memory: None,
         memory_in_use: None,
         memory_given: None,
+        overcommit: None,
     }
 }
 
@@ -130,6 +132,15 @@ fn member_row(member: &model::Member) -> Row {
         memory: member.memory_total.filter(|_| kind == Kind::Worker),
         memory_in_use: member.memory_in_use.filter(|_| kind == Kind::Worker),
         memory_given: member.memory_given.filter(|_| kind == Kind::Worker),
+        overcommit: overcommit(member).filter(|_| kind == Kind::Worker),
+    }
+}
+
+fn overcommit(member: &model::Member) -> Option<String> {
+    match member.overcommit.as_ref()?.most.as_ref()? {
+        overcommit::Most::Times(times) => Some(times.to_string()),
+        overcommit::Most::Disabled(true) => Some("disabled".to_owned()),
+        overcommit::Most::Disabled(false) => None,
     }
 }
 
@@ -192,6 +203,7 @@ fn node_item(node: &Row) -> View {
             ("Memory", node.memory.map(shown::bytes).into()),
             ("Memory in use", node.memory_in_use.map(shown::bytes).into()),
             ("Memory given", node.memory_given.map(shown::bytes).into()),
+            ("Overcommit", node.overcommit.clone().into()),
             ("Build", build(node)),
         ],
     })
