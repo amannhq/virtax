@@ -64,6 +64,10 @@ struct Row {
     placement: Option<&'static str>,
     health: Option<&'static str>,
     build: Option<String>,
+    cpus: Option<u32>,
+    memory: Option<u64>,
+    memory_in_use: Option<u64>,
+    memory_given: Option<u64>,
 }
 
 fn membership(member: &model::Member) -> Option<&'static str> {
@@ -97,6 +101,10 @@ fn control_row(control: &model::Control) -> Row {
         placement: None,
         health: None,
         build: control.build.clone(),
+        cpus: None,
+        memory: None,
+        memory_in_use: None,
+        memory_given: None,
     }
 }
 
@@ -118,6 +126,10 @@ fn member_row(member: &model::Member) -> Row {
         placement: placement(member),
         health: health(member),
         build: member.build.clone(),
+        cpus: member.cpus.filter(|_| kind == Kind::Worker),
+        memory: member.memory_total.filter(|_| kind == Kind::Worker),
+        memory_in_use: member.memory_in_use.filter(|_| kind == Kind::Worker),
+        memory_given: member.memory_given.filter(|_| kind == Kind::Worker),
     }
 }
 
@@ -176,6 +188,10 @@ fn node_item(node: &Row) -> View {
             ("Membership", shown(node.membership)),
             ("Placement", shown(node.placement)),
             ("Health", shown(node.health)),
+            ("Processors", node.cpus.map(|cpus| cpus.to_string()).into()),
+            ("Memory", node.memory.map(shown::bytes).into()),
+            ("Memory in use", node.memory_in_use.map(shown::bytes).into()),
+            ("Memory given", node.memory_given.map(shown::bytes).into()),
             ("Build", build(node)),
         ],
     })
