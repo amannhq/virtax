@@ -543,6 +543,15 @@ async fn serve<C: cluster::Cluster>(
     stop: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
     let sockets = work::Sockets::default();
+    {
+        let cluster = cluster.clone();
+        services::said::report_with(move |machine, why| {
+            cluster.register(state::Change::Waiting {
+                machine: machine.clone(),
+                why: why.to_owned(),
+            });
+        });
+    }
     let hosts = Arc::new(services::host::Hosts {
         root: own.keep.join(HOST_SERVICES),
         pids: own.keep.join(HOST_SERVICE_PIDS),
