@@ -16,7 +16,7 @@ export function zoneActions(zone: Zone, open: (form: ZoneForm) => void): (Action
       does: () => api.zone.remove({ zone: zone.id }),
       asks: {
         title: `Remove the zone ${zone.domain}?`,
-        says: "The cluster stops answering DNS for the zone, and every record you put in it is lost. A zone that hosts or certificates still use cannot be removed.",
+        says: "The cluster stops answering for the zone and its records are lost. A zone that hosts or certificates use cannot be removed.",
         confirm: "Remove zone",
         typed: zone.domain,
       },
@@ -68,7 +68,7 @@ export const forEachZone: ForEach<Zone>[] = [
     each: (zone) => api.zone.remove({ zone: zone.id }),
     asks: (count) => ({
       title: `Remove ${counted(count, "zone", "zones")}?`,
-      says: "The cluster stops answering DNS for them, and every record you put in them is lost. Zones that hosts or certificates still use are not removed.",
+      says: "The cluster stops answering for them and their records are lost. Zones that hosts or certificates use are not removed.",
       confirm: `Remove ${counted(count, "zone", "zones")}`,
       typed: `${count}`,
     }),

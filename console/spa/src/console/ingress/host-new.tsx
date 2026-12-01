@@ -77,7 +77,7 @@ export function NewHost({ machine }: { machine?: MachineId }) {
               holds={hostname}
               set={changing(setHostname)}
               example="app.example.com"
-              hint="A name, or a wildcard one level deep: *.preview.example.com covers a.preview.example.com, but not preview.example.com or a.b.preview.example.com. If the name is in one of the cluster's zones, the cluster keeps its records; otherwise, you point it at the cluster yourself."
+              hint="A name, or a wildcard one level deep, such as *.preview.example.com. Outside the cluster's zones, you point it here yourself."
               mono
             />
             <SelectField<Mode>
@@ -96,7 +96,7 @@ export function NewHost({ machine }: { machine?: MachineId }) {
               label="Send the PROXY header"
               on={proxy}
               set={changing(setProxy)}
-              says="Each connection to the machine starts with a PROXY protocol header, version 2, which carries the caller's address. Only turn this on if the program in the machine expects it; otherwise it cannot read the connections."
+              says="Each connection starts with a PROXY protocol header carrying the caller's address. Turn on only if the program expects it."
             />
           </div>
         </Section>

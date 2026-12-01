@@ -22,8 +22,8 @@ export function certificateActions(certificate: Certificate, describe: () => voi
         title: `Remove ${name}?`,
         says:
           certificate.source.kind === "issuer"
-            ? "The certificate and its key are gone for good; a new one can be got from the issuer. A certificate that hosts still show cannot be removed."
-            : "The cluster forgets the certificate; the two secrets it was made from stay in their store. A certificate that hosts still show cannot be removed.",
+            ? "The certificate and its key are gone for good. A certificate that hosts still show cannot be removed."
+            : "The cluster forgets the certificate; its secrets stay in their store. A certificate that hosts still show cannot be removed.",
         confirm: "Remove certificate",
         typed: name,
       },

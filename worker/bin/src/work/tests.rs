@@ -756,6 +756,7 @@ impl FakeStorage {
                 vec![told(wire::told::Told::Failed(wire::TellFailed {
                     order: Some(wire::Ordered {
                         order: Some(O::Keep(keep.clone())),
+                        trace: None,
                     }),
                     why: format!("no such point {}", keep.point),
                 }))]
@@ -772,6 +773,7 @@ impl FakeStorage {
                 vec![told(wire::told::Told::Failed(wire::TellFailed {
                     order: Some(wire::Ordered {
                         order: Some(O::Keep(keep.clone())),
+                        trace: None,
                     }),
                     why: format!("no such point {}", keep.point),
                 }))]
@@ -867,6 +869,7 @@ impl StorageLink for FakeStorage {
             while let Ok(Some(message)) = from_worker.message().await {
                 if let Some(wire::talk_request::FromWorker::Ordered(wire::Ordered {
                     order: Some(order),
+                    ..
                 })) = message.from_worker
                 {
                     if matches!(order, wire::ordered::Order::Save(_)) {
@@ -3884,6 +3887,8 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         running: None,
         using: Vec::new(),
         stopping: CancellationToken::new(),
+        at: 0,
+        triggered: None,
     };
     hand.bring(&local.state(), std::slice::from_ref(&layer))
         .await

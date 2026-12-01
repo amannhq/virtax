@@ -10,6 +10,7 @@ mod link;
 mod maker;
 mod measure;
 mod memory;
+mod metered;
 mod names;
 mod net;
 mod peers;
@@ -19,6 +20,7 @@ mod reported;
 mod room;
 mod services;
 mod state;
+mod triggers;
 mod vmm;
 mod waiting;
 mod work;
@@ -34,6 +36,8 @@ use virtax_cluster::{Configuration, Learner, Node, Worker, ports};
 
 mod proto {
     tonic::include_proto!("virtax.worker");
+
+    pub const METHODS: &[(&str, &[&str])] = include!(concat!(env!("OUT_DIR"), "/methods.rs"));
 }
 
 use proto::workers_server::WorkersServer;
@@ -347,18 +351,26 @@ impl From<Want> for Request {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    virtax_program::logs();
-    if let Err(error) = ending::within(ending::STOPPING_AT_MOST) {
-        tracing::error!("listening for the signals to stop: {error}");
-        return ExitCode::FAILURE;
-    }
-    tracing::debug!(go = %virtax_images::go_version(), "image converter linked in");
     let flags = Flags::parse();
     let ran = match (flags.started, flags.node) {
-        (Some(Started::Storage(storage)), _) => storage_server(storage).await,
-        (Some(Started::Want(want)), _) => ask(want).await,
-        (Some(Started::Type(flags)), _) => typed(flags).await,
-        (None, node) => run(node).await,
+        (Some(Started::Storage(storage)), _) => return storage_server(storage).await,
+        (Some(Started::Want(want)), _) => {
+            virtax_program::logs();
+            if let Err(error) = ending::within(ending::STOPPING_AT_MOST) {
+                tracing::error!("listening for the signals to stop: {error}");
+                return ExitCode::FAILURE;
+            }
+            ask(want).await
+        }
+        (Some(Started::Type(flags)), _) => {
+            virtax_program::logs();
+            if let Err(error) = ending::within(ending::STOPPING_AT_MOST) {
+                tracing::error!("listening for the signals to stop: {error}");
+                return ExitCode::FAILURE;
+            }
+            typed(flags).await
+        }
+        (None, node) => return run(node).await,
     };
     match ran {
         Ok(()) => ExitCode::SUCCESS,
@@ -388,15 +400,37 @@ async fn typed(flags: TypeFlags) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn storage_server(flags: StorageFlags) -> anyhow::Result<()> {
-    let stop = virtax_program::stop_on_signals()?;
-    let config = virtax_storage::Config::load(&flags.config)?;
-    let sockets = virtax_storage::Sockets {
-        blocks: flags.blocks,
-        link: flags.link,
+fn refused(error: impl std::fmt::Display) -> ExitCode {
+    eprintln!("error: {error:#}");
+    ExitCode::FAILURE
+}
+
+async fn storage_server(flags: StorageFlags) -> ExitCode {
+    let config = match virtax_storage::Config::load(&flags.config) {
+        Ok(config) => config,
+        Err(error) => return refused(anyhow::Error::from(error)),
     };
-    virtax_storage::serve(config, virtax_storage::memory::module(), &sockets, stop).await?;
-    Ok(())
+    let telemetry = match virtax_program::telemetry::init(
+        virtax_program::telemetry::Service::Storage,
+        Some(config.node.as_str()),
+        config.telemetry.as_ref(),
+    ) {
+        Ok(telemetry) => telemetry,
+        Err(error) => return refused(anyhow::Error::from(error)),
+    };
+    let ran = async {
+        ending::within(ending::STOPPING_AT_MOST)
+            .map_err(|error| anyhow::anyhow!("listening for the signals to stop: {error}"))?;
+        let stop = virtax_program::stop_on_signals()?;
+        let sockets = virtax_storage::Sockets {
+            blocks: flags.blocks,
+            link: flags.link,
+        };
+        virtax_storage::serve(config, virtax_storage::memory::module(), &sockets, stop).await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    telemetry.ended(ran)
 }
 
 async fn ask(flags: WantFlags) -> anyhow::Result<()> {
@@ -472,12 +506,44 @@ const GUEST_SERVICES: &str = "services/guest";
 const HOST_SERVICES: &str = "services/host";
 const HOST_SERVICE_PIDS: &str = "services/host-pids";
 
-async fn run(flags: NodeFlags) -> anyhow::Result<()> {
-    let stop = virtax_program::stop_on_signals()?;
-    let config = flags.config.clone().context("the node's configuration")?;
-    let Configuration { common, own } = Configuration::load(&config)?;
+async fn run(flags: NodeFlags) -> ExitCode {
+    let loaded = flags
+        .config
+        .clone()
+        .context("the node's configuration")
+        .and_then(|config| Ok(Configuration::load(&config)?));
+    let Configuration { common, own } = match loaded {
+        Ok(loaded) => loaded,
+        Err(error) => return refused(error),
+    };
+    let telemetry = match virtax_program::telemetry::init(
+        virtax_program::telemetry::Service::Worker,
+        Some(own.name.as_str()),
+        common.telemetry.as_ref(),
+    ) {
+        Ok(telemetry) => telemetry,
+        Err(error) => return refused(anyhow::Error::from(error)),
+    };
+    let vmm_telemetry = telemetry.vmm_forwarder();
+    let ran = async {
+        ending::within(ending::STOPPING_AT_MOST)
+            .map_err(|error| anyhow::anyhow!("listening for the signals to stop: {error}"))?;
+        tracing::debug!(go = %virtax_images::go_version(), "image converter linked in");
+        let stop = virtax_program::stop_on_signals()?;
+        run_loaded(flags, common, own, vmm_telemetry, stop).await
+    }
+    .await;
+    telemetry.ended(ran)
+}
+
+async fn run_loaded(
+    flags: NodeFlags,
+    common: virtax_cluster::Common,
+    own: virtax_cluster::Own,
+    vmm_telemetry: Option<virtax_program::telemetry::VmmForwarder>,
+    stop: tokio_util::sync::CancellationToken,
+) -> anyhow::Result<()> {
     let name = NodeName::from(own.name.as_str());
-    let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
     let addresses = common.addresses.clone();
     let kek = common.kek.clone();
     let node = Node::Learner(Learner::Worker(Worker {
@@ -491,7 +557,7 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
                 State::new(virtax_storage::engine::SEGMENT, Vec::new())
             })?);
             let control = control::serve(local.clone(), flags.control.clone(), stop.clone());
-            let serving = serve(local, None, proof, &nodes, &own, flags, stop);
+            let serving = serve(local, None, &nodes, &own, flags, vmm_telemetry, stop);
             tokio::try_join!(control, serving)?;
         }
         None => {
@@ -527,7 +593,16 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
                 false => None,
             };
             let nodes = real.clone();
-            serve(real, network, proof, nodes.cluster(), &own, flags, stop).await?;
+            serve(
+                real,
+                network,
+                nodes.cluster(),
+                &own,
+                flags,
+                vmm_telemetry,
+                stop,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -536,12 +611,14 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
 async fn serve<C: cluster::Cluster>(
     cluster: Arc<C>,
     network: Option<Arc<std::sync::Mutex<virtax_network::Network>>>,
-    proof: virtax_cluster::proof::NodeProof,
     nodes: &virtax_cluster::Cluster,
     own: &virtax_cluster::Own,
     flags: NodeFlags,
+    vmm_telemetry: Option<virtax_program::telemetry::VmmForwarder>,
     stop: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
+    use tower::Layer;
+    let proof = virtax_cluster::proof::NodeProof::new(nodes.common().node_key.as_ref());
     let sockets = work::Sockets::default();
     tokio::spawn(room::tend(cluster.clone(), stop.clone()));
     {
@@ -578,8 +655,13 @@ async fn serve<C: cluster::Cluster>(
         Arc::new(services::Registry),
         &stop,
     );
+    let replica_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
+        virtax_program::telemetry::grpc::GrpcTrust::Excluded,
+        virtax_cluster::proto::METHODS,
+        virtax_program::telemetry::grpc::metrics_only,
+    );
     let replica = tokio::spawn(virtax_program::serve_tcp(
-        virtax_program::server().add_service(nodes.replica()),
+        virtax_program::server().add_service(replica_layer.layer(nodes.replica())),
         SocketAddr::new(own.listen, ports::REPLICA),
         stop.clone(),
     ));
@@ -643,16 +725,29 @@ async fn serve<C: cluster::Cluster>(
             .as_deref()
             .zip(flags.library.as_deref())
             .map(|(assets, name)| services::library::Library::in_assets(assets, name)),
-    );
+    )
+    .with_vmm_telemetry(vmm_telemetry);
     let (peers, asked) = peers::peers();
     let worker = worker.answering(asked);
     tokio::try_join!(
         async { replica.await?.map_err(anyhow::Error::from) },
         async {
+            let peers_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
+                virtax_program::telemetry::grpc::GrpcTrust::Internal,
+                proto::METHODS,
+                virtax_program::telemetry::grpc::always_traced,
+            );
+            let reach_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
+                virtax_program::telemetry::grpc::GrpcTrust::Internal,
+                proto::METHODS,
+                virtax_program::telemetry::grpc::metrics_only,
+            );
             virtax_program::serve_tcp(
                 virtax_program::server()
-                    .add_service(WorkersServer::with_interceptor(peers, proof.check()))
-                    .add_service(reach::reach(sockets, proof.check())),
+                    .add_service(
+                        peers_layer.layer(WorkersServer::with_interceptor(peers, proof.check())),
+                    )
+                    .add_service(reach_layer.layer(reach::reach(sockets, proof.check()))),
                 SocketAddr::new(own.listen, ports::WORKERS),
                 stop.clone(),
             )

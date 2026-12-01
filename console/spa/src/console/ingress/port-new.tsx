@@ -86,7 +86,7 @@ export function NewPort({ machine }: { machine?: MachineId }) {
         cancel={close}
         failure={failure}
       >
-        <Section title="The port" says="A port on an outside address, for one protocol. A TCP port and a UDP port with the same number are separate ports.">
+        <Section title="The port" says="A port on an outside address, for one protocol. TCP and UDP ports with the same number are separate.">
           <div className="flex flex-col gap-l">
             <SelectField<RangeName>
               label="Range"

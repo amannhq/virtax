@@ -156,6 +156,7 @@ async fn machine(
                 ..Default::default()
             })),
         }),
+        trace: None,
     })
     .await
     .expect("the machine is made");

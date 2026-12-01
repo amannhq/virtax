@@ -26,6 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ],
         ["proto", "../../machine/proto", "../../cluster/proto"],
     )?;
+    methods(&files)?;
     tonic_prost_build::configure()
         .generate_default_stubs(true)
         .type_attribute(
@@ -36,4 +37,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .extern_path(".virtax.cluster", "::virtax_cluster::proto")
         .compile_fds(files)?;
     Ok(())
+}
+
+fn methods(files: &protox::prost_reflect::prost_types::FileDescriptorSet) -> std::io::Result<()> {
+    let mut table = String::from("&[\n");
+    for file in &files.file {
+        for service in &file.service {
+            table.push_str(&format!(
+                "    (\"{}.{}\", &[",
+                file.package(),
+                service.name()
+            ));
+            for method in &service.method {
+                table.push_str(&format!("\"{}\", ", method.name()));
+            }
+            table.push_str("]),\n");
+        }
+    }
+    table.push(']');
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    std::fs::write(out.join("methods.rs"), table)
 }

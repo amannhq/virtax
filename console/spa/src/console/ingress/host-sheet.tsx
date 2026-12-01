@@ -109,17 +109,17 @@ export function HostSheet({ id }: { id: HostId }) {
         {!one.resolves && one.dns.by === "owner" && (
           <Callout tone="warning" title="Point the name at the cluster">
             <div className="flex flex-col gap-s">
-              <p>{`${one.hostname} is not in any of the cluster's zones, so whoever owns the name has to point it here. Add an address record for each of these addresses:`}</p>
+              <p>{`${one.hostname} is not in one of the cluster's zones. Point it here with an address record for each of these:`}</p>
               {one.dns.addresses.map((address) => (
                 <CopyText key={address} value={address} showing="block" />
               ))}
-              <p>The host is ready once the name resolves to these addresses and, unless it passes TLS through, its certificate has been issued.</p>
+              <p>The host is ready once the name resolves here and its certificate, if it needs one, is issued.</p>
             </div>
           </Callout>
         )}
         {!one.resolves && one.dns.by === "cluster" && (
-          <Callout tone="note" title="Waiting for its name">
-            <p>The cluster keeps the records for this name in its zone, but the name does not resolve from outside yet. Either the zone has not been handed to the cluster yet, or the change has not reached the outside yet.</p>
+          <Callout tone="note" title="Its zone is not handed to the cluster yet">
+            <p>The cluster keeps this record, but its zone is not handed over yet. Hand the zone over on its page.</p>
           </Callout>
         )}
         {one.resolves && !one.ready && (
@@ -178,8 +178,8 @@ export function HostSheet({ id }: { id: HostId }) {
             />
             <p className="text-small text-muted">
               {one.mode === "http"
-                ? "The machine sees the cluster's address; the caller's address is in the X-Forwarded-For header. While the machine is not running or not responding, callers get a 502 error."
-                : "The machine sees the cluster's address, not the caller's, unless the PROXY header is sent. While the machine is not running or not responding, connections are closed."}
+                ? "The machine sees the cluster's address; the caller's is in X-Forwarded-For. If it does not answer, callers get a 502."
+                : "The machine sees the cluster's address unless the PROXY header is sent. If it does not answer, connections are closed."}
             </p>
           </div>
         </Section>

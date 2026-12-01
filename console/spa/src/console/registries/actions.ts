@@ -18,7 +18,7 @@ export function credentialActions(credential: RegistryCredential, open: (form: C
       does: () => api.registryCredential.remove({ credential: credential.id }),
       asks: {
         title: `Remove the registry credentials ${name}?`,
-        says: "The saved password is deleted for good. Disks already made with these credentials keep their contents. New images from this registry are fetched without signing in unless you pick other credentials.",
+        says: "The saved password is deleted for good. Disks already made keep their contents; new images are fetched without signing in.",
         confirm: "Remove credentials",
       },
       done: `Removed the registry credentials ${name}`,

@@ -54,7 +54,7 @@ export function Devices({ machine }: { machine: Placed }) {
     <div className="flex flex-col">
       <Section
         title="Disks"
-        says="The machine's disks, listed by the name each has inside the machine. A disk exists on its own and is kept after the machine is removed."
+        says="The machine's disks, by the name each has inside. A disk outlives the machine."
         actions={
           <Button size="small" does={plug}>
             Plug in a disk or a net
@@ -75,7 +75,7 @@ export function Devices({ machine }: { machine: Placed }) {
               does: () => api.machine.unplug({ machine: machine.id, name: block.name }),
               asks: {
                 title: `Unplug ${block.name} from ${name}?`,
-                says: "A running machine loses the disk immediately, so anything inside that still uses it will fail. The disk and its contents are kept.",
+                says: "A running machine loses the disk at once, so anything using it fails. The disk is kept.",
                 confirm: "Unplug disk",
               },
               done: `Unplugged ${block.name} from ${name}`,
@@ -86,7 +86,7 @@ export function Devices({ machine }: { machine: Placed }) {
           again={asTheMachineHasThem}
         />
       </Section>
-      <Section title="Nets" says="The machine\'s network cards: the network each one is on, its address, what it may send to the outside, and the names other machines on its network find it by.">
+      <Section title="Nets" says="The machine\'s network cards: network, address, what each may send outside, and the names others find it by.">
         <DataTable<NetDevice>
           rows={{ state: "ready", value: nets }}
           noun={["net", "nets"]}
@@ -104,13 +104,13 @@ export function Devices({ machine }: { machine: Placed }) {
               does: () => api.machine.unplug({ machine: machine.id, name: net.name }),
               asks: {
                 title: `Unplug ${net.name} from ${name}?`,
-                says: "A running machine loses the network card immediately, along with every connection on it. Its address is released, and public ports and hosts that point at this net no longer reach the machine.",
+                says: "A running machine loses the card and its connections at once. Ports and hosts pointing at it stop working.",
                 confirm: "Unplug net",
               },
               done: `Unplugged ${net.name} from ${name}`,
             },
           ]}
-          empty={{ title: "No nets", says: "This machine has no network card, so it cannot reach anything over a network and nothing can reach it. Plug in a net to connect it to a network.", first: { label: "Plug in a net", does: plug } }}
+          empty={{ title: "No nets", says: "No network card, so nothing reaches this machine and it reaches nothing. Plug in a net to connect it.", first: { label: "Plug in a net", does: plug } }}
           again={asTheMachineHasThem}
         />
       </Section>

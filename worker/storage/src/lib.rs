@@ -3,6 +3,7 @@ pub mod config;
 pub mod engine;
 mod link;
 pub mod memory;
+mod metered;
 mod orders;
 mod pools;
 mod vhost;
@@ -14,11 +15,15 @@ use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
+use tower::Layer as _;
+use virtax_program::telemetry::grpc::{GrpcServerLayer, GrpcTrust, always_traced, metrics_only};
 
 pub use blocks::socket_name as vhost_socket_name;
 pub use config::Config;
 
 tonic::include_proto!("virtax.storage");
+
+pub const METHODS: &[(&str, &[&str])] = include!(concat!(env!("OUT_DIR"), "/methods.rs"));
 
 pub const BLOCKS: &str = "/run/virtax/storage/blocks.sock";
 pub const LINK: &str = "/run/virtax/storage/link.sock";
@@ -152,6 +157,14 @@ pub async fn serve(
         vhost_directory(&sockets.blocks),
         config.queues.get(),
     ));
+    let _open_volumes = {
+        let blocks = blocks.clone();
+        opentelemetry::global::meter("virtax-storage")
+            .u64_observable_gauge(virtax_program::telemetry::metrics::storage::VOLUMES_OPEN)
+            .with_unit("{volume}")
+            .with_callback(move |observer| observer.observe(blocks.open_count(), &[]))
+            .build()
+    };
     let orders = orders::Orders::new(engine.clone(), link.clone(), module, blocks.clone());
     tokio::spawn(tell_disk(engine.clone(), link.clone(), stop.clone()));
     let ending = tokio::spawn({
@@ -171,18 +184,22 @@ pub async fn serve(
             link.stop();
         }
     });
+    let blocks_layer = GrpcServerLayer::new(GrpcTrust::Internal, METHODS, always_traced);
+    let link_layer = GrpcServerLayer::new(GrpcTrust::Internal, METHODS, metrics_only);
     let served = tokio::try_join!(
         virtax_program::serve_unix(
-            Server::builder().add_service(storage_server::StorageServer::from_arc(blocks.clone())),
+            Server::builder().add_service(
+                blocks_layer.layer(storage_server::StorageServer::from_arc(blocks.clone())),
+            ),
             &sockets.blocks,
             stop.clone(),
         ),
         virtax_program::serve_unix(
-            Server::builder().add_service(storage_link_server::StorageLinkServer::new(
-                link::LinkService {
+            Server::builder().add_service(link_layer.layer(
+                storage_link_server::StorageLinkServer::new(link::LinkService {
                     link: link.clone(),
                     orders,
-                }
+                }),
             )),
             &sockets.link,
             stop,

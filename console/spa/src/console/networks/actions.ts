@@ -29,7 +29,7 @@ export const forEachNetwork: ForEach<Network>[] = [
     each: (network) => api.network.remove({ network: network.id }),
     asks: (count) => ({
       title: `Remove ${counted(count, "network", "networks")}?`,
-      says: "The networks are gone for good. A network that a machine still has a net on is not removed, and the notice says which.",
+      says: "The networks are gone for good. A network that a machine still has a net on is not removed.",
       confirm: `Remove ${counted(count, "network", "networks")}`,
     }),
     done: (count) => `Removed ${counted(count, "network", "networks")}`,

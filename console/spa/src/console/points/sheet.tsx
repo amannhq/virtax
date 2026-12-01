@@ -104,7 +104,7 @@ export function PointSheet({ id }: { id: PointId }) {
         <Behind since={point.behind} />
         {waiting && (
           <Callout tone="note" title="On its worker only, for now">
-            For now, new machines can only start from this point on the worker its machine was on. Once the point has reached the pool, any worker can use it, and the point no longer depends on that worker. This sheet updates automatically when that happens.
+            For now it can only be used on its own worker. Once it is in the pool, any worker can.
           </Callout>
         )}
         <div className="flex flex-col gap-xl">
@@ -132,7 +132,7 @@ export function PointSheet({ id }: { id: PointId }) {
           </Section>
           <Section
             title="Disks"
-            says="The machine's disks as they were at that moment, frozen so they never change. A machine made from the point gets a copy of each, or a disk of your own in its place."
+            says="The machine's disks at that moment, frozen. A machine made from the point gets a copy of each."
           >
             <DataTable<Frozen>
               rows={point.state === "ready" ? { ...point, value: disks } : point}
@@ -153,7 +153,7 @@ export function PointSheet({ id }: { id: PointId }) {
           </Section>
           <Section
             title="Nets"
-            says="The machine's nets at that moment. A machine made from the point gets a net for each, on the same network or another, with a new address unless you set one."
+            says="The machine's nets at that moment. A machine made from the point gets one for each, with a new address."
           >
             <DataTable<NetDevice>
               rows={point.state === "ready" ? { ...point, value: nets } : point}

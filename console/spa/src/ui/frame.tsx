@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Fills } from "./fill";
+import { Logo } from "./logo";
 import { PanelLeft } from "lucide-react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/ui/shadcn/dropdown-menu";
 import { Button, type Does } from "./button";
@@ -157,7 +158,22 @@ function Navigation({
 }) {
   return (
     <nav className="flex h-full w-nav shrink-0 flex-col border-r border-line bg-canvas">
-      <div className="flex h-top shrink-0 items-center px-l font-mono text-large font-strong text-text">virtax</div>
+      <div className="flex h-top shrink-0 items-center px-l">
+        <button
+          type="button"
+          aria-label="virtax"
+          className="-mx-xs flex rounded-s px-xs outline-none focus-visible:ring-[3px] focus-visible:ring-focus"
+          onClick={() => {
+            const first = groups[0]?.places[0];
+            if (first) {
+              void first.go();
+              chosen();
+            }
+          }}
+        >
+          <Logo form="head" />
+        </button>
+      </div>
       <div className="flex min-h-0 flex-1 flex-col gap-l overflow-y-auto px-s pb-l">
         {groups.map((group, index) => (
           <div key={group.heading ?? index} className="flex flex-col">

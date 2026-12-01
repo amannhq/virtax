@@ -91,6 +91,7 @@ async fn report(
                 ..Default::default()
             })),
         }),
+        trace: None,
     })
     .await
     .expect("the control node takes the report");

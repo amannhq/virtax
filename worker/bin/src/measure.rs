@@ -144,6 +144,7 @@ pub async fn measure<C: Cluster>(
             disk_cached: disk.map(|disk| disk.cached),
         };
         before = after;
+        crate::metered::usage(&usage);
         cluster.usage(usage).await;
     }
 }

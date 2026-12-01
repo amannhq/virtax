@@ -32,7 +32,7 @@ export function Grow({ disk, close }: { disk: Disk; close: () => void }) {
         failure={failure}
       >
         <Callout tone="warning" title="A disk can be made larger, never smaller">
-          A running machine that uses the disk sees the new size immediately. In an oci machine, init grows the file system of a mounted disk; in an efi machine, the system inside grows its own.
+          A running machine sees the new size at once. In an oci machine, init grows a mounted file system.
         </Callout>
         <SizeField label="New size" holds={size} set={setSize} least={disk.size} hint="Must be larger than the current size." />
       </Form>

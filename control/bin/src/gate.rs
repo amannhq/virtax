@@ -89,14 +89,18 @@ pub fn of<T>(request: &tonic::Request<T>) -> Result<Caller, tonic::Status> {
         .ok_or_else(unproven)
 }
 
+type StateOf = std::sync::Arc<dyn Fn() -> State + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Gate {
-    api: Api,
+    state: StateOf,
 }
 
 impl Gate {
     pub fn new(api: Api) -> Self {
-        Self { api }
+        Self {
+            state: std::sync::Arc::new(move || api.state()),
+        }
     }
 }
 
@@ -123,14 +127,12 @@ impl<S: tonic::server::NamedService> tonic::server::NamedService for Gated<S> {
 
 type Answer<R, E> = Pin<Box<dyn Future<Output = Result<R, E>> + Send>>;
 
-impl<S, B> Service<http::Request<B>> for Gated<S>
+impl<S, B, ResBody> Service<http::Request<B>> for Gated<S>
 where
-    S: Service<http::Request<B>, Response = http::Response<tonic::body::Body>>
-        + Clone
-        + Send
-        + 'static,
+    S: Service<http::Request<B>, Response = http::Response<ResBody>> + Clone + Send + 'static,
     S::Future: Send + 'static,
     B: Send + 'static,
+    ResBody: From<tonic::body::Body> + Send + 'static,
 {
     type Response = S::Response;
     type Error = S::Error;
@@ -149,19 +151,93 @@ where
             .and_then(|value| value.strip_prefix("Bearer "))
             .filter(|proof| !proof.is_empty())
             .map(str::to_owned);
-        let found = caller(&self.gate.api.state(), proof.as_deref());
+        let found = caller(&(self.gate.state)(), proof.as_deref());
         match found {
             Some(caller) => {
                 request.extensions_mut().insert(caller);
+                request
+                    .extensions_mut()
+                    .insert(virtax_program::telemetry::grpc::TrustedTrace);
             }
             None if open => {}
             None => {
-                let refused = unproven().into_http();
+                virtax_program::telemetry::grpc::record_server_metrics(
+                    virtax_program::telemetry::grpc::Rpc::recognise(
+                        virtax_control_api::METHODS,
+                        request.uri().path(),
+                    ),
+                    tonic::Code::PermissionDenied as i32,
+                    0.0,
+                );
+                let refused = unproven().into_http().map(ResBody::from);
                 return Box::pin(async move { Ok(refused) });
             }
         }
         let mut inner = self.inner.clone();
         std::mem::swap(&mut inner, &mut self.inner);
         Box::pin(inner.call(request))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use virtax_cluster::proto::KeptSession;
+
+    use super::*;
+
+    fn gate() -> Gate {
+        Gate {
+            state: Arc::new(|| State {
+                sessions: vec![KeptSession {
+                    hash: hash("signed-in"),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        }
+    }
+
+    async fn trusted(path: &str, proof: Option<&str>) -> Option<bool> {
+        let seen = Arc::new(Mutex::new(None));
+        let saw = Arc::clone(&seen);
+        let inner = tower::service_fn(move |request: http::Request<tonic::body::Body>| {
+            *saw.lock().unwrap() = Some(
+                request
+                    .extensions()
+                    .get::<virtax_program::telemetry::grpc::TrustedTrace>()
+                    .is_some(),
+            );
+            async {
+                Ok::<_, std::convert::Infallible>(http::Response::new(tonic::body::Body::empty()))
+            }
+        });
+        let mut request = http::Request::builder().uri(path).header(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        );
+        if let Some(proof) = proof {
+            request = request.header("authorization", format!("Bearer {proof}"));
+        }
+        let request = request.body(tonic::body::Body::empty()).unwrap();
+        let _ = gate().layer(inner).call(request).await;
+        *seen.lock().unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_an_authenticated_call_has_its_trace_context_trusted() {
+        const DISK: &str = "/virtax.control.disk.Disk/List";
+        const OPEN: &str = "/virtax.control.access.Access/Begin";
+        assert_eq!(trusted(DISK, Some("signed-in")).await, Some(true));
+        assert_eq!(trusted(DISK, None).await, None, "refused before the API");
+        assert_eq!(
+            trusted(DISK, Some("forged")).await,
+            None,
+            "refused before the API"
+        );
+        assert_eq!(trusted(OPEN, None).await, Some(false));
+        assert_eq!(trusted(OPEN, Some("forged")).await, Some(false));
+        assert_eq!(trusted(OPEN, Some("signed-in")).await, Some(true));
     }
 }

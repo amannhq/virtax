@@ -16,7 +16,7 @@ export function pointActions(point: Point, describe: () => void): (Action | "lin
       does: () => api.point.remove({ point: point.id }),
       asks: {
         title: `Remove the point ${name}?`,
-        says: "The point is gone for good, and its frozen disks with it: nothing can be made from it again. Machines and disks already made from it keep what they share with it.",
+        says: "The point and its frozen disks are gone for good. What was already made from it keeps working.",
         confirm: "Remove point",
         typed: name,
       },
@@ -32,7 +32,7 @@ export const forEachPoint: ForEach<Point>[] = [
     each: (point) => api.point.remove({ point: point.id }),
     asks: (count) => ({
       title: `Remove ${counted(count, "point", "points")}?`,
-      says: "The points are gone for good, and their frozen disks with them. Machines and disks already made from them keep what they share with them.",
+      says: "The points and their frozen disks are gone for good. What was already made from them keeps working.",
       confirm: `Remove ${counted(count, "point", "points")}`,
       typed: `${count}`,
     }),

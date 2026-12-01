@@ -60,34 +60,46 @@ pub enum Order {
 
 impl From<Order> for wire::Ordered {
     fn from(order: Order) -> Self {
-        use wire::ordered::Order as O;
-        Self {
-            order: Some(match order {
-                Order::Warm(volume) => O::Warm(wire::OrderWarm { volume: volume.0 }),
-                Order::Freeze { volume, live } => O::Freeze(wire::OrderFreeze {
-                    volume: volume.0,
-                    live: live.0,
-                }),
-                Order::Save(layer) => O::Save(wire::OrderSave { layer: layer.0 }),
-                Order::Bring(layers) => O::Bring(wire::OrderBring {
-                    layers: layers.into_iter().map(|layer| layer.0).collect(),
-                }),
-                Order::Keep { point, state } => O::Keep(wire::OrderKeep {
-                    point: point.0,
-                    state: state.0,
-                }),
-                Order::Fetch(point) => O::Fetch(wire::OrderFetch { point: point.0 }),
-                Order::Drop(volume) => O::Drop(wire::OrderDrop { volume: volume.0 }),
-                Order::Grow { volume, size } => O::Grow(wire::OrderGrow {
-                    volume: volume.0,
-                    size,
-                }),
-                Order::Forget(layers) => O::Forget(wire::OrderForget {
-                    layers: layers.into_iter().map(Into::into).collect(),
-                }),
-                Order::Local => O::Local(wire::OrderLocal {}),
+        ordered_wire(order, None)
+    }
+}
+
+fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wire::Ordered {
+    use wire::ordered::Order as O;
+    let trace = match &order {
+        Order::Local => None,
+        _ => trace.map(|tc| wire::TraceContext {
+            traceparent: tc.traceparent,
+            tracestate: tc.tracestate,
+        }),
+    };
+    wire::Ordered {
+        order: Some(match order {
+            Order::Warm(volume) => O::Warm(wire::OrderWarm { volume: volume.0 }),
+            Order::Freeze { volume, live } => O::Freeze(wire::OrderFreeze {
+                volume: volume.0,
+                live: live.0,
             }),
-        }
+            Order::Save(layer) => O::Save(wire::OrderSave { layer: layer.0 }),
+            Order::Bring(layers) => O::Bring(wire::OrderBring {
+                layers: layers.into_iter().map(|layer| layer.0).collect(),
+            }),
+            Order::Keep { point, state } => O::Keep(wire::OrderKeep {
+                point: point.0,
+                state: state.0,
+            }),
+            Order::Fetch(point) => O::Fetch(wire::OrderFetch { point: point.0 }),
+            Order::Drop(volume) => O::Drop(wire::OrderDrop { volume: volume.0 }),
+            Order::Grow { volume, size } => O::Grow(wire::OrderGrow {
+                volume: volume.0,
+                size,
+            }),
+            Order::Forget(layers) => O::Forget(wire::OrderForget {
+                layers: layers.into_iter().map(Into::into).collect(),
+            }),
+            Order::Local => O::Local(wire::OrderLocal {}),
+        }),
+        trace,
     }
 }
 
@@ -287,13 +299,16 @@ impl Hearing {
     }
 
     /// The orders of `sent` that are not answered yet.
-    fn still_unanswered(&self, sent: &[Order]) -> Vec<Order> {
+    fn still_unanswered(
+        &self,
+        sent: &[(Order, Option<virtax_program::TraceContext>)],
+    ) -> Vec<(Order, Option<virtax_program::TraceContext>)> {
         let unanswered = self
             .unanswered
             .lock()
             .expect("the unanswered orders are not poisoned");
         sent.iter()
-            .filter(|order| unanswered.iter().any(|waiting| waiting.same(order)))
+            .filter(|(order, _)| unanswered.iter().any(|waiting| waiting.same(order)))
             .cloned()
             .collect()
     }
@@ -309,7 +324,7 @@ impl Hearing {
 
 #[derive(Clone)]
 pub struct Link {
-    orders: mpsc::UnboundedSender<Order>,
+    orders: mpsc::UnboundedSender<(Order, Option<virtax_program::TraceContext>)>,
     pub heard: Arc<Hearing>,
 }
 
@@ -344,8 +359,12 @@ impl Link {
             }
             order => tracing::info!(?order, "ordering the storage server"),
         }
+        let trace = match &order {
+            Order::Local => None,
+            _ => virtax_program::telemetry::propagate::current_trace_context(),
+        };
         self.heard.ordered(&order);
-        if self.orders.send(order).is_err() {
+        if self.orders.send((order, trace)).is_err() {
             tracing::error!("the link to the storage server is gone");
         }
     }
@@ -354,11 +373,11 @@ impl Link {
 async fn talk<C: Cluster>(
     at: PathBuf,
     cluster: Arc<C>,
-    mut orders: mpsc::UnboundedReceiver<Order>,
+    mut orders: mpsc::UnboundedReceiver<(Order, Option<virtax_program::TraceContext>)>,
     heard: Arc<Hearing>,
 ) {
     let mut connected_before = false;
-    let mut in_flight: Vec<Order> = Vec::new();
+    let mut in_flight: Vec<(Order, Option<virtax_program::TraceContext>)> = Vec::new();
     loop {
         let mut client = StorageLinkClient::new(virtax_program::unix_channel(&at));
         let (sending, sent) = mpsc::channel(256);
@@ -373,10 +392,10 @@ async fn talk<C: Cluster>(
         tracing::info!(again = connected_before, at = %at.display(), "talking with the storage server");
         connected_before = true;
         heard.heard_from();
-        let lost: Vec<Order> = heard
+        let lost: Vec<_> = heard
             .still_unanswered(&in_flight)
             .into_iter()
-            .filter(Order::is_repeatable)
+            .filter(|(order, _)| order.is_repeatable())
             .collect();
         in_flight.clear();
         if !lost.is_empty() {
@@ -389,13 +408,13 @@ async fn talk<C: Cluster>(
             loop {
                 tokio::select! {
                     order = orders.recv() => {
-                        let Some(order) = order else { return };
+                        let Some((order, trace)) = order else { return };
                         if order.is_answered() {
-                            in_flight.retain(|waiting| !waiting.same(&order));
-                            in_flight.push(order.clone());
+                            in_flight.retain(|(waiting, _)| !waiting.same(&order));
+                            in_flight.push((order.clone(), trace.clone()));
                         }
                         let request = wire::TalkRequest {
-                            from_worker: Some(wire::talk_request::FromWorker::Ordered(order.into())),
+                            from_worker: Some(wire::talk_request::FromWorker::Ordered(ordered_wire(order, trace))),
                         };
                         if sending.send(request).await.is_err() {
                             break;
@@ -444,13 +463,15 @@ async fn talk<C: Cluster>(
 /// Sends `lost` again on a new conversation; says whether it still holds.
 async fn send_again(
     sending: &mpsc::Sender<wire::TalkRequest>,
-    lost: Vec<Order>,
-    in_flight: &mut Vec<Order>,
+    lost: Vec<(Order, Option<virtax_program::TraceContext>)>,
+    in_flight: &mut Vec<(Order, Option<virtax_program::TraceContext>)>,
 ) -> bool {
-    for order in lost {
-        in_flight.push(order.clone());
+    for (order, trace) in lost {
+        in_flight.push((order.clone(), trace.clone()));
         let request = wire::TalkRequest {
-            from_worker: Some(wire::talk_request::FromWorker::Ordered(order.into())),
+            from_worker: Some(wire::talk_request::FromWorker::Ordered(ordered_wire(
+                order, trace,
+            ))),
         };
         if sending.send(request).await.is_err() {
             return false;

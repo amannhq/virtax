@@ -31,7 +31,7 @@ export function NewNetwork({ made, close: leave = close }: { made?: (network: Ne
         failure={failure}
       >
         <p>
-          A network needs nothing more than an optional name. Machines join it with a net, added when a machine is made or plugged in later.
+          A network only needs a name, and even that is optional. Machines join it with a net.
         </p>
         <Describing described={described} set={setDescribed} />
       </Form>

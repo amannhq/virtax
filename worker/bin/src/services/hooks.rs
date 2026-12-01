@@ -43,7 +43,13 @@ async fn asked(orders: &mut Orders, moment: init::Hook) -> anyhow::Result<init::
             .encode_to_vec(),
         }),
     }]);
-    let mut answer = orders.call(said).await?.into_inner();
+    let mut req = tonic::Request::new(said);
+    {
+        use tracing_opentelemetry::OpenTelemetrySpanExt;
+        let cx = tracing::Span::current().context();
+        virtax_program::telemetry::propagate::inject_grpc(&cx, req.metadata_mut());
+    }
+    let mut answer = orders.call(req).await?.into_inner();
     let mut bytes = Vec::new();
     while let Some(chunk) = answer.next().await {
         bytes.extend(chunk?.bytes);

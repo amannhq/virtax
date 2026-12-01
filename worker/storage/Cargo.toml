@@ -25,7 +25,9 @@ vhost = { workspace = true, features = ["vhost-user-backend"] }
 virtax-host-module.workspace = true
 virtax-machine.workspace = true
 virtax-pool.workspace = true
-virtax-program.workspace = true
+opentelemetry.workspace = true
+tower.workspace = true
+virtax-program = { workspace = true, features = ["otel"] }
 virtio-queue.workspace = true
 vm-memory.workspace = true
 vmm-sys-util.workspace = true

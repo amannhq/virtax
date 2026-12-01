@@ -278,3 +278,55 @@ async fn a_learner_on_an_empty_copy_is_told_of_the_state_a_snapshot_gives_it_wit
     .await
     .expect("the test finishes within two minutes");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_learner_hears_each_change_with_the_trace_it_was_proposed_with() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let keep = tempfile::tempdir().expect("a directory");
+        let all = addresses(14);
+        let common = common(&all[12..13]);
+        let control = up(&common, 0, keep.path()).await;
+        let at = all[13];
+        let worker = learner(&common, at, keep.path()).await;
+        propose(&control.cluster, network("net-0")).await;
+        control
+            .cluster
+            .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
+                name: virtax_cluster::NodeName::from("worker-0".to_owned()),
+                at: virtax_cluster::NodeAddress::from(at.to_string()),
+            }))
+            .await
+            .expect("the leader takes the learner");
+        let first = propose(&control.cluster, network("net-1")).await;
+        reached(&worker.cluster, first).await;
+        let mut heard = worker.cluster.repository().subscribe().expect("a copy");
+        let trace = virtax_program::TraceContext {
+            traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_owned(),
+            tracestate: None,
+        };
+        let (traced, _) = control
+            .cluster
+            .proposer()
+            .propose_traced(network("net-traced"), Some(trace.clone()))
+            .await
+            .expect("agreed");
+        let agreed = loop {
+            let agreed = heard.recv().await.expect("agreed changes");
+            if agreed.at == traced {
+                break agreed;
+            }
+        };
+        assert_eq!(agreed.trace, Some(trace));
+        let state = prost::Message::encode_to_vec(&*worker.cluster.repository().agreed().1);
+        assert!(
+            !state
+                .windows(b"4bf92f3577b34da6".len())
+                .any(|at| at == b"4bf92f3577b34da6"),
+            "the trace is never kept in the learner's state"
+        );
+        worker.stop.cancel();
+        control.stop.cancel();
+    })
+    .await
+    .expect("the test finishes within two minutes");
+}

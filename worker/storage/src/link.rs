@@ -411,8 +411,16 @@ impl crate::storage_link_server::StorageLink for LinkService {
                             link.answer(answered);
                         }
                         Some(crate::talk_request::FromWorker::Ordered(ordered)) => {
+                            let trace =
+                                ordered
+                                    .trace
+                                    .as_ref()
+                                    .map(|t| virtax_program::TraceContext {
+                                        traceparent: t.traceparent.clone(),
+                                        tracestate: t.tracestate.clone(),
+                                    });
                             match wire::order(ordered.clone()) {
-                                Ok(order) => orders.order(order),
+                                Ok(order) => orders.order_with_trace(order, trace),
                                 Err(error) => link.failed(ordered, error.to_string()),
                             }
                         }

@@ -84,8 +84,29 @@ impl Job {
                 }),
                 Self::Local => crate::ordered::Order::Local(crate::OrderLocal {}),
             }),
+            trace: None,
         }
     }
+
+    fn kind_name(&self) -> Option<&'static str> {
+        match self {
+            Self::Warm(_) => Some("warm"),
+            Self::Freeze { .. } => Some("freeze"),
+            Self::Save(_) => Some("save"),
+            Self::Bring(_) => Some("bring"),
+            Self::Keep { .. } => Some("keep"),
+            Self::Fetch(_) => Some("fetch"),
+            Self::Drop(_) => Some("drop"),
+            Self::Grow { .. } => Some("grow"),
+            Self::Forget(_) => Some("forget"),
+            Self::Local => None,
+        }
+    }
+}
+
+struct QueuedJob {
+    job: Job,
+    trace: Option<virtax_program::TraceContext>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -101,7 +122,7 @@ pub struct Orders {
     link: Arc<Link>,
     module: Arc<dyn Module>,
     blocks: Arc<Blocks>,
-    queues: Mutex<HashMap<Subject, VecDeque<Job>>>,
+    queues: Mutex<HashMap<Subject, VecDeque<QueuedJob>>>,
 }
 
 impl Orders {
@@ -120,11 +141,19 @@ impl Orders {
         })
     }
 
-    fn queues(&self) -> MutexGuard<'_, HashMap<Subject, VecDeque<Job>>> {
+    fn queues(&self) -> MutexGuard<'_, HashMap<Subject, VecDeque<QueuedJob>>> {
         self.queues.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn order(self: &Arc<Self>, order: Order) {
+        self.order_with_trace(order, None);
+    }
+
+    pub fn order_with_trace(
+        self: &Arc<Self>,
+        order: Order,
+        trace: Option<virtax_program::TraceContext>,
+    ) {
         tracing::info!(?order, "ordered");
         let jobs = match order {
             Order::Warm(volume) => vec![Job::Warm(volume)],
@@ -139,25 +168,28 @@ impl Orders {
             Order::Local => vec![Job::Local],
         };
         for job in jobs {
-            self.queue(job);
+            self.queue(QueuedJob {
+                job,
+                trace: trace.clone(),
+            });
         }
     }
 
-    fn queue(self: &Arc<Self>, job: Job) {
-        let subject = job.subject();
+    fn queue(self: &Arc<Self>, queued: QueuedJob) {
+        let subject = queued.job.subject();
         let mut queues = self.queues();
         if let Some(waiting) = queues.get_mut(&subject) {
-            waiting.push_back(job);
+            waiting.push_back(queued);
             return;
         }
         queues.insert(subject.clone(), VecDeque::new());
         drop(queues);
         let orders = self.clone();
-        let ordered = job.ordered();
+        let ordered = queued.job.ordered();
         let working = subject.clone();
         let spawned = std::thread::Builder::new()
             .name("virtax-order".into())
-            .spawn(move || orders.work(working, job));
+            .spawn(move || orders.work(working, queued));
         if let Err(error) = spawned {
             self.queues().remove(&subject);
             self.link.failed(
@@ -167,10 +199,22 @@ impl Orders {
         }
     }
 
-    fn work(&self, subject: Subject, first: Job) {
-        let mut job = first;
+    fn work(&self, subject: Subject, first: QueuedJob) {
+        let mut queued = first;
         loop {
-            match std::panic::catch_unwind(AssertUnwindSafe(|| self.carry_out(&job))) {
+            let span = queued.job.kind_name().map(|kind| {
+                let span = tracing::info_span!(
+                    parent: None,
+                    "virtax.storage.order",
+                    otel.name = virtax_program::telemetry::metrics::spans::STORAGE_ORDER,
+                    "virtax.storage.order" = kind,
+                );
+                virtax_program::telemetry::propagate::parent_span(&span, queued.trace.as_ref());
+                span
+            });
+            let _entered = span.as_ref().map(tracing::Span::enter);
+            let job = &queued.job;
+            match std::panic::catch_unwind(AssertUnwindSafe(|| self.carry_out(job))) {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => self.link.failed(job.ordered(), causes(&error)),
                 Err(panic) => {
@@ -182,9 +226,11 @@ impl Orders {
                     );
                 }
             }
+            drop(_entered);
+            drop(span);
             let mut queues = self.queues();
             match queues.get_mut(&subject).and_then(VecDeque::pop_front) {
-                Some(next) => job = next,
+                Some(next) => queued = next,
                 None => {
                     queues.remove(&subject);
                     return;

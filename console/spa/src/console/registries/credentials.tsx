@@ -39,7 +39,7 @@ export function Credentials({ place }: { place: Extract<Place, { at: "credential
       <PageHeading
         title="Registry credentials"
         count={credentials.state === "ready" ? all.length : undefined}
-        says="Sign-ins for registries that hold private images. Save them once, then pick them when you make a machine or a disk from an image in that registry."
+        says="Sign-ins for registries with private images. Save them once, then pick them when you use such an image."
         actions={
           <Button emphasis="primary" does={toNew}>
             New registry credentials
@@ -77,7 +77,7 @@ export function Credentials({ place }: { place: Extract<Place, { at: "credential
         seen={seen(all)}
         empty={{
           title: "No registry credentials yet",
-          says: "Fetching a private image needs a sign-in to its registry. Save the registry's user name and password here once. They are stored encrypted, never shown again, and only sent to that registry.",
+          says: "A private image needs a sign-in to its registry. Save it here once; it is stored encrypted.",
           first: { label: "New registry credentials", does: toNew },
         }}
         again={credentials.again}

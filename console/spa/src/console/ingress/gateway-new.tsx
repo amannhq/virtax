@@ -80,7 +80,7 @@ export function NewGateway({ machine }: { machine?: MachineId }) {
         cancel={close}
         failure={failure}
       >
-        <Section title="The port" says="One TCP port on an outside address, chosen the same way as for a public port. The cluster generates the gateway's host key along with it.">
+        <Section title="The port" says="One TCP port on an outside address, chosen as for a public port. Its host key is made too.">
           <div className="flex flex-col gap-l">
             <SelectField<RangeName>
               label="Range"
