@@ -47,13 +47,46 @@ function missing(kind: string, id: string, reason = `no such ${kind}`): Failed {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+export interface FakeEntry {
+  type: "ENTRY_TYPE_FILE" | "ENTRY_TYPE_DIRECTORY" | "ENTRY_TYPE_SYMLINK";
+  bytes?: Uint8Array;
+  mode?: number;
+}
+
+export interface FakeExec {
+  readonly machine: string;
+  readonly command: readonly string[];
+  readonly env: Readonly<Record<string, string>>;
+  readonly user?: string;
+  readonly cwd?: string;
+  readonly terminal: boolean;
+  readonly input: Uint8Array;
+}
+
+export interface FakeRan {
+  readonly output?: string | Uint8Array;
+  readonly errors?: string | Uint8Array;
+  readonly code?: number;
+  readonly signal?: string;
+}
+
+export interface ControlOptions {
+  readonly address?: string;
+  readonly port?: number;
+  readonly dial?: boolean;
+  readonly handlers?: Handlers;
+  readonly exec?: (exec: FakeExec, files: Map<string, FakeEntry>) => FakeRan | Promise<FakeRan>;
+}
+
 export interface Control {
   readonly server: Fake;
   readonly state: W;
+  files(machine: string): Map<string, FakeEntry>;
   close(): Promise<void>;
 }
 
-export async function control(at?: Parameters<typeof fake>[1]): Promise<Control> {
+export async function control(options: ControlOptions = {}): Promise<Control> {
+  const { handlers: overrides = {}, exec: scripted, ...at } = options;
   const state: W = {
     networks: new Map<string, W>(),
     disks: new Map<string, W>(),
@@ -252,6 +285,44 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
         call.end();
       }
     });
+  };
+
+  const bytesOf = (said: string | Uint8Array) => (typeof said === "string" ? encoder.encode(said) : said);
+
+  const run = (call: any, machine: string, exec: W) => {
+    const input: Uint8Array[] = [];
+    let ran = false;
+    const finish = async () => {
+      if (ran) return;
+      ran = true;
+      try {
+        const answered = await scripted!(
+          {
+            machine,
+            command: exec["command"] ?? [],
+            env: exec["env"] ?? {},
+            ...(exec["user"] ? { user: exec["user"] } : {}),
+            ...(exec["cwd"] ? { cwd: exec["cwd"] } : {}),
+            terminal: Boolean(exec["terminal"]),
+            input: Buffer.concat(input),
+          },
+          files(machine),
+        );
+        if (answered.output !== undefined) call.write({ output: bytesOf(answered.output) });
+        if (answered.errors !== undefined) call.write({ errors: bytesOf(answered.errors) });
+        call.write({ exited: answered.signal !== undefined ? { signal: answered.signal } : { code: answered.code ?? 0 } });
+      } catch (error) {
+        call.write({ errors: encoder.encode(`${error instanceof Error ? error.message : String(error)}\n`) });
+        call.write({ exited: { code: 1 } });
+      }
+      call.end();
+    };
+    call.on("data", (request: W) => {
+      const typed: W = request["typed"] ?? {};
+      if (typed["bytes"]) input.push(typed["bytes"]);
+      else if (typed["end"]) void finish();
+    });
+    call.on("end", () => void finish());
   };
 
   const handlers: Handlers = {
@@ -610,7 +681,8 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
             return reject(error);
           }
           const exec: W = request["start"]["exec"];
-          shell(call, exec["command"], Boolean(exec["terminal"]));
+          if (scripted) run(call, request["start"]["machine"], exec);
+          else shell(call, exec["command"], Boolean(exec["terminal"]));
           call.on("finish", () => resolve());
           call.on("cancelled", () => resolve());
         });
@@ -979,10 +1051,11 @@ export async function control(at?: Parameters<typeof fake>[1]): Promise<Control>
     "HostService.List": () => ({ host_services: [] }),
   };
 
-  const server = await fake(handlers, at);
+  const server = await fake({ ...handlers, ...overrides }, at);
   return {
     server,
     state,
+    files: (machine: string) => files(machine) as Map<string, FakeEntry>,
     async close() {
       state.listeners.clear();
       await server.close();

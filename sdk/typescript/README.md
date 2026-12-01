@@ -40,3 +40,23 @@ await cluster.close();
 ```
 
 While a fake runs, every client in the same process reaches it whatever endpoint it is given.
+
+The fake keeps what it is told in memory and answers as the control API does. Two options let a test say what happens inside a machine:
+
+```ts
+const cluster = await control({
+  exec: async (exec, files) => {
+    if (exec.command[0] === "initdb") {
+      files.set("/data/PG_VERSION", { type: "ENTRY_TYPE_FILE", bytes: new TextEncoder().encode("17\n") });
+      return { output: "initialized\n", code: 0 };
+    }
+    return { errors: `${exec.command[0]}: not found\n`, code: 127 };
+  },
+  handlers: { "Network.List": () => ({ networks: [] }) },
+});
+```
+
+- `exec` answers every `machine.exec`: it is given the command, its environment, user, directory and everything sent on its input, and the machine's files, which are the files `machine.fs` reads and writes. It answers with output, errors and an exit code or a signal.
+- `handlers` replaces any call of the control API by its service and method, such as `"Fs.Read"` or `"Machine.Start"`, with a function that takes the gRPC call and answers its wire message.
+- `cluster.files(machine)` is that machine's files, to set up before a test or look at after it.
+
