@@ -708,16 +708,30 @@ pub fn measured_channel(
         .layer(channel)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Server,
+    Client,
+}
+
+impl Side {
+    const fn is_server(self) -> bool {
+        matches!(self, Self::Server)
+    }
+}
+
 pub struct TracedStream<S> {
     inner: S,
     span: Option<tracing::Span>,
+    side: Side,
 }
 
 impl<S> TracedStream<S> {
-    pub fn new(inner: S, span: tracing::Span) -> Self {
+    pub fn new(inner: S, span: tracing::Span, side: Side) -> Self {
         Self {
             inner,
             span: Some(span),
+            side,
         }
     }
 }
@@ -733,12 +747,17 @@ where
         match &polled {
             Poll::Ready(Some(Err(status))) => {
                 if let Some(span) = self.span.take() {
-                    finish_grpc_span(&span, status.code() as i32, Some(status.message()), true);
+                    finish_grpc_span(
+                        &span,
+                        status.code() as i32,
+                        Some(status.message()),
+                        self.side.is_server(),
+                    );
                 }
             }
             Poll::Ready(None) => {
                 if let Some(span) = self.span.take() {
-                    finish_grpc_span(&span, 0, None, true);
+                    finish_grpc_span(&span, 0, None, self.side.is_server());
                 }
             }
             Poll::Ready(Some(Ok(_))) | Poll::Pending => {}
@@ -750,7 +769,12 @@ where
 impl<S> Drop for TracedStream<S> {
     fn drop(&mut self) {
         if let Some(span) = self.span.take() {
-            finish_grpc_span(&span, CANCELLED, Some("the call was cancelled"), true);
+            finish_grpc_span(
+                &span,
+                CANCELLED,
+                Some("the call was cancelled"),
+                self.side.is_server(),
+            );
         }
     }
 }

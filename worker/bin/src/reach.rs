@@ -170,7 +170,11 @@ impl Reach for Reached {
         };
         match span {
             Some(span) => Ok(Response::new(chunks(
-                virtax_program::telemetry::grpc::TracedStream::new(answer, span),
+                virtax_program::telemetry::grpc::TracedStream::new(
+                    answer,
+                    span,
+                    virtax_program::telemetry::grpc::Side::Server,
+                ),
             ))),
             None => Ok(Response::new(chunks(answer))),
         }

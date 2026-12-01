@@ -77,25 +77,20 @@ pub trait Cluster: Send + Sync + 'static {
         None
     }
 
-    fn machine_trace(
+    fn triggered(
         &self,
-        _id: &crate::names::MachineId,
-    ) -> Option<(u64, virtax_program::TraceContext)> {
-        None
+        _of: &crate::triggers::Subject,
+        _through: u64,
+    ) -> impl Future<Output = Option<crate::triggers::Triggered>> + Send {
+        async { None }
     }
 
-    fn point_trace(
+    fn keep_triggers(
         &self,
-        _id: &crate::names::PointId,
-    ) -> Option<(u64, virtax_program::TraceContext)> {
-        None
-    }
-
-    fn disk_trace(
-        &self,
-        _id: &crate::names::VolumeName,
-    ) -> Option<(u64, virtax_program::TraceContext)> {
-        None
+        _through: u64,
+        _relevant: &(dyn Fn(&crate::triggers::Subject) -> bool + Sync),
+    ) -> impl Future<Output = ()> + Send {
+        async {}
     }
 }
 

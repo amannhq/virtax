@@ -130,20 +130,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     pub(super) async fn alter(&mut self, state: &State, id: &MachineId, wanted: &Machine) {
         use tracing::Instrument;
         let result = if self.needs_alter(state, wanted) {
-            let trace = self.parts.cluster.machine_trace(id);
-            let pos = trace
-                .as_ref()
-                .map_or(self.parts.cluster.position(), |(at, _)| *at);
-            let span = tracing::info_span!(
-                parent: None,
-                "virtax.machine.alter",
-                otel.name = virtax_program::telemetry::metrics::spans::MACHINE_ALTER,
-                "virtax.machine.id" = %id,
-                "virtax.raft.position" = pos as i64,
+            let span = super::raft_linked(
+                tracing::info_span!(
+                    parent: None,
+                    "virtax.machine.alter",
+                    otel.name = virtax_program::telemetry::metrics::spans::MACHINE_ALTER,
+                    "virtax.machine.id" = %id,
+                    "virtax.raft.position" = super::raft_position(self.triggered.as_ref(), self.at),
+                ),
+                self.triggered.as_ref(),
             );
-            if let Some((_, tc)) = trace {
-                virtax_program::telemetry::propagate::link_span(&span, Some(&tc));
-            }
             self.change(state, id, wanted).instrument(span).await
         } else {
             self.change(state, id, wanted).await

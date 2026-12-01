@@ -103,54 +103,6 @@ fn read(path: &str) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
-fn record_usage_metrics(usage: &Usage) {
-    use virtax_program::telemetry::metrics::worker;
-    let meter = opentelemetry::global::meter("virtax-worker");
-    meter
-        .f64_gauge(worker::CPU_BUSY)
-        .with_unit("1")
-        .build()
-        .record(usage.cpu, &[]);
-    meter
-        .f64_gauge(worker::LOAD)
-        .with_unit("1")
-        .build()
-        .record(usage.load, &[]);
-    meter
-        .u64_gauge(worker::MEMORY_TOTAL)
-        .with_unit("By")
-        .build()
-        .record(usage.memory_total, &[]);
-    if let Some(in_use) = usage.memory_in_use {
-        meter
-            .u64_gauge(worker::MEMORY_IN_USE)
-            .with_unit("By")
-            .build()
-            .record(in_use, &[]);
-    }
-    if let Some(reclaimable) = usage.memory_reclaimable {
-        meter
-            .u64_gauge(worker::MEMORY_RECLAIMABLE)
-            .with_unit("By")
-            .build()
-            .record(reclaimable, &[]);
-    }
-    if let Some(put_away) = usage.memory_put_away {
-        meter
-            .u64_gauge(worker::MEMORY_PUT_AWAY)
-            .with_unit("By")
-            .build()
-            .record(put_away, &[]);
-    }
-    if let Some(room) = usage.put_away_room {
-        meter
-            .u64_gauge(worker::MEMORY_PUT_AWAY_ROOM)
-            .with_unit("By")
-            .build()
-            .record(room, &[]);
-    }
-}
-
 pub fn host_memory() -> u64 {
     memory_total(&read("/proc/meminfo")).unwrap_or(0)
 }
@@ -182,7 +134,7 @@ pub async fn measure<C: Cluster>(cluster: Arc<C>, stop: CancellationToken, putti
             put_away_room: away.map(|(_, room)| room),
         };
         before = after;
-        record_usage_metrics(&usage);
+        crate::metered::usage(&usage);
         cluster.usage(usage).await;
     }
 }

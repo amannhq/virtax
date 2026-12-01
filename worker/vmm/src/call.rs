@@ -93,7 +93,7 @@ pub async fn call_with_parent(
     use tracing::Instrument;
     use tracing_opentelemetry::OpenTelemetrySpanExt;
     use virtax_program::telemetry::grpc::{
-        GuestCallKind, TracedStream, classify_guest_method, finish_grpc_span, split_grpc_path,
+        GuestCallKind, Side, TracedStream, classify_guest_method, finish_grpc_span, split_grpc_path,
     };
 
     let mut said = Box::pin(said);
@@ -160,7 +160,7 @@ pub async fn call_with_parent(
         })
     });
     let answers: Answers = match span {
-        Some(span) => Box::pin(TracedStream::new(answers, span)),
+        Some(span) => Box::pin(TracedStream::new(answers, span, Side::Server)),
         None => Box::pin(answers),
     };
     Ok(Response::from_parts(

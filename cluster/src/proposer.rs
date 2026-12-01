@@ -137,6 +137,15 @@ impl Proposer {
         self.propose_from(self.from.as_str(), change).await
     }
 
+    pub async fn propose_traced(
+        &self,
+        change: Change,
+        trace: Option<virtax_program::TraceContext>,
+    ) -> Result<(Position, Option<Outcome>), NotProposed> {
+        self.propose_from_traced(self.from.as_str(), change, trace)
+            .await
+    }
+
     pub(crate) async fn propose_from(
         &self,
         from: &str,

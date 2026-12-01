@@ -149,30 +149,53 @@ impl Api {
                 }
             }
         });
+        use tracing::Instrument;
+        use tracing_opentelemetry::OpenTelemetrySpanExt;
+        use virtax_program::telemetry::grpc::{
+            GuestCallKind, Side, TracedStream, classify_guest_method, finish_grpc_span,
+        };
         let mut req = tonic::Request::new(ReceiverStream::new(receive));
-        if virtax_program::telemetry::grpc::classify_guest_method(method)
-            == virtax_program::telemetry::grpc::GuestCallKind::Traced
-        {
-            use tracing_opentelemetry::OpenTelemetrySpanExt;
-            let cx = tracing::Span::current().context();
-            virtax_program::telemetry::propagate::inject_grpc(&cx, req.metadata_mut());
+        let span = (classify_guest_method(method) == GuestCallKind::Traced).then(|| {
+            tracing::info_span!(
+                "grpc.client",
+                otel.name = "virtax.worker.Reach/Call",
+                otel.kind = "client",
+                rpc.system = "grpc",
+                rpc.service = "virtax.worker.Reach",
+                rpc.method = "Call",
+                "virtax.guest.method" = %method,
+                "virtax.machine.id" = %machine,
+            )
+        });
+        if let Some(span) = &span {
+            virtax_program::telemetry::propagate::inject_grpc(&span.context(), req.metadata_mut());
         }
-        let answered = reach
-            .call(req)
-            .await
-            .map_err(|status| {
+        let called = match &span {
+            Some(span) => reach.call(req).instrument(span.clone()).await,
+            None => reach.call(req).await,
+        };
+        let answered = match called {
+            Ok(answered) => answered.into_inner(),
+            Err(status) => {
+                if let Some(span) = &span {
+                    finish_grpc_span(span, status.code() as i32, Some(status.message()), false);
+                }
                 if lost(&status) {
                     self.workers.forget(&at);
                 }
-                translated(status, machine)
-            })?
-            .into_inner();
+                return Err(translated(status, machine));
+            }
+        };
         let machine = machine.to_owned();
-        Ok(Box::pin(answered.map(move |piece| {
+        let translate = move |piece: Result<Chunk, Status>| {
             piece
                 .map(|chunk| chunk.bytes)
                 .map_err(|status| translated(status, &machine))
-        })))
+        };
+        Ok(match span {
+            Some(span) => Box::pin(TracedStream::new(answered, span, Side::Client).map(translate)),
+            None => Box::pin(answered.map(translate)),
+        })
     }
 
     pub async fn unary<A: Message + Default>(
