@@ -308,6 +308,10 @@ impl Layer {
         }
     }
 
+    pub fn written(&self) -> bool {
+        self.log().end > BLOCK_U64
+    }
+
     pub fn in_the_pool(&self) -> bool {
         let log = self.log();
         match log.phase {

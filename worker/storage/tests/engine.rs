@@ -922,9 +922,28 @@ fn a_dropped_volume_is_pushed_and_given_up_and_warms_again_from_the_pool() {
         place.record.told().last(),
         Some(&Told::Dropped(volume.clone()))
     );
+    let fresh = place
+        .record
+        .told()
+        .iter()
+        .find_map(|told| match told {
+            Told::Frozen {
+                volume: frozen,
+                live,
+            } if *frozen == volume && live.as_str() != "v-1" => Some(live.clone()),
+            _ => None,
+        })
+        .expect("the written live layer is frozen when the volume is dropped");
     assert!(place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))));
+    assert!(
+        place.record.whole(&AnyLayer::Disk(LayerName::from("v-1"))),
+        "what was written to the live layer is whole in the pool once the volume is dropped"
+    );
     assert!(engine.disk(&volume).is_none());
     assert!(!layers.join("v-0").exists() && !layers.join("v-1").exists());
+    place
+        .record
+        .put("v", size, &["v-0", "v-1"], Some(fresh.as_str()), None);
     assert!(layers.join("w-0").exists());
     assert!(engine.settle(Duration::from_secs(1)));
 
@@ -938,10 +957,21 @@ fn a_dropped_volume_is_pushed_and_given_up_and_warms_again_from_the_pool() {
         .expect("drop what is not there");
 
     model.check(&engine.warm(&volume).expect("warm again on this worker"));
+    let frozen_before = place.record.told().len();
     engine.drop_volume(&volume).expect("drop");
-    place
-        .record
-        .put("v", size, &["v-0"], Some("v-1"), Some("worker-1"));
+    assert!(
+        !place.record.told()[frozen_before..]
+            .iter()
+            .any(|told| matches!(told, Told::Frozen { .. })),
+        "a live layer nothing was written to is left as it is"
+    );
+    place.record.put(
+        "v",
+        size,
+        &["v-0", "v-1"],
+        Some(fresh.as_str()),
+        Some("worker-1"),
+    );
     let other = place.worker("worker-1");
     model.check(&other.warm(&volume).expect("warm on another worker"));
 }
