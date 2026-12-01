@@ -25,6 +25,7 @@ virtax-cluster.workspace = true
 virtax-host-module.workspace = true
 virtax-images.workspace = true
 virtax-machine.workspace = true
+virtax-network = { path = "../network" }
 virtax-program.workspace = true
 virtax-storage.workspace = true
 virtax-vmm.workspace = true

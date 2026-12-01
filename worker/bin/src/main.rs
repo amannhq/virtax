@@ -7,6 +7,7 @@ mod maker;
 mod measure;
 mod memory;
 mod names;
+mod net;
 mod packets;
 mod reach;
 mod real;
@@ -99,6 +100,12 @@ struct NodeFlags {
     pools: Option<PathBuf>,
     #[arg(long, requires = "library")]
     assets: Option<PathBuf>,
+    #[arg(long)]
+    network: bool,
+    #[arg(long, default_value_t = net::GATEWAY)]
+    gateway: std::net::Ipv4Addr,
+    #[arg(long)]
+    outside: Option<String>,
     #[arg(long, requires = "assets")]
     library: Option<String>,
     #[arg(long)]
@@ -414,6 +421,38 @@ fn maker(
     })))
 }
 
+fn network(
+    flags: &NodeFlags,
+    own: &virtax_cluster::Own,
+    name_servers: &[String],
+) -> anyhow::Result<virtax_network::Network> {
+    let underlay: std::net::Ipv4Addr = own.at.as_str().parse().with_context(|| {
+        format!(
+            "the node is at {}, which is no IPv4 address",
+            own.at.as_str()
+        )
+    })?;
+    let outside = match &flags.outside {
+        Some(card) => Some(virtax_network::Outside {
+            card: card.parse()?,
+        }),
+        None => None,
+    };
+    Ok(virtax_network::Network::open(virtax_network::Settings {
+        gateway: flags.gateway,
+        this: underlay,
+        mtu: net::MTU,
+        name_servers: name_servers
+            .iter()
+            .filter_map(|server| server.parse().ok())
+            .take(4)
+            .collect(),
+        underlay,
+        pins: PathBuf::from(virtax_network::PIN_DIRECTORY),
+        outside,
+    })?)
+}
+
 fn vmm_program(given: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     match given {
         Some(program) => Ok(program),
@@ -430,6 +469,7 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
     let Configuration { common, own } = Configuration::load(&config)?;
     let name = NodeName::from(own.name.as_str());
     let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
+    let name_servers = common.name_servers.clone();
     let node = Node::Learner(Learner::Worker(Worker {
         name: own.name.clone(),
         at: own.at.clone(),
@@ -441,7 +481,7 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
                 State::new(virtax_storage::engine::SEGMENT, Vec::new())
             })?);
             let control = control::serve(local.clone(), flags.control.clone(), stop.clone());
-            let serving = serve(local, proof, &nodes, &own, flags, stop);
+            let serving = serve(local, None, proof, &nodes, &own, flags, stop);
             tokio::try_join!(control, serving)?;
         }
         None => {
@@ -465,8 +505,16 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
                 },
             )
             .await?;
+            let network = match flags.network {
+                true => Some(Arc::new(std::sync::Mutex::new(network(
+                    &flags,
+                    &own,
+                    &name_servers,
+                )?))),
+                false => None,
+            };
             let nodes = real.clone();
-            serve(real, proof, nodes.cluster(), &own, flags, stop).await?;
+            serve(real, network, proof, nodes.cluster(), &own, flags, stop).await?;
         }
     }
     Ok(())
@@ -474,6 +522,7 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
 
 async fn serve<C: cluster::Cluster>(
     cluster: Arc<C>,
+    network: Option<Arc<std::sync::Mutex<virtax_network::Network>>>,
     proof: virtax_cluster::proof::NodeProof,
     nodes: &virtax_cluster::Cluster,
     own: &virtax_cluster::Own,
@@ -502,6 +551,7 @@ async fn serve<C: cluster::Cluster>(
         spare: usize::try_from(own.worker().spare)?,
         sockets: sockets.clone(),
         maker: maker(cluster.node(), own, flags.pools.as_deref(), flags.scratch)?,
+        network,
     })?;
     tokio::try_join!(
         async {

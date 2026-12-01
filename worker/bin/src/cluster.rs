@@ -21,6 +21,10 @@ pub trait Cluster: Send + Sync + 'static {
     fn grant(&self, layer: &AnyLayer) -> impl Future<Output = Result<Placed, Refused>> + Send;
 
     fn usage(&self, usage: Usage) -> impl Future<Output = ()> + Send;
+
+    fn routes(&self, _tap: &dyn Fn(&str, &str) -> String) -> Option<virtax_network::Routes> {
+        None
+    }
 }
 
 pub struct Local {

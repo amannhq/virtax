@@ -99,6 +99,7 @@ pub struct Parts<C, P> {
     pub spare: usize,
     pub sockets: Sockets,
     pub maker: Option<Arc<dyn Maker>>,
+    pub network: Option<Arc<Mutex<virtax_network::Network>>>,
 }
 
 pub struct Worker<C, P> {
@@ -109,6 +110,7 @@ pub struct Worker<C, P> {
     saving: BTreeSet<MemoryLayerName>,
     making: Arc<Mutex<BTreeSet<VolumeName>>>,
     unmade: BTreeSet<VolumeName>,
+    routed: Option<virtax_network::Routes>,
 }
 
 fn fresh(of: &str) -> String {
@@ -174,6 +176,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             saving: BTreeSet::new(),
             making: Arc::default(),
             unmade: BTreeSet::new(),
+            routed: None,
         })
     }
 
@@ -322,6 +325,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
         }
         self.make_disks(&state);
+        self.route();
         if let Err(error) = self.give_up_layers() {
             tracing::error!("{error:#}");
         }
@@ -632,7 +636,19 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         for net in &wanted.shape.nets {
             let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
             entry.taps.push(tap.clone());
-            crate::vmm::make_tap(&tap)?;
+            match &self.parts.network {
+                Some(network) => {
+                    let address = net
+                        .address
+                        .parse()
+                        .with_context(|| format!("{} is not an address of a net", net.address))?;
+                    network
+                        .lock()
+                        .expect("the network is not poisoned")
+                        .tap(&tap.parse()?, address)?;
+                }
+                None => crate::vmm::make_tap(&tap)?,
+            }
         }
         let held = entry.clone();
         self.keep_held();
@@ -969,7 +985,20 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             tracing::info!(%id, region = %region.name, ?outcome, "a region is given up");
         }
         for tap in &held.taps {
-            crate::vmm::remove_tap(tap);
+            match &self.parts.network {
+                Some(network) => {
+                    let untapped = tap.parse().and_then(|tap| {
+                        network
+                            .lock()
+                            .expect("the network is not poisoned")
+                            .untap(&tap)
+                    });
+                    if let Err(error) = untapped {
+                        tracing::warn!(%tap, "the tap stays: {error:#}");
+                    }
+                }
+                None => crate::vmm::remove_tap(tap),
+            }
         }
         match leaving {
             Leaving::Stays => {
@@ -985,6 +1014,31 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         }
         self.keep_held();
         Ok(())
+    }
+
+    fn route(&mut self) {
+        let Some(network) = self.parts.network.clone() else {
+            return;
+        };
+        let prefix = self.parts.paths.taps.clone();
+        let Some(routes) = self
+            .parts
+            .cluster
+            .routes(&|machine, net| crate::vmm::tap_name(&prefix, machine, net))
+        else {
+            return;
+        };
+        if self.routed.as_ref() == Some(&routes) {
+            return;
+        }
+        match network
+            .lock()
+            .expect("the network is not poisoned")
+            .apply(&routes)
+        {
+            Ok(()) => self.routed = Some(routes),
+            Err(error) => tracing::error!("the routes are not applied: {error:#}"),
+        }
     }
 
     fn make_disks(&mut self, state: &State) {

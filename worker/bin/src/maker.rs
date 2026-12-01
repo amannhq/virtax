@@ -47,6 +47,9 @@ impl<C: Cluster> Hooks for ClusterHooks<C> {
     }
 }
 
+const ROOM: u64 = 1 << 30;
+const MIB: u64 = 1 << 20;
+
 pub struct Images {
     pub node: NodeName,
     pub pools: virtax_images::Pools,
@@ -102,16 +105,34 @@ impl Maker for Images {
             Source::Url { url } => virtax_images::Source::Url { url: url.clone() },
         };
         std::fs::create_dir_all(&self.scratch)?;
-        let made = virtax_images::make(
-            &source,
-            &engine::LayerName::from(layer.0.as_str()),
-            &virtax_images::Making {
-                node: engine::NodeName::from(self.node.0.as_str()),
-                pools: &self.pools,
-                scratch: &self.scratch,
-            },
-            Arc::new(Bridge(hooks)),
-        )?;
+        let layer = engine::LayerName::from(layer.0.as_str());
+        let making = virtax_images::Making {
+            node: engine::NodeName::from(self.node.0.as_str()),
+            pools: &self.pools,
+            scratch: &self.scratch,
+        };
+        let made =
+            match virtax_images::make(&source, &layer, &making, Arc::new(Bridge(hooks.clone()))) {
+                Err(virtax_images::MakeError::Finish(virtax_images::FinishError::TooSmall {
+                    size: 0,
+                    needs,
+                })) => {
+                    let source = match source {
+                        virtax_images::Source::Image {
+                            image,
+                            credentials,
+                            size: _,
+                        } => virtax_images::Source::Image {
+                            image,
+                            credentials,
+                            size: (needs + ROOM).next_multiple_of(MIB),
+                        },
+                        other => other,
+                    };
+                    virtax_images::make(&source, &layer, &making, Arc::new(Bridge(hooks)))?
+                }
+                made => made?,
+            };
         Ok(Made {
             size: made.size,
             says: made.says.map(says),

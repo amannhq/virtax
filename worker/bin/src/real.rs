@@ -235,6 +235,13 @@ impl Cluster for Real {
         Ok(placed)
     }
 
+    fn routes(&self, tap: &dyn Fn(&str, &str) -> String) -> Option<virtax_network::Routes> {
+        let (at, agreed) = self.cluster.repository().agreed();
+        let _ = agreed;
+        let state = self.cluster.repository().state();
+        Some(crate::net::routes(&state, at.0, &self.node, tap))
+    }
+
     async fn usage(&self, usage: Usage) {
         let request = cluster::UsageRequest {
             from: self.node.0.clone(),

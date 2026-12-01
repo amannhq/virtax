@@ -458,6 +458,7 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
         spare: 1,
         sockets: sockets.clone(),
         maker: Some(Arc::new(FakeMaker)),
+        network: None,
     })
     .unwrap();
     let working = tokio::spawn(worker.work(stop.clone()));
@@ -666,6 +667,7 @@ async fn a_restarted_worker_finds_its_machines_and_spare_vmms_again() {
             spare: 2,
             sockets,
             maker: None,
+            network: None,
         })
         .unwrap()
     };

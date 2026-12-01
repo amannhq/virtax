@@ -5415,6 +5415,7 @@ dependencies = [
  "virtax-host-module",
  "virtax-images",
  "virtax-machine",
+ "virtax-network",
  "virtax-program",
  "virtax-storage",
  "virtax-vmm",
