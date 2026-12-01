@@ -71,6 +71,15 @@ fn memory_in_use(meminfo: &str) -> Option<u64> {
     Some(total.saturating_sub(available))
 }
 
+/// How much of the memory not in use the kernel would first have to reclaim,
+/// the page cache above all: what it could hand out but has not free now. In
+/// use, reclaimable and free together are all of the host's memory.
+fn memory_reclaimable(meminfo: &str) -> Option<u64> {
+    let available = bytes(meminfo, "MemAvailable:")?;
+    let free = bytes(meminfo, "MemFree:")?;
+    Some(available.saturating_sub(free))
+}
+
 fn memory_total(meminfo: &str) -> Option<u64> {
     let kib: u64 = meminfo
         .lines()
@@ -115,6 +124,7 @@ pub async fn measure<C: Cluster>(cluster: Arc<C>, stop: CancellationToken) {
             cpus: u32::try_from(cpus).unwrap_or(u32::MAX),
             memory_total: memory_total(&read("/proc/meminfo")).unwrap_or(0),
             memory_in_use: memory_in_use(&read("/proc/meminfo")),
+            memory_reclaimable: memory_reclaimable(&read("/proc/meminfo")),
         };
         before = after;
         cluster.usage(usage).await;
@@ -130,6 +140,18 @@ mod tests {
         let meminfo = "MemTotal:       1000 kB\nMemFree:          10 kB\nMemAvailable:    250 kB\nCached:         600 kB\n";
         assert_eq!(memory_in_use(meminfo), Some(750 * 1024));
         assert_eq!(memory_in_use("MemTotal: 1000 kB\n"), None);
+    }
+
+    #[test]
+    fn reclaimable_memory_is_what_could_be_handed_out_but_is_not_free_and_the_three_make_the_whole()
+    {
+        let meminfo = "MemTotal:       1000 kB\nMemFree:          40 kB\nMemAvailable:    250 kB\nCached:         600 kB\n";
+        assert_eq!(memory_reclaimable(meminfo), Some(210 * 1024));
+        assert_eq!(
+            memory_in_use(meminfo).unwrap() + memory_reclaimable(meminfo).unwrap() + 40 * 1024,
+            memory_total(meminfo).unwrap()
+        );
+        assert_eq!(memory_reclaimable("MemAvailable: 250 kB\n"), None);
     }
 
     #[test]
