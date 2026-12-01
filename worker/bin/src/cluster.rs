@@ -26,6 +26,13 @@ pub trait Cluster: Send + Sync + 'static {
 
     fn position(&self) -> u64;
 
+    /// A number that grows whenever this node's view of the state changes:
+    /// a change agreed, or a report of this node's own made or forgotten,
+    /// which moves the view without moving [`Cluster::position`].
+    fn generation(&self) -> u64 {
+        self.position()
+    }
+
     fn register(&self, change: Change);
 
     fn decide(&self, change: Change) -> impl Future<Output = Result<(), String>> + Send;

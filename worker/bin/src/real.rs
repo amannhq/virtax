@@ -468,6 +468,10 @@ impl Cluster for Real {
         self.cluster.repository().agreed().0.0
     }
 
+    fn generation(&self) -> u64 {
+        *self.changed.borrow()
+    }
+
     fn register(&self, change: Change) {
         match reported::reporting(&change) {
             Reporting::Reported(reported) => self.propose(reported),

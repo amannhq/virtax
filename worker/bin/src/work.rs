@@ -681,7 +681,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// has. The work is woken when the task ends, so that what follows from
     /// it, and what was wanted of the machine meanwhile, is done then; a
     /// reconcile that changed nothing is quiet until the state moves on.
-    fn hand_out(&mut self, id: &MachineId, job: Job, state: &Arc<State>, at: u64) {
+    /// `seen` is the generation of this worker's view of the cluster that
+    /// `state` was read at: a reconcile that changed nothing is quiet only
+    /// until the view moves on, by a change agreed or by a report of this
+    /// worker's own made or forgotten.
+    fn hand_out(&mut self, id: &MachineId, job: Job, state: &Arc<State>, at: u64, seen: u64) {
         let slot = self.slots.entry(id.clone()).or_default();
         slot.trying = match &job {
             Job::Reconcile { wanted, .. } => Some(Box::new(asked(wanted))),
@@ -712,8 +716,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 && !back.failed
                 && was == now
                 && back.captured.is_empty()
-                && shared.parts.cluster.position() == at;
-            back.quiet = quiet.then_some(at);
+                && shared.parts.cluster.generation() == seen;
+            back.quiet = quiet.then_some(seen);
             let _ = shared.wake.send(());
             back
         }));
@@ -721,6 +725,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     async fn pass(&mut self, ticked: bool) {
         self.reap().await;
+        let seen = self.shared.parts.cluster.generation();
         let position = self.shared.parts.cluster.position();
         let state = Arc::new(self.shared.parts.cluster.state());
         let node = self.shared.node();
@@ -787,7 +792,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             if let Some(slot) = self.slots.get(&id)
                 && (slot.busy.is_some()
                     || (!ticked
-                        && slot.quiet == Some(position)
+                        && slot.quiet == Some(seen)
                         && !gone.contains(&id)
                         && !asked.contains(&id)))
             {
@@ -827,7 +832,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     }
                 }
             };
-            self.hand_out(&id, job, &state, position);
+            self.hand_out(&id, job, &state, position, seen);
         }
         self.asks.retain(|_, asks| !asks.is_empty());
         self.slots
