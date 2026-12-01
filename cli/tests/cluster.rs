@@ -168,3 +168,21 @@ async fn version_says_the_build_and_the_nodes_of_another() {
         "The cluster runs build b-1.\nThese nodes run another build: w-2, i-1.\n"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_shows_its_processors_and_memory_once_it_has_said_them() {
+    let fake = serve("127.42.0.31").await;
+    let output = fake.vx(&["node", "get", "w-1"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "         Name: w-1\n         Kind: worker\n      Address: w-1.example\n   Membership: serving\n    Placement: included\n       Health: alive\n   Processors: 8\n       Memory: 32 GiB\nMemory in use: 10 GiB\n Memory given: 40 GiB\n\n"
+    );
+    let output = fake.vx(&["node", "get", "w-2"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let shown = text(&output.stdout);
+    assert!(
+        !shown.contains("Processors") && !shown.contains("Memory"),
+        "{shown}"
+    );
+}
