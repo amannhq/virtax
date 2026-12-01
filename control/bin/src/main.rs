@@ -5,56 +5,61 @@ use std::sync::Arc;
 
 use clap::Parser;
 use tonic::transport::Server;
+use tower::Layer;
 use virtax_cluster::{Cluster, Configuration, Control, Node, ports};
 
 use crate::api::Api;
 
+mod access;
 mod api;
+mod certificate;
 mod cluster;
 mod disk;
 mod failure;
+mod gate;
+mod gateway;
+mod health;
+mod host;
+mod issuer;
 mod machine;
 mod network;
 mod point;
+mod port;
+mod range;
+mod secret;
+mod services;
+mod signing;
 mod things;
-use virtax_control_api::access::access_server::{self, AccessServer};
-use virtax_control_api::certificate::certificate_server::{self, CertificateServer};
+mod zone;
+use virtax_control_api::access::access_server::AccessServer;
+use virtax_control_api::certificate::certificate_server::CertificateServer;
 use virtax_control_api::cluster::cluster_server::ClusterServer;
 use virtax_control_api::disk::disk_server::DiskServer;
 use virtax_control_api::fs::fs_server::{self, FsServer};
-use virtax_control_api::gateway::gateway_server::{self, GatewayServer};
-use virtax_control_api::guest_service::guest_service_server::{self, GuestServiceServer};
-use virtax_control_api::host::host_server::{self, HostServer};
-use virtax_control_api::host_service::host_service_server::{self, HostServiceServer};
+use virtax_control_api::gateway::gateway_server::GatewayServer;
+use virtax_control_api::guest_service::guest_service_server::GuestServiceServer;
+use virtax_control_api::host::host_server::HostServer;
+use virtax_control_api::host_service::host_service_server::HostServiceServer;
 use virtax_control_api::inside::inside_server::{self, InsideServer};
-use virtax_control_api::issuer::issuer_server::{self, IssuerServer};
+use virtax_control_api::issuer::issuer_server::IssuerServer;
 use virtax_control_api::machine::machine_server::MachineServer;
 use virtax_control_api::network::network_server::NetworkServer;
 use virtax_control_api::point::point_server::PointServer;
-use virtax_control_api::port::port_server::{self, PortServer};
-use virtax_control_api::range::range_server::{self, RangeServer};
-use virtax_control_api::secret::secret_server::{self, SecretServer};
-use virtax_control_api::zone::zone_server::{self, ZoneServer};
+use virtax_control_api::port::port_server::PortServer;
+use virtax_control_api::range::range_server::RangeServer;
+use virtax_control_api::secret::secret_server::SecretServer;
+use virtax_control_api::zone::zone_server::ZoneServer;
 
 #[derive(Parser)]
 struct Flags {
     #[arg(long)]
     config: PathBuf,
+    #[arg(long)]
+    open: bool,
 }
 
-impl range_server::Range for Api {}
-impl port_server::Port for Api {}
-impl gateway_server::Gateway for Api {}
-impl host_server::Host for Api {}
-impl zone_server::Zone for Api {}
-impl issuer_server::Issuer for Api {}
-impl certificate_server::Certificate for Api {}
-impl host_service_server::HostService for Api {}
-impl guest_service_server::GuestService for Api {}
 impl inside_server::Inside for Api {}
 impl fs_server::Fs for Api {}
-impl secret_server::Secret for Api {}
-impl access_server::Access for Api {}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -77,30 +82,34 @@ async fn run(flags: Flags) -> anyhow::Result<()> {
     let cluster = Cluster::start(node, common, &own.keep.join("control")).await?;
     let replica = cluster.replica();
     let nodes = cluster.nodes();
-    let api = Api::new(Arc::new(cluster));
+    let open = flags.open;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let api = Api::new(Arc::new(cluster), open);
 
+    let gate = gate::Gate::new(api.clone(), open);
     let stop = virtax_program::stop_on_signals()?;
+    tokio::spawn(health::check(api.clone(), stop.clone()));
     tokio::try_join!(
         virtax_program::serve_tcp(
             Server::builder()
-                .add_service(ClusterServer::new(api.clone()))
-                .add_service(NetworkServer::new(api.clone()))
-                .add_service(DiskServer::new(api.clone()))
-                .add_service(MachineServer::new(api.clone()))
-                .add_service(PointServer::new(api.clone()))
-                .add_service(RangeServer::new(api.clone()))
-                .add_service(PortServer::new(api.clone()))
-                .add_service(GatewayServer::new(api.clone()))
-                .add_service(HostServer::new(api.clone()))
-                .add_service(ZoneServer::new(api.clone()))
-                .add_service(IssuerServer::new(api.clone()))
-                .add_service(CertificateServer::new(api.clone()))
-                .add_service(SecretServer::new(api.clone()))
-                .add_service(AccessServer::new(api.clone()))
-                .add_service(HostServiceServer::new(api.clone()))
-                .add_service(GuestServiceServer::new(api.clone()))
-                .add_service(InsideServer::new(api.clone()))
-                .add_service(FsServer::new(api)),
+                .add_service(gate.layer(ClusterServer::new(api.clone())))
+                .add_service(gate.layer(NetworkServer::new(api.clone())))
+                .add_service(gate.layer(DiskServer::new(api.clone())))
+                .add_service(gate.layer(MachineServer::new(api.clone())))
+                .add_service(gate.layer(PointServer::new(api.clone())))
+                .add_service(gate.layer(RangeServer::new(api.clone())))
+                .add_service(gate.layer(PortServer::new(api.clone())))
+                .add_service(gate.layer(GatewayServer::new(api.clone())))
+                .add_service(gate.layer(HostServer::new(api.clone())))
+                .add_service(gate.layer(ZoneServer::new(api.clone())))
+                .add_service(gate.layer(IssuerServer::new(api.clone())))
+                .add_service(gate.layer(CertificateServer::new(api.clone())))
+                .add_service(gate.layer(SecretServer::new(api.clone())))
+                .add_service(gate.layer(AccessServer::new(api.clone())))
+                .add_service(gate.layer(HostServiceServer::new(api.clone())))
+                .add_service(gate.layer(GuestServiceServer::new(api.clone())))
+                .add_service(gate.layer(InsideServer::new(api.clone())))
+                .add_service(gate.layer(FsServer::new(api))),
             SocketAddr::new(own.listen, virtax_control_api::PORT),
             stop.clone(),
         ),

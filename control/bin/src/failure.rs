@@ -44,3 +44,7 @@ pub fn no_leader() -> Status {
         &virtax_cluster::proto::NoLeader {},
     )
 }
+
+pub fn refused<F: virtax_cluster::apply::Failure>(failure: &F) -> Status {
+    self::failure(F::CLASS.code(), F::REASON, F::NAME, failure)
+}

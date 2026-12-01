@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use virtax_cluster::proto::{ApiKey, Placed};
+use virtax_cluster::proto::{ApiKey, Certificate, Gateway, Host, Placed, PublicPort, Zone};
 use virtax_machine::proto::{Disk, Matching, Network, Point, SecretStore};
 
 pub trait Described {
@@ -27,7 +27,19 @@ macro_rules! described {
     )*};
 }
 
-described!(Network, Disk, Point, SecretStore, Placed, ApiKey);
+described!(
+    Network,
+    Disk,
+    Point,
+    SecretStore,
+    Placed,
+    ApiKey,
+    PublicPort,
+    Gateway,
+    Host,
+    Zone,
+    Certificate
+);
 
 pub fn matches(thing: &impl Described, by: Option<&Matching>) -> bool {
     let Some(by) = by else { return true };

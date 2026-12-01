@@ -5,6 +5,7 @@ package virtax.cluster;
 import "google/protobuf/timestamp.proto";
 import "virtax/machine/model.proto";
 import "virtax/cluster/access.proto";
+import "virtax/cluster/ingress.proto";
 
 enum NodeKind {
   NODE_KIND_INGRESS = 0;
@@ -350,4 +351,217 @@ message NoSuchKey {
 
 message Malformed {
   string what = 1;
+}
+
+message Allocation {
+  RangeConfig range = 1;
+  Protocol protocol = 2;
+  optional string address = 3;
+  virtax.machine.PortOrRange port = 4;
+  uint64 seed = 5;
+}
+
+message AllocatePort {
+  string id = 1;
+  google.protobuf.Timestamp made = 2;
+  Allocation ask = 3;
+  Target to = 4;
+  virtax.machine.AddressBlocks from = 5;
+  virtax.machine.Described described = 6;
+}
+
+message UpdatePort {
+  string port = 1;
+  virtax.machine.Described described = 2;
+}
+
+message PointPort {
+  string port = 1;
+  Target to = 2;
+}
+
+message AllowPort {
+  string port = 1;
+  virtax.machine.AddressBlocks from = 2;
+}
+
+message ReleasePort {
+  string port = 1;
+}
+
+message NewSshKey {
+  string id = 1;
+  google.protobuf.Timestamp made = 2;
+  string key = 3;
+  string fingerprint = 4;
+  repeated string users = 5;
+  virtax.machine.Described described = 6;
+}
+
+message CreateGateway {
+  string id = 1;
+  google.protobuf.Timestamp made = 2;
+  Allocation ask = 3;
+  optional string to = 4;
+  virtax.machine.AddressBlocks from = 5;
+  repeated NewSshKey keys = 6;
+  Gateway.HostKey host_key = 7;
+  bytes sealed_host_key = 8;
+  virtax.machine.Described described = 9;
+}
+
+message UpdateGateway {
+  string gateway = 1;
+  virtax.machine.Described described = 2;
+}
+
+message PointGateway {
+  string gateway = 1;
+  optional string to = 2;
+}
+
+message AllowGateway {
+  string gateway = 1;
+  virtax.machine.AddressBlocks from = 2;
+}
+
+message AuthorizeSshKey {
+  string gateway = 1;
+  NewSshKey key = 2;
+}
+
+message RevokeSshKey {
+  string gateway = 1;
+  string key = 2;
+}
+
+message RemoveGateway {
+  string gateway = 1;
+}
+
+enum Proof {
+  PROOF_SIGNED = 0;
+  PROOF_HTTP_01 = 1;
+  PROOF_DNS_01 = 2;
+}
+
+message IssuerChosen {
+  string name = 1;
+  Proof proof = 2;
+}
+
+message IssuedFor {
+  string id = 1;
+  google.protobuf.Timestamp made = 2;
+  IssuerChosen issuer = 3;
+}
+
+message HostCertificate {
+  oneof choice {
+    string certificate = 1;
+    IssuedFor issued = 2;
+  }
+}
+
+message CreateHost {
+  string id = 1;
+  google.protobuf.Timestamp made = 2;
+  string hostname = 3;
+  Mode mode = 4;
+  HostTarget to = 5;
+  HostCertificate certificate = 6;
+  virtax.machine.AddressBlocks from = 7;
+  optional bool proxy_protocol = 8;
+  virtax.machine.Described described = 9;
+}
+
+message UpdateHost {
+  string host = 1;
+  virtax.machine.Described described = 2;
+}
+
+message PointHost {
+  string host = 1;
+  HostTarget to = 2;
+}
+
+message CertifyHost {
+  string host = 1;
+  HostCertificate certificate = 2;
+}
+
+message AllowHost {
+  string host = 1;
+  virtax.machine.AddressBlocks from = 2;
+}
+
+message ProxyHost {
+  string host = 1;
+  bool on = 2;
+}
+
+message RemoveHost {
+  string host = 1;
+}
+
+message CreateZone {
+  string id = 1;
+  google.protobuf.Timestamp made = 2;
+  string domain = 3;
+  repeated string name_servers = 4;
+  virtax.machine.Described described = 5;
+}
+
+message UpdateZone {
+  string zone = 1;
+  virtax.machine.Described described = 2;
+}
+
+message SetRecord {
+  string zone = 1;
+  string name = 2;
+  RecordKind kind = 3;
+  repeated string values = 4;
+  uint64 ttl = 5;
+}
+
+message UnsetRecord {
+  string zone = 1;
+  string name = 2;
+  RecordKind kind = 3;
+}
+
+message RemoveZone {
+  string zone = 1;
+}
+
+message GivenCertificate {
+  string id = 1;
+  google.protobuf.Timestamp made = 2;
+  virtax.machine.SecretRef certificate = 3;
+  virtax.machine.SecretRef key = 4;
+  repeated string hostnames = 5;
+  google.protobuf.Timestamp expires = 6;
+  virtax.machine.Described described = 7;
+}
+
+message IssueCertificate {
+  string id = 1;
+  google.protobuf.Timestamp made = 2;
+  repeated string hostnames = 3;
+  IssuerChosen issuer = 4;
+  virtax.machine.Described described = 5;
+}
+
+message UpdateCertificate {
+  string certificate = 1;
+  virtax.machine.Described described = 2;
+}
+
+message RenewCertificate {
+  string certificate = 1;
+}
+
+message RemoveCertificate {
+  string certificate = 1;
 }

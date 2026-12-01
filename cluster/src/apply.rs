@@ -133,6 +133,12 @@ named! {
     proto::SignedOut => "virtax.cluster.SignedOut",
     proto::Started => "virtax.cluster.Started",
     proto::Noted => "virtax.cluster.Noted",
+    proto::PublicPort => "virtax.cluster.PublicPort",
+    proto::Gateway => "virtax.cluster.Gateway",
+    proto::SshKey => "virtax.cluster.SshKey",
+    proto::Host => "virtax.cluster.Host",
+    proto::Zone => "virtax.cluster.Zone",
+    proto::Certificate => "virtax.cluster.Certificate",
 }
 
 failures! {
@@ -166,6 +172,36 @@ failures! {
     proto::NotWorker => "virtax.cluster.NotWorker", Invalid, "the node is not a worker";
     proto::NoSuchKey => "virtax.cluster.NoSuchKey", Missing, "no such API key";
     proto::Malformed => "virtax.cluster.Malformed", Invalid, "the change does not carry what applying it needs";
+    proto::NoSuchRange => "virtax.cluster.NoSuchRange", Missing, "no such range";
+    proto::NoSuchPort => "virtax.cluster.NoSuchPort", Missing, "no such public port";
+    proto::NotInRange => "virtax.cluster.NotInRange", Invalid, "the address is not one of the range's";
+    proto::NotForPorts => "virtax.cluster.NotForPorts", Invalid, "the range's addresses are for hosts, and none of their ports is given out";
+    proto::PortTaken => "virtax.cluster.PortTaken", Conflict, "the port is taken";
+    proto::NoFreePort => "virtax.cluster.NoFreePort", Exhausted, "no port is free";
+    proto::NoSuchGateway => "virtax.cluster.NoSuchGateway", Missing, "no such gateway";
+    proto::NoSuchSshKey => "virtax.cluster.NoSuchSshKey", Missing, "the gateway has no such key";
+    proto::NotAKey => "virtax.cluster.NotAKey", Invalid, "this is not a public key in OpenSSH's form";
+    proto::KeyTwice => "virtax.cluster.KeyTwice", Conflict, "the gateway has this key already";
+    proto::NoSuchHost => "virtax.cluster.NoSuchHost", Missing, "no such host";
+    proto::HostNameTaken => "virtax.cluster.HostNameTaken", Conflict, "another host has this name in DNS";
+    proto::Unneeded => "virtax.cluster.Unneeded", Invalid, "a host that passes TLS through has no certificate";
+    proto::NoSuchZone => "virtax.cluster.NoSuchZone", Missing, "no such zone";
+    proto::NoSuchRecord => "virtax.cluster.NoSuchRecord", Missing, "the zone has no such record";
+    proto::ZoneTaken => "virtax.cluster.ZoneTaken", Conflict, "another zone already covers this name, or a name under it";
+    proto::NotInZone => "virtax.cluster.NotInZone", Invalid, "the name is not in the zone";
+    proto::MadeByCluster => "virtax.cluster.MadeByCluster", Conflict, "the cluster made this record, and only the cluster changes it";
+    proto::ZoneInUse => "virtax.cluster.ZoneInUse", Conflict, "hosts or certificates still use names in the zone";
+    proto::NoSuchIssuer => "virtax.cluster.NoSuchIssuer", Missing, "the configuration has no such issuer";
+    proto::NoSuchCertificate => "virtax.cluster.NoSuchCertificate", Missing, "no such certificate";
+    proto::NoIssuer => "virtax.cluster.NoIssuer", Invalid, "no certificate and no issuer were given, and the configuration names no default issuer";
+    proto::OutsideZones => "virtax.cluster.OutsideZones", Invalid, "an issuer that proves over DNS can only get names in the cluster's zones";
+    proto::NotCovered => "virtax.cluster.NotCovered", Invalid, "the certificate does not cover the host's name in DNS";
+    proto::CannotProveWildcard => "virtax.cluster.CannotProveWildcard", Invalid, "an ACME issuer proving over HTTP cannot get a certificate for a wildcard";
+    proto::NotACertificate => "virtax.cluster.NotACertificate", Invalid, "the secrets do not hold a certificate and the key that goes with it";
+    proto::NotIssued => "virtax.cluster.NotIssued", Invalid, "only a certificate from an issuer can be got anew";
+    proto::CertificateInUse => "virtax.cluster.CertificateInUse", Conflict, "hosts still show the certificate";
+    proto::NoSuchHostService => "virtax.cluster.NoSuchHostService", Missing, "the configuration has no such host service";
+    proto::NoSuchGuestService => "virtax.cluster.NoSuchGuestService", Missing, "the configuration has no such guest service";
 }
 
 pub struct Limits {
@@ -212,7 +248,13 @@ described_things!(
     model::Point,
     model::SecretStore,
     proto::Placed,
-    proto::ApiKey
+    proto::ApiKey,
+    proto::PublicPort,
+    proto::Gateway,
+    proto::SshKey,
+    proto::Host,
+    proto::Zone,
+    proto::Certificate
 );
 
 pub fn within_limits(described: &model::Described) -> Result<(), model::OverLimit> {
@@ -416,6 +458,35 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
                 signed_out: change.person,
             }))
         }
+        Change::AllocatePort(change) => public::allocate_port(state, change),
+        Change::UpdatePort(change) => public::update_port(state, change),
+        Change::PointPort(change) => public::point_port(state, change),
+        Change::AllowPort(change) => public::allow_port(state, change),
+        Change::ReleasePort(change) => public::release_port(state, change),
+        Change::CreateGateway(change) => public::create_gateway(state, change),
+        Change::UpdateGateway(change) => public::update_gateway(state, change),
+        Change::PointGateway(change) => public::point_gateway(state, change),
+        Change::AllowGateway(change) => public::allow_gateway(state, change),
+        Change::AuthorizeSshKey(change) => public::authorize(state, change),
+        Change::RevokeSshKey(change) => public::revoke(state, change),
+        Change::RemoveGateway(change) => public::remove_gateway(state, change),
+        Change::CreateHost(change) => public::create_host(state, change),
+        Change::UpdateHost(change) => public::update_host(state, change),
+        Change::PointHost(change) => public::point_host(state, change),
+        Change::CertifyHost(change) => public::certify_host(state, change),
+        Change::AllowHost(change) => public::allow_host(state, change),
+        Change::ProxyHost(change) => public::proxy_host(state, change),
+        Change::RemoveHost(change) => public::remove_host(state, change),
+        Change::CreateZone(change) => public::create_zone(state, change),
+        Change::UpdateZone(change) => public::update_zone(state, change),
+        Change::SetRecord(change) => public::set_record(state, change),
+        Change::UnsetRecord(change) => public::unset_record(state, change),
+        Change::RemoveZone(change) => public::remove_zone(state, change),
+        Change::GivenCertificate(change) => public::given_certificate(state, change),
+        Change::IssueCertificate(change) => public::issue_certificate(state, change),
+        Change::UpdateCertificate(change) => public::update_certificate(state, change),
+        Change::RenewCertificate(change) => public::renew_certificate(state, change),
+        Change::RemoveCertificate(change) => public::remove_certificate(state, change),
     }
 }
 
@@ -1326,6 +1397,7 @@ fn remove_machine(state: &mut proto::State, change: proto::RemoveMachine) -> App
     state
         .regions
         .retain(|region| region.machine != change.machine);
+    public::forget_machine(state, &change.machine);
     settle_drains(state);
     Ok(removed(change.machine))
 }
@@ -1963,6 +2035,10 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     settle_drains(state);
     Ok(answer)
 }
+
+mod public;
+
+pub use public::{Block, covers, dns_name, under};
 
 #[cfg(test)]
 mod tests {

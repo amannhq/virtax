@@ -1,23 +1,9 @@
 use std::net::SocketAddr;
 
-use virtax_control_api::access::access_client::AccessClient;
-use virtax_control_api::certificate::certificate_client::CertificateClient;
 use virtax_control_api::fs::fs_client::FsClient;
-use virtax_control_api::gateway::gateway_client::GatewayClient;
-use virtax_control_api::guest_service::guest_service_client::GuestServiceClient;
-use virtax_control_api::host::host_client::HostClient;
-use virtax_control_api::host_service::host_service_client::HostServiceClient;
 use virtax_control_api::inside::inside_client::InsideClient;
-use virtax_control_api::issuer::issuer_client::IssuerClient;
 use virtax_control_api::machine::machine_client::MachineClient;
-use virtax_control_api::port::port_client::PortClient;
-use virtax_control_api::range::range_client::RangeClient;
-use virtax_control_api::secret::secret_client::SecretClient;
-use virtax_control_api::zone::zone_client::ZoneClient;
-use virtax_control_api::{
-    PORT, access, certificate, fs, gateway, guest_service, host, host_service, inside, issuer,
-    machine, port, range, secret, zone,
-};
+use virtax_control_api::{PORT, fs, inside, machine};
 use virtax_program::testing::{Running, loopback, tcp, unimplemented};
 
 #[tokio::test]
@@ -46,199 +32,10 @@ async fn answers_what_is_not_built_yet_unimplemented_and_stops() {
     .unwrap();
     let mut running = Running::start(
         env!("CARGO_BIN_EXE_virtax-control"),
-        &["--config", config.to_str().unwrap()],
+        &["--config", config.to_str().unwrap(), "--open"],
     );
 
     let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
-
-    let mut range_api = RangeClient::new(api.clone());
-    unimplemented(range_api.get(range::GetRequest::default()).await);
-    unimplemented(range_api.list(range::ListRequest::default()).await);
-
-    let mut port_api = PortClient::new(api.clone());
-    unimplemented(port_api.allocate(port::AllocateRequest::default()).await);
-    unimplemented(port_api.get(port::GetRequest::default()).await);
-    unimplemented(port_api.list(port::ListRequest::default()).await);
-    unimplemented(port_api.update(port::UpdateRequest::default()).await);
-    unimplemented(port_api.point(port::PointRequest::default()).await);
-    unimplemented(port_api.allow(port::AllowRequest::default()).await);
-    unimplemented(port_api.release(port::ReleaseRequest::default()).await);
-
-    let mut gateway_api = GatewayClient::new(api.clone());
-    unimplemented(gateway_api.create(gateway::CreateRequest::default()).await);
-    unimplemented(gateway_api.get(gateway::GetRequest::default()).await);
-    unimplemented(gateway_api.list(gateway::ListRequest::default()).await);
-    unimplemented(gateway_api.update(gateway::UpdateRequest::default()).await);
-    unimplemented(gateway_api.point(gateway::PointRequest::default()).await);
-    unimplemented(gateway_api.allow(gateway::AllowRequest::default()).await);
-    unimplemented(
-        gateway_api
-            .authorize(gateway::AuthorizeRequest::default())
-            .await,
-    );
-    unimplemented(gateway_api.revoke(gateway::RevokeRequest::default()).await);
-    unimplemented(gateway_api.remove(gateway::RemoveRequest::default()).await);
-
-    let mut host_api = HostClient::new(api.clone());
-    unimplemented(host_api.create(host::CreateRequest::default()).await);
-    unimplemented(host_api.get(host::GetRequest::default()).await);
-    unimplemented(host_api.list(host::ListRequest::default()).await);
-    unimplemented(host_api.update(host::UpdateRequest::default()).await);
-    unimplemented(host_api.point(host::PointRequest::default()).await);
-    unimplemented(host_api.certify(host::CertifyRequest::default()).await);
-    unimplemented(host_api.allow(host::AllowRequest::default()).await);
-    unimplemented(
-        host_api
-            .proxy_protocol(host::ProxyProtocolRequest::default())
-            .await,
-    );
-    unimplemented(host_api.ready(host::ReadyRequest::default()).await);
-    unimplemented(host_api.remove(host::RemoveRequest::default()).await);
-
-    let mut zone_api = ZoneClient::new(api.clone());
-    unimplemented(zone_api.create(zone::CreateRequest::default()).await);
-    unimplemented(zone_api.get(zone::GetRequest::default()).await);
-    unimplemented(zone_api.list(zone::ListRequest::default()).await);
-    unimplemented(zone_api.update(zone::UpdateRequest::default()).await);
-    unimplemented(zone_api.set(zone::SetRequest::default()).await);
-    unimplemented(zone_api.unset(zone::UnsetRequest::default()).await);
-    unimplemented(zone_api.remove(zone::RemoveRequest::default()).await);
-
-    let mut issuer_api = IssuerClient::new(api.clone());
-    unimplemented(issuer_api.get(issuer::GetRequest::default()).await);
-    unimplemented(issuer_api.list(issuer::ListRequest::default()).await);
-
-    let mut certificate_api = CertificateClient::new(api.clone());
-    unimplemented(
-        certificate_api
-            .given(certificate::GivenRequest::default())
-            .await,
-    );
-    unimplemented(
-        certificate_api
-            .issue(certificate::IssueRequest::default())
-            .await,
-    );
-    unimplemented(
-        certificate_api
-            .get(certificate::GetRequest::default())
-            .await,
-    );
-    unimplemented(
-        certificate_api
-            .list(certificate::ListRequest::default())
-            .await,
-    );
-    unimplemented(
-        certificate_api
-            .update(certificate::UpdateRequest::default())
-            .await,
-    );
-    unimplemented(
-        certificate_api
-            .ready(certificate::ReadyRequest::default())
-            .await,
-    );
-    unimplemented(
-        certificate_api
-            .renew(certificate::RenewRequest::default())
-            .await,
-    );
-    unimplemented(
-        certificate_api
-            .remove(certificate::RemoveRequest::default())
-            .await,
-    );
-
-    let mut secret_api = SecretClient::new(api.clone());
-    unimplemented(
-        secret_api
-            .create_store(secret::CreateStoreRequest::default())
-            .await,
-    );
-    unimplemented(
-        secret_api
-            .get_store(secret::GetStoreRequest::default())
-            .await,
-    );
-    unimplemented(
-        secret_api
-            .list_stores(secret::ListStoresRequest::default())
-            .await,
-    );
-    unimplemented(
-        secret_api
-            .update_store(secret::UpdateStoreRequest::default())
-            .await,
-    );
-    unimplemented(secret_api.set(secret::SetRequest::default()).await);
-    unimplemented(secret_api.set_all(secret::SetAllRequest::default()).await);
-    unimplemented(secret_api.remove(secret::RemoveRequest::default()).await);
-    unimplemented(
-        secret_api
-            .remove_store(secret::RemoveStoreRequest::default())
-            .await,
-    );
-
-    let mut access_api = AccessClient::new(api.clone());
-    unimplemented(
-        access_api
-            .provider(access::ProviderRequest::default())
-            .await,
-    );
-    unimplemented(access_api.begin(access::BeginRequest::default()).await);
-    unimplemented(access_api.finish(access::FinishRequest::default()).await);
-    unimplemented(access_api.pair(access::PairRequest::default()).await);
-    unimplemented(access_api.pairing(access::PairingRequest::default()).await);
-    unimplemented(access_api.approve(access::ApproveRequest::default()).await);
-    unimplemented(access_api.paired(access::PairedRequest::default()).await);
-    unimplemented(access_api.me(access::MeRequest::default()).await);
-    unimplemented(access_api.sign_out(access::SignOutRequest::default()).await);
-    unimplemented(
-        access_api
-            .create_key(access::CreateKeyRequest::default())
-            .await,
-    );
-    unimplemented(access_api.get_key(access::GetKeyRequest::default()).await);
-    unimplemented(
-        access_api
-            .list_keys(access::ListKeysRequest::default())
-            .await,
-    );
-    unimplemented(
-        access_api
-            .update_key(access::UpdateKeyRequest::default())
-            .await,
-    );
-    unimplemented(
-        access_api
-            .revoke_key(access::RevokeKeyRequest::default())
-            .await,
-    );
-
-    let mut host_service_api = HostServiceClient::new(api.clone());
-    unimplemented(
-        host_service_api
-            .get(host_service::GetRequest::default())
-            .await,
-    );
-    unimplemented(
-        host_service_api
-            .list(host_service::ListRequest::default())
-            .await,
-    );
-
-    let mut guest_service_api = GuestServiceClient::new(api.clone());
-    unimplemented(
-        guest_service_api
-            .get(guest_service::GetRequest::default())
-            .await,
-    );
-    unimplemented(
-        guest_service_api
-            .list(guest_service::ListRequest::default())
-            .await,
-    );
 
     let mut inside_api = InsideClient::new(api.clone());
     unimplemented(
@@ -289,21 +86,6 @@ async fn answers_what_is_not_built_yet_unimplemented_and_stops() {
             .await,
     );
 
-    drop((
-        range_api,
-        port_api,
-        gateway_api,
-        host_api,
-        zone_api,
-        issuer_api,
-        certificate_api,
-        secret_api,
-        access_api,
-        host_service_api,
-        guest_service_api,
-        inside_api,
-        fs_api,
-        machines,
-    ));
+    drop((inside_api, fs_api, machines));
     assert!(running.stop().await.success());
 }
