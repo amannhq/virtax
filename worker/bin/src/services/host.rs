@@ -267,7 +267,11 @@ impl Hosts {
             .split_first()
             .context("neither the configuration nor the image says what to run")?;
         let files = place.files();
-        let mut command = Command::new(inside(&files, program));
+        let path = inside(&files, program);
+        if user.is_some() {
+            may_listen_on_low_ports(&files, &path)?;
+        }
+        let mut command = Command::new(&path);
         command
             .args(args)
             .arg(format!("--listen={}", service.at))
@@ -296,6 +300,55 @@ impl Hosts {
         tracing::info!(service = name, pid, at = %service.at, "a host service runs");
         Ok(Process::Child(child))
     }
+}
+
+const CAP_NET_BIND_SERVICE: u32 = 10;
+const VFS_CAP_REVISION_2: u32 = 0x0200_0000;
+const VFS_CAP_FLAGS_EFFECTIVE: u32 = 0x0000_0001;
+
+/// The file capability that lets a program listen on a port below 1024, and
+/// gives it nothing else: `CAP_NET_BIND_SERVICE`, permitted and effective.
+fn low_ports() -> Vec<u8> {
+    [
+        VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE,
+        1 << CAP_NET_BIND_SERVICE,
+        0,
+        0,
+        0,
+    ]
+    .iter()
+    .flat_map(|word| word.to_le_bytes())
+    .collect()
+}
+
+/// Lets the service's program, which lies inside its files, listen on a port
+/// below 1024, its address's own ports being the service's to serve; the
+/// capability goes with the file, so it is set again after the files change
+/// hands.
+fn may_listen_on_low_ports(files: &Path, program: &Path) -> anyhow::Result<()> {
+    let real = fs::canonicalize(program)
+        .with_context(|| format!("{} cannot be found", program.display()))?;
+    if !real.starts_with(fs::canonicalize(files)?) {
+        bail!("{} leads outside the service's files", program.display());
+    }
+    let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(real.as_os_str()))?;
+    let value = low_ports();
+    // SAFETY: the path and the name are NUL-terminated and live across the call,
+    // and the value is a live buffer of the length given.
+    let set = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            c"security.capability".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    if set != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("{} cannot be let listen on a low port", real.display()));
+    }
+    Ok(())
 }
 
 /// Whether the service's address is one of this worker's, so that it can

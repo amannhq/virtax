@@ -266,6 +266,7 @@ async fn as_root_a_host_service_runs_as_its_own_user_and_in_no_other_group() {
         std::os::unix::fs::MetadataExt::uid(&fs::metadata(directory.join("files")).unwrap()),
         NOBODY
     );
+    assert_eq!(capability(&directory.join("files/bin/serve")), low_ports());
     stop.cancel();
 }
 
@@ -293,4 +294,41 @@ async fn a_host_service_whose_address_is_not_on_the_worker_waits_and_is_not_star
     );
     on_this_worker(&trial.service("")).unwrap();
     stop.cancel();
+}
+
+fn capability(program: &Path) -> Vec<u8> {
+    let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(program.as_os_str()))
+        .unwrap();
+    let mut value = vec![0u8; 64];
+    // SAFETY: the path and the name are NUL-terminated and live across the call,
+    // and the buffer is live and as long as the length given.
+    let read = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            c"security.capability".as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+        )
+    };
+    value.truncate(usize::try_from(read).unwrap_or(0));
+    value
+}
+
+#[test]
+fn a_program_that_leads_outside_the_services_files_gets_no_capability() {
+    let place = tempfile::tempdir().unwrap();
+    let files = place.path().join("files");
+    fs::create_dir_all(files.join("bin")).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/true", files.join("bin/away")).unwrap();
+    let refused = may_listen_on_low_ports(&files, &files.join("bin/away")).unwrap_err();
+    assert!(refused.to_string().contains("leads outside"), "{refused}");
+    assert!(capability(Path::new("/usr/bin/true")).is_empty());
+}
+
+#[test]
+fn the_capability_is_cap_net_bind_service_alone_permitted_and_effective() {
+    assert_eq!(
+        low_ports(),
+        [1, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
 }
