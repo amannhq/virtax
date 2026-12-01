@@ -447,12 +447,6 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
         match done {
             Ok(Some(to)) => {
                 wait = Duration::from_millis(50);
-                {
-                    let mut log = layer.log();
-                    log.pushed = to;
-                    log.failure = None;
-                }
-                layer.changed.notify_all();
                 let marker = Pushed {
                     tag: layer.tag,
                     through: to,
@@ -468,6 +462,12 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     layer: layer.name.clone(),
                     through: to,
                 });
+                {
+                    let mut log = layer.log();
+                    log.pushed = to;
+                    log.failure = None;
+                }
+                layer.changed.notify_all();
             }
             Ok(None) => return,
             Err(EngineError::Stopped) => return,

@@ -82,6 +82,7 @@ pub struct LayerStore {
     have: Box<[AtomicU64]>,
     have_file: Mutex<Option<File>>,
     fetching: Mutex<HashMap<u64, Arc<Fetch>>>,
+    fetched: Condvar,
     writer: Mutex<mpsc::Sender<Stored>>,
 }
 
@@ -176,6 +177,7 @@ impl LayerStore {
             have,
             have_file: Mutex::new(None),
             fetching: Mutex::new(HashMap::new()),
+            fetched: Condvar::new(),
             writer: Mutex::new(writer),
         });
         if keep {
@@ -451,9 +453,7 @@ impl LayerStore {
             Err(failure) => {
                 tracing::warn!(layer = self.name, chunk = fetch.chunk, %failure, "a piece of a chunk did not come");
                 state.pieces[first] = PieceState::Failed(failure);
-                if let Ok(mut fetching) = self.fetching.lock() {
-                    fetching.remove(&fetch.chunk);
-                }
+                self.fetch_ended(fetch.chunk);
                 false
             }
         };
@@ -465,10 +465,8 @@ impl LayerStore {
                 fetch: Arc::clone(fetch),
             };
             let sent = self.writer.lock().map(|writer| writer.send(stored).is_ok());
-            if !matches!(sent, Ok(true))
-                && let Ok(mut fetching) = self.fetching.lock()
-            {
-                fetching.remove(&fetch.chunk);
+            if !matches!(sent, Ok(true)) {
+                self.fetch_ended(fetch.chunk);
             }
         }
     }
@@ -478,8 +476,25 @@ impl LayerStore {
         if let Err(error) = &kept {
             tracing::warn!(layer = self.name, chunk = fetch.chunk, %error, "a fetched chunk was not kept");
         }
+        self.fetch_ended(fetch.chunk);
+    }
+
+    fn fetch_ended(&self, chunk: u64) {
         if let Ok(mut fetching) = self.fetching.lock() {
-            fetching.remove(&fetch.chunk);
+            fetching.remove(&chunk);
+        }
+        self.fetched.notify_all();
+    }
+
+    pub fn fetches_ended(&self) {
+        let Ok(mut fetching) = self.fetching.lock() else {
+            return;
+        };
+        while !fetching.is_empty() {
+            fetching = match self.fetched.wait(fetching) {
+                Ok(fetching) => fetching,
+                Err(_) => return,
+            };
         }
     }
 

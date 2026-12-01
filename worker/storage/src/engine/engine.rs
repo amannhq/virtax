@@ -552,20 +552,14 @@ impl Engine {
             }
         }
         layer.dropped();
+        layer.store.fetches_ended();
         if let Ok(mut layers) = self.layers.lock() {
             layers.remove(&layer.name);
         }
         if let Ok(mut pushing) = self.pushing.lock() {
             pushing.retain(|held| !Arc::ptr_eq(held, layer));
         }
-        match fs::remove_dir_all(layer.store.dir()) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(EngineError::Io {
-                what: format!("removing layer {} from this worker's disk", layer.name),
-                source,
-            }),
-        }?;
+        remove_layer_dir(layer)?;
         tracing::info!(layer = %layer.name, took = ?started.elapsed(), "a layer is in the pool and given up here");
         Ok(())
     }
@@ -614,6 +608,26 @@ impl Engine {
             }
         }
         self.shared.join();
+    }
+}
+
+fn remove_layer_dir(layer: &Layer) -> Result<(), EngineError> {
+    let mut tries = 0;
+    loop {
+        match fs::remove_dir_all(layer.store.dir()) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty && tries < 100 => {
+                tries += 1;
+                layer.store.fetches_ended();
+            }
+            Err(source) => {
+                return Err(EngineError::Io {
+                    what: format!("removing layer {} from this worker's disk", layer.name),
+                    source,
+                });
+            }
+        }
     }
 }
 
