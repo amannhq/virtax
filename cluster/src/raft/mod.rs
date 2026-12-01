@@ -74,6 +74,7 @@ pub async fn start(
         heartbeat_interval: 250,
         election_timeout_min: 1000,
         election_timeout_max: 2000,
+        allow_log_reversion: Some(true),
         ..Default::default()
     }
     .validate()
