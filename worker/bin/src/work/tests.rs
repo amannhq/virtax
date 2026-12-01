@@ -169,6 +169,7 @@ impl FakeVmm {
         Ok(Response::new(vmm::Busy {
             holding: Some(machine),
             phase,
+            boots: 0,
         }))
     }
 

@@ -29,6 +29,7 @@ struct Held {
     fittings: Fittings,
     phase: Phase,
     run: u64,
+    boots: u64,
     vm: Option<Vm>,
     assets: Option<Shown>,
     channel: Option<(u64, tonic::transport::Channel)>,
@@ -67,6 +68,7 @@ fn busy(held: &Held) -> proto::Busy {
     proto::Busy {
         holding: Some(held.machine.clone().into()),
         phase: virtax_machine::proto::Phase::from(held.phase).into(),
+        boots: held.boots,
     }
 }
 
@@ -323,6 +325,7 @@ impl Shared {
         };
         held.vm = Some(vm);
         held.run = run;
+        held.boots += 1;
         sized(held);
         let runtime = tokio::runtime::Handle::current();
         let shared = self.clone();
@@ -489,6 +492,7 @@ impl vmm_server::Vmm for Orders {
             fittings,
             phase: Phase::Stopped,
             run: 0,
+            boots: 0,
             vm: None,
             assets: None,
             channel: None,
