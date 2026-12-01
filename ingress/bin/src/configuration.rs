@@ -50,6 +50,8 @@ pub enum Unusable {
     NotAnAddress(String),
     #[error(transparent)]
     NotAName(#[from] NotAName),
+    #[error(transparent)]
+    OnlyMissing(#[from] virtax_cluster::configuration::OnlyMissing),
 }
 
 impl Configuration {
@@ -110,6 +112,7 @@ impl Configuration {
     }
 
     fn checked(self) -> Result<Self, Unusable> {
+        self.cluster.check()?;
         if let Some(address) = self.ingress.addresses.iter().find(|address| {
             !self
                 .ranges

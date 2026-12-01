@@ -152,23 +152,26 @@ impl Nodes {
     fn held(&self, addresses: &[String]) -> Vec<crate::proto::RangeHeld> {
         let mut held: Vec<crate::proto::RangeHeld> = addresses
             .iter()
-            .filter_map(|text| {
-                let (address, _) = parse_v4(text)?;
-                let range = self.ranges.iter().find(|range| {
-                    range
-                        .blocks
-                        .iter()
-                        .any(|block| within(address, block.as_str()))
-                })?;
-                Some(crate::proto::RangeHeld {
-                    range: range.name.to_string(),
-                    address: std::net::Ipv4Addr::from(address).to_string(),
-                    r#use: match range.r#use {
-                        crate::configuration::RangeUse::Ports => crate::proto::RangeUse::Ports,
-                        crate::configuration::RangeUse::Hosts => crate::proto::RangeUse::Hosts,
-                    } as i32,
-                    blocks: range.blocks.iter().map(ToString::to_string).collect(),
-                })
+            .filter_map(|text| parse_v4(text))
+            .flat_map(|(address, _)| {
+                self.ranges
+                    .iter()
+                    .filter(move |range| {
+                        range
+                            .blocks
+                            .iter()
+                            .any(|block| within(address, block.as_str()))
+                    })
+                    .map(move |range| crate::proto::RangeHeld {
+                        range: range.name.to_string(),
+                        address: std::net::Ipv4Addr::from(address).to_string(),
+                        r#use: match range.r#use {
+                            crate::configuration::RangeUse::Ports => crate::proto::RangeUse::Ports,
+                            crate::configuration::RangeUse::Hosts => crate::proto::RangeUse::Hosts,
+                        } as i32,
+                        blocks: range.blocks.iter().map(ToString::to_string).collect(),
+                        only: range.spans(),
+                    })
             })
             .collect();
         held.sort_by(|a, b| (&a.range, &a.address).cmp(&(&b.range, &b.address)));
@@ -192,6 +195,7 @@ impl Nodes {
                         address: held.address.clone(),
                         r#use: range.r#use,
                         blocks: range.blocks.clone(),
+                        only: range.only.clone(),
                     })
             })
             .collect();

@@ -632,6 +632,7 @@ message RangeHeld {
   string address = 2;
   RangeUse use = 3;
   repeated string blocks = 4;
+  repeated virtax.machine.PortRange only = 5;
 }
 
 message HoldAddresses {
