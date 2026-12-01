@@ -229,7 +229,8 @@ fn change(told: wire::told::Told) -> Option<Change> {
         | T::Dropped(_)
         | T::Fetched(_)
         | T::Local(_)
-        | T::GivenBack(_) => return None,
+        | T::GivenBack(_)
+        | T::Sizes(_) => return None,
     })
 }
 
