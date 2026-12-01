@@ -19,6 +19,7 @@ message RangeConfig {
   string name = 1;
   RangeUse use = 2;
   repeated string blocks = 3;
+  repeated virtax.machine.PortRange only = 4;
 }
 
 message Dns {
@@ -41,6 +42,7 @@ message Range {
   RangeUse use = 2;
   repeated string blocks = 3;
   repeated Held held = 4;
+  repeated virtax.machine.PortRange only = 5;
 }
 
 message Target {
@@ -77,6 +79,11 @@ message NotInRange {
 
 message NotForPorts {
   string range = 1;
+}
+
+message PortNotGiven {
+  string range = 1;
+  uint32 port = 2;
 }
 
 message PortTaken {

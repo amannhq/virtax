@@ -55,6 +55,10 @@ impl Block {
                 .is_some_and(|offset| offset < self.size)
     }
 
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.contains(other.at(0)) || other.contains(self.at(0))
+    }
+
     fn at(&self, offset: u128) -> IpAddr {
         let number = self.first.saturating_add(offset);
         if self.v6 {
@@ -1567,6 +1571,7 @@ mod tests {
                 address: String::from("198.51.100.10"),
                 by: String::from("ingress-0"),
             }],
+            only: Vec::new(),
         });
         state
     }
@@ -1576,6 +1581,7 @@ mod tests {
             name: String::from(name),
             r#use: use_ as i32,
             blocks: blocks.iter().map(|block| String::from(*block)).collect(),
+            only: Vec::new(),
         }
     }
 
