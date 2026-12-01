@@ -405,6 +405,7 @@ async fn reaches_inside_a_machine_through_its_vmm() {
             mode: None,
             size: Some(contents.len() as u64),
             bytes: None,
+            user: None,
         },
     )
     .await
@@ -439,6 +440,7 @@ async fn reaches_inside_a_machine_through_its_vmm() {
             path: b"/root/virtax-inside.txt".to_vec(),
             offset: None,
             length: None,
+            user: None,
         },
     )
     .await
