@@ -1793,8 +1793,12 @@ fn move_machine(state: &mut proto::State, change: proto::MoveMachine) -> Applied
         return Err(wrong_phase(wanted));
     }
     let from = state.machines[at].on.clone();
-    if from.as_deref() == Some(change.to.as_str()) {
-        return Err(model::NoRoom {}.into());
+    let machine = &state.machines[at];
+    if !change.to.is_empty()
+        && (from.as_deref() == Some(change.to.as_str())
+            || machine.moving.as_deref() == Some(change.to.as_str()))
+    {
+        return Ok(Answer::of(machine));
     }
     let need = place::Need::of(state.machines[at].shape.as_ref());
     let to = place::on(state, &change.to, need, from.as_deref())?;
@@ -3714,10 +3718,8 @@ mod tests {
                 to: String::from(to),
             }))
         };
-        assert_eq!(
-            refused(apply(&mut state, move_to(&on))).detail_type,
-            "virtax.machine.NoRoom"
-        );
+        let here: proto::Placed = done(apply(&mut state, move_to(&on)));
+        assert_eq!(here.moving, None, "a move to where it is changes nothing");
         done::<proto::Wanted>(apply(
             &mut state,
             change(Change::PauseMachine(proto::PauseMachine {
