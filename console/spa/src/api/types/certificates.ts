@@ -20,8 +20,18 @@ export type Acme = {
   directory: string;
   email?: string;
   account?: { keyId: string; key: Pem };
-  challenge: "http-01" | "dns-01";
+  challenges?: Challenge[];
+  challenge?: Challenge;
 };
+
+export type Challenge = "http-01" | "dns-01";
+
+export function proves(issuer: Pick<Acme, "challenges" | "challenge">): "http" | "dns" | "both" {
+  const challenges = issuer.challenges ?? (issuer.challenge ? [issuer.challenge] : []);
+  const http = challenges.includes("http-01");
+  const dns = challenges.includes("dns-01");
+  return http && dns ? "both" : http ? "http" : "dns";
+}
 
 export type Issuer = Ca | Acme;
 
