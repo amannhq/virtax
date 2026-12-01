@@ -34,6 +34,7 @@ fn placed() -> Placed {
     Placed {
         id: "m-1".to_owned(),
         name: "web".to_owned(),
+        waiting: None,
         from: None,
         moving: None,
         shape: Some(model::Shape {

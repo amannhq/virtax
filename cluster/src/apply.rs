@@ -1023,6 +1023,19 @@ fn frozen_layers(state: &mut proto::State, disk: &str, live: &str) -> Vec<proto:
     chain
 }
 
+fn waiting(state: &mut proto::State, report: proto::reported::Waiting) -> Applied {
+    given(&report.why, "why the machine is not where it is wanted")?;
+    let at = machine_at(state, &report.machine)?;
+    let machine = &mut state.machines[at];
+    if machine.phase != machine.wanted {
+        machine.waiting = Some(report.why);
+    }
+    Ok(Answer::of(&*machine))
+}
+
+#[cfg(test)]
+mod waiting_tests;
+
 fn empty(state: &mut proto::State, layer: &str) -> Applied {
     given(layer, "the empty layer")?;
     let name = disk_layer(layer);
@@ -2241,6 +2254,7 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
         Some(Reported::Moved(report)) => moved(state, report),
         Some(Reported::Stayed(report)) => stayed(state, report),
         Some(Reported::Empty(layer)) => empty(state, &layer),
+        Some(Reported::Waiting(report)) => waiting(state, report),
         Some(Reported::Taken(taken)) => {
             given(&taken.point, "the point that was taken")?;
             let of = taken
@@ -2402,6 +2416,9 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
         machine.set_wanted(to);
     }
     machine.set_phase(to);
+    if machine.phase == machine.wanted {
+        machine.waiting = None;
+    }
     if to == Phase::Hibernated {
         machine.on = None;
     }
