@@ -1478,3 +1478,38 @@ async fn a_volume_of_any_name_is_served_on_a_socket_named_after_a_hash_of_the_na
     answering.abort();
     server.stop().await;
 }
+
+#[tokio::test]
+async fn a_grown_volume_is_served_at_its_new_size_and_never_shrinks() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
+        volume: "disk-g".to_owned(),
+    }));
+    worker.answer_volume("disk-g", 1 << 20).await;
+    assert!(matches!(worker.told().await, told::Told::Warm(_)));
+
+    let grow = |size: u64| {
+        ordered::Order::Grow(virtax_storage::OrderGrow {
+            volume: "disk-g".to_owned(),
+            size,
+        })
+    };
+    worker.order(grow(3 << 20));
+    worker.order(grow(3 << 20));
+    worker.order(grow(2 << 20));
+    let told::Told::Failed(failed) = worker.told().await else {
+        panic!("a smaller size is told failed");
+    };
+    assert_eq!(
+        failed.order.and_then(|failed| failed.order),
+        Some(grow(2 << 20))
+    );
+    assert!(
+        failed.why.contains(&(3u64 << 20).to_string()),
+        "{}",
+        failed.why
+    );
+    drop(worker);
+    server.stop().await;
+}
