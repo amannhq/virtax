@@ -2978,7 +2978,9 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     if matches!(to, Phase::Running | Phase::Paused) && !transition.on.is_empty() {
         machine.on = Some(transition.on.clone());
     }
-    let arrived = to == Phase::Running && machine.moving.is_some() && machine.moving == machine.on;
+    let arrived = matches!(to, Phase::Running | Phase::Paused)
+        && machine.moving.is_some()
+        && machine.moving == machine.on;
     let carried = machine.from.clone();
     if arrived {
         machine.moving = None;
@@ -2987,7 +2989,7 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     if through {
         machine.called_off = None;
     }
-    if to == Phase::Running && machine.wanted() == Phase::Running {
+    if arrived || (to == Phase::Running && machine.wanted() == Phase::Running) {
         machine.from = None;
     }
     let open = match to {

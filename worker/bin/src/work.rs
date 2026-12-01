@@ -1809,7 +1809,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 let started = Instant::now();
                 let res = async {
                     self.start(state, id, wanted).await?;
-                    self.tell(id, wanted);
+                    if wanted.wanted == Phase::Running {
+                        self.tell(id, wanted);
+                    }
                     match wanted.wanted {
                         Phase::Paused => {
                             if self.running.as_ref().map(|running| running.phase)

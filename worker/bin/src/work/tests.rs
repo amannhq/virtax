@@ -134,6 +134,7 @@ struct Held {
     ran: bool,
     held_taps: Vec<String>,
     boots: u64,
+    called_not_running: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -527,6 +528,7 @@ impl Vmm for FakeVmm {
             .map(|(_, phase)| *phase)
             == Some(machine::Phase::Running.into());
         if !running {
+            self.0.lock().unwrap().called_not_running += 1;
             return Err(Status::failed_precondition("the machine does not run"));
         }
         if self.2.load(std::sync::atomic::Ordering::Acquire) {
@@ -593,6 +595,23 @@ struct FakeProcesses {
 }
 
 impl FakeProcesses {
+    /// How many calls into init the vmm of `machine` refused because the
+    /// machine did not run.
+    fn called_not_running(&self, machine: &str) -> usize {
+        self.running
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, vmm)| vmm.0.lock().unwrap())
+            .filter(|held| {
+                held.holding
+                    .as_ref()
+                    .is_some_and(|(holding, _)| holding.id == machine)
+            })
+            .map(|held| held.called_not_running)
+            .sum()
+    }
+
     fn count(&self) -> usize {
         self.running.lock().unwrap().len()
     }
