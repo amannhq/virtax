@@ -123,17 +123,61 @@ fn provable(state: &State, hostnames: &[String], challenge: configuration::Chall
                     .iter()
                     .all(|name| state.zones.iter().any(|zone| under(name, &zone.domain)))
         }
-        configuration::Challenge::Http01 => state
-            .ranges
-            .iter()
-            .filter(|range| range.r#use() == RangeUse::Hosts)
-            .flat_map(|range| &range.held)
-            .any(|held| alive.contains(held.by.as_str())),
+        configuration::Challenge::Http01 => {
+            let held = state
+                .ranges
+                .iter()
+                .filter(|range| range.r#use() == RangeUse::Hosts)
+                .flat_map(|range| &range.held)
+                .any(|held| alive.contains(held.by.as_str()));
+            held && hostnames.iter().all(|name| {
+                state
+                    .hosts
+                    .iter()
+                    .any(|host| host.hostname == *name && host.resolves)
+            })
+        }
     }
 }
 
-fn due(asked: bool, again: bool, since: Option<Duration>) -> bool {
-    asked || (again && since.is_none_or(|since| since >= AGAIN))
+fn grounds(state: &State, hostnames: &[String], challenge: configuration::Challenge) -> Vec<bool> {
+    let alive = ingress_alive(state);
+    match challenge {
+        configuration::Challenge::Dns01 => {
+            let answered = state
+                .listeners
+                .iter()
+                .any(|listener| listener.dns.is_some() && alive.contains(listener.node.as_str()));
+            std::iter::once(answered)
+                .chain(hostnames.iter().map(|name| {
+                    state
+                        .zones
+                        .iter()
+                        .any(|zone| zone.delegated && under(name, &zone.domain))
+                }))
+                .collect()
+        }
+        configuration::Challenge::Http01 => {
+            let held = state
+                .ranges
+                .iter()
+                .filter(|range| range.r#use() == RangeUse::Hosts)
+                .flat_map(|range| &range.held)
+                .any(|held| alive.contains(held.by.as_str()));
+            std::iter::once(held)
+                .chain(hostnames.iter().map(|name| {
+                    state
+                        .hosts
+                        .iter()
+                        .any(|host| host.hostname == *name && host.resolves)
+                }))
+                .collect()
+        }
+    }
+}
+
+fn due(asked: bool, again: bool, since: Option<Duration>, changed: bool) -> bool {
+    asked || (again && (changed || since.is_none_or(|since| since >= AGAIN)))
 }
 
 #[cfg(test)]
@@ -143,6 +187,7 @@ mod order_tests;
 struct Asking {
     busy: HashSet<String>,
     renewed: HashMap<String, Instant>,
+    grounds: HashMap<String, Vec<bool>>,
 }
 
 pub async fn obtain(api: Api, stop: CancellationToken) {
@@ -198,18 +243,26 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
                         if asking.busy.contains(&id) {
                             continue;
                         }
+                        let now_grounds = grounds(&whole, &hostnames, acme.challenge);
                         if failed && !asking.renewed.contains_key(&id) {
                             asking.renewed.insert(id.clone(), Instant::now());
+                            asking.grounds.insert(id.clone(), now_grounds);
                             continue;
                         }
                         let since = asking.renewed.get(&id).map(Instant::elapsed);
-                        if !due(asked, running_out || failed, since)
+                        let changed = failed
+                            && asking
+                                .grounds
+                                .get(&id)
+                                .is_some_and(|then| *then != now_grounds);
+                        if !due(asked, running_out || failed, since, changed)
                             || !provable(&whole, &hostnames, acme.challenge)
                         {
                             continue;
                         }
                         asking.busy.insert(id.clone());
                         asking.renewed.insert(id.clone(), Instant::now());
+                        asking.grounds.insert(id.clone(), now_grounds);
                     }
                     let (api, asking) = (api.clone(), asking.clone());
                     tokio::spawn(async move {
