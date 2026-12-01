@@ -1962,6 +1962,21 @@ fn capture(state: &mut proto::State, change: proto::CaptureMachine) -> Applied {
     ) {
         return Err(wrong_phase(machine.wanted()));
     }
+    let kept_hibernation = machine
+        .from
+        .clone()
+        .filter(|_| machine.wanted() == Phase::Hibernated && machine.phase() == Phase::Hibernated)
+        .filter(|from| {
+            state
+                .taken
+                .iter()
+                .any(|taken| taken.point == *from && taken.kept)
+        });
+    if let Some(from) = &kept_hibernation
+        && let Some(known) = state.points.iter().find(|point| point.id == *from)
+    {
+        return Ok(Answer::of(known));
+    }
     fresh_id(state, &change.point)?;
     let blocks: Vec<model::BlockDevice> = blocks(machine.shape.as_ref()).cloned().collect();
     let mut new = HashSet::new();
@@ -1995,7 +2010,7 @@ fn capture(state: &mut proto::State, change: proto::CaptureMachine) -> Applied {
         let disk = model::Disk {
             id: captured.disk.clone(),
             size: source.size,
-            ready: true,
+            ready: kept_hibernation.is_some(),
             frozen: true,
             says: source.says,
             made: change.made,
@@ -2008,11 +2023,11 @@ fn capture(state: &mut proto::State, change: proto::CaptureMachine) -> Applied {
         });
     }
     let mut point = model::Point {
-        id: change.point,
+        id: kept_hibernation.clone().unwrap_or(change.point),
         of: machine.id.clone(),
         shape: machine.shape.clone(),
         disks,
-        ready: false,
+        ready: kept_hibernation.is_some(),
         made: change.made,
         ..Default::default()
     };
@@ -2475,10 +2490,12 @@ fn kept(state: &mut proto::State, point: String) -> Applied {
         return Err(malformed("a point whose state has segments granted to it"));
     }
     pool::seal(state, &layer);
-    if let Some(taken) = state.taken.iter_mut().find(|taken| taken.point == point) {
+    let taken = state.taken.iter_mut().find(|taken| taken.point == point);
+    let judged = taken.is_some();
+    if let Some(taken) = taken {
         taken.kept = true;
     }
-    if let Some(known) = state.points.iter_mut().find(|known| known.id == point) {
+    if !judged && let Some(known) = state.points.iter_mut().find(|known| known.id == point) {
         known.ready = true;
     }
     settle_points(state);
@@ -2488,32 +2505,52 @@ fn kept(state: &mut proto::State, point: String) -> Applied {
 #[cfg(test)]
 mod taken_tests;
 
+#[cfg(test)]
+mod point_tests;
+
 fn settle_points(state: &mut proto::State) {
-    let whole: HashSet<String> = state
+    let whole: HashSet<proto::StoredLayerName> = state
         .layers
         .iter()
         .filter(|layer| layer.whole)
-        .filter_map(|layer| match layer.layer.as_ref()?.name.as_ref()? {
-            proto::stored_layer_name::Name::Memory(name) => Some(name.clone()),
-            proto::stored_layer_name::Name::Disk(_) | proto::stored_layer_name::Name::State(_) => {
-                None
-            }
-        })
+        .filter_map(|layer| layer.layer.clone())
         .collect();
-    for taken in &state.taken {
-        let ready = taken.kept
-            && taken.taken.as_ref().is_none_or(|made| {
-                made.memory
+    let disks_whole = |state: &proto::State, point: &model::Point| {
+        point.disks.iter().all(|disk| {
+            volume_at(state, &disk.disk).is_none_or(|at| {
+                state.volumes[at]
+                    .chain
                     .iter()
-                    .flat_map(|region| region.layers.iter())
-                    .all(|layer| whole.contains(layer))
-            });
-        if let Some(point) = state
-            .points
-            .iter_mut()
-            .find(|point| point.id == taken.point)
-        {
-            point.ready = ready;
+                    .filter(|layer| layer.is() == Is::Frozen)
+                    .all(|layer| whole.contains(&disk_layer(&layer.layer)))
+            })
+        })
+    };
+    let mut ready_points = Vec::new();
+    for taken in &state.taken {
+        let memory = taken.taken.as_ref().is_none_or(|made| {
+            made.memory
+                .iter()
+                .flat_map(|region| region.layers.iter())
+                .all(|layer| whole.contains(&memory_layer(layer)))
+        });
+        if let Some(point) = state.points.iter().find(|point| point.id == taken.point) {
+            let ready = taken.kept && memory && disks_whole(state, point);
+            ready_points.push((point.id.clone(), ready));
+        }
+    }
+    let mut ready_disks = HashSet::new();
+    for (id, ready) in ready_points {
+        if let Some(point) = state.points.iter_mut().find(|point| point.id == id) {
+            point.ready = point.ready || ready;
+            if point.ready {
+                ready_disks.extend(point.disks.iter().map(|disk| disk.disk.clone()));
+            }
+        }
+    }
+    for disk in &mut state.disks {
+        if ready_disks.contains(&disk.id) {
+            disk.ready = true;
         }
     }
 }
