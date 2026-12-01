@@ -32,6 +32,7 @@ export function RunFields({ run, set, image }: { run: Run; set: (next: Run) => v
         <div className="grid grid-cols-2 gap-m">
           <TextField label="Working directory" holds={run.workdir ?? ""} set={(workdir) => set({ ...run, workdir: workdir || undefined })} example={image?.workdir ?? "/app"} optional mono />
           <TextField label="User" holds={run.user ?? ""} set={(user) => set({ ...run, user: user || undefined })} example={image?.user ?? "root"} optional mono />
+          <TextField label="Stop signal" holds={run.stopSignal ?? ""} set={(stopSignal) => set({ ...run, stopSignal: stopSignal || undefined })} example={image?.stopSignal ?? "TERM"} optional mono />
         </div>
         <SelectField<Ending>
           label="When the command ends"

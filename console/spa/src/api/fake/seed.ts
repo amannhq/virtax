@@ -19,7 +19,7 @@ const MiB = 1024 ** 2;
 export const images: Record<string, Omit<ImageSays, "image">> = {
   "nginx:1.27": { command: ["/docker-entrypoint.sh"], args: ["nginx", "-g", "daemon off;"], env: { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin", NGINX_VERSION: "1.27.3" } },
   "ghcr.io/acme/api:2.14.0": { command: ["/app/server"], args: ["--config", "/app/config.yaml"], env: { PATH: "/usr/local/bin:/usr/bin" }, workdir: "/app", user: "app" },
-  "postgres:17": { command: ["docker-entrypoint.sh"], args: ["postgres"], env: { PGDATA: "/var/lib/postgresql/data", PG_MAJOR: "17" }, user: "postgres" },
+  "postgres:17": { command: ["docker-entrypoint.sh"], args: ["postgres"], env: { PGDATA: "/var/lib/postgresql/data", PG_MAJOR: "17" }, user: "postgres", stopSignal: "INT" },
   "redis:7.4": { command: ["docker-entrypoint.sh"], args: ["redis-server", "/usr/local/etc/redis.conf"], env: { REDIS_VERSION: "7.4.1" }, workdir: "/data" },
   "ghcr.io/acme/build-runner:4.2": { command: ["/usr/local/bin/runner"], args: ["--queue", "acme/default"], env: { RUNNER_WORKDIR: "/workspace" }, workdir: "/workspace", user: "runner" },
   "python:3.13-slim": { command: ["python3"], args: [], env: { PYTHON_VERSION: "3.13.1", LANG: "C.UTF-8" } },
@@ -232,7 +232,7 @@ function seedWorld(): World {
     if (plan.ended) machine.ended = plan.ended;
     if (!plan.efi) {
       const image = says(plan.image!);
-      machine.inside = { command: image.command, args: image.args, ...(image.workdir ? { workdir: image.workdir } : {}), ...(image.user ? { user: image.user } : {}), ...plan.inside };
+      machine.inside = { command: image.command, args: image.args, ...(image.workdir ? { workdir: image.workdir } : {}), ...(image.user ? { user: image.user } : {}), ...(image.stopSignal ? { stopSignal: image.stopSignal } : {}), ...plan.inside };
     }
     machines.push(machine);
     happened(plan.age, { what: "machine-created", machine: machine.id });
