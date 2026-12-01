@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { connect, VirtaxError, type Client } from "@virtax/sdk";
 import { dialWith, waitForLeaderUpTo } from "../src/internal/wire.js";
-import { fake, Failed, type Fake } from "./fake.js";
+import { fake, Failed, type Fake } from "../src/testing/fake.js";
 
 const open: Fake[] = [];
 const clients: Client[] = [];
