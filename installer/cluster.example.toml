@@ -1,0 +1,82 @@
+# Example Virtax cluster specification for `virtax-install up cluster.toml`.
+# Copy this file to `cluster.toml`, fill in your hosts and NVMe-oF storage, and run:
+#   ./virtax-install up cluster.toml --dry-run
+#   ./virtax-install up cluster.toml
+
+[release]
+# Public HTTPS base URL of the GCS bucket/prefix populated by `release/publish`.
+# Optional: defaults to https://storage.googleapis.com/virtax-releases.
+url = "https://storage.googleapis.com/virtax-releases"
+# Use "latest" or pin an explicit release version such as "0.1.0".
+version = "latest"
+
+[cluster]
+name_servers = ["1.1.1.1", "8.8.8.8"]
+
+# Public IP ranges handed out for TCP/UDP ports and HTTP/HTTPS hosts.
+[[cluster.ranges]]
+name = "ports"
+use = "ports"
+blocks = ["203.0.113.10/32"]
+
+[[cluster.ranges]]
+name = "hosts"
+use = "hosts"
+blocks = ["203.0.113.11/32"]
+
+# Optional: configure OIDC sign-in for the web console and `vx login`.
+# [cluster.sign_in]
+# issuer = "https://accounts.google.com"
+# client = "your-client-id"
+# secret = "your-client-secret"
+# console = "https://console.example.com"
+# admit = { domains = ["example.com"] }
+
+# Optional: configure custom certificate issuers (e.g. Let's Encrypt ACME).
+# If omitted, virtax-install generates a self-signed CA issuer named "default"
+# and stores it in .virtax-state/.
+# default_issuer = "letsencrypt"
+# [[cluster.issuers]]
+# kind = "acme"
+# name = "letsencrypt"
+# directory = "https://acme-v02.api.letsencrypt.org/directory"
+# email = "ops@example.com"
+# challenge = ["http-01", "dns-01"]
+
+# Control plane: define 1 node (dev/small) or 3 nodes (HA).
+[[control]]
+name = "ctl-0"
+ssh = "ubuntu@10.20.63.10"
+at = "10.20.63.10"
+# listen = "10.20.63.10"               # defaults to `at`
+# console_listen = "10.20.63.10:7480"  # defaults to `<listen>:7480`
+
+# Worker nodes: Ubuntu/Debian x86_64 hosts with KVM and the pinned kernel release.
+[[worker]]
+name = "worker-0"
+ssh = "ubuntu@10.20.63.20"
+at = "10.20.63.20"
+outside = "eth0"
+spare = 2
+stretches = ["storage-1:0:549755813888"]
+
+[worker.storage]
+local = "/var/lib/virtax/storage"
+
+[worker.storage.target]
+paths = ["10.248.213.180:4420", "10.248.213.181:4420"]
+subsystem = "nqn.2024-08.example:virtax-block"
+host_nqn = "nqn.2014-08.example:worker-0"
+host_id = "9927973b-576a-4b2a-a9dc-46476fbd21e1"
+
+[worker.storage.pools.storage-1]
+nguid = "ce523a37-6d45-4c82-8c87-26be7a23ffe0"
+
+# Ingress nodes: assume their `at` and `addresses` IPs are already configured on the host.
+[[ingress]]
+name = "ingress-0"
+ssh = "ubuntu@10.20.63.11"
+at = "10.20.63.11"
+addresses = ["203.0.113.10", "203.0.113.11"]
+dns = { address = "203.0.113.11", name = "ns1.example.com" }
+# edge = ["eth0"]

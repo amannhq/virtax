@@ -1,0 +1,188 @@
+use std::net::TcpListener;
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use tokio::io::AsyncWriteExt;
+use tokio::process::{Child, Command};
+
+const SSH_BASE_ARGS: &[&str] = &[
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=15",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=3",
+    "-o",
+    "ControlMaster=auto",
+    "-o",
+    "ControlPersist=60",
+    "-o",
+    "ControlPath=/tmp/virtax-ssh-%C",
+];
+
+pub struct CommandOutput {
+    pub stdout: String,
+}
+
+pub async fn run(target: &str, remote_cmd: &str) -> Result<CommandOutput> {
+    let output = Command::new("ssh")
+        .args(SSH_BASE_ARGS)
+        .arg(target)
+        .arg(remote_cmd)
+        .output()
+        .await
+        .with_context(|| format!("failed to spawn ssh for {target}"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        bail!(
+            "ssh command on {target} failed ({}):\nstdout: {}\nstderr: {}",
+            output.status,
+            stdout.trim(),
+            stderr.trim()
+        );
+    }
+    Ok(CommandOutput { stdout })
+}
+
+pub async fn run_stdin(target: &str, remote_cmd: &str, stdin_data: &[u8]) -> Result<CommandOutput> {
+    let mut child = Command::new("ssh")
+        .args(SSH_BASE_ARGS)
+        .arg(target)
+        .arg(remote_cmd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to spawn ssh for {target}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(stdin_data)
+            .await
+            .with_context(|| format!("failed to stream stdin over ssh to {target}"))?;
+    }
+
+    let output = child
+        .wait_with_output()
+        .await
+        .with_context(|| format!("failed waiting on ssh command for {target}"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        bail!(
+            "ssh command on {target} failed ({}):\nstdout: {}\nstderr: {}",
+            output.status,
+            stdout.trim(),
+            stderr.trim()
+        );
+    }
+    Ok(CommandOutput { stdout })
+}
+
+pub async fn write_root_file(
+    target: &str,
+    remote_path: &str,
+    contents: &str,
+    mode: &str,
+) -> Result<()> {
+    let cmd = format!(
+        "sudo sh -eu -c 'dest=$1; mode=$2; mkdir -p \"$(dirname \"$dest\")\"; tmp=$(mktemp \"$dest.XXXXXX\"); if cat >\"$tmp\" && chmod \"$mode\" \"$tmp\" && mv -f \"$tmp\" \"$dest\"; then exit 0; else rm -f \"$tmp\"; exit 1; fi' _ {} {}",
+        shell_quote(remote_path),
+        shell_quote(mode),
+    );
+    run_stdin(target, &cmd, contents.as_bytes())
+        .await
+        .with_context(|| format!("failed to write {remote_path} on {target}"))?;
+    Ok(())
+}
+
+pub struct Tunnel {
+    local_port: u16,
+    child: Child,
+}
+
+impl Tunnel {
+    pub async fn open(ssh_target: &str, remote_host: &str, remote_port: u16) -> Result<Self> {
+        let local_port = free_local_port()?;
+        let forward = format!("127.0.0.1:{local_port}:{remote_host}:{remote_port}");
+
+        let mut child = Command::new("ssh")
+            .args([
+                "-N",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-o",
+                "ConnectTimeout=15",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-L",
+                &forward,
+                ssh_target,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("failed to open ssh tunnel to {ssh_target}"))?;
+
+        for _ in 0..100 {
+            if let Some(status) = child.try_wait()? {
+                let output = child.wait_with_output().await?;
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                bail!(
+                    "ssh tunnel to {ssh_target} ({remote_host}:{remote_port}) exited early ({status}): {}",
+                    stderr.trim()
+                );
+            }
+            if tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+                .await
+                .is_ok()
+            {
+                return Ok(Self { local_port, child });
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let _ = child.kill().await;
+        bail!("timed out waiting for ssh tunnel to {ssh_target} ({remote_host}:{remote_port})");
+    }
+
+    pub fn local_port(&self) -> u16 {
+        self.local_port
+    }
+
+    pub async fn close(mut self) {
+        let _ = self.child.kill().await;
+    }
+}
+
+fn free_local_port() -> Result<u16> {
+    let listener =
+        TcpListener::bind(("127.0.0.1", 0)).context("failed to reserve a local TCP port")?;
+    Ok(listener.local_addr()?.port())
+}
+
+pub fn shell_quote(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('\'');
+    for ch in text.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}

@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ $# -ne 1 ]; then
+    echo "usage: release/build <version>" >&2
+    exit 2
+fi
+
+version=$1
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/.." && pwd)
+out="$repo/dist/$version"
+
+if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
+    echo "release/build must run on Linux x86_64 (use release/build-cli on macOS for client binaries)" >&2
+    exit 1
+fi
+
+firmware_url=${VIRTAX_FIRMWARE_URL:-https://github.com/cloud-hypervisor/edk2/releases/download/ch-97eeb7b09/CLOUDHV.fd}
+firmware_sha256=${VIRTAX_FIRMWARE_SHA256:-dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624}
+
+say() {
+    printf 'release: %s\n' "$*"
+}
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+mkdir -p "$out"
+cd "$repo"
+
+say "building release binaries"
+cargo build --release \
+    --package virtax-control \
+    --package virtax-console \
+    --package virtax-worker \
+    --package virtax-vmm \
+    --package virtax-ingress \
+    --package virtax-cli \
+    --package virtax-install
+
+target_dir=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+bin_dir="$target_dir/release"
+
+say "locating virtax_host.ko"
+host_module=$(
+    cargo build --release --package virtax-host-module --message-format=json |
+        sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' |
+        tail -n 1
+)/module/virtax_host.ko
+
+if [ ! -f "$host_module" ]; then
+    echo "virtax_host.ko was not found at $host_module" >&2
+    exit 1
+fi
+
+modinfo_bin=$(command -v modinfo || echo /sbin/modinfo)
+kernel_release=$("$modinfo_bin" -F vermagic "$host_module" | awk '{print $1}')
+if [ -z "$kernel_release" ]; then
+    echo "could not read vermagic kernel release from $host_module" >&2
+    exit 1
+fi
+say "virtax_host.ko built for kernel $kernel_release"
+
+say "packaging virtax-server-linux-x86_64.tar.gz"
+server_stage="$scratch/server"
+mkdir -p "$server_stage/bin" "$server_stage/systemd"
+for bin in virtax-control virtax-console virtax-worker virtax-vmm virtax-ingress; do
+    install -m 0755 "$bin_dir/$bin" "$server_stage/bin/$bin"
+done
+install -m 0644 "$host_module" "$server_stage/virtax_host.ko"
+install -m 0755 "$repo/installer/node/install-node.sh" "$server_stage/install-node.sh"
+for unit in "$repo"/installer/node/systemd/*.service; do
+    install -m 0644 "$unit" "$server_stage/systemd/$(basename "$unit")"
+done
+tar -C "$server_stage" -czf "$out/virtax-server-linux-x86_64.tar.gz" .
+
+say "building guest kernel and assets"
+guest_linux_dir=${VIRTAX_GUEST_LINUX:-$target_dir/guestlinux}
+guest_linux_version=$(sed -n 's/^version=//p' "$repo/guest/linux/build")
+if [ ! -f "$guest_linux_dir/bzImage" ] || [ ! -d "$guest_linux_dir/linux-$guest_linux_version" ]; then
+    "$repo/guest/linux/build" "$guest_linux_dir"
+fi
+
+guest_stage="$scratch/guest"
+mkdir -p "$guest_stage"
+install -m 0644 "$guest_linux_dir/bzImage" "$guest_stage/bzImage"
+guest_library=$("$repo/guest/init/try/assets" "$guest_stage/assets" "$guest_linux_dir/linux-$guest_linux_version" | tail -n 1)
+
+firmware_cache="$target_dir/release-cache/firmware.fd"
+mkdir -p "$(dirname "$firmware_cache")"
+if ! { [ -f "$firmware_cache" ] && echo "$firmware_sha256  $firmware_cache" | sha256sum --check --quiet; }; then
+    say "downloading pinned UEFI firmware"
+    curl -fsSL --retry 3 -o "$firmware_cache.part" "$firmware_url"
+    echo "$firmware_sha256  $firmware_cache.part" | sha256sum --check --quiet
+    mv "$firmware_cache.part" "$firmware_cache"
+fi
+install -m 0644 "$firmware_cache" "$guest_stage/firmware.fd"
+printf 'VIRTAX_GUEST_LIBRARY=%s\n' "$guest_library" >"$guest_stage/manifest"
+
+say "packaging virtax-guest-x86_64.tar.gz"
+tar -C "$guest_stage" -czf "$out/virtax-guest-x86_64.tar.gz" .
+
+say "packaging vx and virtax-install for linux-x86_64"
+cli_stage="$scratch/cli"
+mkdir -p "$cli_stage"
+install -m 0755 "$bin_dir/vx" "$cli_stage/vx"
+tar -C "$cli_stage" -czf "$out/vx-linux-x86_64.tar.gz" vx
+install -m 0755 "$bin_dir/virtax-install" "$out/virtax-install-linux-x86_64"
+
+say "writing manifest.json and SHA256SUMS"
+cat >"$out/manifest.json" <<MANIFEST
+{
+  "version": "$version",
+  "kernel_release": "$kernel_release",
+  "guest_library": "$guest_library"
+}
+MANIFEST
+
+(
+    cd "$out"
+    rm -f SHA256SUMS
+    for file in *; do
+        [ -f "$file" ] || continue
+        sha256sum "$file"
+    done | LC_ALL=C sort -k2 >SHA256SUMS
+)
+
+say "done: $out"
+ls -lh "$out"

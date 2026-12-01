@@ -1,0 +1,24 @@
+[Unit]
+Description=Virtax worker node
+Requires=virtax-storage.service
+After=network-online.target virtax-storage.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=VIRTAX_LOG=info
+EnvironmentFile=/usr/share/virtax/guest/manifest
+EnvironmentFile=/etc/virtax/worker.env
+RuntimeDirectory=virtax/vmm
+RuntimeDirectoryPreserve=yes
+StateDirectory=virtax/worker
+ExecStartPre=/sbin/modprobe virtax_host
+ExecStart=/usr/local/bin/virtax-worker --config /etc/virtax/worker.toml --pools /etc/virtax/storage.toml --link /run/virtax/storage/link.sock --blocks /run/virtax/storage/blocks.sock --vmm /usr/local/bin/virtax-vmm --vmms /run/virtax/vmm --held /var/lib/virtax/worker/held.json --kernel /usr/share/virtax/guest/bzImage --firmware /usr/share/virtax/guest/firmware.fd --assets /usr/share/virtax/guest/assets --library ${VIRTAX_GUEST_LIBRARY} --taps virtax-x --network $VIRTAX_WORKER_ARGS
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=60s
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

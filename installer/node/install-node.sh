@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+role=""
+base_url=""
+version=""
+
+usage() {
+    echo "usage: install-node.sh --role <control|worker|ingress> --base-url <url> --version <version>" >&2
+    exit 2
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --role)
+        role=${2:-}
+        shift 2
+        ;;
+    --base-url)
+        base_url=${2:-}
+        shift 2
+        ;;
+    --version)
+        version=${2:-}
+        shift 2
+        ;;
+    *)
+        usage
+        ;;
+    esac
+done
+
+case "$role" in
+control | worker | ingress) ;;
+*) usage ;;
+esac
+
+[ -n "$base_url" ] || usage
+[ -n "$version" ] || usage
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "install-node.sh must run as root" >&2
+    exit 1
+fi
+
+base_url=${base_url%/}
+release_url="$base_url/releases/$version"
+
+say() {
+    printf 'virtax-node[%s]: %s\n' "$role" "$*"
+}
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+ensure_packages() {
+    local packages=(ca-certificates curl)
+    case "$role" in
+    worker) packages+=(kmod nftables e2fsprogs) ;;
+    ingress) packages+=(nftables) ;;
+    esac
+
+    local missing=()
+    local pkg
+    for pkg in "${packages[@]}"; do
+        if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+            missing+=("$pkg")
+        fi
+    done
+    if [ "${#missing[@]}" -gt 0 ]; then
+        say "installing packages: ${missing[*]}"
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
+    fi
+}
+
+fetch_sums() {
+    curl -fsSL --retry 3 -o "$scratch/SHA256SUMS" "$release_url/SHA256SUMS"
+}
+
+fetch_verified() {
+    local name=$1 dest=$2 expected
+    expected=$(awk -v file="$name" '$2 == file || $2 == ("*" file) { print $1; exit }' "$scratch/SHA256SUMS")
+    if [ -z "$expected" ]; then
+        echo "SHA256SUMS has no entry for $name" >&2
+        exit 1
+    fi
+    say "downloading $name"
+    curl -fsSL --retry 3 -o "$dest" "$release_url/$name"
+    echo "$expected  $dest" | sha256sum --check --quiet
+}
+
+install_binary() {
+    local src=$1 name=$2
+    install -m 0755 "$src" "/usr/local/bin/$name.new"
+    mv -f "/usr/local/bin/$name.new" "/usr/local/bin/$name"
+}
+
+install_unit() {
+    local src=$1 name=$2
+    install -m 0644 "$src" "/etc/systemd/system/$name"
+}
+
+install_server_bundle() {
+    local stamp="/var/lib/virtax/installed-server-version-$role"
+    if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$version" ]; then
+        case "$role" in
+        control)
+            if [ -x /usr/local/bin/virtax-control ] && [ -x /usr/local/bin/virtax-console ]; then
+                say "control binaries $version are already installed"
+                return 0
+            fi
+            ;;
+        worker)
+            if [ -x /usr/local/bin/virtax-worker ] && [ -x /usr/local/bin/virtax-vmm ] &&
+                [ -f "/lib/modules/$(uname -r)/extra/virtax_host.ko" ]; then
+                say "worker binaries $version are already installed"
+                return 0
+            fi
+            ;;
+        ingress)
+            if [ -x /usr/local/bin/virtax-ingress ]; then
+                say "ingress binary $version is already installed"
+                return 0
+            fi
+            ;;
+        esac
+    fi
+
+    local unpack=$scratch/server
+    mkdir -p "$unpack"
+    fetch_verified "virtax-server-linux-x86_64.tar.gz" "$scratch/server.tar.gz"
+    tar -xzf "$scratch/server.tar.gz" -C "$unpack"
+
+    case "$role" in
+    control)
+        install_binary "$unpack/bin/virtax-control" virtax-control
+        install_binary "$unpack/bin/virtax-console" virtax-console
+        install_unit "$unpack/systemd/virtax-control.service" virtax-control.service
+        install_unit "$unpack/systemd/virtax-console.service" virtax-console.service
+        ;;
+    worker)
+        install_binary "$unpack/bin/virtax-worker" virtax-worker
+        install_binary "$unpack/bin/virtax-vmm" virtax-vmm
+        install_unit "$unpack/systemd/virtax-storage.service" virtax-storage.service
+        install_unit "$unpack/systemd/virtax-worker.service" virtax-worker.service
+        install_host_module "$unpack/virtax_host.ko"
+        ;;
+    ingress)
+        install_binary "$unpack/bin/virtax-ingress" virtax-ingress
+        install_unit "$unpack/systemd/virtax-ingress.service" virtax-ingress.service
+        ;;
+    esac
+
+    printf '%s\n' "$version" >"$stamp"
+}
+
+install_host_module() {
+    local module=$1
+    local running expected dest
+    running=$(uname -r)
+    expected=$(/sbin/modinfo -F vermagic "$module" | awk '{print $1}')
+    if [ "$running" != "$expected" ]; then
+        echo "virtax_host.ko was built for kernel $expected, but this host runs $running" >&2
+        exit 1
+    fi
+
+    dest="/lib/modules/$running/extra/virtax_host.ko"
+    mkdir -p "$(dirname "$dest")"
+
+    local changed=1
+    if [ -f "$dest" ] && cmp -s "$module" "$dest"; then
+        changed=0
+    fi
+
+    if [ "$changed" -eq 1 ]; then
+        if grep -q '^virtax_host ' /proc/modules; then
+            say "stopping worker services to replace virtax_host.ko"
+            systemctl stop virtax-worker.service virtax-storage.service 2>/dev/null || true
+            /sbin/rmmod virtax_host
+        fi
+        install -m 0644 "$module" "$dest"
+        /sbin/depmod -a "$running"
+    fi
+
+    printf 'virtax_host\n' >/etc/modules-load.d/virtax.conf
+    if ! grep -q '^virtax_host ' /proc/modules; then
+        /sbin/modprobe virtax_host
+    fi
+}
+
+install_guest_bundle() {
+    local stamp=/var/lib/virtax/installed-guest-version
+    if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$version" ] && [ -f /usr/share/virtax/guest/manifest ]; then
+        say "guest bundle $version is already installed"
+        return 0
+    fi
+
+    local staging=/usr/share/virtax/guest.new
+    rm -rf "$staging"
+    mkdir -p "$staging"
+    fetch_verified "virtax-guest-x86_64.tar.gz" "$scratch/guest.tar.gz"
+    tar -xzf "$scratch/guest.tar.gz" -C "$staging"
+
+    if [ ! -f "$staging/bzImage" ] || [ ! -f "$staging/manifest" ]; then
+        echo "guest bundle is missing bzImage or manifest" >&2
+        exit 1
+    fi
+
+    rm -rf /usr/share/virtax/guest.old
+    if [ -d /usr/share/virtax/guest ]; then
+        mv /usr/share/virtax/guest /usr/share/virtax/guest.old
+    fi
+    mv "$staging" /usr/share/virtax/guest
+    rm -rf /usr/share/virtax/guest.old
+    printf '%s\n' "$version" >"$stamp"
+}
+
+ensure_bpffs() {
+    if ! mountpoint -q /sys/fs/bpf; then
+        mount -t bpf bpf /sys/fs/bpf
+    fi
+}
+
+mkdir -p /etc/virtax /var/lib/virtax /usr/share/virtax
+chmod 0700 /etc/virtax
+
+ensure_packages
+fetch_sums
+install_server_bundle
+
+if [ "$role" = "worker" ]; then
+    ensure_bpffs
+    install_guest_bundle
+fi
+
+if [ "$role" = "ingress" ]; then
+    ensure_bpffs
+fi
+
+systemctl daemon-reload
+
+case "$role" in
+control)
+    systemctl enable virtax-control.service virtax-console.service >/dev/null
+    systemctl restart virtax-control.service
+    systemctl restart virtax-console.service
+    say "virtax-control and virtax-console are active"
+    ;;
+worker)
+    systemctl enable virtax-storage.service virtax-worker.service >/dev/null
+    systemctl restart virtax-storage.service
+    systemctl restart virtax-worker.service
+    say "virtax-storage and virtax-worker are active"
+    ;;
+ingress)
+    systemctl enable virtax-ingress.service >/dev/null
+    systemctl restart virtax-ingress.service
+    say "virtax-ingress is active"
+    ;;
+esac

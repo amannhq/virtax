@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ $# -ne 1 ]; then
+    echo "usage: release/build-cli <version>" >&2
+    exit 2
+fi
+
+version=$1
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/.." && pwd)
+out="$repo/dist/$version"
+
+os=$(uname -s | tr '[:upper:]' '[:lower:]')
+arch=$(uname -m)
+case "$arch" in
+x86_64 | amd64) arch=x86_64 ;;
+arm64 | aarch64) arch=arm64 ;;
+*)
+    echo "unsupported architecture: $arch" >&2
+    exit 1
+    ;;
+esac
+
+case "$os" in
+darwin | linux) ;;
+*)
+    echo "unsupported OS: $os" >&2
+    exit 1
+    ;;
+esac
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1"
+    else
+        shasum -a 256 "$1"
+    fi
+}
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+mkdir -p "$out"
+cd "$repo"
+
+printf 'release: building vx and virtax-install for %s-%s\n' "$os" "$arch"
+cargo build --release --package virtax-cli --package virtax-install
+
+target_dir=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+bin_dir="$target_dir/release"
+
+mkdir -p "$scratch/cli"
+install -m 0755 "$bin_dir/vx" "$scratch/cli/vx"
+tar -C "$scratch/cli" -czf "$out/vx-$os-$arch.tar.gz" vx
+install -m 0755 "$bin_dir/virtax-install" "$out/virtax-install-$os-$arch"
+
+(
+    cd "$out"
+    rm -f SHA256SUMS
+    for file in *; do
+        [ -f "$file" ] || continue
+        sha256_file "$file"
+    done | LC_ALL=C sort -k2 >SHA256SUMS
+)
+
+printf 'release: updated %s (%s-%s)\n' "$out" "$os" "$arch"

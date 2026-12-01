@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+no_latest=0
+args=()
+for arg in "$@"; do
+    case "$arg" in
+    --no-latest) no_latest=1 ;;
+    *) args+=("$arg") ;;
+    esac
+done
+
+if [ "${#args[@]}" -lt 1 ] || [ "${#args[@]}" -gt 2 ]; then
+    echo "usage: release/publish <version> [gs://bucket[/prefix]] [--no-latest]" >&2
+    exit 2
+fi
+
+version=${args[0]}
+gcs_base=${args[1]:-gs://virtax-releases}
+gcs_base=${gcs_base%/}
+
+case "$gcs_base" in
+gs://*) ;;
+*)
+    echo "destination must start with gs://, got: $gcs_base" >&2
+    exit 2
+    ;;
+esac
+
+if ! command -v gcloud >/dev/null 2>&1; then
+    echo "gcloud CLI is required to publish to Google Cloud Storage" >&2
+    exit 1
+fi
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/.." && pwd)
+src="$repo/dist/$version"
+
+if [ ! -d "$src" ] || [ ! -f "$src/SHA256SUMS" ]; then
+    echo "release directory $src is missing or incomplete; run release/build first" >&2
+    exit 1
+fi
+
+public_base="https://storage.googleapis.com/${gcs_base#gs://}"
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+printf 'publish: uploading %s to %s/releases/%s/\n' "$src" "$gcs_base" "$version"
+gcloud storage cp "$src"/* "$gcs_base/releases/$version/"
+
+if [ "$no_latest" -eq 0 ]; then
+    printf '%s\n' "$version" >"$scratch/latest"
+    printf 'publish: updating %s/releases/latest -> %s\n' "$gcs_base" "$version"
+    gcloud storage cp --cache-control="no-cache, max-age=0" "$scratch/latest" "$gcs_base/releases/latest"
+fi
+
+sed "s|^DEFAULT_BASE_URL=.*|DEFAULT_BASE_URL=\"$public_base\"|" "$here/install-vx.sh" >"$scratch/install-vx.sh"
+printf 'publish: uploading %s/install-vx.sh\n' "$gcs_base"
+gcloud storage cp --cache-control="no-cache, max-age=0" --content-type="text/x-shellscript" \
+    "$scratch/install-vx.sh" "$gcs_base/install-vx.sh"
+
+cat <<DONE
+
+Published virtax $version to $public_base
+
+CLI install:
+  curl -fsSL $public_base/install-vx.sh | sh
+
+Cluster installer download (example for macOS arm64 / Linux x86_64):
+  curl -fsSLO $public_base/releases/$version/virtax-install-darwin-arm64
+  curl -fsSLO $public_base/releases/$version/virtax-install-linux-x86_64
+DONE

@@ -1,0 +1,16 @@
+[Unit]
+Description=Virtax web console
+After=network-online.target virtax-control.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=VIRTAX_LOG=info
+EnvironmentFile=/etc/virtax/console.env
+ExecStart=/usr/local/bin/virtax-console --listen ${VIRTAX_CONSOLE_LISTEN} --control ${VIRTAX_CONSOLE_CONTROL} --config /etc/virtax/control.toml
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

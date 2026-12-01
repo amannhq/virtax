@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Optional release version (defaults to YYYYMMDD-<short-sha>)
+        required: false
+        type: string
+      kernel_package:
+        description: Optional Ubuntu kernel headers package for virtax_host.ko (defaults to linux-headers-generic)
+        required: false
+        default: linux-headers-generic
+        type: string
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.compute.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - id: compute
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            version="${{ inputs.version }}"
+          else
+            version="$(date -u +%Y%m%d)-$(git rev-parse --short=12 HEAD)"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure git auth for private Go modules
+        env:
+          BOXD_SH_READ_TOKEN: ${{ secrets.BOXD_SH_READ_TOKEN }}
+        run: |
+          if [ -z "$BOXD_SH_READ_TOKEN" ]; then
+            echo "BOXD_SH_READ_TOKEN secret is required to fetch private github.com/boxd-sh/* Go modules (e.g. tar2ext4)" >&2
+            exit 1
+          fi
+          git config --global "url.https://oauth2:${BOXD_SH_READ_TOKEN}@github.com/boxd-sh/.insteadOf" "https://github.com/boxd-sh/"
+
+      - name: Install build toolchain
+        run: ./setup
+
+      - name: Install pinned Ubuntu kernel headers
+        env:
+          KERNEL_PACKAGE: ${{ inputs.kernel_package || 'linux-headers-generic' }}
+        run: |
+          if [ "$KERNEL_PACKAGE" != "linux-headers-generic" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends "$KERNEL_PACKAGE"
+          fi
+          headers=$(ls -d /lib/modules/*-generic/build 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$headers" ]; then
+            echo "no generic kernel headers found under /lib/modules" >&2
+            exit 1
+          fi
+          echo "Using kernel headers: $headers"
+          echo "VIRTAX_KERNEL_HEADERS=$headers" >> "$GITHUB_ENV"
+
+      - name: Build Linux server, guest, and CLI release artifacts
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          ./release/build "$VERSION"
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/${{ needs.version.outputs.version }}
+          retention-days: 1
+
+  build-macos:
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal
+
+      - name: Build macOS CLI and cluster installer
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: ./release/build-cli "$VERSION"
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: |
+            dist/${{ needs.version.outputs.version }}/vx-darwin-arm64.tar.gz
+            dist/${{ needs.version.outputs.version }}/virtax-install-darwin-arm64
+          retention-days: 1
+
+  publish:
+    needs:
+      - version
+      - build-linux
+      - build-macos
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-linux
+          path: dist/${{ needs.version.outputs.version }}
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-macos
+          path: dist/${{ needs.version.outputs.version }}
+
+      - name: Regenerate combined SHA256SUMS
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          chmod +x "dist/$VERSION/virtax-install-linux-x86_64" "dist/$VERSION/virtax-install-darwin-arm64"
+          (
+            cd "dist/$VERSION"
+            rm -f SHA256SUMS
+            for file in *; do
+              [ -f "$file" ] || continue
+              sha256sum "$file"
+            done | LC_ALL=C sort -k2 >SHA256SUMS
+          )
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/597122183658/locations/global/workloadIdentityPools/github/providers/virtax-repo
+          service_account: virtax-release@boxd-prod-491613.iam.gserviceaccount.com
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Publish release to GCS
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: ./release/publish "$VERSION" gs://virtax-releases

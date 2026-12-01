@@ -1,0 +1,20 @@
+[Unit]
+Description=Virtax worker storage server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=VIRTAX_LOG=info
+RuntimeDirectory=virtax/storage
+RuntimeDirectoryPreserve=yes
+StateDirectory=virtax/storage
+ExecStart=/usr/local/bin/virtax-worker storage --config /etc/virtax/storage.toml --blocks /run/virtax/storage/blocks.sock --link /run/virtax/storage/link.sock
+ExecStartPost=/bin/sh -c 'for _ in $(seq 1 300); do [ -S /run/virtax/storage/link.sock ] && [ -S /run/virtax/storage/blocks.sock ] && exit 0; sleep 0.1; done; echo "virtax storage sockets did not appear" >&2; exit 1'
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=90s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
