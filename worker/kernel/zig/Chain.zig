@@ -24,7 +24,7 @@ pub const Owned = struct { page: *kernel.Page, displaced: ?*kernel.Page };
 
 pub fn owned(chain: *const Chain, index: u64) Layer.Error!Owned {
     const top_layer = chain.top();
-    if (kernel.store.get(top_layer.store, index)) |page| return .{ .page = page, .displaced = null };
+    if (try top_layer.lookup(index)) |page| return .{ .page = page, .displaced = null };
     const page = kernel.page.new() orelse return error.OutOfMemory;
     const from = chain.below(index, chain.depth - 1) catch |failure| {
         kernel.page.put(page);

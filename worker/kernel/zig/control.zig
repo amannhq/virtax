@@ -1,4 +1,5 @@
 const abi = @import("abi.zig");
+const Away = @import("Away.zig");
 const freeze = @import("freeze.zig");
 const kernel = @import("kernel.zig");
 const names = @import("names.zig");
@@ -124,6 +125,13 @@ fn removeRegion(argument: *abi.Remove) c_int {
     return done(argument);
 }
 
+fn putAway(argument: *abi.PutAway) c_int {
+    if (argument.into[0] != 0 and !names.isValidPath(&argument.into)) return -E.INVAL;
+    const answer = Away.order(argument);
+    if (answer != 0) return answer;
+    return done(argument);
+}
+
 fn forgetLayer(argument: *abi.Forget) c_int {
     const layer = Layer.find(&argument.layer) orelse return failed(argument, .no_such_layer);
     if (layer.under != 0) return failed(argument, .layer_in_use);
@@ -145,6 +153,8 @@ export fn virtax_control_ioctl(command: u32, argument: [*]u8) callconv(.c) c_int
         abi.control.holds => holdsLayer(@ptrCast(@alignCast(argument))),
         abi.control.remove => removeRegion(@ptrCast(@alignCast(argument))),
         abi.control.forget => forgetLayer(@ptrCast(@alignCast(argument))),
+        abi.control.put_away => putAway(@ptrCast(@alignCast(argument))),
+        abi.control.held => Away.held(@ptrCast(@alignCast(argument))),
         else => -E.NOTTY,
     };
 }

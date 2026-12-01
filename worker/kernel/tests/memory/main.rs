@@ -1,3 +1,4 @@
+mod away;
 mod common;
 mod faults;
 mod freeze;

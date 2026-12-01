@@ -7,6 +7,7 @@
 #include <linux/mm.h>
 #include <linux/types.h>
 #include <linux/version.h>
+#include <linux/xarray.h>
 
 #define VIRTAX_CAN_INSERT (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0))
 
@@ -23,6 +24,19 @@ struct page *virtax_storage_page(void *layer, u64 index, struct page *bounce);
 int virtax_storage_fill(void *layer, u64 index, struct page **page);
 void virtax_storage_finish(void *layer);
 void virtax_host_forget(void);
+
+u64 virtax_held_pages(void);
+void virtax_away_free_slot(u64 slot);
+int virtax_away_read(u64 slot, struct page *into);
+u64 virtax_away_work(void);
+u64 virtax_away_now(void);
+void virtax_away_kick(void);
+void virtax_away_freed(void);
+u64 virtax_away_seen(void);
+int virtax_away_wait(u64 seen);
+int virtax_away_start(void);
+void virtax_away_stop(void);
+struct page *virtax_store_read(struct xarray *store, u64 index, struct page *bounce);
 
 int virtax_pages_init(void);
 void virtax_pages_exit(void);

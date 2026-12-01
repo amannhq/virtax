@@ -28,7 +28,12 @@ static int __init virtax_host_init(void)
 	error = misc_register(&virtax_storage_device);
 	if (error)
 		goto memory;
+	error = virtax_away_start();
+	if (error)
+		goto storage;
 	return 0;
+storage:
+	misc_deregister(&virtax_storage_device);
 memory:
 	misc_deregister(&virtax_memory_device);
 control:
@@ -42,6 +47,7 @@ pages:
 
 static void __exit virtax_host_exit(void)
 {
+	virtax_away_stop();
 	misc_deregister(&virtax_storage_device);
 	misc_deregister(&virtax_memory_device);
 	misc_deregister(&virtax_control_device);
