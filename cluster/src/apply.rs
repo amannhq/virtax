@@ -2260,12 +2260,26 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
                 }),
             }
             let hidden = !state.points.iter().any(|point| point.id == taken.point);
-            if hidden
-                && let Some(machine) = state
-                    .machines
-                    .iter_mut()
-                    .find(|machine| machine.wanted() == Phase::Hibernated && machine.from.is_none())
-            {
+            let taken_of = match taken.machine.as_str() {
+                "" => taken
+                    .point
+                    .split_once('.')
+                    .map_or_else(String::new, |(machine, _)| String::from(machine)),
+                machine => String::from(machine),
+            };
+            let owner = state.machines.iter().position(|machine| {
+                machine.id == taken_of
+                    && machine.wanted() == Phase::Hibernated
+                    && machine.from.is_none()
+            });
+            if hidden && owner.is_none() {
+                tracing::info!(
+                    point = taken.point,
+                    machine = taken_of,
+                    "a hidden point is tied to no hibernating machine"
+                );
+            }
+            if hidden && let Some(machine) = owner.map(|at| &mut state.machines[at]) {
                 machine.from = Some(taken.point.clone());
                 let owner = machine.id.clone();
                 state
@@ -2346,6 +2360,9 @@ fn kept(state: &mut proto::State, point: String) -> Applied {
     settle_points(state);
     noted()
 }
+
+#[cfg(test)]
+mod taken_tests;
 
 fn settle_points(state: &mut proto::State) {
     let whole: HashSet<String> = state
@@ -3137,6 +3154,7 @@ mod tests {
                     }],
                     disks: Vec::new(),
                 }),
+                machine: String::new(),
             }),
         ));
     }
