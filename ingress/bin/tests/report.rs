@@ -88,6 +88,7 @@ async fn tells_the_control_nodes_what_its_configuration_says() {
                 }),
             }),
             build: virtax_cluster::BUILD.to_owned(),
+            ..Default::default()
         }
     );
     assert!(running.stop().await.success());

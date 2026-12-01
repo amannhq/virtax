@@ -202,6 +202,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
             from: "worker-0".to_owned(),
             usage: None,
             build: virtax_cluster::BUILD.to_owned(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -214,6 +215,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
                 dns: None,
             }),
             build: virtax_cluster::BUILD.to_owned(),
+            ..Default::default()
         })
         .await
         .unwrap();

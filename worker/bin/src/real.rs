@@ -135,6 +135,7 @@ fn usage_request(
             segment: virtax_storage::engine::SEGMENT,
         }),
         build: virtax_cluster::BUILD.to_owned(),
+        held: None,
     }
 }
 
