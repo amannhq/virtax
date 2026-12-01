@@ -1,6 +1,8 @@
 mod channel;
+mod mapped;
 mod queue;
 mod request;
+mod room;
 #[cfg(test)]
 mod tests;
 mod workers;
@@ -29,6 +31,11 @@ use request::{LARGEST, SECTOR};
 use workers::Workers;
 
 pub use channel::Channel;
+pub use mapped::Mapped;
+use room::Gate;
+pub use room::{BUDGET, FileSystem, Watcher};
+#[cfg(test)]
+pub use room::{Free, Room};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -41,6 +48,10 @@ pub trait Block: Send + Sync + 'static {
     fn write_zeroes(&self, at: u64, len: u64) -> std::result::Result<(), Self::Error>;
     fn discard(&self, at: u64, len: u64) -> std::result::Result<(), Self::Error>;
     fn flush(&self) -> std::result::Result<(), Self::Error>;
+    /// How much the disk has written that is not in the pool yet.
+    fn unpushed(&self) -> u64 {
+        0
+    }
 }
 
 impl Block for Disk {
@@ -68,6 +79,10 @@ impl Block for Disk {
 
     fn flush(&self) -> std::result::Result<(), DiskError> {
         Disk::flush(self)
+    }
+
+    fn unpushed(&self) -> u64 {
+        Disk::unpushed(self)
     }
 }
 
@@ -149,6 +164,8 @@ pub struct Device<B> {
     disk: Arc<B>,
     id: [u8; ID_BYTES],
     workers: Arc<Workers>,
+    gate: Arc<Gate>,
+    mapped: Arc<Mapped>,
     acked: u64,
     protocol: VhostUserProtocolFeatures,
     memory: Option<Memory>,
@@ -160,11 +177,19 @@ fn queue_error(error: impl std::fmt::Display) -> Error {
 }
 
 impl<B: Block> Device<B> {
-    fn new(disk: Arc<B>, id: [u8; ID_BYTES], queues: u16) -> std::io::Result<Self> {
+    fn new(
+        disk: Arc<B>,
+        id: [u8; ID_BYTES],
+        queues: u16,
+        gate: Arc<Gate>,
+        mapped: Arc<Mapped>,
+    ) -> std::io::Result<Self> {
         Ok(Self {
             disk,
             id,
             workers: Arc::new(Workers::new(IO_THREADS)?),
+            gate,
+            mapped,
             acked: 0,
             protocol: VhostUserProtocolFeatures::empty(),
             memory: None,
@@ -180,6 +205,13 @@ impl<B: Block> Device<B> {
     }
 
     fn halt(&mut self, index: usize) {
+        if self
+            .slots
+            .get(index)
+            .is_some_and(|slot| slot.running.is_some())
+        {
+            self.gate.force();
+        }
         if let Some(slot) = self.slots.get_mut(index)
             && let Some(running) = slot.running.take()
         {
@@ -208,6 +240,7 @@ impl<B: Block> Device<B> {
             id: self.id,
             memory,
             workers: self.workers.clone(),
+            gate: self.gate.clone(),
         };
         let Some(slot) = self.slots.get_mut(index) else {
             return Err(Error::InvalidParam);
@@ -330,17 +363,17 @@ impl<B: Block> VhostUserBackendReqHandlerMut for Device<B> {
                 guest: region.guest_phys_addr,
             });
         }
-        let guest = GuestMemoryMmap::from_regions(mapped).map_err(queue_error)?;
+        let guest = Arc::new(GuestMemoryMmap::from_regions(mapped).map_err(queue_error)?);
+        if !self.mapped.hold(guest.clone()) {
+            return Err(Error::InvalidOperation("the vmm is gone"));
+        }
         let running: Vec<usize> = (0..self.slots.len())
             .filter(|index| self.slots[*index].running.is_some())
             .collect();
         for index in &running {
             self.halt(*index);
         }
-        self.memory = Some(Memory {
-            guest: Arc::new(guest),
-            mappings,
-        });
+        self.memory = Some(Memory { guest, mappings });
         tracing::debug!(regions = regions.len(), "guest memory mapped");
         self.reconsider_all()?;
         Ok(None)
@@ -554,15 +587,37 @@ pub fn id(name: &str) -> [u8; ID_BYTES] {
     id
 }
 
+/// What a disk is served with besides its blocks.
+pub struct Around<'a> {
+    pub channel: &'a Channel,
+    pub watcher: &'a Watcher,
+    pub volume: &'a str,
+    pub mapped: &'a Arc<Mapped>,
+}
+
 pub fn serve<B: Block>(
     stream: UnixStream,
     disk: Arc<B>,
     id: [u8; ID_BYTES],
     queues: u16,
-    channel: &Channel,
+    around: Around<'_>,
 ) -> std::io::Result<()> {
+    let Around {
+        channel,
+        watcher,
+        volume,
+        mapped,
+    } = around;
     let peeking = stream.try_clone()?;
-    let device = Arc::new(Mutex::new(Device::new(disk, id, queues)?));
+    let counted = disk.clone();
+    let gate = watcher.gate(volume.to_owned(), move || counted.unpushed());
+    let device = Arc::new(Mutex::new(Device::new(
+        disk,
+        id,
+        queues,
+        gate,
+        mapped.clone(),
+    )?));
     let mut handler = BackendReqHandler::from_stream(stream, device.clone());
     let outcome = loop {
         if let Err(error) = channel.peek(&peeking) {
@@ -574,10 +629,11 @@ pub fn serve<B: Block>(
             Err(error) => tracing::warn!(%error, "the frontend's request failed"),
         }
     };
-    device
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .halt_all();
+    mapped.let_go();
+    let mut device = device.lock().unwrap_or_else(PoisonError::into_inner);
+    device.gate.abandon();
+    device.halt_all();
+    drop(device);
     match quiet(&outcome) {
         true => Ok(()),
         false => Err(std::io::Error::other(outcome.to_string())),

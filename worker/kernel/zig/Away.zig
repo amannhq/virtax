@@ -32,6 +32,10 @@ fn keeping() u64 {
     return @atomicLoad(u64, &keep, .acquire);
 }
 
+pub fn limited() bool {
+    return keeping() != no_limit;
+}
+
 fn margin(limit: u64) u64 {
     return @max(limit / 64, 2048);
 }

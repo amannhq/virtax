@@ -48,7 +48,7 @@ export fn virtax_storage_fill(layer: *Layer, index: u64, page: *?*kernel.Page) c
         page.* = found;
         return 0;
     }
-    if (Away.room(1) != 0) return -E.INTR;
+    if (Away.limited() and Away.room(1) != 0) return -E.INTR;
     const fresh = kernel.page.new() orelse return -E.NOMEM;
     page.* = (layer.keep(index, fresh) catch return -E.NOMEM) orelse return -E.NOMEM;
     return 0;

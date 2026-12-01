@@ -232,6 +232,7 @@ pub fn disk(id: &str) -> model::Disk {
             ..Default::default()
         }),
         failed: None,
+        waiting: None,
         name: "web".to_owned(),
         labels: HashMap::from([("team".to_owned(), "edge".to_owned())]),
         tags: Vec::new(),

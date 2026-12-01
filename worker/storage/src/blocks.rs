@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use sha2::{Digest, Sha256};
@@ -35,11 +36,13 @@ struct Ending {
     stopped: AtomicBool,
     connection: Mutex<Option<UnixStream>>,
     channel: vhost::Channel,
+    mapped: Arc<vhost::Mapped>,
 }
 
 impl Ending {
     fn end(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        self.mapped.let_go();
         if let Err(error) = self.stop.write(1) {
             tracing::error!(%error, "cannot stop serving a volume");
         }
@@ -57,11 +60,24 @@ struct Attachment {
     watcher: Option<tokio::task::AbortHandle>,
 }
 
+const SERVED: Duration = Duration::from_secs(5);
+
 impl Attachment {
     fn end(mut self) {
         self.ending.end();
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let started = Instant::now();
+            while !thread.is_finished() && started.elapsed() < SERVED {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            match thread.is_finished() {
+                true => {
+                    let _ = thread.join();
+                }
+                false => {
+                    tracing::warn!(pid = %self.pid, "the volume's serving thread still waits for requests in flight; the machine's memory is let go and the thread is left to end by itself")
+                }
+            }
         }
     }
 }
@@ -80,6 +96,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 struct Inner {
     engine: Arc<Engine>,
+    watcher: Arc<vhost::Watcher>,
     vhost: PathBuf,
     queues: u16,
     attached: Mutex<HashMap<VolumeName, Attachment>>,
@@ -199,10 +216,16 @@ fn pidfd(pid: Pid) -> std::io::Result<OwnedFd> {
 }
 
 impl Blocks {
-    pub fn new(engine: Arc<Engine>, vhost: PathBuf, queues: u16) -> Self {
+    pub fn new(
+        engine: Arc<Engine>,
+        watcher: Arc<vhost::Watcher>,
+        vhost: PathBuf,
+        queues: u16,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 engine,
+                watcher,
                 vhost,
                 queues,
                 attached: Mutex::new(HashMap::new()),
@@ -294,6 +317,7 @@ impl Blocks {
             stopped: AtomicBool::new(false),
             connection: Mutex::new(None),
             channel: vhost::Channel::default(),
+            mapped: Arc::new(vhost::Mapped::default()),
         });
         let serving = Serving {
             inner: self.inner.clone(),
@@ -400,7 +424,12 @@ impl Serving {
                 self.disk.clone(),
                 id,
                 self.inner.queues,
-                &self.ending.channel,
+                vhost::Around {
+                    channel: &self.ending.channel,
+                    watcher: &self.inner.watcher,
+                    volume: self.volume.as_str(),
+                    mapped: &self.ending.mapped,
+                },
             ) {
                 Ok(()) => tracing::info!(volume = %self.volume, "the vmm disconnected"),
                 Err(error) => {

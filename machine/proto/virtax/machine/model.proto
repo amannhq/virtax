@@ -77,6 +77,7 @@ message Disk {
   map<string, string> labels = 8;
   repeated string tags = 9;
   google.protobuf.Timestamp made = 10;
+  optional string waiting = 11;
 }
 
 enum Kind {

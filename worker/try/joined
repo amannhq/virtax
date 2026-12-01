@@ -95,18 +95,18 @@ worker_joined_up() {
         fi
     } >"$directory/node.toml"
     chmod 600 "$directory/node.toml"
-    VIRTAX_LOG=${VIRTAX_LOG:-info} setsid "$bin/virtax-worker" --config "$directory/node.toml" \
+    run_kept "virtax-worker-$node" "$directory/worker.log" "$directory/worker.pid" \
+        "$bin/virtax-worker" --config "$directory/node.toml" \
         $(for given in ${stretches:-$(stretch "$node")}; do printf -- '--stretch %s ' "$given"; done) \
         --held "$directory/held.json" --pools "$remote/run/$node/storage.toml" \
         --link "$remote/run/$node/storage/link.sock" --blocks "$remote/run/$node/storage/blocks.sock" \
         --vmm "$bin/virtax-vmm" --vmms "$directory/vmm" --kernel "$bin/guest-bzImage" \
         --assets "$bin/assets" --library "$library" --taps virtax-x \
         ${outside:+--network --outside "$outside"} \
-        ${firmware:+--firmware "$bin/firmware.fd"} \
-        </dev/null >>"$directory/worker.log" 2>&1 &
-    echo $! >"$directory/worker.pid"
+        ${firmware:+--firmware "$bin/firmware.fd"}
     started+=("$directory/worker.pid")
-    local pid=$!
+    local pid
+    pid=$(cat "$directory/worker.pid")
     for _ in $(seq 600); do
         ss -tln | grep -q " $at:7402 " && break
         kill -0 "$pid" 2>/dev/null || { tail -n 30 "$directory/worker.log" >&2; return 1; }

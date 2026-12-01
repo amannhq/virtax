@@ -5050,6 +5050,7 @@ dependencies = [
  "anyhow",
  "fjall",
  "hkdf",
+ "libc",
  "openraft",
  "prost",
  "prost-types",
