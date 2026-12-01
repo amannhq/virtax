@@ -243,6 +243,7 @@ impl Hosts {
             tracing::info!(service = name, pid, "found the host service running");
             return Ok(Process::Found(pid));
         }
+        on_this_worker(service)?;
         let says = keep_files(&place, service, &*self.fetch)?;
         let user = self.users.user(name)?;
         let variables = variables(service, &*self.secret)?;
@@ -294,6 +295,24 @@ impl Hosts {
         fs::write(&place.pid, format!("{pid} {started}"))?;
         tracing::info!(service = name, pid, at = %service.at, "a host service runs");
         Ok(Process::Child(child))
+    }
+}
+
+/// Whether the service's address is one of this worker's, so that it can
+/// listen there; it is not while the worker's network is off or has not put
+/// the address on the host yet.
+fn on_this_worker(service: &HostService) -> anyhow::Result<()> {
+    let at: std::net::IpAddr = service
+        .at
+        .as_str()
+        .parse()
+        .with_context(|| format!("its address {} is no address", service.at))?;
+    match std::net::TcpListener::bind((at, 0)) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable => bail!(
+            "its address {at} is not on this worker: the worker's network is off or has not put it there yet"
+        ),
+        Err(error) => Err(error).with_context(|| format!("its address {at} cannot be listened on")),
     }
 }
 
