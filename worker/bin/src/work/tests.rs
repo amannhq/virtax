@@ -122,7 +122,9 @@ struct Held {
 type Begun = Arc<Mutex<Vec<init::BeginRequest>>>;
 
 #[derive(Clone, Default)]
-struct FakeVmm(Arc<Mutex<Held>>, Begun);
+struct FakeVmm(Arc<Mutex<Held>>, Begun, Silent);
+
+type Silent = Arc<std::sync::atomic::AtomicBool>;
 
 impl FakeVmm {
     fn busy(&self) -> Result<Response<vmm::Busy>, Status> {
@@ -227,6 +229,9 @@ impl Vmm for FakeVmm {
         if !running {
             return Err(Status::failed_precondition("the machine does not run"));
         }
+        if self.2.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Status::unavailable("init does not answer yet"));
+        }
         let said = request
             .into_inner()
             .message()
@@ -252,6 +257,7 @@ impl Vmm for FakeVmm {
 struct FakeProcesses {
     running: Arc<Mutex<BTreeMap<PathBuf, (CancellationToken, FakeVmm)>>>,
     begun: Begun,
+    silent: Silent,
 }
 
 impl FakeProcesses {
@@ -278,7 +284,7 @@ impl Processes for FakeProcesses {
 
     fn spawn(&self, socket: &Path) -> anyhow::Result<()> {
         let stop = CancellationToken::new();
-        let vmm = FakeVmm(Arc::default(), self.begun.clone());
+        let vmm = FakeVmm(Arc::default(), self.begun.clone(), self.silent.clone());
         self.running
             .lock()
             .unwrap()
@@ -1410,4 +1416,124 @@ fn a_machine_booted_by_firmware_is_fitted_with_the_firmware_and_no_assets() {
             from: vec!["/assets".into()]
         })
     );
+}
+
+#[tokio::test]
+async fn an_oci_machine_is_running_only_once_its_init_has_answered_begin() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let serving = {
+        let (at, stop, storage) = (
+            link_at.clone(),
+            stop.clone(),
+            FakeStorage {
+                cluster: local.clone(),
+                kept: Arc::default(),
+            },
+        );
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        })
+    };
+    let processes = Arc::new(FakeProcesses::default());
+    processes
+        .silent
+        .store(true, std::sync::atomic::Ordering::Release);
+    want(
+        &local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: eth0("10.64.0.3"),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+        },
+    )
+    .await;
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.begin = Some(begin_of("m", &[]));
+            }
+        })
+        .unwrap();
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(link_at, local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let working = tokio::spawn(worker.work(stop.clone()));
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while processes.count() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine's vmm is started");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_ne!(
+        local.state().machines[&MachineId::from("m")].phase,
+        Phase::Running,
+        "the vmm runs but init has not answered begin"
+    );
+    assert!(begun_of(&processes.begun, "m").is_empty());
+
+    processes
+        .silent
+        .store(false, std::sync::atomic::Ordering::Release);
+    want(&local, phase_of("m", Phase::Running)).await;
+    assert_eq!(told_times(&processes.begun, "m", 1).await.len(), 1);
+
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let _ = serving.await;
 }
