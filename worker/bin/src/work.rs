@@ -114,6 +114,25 @@ impl Running {
     }
 }
 
+#[derive(Default)]
+struct Waits(BTreeMap<MachineId, String>);
+
+impl Waits {
+    fn says(&mut self, id: &MachineId, why: &str) -> bool {
+        match self.0.get(id) {
+            Some(said) if said == why => false,
+            _ => {
+                self.0.insert(id.clone(), why.to_owned());
+                true
+            }
+        }
+    }
+
+    fn over(&mut self, id: &MachineId) {
+        self.0.remove(id);
+    }
+}
+
 struct Expected {
     from: NodeName,
     nets: Vec<(String, std::net::Ipv4Addr)>,
@@ -164,6 +183,7 @@ pub struct Worker<C, P> {
     captured: BTreeSet<PointId>,
     asked: Option<tokio::sync::mpsc::Receiver<crate::peers::Asking>>,
     expecting: BTreeMap<MachineId, Expected>,
+    waits: Waits,
     asked_local: Instant,
     absent: Option<Absent>,
     guests: crate::services::Guests,
@@ -245,6 +265,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             captured: BTreeSet::new(),
             asked: None,
             expecting: BTreeMap::new(),
+            waits: Waits::default(),
             asked_local: Instant::now(),
             absent: None,
             guests: crate::services::Guests::default(),
@@ -545,8 +566,27 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
         }
         for (id, wanted) in state.here(&node) {
-            if let Err(error) = self.reconcile(&state, id, wanted).await {
-                tracing::error!(%id, "{error:#}");
+            match self.reconcile(&state, id, wanted).await {
+                Ok(()) => {
+                    if self
+                        .running
+                        .get(id)
+                        .map_or(Phase::Stopped, |running| running.phase)
+                        == wanted.wanted
+                    {
+                        self.waits.over(id);
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(%id, "{error:#}");
+                    let why = format!("{error:#}");
+                    if self.waits.says(id, &why) {
+                        self.parts.cluster.register(Change::Waiting {
+                            machine: id.clone(),
+                            why,
+                        });
+                    }
+                }
             }
         }
         let captures: Vec<(PointId, Point)> = state

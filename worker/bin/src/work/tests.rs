@@ -2471,3 +2471,14 @@ async fn a_paused_machine_moves_and_is_let_go_once_it_is_paused_there() {
     working.await.unwrap().unwrap();
     let _ = serving.await;
 }
+
+#[test]
+fn why_a_machine_waits_is_said_once_and_again_when_it_changes() {
+    let mut waits = Waits::default();
+    let m = MachineId::from("m");
+    assert!(waits.says(&m, "the volume does not warm"));
+    assert!(!waits.says(&m, "the volume does not warm"));
+    assert!(waits.says(&m, "this worker has no room"));
+    waits.over(&m);
+    assert!(waits.says(&m, "this worker has no room"));
+}
