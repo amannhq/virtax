@@ -27,7 +27,6 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
-use tonic::transport::Server;
 use virtax_cluster::{Configuration, Learner, Node, Worker, ports};
 
 mod proto {
@@ -571,7 +570,7 @@ async fn serve<C: cluster::Cluster>(
         &stop,
     );
     let replica = tokio::spawn(virtax_program::serve_tcp(
-        Server::builder().add_service(nodes.replica()),
+        virtax_program::server().add_service(nodes.replica()),
         SocketAddr::new(own.listen, ports::REPLICA),
         stop.clone(),
     ));
@@ -634,7 +633,7 @@ async fn serve<C: cluster::Cluster>(
         async { replica.await?.map_err(anyhow::Error::from) },
         async {
             virtax_program::serve_tcp(
-                Server::builder()
+                virtax_program::server()
                     .add_service(WorkersServer::with_interceptor(peers, proof.check()))
                     .add_service(reach::reach(sockets, proof.check())),
                 SocketAddr::new(own.listen, ports::WORKERS),
