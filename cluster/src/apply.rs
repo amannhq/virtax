@@ -3331,13 +3331,18 @@ mod tests {
             ));
         }
         assert_eq!(held(&state), Vec::<String>::new());
-        assert!(state.images.is_empty());
+        assert!(!state.images[0].made && state.images[0].maker.is_empty());
+        assert_ne!(
+            state.images[0].layer, ALPINE_LAYER,
+            "a name is never used twice"
+        );
         assert!(state.taken.is_empty());
         assert!(state.layers.iter().all(|layer| !layer.here.is_empty()));
         from_image(&mut state, "d7");
-        done::<model::Disk>(resolve(&mut state, "d7", ALPINE));
-        assert_eq!(state.images[0].layer, ALPINE_LAYER);
-        assert!(!state.images[0].made);
+        let made_again: model::Disk = done(resolve(&mut state, "d7", ALPINE));
+        assert!(!made_again.ready);
+        assert_eq!(state.images[0].maker, "d7");
+        assert_ne!(chain(&state, "d7")[0].0, ALPINE_LAYER);
     }
 
     #[test]
@@ -3581,6 +3586,59 @@ mod tests {
     }
 
     #[test]
+    fn an_image_made_again_after_its_only_disk_was_removed_is_made_under_a_new_name() {
+        let mut state = cluster();
+        let mut at = 0;
+        from_image(&mut state, "d5");
+        done::<model::Disk>(resolve(&mut state, "d5", ALPINE));
+        written(&mut state, &mut at, &disk_layer(ALPINE_LAYER));
+        made(&mut state, "d5", &alpine_says());
+        done::<proto::Removed>(apply(
+            &mut state,
+            change(Change::RemoveDisk(proto::RemoveDisk {
+                disk: String::from("d5"),
+            })),
+        ));
+        from_image(&mut state, "d6");
+        let waiting: model::Disk = done(resolve(&mut state, "d6", ALPINE));
+        assert!(!waiting.ready);
+        assert_eq!(
+            state.images[0].maker, "d6",
+            "the new disk is told to make it"
+        );
+        let layer = chain(&state, "d6")[0].0.clone();
+        assert_ne!(layer, ALPINE_LAYER, "a layer's name is never used twice");
+        written(&mut state, &mut at, &disk_layer(&layer));
+        let ready = made(&mut state, "d6", &alpine_says());
+        assert!(ready.ready);
+        from_image(&mut state, "d7");
+        assert!(done::<model::Disk>(resolve(&mut state, "d7", ALPINE)).ready);
+    }
+
+    #[test]
+    fn a_disk_stuck_on_a_layer_name_used_before_is_made_under_a_new_one() {
+        let mut state = cluster();
+        from_image(&mut state, "d9");
+        done::<model::Disk>(resolve(&mut state, "d9", ALPINE));
+        let old = "image-0123456789abcdef01234567-1";
+        let volume = volume_at(&state, "d9").unwrap();
+        state.volumes[volume].chain[0].layer = String::from(old);
+        state.images[0].layer = String::from(old);
+        done::<proto::Noted>(report(
+            &mut state,
+            Reported::Here(proto::reported::Here {
+                here: String::from("anything"),
+                on: String::from("w1"),
+            }),
+        ));
+        let renamed = chain(&state, "d9")[0].0.clone();
+        assert_ne!(renamed, old);
+        assert_eq!(state.images[0].layer, renamed);
+        assert_eq!(state.images[0].maker, "d9");
+        assert!(!state.images[0].made);
+    }
+
+    #[test]
     fn too_long_a_name_is_over_the_limit() {
         let mut state = proto::State::default();
         let refusal = refused(apply(
@@ -3772,7 +3830,7 @@ mod tests {
     }
 
     const ALPINE: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    const ALPINE_LAYER: &str = "image-0123456789abcdef01234567-1";
+    const ALPINE_LAYER: &str = "image-0123456789abcdef01234567-n1";
 
     fn from_image(state: &mut proto::State, id: &str) -> model::Disk {
         done(apply(
@@ -3920,13 +3978,16 @@ mod tests {
         );
         assert!(state.making.is_empty());
         assert_eq!(state.images[0].generation, 2);
-        assert_eq!(state.images[0].layer, "image-0123456789abcdef01234567-2");
+        assert_eq!(state.images[0].layer, "image-0123456789abcdef01234567-n2");
         assert!(state.images[0].maker.is_empty());
 
         from_image(&mut state, "d3");
         done::<model::Disk>(resolve(&mut state, "d3", ALPINE));
         assert_eq!(state.images[0].maker, "d3");
-        assert_eq!(chain(&state, "d3")[0].0, "image-0123456789abcdef01234567-2");
+        assert_eq!(
+            chain(&state, "d3")[0].0,
+            "image-0123456789abcdef01234567-n2"
+        );
     }
 
     #[test]
@@ -3982,7 +4043,10 @@ mod tests {
         let new: model::Disk = done(resolve(&mut state, "d4", ALPINE));
         assert!(!new.ready);
         assert_eq!(state.images[0].maker, "d4");
-        assert_eq!(chain(&state, "d4")[0].0, "image-0123456789abcdef01234567-2");
+        assert_eq!(
+            chain(&state, "d4")[0].0,
+            "image-0123456789abcdef01234567-n2"
+        );
     }
 
     #[test]
