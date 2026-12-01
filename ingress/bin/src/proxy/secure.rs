@@ -5,16 +5,21 @@ use std::sync::Arc;
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::Accepted;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::StartHandshake;
 
-use super::forward::{self, Forwarding};
+use super::control::{self, Controls};
+use super::forward::{self, Forwarding, Upstream};
 use super::hello::{self, Hello, NoHello};
 use super::machine::{self, Preface, Unanswered};
 use super::preface::Ends;
 use crate::addresses;
-use crate::state::{Certificate, CertificateId, DnsName, Learned, Mode, NotAName};
+use crate::state::{
+    Certificate, CertificateId, DnsName, Host, Learned, Mode, NotAName, OwnName, Program, Served,
+    View,
+};
 
 #[derive(Debug, thiserror::Error)]
 enum Refused {
@@ -55,16 +60,22 @@ enum Unusable {
 #[derive(Debug, Clone, Copy)]
 enum Inside {
     Http,
+    Grpc,
     Bytes,
 }
 
-pub async fn connection(stream: TcpStream, ends: Ends, learned: Learned) {
-    if let Err(refused) = handle(stream, ends, learned).await {
+pub async fn connection(stream: TcpStream, ends: Ends, learned: Learned, controls: Controls) {
+    if let Err(refused) = handle(stream, ends, learned, controls).await {
         tracing::debug!(caller = %ends.caller, error = ?anyhow::Error::from(refused), "a connection to port 443 ended");
     }
 }
 
-async fn handle(mut stream: TcpStream, ends: Ends, learned: Learned) -> Result<(), Refused> {
+async fn handle(
+    mut stream: TcpStream,
+    ends: Ends,
+    learned: Learned,
+    controls: Controls,
+) -> Result<(), Refused> {
     let Hello { accepted, seen } = hello::read(&mut stream).await?;
     let name: DnsName = accepted
         .client_hello()
@@ -72,16 +83,93 @@ async fn handle(mut stream: TcpStream, ends: Ends, learned: Learned) -> Result<(
         .ok_or(Refused::NoName)?
         .parse()?;
     let view = learned.borrow().clone();
-    let host = view
-        .host_for(&name)
-        .ok_or_else(|| Refused::NoHost(name.clone()))?
-        .clone();
-    if !addresses::allowed(host.from.as_deref(), ends.caller.ip()) {
+    let Some(served) = view.served_for(&name) else {
+        return Err(Refused::NoHost(name));
+    };
+    let allowed = match served {
+        Served::Own(own) => own.from.as_deref(),
+        Served::Host(host) => host.from.as_deref(),
+    };
+    if !addresses::allowed(allowed, ends.caller.ip()) {
         return Err(Refused::NotFrom {
             caller: ends.caller.ip().to_canonical(),
             name,
         });
     }
+    match served {
+        Served::Own(own) => {
+            let own = own.clone();
+            let config = server_config(
+                view.certificate(&own.certificate),
+                &own.certificate,
+                match own.program {
+                    Program::Api => Inside::Grpc,
+                    Program::Console => Inside::Http,
+                },
+            )?;
+            drop(view);
+            own_name(stream, accepted, config, ends, own, learned, controls).await
+        }
+        Served::Host(host) => {
+            let host = host.clone();
+            hosted(stream, accepted, seen, ends, view, host, learned, name).await
+        }
+    }
+}
+
+async fn own_name(
+    stream: TcpStream,
+    accepted: Accepted,
+    config: Arc<ServerConfig>,
+    ends: Ends,
+    own: OwnName,
+    learned: Learned,
+    controls: Controls,
+) -> Result<(), Refused> {
+    match own.program {
+        Program::Api => {
+            let mut control = controls.dial(control::API).await?;
+            let mut tls = StartHandshake::from_parts(accepted, stream)
+                .into_stream(config)
+                .await
+                .map_err(Refused::Handshake)?;
+            copy(&mut tls, &mut control).await
+        }
+        Program::Console => {
+            let tls = StartHandshake::from_parts(accepted, stream)
+                .into_stream(config)
+                .await
+                .map_err(Refused::Handshake)?;
+            forward::serve(
+                tls,
+                Forwarding::new(
+                    learned,
+                    Upstream::Console(controls),
+                    Preface::Nothing,
+                    ends.caller.ip(),
+                    own.hostname,
+                ),
+            )
+            .await;
+            Ok(())
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one connection's parts, passed on once"
+)]
+async fn hosted(
+    mut stream: TcpStream,
+    accepted: Accepted,
+    seen: Vec<u8>,
+    ends: Ends,
+    view: Arc<View>,
+    host: Host,
+    learned: Learned,
+    name: DnsName,
+) -> Result<(), Refused> {
     let preface = Preface::of(host.proxy_protocol, ends);
     match &host.mode {
         Mode::Pass => {
@@ -109,7 +197,13 @@ async fn handle(mut stream: TcpStream, ends: Ends, learned: Learned) -> Result<(
                 .map_err(Refused::Handshake)?;
             forward::serve(
                 tls,
-                Forwarding::new(learned, host.to, preface, ends.caller.ip(), name),
+                Forwarding::new(
+                    learned,
+                    Upstream::Machine(host.to.clone()),
+                    preface,
+                    ends.caller.ip(),
+                    name,
+                ),
             )
             .await;
         }
@@ -151,6 +245,7 @@ fn build(certificate: &Certificate, inside: Inside) -> Result<Arc<ServerConfig>,
             .with_single_cert(chain, key)?;
     config.alpn_protocols = match inside {
         Inside::Http => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        Inside::Grpc => vec![b"h2".to_vec()],
         Inside::Bytes => Vec::new(),
     };
     Ok(Arc::new(config))

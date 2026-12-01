@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, ToSocketAddrs};
 use virtax_machine::{MachineId, Phase};
 
 use super::preface::{Ends, proxy_header};
@@ -29,6 +29,8 @@ pub enum Unanswered {
     TimedOut,
     #[error("the machine does not answer")]
     Refused(#[source] io::Error),
+    #[error("the cluster has no control node")]
+    NoControl,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +68,7 @@ pub fn reach(view: &View, to: &HostTarget) -> Result<SocketAddr, Unreachable> {
     Ok(SocketAddr::new(address, to.port))
 }
 
-pub async fn dial(at: SocketAddr, preface: Preface) -> Result<TcpStream, Unanswered> {
+pub async fn dial(at: impl ToSocketAddrs, preface: Preface) -> Result<TcpStream, Unanswered> {
     let mut stream = tokio::time::timeout(PATIENCE, TcpStream::connect(at))
         .await
         .map_err(|_| Unanswered::TimedOut)?

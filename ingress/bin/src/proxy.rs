@@ -1,3 +1,4 @@
+mod control;
 mod forward;
 mod hello;
 mod machine;
@@ -17,6 +18,7 @@ use virtax_cluster::NodeName;
 
 use crate::state::{Learned, RangeUse};
 
+pub use control::Controls;
 pub use preface::Ends;
 
 const RETRY: Duration = Duration::from_secs(1);
@@ -39,7 +41,12 @@ impl Port {
     }
 }
 
-pub async fn serve(own: NodeName, mut learned: Learned, stop: CancellationToken) {
+pub async fn serve(
+    own: NodeName,
+    mut learned: Learned,
+    controls: Controls,
+    stop: CancellationToken,
+) {
     let mut held: HashMap<IpAddr, CancellationToken> = HashMap::new();
     loop {
         let wanted: HashSet<IpAddr> = learned
@@ -64,6 +71,7 @@ pub async fn serve(own: NodeName, mut learned: Learned, stop: CancellationToken)
                         SocketAddr::new(address, port.number()),
                         port,
                         learned.clone(),
+                        controls.clone(),
                         listening.clone(),
                     ));
                 }
@@ -82,7 +90,13 @@ pub async fn serve(own: NodeName, mut learned: Learned, stop: CancellationToken)
     }
 }
 
-async fn listen(at: SocketAddr, port: Port, learned: Learned, stop: CancellationToken) {
+async fn listen(
+    at: SocketAddr,
+    port: Port,
+    learned: Learned,
+    controls: Controls,
+    stop: CancellationToken,
+) {
     let listener = loop {
         match bind(at) {
             Ok(listener) => break listener,
@@ -103,7 +117,13 @@ async fn listen(at: SocketAddr, port: Port, learned: Learned, stop: Cancellation
         };
         match accepted {
             Ok((stream, caller)) => {
-                tokio::spawn(handle(stream, caller, port, learned.clone()));
+                tokio::spawn(handle(
+                    stream,
+                    caller,
+                    port,
+                    learned.clone(),
+                    controls.clone(),
+                ));
             }
             Err(error) => {
                 tracing::warn!(%at, %error, "cannot take a connection");
@@ -113,7 +133,13 @@ async fn listen(at: SocketAddr, port: Port, learned: Learned, stop: Cancellation
     }
 }
 
-async fn handle(stream: TcpStream, caller: SocketAddr, port: Port, learned: Learned) {
+async fn handle(
+    stream: TcpStream,
+    caller: SocketAddr,
+    port: Port,
+    learned: Learned,
+    controls: Controls,
+) {
     let local = match stream.local_addr() {
         Ok(local) => local,
         Err(error) => {
@@ -123,7 +149,7 @@ async fn handle(stream: TcpStream, caller: SocketAddr, port: Port, learned: Lear
     };
     let ends = Ends { caller, local };
     match port {
-        Port::Https => secure::connection(stream, ends, learned).await,
+        Port::Https => secure::connection(stream, ends, learned, controls).await,
         Port::Http => plain::connection(stream, ends, learned).await,
     }
 }

@@ -409,6 +409,28 @@ pub struct Gateway {
     pub keys: Vec<SshKey>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Program {
+    Api,
+    Console,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnName {
+    pub program: Program,
+    pub hostname: DnsName,
+    pub certificate: CertificateId,
+    pub from: Option<Vec<AddressBlock>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Served<'a> {
+    Own(&'a OwnName),
+    Host(&'a Host),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Challenge {
@@ -439,6 +461,8 @@ pub struct View {
     pub ports: Vec<PublicPort>,
     #[serde(default)]
     pub ingresses: Vec<Worker>,
+    #[serde(default, rename = "own-names")]
+    pub own_names: Vec<OwnName>,
     #[serde(default)]
     pub at: u64,
 }
@@ -477,6 +501,14 @@ impl View {
             .filter_map(|host| host.hostname.covers(name).map(|cover| (cover, host)))
             .min_by_key(|(cover, _)| *cover)
             .map(|(_, host)| host)
+    }
+
+    pub fn served_for(&self, name: &DnsName) -> Option<Served<'_>> {
+        self.own_names
+            .iter()
+            .find(|own| &own.hostname == name)
+            .map(Served::Own)
+            .or_else(|| self.host_for(name).map(Served::Host))
     }
 
     pub fn challenge(&self, token: &str) -> Option<&Challenge> {

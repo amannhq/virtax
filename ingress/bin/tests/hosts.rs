@@ -61,6 +61,10 @@ struct Ingress {
 
 impl Ingress {
     async fn start(address: Ipv4Addr, state: &str) -> Self {
+        Self::with_control(address, Ipv4Addr::LOCALHOST, state).await
+    }
+
+    async fn with_control(address: Ipv4Addr, control: Ipv4Addr, state: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("ingress.toml");
         std::fs::write(
@@ -68,7 +72,7 @@ impl Ingress {
             format!(
                 r#"
                 [common]
-                controls = [{{ name = "ctl-0", at = "127.0.0.1" }}]
+                controls = [{{ name = "ctl-0", at = "{control}" }}]
                 kek = "kek"
                 node_key = "node key"
 
@@ -723,5 +727,217 @@ async fn an_address_no_longer_held_stops_taking_connections() {
         assert!(started.elapsed() < PATIENCE, "the address was never let go");
         tokio::time::sleep(PAUSE).await;
     }
+    ingress.stop().await;
+}
+
+fn own_names(names: &[&str], made: &Made, more: &str) -> String {
+    let hostnames = names
+        .iter()
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        r#"
+        [[certificates]]
+        id = "own"
+        hostnames = [{hostnames}]
+        chain = '''
+{}'''
+        key = '''
+{}'''
+
+        {more}
+        "#,
+        made.chain, made.key
+    )
+}
+
+fn own_name(program: &str, hostname: &str, more: &str) -> String {
+    format!(
+        r#"
+        [[own-names]]
+        program = "{program}"
+        hostname = "{hostname}"
+        certificate = "own"
+        {more}
+        "#
+    )
+}
+
+async fn control_api(at: Ipv4Addr) {
+    let listener = TcpListener::bind((at, 7400)).await.unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let (mut read, mut write) = stream.into_split();
+                write.write_all(b"control api\n").await.unwrap();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+    });
+}
+
+async fn console(at: Ipv4Addr) {
+    let listener = TcpListener::bind((at, 7480)).await.unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let service =
+                    hyper::service::service_fn(|mut request: Request<Incoming>| async move {
+                        if request.headers().contains_key("upgrade") {
+                            let upgrade = hyper::upgrade::on(&mut request);
+                            tokio::spawn(async move {
+                                let upgraded = TokioIo::new(upgrade.await.unwrap());
+                                let (mut read, mut write) = tokio::io::split(upgraded);
+                                let _ = tokio::io::copy(&mut read, &mut write).await;
+                            });
+                            let response = Response::builder()
+                                .status(StatusCode::SWITCHING_PROTOCOLS)
+                                .header("connection", "upgrade")
+                                .header("upgrade", "websocket")
+                                .body(Full::new(Bytes::new()))
+                                .unwrap();
+                            return Ok::<_, hyper::Error>(response);
+                        }
+                        let mut body = format!("console\n{}\n", request.uri());
+                        for (name, value) in request.headers() {
+                            writeln!(body, "{name}: {}", value.to_str().unwrap()).unwrap();
+                        }
+                        Ok(Response::new(Full::new(Bytes::from(body))))
+                    });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+}
+
+#[tokio::test]
+async fn the_clusters_own_names_reach_a_control_nodes_api_and_its_console() {
+    let at = address(21);
+    let control = address(22);
+    let made = certificate(&["api.example.test", "console.example.test", "*.example.test"]);
+    control_api(control).await;
+    console(control).await;
+    let shadow = echo_http(at, "a caller's host").await;
+    let state = own_names(
+        &["api.example.test", "console.example.test", "*.example.test"],
+        &made,
+        &[
+            own_name("api", "api.example.test", ""),
+            own_name("console", "console.example.test", ""),
+            format!(
+                r#"
+                [[hosts]]
+                id = "shadow"
+                hostname = "*.example.test"
+                mode = "http"
+                certificate = "own"
+                to = {{ machine = "running", port = {shadow} }}
+
+                [[hosts]]
+                id = "exact"
+                hostname = "console.example.test"
+                mode = "http"
+                certificate = "own"
+                to = {{ machine = "running", port = {shadow} }}
+                "#
+            ),
+        ]
+        .concat(),
+    );
+    let ingress = Ingress::with_control(at, control, &state).await;
+
+    let mut api = tls(at, "api.example.test", &[b"h2"]).await.unwrap();
+    assert_eq!(shown(&api), made.der);
+    assert_eq!(api.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+    let mut greeting = [0u8; 12];
+    api.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(&greeting, b"control api\n");
+    api.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        .await
+        .unwrap();
+    let mut back = [0u8; 24];
+    api.read_exact(&mut back).await.unwrap();
+    assert_eq!(&back, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+
+    let stream = tls(at, "console.example.test", &[b"http/1.1"])
+        .await
+        .unwrap();
+    let caller = stream.get_ref().0.local_addr().unwrap().ip();
+    let mut send = http(stream).await;
+    let (status, body) = get(&mut send, "console.example.test", "/machines").await;
+    assert_eq!(status, StatusCode::OK);
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines[0], "console", "{body}");
+    assert_eq!(lines[1], "/machines");
+    assert!(
+        lines.contains(&"x-forwarded-host: console.example.test"),
+        "{body}"
+    );
+    assert!(lines.contains(&"x-forwarded-proto: https"), "{body}");
+    let forwarded = format!("x-forwarded-for: 192.0.2.7, {caller}");
+    assert!(lines.contains(&forwarded.as_str()), "{body}");
+
+    let stream = tls(at, "console.example.test", &[]).await.unwrap();
+    let (mut send, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(connection.with_upgrades());
+    let request = Request::get("/live")
+        .header("host", "console.example.test")
+        .header("connection", "upgrade")
+        .header("upgrade", "websocket")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let response = send.send_request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let mut live = TokioIo::new(hyper::upgrade::on(response).await.unwrap());
+    live.write_all(b"both ways").await.unwrap();
+    let mut back = [0u8; 9];
+    live.read_exact(&mut back).await.unwrap();
+    assert_eq!(&back, b"both ways");
+
+    let mut send = http(tls(at, "other.example.test", &[]).await.unwrap()).await;
+    let (_, body) = get(&mut send, "other.example.test", "/").await;
+    assert!(body.starts_with("a caller's host\n"), "{body}");
+
+    for name in ["api.example.test", "console.example.test"] {
+        let redirect = plain(at, name, "/p?q=1").await;
+        assert_eq!(redirect.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(
+            redirect.headers()["location"],
+            format!("https://{name}/p?q=1").as_str()
+        );
+    }
+    ingress.stop().await;
+}
+
+#[tokio::test]
+async fn an_own_name_lets_in_only_whom_it_names_and_says_when_no_console_answers() {
+    let at = address(23);
+    let control = address(24);
+    let made = certificate(&["api.example.test", "console.example.test"]);
+    let state = own_names(
+        &["api.example.test", "console.example.test"],
+        &made,
+        &[
+            own_name("api", "api.example.test", "from = [\"192.0.2.0/24\"]"),
+            own_name("console", "console.example.test", ""),
+        ]
+        .concat(),
+    );
+    let ingress = Ingress::with_control(at, control, &state).await;
+
+    refused(tls(at, "api.example.test", &[b"h2"]).await).await;
+
+    let mut send = http(tls(at, "console.example.test", &[]).await.unwrap()).await;
+    let (status, body) = get(&mut send, "console.example.test", "/").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(body, "the console does not answer\n");
     ingress.stop().await;
 }

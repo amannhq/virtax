@@ -77,7 +77,12 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
     if let Some(listener) = ingress.dns.clone() {
         tokio::spawn(dns::serve(listener, learned.clone(), stop.clone()));
     }
-    tokio::spawn(proxy::serve(own.name.clone(), learned, stop.clone()));
+    tokio::spawn(proxy::serve(
+        own.name.clone(),
+        learned,
+        proxy::Controls::new(cluster.controls().to_vec(), cluster.leading()),
+        stop.clone(),
+    ));
     tokio::spawn(report::report(
         own.name.clone(),
         ingress,
