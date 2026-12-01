@@ -1579,6 +1579,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
                     from: Some("p".into()),
                     regions: Vec::new(),
                     moving: None,
+                    gently: None,
                     begin: Some(begin_of("n", &[])),
                 },
             );
@@ -1826,6 +1827,7 @@ fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
         begin: None,
         regions: Vec::new(),
         moving: None,
+        gently: None,
     };
     state
         .machines
@@ -2227,6 +2229,13 @@ async fn an_oci_machine_is_shut_down_through_init_before_its_vmm_is_stopped() {
 
     want(&local, phase_of("m", Phase::Running)).await;
     assert!(processes.stops.lock().unwrap().is_empty());
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.gently = Some(Duration::from_secs(7));
+            }
+        })
+        .unwrap();
     want(
         &local,
         Want::Want {
@@ -2238,8 +2247,39 @@ async fn an_oci_machine_is_shut_down_through_init_before_its_vmm_is_stopped() {
     want(&local, phase_of("m", Phase::Stopped)).await;
     assert_eq!(
         processes.stops.lock().unwrap().as_slice(),
-        [crate::inside::GRACE.as_secs_f64()],
-        "init is asked to shut the machine down, with the grace, before it is ended"
+        [7.0],
+        "init is asked to shut the machine down, with the grace the stop gave, before it is ended"
+    );
+
+    want(
+        &local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+    want(&local, phase_of("m", Phase::Running)).await;
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.gently = None;
+            }
+        })
+        .unwrap();
+    want(
+        &local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    want(&local, phase_of("m", Phase::Stopped)).await;
+    assert_eq!(
+        processes.stops.lock().unwrap().len(),
+        1,
+        "a stop without gently ends the machine at once"
     );
 
     stop.cancel();

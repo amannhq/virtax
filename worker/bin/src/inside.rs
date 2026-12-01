@@ -13,7 +13,6 @@ use crate::state::Net;
 
 const BEGIN: &str = "/virtax.init.Init/Begin";
 const STOP: &str = "/virtax.init.Init/Stop";
-pub const GRACE: Duration = Duration::from_secs(10);
 const PATIENCE: Duration = Duration::from_secs(120);
 const AGAIN: Duration = Duration::from_secs(1);
 const LONGEST: Duration = Duration::from_secs(60);

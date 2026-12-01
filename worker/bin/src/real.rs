@@ -817,6 +817,7 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                 wanted: phase(placed.wanted),
                 from: placed.from.as_deref().map(PointId::from),
                 moving: placed.moving.as_deref().map(NodeName::from),
+                gently: placed.gently.map(Duration::from_secs),
                 begin: begin(placed, &secrets),
                 regions: agreed
                     .regions

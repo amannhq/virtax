@@ -678,8 +678,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 self.report(id, Phase::Stopped);
             }
             (Some(phase), Phase::Stopped) => {
-                if phase == Phase::Running && wanted.begin.is_some() {
-                    self.shut_down(id).await;
+                if phase == Phase::Running
+                    && wanted.begin.is_some()
+                    && let Some(grace) = wanted.gently
+                {
+                    self.shut_down(id, grace).await;
                 }
                 self.order(id, Steer::Stop).await?;
                 self.give_up_machine(id, Leaving::Stays).await?;
@@ -777,12 +780,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         }
     }
 
-    async fn shut_down(&self, id: &MachineId) {
+    async fn shut_down(&self, id: &MachineId, grace: Duration) {
         let Some(running) = self.running.get(id) else {
             return;
         };
         let started = Instant::now();
-        match crate::inside::stop(&running.socket, crate::inside::GRACE).await {
+        match crate::inside::stop(&running.socket, grace).await {
             Ok(()) => {
                 tracing::info!(%id, took_ms = started.elapsed().as_millis(), "init shut the machine down")
             }
