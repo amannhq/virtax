@@ -1,0 +1,1124 @@
+//! Hibernations and wakes on the real parts: a control node and this worker as
+//! a learner of the cluster, in-process on loopback, with the worker's real
+//! view of the cluster (its own reports on top of an agreed state that lags);
+//! the worker's work loop; the link to the storage server over its socket;
+//! and the storage server with its engine on a file pool. What stands in, the
+//! vmm and the memory module, checks strictly: a vmm takes a machine from a
+//! state only when it is the last one saved of that machine, and every layer
+//! of memory brought back is compared, page by page, with what was saved.
+//! The test proposes on the control node what control's program would.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use tokio_stream::StreamExt;
+use virtax_cluster::proto as cluster;
+use virtax_cluster::{Cluster as Nodes, Common, Learner, Node, NodeAddress, NodeName, ports};
+use virtax_host_module::Pages;
+use virtax_machine::Bytes;
+use virtax_machine::proto as model;
+use virtax_storage::engine::{PageSink, PageSource};
+use virtax_storage::storage_link_client::StorageLinkClient;
+
+use super::*;
+use crate::real::{Fitted, Real};
+
+const PATIENCE: Duration = Duration::from_secs(60);
+const PAGE: usize = 4096;
+const POOL: u64 = 16 << 30;
+const SMALL: u64 = 64 << 20;
+
+fn seed(layer: &str) -> u64 {
+    layer.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The page `index` of the layer of memory with `seed`: known bytes that
+/// differ from page to page and from layer to layer.
+fn page(seed: u64, index: u64) -> [u8; PAGE] {
+    let mut word = seed ^ index.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    word ^= word >> 31;
+    word = word.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let mut page = [0u8; PAGE];
+    for (n, chunk) in page.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        *chunk = (word ^ n as u64).to_le_bytes();
+    }
+    page
+}
+
+/// What `layer` holds from `from` on, for `into.len()` bytes.
+fn content(seed: u64, from: u64, into: &mut [u8]) {
+    let mut at = from;
+    let mut done = 0;
+    while done < into.len() {
+        let index = at / PAGE as u64;
+        let within = usize::try_from(at % PAGE as u64).expect("a page offset");
+        let page = page(seed, index);
+        let take = (PAGE - within).min(into.len() - done);
+        into[done..done + take].copy_from_slice(&page[within..within + take]);
+        done += take;
+        at += take as u64;
+    }
+}
+
+/// The runs of pages a layer of `size` bytes with `seed` holds: runs of many
+/// lengths, most of them no multiple of anything the storage server cuts
+/// memory into, with gaps between them.
+fn runs(seed: u64, size: u64) -> Vec<(u64, u64)> {
+    let pages = size / PAGE as u64;
+    let mut random = seed | 1;
+    let mut next = |most: u64| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        1 + random % most
+    };
+    let mut runs = Vec::new();
+    let mut at = next(64) - 1;
+    while at < pages {
+        let length = next(2600).min(pages - at);
+        runs.push((at * PAGE as u64, length * PAGE as u64));
+        at += length + next(300);
+    }
+    runs
+}
+
+struct Bringing {
+    size: u64,
+    pages: Vec<bool>,
+}
+
+#[derive(Default)]
+struct Kept {
+    counter: u64,
+    regions: BTreeMap<RegionName, (Vec<MemoryLayerName>, MemoryLayerName, u64)>,
+    here: BTreeMap<MemoryLayerName, u64>,
+    bringing: BTreeMap<MemoryLayerName, Bringing>,
+    brought: Vec<MemoryLayerName>,
+    saved: Vec<MemoryLayerName>,
+    wrong: Vec<String>,
+}
+
+/// The host's memory module, as the worker and the storage server see it: a
+/// frozen layer holds known pages, a save reads them, and a bring is checked
+/// against them as it is written and once it is finished.
+#[derive(Clone, Default)]
+struct Memories {
+    kept: Arc<Mutex<Kept>>,
+    holding_saves: Arc<AtomicBool>,
+    saves_begun: Arc<AtomicUsize>,
+}
+
+impl Memories {
+    fn wrong(&self) -> Vec<String> {
+        self.kept.lock().unwrap().wrong.clone()
+    }
+
+    fn brought(&self) -> Vec<MemoryLayerName> {
+        self.kept.lock().unwrap().brought.clone()
+    }
+}
+
+impl Memory for Memories {
+    fn create(
+        &self,
+        size: u64,
+        over: &[MemoryLayerName],
+        own: &MemoryLayerName,
+    ) -> anyhow::Result<Made> {
+        let mut kept = self.kept.lock().unwrap();
+        if let Some(missing) = over.iter().find(|layer| !kept.here.contains_key(*layer)) {
+            bail!("the layer {missing} is not here");
+        }
+        kept.counter += 1;
+        let name = RegionName::from(format!("region-{}", kept.counter));
+        kept.regions
+            .insert(name.clone(), (over.to_vec(), own.clone(), size));
+        Ok(Made {
+            name,
+            under: over.to_vec(),
+            own: own.clone(),
+        })
+    }
+
+    fn map(&self, region: &RegionName, _: &str, _: u64) -> anyhow::Result<()> {
+        match self.kept.lock().unwrap().regions.contains_key(region) {
+            true => Ok(()),
+            false => bail!("no such region {region}"),
+        }
+    }
+
+    fn freeze(&self, region: &RegionName, own: &MemoryLayerName) -> anyhow::Result<Made> {
+        let mut kept = self.kept.lock().unwrap();
+        let (mut under, old, size) = kept
+            .regions
+            .remove(region)
+            .ok_or_else(|| anyhow!("no such region {region}"))?;
+        kept.here.insert(old.clone(), size);
+        under.push(old);
+        kept.regions
+            .insert(region.clone(), (under.clone(), own.clone(), size));
+        Ok(Made {
+            name: region.clone(),
+            under,
+            own: own.clone(),
+        })
+    }
+
+    fn receive(&self, layer: &MemoryLayerName, size: u64) -> anyhow::Result<Received> {
+        let mut kept = self.kept.lock().unwrap();
+        let pages = usize::try_from(size.div_ceil(PAGE as u64))?;
+        let was = kept.here.remove(layer).is_some();
+        kept.bringing.insert(
+            layer.clone(),
+            Bringing {
+                size,
+                pages: vec![false; pages],
+            },
+        );
+        Ok(match was {
+            true => Received::HeldAlready,
+            false => Received::Made,
+        })
+    }
+
+    fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome> {
+        Ok(match self.kept.lock().unwrap().regions.remove(region) {
+            Some(_) => Outcome::Done,
+            None => Outcome::Missing,
+        })
+    }
+
+    fn forget(&self, layer: &MemoryLayerName) -> anyhow::Result<Outcome> {
+        let mut kept = self.kept.lock().unwrap();
+        if kept
+            .regions
+            .values()
+            .any(|(under, own, _)| own == layer || under.contains(layer))
+        {
+            return Ok(Outcome::InUse);
+        }
+        Ok(match kept.here.remove(layer) {
+            Some(_) => Outcome::Done,
+            None => Outcome::Missing,
+        })
+    }
+
+    fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64> {
+        Ok(self
+            .kept
+            .lock()
+            .unwrap()
+            .here
+            .get(layer)
+            .copied()
+            .unwrap_or(0))
+    }
+}
+
+struct Outgoing {
+    seed: u64,
+    size: u64,
+    holding: Arc<AtomicBool>,
+}
+
+impl PageSource for Outgoing {
+    fn pages(&self) -> Vec<Pages> {
+        runs(self.seed, self.size)
+            .into_iter()
+            .map(|(from, size)| Pages {
+                from: Bytes(from),
+                size: Bytes(size),
+            })
+            .collect()
+    }
+
+    fn read(&self, from: u64, into: &mut [u8]) -> std::io::Result<()> {
+        while self.holding.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        content(self.seed, from, into);
+        Ok(())
+    }
+}
+
+struct Incoming {
+    memories: Memories,
+    layer: MemoryLayerName,
+}
+
+impl PageSink for Incoming {
+    fn write(&self, from: u64, data: &[u8]) -> std::io::Result<()> {
+        let mut wanted = vec![0u8; data.len()];
+        content(seed(&self.layer.0), from, &mut wanted);
+        let mut kept = self.memories.kept.lock().unwrap();
+        if wanted != data {
+            let wrong = format!(
+                "the layer {} was brought with other bytes at {from}..{} than were saved",
+                self.layer,
+                from + data.len() as u64
+            );
+            kept.wrong.push(wrong);
+        }
+        let Some(bringing) = kept.bringing.get_mut(&self.layer) else {
+            let wrong = format!(
+                "the layer {} was brought without being received",
+                self.layer
+            );
+            kept.wrong.push(wrong);
+            return Ok(());
+        };
+        let first = from / PAGE as u64;
+        let last = (from + data.len() as u64).div_ceil(PAGE as u64);
+        for index in first..last {
+            if let Some(page) = bringing
+                .pages
+                .get_mut(usize::try_from(index).unwrap_or(usize::MAX))
+            {
+                *page = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> std::io::Result<()> {
+        let mut kept = self.memories.kept.lock().unwrap();
+        let Some(bringing) = kept.bringing.remove(&self.layer) else {
+            let wrong = format!(
+                "the layer {} was finished without being received",
+                self.layer
+            );
+            kept.wrong.push(wrong);
+            return Ok(());
+        };
+        let mut held = vec![false; bringing.pages.len()];
+        for (from, size) in runs(seed(&self.layer.0), bringing.size) {
+            for page in from / PAGE as u64..(from + size) / PAGE as u64 {
+                held[usize::try_from(page).unwrap_or(usize::MAX)] = true;
+            }
+        }
+        let missing = held
+            .iter()
+            .zip(&bringing.pages)
+            .filter(|(held, brought)| **held && !**brought)
+            .count();
+        let outside = held
+            .iter()
+            .zip(&bringing.pages)
+            .filter(|(held, brought)| !**held && **brought)
+            .count();
+        if missing > 0 || outside > 0 {
+            let wrong = format!(
+                "the layer {} was finished with {missing} of its pages not brought and {outside} pages it does not hold written",
+                self.layer
+            );
+            kept.wrong.push(wrong);
+        }
+        kept.here.insert(self.layer.clone(), bringing.size);
+        kept.brought.push(self.layer.clone());
+        Ok(())
+    }
+}
+
+impl virtax_storage::memory::Module for Memories {
+    fn outgoing(
+        &self,
+        layer: &virtax_host_module::MemoryLayerName,
+    ) -> std::io::Result<Box<dyn PageSource>> {
+        let name = MemoryLayerName::from(layer.as_str());
+        let mut kept = self.kept.lock().unwrap();
+        let size = *kept.here.get(&name).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no frozen layer {name} is here"),
+            )
+        })?;
+        kept.saved.push(name.clone());
+        self.saves_begun.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(Outgoing {
+            seed: seed(&name.0),
+            size,
+            holding: Arc::clone(&self.holding_saves),
+        }))
+    }
+
+    fn incoming(
+        &self,
+        layer: &virtax_host_module::MemoryLayerName,
+    ) -> std::io::Result<Box<dyn PageSink>> {
+        Ok(Box::new(Incoming {
+            memories: self.clone(),
+            layer: MemoryLayerName::from(layer.as_str()),
+        }))
+    }
+}
+
+/// The link between the worker and the storage server, passed through: it
+/// can refuse the next Keep as the storage server would, or have the storage
+/// server keep other bytes than the worker sent.
+#[derive(Clone)]
+struct Between {
+    to: PathBuf,
+    refusing: Arc<AtomicUsize>,
+    tampering: Arc<AtomicUsize>,
+}
+
+fn take_one(count: &AtomicUsize) -> bool {
+    count
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            left.checked_sub(1)
+        })
+        .is_ok()
+}
+
+#[tonic::async_trait]
+impl StorageLink for Between {
+    async fn talk(
+        &self,
+        request: Request<Streaming<wire::TalkRequest>>,
+    ) -> Result<Response<tonic::codegen::BoxStream<wire::TalkAnswer>>, Status> {
+        let mut from_worker = request.into_inner();
+        let (to_server, for_server) = mpsc::channel::<wire::TalkRequest>(256);
+        let (to_worker, for_worker) = mpsc::channel::<Result<wire::TalkAnswer, Status>>(256);
+        let mut server = StorageLinkClient::new(virtax_program::unix_channel(&self.to))
+            .talk(ReceiverStream::new(for_server))
+            .await?
+            .into_inner();
+        let (refusing, tampering) = (Arc::clone(&self.refusing), Arc::clone(&self.tampering));
+        let refused = to_worker.clone();
+        tokio::spawn(async move {
+            use wire::ordered::Order as O;
+            while let Ok(Some(mut said)) = from_worker.message().await {
+                if let Some(wire::talk_request::FromWorker::Ordered(wire::Ordered {
+                    order: Some(O::Keep(keep)),
+                })) = &mut said.from_worker
+                {
+                    if take_one(&refusing) {
+                        let failed = wire::TalkAnswer {
+                            said: Some(wire::talk_answer::Said::Told(wire::Told {
+                                told: Some(wire::told::Told::Failed(wire::TellFailed {
+                                    order: Some(wire::Ordered {
+                                        order: Some(O::Keep(keep.clone())),
+                                    }),
+                                    why: format!("no such point {}", keep.point),
+                                })),
+                            })),
+                        };
+                        let _ = refused.send(Ok(failed)).await;
+                        continue;
+                    }
+                    if take_one(&tampering) {
+                        keep.state = b"other bytes than the vmm saved".to_vec();
+                    }
+                }
+                if to_server.send(said).await.is_err() {
+                    return;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(answer) = server.next().await {
+                if to_worker.send(answer).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(for_worker))))
+    }
+}
+
+/// The worker's program: its work loop and the link, in a runtime of their
+/// own, so that stopping it ends every task it had, as the end of its process
+/// does. The vmms and the storage server are not in it.
+struct Running {
+    stop: CancellationToken,
+    working: tokio::task::JoinHandle<anyhow::Result<()>>,
+    runtime: tokio::runtime::Runtime,
+}
+
+/// A cluster of one control node and this worker, with the storage server.
+struct Staged {
+    directory: tempfile::TempDir,
+    control: Arc<Nodes>,
+    real: Arc<Real>,
+    memories: Memories,
+    states: Arc<States>,
+    processes: Arc<FakeProcesses>,
+    between: Between,
+    stop: CancellationToken,
+    worker: Option<Running>,
+}
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+fn serve_cluster(cluster: &Nodes, at: Ipv4Addr, control: bool, stop: &CancellationToken) {
+    tokio::spawn(virtax_program::serve_tcp(
+        tonic::transport::Server::builder().add_service(cluster.replica()),
+        SocketAddr::new(IpAddr::V4(at), ports::REPLICA),
+        stop.clone(),
+    ));
+    if control {
+        tokio::spawn(virtax_program::serve_tcp(
+            tonic::transport::Server::builder().add_service(cluster.nodes()),
+            SocketAddr::new(IpAddr::V4(at), ports::NODES),
+            stop.clone(),
+        ));
+    }
+}
+
+fn worker_says(machine: &str) -> Option<String> {
+    crate::waiting::reason(&MachineId::from(machine), crate::waiting::Source::Worker)
+}
+
+fn change(change: cluster::change::Change) -> cluster::Change {
+    cluster::Change {
+        change: Some(change),
+    }
+}
+
+impl Staged {
+    /// `place` picks this test's own addresses on loopback.
+    async fn up(place: u8) -> Self {
+        static LOGS: std::sync::Once = std::sync::Once::new();
+        LOGS.call_once(virtax_program::logs);
+        let directory = tempfile::tempdir().unwrap();
+        let [_, b, c, _] = virtax_program::testing::loopback().octets();
+        let (control_at, worker_at) = (
+            Ipv4Addr::new(127, b, c, 100 + 2 * place),
+            Ipv4Addr::new(127, b, c, 101 + 2 * place),
+        );
+        let common: Common = toml::from_str(&format!(
+            "controls = [{{ name = \"ctl-0\", at = \"{control_at}\" }}]\nkek = \"kek\"\nnode_key = \"node\""
+        ))
+        .unwrap();
+        let stop = CancellationToken::new();
+        let control = Arc::new(
+            Nodes::start(
+                Node::Control(common.controls[0].clone()),
+                common.clone(),
+                &directory.path().join("ctl-0"),
+            )
+            .await
+            .unwrap(),
+        );
+        serve_cluster(&control, control_at, true, &stop);
+
+        let memories = Memories::default();
+        let pools = directory.path().join("storage.toml");
+        std::fs::write(
+            &pools,
+            format!(
+                "node = \"worker-0\"\nlocal = \"{}\"\nqueues = 2\n\n[pools.p0]\nfile = \"{}\"\nsize = {POOL}\n",
+                directory.path().join("local").display(),
+                directory.path().join("pool").display(),
+            ),
+        )
+        .unwrap();
+        let sockets = virtax_storage::Sockets {
+            blocks: directory.path().join("blocks.sock"),
+            link: directory.path().join("link.sock"),
+        };
+        {
+            let (config, module, sockets, stop) = (
+                virtax_storage::Config::load(&pools).unwrap(),
+                Arc::new(memories.clone()),
+                virtax_storage::Sockets {
+                    blocks: sockets.blocks.clone(),
+                    link: sockets.link.clone(),
+                },
+                stop.clone(),
+            );
+            tokio::spawn(
+                async move { virtax_storage::serve(config, module, &sockets, stop).await },
+            );
+        }
+        let between = Between {
+            to: sockets.link.clone(),
+            refusing: Arc::default(),
+            tampering: Arc::default(),
+        };
+        {
+            let (between, at, stop) = (
+                between.clone(),
+                directory.path().join("between.sock"),
+                stop.clone(),
+            );
+            tokio::spawn(async move {
+                virtax_program::serve_unix(
+                    tonic::transport::Server::builder()
+                        .add_service(StorageLinkServer::new(between)),
+                    &at,
+                    stop,
+                )
+                .await
+            });
+        }
+
+        let real = Real::start(
+            Node::Learner(Learner::Worker(virtax_cluster::Worker {
+                name: NodeName::from("worker-0".to_owned()),
+                at: NodeAddress::from(worker_at.to_string()),
+            })),
+            common.clone(),
+            &directory.path().join("worker"),
+            vec![crate::state::Stretch {
+                on: "p0".into(),
+                from: 0,
+                to: POOL,
+            }],
+            Fitted {
+                kernel: directory.path().join("no-kernel"),
+                command_line: String::new(),
+                firmware: Some(directory.path().join("no-firmware")),
+                inside: None,
+                kek: None,
+            },
+        )
+        .await
+        .unwrap();
+        serve_cluster(real.cluster(), worker_at, false, &stop);
+        tokio::time::timeout(PATIENCE, async {
+            while control.leader().is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the control node leads");
+        control
+            .learns(&Learner::Worker(virtax_cluster::Worker {
+                name: NodeName::from("worker-0".to_owned()),
+                at: NodeAddress::from(worker_at.to_string()),
+            }))
+            .await
+            .unwrap();
+        let states = Arc::new(States::default());
+        let processes = Arc::new(FakeProcesses {
+            states: Some(Arc::clone(&states)),
+            serving: Some(tokio::runtime::Handle::current()),
+            ..FakeProcesses::default()
+        });
+        let mut staged = Self {
+            directory,
+            control,
+            real,
+            memories,
+            states,
+            processes,
+            between,
+            stop,
+            worker: None,
+        };
+        staged
+            .propose(cluster::change::Change::Join(cluster::JoinNode {
+                name: "worker-0".into(),
+                at: worker_at.to_string(),
+                kind: cluster::NodeKind::Worker as i32,
+            }))
+            .await;
+        staged
+            .propose(cluster::change::Change::CreateNetwork(
+                cluster::CreateNetwork {
+                    id: "net-0".into(),
+                    made: None,
+                    described: None,
+                },
+            ))
+            .await;
+        staged.start_worker();
+        staged
+    }
+
+    fn start_worker(&mut self) {
+        let directory = self.directory.path().to_owned();
+        let (real, memories, processes) = (
+            Arc::clone(&self.real),
+            self.memories.clone(),
+            Arc::clone(&self.processes),
+        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let stop = CancellationToken::new();
+        let working = runtime.spawn({
+            let stop = stop.clone();
+            async move {
+                let pools = virtax_storage::Config::load(&directory.join("storage.toml"))?.pools;
+                let worker = Worker::new(Parts {
+                    cluster: Arc::clone(&real),
+                    link: Link::open(directory.join("between.sock"), real),
+                    memory: Arc::new(memories),
+                    processes,
+                    paths: Paths {
+                        vmm: "virtax-vmm".into(),
+                        vmms: directory.join("vmm"),
+                        blocks: directory.join("blocks.sock"),
+                        held: directory.join("held.json"),
+                        taps: "vx".into(),
+                    },
+                    spare: 1,
+                    sockets: Sockets::default(),
+                    maker: Some(Arc::new(crate::maker::Images {
+                        node: "worker-0".into(),
+                        pools: virtax_images::open_pools(&pools)?,
+                        scratch: directory.join("scratch"),
+                    })),
+                    network: None,
+                    nets: nets(),
+                })?
+                .with_silences(crate::work::Silences {
+                    any: Duration::from_secs(30),
+                    saving: Duration::from_secs(120),
+                });
+                worker.work(stop).await
+            }
+        });
+        self.worker = Some(Running {
+            stop,
+            working,
+            runtime,
+        });
+    }
+
+    /// Stops the worker and starts it again, as a restart of its program
+    /// does: what it held only in its memory is gone, its vmms and the
+    /// storage server go on.
+    async fn restart_worker(&mut self) {
+        if let Some(running) = self.worker.take() {
+            running.stop.cancel();
+            running.working.await.unwrap().unwrap();
+            running.runtime.shutdown_background();
+        }
+        self.start_worker();
+    }
+
+    async fn propose(&self, proposed: cluster::change::Change) -> Vec<u8> {
+        let proposed = change(proposed);
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                match self.control.proposer().propose(proposed.clone()).await {
+                    Ok((_, Some(virtax_cluster::apply::Outcome::Done(answer)))) => {
+                        return answer.bytes;
+                    }
+                    Ok((_, Some(virtax_cluster::apply::Outcome::Refused(refusal)))) => {
+                        panic!("the cluster refused {proposed:?}: {}", refusal.reason)
+                    }
+                    Ok((_, None)) => return Vec::new(),
+                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+        })
+        .await
+        .expect("a change is agreed in time")
+    }
+
+    fn placed(&self, machine: &str) -> Option<cluster::Placed> {
+        self.control
+            .repository()
+            .agreed()
+            .1
+            .machines
+            .iter()
+            .find(|placed| placed.id == machine)
+            .cloned()
+    }
+
+    async fn until_phase(&self, machine: &str, phase: model::Phase) {
+        let reached = tokio::time::timeout(PATIENCE, async {
+            loop {
+                if self
+                    .placed(machine)
+                    .is_some_and(|placed| placed.phase() == phase)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if reached.is_err() {
+            let placed = self.placed(machine);
+            panic!(
+                "{machine} is not {phase:?} after {PATIENCE:?}: {:?}, its worker says: {:?}; wrong memory: {:?}",
+                placed.as_ref().map(cluster::Placed::phase),
+                worker_says(machine),
+                self.memories.wrong()
+            );
+        }
+    }
+
+    /// Whether the cluster has the hibernation of `machine` called off: the
+    /// machine is wanted running again, and no point of the hibernation is
+    /// left.
+    fn called_off(&self, machine: &str) -> bool {
+        let (_, agreed) = self.control.repository().agreed();
+        let wanted = agreed
+            .machines
+            .iter()
+            .find(|placed| placed.id == machine)
+            .map(cluster::Placed::wanted);
+        wanted == Some(model::Phase::Running)
+            && !agreed.taken.iter().any(|taken| taken.machine == machine)
+    }
+
+    async fn disk(&self, id: &str, size: u64) {
+        self.propose(cluster::change::Change::CreateDisk(cluster::CreateDisk {
+            id: id.into(),
+            made: None,
+            size,
+            described: None,
+            live: format!("{id}-live"),
+            base: format!("{id}-base"),
+        }))
+        .await;
+        let made = tokio::time::timeout(PATIENCE, async {
+            loop {
+                let (_, agreed) = self.control.repository().agreed();
+                if !agreed.making.iter().any(|making| making.disk == id) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(made.is_ok(), "the disk {id} is made in time");
+    }
+
+    /// Makes a machine of `memory` bytes and waits for it to run.
+    async fn machine(&self, id: &str, memory: u64) {
+        let disk = format!("dsk-{id}");
+        self.disk(&disk, SMALL).await;
+        self.propose(cluster::change::Change::CreateMachine(
+            cluster::CreateMachine {
+                id: id.into(),
+                made: None,
+                start: Some(model::Start {
+                    from: Some(model::start::From::Efi(model::FromEfi {
+                        disk,
+                        size: Some(model::Size {
+                            cpus: 1,
+                            memory,
+                            most: None,
+                        }),
+                    })),
+                }),
+                described: None,
+                devices: Vec::new(),
+                on: String::new(),
+            },
+        ))
+        .await;
+        self.until_phase(id, model::Phase::Running).await;
+    }
+
+    async fn hibernate(&self, id: &str) {
+        self.propose(cluster::change::Change::HibernateMachine(
+            cluster::HibernateMachine { machine: id.into() },
+        ))
+        .await;
+    }
+
+    async fn wake(&self, id: &str) {
+        self.propose(cluster::change::Change::WakeMachine(cluster::WakeMachine {
+            machine: id.into(),
+            on: String::new(),
+        }))
+        .await;
+    }
+
+    /// Wakes a hibernated machine and checks it came back as it was saved:
+    /// the vmm took it from the last state it saved of it, and every layer
+    /// of its memory came back with the bytes it was saved with.
+    async fn wake_and_compare(&self, id: &str) {
+        let restored = self.states.restored_of(id).len();
+        let brought = self.memories.brought().len();
+        self.wake(id).await;
+        self.until_phase(id, model::Phase::Running).await;
+        assert_eq!(
+            self.memories.wrong(),
+            Vec::<String>::new(),
+            "{id}'s memory came back as saved"
+        );
+        let restored_now = self.states.restored_of(id);
+        assert_eq!(
+            restored_now.len(),
+            restored + 1,
+            "{id} was taken from a state once"
+        );
+        assert_eq!(
+            restored_now.last(),
+            self.states.last(id).as_ref(),
+            "{id} was taken from the last state saved of it"
+        );
+        assert!(
+            self.memories.brought().len() > brought,
+            "{id}'s memory was brought from the pool"
+        );
+    }
+
+    async fn down(mut self) {
+        if let Some(running) = self.worker.take() {
+            running.stop.cancel();
+            let _ = running.working.await;
+            running.runtime.shutdown_background();
+        }
+        self.stop.cancel();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_machine_hibernates_and_wakes_with_its_memory_and_state() {
+    let staged = Staged::up(0).await;
+    staged.machine("mch-one", SMALL).await;
+    staged.hibernate("mch-one").await;
+    staged
+        .until_phase("mch-one", model::Phase::Hibernated)
+        .await;
+    staged.wake_and_compare("mch-one").await;
+    staged.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_machines_hibernated_at_once_wake_with_their_memory_and_state() {
+    let staged = Staged::up(1).await;
+    let machines = ["mch-a", "mch-b", "mch-c"];
+    for machine in machines {
+        staged.machine(machine, SMALL).await;
+    }
+    for machine in machines {
+        staged.hibernate(machine).await;
+    }
+    for machine in machines {
+        staged.until_phase(machine, model::Phase::Hibernated).await;
+    }
+    for machine in machines {
+        staged.wake_and_compare(machine).await;
+    }
+    staged.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn six_machines_hibernated_one_after_another_without_pause_wake_with_their_memory_and_state()
+{
+    let staged = Staged::up(2).await;
+    let machines: Vec<String> = (1..=6).map(|n| format!("mch-{n}")).collect();
+    for machine in &machines {
+        staged.machine(machine, SMALL).await;
+    }
+    for machine in &machines {
+        staged.hibernate(machine).await;
+        staged.until_phase(machine, model::Phase::Hibernated).await;
+    }
+    for machine in &machines {
+        staged.wake_and_compare(machine).await;
+    }
+    staged.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hibernation_whose_first_keep_is_refused_keeps_the_state_after_all() {
+    let staged = Staged::up(3).await;
+    staged.machine("mch-refused", SMALL).await;
+    staged.between.refusing.store(1, Ordering::SeqCst);
+    staged.hibernate("mch-refused").await;
+    staged
+        .until_phase("mch-refused", model::Phase::Hibernated)
+        .await;
+    assert_eq!(
+        staged.between.refusing.load(Ordering::SeqCst),
+        0,
+        "the first keep was refused"
+    );
+    staged.wake_and_compare("mch-refused").await;
+    staged.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_restarted_in_the_middle_of_a_hibernation_completes_it() {
+    let mut staged = Staged::up(4).await;
+    staged.machine("mch-restart", SMALL).await;
+    staged.memories.holding_saves.store(true, Ordering::SeqCst);
+    staged.hibernate("mch-restart").await;
+    tokio::time::timeout(PATIENCE, async {
+        while staged.memories.saves_begun.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine's memory is being saved");
+    staged.restart_worker().await;
+    staged.memories.holding_saves.store(false, Ordering::SeqCst);
+    staged
+        .until_phase("mch-restart", model::Phase::Hibernated)
+        .await;
+    staged.wake_and_compare("mch-restart").await;
+    staged.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_of_a_gibibyte_hibernates_and_wakes_through_the_pieces_many_times_over() {
+    let staged = Staged::up(5).await;
+    staged.machine("mch-large", 1 << 30).await;
+    staged.hibernate("mch-large").await;
+    staged
+        .until_phase("mch-large", model::Phase::Hibernated)
+        .await;
+    staged.wake_and_compare("mch-large").await;
+    staged.hibernate("mch-large").await;
+    staged
+        .until_phase("mch-large", model::Phase::Hibernated)
+        .await;
+    staged.wake_and_compare("mch-large").await;
+    staged.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hibernation_called_off_leaves_the_machine_running_and_a_later_one_goes_through() {
+    let mut staged = Staged::up(6).await;
+    staged.machine("mch-off", SMALL).await;
+    staged.between.refusing.store(usize::MAX, Ordering::SeqCst);
+    staged.hibernate("mch-off").await;
+    let id = MachineId::from("mch-off");
+    tokio::time::timeout(PATIENCE, async {
+        while !worker_says("mch-off").is_some_and(|why| why.contains("no such point")) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the storage server refuses to keep the state");
+    staged.states.saves_left("mch-off", 0);
+    staged.restart_worker().await;
+    tokio::time::timeout(PATIENCE, async {
+        while !staged.called_off("mch-off") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the hibernation is called off: after the restart the state cannot be had again");
+    tokio::time::timeout(PATIENCE, async {
+        while staged
+            .control
+            .repository()
+            .agreed()
+            .1
+            .taken
+            .iter()
+            .any(|taken| taken.machine == "mch-off")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the cluster drops the called-off hibernation's point");
+    assert_eq!(
+        staged.placed("mch-off").map(|placed| placed.phase()),
+        Some(model::Phase::Running)
+    );
+    assert!(
+        staged
+            .processes
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .any(|(_, vmm)| vmm
+                .0
+                .lock()
+                .unwrap()
+                .holding
+                .as_ref()
+                .is_some_and(|(held, phase)| held.id == "mch-off"
+                    && *phase == i32::from(machine::Phase::Running))),
+        "the machine runs again"
+    );
+    assert_eq!(
+        staged.placed("mch-off").map(|placed| placed.wanted()),
+        Some(model::Phase::Running),
+        "the wish goes back to what the machine does"
+    );
+    staged.between.refusing.store(0, Ordering::SeqCst);
+    staged.states.saves_left("mch-off", usize::MAX);
+    tokio::time::timeout(PATIENCE, async {
+        while crate::waiting::holds(&id, crate::waiting::Source::Worker) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine is as wanted again: its worker no longer says why it waits");
+    staged.hibernate("mch-off").await;
+    staged
+        .until_phase("mch-off", model::Phase::Hibernated)
+        .await;
+    staged.wake_and_compare("mch-off").await;
+    staged.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hibernation_called_off_after_its_state_was_kept_leaves_no_point_and_a_later_one_goes_through()
+ {
+    let mut staged = Staged::up(8).await;
+    staged.machine("mch-kept-off", SMALL).await;
+    staged.memories.holding_saves.store(true, Ordering::SeqCst);
+    staged.hibernate("mch-kept-off").await;
+    tokio::time::timeout(PATIENCE, async {
+        while !staged
+            .control
+            .repository()
+            .agreed()
+            .1
+            .taken
+            .iter()
+            .any(|taken| taken.machine == "mch-kept-off" && taken.kept)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the hibernation's state is kept while its memory is being saved");
+    staged.states.saves_left("mch-kept-off", 0);
+    staged.restart_worker().await;
+    staged.memories.holding_saves.store(false, Ordering::SeqCst);
+    tokio::time::timeout(PATIENCE, async {
+        while !staged.called_off("mch-kept-off") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the hibernation is called off: after the restart the state cannot be had again");
+    tokio::time::timeout(PATIENCE, async {
+        while staged
+            .control
+            .repository()
+            .agreed()
+            .1
+            .taken
+            .iter()
+            .any(|taken| taken.machine == "mch-kept-off")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the cluster drops the called-off hibernation's point, kept as it was");
+    assert_eq!(
+        staged.placed("mch-kept-off").map(|placed| placed.wanted()),
+        Some(model::Phase::Running),
+        "the wish goes back to what the machine does"
+    );
+    staged.states.saves_left("mch-kept-off", usize::MAX);
+    let id = MachineId::from("mch-kept-off");
+    tokio::time::timeout(PATIENCE, async {
+        while crate::waiting::holds(&id, crate::waiting::Source::Worker) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine is as wanted again: its worker no longer says why it waits");
+    staged.hibernate("mch-kept-off").await;
+    staged
+        .until_phase("mch-kept-off", model::Phase::Hibernated)
+        .await;
+    staged.wake_and_compare("mch-kept-off").await;
+    staged.down().await;
+}

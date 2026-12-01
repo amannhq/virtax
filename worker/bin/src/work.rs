@@ -34,7 +34,10 @@ const WARMING: Duration = Duration::from_secs(120);
 const DROPPING: Duration = Duration::from_secs(60);
 const FETCHING: Duration = Duration::from_secs(120);
 const KNOWING: Duration = Duration::from_secs(30);
+#[cfg(not(test))]
 const STATE_AGAIN: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const STATE_AGAIN: Duration = Duration::from_secs(3);
 const LOCAL_EVERY: Duration = Duration::from_secs(60);
 const STILL_AFTER: Duration = Duration::from_secs(10);
 const MOVING_ON: Duration = Duration::from_secs(120);
@@ -69,6 +72,24 @@ const SILENCE: Duration = Duration::from_millis(300);
 #[cfg(test)]
 const SILENCE_SAVING: Duration = Duration::from_millis(300);
 const SILENCES: u32 = 3;
+
+/// How long the storage server may say nothing at all while work waits on
+/// its orders: for a save of memory, which says nothing until its layer is
+/// whole, and for anything else.
+#[derive(Debug, Clone, Copy)]
+pub struct Silences {
+    pub any: Duration,
+    pub saving: Duration,
+}
+
+impl Default for Silences {
+    fn default() -> Self {
+        Self {
+            any: SILENCE,
+            saving: SILENCE_SAVING,
+        }
+    }
+}
 const ROUNDS: usize = 3;
 const SMALL: u64 = 64 << 20;
 
@@ -201,6 +222,7 @@ struct Shared<C, P> {
     using: Mutex<BTreeMap<MemoryLayerName, usize>>,
     routed: Mutex<Option<virtax_network::Routes>>,
     called_off: Mutex<BTreeSet<MachineId>>,
+    silences: Silences,
     sent: Mutex<BTreeMap<PointId, Saved>>,
     guests: crate::services::Guests,
     library: Option<crate::services::library::Library>,
@@ -437,6 +459,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 using: Mutex::default(),
                 routed: Mutex::default(),
                 called_off: Mutex::default(),
+                silences: Silences::default(),
                 sent: Mutex::default(),
                 guests: crate::services::Guests::default(),
                 library: None,
@@ -471,6 +494,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     #[must_use]
     pub fn with_guests(mut self, guests: crate::services::Guests) -> Self {
         self.shared_mut().guests = guests;
+        self
+    }
+
+    /// How long the storage server may say nothing while work waits on it;
+    /// [`SILENCE`] and [`SILENCE_SAVING`] unless given.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_silences(mut self, silences: Silences) -> Self {
+        self.shared_mut().silences = silences;
         self
     }
 
@@ -1173,8 +1205,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     .iter()
                     .any(|order| matches!(order, Order::Save(_)))
                 {
-                    true => SILENCE_SAVING,
-                    false => SILENCE,
+                    true => self.silences.saving,
+                    false => self.silences.any,
                 };
                 let quiet = heard.silent_for().min(ordered_again.elapsed());
                 if !unanswered.is_empty() && quiet >= silence {
