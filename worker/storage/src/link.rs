@@ -10,7 +10,7 @@ use virtax_machine::VolumeName;
 
 use crate::engine::{
     AnyLayer, Asking, Cluster, LayerName, NoSuchLayer, NoSuchPoint, NoSuchVolume, PointId,
-    PoolFull, Segment, Told, Volume,
+    PoolFull, PoolName, Segment, Told, Volume,
 };
 use crate::orders::Orders;
 use crate::wire;
@@ -35,6 +35,7 @@ struct Said {
     pushed: BTreeMap<LayerName, u64>,
     whole: HashSet<AnyLayer>,
     here: HashSet<MemoryLayerName>,
+    given_back: BTreeMap<LayerName, BTreeSet<(PoolName, u64)>>,
     failed: Vec<crate::TellFailed>,
 }
 
@@ -66,6 +67,12 @@ impl Said {
             Told::Here(layer) => {
                 self.here.insert(layer.clone());
             }
+            Told::GivenBack { layer, segments } => {
+                self.given_back
+                    .entry(layer.clone())
+                    .or_default()
+                    .extend(segments.iter().cloned());
+            }
             Told::Local(_) => {}
         }
     }
@@ -90,6 +97,13 @@ impl Said {
             point: point.clone(),
             state: state.clone(),
         });
+        let given_back = self
+            .given_back
+            .iter()
+            .map(|(layer, segments)| Told::GivenBack {
+                layer: layer.clone(),
+                segments: segments.iter().cloned().collect(),
+            });
         let failed = self.failed.iter().cloned().map(|failed| crate::Told {
             told: Some(crate::told::Told::Failed(failed)),
         });
@@ -100,6 +114,7 @@ impl Said {
             .chain(here)
             .chain(kept)
             .chain(fetched)
+            .chain(given_back)
             .map(|told| wire::told(&told))
             .chain(failed)
     }

@@ -124,14 +124,29 @@ impl Segment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Told {
     Warm(VolumeName),
-    Frozen { volume: VolumeName, live: LayerName },
-    Pushed { layer: LayerName, through: u64 },
+    Frozen {
+        volume: VolumeName,
+        live: LayerName,
+    },
+    Pushed {
+        layer: LayerName,
+        through: u64,
+    },
     Whole(AnyLayer),
     Here(MemoryLayerName),
     Kept(PointId),
-    Fetched { point: PointId, state: Vec<u8> },
+    Fetched {
+        point: PointId,
+        state: Vec<u8>,
+    },
     Dropped(VolumeName),
     Local(Vec<LocalLayer>),
+    /// Segments of a live layer's log that nothing reads any more: the
+    /// cluster may hand them out again.
+    GivenBack {
+        layer: LayerName,
+        segments: Vec<(PoolName, u64)>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

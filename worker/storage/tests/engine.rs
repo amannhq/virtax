@@ -175,6 +175,18 @@ impl Cluster for View {
                 }
             }
         }
+        if let Told::GivenBack { layer, segments } = &told {
+            let layer = AnyLayer::Disk(layer.clone());
+            for segment in &mut state.segments {
+                let named = segments
+                    .iter()
+                    .any(|(on, at)| *on == segment.on && *at == segment.at);
+                let held = matches!(&segment.usage, Use::Held { by, layer: held } if *by == self.node && *held == layer);
+                if named && held {
+                    segment.usage = Use::Free;
+                }
+            }
+        }
         state.told.push((self.node.clone(), told));
     }
 }
@@ -931,6 +943,162 @@ fn a_live_log_without_a_checkpoint_is_read_back_from_its_start() {
     let disk = other.warm(&VolumeName::from("v")).expect("warm elsewhere");
     assert_eq!(stats(&other, "v-0").replayed_from, 4096);
     model.check(&disk);
+}
+
+fn held(record: &Record, layer: &str) -> usize {
+    segments_held(record, &AnyLayer::Disk(LayerName::from(layer)))
+}
+
+fn segments_held(record: &Record, layer: &AnyLayer) -> usize {
+    let state = record.state.lock().expect("record");
+    state
+        .segments
+        .iter()
+        .filter(|segment| segment.layer() == Some(layer))
+        .count()
+}
+
+fn local_files(place: &Place, node: &str, layer: &str) -> usize {
+    std::fs::read_dir(place.dir.path().join(node).join("layers").join(layer))
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+#[test]
+fn a_region_written_over_and_over_keeps_the_log_near_what_its_map_reaches() {
+    let place = Place::small();
+    let size = 64 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    model.write(&disk, 16 * MIB, &pattern(3, (8 * MIB) as usize));
+    let mut most = 0;
+    for round in 0..300u64 {
+        let at = (round * 37 % 16) * 256 * 1024;
+        model.write(&disk, at, &pattern(round + 10, 256 * 1024));
+        if round % 50 == 49 {
+            disk.flush().expect("a flush");
+            settle(&engine);
+            most = most.max(held(&place.record, "v-0"));
+        }
+    }
+    disk.flush().expect("a flush");
+    settle(&engine);
+    let found = stats(&engine, "v-0");
+    let reached: u64 = found.live.values().sum();
+    assert!(!found.given_back.is_empty(), "{found:?}");
+    let in_the_pool = held(&place.record, "v-0") as u64 * 4 * MIB;
+    assert!(
+        in_the_pool <= reached + reached / 4 + 12 * 4 * MIB,
+        "the pool holds {in_the_pool} bytes of the log for {reached} a read reaches; {found:?}"
+    );
+    assert!(
+        (most as u64) * 4 * MIB < 160 * MIB,
+        "the log reached {most} segments, for 75 MiB written"
+    );
+    assert!(local_files(&place, "worker-0", "v-0") <= held(&place.record, "v-0"));
+    model.check(&disk);
+    engine.stop();
+    drop(disk);
+    drop(engine);
+    let engine = place.worker("worker-0");
+    let disk = engine
+        .warm(&VolumeName::from("v"))
+        .expect("warm after a restart");
+    model.check(&disk);
+    engine.stop();
+    drop(disk);
+    drop(engine);
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other
+        .warm(&VolumeName::from("v"))
+        .expect("warm on another worker");
+    model.check(&disk);
+    for round in 0..100u64 {
+        model.write(
+            &disk,
+            (round % 8) * MIB,
+            &pattern(round + 500, MIB as usize),
+        );
+    }
+    model.check(&disk);
+    other
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("freeze");
+    settle(&other);
+    model.check(&disk);
+    place
+        .record
+        .put("copy", size, &["v-0"], Some("copy-0"), None);
+    let third = place.worker("worker-2");
+    model.check(
+        &third
+            .warm(&VolumeName::from("copy"))
+            .expect("warm the copy"),
+    );
+}
+
+#[test]
+fn a_log_cleaned_while_it_is_written_and_stopped_in_the_middle_reads_the_same_everywhere() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let mut given_back = false;
+    for cycle in 0..8u64 {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        model.check(&disk);
+        scribble(&mut model, &disk, 700 + cycle, 400);
+        disk.flush().expect("a flush");
+        if cycle % 2 == 1 {
+            settle(&engine);
+            given_back |= !stats(&engine, "v-0").given_back.is_empty();
+        } else {
+            thread::sleep(Duration::from_millis(30 * cycle));
+        }
+        model.check(&disk);
+        engine.stop();
+    }
+    assert!(given_back, "no segment was ever given back");
+    let in_the_pool = held(&place.record, "v-0") as u64 * 4 * MIB;
+    assert!(
+        in_the_pool < 3 * size,
+        "the pool holds {in_the_pool} bytes of the log of a {size}-byte disk"
+    );
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    model.check(&disk);
+    scribble(&mut model, &disk, 990, 200);
+    let mut at_freeze = Model::new(size);
+    at_freeze.bytes.clone_from(&model.bytes);
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("freeze");
+    scribble(&mut model, &disk, 991, 100);
+    settle(&engine);
+    model.check(&disk);
+    place
+        .record
+        .put("copy", size, &["v-0"], Some("copy-0"), None);
+    let other = place.worker("worker-1");
+    at_freeze.check(
+        &other
+            .warm(&VolumeName::from("copy"))
+            .expect("warm the copy"),
+    );
 }
 
 #[test]

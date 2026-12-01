@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use super::EngineError;
@@ -48,6 +48,8 @@ pub struct Layer {
     changed: Condvar,
     map_places: Mutex<BTreeMap<u32, PoolPlace>>,
     checkpoints: Mutex<Checkpoints>,
+    readers: RwLock<()>,
+    given_back: Mutex<BTreeSet<u32>>,
 }
 
 /// A map of a live layer's log as far as `at`, from which the log is read
@@ -67,6 +69,15 @@ struct Checkpoints {
     replayed_from: u64,
     pending: Option<Snapshot>,
     places: [BTreeMap<u32, PoolPlace>; 2],
+    refs: [Option<Refs>; 2],
+}
+
+/// The segments of the log a checkpoint's map reaches, and where the
+/// checkpoint's log begins.
+#[derive(Debug, Clone)]
+struct Refs {
+    at: u64,
+    ordinals: BTreeSet<u32>,
 }
 
 #[derive(Debug)]
@@ -85,6 +96,17 @@ pub struct LogStats {
     pub live: BTreeMap<u32, u64>,
     pub checkpoint: u64,
     pub replayed_from: u64,
+    pub given_back: BTreeSet<u32>,
+}
+
+/// A run of the map to move: `sectors` from `sector`, at `from` in the log,
+/// read into a buffer at `offset`.
+#[derive(Debug, Clone, Copy)]
+pub struct Moving {
+    pub sector: u64,
+    pub sectors: u64,
+    pub from: u64,
+    pub offset: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -143,7 +165,65 @@ impl Layer {
             changed: Condvar::new(),
             map_places: Mutex::new(BTreeMap::new()),
             checkpoints: Mutex::new(Checkpoints::default()),
+            readers: RwLock::new(()),
+            given_back: Mutex::new(BTreeSet::new()),
         })
+    }
+
+    /// Held while a read goes from the map to the log, so that no segment it
+    /// was sent to is given back under it.
+    pub fn reading(&self) -> RwLockReadGuard<'_, ()> {
+        self.readers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Appends again at the log's end each run in `runs`, whose bytes lie in
+    /// `data` from its offset, for the sectors whose map still sends them to
+    /// the run's place: what was written over since is left as it is. Answers
+    /// how many bytes it moved.
+    pub fn relocate(&self, runs: &[Moving], data: &[u8]) -> Result<u64, AppendError> {
+        let mut log = self.log();
+        if log.phase != Phase::Live {
+            return Err(AppendError::Sealed);
+        }
+        let mut pieces = Vec::new();
+        let mut writes = Vec::new();
+        let mut moved = 0;
+        for run in runs {
+            pieces.clear();
+            self.pieces(run.sector, run.sectors, &mut pieces);
+            for piece in &pieces {
+                if let Piece::Found {
+                    sector: at,
+                    sectors: count,
+                    place: Place::Data(place),
+                } = *piece
+                    && place == run.from + (at - run.sector) * 512
+                {
+                    let offset = run.offset + ((at - run.sector) * 512) as usize;
+                    let len = (count * 512) as usize;
+                    writes.push(Write::Data {
+                        sector: at,
+                        data: &data[offset..offset + len],
+                    });
+                    moved += count * 512;
+                }
+            }
+        }
+        if writes.is_empty() {
+            return Ok(0);
+        }
+        self.append_locked(&mut log, &writes)?;
+        drop(log);
+        self.changed.notify_all();
+        Ok(moved)
+    }
+
+    fn given_back(&self) -> MutexGuard<'_, BTreeSet<u32>> {
+        self.given_back
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn checkpoints(&self) -> MutexGuard<'_, Checkpoints> {
@@ -163,6 +243,7 @@ impl Layer {
     ) {
         let mut held = self.checkpoints();
         held.places = slots(pooled);
+        held.refs = [None, None];
         held.next_slot = newest.map_or(0, |checkpoint| 1 - checkpoint.slot);
         held.at = newest.map_or(0, |checkpoint| checkpoint.at);
         held.replayed_from = replayed_from;
@@ -177,13 +258,17 @@ impl Layer {
             Ok(map) => map.live().clone(),
             Err(poisoned) => poisoned.into_inner().live().clone(),
         };
-        let held = self.checkpoints();
+        let (checkpoint, replayed_from) = {
+            let held = self.checkpoints();
+            (held.at, held.replayed_from)
+        };
         LogStats {
             end,
             pushed,
             live,
-            checkpoint: held.at,
-            replayed_from: held.replayed_from,
+            checkpoint,
+            replayed_from,
+            given_back: self.given_back().clone(),
         }
     }
 
@@ -219,6 +304,13 @@ impl Layer {
         if log.phase != Phase::Live {
             return Err(AppendError::Sealed);
         }
+        self.append_locked(&mut log, writes)?;
+        drop(log);
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    fn append_locked(&self, log: &mut Log, writes: &[Write<'_>]) -> Result<(), AppendError> {
         let segment = self.store.segment_size();
         let max_payload = MAX_PAYLOAD.min(segment - 2 * BLOCK_U64);
         let mut batcher = Batcher {
@@ -251,10 +343,8 @@ impl Layer {
         }
         let batches = batcher.batches;
         for batch in batches.iter().filter(|batch| !batch.is_empty()) {
-            self.append_batch(&mut log, batch)?;
+            self.append_batch(log, batch)?;
         }
-        drop(log);
-        self.changed.notify_all();
         Ok(())
     }
 
@@ -611,9 +701,14 @@ fn checkpoint(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
     match write_checkpoint(shared, layer, &snapshot) {
         Ok(slot) => {
             tracing::debug!(layer = %layer.name, at = snapshot.end, extents = snapshot.extents.len(), slot, "a checkpoint of the layer's log is written");
+            let ordinals = referenced(&snapshot.extents, shared.segment);
             let mut held = layer.checkpoints();
             held.at = snapshot.end;
             held.next_slot = 1 - slot;
+            held.refs[usize::from(slot)] = Some(Refs {
+                at: snapshot.end,
+                ordinals,
+            });
         }
         Err(error) => {
             tracing::warn!(layer = %layer.name, %error, "a checkpoint of the layer's log was not written; trying again later");
@@ -717,11 +812,11 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
             }
         };
         let done = match range {
-            Some((from, to)) => push_range(shared, layer, from, to).map(|()| Some(to)),
+            Some((from, to)) => push_range(shared, layer, from, to).map(|()| Some((from, to))),
             None => finish(shared, layer).map(|()| None),
         };
         match done {
-            Ok(Some(to)) => {
+            Ok(Some((from_pushed, to))) => {
                 wait = Duration::from_millis(50);
                 let marker = Pushed {
                     tag: layer.tag,
@@ -745,6 +840,8 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 }
                 layer.changed.notify_all();
                 checkpoint(shared, layer, to);
+                give_back(shared, layer);
+                clean(shared, layer, (to - from_pushed).max(CLEAN_FLOOR));
             }
             Ok(None) => return,
             Err(EngineError::Stopped) => return,
@@ -758,6 +855,200 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
             }
         }
     }
+}
+
+/// What a cleaning pass may copy at least, when the guest writes little.
+const CLEAN_FLOOR: u64 = 4 << 20;
+/// The most a cleaning pass reads at once.
+const CLEAN_READ: u64 = 4 << 20;
+
+fn referenced(extents: &[Extent], segment: u64) -> BTreeSet<u32> {
+    let mut ordinals = BTreeSet::new();
+    for extent in extents {
+        if let Some(at) = extent.place {
+            let first = at / segment;
+            let last = (at + extent.sectors * 512 - 1) / segment;
+            for ordinal in first..=last {
+                ordinals.insert(u32::try_from(ordinal).unwrap_or(u32::MAX));
+            }
+        }
+    }
+    ordinals
+}
+
+/// The segment of the log to clean next: of those wholly pushed, the one
+/// with the fewest live bytes, once it is less than half live, or less than
+/// nine tenths live while the segments holding live bytes come to more than
+/// a quarter over what the map reaches.
+fn victim(shared: &Shared, layer: &Layer) -> Option<u32> {
+    let log = layer.log();
+    if log.phase != Phase::Live || log.dropped {
+        return None;
+    }
+    let tail = layer.store.ordinal(log.end);
+    let pushed = layer.store.ordinal(log.pushed.min(log.end));
+    drop(log);
+    let map = layer
+        .map
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let live = map.live();
+    let reached: u64 = live.values().sum();
+    let holding = live.len() as u64 * shared.segment;
+    let over = holding > reached + reached / 4 + 4 * shared.segment;
+    let most = match over {
+        true => shared.segment / 10 * 9,
+        false => shared.segment / 2,
+    };
+    live.range(..pushed.min(tail))
+        .min_by_key(|(_, bytes)| **bytes)
+        .filter(|(_, bytes)| **bytes < most)
+        .map(|(ordinal, _)| *ordinal)
+}
+
+/// Copies what a read can still reach in mostly dead segments to the log's
+/// end, about as many bytes as `allowance`, so that the segments hold nothing
+/// a read needs and can be given back behind a checkpoint.
+fn clean(shared: &Arc<Shared>, layer: &Arc<Layer>, allowance: u64) {
+    let mut budget = allowance;
+    while budget > 0 && !shared.is_stopped() {
+        let Some(ordinal) = victim(shared, layer) else {
+            return;
+        };
+        let started = Instant::now();
+        match clean_segment(shared, layer, ordinal, &mut budget) {
+            Ok(moved) => {
+                tracing::debug!(layer = %layer.name, ordinal, moved, took = ?started.elapsed(), "a segment of the log is cleaned");
+            }
+            Err(AppendError::Sealed) => return,
+            Err(AppendError::Store(error)) => {
+                tracing::warn!(layer = %layer.name, ordinal, %error, "cleaning a segment of the log failed; trying again later");
+                return;
+            }
+        }
+    }
+}
+
+fn clean_segment(
+    shared: &Shared,
+    layer: &Layer,
+    ordinal: u32,
+    budget: &mut u64,
+) -> Result<u64, AppendError> {
+    let from = u64::from(ordinal) * shared.segment;
+    let to = from + shared.segment;
+    let runs: Vec<Extent> = layer
+        .map
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .extents()
+        .into_iter()
+        .filter(|extent| extent.place.is_some_and(|at| at >= from && at < to))
+        .collect();
+    let mut moved = 0;
+    let mut data = Vec::new();
+    let mut moving = Vec::new();
+    for run in runs {
+        let Some(place) = run.place else {
+            continue;
+        };
+        let mut done = 0;
+        while done < run.sectors {
+            let sectors = (run.sectors - done).min(CLEAN_READ / 512);
+            let offset = data.len();
+            data.resize(offset + (sectors * 512) as usize, 0);
+            layer.store.read(place + done * 512, &mut data[offset..])?;
+            moving.push(Moving {
+                sector: run.sector + done,
+                sectors,
+                from: place + done * 512,
+                offset,
+            });
+            done += sectors;
+            *budget = budget.saturating_sub(sectors * 512);
+            if data.len() as u64 >= CLEAN_READ || *budget == 0 {
+                moved += layer.relocate(&moving, &data)?;
+                moving.clear();
+                data.clear();
+                if *budget == 0 {
+                    return Ok(moved);
+                }
+            }
+        }
+    }
+    if !moving.is_empty() {
+        moved += layer.relocate(&moving, &data)?;
+    }
+    Ok(moved)
+}
+
+/// Gives back the segments of the log that lie wholly before both
+/// checkpoints and that neither of them, nor the map, reaches: their local
+/// files are deleted and the pool's segments told given back.
+fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
+    let candidates: Vec<u32> = {
+        let held = layer.checkpoints();
+        let (Some(one), Some(other)) = (&held.refs[0], &held.refs[1]) else {
+            return;
+        };
+        let before = layer.store.ordinal(one.at.min(other.at));
+        let given_back = layer.given_back().clone();
+        let map = layer
+            .map
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (0..before)
+            .filter(|ordinal| {
+                !given_back.contains(ordinal)
+                    && !map.live().contains_key(ordinal)
+                    && !one.ordinals.contains(ordinal)
+                    && !other.ordinals.contains(ordinal)
+                    && layer.store.has_ordinal(*ordinal)
+            })
+            .collect()
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let _writing = layer
+        .readers
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    {
+        let log = layer.log();
+        if log.phase != Phase::Live || log.dropped {
+            return;
+        }
+    }
+    let mut segments = Vec::new();
+    for ordinal in candidates {
+        let live = layer
+            .map
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .live()
+            .contains_key(&ordinal);
+        if live {
+            continue;
+        }
+        match layer.store.give_back(ordinal) {
+            Ok(place) => {
+                layer.given_back().insert(ordinal);
+                segments.extend(place.map(|place| (place.name, place.at)));
+            }
+            Err(error) => {
+                tracing::warn!(layer = %layer.name, ordinal, %error, "a segment of the log was not given back");
+            }
+        }
+    }
+    if segments.is_empty() {
+        return;
+    }
+    tracing::info!(layer = %layer.name, segments = segments.len(), "segments of the log nothing reads any more are given back");
+    shared.tell(Told::GivenBack {
+        layer: layer.name.clone(),
+        segments,
+    });
 }
 
 fn push_range(

@@ -150,7 +150,15 @@ message Told {
     TellFetched fetched = 8;
     TellDropped dropped = 9;
     TellLocal local = 10;
+    TellGivenBack given_back = 11;
   }
+}
+
+// Segments of a live layer's log that nothing reads any more: the worker
+// reports them to the cluster, which may hand them out again.
+message TellGivenBack {
+  string layer = 1;
+  repeated Segment segments = 2;
 }
 
 message VolumeAnswer {
