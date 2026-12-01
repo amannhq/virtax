@@ -335,6 +335,18 @@ impl Backend for VhostUserBlock {
         2
     }
 
+    fn adopt(&mut self, saved: &[u8]) -> bool {
+        let Some(sectors) = saved.first_chunk::<8>() else {
+            return false;
+        };
+        let was = u64::from_le_bytes(*sectors);
+        let now = self.link.shown.capacity();
+        if was != now {
+            tracing::info!(volume = %self.link.volume, was, now, "the block's size changed while its machine was saved");
+        }
+        was != now
+    }
+
     fn class(&self) -> u32 {
         0x01_80_00
     }
