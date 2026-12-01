@@ -267,28 +267,30 @@ func virtax_images_from_image(image, digest, username, password *C.char, stallMi
 }
 
 //export virtax_images_files
-func virtax_images_files(image, digest, username, password *C.char, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) C.int {
+func virtax_images_files(image, digest, username, password *C.char, stallMillis C.uint64_t, write C.virtax_images_write, context unsafe.Pointer, size *C.uint64_t, saysJSON, reason **C.char) C.int {
 	into := &sink{write: write, context: context}
 	reference, err := pinned(C.GoString(image), C.GoString(digest))
 	if err != nil {
 		return into.failed(err, reason)
 	}
-	img, err := fetch(reference, C.GoString(username), C.GoString(password))
+	stalling := watchdog("the registry", stallMillis)
+	defer stalling.stop()
+	img, err := fetch(stalling.ctx, reference, C.GoString(username), C.GoString(password))
 	if err != nil {
-		return into.failed(err, reason)
+		return into.failed(stalling.why(err), reason)
 	}
 	text, err := said(img)
 	if err != nil {
-		return into.failed(err, reason)
+		return into.failed(stalling.why(err), reason)
 	}
 	files := mutate.Extract(img)
 	defer files.Close()
-	from := &watched{from: files}
+	from := &watched{from: files, stalling: stalling}
 	if _, err := io.CopyBuffer(into, from, make([]byte, 1<<20)); err != nil {
 		if from.err != nil && !into.refused {
 			err = from.err
 		}
-		return into.failed(err, reason)
+		return into.failed(stalling.why(err), reason)
 	}
 	*size = C.uint64_t(into.end)
 	*saysJSON = C.CString(string(text))
