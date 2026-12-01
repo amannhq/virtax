@@ -15,7 +15,7 @@ use virtax_network_maps::{self as maps, Address, GENEVE_PORT, MOST_NAME_SERVERS,
 use crate::entries::{self, Located};
 use crate::netlink::{Change, Kind, Netlink};
 use crate::outside;
-use crate::system::{self, Sysctl};
+use crate::system;
 use crate::{CardName, Error, HostKind, Place, Position, Routes, Settings, TapName};
 
 pub const TUNNEL: &str = "virtax-net-tun";
@@ -91,8 +91,11 @@ impl Network {
         let mut netlink = Netlink::open()?;
         system::look_at_the_host();
         let tunnel = device(&mut netlink, TUNNEL, Kind::Tunnel { port: GENEVE_PORT })?;
-        system::set(Sysctl::ReversePath { device: TUNNEL })?;
         let device = device(&mut netlink, DEVICE, Kind::Dummy)?;
+        netlink.set(
+            device,
+            Change::Hardware(maps::hardware(settings.gateway.octets())),
+        )?;
         netlink.add_address(device, settings.gateway)?;
 
         let taps = settings.pins.join(TAPS);
@@ -153,7 +156,9 @@ impl Network {
             gateway: self.settings.gateway.octets(),
             mask: self.settings.addresses.mask().octets(),
             this: self.settings.this.octets(),
+            underlay: self.settings.underlay.octets(),
             tunnel: self.tunnel,
+            device: self.device,
             mtu: self.settings.mtu,
             servers: u8::try_from(self.settings.name_servers.len())
                 .map_err(|_| Error::NameServers(self.settings.name_servers.len()))?,
@@ -184,9 +189,6 @@ impl Network {
         self.netlink.set(index, Change::Mtu(self.settings.mtu))?;
         quiet(&mut self.netlink, index);
         self.netlink.set(index, Change::Up)?;
-        system::set(Sysctl::ReversePath {
-            device: name.as_str(),
-        })?;
         let pin = self.settings.pins.join(TAPS).join(name.as_str());
         attach(
             &mut self.ebpf,

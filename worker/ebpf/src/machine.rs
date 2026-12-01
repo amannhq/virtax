@@ -87,7 +87,7 @@ fn route(
         return deliver::to_net(frame, config, &net, destination, wrapped::NORMAL);
     }
     if maps::is_this_host(destination) {
-        return Decision::Host;
+        return deliver::to_the_host(frame, config);
     }
     if let Some(host) = maps::host(destination) {
         return Decision::Wrap {
@@ -102,7 +102,7 @@ fn route(
         port: ports.map(|ports| u16::from_be_bytes(ports.destination)),
     };
     if egress::allows(maps::egress(source), &leaving) {
-        Decision::Host
+        deliver::to_the_host(frame, config)
     } else {
         Decision::Drop(Reason::Egress)
     }

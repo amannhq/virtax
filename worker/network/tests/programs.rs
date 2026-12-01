@@ -12,7 +12,6 @@ use virtax_network_maps::{
 };
 
 // The TC actions of linux/pkt_cls.h.
-const PASSED: i32 = 0;
 const DROPPED: i32 = 2;
 const REDIRECTED: i32 = 7;
 
@@ -23,6 +22,7 @@ const LOOPBACK: u32 = 1;
 const ELSEWHERE_TAP: u32 = 42;
 const OTHER_NETWORK_TAP: u32 = 43;
 const TUNNEL: u32 = 99;
+const DEVICE: u32 = 98;
 
 const GATEWAY: Address = [10, 255, 255, 1];
 const SERVICE: Address = [10, 255, 255, 53];
@@ -179,7 +179,9 @@ impl Kernel {
             gateway: GATEWAY,
             mask: [255, 192, 0, 0],
             this: THIS_HOST,
+            underlay: THIS_HOST,
             tunnel: TUNNEL,
+            device: DEVICE,
             mtu: 1450,
             servers: 1,
             flags: flags::TRACE,
@@ -464,15 +466,17 @@ fn dropped(run: &Run, why: u32) {
     assert_eq!(run.trace.reason, why);
 }
 
-fn passed(run: &Run) {
-    assert_eq!(run.action, PASSED);
+fn into_the_host(run: &Run) {
+    assert_eq!(run.action, REDIRECTED);
     assert_eq!(
         run.trace,
         Trace {
-            action: PASSED as u32,
+            action: REDIRECTED as u32,
+            ifindex: DEVICE,
             ..Trace::default()
         }
     );
+    assert_eq!(run.packet[..6], hardware(GATEWAY));
 }
 
 fn redirected(run: &Run, ifindex: u32) {
@@ -663,7 +667,7 @@ fn to_a_host_service_is_passed_to_the_host() {
     let mut kernel = Kernel::new();
     let packet = from_machine(SENDER, SERVICE, protocol::UDP, &udp(5353, 53, &[0; 12]));
     let run = kernel.sent_by_the_machine(&packet);
-    passed(&run);
+    into_the_host(&run);
     assert_eq!(run.packet, packet);
 }
 
@@ -671,14 +675,19 @@ fn to_a_host_service_is_passed_to_the_host() {
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn to_the_gateway_is_passed_to_the_host() {
     let mut kernel = Kernel::new();
-    passed(&kernel.sent_by_the_machine(&from_machine(SENDER, GATEWAY, protocol::ICMP, &echo())));
+    into_the_host(&kernel.sent_by_the_machine(&from_machine(
+        SENDER,
+        GATEWAY,
+        protocol::ICMP,
+        &echo(),
+    )));
 }
 
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn to_this_host_is_passed_to_the_host() {
     let mut kernel = Kernel::new();
-    passed(&kernel.sent_by_the_machine(&tcp_from_sender(THIS_HOST, 22)));
+    into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(THIS_HOST, 22)));
 }
 
 #[test]
@@ -747,9 +756,9 @@ fn only_the_flow_that_came_through_a_public_port_goes_back_that_way() {
         wrapped::PUBLIC,
     );
     redirected(&run, LOOPBACK);
-    passed(&kernel.sent_by_the_machine(&answer(OUTSIDE, 51001, protocol::TCP)));
-    passed(&kernel.sent_by_the_machine(&answer(OUTSIDE, 51000, protocol::UDP)));
-    passed(&kernel.sent_by_the_machine(&answer(FAR_OUTSIDE, 51000, protocol::TCP)));
+    into_the_host(&kernel.sent_by_the_machine(&answer(OUTSIDE, 51001, protocol::TCP)));
+    into_the_host(&kernel.sent_by_the_machine(&answer(OUTSIDE, 51000, protocol::UDP)));
+    into_the_host(&kernel.sent_by_the_machine(&answer(FAR_OUTSIDE, 51000, protocol::TCP)));
 
     let run = kernel.sent_by_another_host(
         &call(INGRESS, 40000, protocol::TCP),
@@ -808,7 +817,7 @@ fn to_the_outside_without_rules_is_allowed() {
     let mut kernel = Kernel::new();
     let packet = tcp_from_sender(OUTSIDE, 443);
     let run = kernel.sent_by_the_machine(&packet);
-    passed(&run);
+    into_the_host(&run);
     assert_eq!(run.packet, packet);
 }
 
@@ -819,7 +828,7 @@ fn to_the_outside_with_everything_allowed_is_allowed() {
     let mut everything = rules(&[]);
     everything.verdict = verdict::EVERYTHING;
     kernel.egress(SENDER, everything);
-    passed(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)));
+    into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)));
 }
 
 #[test]
@@ -833,7 +842,7 @@ fn to_the_outside_with_nothing_allowed_is_denied() {
         &kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)),
         reason::EGRESS,
     );
-    passed(&kernel.sent_by_the_machine(&tcp_from_sender(SERVICE, 53)));
+    into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(SERVICE, 53)));
 }
 
 #[test]
@@ -847,7 +856,7 @@ fn to_the_outside_by_an_allow_rule_is_allowed() {
             rule(false, (UNSPECIFIED, 0), protocol::ANY, every_port()),
         ]),
     );
-    passed(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)));
+    into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)));
 }
 
 #[test]
@@ -862,7 +871,7 @@ fn to_the_outside_by_a_deny_rule_is_denied() {
         &kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)),
         reason::EGRESS,
     );
-    passed(&kernel.sent_by_the_machine(&tcp_from_sender(FAR_OUTSIDE, 443)));
+    into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(FAR_OUTSIDE, 443)));
 }
 
 #[test]
@@ -883,14 +892,14 @@ fn egress_rules_match_by_protocol_and_port() {
             reason::EGRESS,
         );
     }
-    passed(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 23)));
-    passed(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 19)));
+    into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 23)));
+    into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 19)));
     let udp_22 = from_machine(SENDER, OUTSIDE, protocol::UDP, &udp(40000, 22, &[0; 8]));
-    passed(&kernel.sent_by_the_machine(&udp_22));
+    into_the_host(&kernel.sent_by_the_machine(&udp_22));
     let udp_53 = from_machine(SENDER, OUTSIDE, protocol::UDP, &udp(40000, 53, &[0; 8]));
     dropped(&kernel.sent_by_the_machine(&udp_53), reason::EGRESS);
     let echo_outside = from_machine(SENDER, OUTSIDE, protocol::ICMP, &echo());
-    passed(&kernel.sent_by_the_machine(&echo_outside));
+    into_the_host(&kernel.sent_by_the_machine(&echo_outside));
     let echo_far = from_machine(SENDER, FAR_OUTSIDE, protocol::ICMP, &echo());
     dropped(&kernel.sent_by_the_machine(&echo_far), reason::EGRESS);
 }
@@ -902,7 +911,7 @@ fn the_first_matching_egress_rule_wins() {
     let allow_web = rule(true, (OUTSIDE, 24), protocol::TCP, (443, 443));
     let deny_all = rule(false, (UNSPECIFIED, 0), protocol::ANY, every_port());
     kernel.egress(SENDER, rules(&[allow_web, deny_all]));
-    passed(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)));
+    into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)));
     dropped(
         &kernel.sent_by_the_machine(&tcp_from_sender(FAR_OUTSIDE, 443)),
         reason::EGRESS,
@@ -1009,8 +1018,8 @@ fn from_another_host_to_this_host_is_passed_to_the_host() {
     for destination in [THIS_HOST, SERVICE] {
         let packet = wrapped_packet(INGRESS, destination);
         let run = kernel.sent_by_another_host(&packet, INGRESS, wrapped::NORMAL);
-        passed(&run);
-        assert_eq!(run.packet, packet);
+        into_the_host(&run);
+        assert_eq!(run.packet[6..], packet[6..]);
     }
 }
 

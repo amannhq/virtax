@@ -1,11 +1,9 @@
-use aya_ebpf::bindings::{TC_ACT_OK, TC_ACT_SHOT};
+use aya_ebpf::bindings::{BPF_F_INGRESS, TC_ACT_SHOT};
 use aya_ebpf::helpers::bpf_redirect;
 use aya_ebpf::programs::TcContext;
 use virtax_network_maps::{Address, Config, Trace, reason};
 
 use crate::{maps, wrap};
-
-const PACKET_HOST: u32 = 0;
 
 #[derive(Clone, Copy)]
 #[repr(u32)]
@@ -33,10 +31,13 @@ pub enum Decision {
 impl Decision {
     pub fn conclude(self, ctx: &TcContext, config: &Config) -> i32 {
         let (action, trace) = match self {
-            Self::Host => {
-                let _ = ctx.change_type(PACKET_HOST);
-                (TC_ACT_OK, Trace::default())
-            }
+            Self::Host => (
+                arrive(config.device),
+                Trace {
+                    ifindex: config.device,
+                    ..Trace::default()
+                },
+            ),
             Self::Drop(reason) => (
                 TC_ACT_SHOT,
                 Trace {
@@ -79,6 +80,11 @@ impl Decision {
         );
         action
     }
+}
+
+fn arrive(ifindex: u32) -> i32 {
+    // SAFETY: bpf_redirect only records where the packet goes once the program returns.
+    unsafe { bpf_redirect(ifindex, u64::from(BPF_F_INGRESS)) as i32 }
 }
 
 fn redirect(ifindex: u32) -> i32 {

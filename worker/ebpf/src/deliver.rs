@@ -38,6 +38,14 @@ pub fn to_net(
     }
 }
 
+pub fn to_the_host(frame: Frame, config: &Config) -> Decision {
+    let Some(ethernet) = frame.ethernet() else {
+        return Decision::Drop(Reason::Short);
+    };
+    ethernet.destination = hardware(config.gateway);
+    Decision::Host
+}
+
 pub fn here(net: &Net) -> Option<u32> {
     match Place::of(net) {
         Some(Place::Here { ifindex }) => Some(ifindex),
