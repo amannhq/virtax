@@ -119,6 +119,23 @@ fn refused(status: Status) -> Status {
     }
 }
 
+/// What init is told first of a command: everything but what is typed.
+fn first_request(exec: Exec) -> wire::ExecRequest {
+    wire::ExecRequest {
+        command: exec.command,
+        cwd: exec.cwd,
+        env: exec.env.into_iter().collect(),
+        user: exec.user,
+        terminal: exec.terminal.map(|size| wire::Terminal {
+            columns: size.columns,
+            rows: size.rows,
+        }),
+        timeout: exec.timeout.map(|timeout| timeout.as_secs_f64()),
+        typed: None,
+        keep: exec.keep.then_some(true),
+    }
+}
+
 impl Reach {
     pub fn new(learned: Learned, proof: NodeProof, machine: MachineId) -> Self {
         Self {
@@ -205,19 +222,7 @@ impl Reach {
     ) -> Result<mpsc::Receiver<Written>, ExecFailed> {
         let (send, said) = mpsc::channel(SAID_WAITING);
         let user = exec.user.clone();
-        let first = wire::ExecRequest {
-            command: exec.command,
-            cwd: exec.cwd,
-            env: exec.env.into_iter().collect(),
-            user: exec.user,
-            terminal: exec.terminal.map(|size| wire::Terminal {
-                columns: size.columns,
-                rows: size.rows,
-            }),
-            timeout: exec.timeout.map(|timeout| timeout.as_secs_f64()),
-            typed: None,
-            keep: None,
-        };
+        let first = first_request(exec);
         let _ = send.send(Bytes::from(first.encode_to_vec())).await;
         tokio::spawn(async move {
             while let Some(said) = typed.recv().await {
@@ -668,5 +673,28 @@ fn file_failure(path: &[u8], user: Option<&str>, status: &Status) -> FileFailed 
         (Code::InvalidArgument, _) => FileFailed::BadPath,
         (Code::Unavailable, "the disk under the file system failed") => FileFailed::IoError(path),
         (_, message) => FileFailed::Unreachable(message.to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod keeping {
+    use super::*;
+
+    fn exec(keep: bool) -> Exec {
+        Exec {
+            command: vec!["/bin/sh".to_owned()],
+            cwd: None,
+            env: std::collections::BTreeMap::new(),
+            user: Some("root".to_owned()),
+            terminal: None,
+            timeout: None,
+            keep,
+        }
+    }
+
+    #[test]
+    fn init_is_told_to_keep_what_is_kept_and_nothing_else() {
+        assert_eq!(first_request(exec(true)).keep, Some(true));
+        assert_eq!(first_request(exec(false)).keep, None);
     }
 }

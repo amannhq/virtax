@@ -166,17 +166,10 @@ pub async fn run(mut channel: Channel<Msg>, signed: Signed, handle: Handle) {
             .await;
             end(&writing, Some(status)).await;
         }
-        Asked::Shell => {
-            let command = vec![
-                "/bin/sh".to_owned(),
-                "-c".to_owned(),
-                LOGIN_SHELL.to_owned(),
-            ];
-            exec(channel, signed, handle, asking, command).await;
-        }
-        Asked::Command(command) => {
-            let command = vec!["/bin/sh".to_owned(), "-c".to_owned(), command];
-            exec(channel, signed, handle, asking, command).await;
+        Asked::Shell | Asked::Command(_) => {
+            if let Some(command) = started(&asked) {
+                exec(channel, signed, handle, asking, command).await;
+            }
         }
     }
 }
@@ -196,6 +189,36 @@ fn agent_socket() -> String {
         .unwrap_or_default()
         .as_nanos();
     format!("/tmp/virtax-agent-{at:x}-{made}.sock")
+}
+
+/// What runs for a shell or a command a person starts over SSH.
+fn started(asked: &Asked) -> Option<Vec<String>> {
+    let script = match asked {
+        Asked::Shell => LOGIN_SHELL.to_owned(),
+        Asked::Command(command) => command.clone(),
+        Asked::Subsystem(_) | Asked::Scp(_) => return None,
+    };
+    Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), script])
+}
+
+/// What init is asked to run for what a person started over SSH: kept when
+/// the connection goes away, as a dropped connection does not end what the
+/// person was doing.
+fn person(
+    command: Vec<String>,
+    user: String,
+    env: BTreeMap<String, String>,
+    terminal: Option<Size>,
+) -> Exec {
+    Exec {
+        command,
+        cwd: None,
+        env,
+        user: Some(user),
+        terminal,
+        timeout: None,
+        keep: true,
+    }
 }
 
 async fn exec(
@@ -226,14 +249,12 @@ async fn exec(
             Err(error) => tracing::info!(%error, "the agent is not forwarded"),
         }
     }
-    let exec = Exec {
+    let exec = person(
         command,
-        cwd: None,
+        signed.user.clone(),
         env,
-        user: Some(signed.user.clone()),
-        terminal: asking.terminal.map(|terminal| terminal.size),
-        timeout: None,
-    };
+        asking.terminal.map(|terminal| terminal.size),
+    );
     let (typing, typed) = mpsc::channel(TYPED_WAITING);
     let (reading, writing) = channel.split();
     let mut written = match signed.init.exec(exec, typed).await {
@@ -326,5 +347,23 @@ fn sig(name: &str) -> Sig {
         "TERM" => Sig::TERM,
         "USR1" => Sig::USR1,
         other => Sig::Custom(other.to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod keeping {
+    use super::*;
+
+    #[test]
+    fn a_shell_and_a_command_a_person_starts_are_both_kept() {
+        for asked in [Asked::Shell, Asked::Command("make && ./run".to_owned())] {
+            let command = started(&asked).expect("a shell or a command runs");
+            let exec = person(command, "root".to_owned(), BTreeMap::new(), None);
+            assert!(exec.keep);
+        }
+        assert_eq!(
+            started(&Asked::Command("ls".to_owned())),
+            Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), "ls".to_owned()])
+        );
     }
 }
