@@ -50,6 +50,13 @@ pub struct Layer {
     checkpoints: Mutex<Checkpoints>,
     readers: RwLock<()>,
     given_back: Mutex<BTreeSet<u32>>,
+    last_read: std::sync::atomic::AtomicU64,
+}
+
+fn now_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let epoch = *EPOCH.get_or_init(Instant::now);
+    u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// A map of a live layer's log as far as `at`, from which the log is read
@@ -167,12 +174,48 @@ impl Layer {
             checkpoints: Mutex::new(Checkpoints::default()),
             readers: RwLock::new(()),
             given_back: Mutex::new(BTreeSet::new()),
+            last_read: std::sync::atomic::AtomicU64::new(now_ms()),
         })
+    }
+
+    /// When a read last went into the layer, in milliseconds of this process.
+    pub fn last_read(&self) -> u64 {
+        self.last_read.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How far the layer's local copies may go: all of a layer that is whole
+    /// in the pool, and of a live one the segments wholly pushed. None while
+    /// it is sealing or dropped.
+    pub fn droppable_to(&self) -> Option<u64> {
+        let segment = self.store.segment_size();
+        let log = self.log();
+        match log.phase {
+            _ if log.dropped => None,
+            Phase::Whole => Some(log.end.div_ceil(segment).saturating_mul(segment)),
+            Phase::Live => Some(log.pushed / segment * segment),
+            Phase::Sealing | Phase::Sealed => None,
+        }
+    }
+
+    /// Lets go of the local copies below `to` (see `droppable_to`) while no
+    /// read is in the layer, and answers the files to delete, which the
+    /// caller deletes after this, with no lock held.
+    pub fn drop_local(&self, to: u64) -> Result<Vec<std::path::PathBuf>, StoreError> {
+        let _writing = self
+            .readers
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match self.droppable_to() {
+            Some(allowed) => self.store.drop_below(to.min(allowed)),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Held while a read goes from the map to the log, so that no segment it
     /// was sent to is given back under it.
     pub fn reading(&self) -> RwLockReadGuard<'_, ()> {
+        self.last_read
+            .store(now_ms(), std::sync::atomic::Ordering::Relaxed);
         self.readers
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

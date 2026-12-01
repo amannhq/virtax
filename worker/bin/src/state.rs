@@ -8,6 +8,9 @@ use crate::names::*;
 
 /// The least of a worker's pool kept for what is new.
 const RESERVE: u64 = 64 << 30;
+/// The room the cluster hands a worker at a time, aligned to it from the start
+/// of a pool volume.
+pub const PIECE: u64 = 64 << 30;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stretch {
@@ -230,6 +233,12 @@ pub struct State {
     pub images: BTreeSet<LayerName>,
     #[serde(default)]
     pub occupied: BTreeSet<(PoolVolumeName, u64)>,
+    /// The pieces of the pool the cluster has handed each worker.
+    #[serde(default)]
+    pub handed: BTreeMap<NodeName, Vec<Stretch>>,
+    /// How large each pool volume is, as the workers have seen it.
+    #[serde(default)]
+    pub sizes: BTreeMap<PoolVolumeName, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,6 +348,13 @@ pub enum Refused {
     Wrong(String),
 }
 
+/// What a worker was doing for a machine when it called it off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Doing {
+    Move,
+    Hibernation,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
     Transition {
@@ -405,9 +421,11 @@ pub enum Change {
         to: NodeName,
         from: PointId,
     },
+    /// A move or a hibernation of the machine is called off, and why.
     Stayed {
         machine: MachineId,
         why: String,
+        doing: Doing,
     },
     Waiting {
         machine: MachineId,
@@ -431,6 +449,8 @@ impl State {
             disks_waiting: BTreeMap::new(),
             images: BTreeSet::new(),
             occupied: BTreeSet::new(),
+            handed: BTreeMap::new(),
+            sizes: BTreeMap::new(),
         }
     }
 
@@ -546,50 +566,203 @@ impl State {
             .collect()
     }
 
-    fn free(&self, also: &BTreeSet<(PoolVolumeName, u64)>) -> Option<(PoolVolumeName, u64)> {
+    /// The pieces of the pool `node` grants segments in: those the cluster has
+    /// handed it, or, before the cluster records any, those it was started with.
+    pub fn pieces_of(&self, node: &NodeName) -> &[Stretch] {
+        self.handed
+            .get(node)
+            .map_or(self.pools.as_slice(), Vec::as_slice)
+    }
+
+    fn segments_in(&self, stretch: &Stretch) -> impl Iterator<Item = u64> + use<> {
+        let segment = self.segment;
+        let first = stretch.from.next_multiple_of(segment);
+        let to = stretch.to;
+        (0..)
+            .map(move |index| first + index * segment)
+            .take_while(move |at| at + segment <= to)
+    }
+
+    fn free(
+        &self,
+        also: &BTreeSet<(PoolVolumeName, u64)>,
+        node: &NodeName,
+    ) -> Option<(PoolVolumeName, u64)> {
         let mut used = self.used();
         used.extend(also.iter().map(|(on, at)| (on, *at)));
-        self.pools.iter().find_map(|stretch| {
-            let first = stretch.from.next_multiple_of(self.segment);
-            (0..)
-                .map(|index| first + index * self.segment)
-                .take_while(|at| at + self.segment <= stretch.to)
+        self.pieces_of(node).iter().find_map(|stretch| {
+            self.segments_in(stretch)
                 .find(|at| !used.contains(&(&stretch.on, *at)))
                 .map(|at| (stretch.on.clone(), at))
         })
     }
 
-    /// How many of this worker's segments are kept for what is new: 5% of its
-    /// stretches of the pool, and at least 64 GiB of them, but never more than
-    /// half of them.
-    pub fn kept(&self) -> u64 {
-        let segments: u64 = self
-            .pools
+    /// The segments of the pool that no worker has been handed yet.
+    pub fn unhanded(&self) -> u64 {
+        self.sizes
             .iter()
-            .map(|stretch| {
-                let first = stretch.from.next_multiple_of(self.segment);
-                stretch.to.saturating_sub(first) / self.segment
+            .map(|(pool, size)| {
+                let handed: u64 = self
+                    .handed
+                    .values()
+                    .flatten()
+                    .filter(|stretch| &stretch.on == pool)
+                    .map(|stretch| stretch.to.min(*size).saturating_sub(stretch.from))
+                    .sum();
+                size.saturating_sub(handed) / self.segment
             })
-            .sum();
+            .sum()
+    }
+
+    fn handed_segments(&self, node: &NodeName) -> u64 {
+        self.pieces_of(node)
+            .iter()
+            .map(|stretch| self.segments_in(stretch).count() as u64)
+            .sum()
+    }
+
+    /// How many segments are kept for what is new, over what `node` has been
+    /// handed and what the cluster has still to hand out: 5% of them, and at
+    /// least 64 GiB of them, but never more than half of them.
+    pub fn kept(&self, node: &NodeName) -> u64 {
+        let segments = self.handed_segments(node) + self.unhanded();
         (segments / 20)
             .max(RESERVE.div_ceil(self.segment))
             .min(segments / 2)
     }
 
-    fn free_count(&self, also: &BTreeSet<(PoolVolumeName, u64)>) -> u64 {
+    fn free_in_pieces(&self, also: &BTreeSet<(PoolVolumeName, u64)>, node: &NodeName) -> u64 {
         let mut used = self.used();
         used.extend(also.iter().map(|(on, at)| (on, *at)));
-        self.pools
+        self.pieces_of(node)
             .iter()
             .map(|stretch| {
-                let first = stretch.from.next_multiple_of(self.segment);
-                (0..)
-                    .map(|index| first + index * self.segment)
-                    .take_while(|at| at + self.segment <= stretch.to)
+                self.segments_in(stretch)
                     .filter(|at| !used.contains(&(&stretch.on, *at)))
                     .count() as u64
             })
             .sum()
+    }
+
+    fn free_count(&self, also: &BTreeSet<(PoolVolumeName, u64)>, node: &NodeName) -> u64 {
+        self.free_in_pieces(also, node) + self.unhanded()
+    }
+
+    /// Under how many free segments `node` asks for more room: a piece's worth,
+    /// or a quarter of what it has, whichever is less.
+    fn mark(&self, node: &NodeName) -> u64 {
+        (PIECE / self.segment).min(self.handed_segments(node) / 4)
+    }
+
+    /// Whether `node` should ask the cluster for room now, before it runs dry.
+    pub fn room_wanted(&self, node: &NodeName) -> bool {
+        self.pieces_of(node).is_empty()
+            || self.free_in_pieces(&BTreeSet::new(), node) < self.mark(node).max(1)
+    }
+
+    /// A piece the cluster handed `node` that holds none of the pool's
+    /// segments in use, when `node` has more than it needs without it; the
+    /// highest such piece, so that what a worker keeps stays low.
+    pub fn spare(&self, node: &NodeName) -> Option<Stretch> {
+        let pieces = self.handed.get(node)?;
+        let used = self.used();
+        let free = self.free_in_pieces(&BTreeSet::new(), node);
+        let mark = self.mark(node).max(1);
+        let mut candidates: Vec<Stretch> = pieces
+            .iter()
+            .flat_map(|stretch| {
+                let first = stretch.from.next_multiple_of(PIECE);
+                (0..)
+                    .map(move |index| first + index * PIECE)
+                    .take_while(|at| at + PIECE <= stretch.to)
+                    .map(|at| Stretch {
+                        on: stretch.on.clone(),
+                        from: at,
+                        to: at + PIECE,
+                    })
+            })
+            .collect();
+        candidates.sort_by(|one, other| (&other.on, other.from).cmp(&(&one.on, one.from)));
+        candidates.into_iter().find(|piece| {
+            let segments: Vec<u64> = self.segments_in(piece).collect();
+            segments.iter().all(|at| !used.contains(&(&piece.on, *at)))
+                && free.saturating_sub(segments.len() as u64) >= 2 * mark
+        })
+    }
+
+    /// The cluster's side, as a stand-in keeps it: hands `node` the lowest free
+    /// piece of the pool volume with the most room left.
+    pub fn hand_out(&mut self, node: &NodeName) -> Result<Stretch, Refused> {
+        let mut volumes: Vec<(&PoolVolumeName, u64)> = self
+            .sizes
+            .iter()
+            .map(|(pool, size)| (pool, *size))
+            .collect();
+        volumes.sort_by_key(|(pool, size)| {
+            let handed: u64 = self
+                .handed
+                .values()
+                .flatten()
+                .filter(|stretch| &stretch.on == *pool)
+                .map(|stretch| stretch.to.min(*size).saturating_sub(stretch.from))
+                .sum();
+            std::cmp::Reverse(size.saturating_sub(handed))
+        });
+        let piece = volumes.iter().find_map(|(pool, size)| {
+            (0..)
+                .map(|index| index * PIECE)
+                .take_while(|at| at + PIECE <= *size)
+                .find(|at| {
+                    !self.handed.values().flatten().any(|stretch| {
+                        &stretch.on == *pool && stretch.from < at + PIECE && *at < stretch.to
+                    })
+                })
+                .map(|at| Stretch {
+                    on: (*pool).clone(),
+                    from: at,
+                    to: at + PIECE,
+                })
+        });
+        let piece = piece.ok_or(Refused::PoolFull)?;
+        self.handed
+            .entry(node.clone())
+            .or_default()
+            .push(piece.clone());
+        Ok(piece)
+    }
+
+    /// The cluster's side, as a stand-in keeps it: takes `piece` back from
+    /// `node`, unless a segment in it is in use.
+    pub fn take_back(&mut self, node: &NodeName, piece: &Stretch) -> Result<(), Refused> {
+        let used = self.used();
+        if self
+            .segments_in(piece)
+            .any(|at| used.contains(&(&piece.on, at)))
+        {
+            return Err(Refused::Wrong(format!(
+                "{}:{}:{} holds segments in use",
+                piece.on.0, piece.from, piece.to
+            )));
+        }
+        let pieces = self.handed.entry(node.clone()).or_default();
+        *pieces = pieces
+            .iter()
+            .flat_map(|stretch| {
+                if stretch.on != piece.on || stretch.to <= piece.from || piece.to <= stretch.from {
+                    return vec![stretch.clone()];
+                }
+                [(stretch.from, piece.from), (piece.to, stretch.to)]
+                    .into_iter()
+                    .filter(|(from, to)| from < to)
+                    .map(|(from, to)| Stretch {
+                        on: stretch.on.clone(),
+                        from,
+                        to,
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(())
     }
 
     /// Whether a layer is what a disk that exists already writes to: its writes
@@ -621,12 +794,12 @@ impl State {
         also: &BTreeSet<(PoolVolumeName, u64)>,
     ) -> Result<Placed, Refused> {
         if self.writes_of_an_existing_disk(layer) {
-            let (free, kept) = (self.free_count(also), self.kept());
+            let (free, kept) = (self.free_count(also, by), self.kept(by));
             if free <= kept {
                 return Err(Refused::Reserved { free, kept });
             }
         }
-        let (on, at) = self.free(also).ok_or(Refused::PoolFull)?;
+        let (on, at) = self.free(also, by).ok_or(Refused::PoolFull)?;
         let placed = Placed {
             on,
             at,
@@ -904,11 +1077,49 @@ impl State {
                 found.phase = Phase::Stopped;
                 Ok(())
             }
-            Change::Stayed { machine, .. } => {
+            Change::Stayed {
+                machine,
+                doing: Doing::Move,
+                ..
+            } => {
                 self.machines
                     .get_mut(machine)
                     .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?
                     .moving = None;
+                Ok(())
+            }
+            Change::Stayed {
+                machine,
+                doing: Doing::Hibernation,
+                ..
+            } => {
+                let found = self
+                    .machines
+                    .get_mut(machine)
+                    .ok_or_else(|| Refused::NoSuchMachine(machine.clone()))?;
+                if found.wanted == Phase::Hibernated
+                    && matches!(found.phase, Phase::Running | Phase::Paused)
+                {
+                    found.wanted = found.phase;
+                }
+                let own = found.from.take();
+                let gone: Vec<PointId> = self
+                    .points
+                    .iter()
+                    .filter(|(id, point)| {
+                        point.of == *machine
+                            && point.kept == Kept::ForTheMachineAlone
+                            && own.as_ref().is_none_or(|own| own == *id)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for point in gone {
+                    if let Some(gone) = self.points.remove(&point) {
+                        for disk in gone.taken.into_iter().flat_map(|taken| taken.disks) {
+                            self.volumes.remove(&disk.volume);
+                        }
+                    }
+                }
                 Ok(())
             }
             Change::Waiting { machine, .. } => self
@@ -1172,7 +1383,7 @@ mod tests {
                 to: 200 * GIB,
             }],
         );
-        assert_eq!(state.kept(), 64, "64 GiB, more than 5% of 200 GiB");
+        assert_eq!(state.kept(&node()), 64, "64 GiB, more than 5% of 200 GiB");
         let live = LayerName::from("lyr_live");
         state.volumes.insert(
             VolumeName::from("dsk_old"),
@@ -1241,6 +1452,134 @@ mod tests {
         assert!(state.grant(&existing, &node()).is_ok(), "room is back");
     }
 
+    fn pooled(size: u64) -> State {
+        let mut state = State::new(GIB, Vec::new());
+        state.sizes.insert("pool".into(), size);
+        state
+    }
+
+    fn worker(name: &str) -> NodeName {
+        name.into()
+    }
+
+    fn fill(state: &mut State, piece: &Stretch, segments: u64) {
+        for index in 0..segments {
+            state
+                .occupied
+                .insert((piece.on.clone(), piece.from + index * GIB));
+        }
+    }
+
+    #[test]
+    fn a_worker_asks_for_room_before_it_runs_dry_and_two_workers_are_never_handed_the_same_place() {
+        let mut state = pooled(4 * PIECE);
+        let (a, b) = (worker("worker-a"), worker("worker-b"));
+        assert!(state.room_wanted(&a), "a worker with no piece asks for one");
+        let first = state.hand_out(&a).unwrap();
+        assert_eq!((first.from, first.to), (0, PIECE));
+        assert!(!state.room_wanted(&a));
+        fill(&mut state, &first, 48);
+        assert!(!state.room_wanted(&a), "16 free of 64 is the mark");
+        fill(&mut state, &first, 49);
+        assert!(state.room_wanted(&a), "under the mark, before it runs dry");
+        let second = state.hand_out(&a).unwrap();
+        let other = state.hand_out(&b).unwrap();
+        let last = state.hand_out(&b).unwrap();
+        assert_eq!(state.hand_out(&a), Err(Refused::PoolFull));
+        let mut all = vec![first, second, other, last];
+        all.sort_by_key(|piece| piece.from);
+        assert!(
+            all.windows(2).all(|pair| pair[0].to <= pair[1].from),
+            "no place is handed twice: {all:?}"
+        );
+        assert_eq!(state.unhanded(), 0);
+        let placed = state.free(&BTreeSet::new(), &b).unwrap();
+        assert!(
+            state
+                .pieces_of(&b)
+                .iter()
+                .any(|piece| piece.from <= placed.1 && placed.1 < piece.to)
+        );
+    }
+
+    #[test]
+    fn a_piece_nothing_is_in_goes_back_only_while_the_worker_has_more_than_it_needs() {
+        let mut state = pooled(4 * PIECE);
+        let b = worker("worker-b");
+        let first = state.hand_out(&b).unwrap();
+        assert_eq!(state.spare(&b), None, "its only piece stays");
+        let second = state.hand_out(&b).unwrap();
+        let third = state.hand_out(&b).unwrap();
+        fill(&mut state, &first, 1);
+        let spare = state
+            .spare(&b)
+            .expect("three pieces, nearly empty, is more than it needs");
+        assert_eq!(spare, third, "the highest piece goes first");
+        state.take_back(&b, &spare).unwrap();
+        assert_eq!(
+            state.spare(&b),
+            None,
+            "two pieces keep it over twice its mark"
+        );
+        assert!(
+            state.take_back(&b, &first).is_err(),
+            "a piece with a segment in use is not taken back"
+        );
+        assert_eq!(state.pieces_of(&b), [first, second]);
+        assert_eq!(state.unhanded(), 2 * PIECE / GIB);
+    }
+
+    #[test]
+    fn a_worker_started_with_a_whole_volume_gives_back_its_pieces_but_one_or_two() {
+        let mut state = pooled(4 * PIECE);
+        let a = worker("worker-a");
+        state.handed.insert(
+            a.clone(),
+            vec![Stretch {
+                on: "pool".into(),
+                from: 0,
+                to: 4 * PIECE,
+            }],
+        );
+        fill(
+            &mut state,
+            &Stretch {
+                on: "pool".into(),
+                from: 0,
+                to: PIECE,
+            },
+            3,
+        );
+        while let Some(spare) = state.spare(&a) {
+            state.take_back(&a, &spare).unwrap();
+        }
+        let left: u64 = state
+            .pieces_of(&a)
+            .iter()
+            .map(|piece| piece.to - piece.from)
+            .sum();
+        assert_eq!(
+            left,
+            2 * PIECE,
+            "it keeps the piece it uses and one for headroom"
+        );
+        assert_eq!(state.unhanded(), 2 * PIECE / GIB);
+    }
+
+    #[test]
+    fn the_reserve_counts_over_what_a_worker_was_handed_and_what_the_cluster_still_has() {
+        let mut state = pooled(40 * PIECE);
+        let a = worker("worker-a");
+        state.hand_out(&a).unwrap();
+        assert_eq!(state.unhanded(), 39 * PIECE / GIB);
+        assert_eq!(
+            state.kept(&a),
+            40 * PIECE / GIB / 20,
+            "5% of the whole pool"
+        );
+        assert_eq!(state.free_count(&BTreeSet::new(), &a), 40 * PIECE / GIB);
+    }
+
     #[test]
     fn a_small_pool_keeps_no_more_than_half_of_itself() {
         let state = State::new(
@@ -1251,7 +1590,7 @@ mod tests {
                 to: 20 * GIB,
             }],
         );
-        assert_eq!(state.kept(), 10);
+        assert_eq!(state.kept(&node()), 10);
     }
 
     fn state() -> State {

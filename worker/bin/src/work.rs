@@ -2556,12 +2556,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if before == Phase::Running && paused {
             self.order(Steer::Resume).await?;
         }
+        let said = format!("its state could not be saved: {why}");
+        self.parts.cluster.register(Change::Stayed {
+            machine: id.clone(),
+            why: said.clone(),
+            doing: crate::state::Doing::Hibernation,
+        });
         if matches!(before, Phase::Running | Phase::Paused) {
             self.report(id, before);
         }
         lock(&self.called_off).insert(id.clone());
         tracing::warn!(%id, "the hibernation is called off: {why:#}");
-        bail!("its hibernation was called off: its state could not be saved: {why}")
+        bail!("its hibernation was called off: {said}")
     }
 
     async fn move_out(
@@ -2948,6 +2954,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.parts.cluster.register(Change::Stayed {
             machine: id.clone(),
             why: why.to_owned(),
+            doing: crate::state::Doing::Move,
         });
     }
 

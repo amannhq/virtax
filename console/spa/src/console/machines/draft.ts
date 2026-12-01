@@ -1,6 +1,6 @@
 import type { NodeName } from "@/api/types/cluster";
 import type { BlockName, Bytes, NetName } from "@/api/types/machine";
-import { bootBlock, type Described, type Device, type Disk, type DiskId, type Network, type Egress, type Environment, type NetworkId, type Point, type PointId, type Run, type SecretRef, type Start, type UsesService } from "@/api/types/model";
+import { bootBlock, type Described, type Device, type Disk, type DiskId, type Network, type Egress, type Environment, type NetworkId, type Point, type PointId, type Run, type CredentialId, type Start, type UsesService } from "@/api/types/model";
 import { fail, failed, type Failure } from "@/kit/failure";
 import { api } from "../console";
 import { useKept } from "../current";
@@ -9,7 +9,7 @@ import { about } from "../about";
 export type Origin = "oci" | "efi" | "point";
 
 export type Boot =
-  | { by: "image"; image: string; username?: string; password?: string | SecretRef }
+  | { by: "image"; image: string; signIn?: boolean; credential?: CredentialId }
   | { by: "url"; url: string }
   | { by: "disk"; disk?: DiskId }
   | { by: "copy" }
@@ -27,6 +27,7 @@ export type Draft = {
   linedUp: LinedUp[];
   cpus?: number;
   memory?: Bytes;
+  custom: boolean;
   most?: { cpus?: number; memory?: Bytes };
   run: Run;
   environment: Environment;
@@ -36,12 +37,39 @@ export type Draft = {
   described: Described;
 };
 
+export type Size = { cpus: number; memory: Bytes };
+
+const GiB = 1024 ** 3;
+
+export const sizes: Size[] = [
+  { cpus: 1, memory: 1 * GiB },
+  { cpus: 2, memory: 4 * GiB },
+  { cpus: 4, memory: 8 * GiB },
+  { cpus: 8, memory: 16 * GiB },
+];
+
+export type Starting = "image" | "disk" | "point" | "efi";
+
+export function startOf(draft: Draft): Starting {
+  return draft.origin === "point" ? "point" : draft.boot.by === "image" ? "image" : draft.boot.by === "url" ? "efi" : "disk";
+}
+
+const lastNetworkKey = "virtax.lastNetwork";
+
+export function preferredNetwork(networks: Network[]): Network | undefined {
+  const last = typeof localStorage === "undefined" ? null : localStorage.getItem(lastNetworkKey);
+  const kept = networks.find((network) => network.id === last);
+  if (kept) return kept;
+  return [...networks].sort((a, b) => String(a.made).localeCompare(String(b.made)))[0];
+}
+
 export const blank: Draft = {
   origin: "oci",
   boot: { by: "image", image: "" },
   linedUp: [],
-  cpus: 1,
-  memory: 1024 ** 3,
+  cpus: sizes[0].cpus,
+  memory: sizes[0].memory,
+  custom: false,
   run: {},
   environment: {},
   services: [],
@@ -129,8 +157,7 @@ export async function make(draft: Draft, told: (steps: Step[]) => void = () => {
     mark(says.boot, "doing");
     let disk: Disk | Failure;
     if (boot.by === "image") {
-      const credentials = boot.username ? { username: boot.username, password: boot.password ?? "" } : undefined;
-      disk = await api.disk.fromImage({ image: boot.image, credentials, ...described });
+      disk = await api.disk.fromImage({ image: boot.image, ...(boot.credential ? { credentials: boot.credential } : {}), ...described });
     } else if (boot.by === "url") {
       disk = await api.disk.fromUrl({ url: boot.url, ...described });
     } else {
@@ -198,6 +225,8 @@ export async function make(draft: Draft, told: (steps: Step[]) => void = () => {
   const placed = await api.machine.create({ ...start, ...described, devices: [...blocks, ...draft.devices], on: draft.on });
   if (failed(placed)) return failing(says.create, placed);
   mark(says.create, "done");
+  const firstNet = draft.devices.find((device) => device.kind === "net");
+  if (firstNet?.kind === "net" && typeof localStorage !== "undefined") localStorage.setItem(lastNetworkKey, firstNet.network);
   return { machine: placed.id };
 }
 

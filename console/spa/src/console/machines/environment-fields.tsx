@@ -20,6 +20,16 @@ function same(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
+function pasteVariable(line: string): [string, Value] | undefined {
+  const cut = line.indexOf("=");
+  if (cut < 0) return undefined;
+  const name = line.slice(0, cut).trim().replace(/^export\s+/, "");
+  if (name === "") return undefined;
+  let value = line.slice(cut + 1).trim();
+  if (value.length >= 2 && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))) value = value.slice(1, -1);
+  return [name, value];
+}
+
 function VariablesField({ holds, set }: { holds: Environment["env"]; set: (env: Environment["env"]) => void }) {
   const [pairs, setPairs] = useState<[string, Value][]>(() => Object.entries(holds ?? {}));
   if (!same(Object.fromEntries(pairs), holds ?? {})) setPairs(Object.entries(holds ?? {}));
@@ -34,6 +44,8 @@ function VariablesField({ holds, set }: { holds: Environment["env"]; set: (env: 
       named="Name"
       blank=""
       add="Add a variable"
+      hint="On top of the image's own. A value can come from a secret."
+      paste={pasteVariable}
       lay="stacked"
       beside={(now, change) => (
         <SelectField<"text" | "secret">
@@ -85,10 +97,8 @@ export function EnvironmentFields({ holds, set }: { holds: Environment; set: (ne
   const file = (at: number, next: File) => set({ ...holds, files: files.map((one, here) => (here === at ? next : one)) });
   return (
     <div className="flex flex-col gap-l">
-      <Section level="part" title="Variables" says="Available to the command and to everything started inside the machine later, on top of the image's own variables. A variable can take its value from a secret; the value is never shown here.">
-        <VariablesField holds={holds.env} set={(env) => set({ ...holds, env })} />
-      </Section>
-      <Section level="part" title="Every secret of a store" says="Every secret in the stores chosen here becomes a variable with the secret's name.">
+      <VariablesField holds={holds.env} set={(env) => set({ ...holds, env })} />
+      <Section level="part" title="Every secret of a store" says="Each secret in a chosen store becomes a variable with the secret's name.">
         <div className="flex flex-col gap-s">
           <SelectField<StoreId>
             label="Add a store"

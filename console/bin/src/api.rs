@@ -42,6 +42,7 @@ pub enum Area {
     Gateway,
     HostService,
     GuestService,
+    RegistryCredential,
 }
 
 impl Area {
@@ -65,6 +66,7 @@ impl Area {
             Self::Gateway => "gateway",
             Self::HostService => "hostService",
             Self::GuestService => "guestService",
+            Self::RegistryCredential => "registryCredential",
         }
     }
 
@@ -96,6 +98,7 @@ impl FromStr for Area {
             "gateway" => Self::Gateway,
             "hostService" => Self::HostService,
             "guestService" => Self::GuestService,
+            "registryCredential" => Self::RegistryCredential,
             _ => {
                 return Err(
                     Failure::new(Class::Invalid, "the control API has no such area")

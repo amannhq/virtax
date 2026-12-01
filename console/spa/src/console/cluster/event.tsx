@@ -50,6 +50,7 @@ const kinds: Record<Changed["of"], string> = {
   zone: "zone",
   certificate: "certificate",
   store: "secret store",
+  credential: "registry credentials",
   node: "node",
 };
 
@@ -60,6 +61,7 @@ const places: Record<Changed["of"], (id: string) => Place> = {
   network: (id) => ({ at: "networks", open: id }),
   port: (id) => ({ at: "ports", open: id }),
   gateway: (id) => ({ at: "gateways", open: id }),
+  credential: (id) => ({ at: "credentials", open: id }),
   host: (id) => ({ at: "hosts", open: id }),
   zone: (id) => ({ at: "zones", open: id }),
   certificate: (id) => ({ at: "certificates", open: id }),

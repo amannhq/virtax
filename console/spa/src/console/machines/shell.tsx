@@ -4,7 +4,7 @@ import type { Placed } from "@/api/types/cluster";
 import type { Typed } from "@/api/types/init";
 import { Button } from "@/ui/button";
 import { Callout } from "@/ui/callout";
-import { ListField } from "@/ui/list-field";
+import { CommandField } from "@/ui/command-field";
 import { TextField } from "@/ui/text-field";
 import { Terminal, type Session, type Size } from "@/ui/terminal";
 import { api } from "../console";
@@ -64,7 +64,7 @@ export function Shell({ machine }: { machine: Placed }) {
     return (
       <div className="flex max-w-form flex-col gap-xl">
         <p className="text-body text-muted">Run a command inside the machine with a terminal, such as a shell. It runs alongside the machine's own command, with the machine's variables.</p>
-        <ListField label="Command" holds={command} set={setCommand} add="Add an argument" mono />
+        <CommandField label="Command" holds={command} set={setCommand} />
         <TextField label="As user" holds={user} set={setUser} example="root" optional mono />
         <div>
           <Button emphasis="primary" does={open} off={command.length === 0 && "Type a command first"}>

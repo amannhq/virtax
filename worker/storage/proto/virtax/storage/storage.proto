@@ -138,6 +138,15 @@ message TellFailed {
   string why = 2;
 }
 
+message PoolSize {
+  string pool = 1;
+  uint64 size = 2;
+}
+
+message TellSizes {
+  repeated PoolSize pools = 1;
+}
+
 message Told {
   oneof told {
     TellPushed pushed = 1;
@@ -151,6 +160,7 @@ message Told {
     TellDropped dropped = 9;
     TellLocal local = 10;
     TellGivenBack given_back = 11;
+    TellSizes sizes = 12;
   }
 }
 

@@ -779,6 +779,18 @@ impl Staged {
             && !agreed.taken.iter().any(|taken| taken.machine == machine)
     }
 
+    /// What the cluster says of the last move or hibernation of `machine`
+    /// that was called off.
+    fn said_called_off(&self, machine: &str) -> Option<cluster::CalledOff> {
+        self.control
+            .repository()
+            .agreed()
+            .1
+            .called_off
+            .get(machine)
+            .cloned()
+    }
+
     async fn disk(&self, id: &str, size: u64) {
         self.propose(cluster::change::Change::CreateDisk(cluster::CreateDisk {
             id: id.into(),
@@ -1013,6 +1025,20 @@ async fn a_hibernation_called_off_leaves_the_machine_running_and_a_later_one_goe
     })
     .await
     .expect("the hibernation is called off: after the restart the state cannot be had again");
+    assert_eq!(
+        staged
+            .said_called_off("mch-off")
+            .map(|off| cluster::CalledOff { at: None, ..off }),
+        Some(cluster::CalledOff {
+            doing: cluster::Doing::Hibernation.into(),
+            why: String::from(
+                "its state could not be saved: its vmm did not give it: the vmm cannot save the machine now"
+            ),
+            times: 1,
+            at: None,
+        }),
+        "the cluster says the hibernation was called off, and why"
+    );
     tokio::time::timeout(PATIENCE, async {
         while staged
             .control
@@ -1103,6 +1129,20 @@ async fn a_hibernation_called_off_after_its_state_was_kept_leaves_no_point_and_a
     })
     .await
     .expect("the hibernation is called off: after the restart the state cannot be had again");
+    assert_eq!(
+        staged
+            .said_called_off("mch-kept-off")
+            .map(|off| cluster::CalledOff { at: None, ..off }),
+        Some(cluster::CalledOff {
+            doing: cluster::Doing::Hibernation.into(),
+            why: String::from(
+                "its state could not be saved: its vmm did not give it: the vmm cannot save the machine now"
+            ),
+            times: 1,
+            at: None,
+        }),
+        "the cluster says the hibernation was called off, and why"
+    );
     tokio::time::timeout(PATIENCE, async {
         while staged
             .control

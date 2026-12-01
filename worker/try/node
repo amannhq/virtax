@@ -79,6 +79,24 @@ remove_keeping_local() {
     fi
 }
 
+node_up_or_down() {
+    local node=$1
+    trap '[ "$BASH_SUBSHELL" -eq 0 ] && failed_up "$node" "$BASH_COMMAND" "${FUNCNAME[*]:-node_up}"' ERR
+    node_up "$@"
+    trap - ERR
+}
+
+failed_up() {
+    local node=$1 command=$2 within=$3
+    trap - ERR
+    set +e
+    echo "virtax-worker: node up failed at: $command (in $within)" >&2
+    say "node up did not finish: taking down what it started on this host; the local layers stay"
+    node_down "$node"
+    say "this host is down again: fix the cause and run 'node up' again"
+    exit 1
+}
+
 node_down() {
     local node=$1 directory pid exe
     directory=$(worker_dir "$node")
@@ -160,8 +178,10 @@ there() {
         echo "over_the_limit= memory_mib=$memory_mib touch_mib=0"
         sed "s|/var/tmp/virtax-stand-in|$remote|g" "$demo/on-host"
         echo "trap - EXIT"
+        echo "set -E"
+        printf '%s\n' "trap '[ \"\$BASH_SUBSHELL\" -eq 0 ] && echo \"virtax-worker: failed: \$BASH_COMMAND (in \${FUNCNAME[*]:-the script})\" >&2' ERR"
         echo "keeps=$keeps place=$place legacy=$legacy"
-        declare -f $joined_helpers remove_keeping_local node_up node_status node_down node_wipe
+        declare -f $joined_helpers remove_keeping_local node_up node_up_or_down failed_up node_status node_down node_wipe
         printf '%q ' "$steps" "$@"
         echo
     } | ssh "$host" "sudo bash -s"
@@ -229,7 +249,7 @@ up)
         esac
     done
     echo "control_at=$control_at library=$library outside=$outside firmware=${firmware_url:+1} overcommit=$overcommit put_away=\"$put_away\" stretches=\"$stretches\"" | ssh "$host" "cat >$remote/bin/node.env"
-    there node_up "$host" "${addresses[$host]}"
+    there node_up_or_down "$host" "${addresses[$host]}"
     ;;
 status)
     there node_status "$host"

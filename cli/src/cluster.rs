@@ -434,7 +434,7 @@ fn told(event: &What) -> String {
                 api::machine_called_off::Doing::Move => "move",
                 api::machine_called_off::Doing::Hibernation => "hibernation",
             };
-            return format!("{} {doing}: {}", off.machine, off.why);
+            return format!("{} {doing} called off: {}", off.machine, off.why);
         }
         What::MachineCreated(event) => &event.machine,
         What::MachineRemoved(event) => &event.machine,

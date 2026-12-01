@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { Described } from "@/api/types/model";
+import type { Described, Network } from "@/api/types/model";
 import { failed, type Failure } from "@/kit/failure";
 import { Form } from "@/ui/form";
 import { tell } from "@/ui/notice";
@@ -9,12 +9,12 @@ import { Describing } from "../describe";
 import { close, go, here } from "../places";
 import { called } from "../words";
 
-export function NewNetwork() {
+export function NewNetwork({ made, close: leave = close }: { made?: (network: Network) => void; close?: () => void } = {}) {
   const [described, setDescribed] = useState<Described>({});
   const [failure, setFailure] = useState<Failure | undefined>(undefined);
   const gives = Boolean(described.name) || Object.keys(described.labels ?? {}).length > 0 || (described.tags ?? []).length > 0;
   return (
-    <Sheet title="New network" breadth="narrow" unsaved={gives} close={close}>
+    <Sheet title="New network" breadth="narrow" unsaved={gives} close={leave}>
       <Form
         submit="Create network"
         does={async () => {
@@ -24,9 +24,10 @@ export function NewNetwork() {
             return;
           }
           tell({ tone: "done", says: `Created the network ${called(answer, answer.id)}` });
-          go({ at: "networks", open: answer.id, narrowed: here().narrowed });
+          if (made) made(answer);
+          else go({ at: "networks", open: answer.id, narrowed: here().narrowed });
         }}
-        cancel={close}
+        cancel={leave}
         failure={failure}
       >
         <p>

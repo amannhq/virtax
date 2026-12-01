@@ -37,7 +37,7 @@ export function secretActions(store: SecretStore, secret: SecretName, open: (for
       does: () => api.secret.remove({ secret: { store: store.id, name: secret } }),
       asks: {
         title: `Remove the secret ${secret}?`,
-        says: "Its value is gone for good. A secret is removed only when nothing refers to it: no machine's variables or files, no certificate and no registry sign-in.",
+        says: "Its value is gone for good. A secret is removed only when nothing refers to it: no machine's variables or files, no certificate and no registry credentials.",
         confirm: "Remove secret",
         typed: secret,
       },
