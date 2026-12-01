@@ -418,6 +418,7 @@ impl nodes_server::Nodes for Nodes {
                         node: request.from.clone(),
                         cpus: usage.cpus,
                         memory_total: usage.memory_total,
+                        memory_in_use: None,
                     },
                 )),
             };

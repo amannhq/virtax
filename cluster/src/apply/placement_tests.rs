@@ -141,6 +141,7 @@ fn worker(state: &mut proto::State, name: &str, cpus: u32, memory_total: u64) {
             node: String::from(name),
             cpus,
             memory_total,
+            ..Default::default()
         })),
     ));
 }
