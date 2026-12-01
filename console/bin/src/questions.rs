@@ -9,11 +9,12 @@ use prost_reflect::{DynamicMessage, Value as Field};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::Console;
+use crate::{Console, Proving};
 use virtax_client::shape;
 
 use crate::api::{Asked, Call, Caller, Own, Token};
 use crate::failure::{Class, Failure};
+use crate::outside::Scheme;
 use crate::sessions::{BrowserId, Session};
 
 #[derive(Deserialize)]
@@ -34,9 +35,10 @@ pub async fn sign_in(State(console): State<Console>, headers: HeaderMap) -> Resp
         (Ok(attempt), Ok(at)) => (attempt, at),
         (Err(failure), _) | (_, Err(failure)) => return failure.into_response(),
     };
-    let cookie = console
-        .sessions
-        .attempting(BrowserId::of(&headers), attempt);
+    let cookie =
+        console
+            .sessions
+            .attempting(BrowserId::of(&headers), attempt, Scheme::of(&headers));
     (cookie.headers(), Json(json!({ "at": at }))).into_response()
 }
 
@@ -79,7 +81,9 @@ pub async fn signed_in(
         }
         _ => return unexpected("finish").into_response(),
     };
-    let cookie = console.sessions.signed_in(&browser, kept);
+    let cookie = console
+        .sessions
+        .signed_in(&browser, kept, Scheme::of(&headers));
     (cookie.headers(), Json(answer)).into_response()
 }
 
@@ -95,7 +99,7 @@ pub async fn sign_out(State(console): State<Console>, headers: HeaderMap) -> Res
         .await
     {
         Ok(answer) => {
-            let cookie = console.sessions.forget(&browser);
+            let cookie = console.sessions.forget(&browser, Scheme::of(&headers));
             (cookie.headers(), Json(answer)).into_response()
         }
         Err(failure) => failure.into_response(),
@@ -157,4 +161,11 @@ fn unexpected(field: &str) -> Failure {
         "the control API answered a sign-in without what the console needs",
     )
     .with("field", field)
+}
+
+pub async fn proving(State(console): State<Console>) -> Json<Value> {
+    Json(json!({ "proving": match console.proving {
+        Proving::Sessions => "sessions",
+        Proving::Tried(_) => "key",
+    } }))
 }

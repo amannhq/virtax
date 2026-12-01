@@ -31,7 +31,13 @@ impl Machine for Fake {
     }
 }
 
+const ASKED: &str = r#"{"area":"machine","operation":"get","request":{"machine":"m-1"}}"#;
+
 async fn ask(at: SocketAddr, body: &str) -> String {
+    send(at, "/console/ask", "", body).await
+}
+
+async fn send(at: SocketAddr, path: &str, headers: &str, body: &str) -> String {
     let started = Instant::now();
     let mut stream = loop {
         match TcpStream::connect(at).await {
@@ -46,7 +52,7 @@ async fn ask(at: SocketAddr, body: &str) -> String {
         }
     };
     let request = format!(
-        "POST /console/ask HTTP/1.1\r\nHost: console\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: console\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream
@@ -59,6 +65,13 @@ async fn ask(at: SocketAddr, body: &str) -> String {
         .await
         .expect("the console answers");
     answer
+}
+
+fn answered(answer: &str) -> Value {
+    let (_, body) = answer
+        .split_once("\r\n\r\n")
+        .expect("the answer has a body");
+    serde_json::from_str(body).expect("the body is JSON")
 }
 
 #[tokio::test]
@@ -81,9 +94,28 @@ async fn with_a_try_key_every_ask_carries_it_and_the_key_is_never_logged() {
         .spawn()
         .expect("the console starts");
 
-    let answer = ask(
+    let answer = ask(at, ASKED).await;
+    let proving = send(at, "/console/proving", "", "").await;
+    let behind = "X-Forwarded-Proto: https\r\nX-Forwarded-Host: app.staging.virtax.dev\r\n";
+    let own = send(
         at,
-        r#"{"area":"machine","operation":"get","request":{"machine":"m-1"}}"#,
+        "/console/ask",
+        &format!("{behind}Origin: https://app.staging.virtax.dev\r\n"),
+        ASKED,
+    )
+    .await;
+    let elsewhere = send(
+        at,
+        "/console/ask",
+        &format!("{behind}Origin: https://web.staging.virtax.dev\r\n"),
+        ASKED,
+    )
+    .await;
+    let plain = send(
+        at,
+        "/console/ask",
+        &format!("{behind}Origin: http://app.staging.virtax.dev\r\n"),
+        ASKED,
     )
     .await;
 
@@ -98,6 +130,13 @@ async fn with_a_try_key_every_ask_carries_it_and_the_key_is_never_logged() {
     assert_eq!(placed["id"], json!("m-1"));
     assert_eq!(placed["name"], json!(KEY));
     assert!(logged.contains("for trying only"), "{logged}");
+    assert_eq!(answered(&proving), json!({ "proving": "key" }));
+    assert!(own.starts_with("HTTP/1.1 200"), "{own}");
+    let refused = json!({ "failure": "forbidden", "reason": "the request comes from a page of another site" });
+    for other in [&elsewhere, &plain] {
+        assert!(other.starts_with("HTTP/1.1 403"), "{other}");
+        assert_eq!(answered(other), refused);
+    }
     assert!(!logged.contains(KEY), "{logged}");
 }
 
@@ -112,21 +151,15 @@ async fn without_the_variable_a_browser_without_a_session_is_unproven() {
         .spawn()
         .expect("the console starts");
 
-    let answer = ask(
-        at,
-        r#"{"area":"machine","operation":"get","request":{"machine":"m-1"}}"#,
-    )
-    .await;
+    let answer = ask(at, ASKED).await;
+    let proving = send(at, "/console/proving", "", "").await;
 
     console.kill().expect("the console stops");
     console.wait().expect("the console ends");
     assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
-    let (_, body) = answer
-        .split_once("\r\n\r\n")
-        .expect("the answer has a body");
-    let failure: Value = serde_json::from_str(body).expect("the body is JSON");
     assert_eq!(
-        failure,
+        answered(&answer),
         json!({ "failure": "forbidden", "reason": "the call does not prove who is calling" })
     );
+    assert_eq!(answered(&proving), json!({ "proving": "sessions" }));
 }

@@ -112,6 +112,10 @@ export const asked = {
     }
     return post("signOut", {});
   },
+  proving: async (): Promise<{ proving: "sessions" | "key" } | Failure> => {
+    if (faked) return { proving: localStorage.getItem("virtax.proving") === "key" ? "key" : "sessions" };
+    return post("proving", {});
+  },
   ask: async (request: { area: string; operation: string; request: unknown }): Promise<unknown> => unwired(request.area, await post("ask", { ...request, request: await drained(request.request) })),
 };
 

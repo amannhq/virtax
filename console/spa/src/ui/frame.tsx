@@ -182,6 +182,7 @@ export function Frame({
   title,
   groups,
   top,
+  warning,
   person,
   look,
   setLook,
@@ -191,6 +192,7 @@ export function Frame({
   title: string;
   groups: Group[];
   top?: ReactNode;
+  warning?: { title: string; says: string };
   person: { name?: string; email: string };
   look: Choosing;
   setLook: (look: Choosing) => void;
@@ -244,6 +246,12 @@ export function Frame({
           )}
           <div className="ml-auto flex min-w-0 items-center gap-m">{top}</div>
         </div>
+        {warning && (
+          <div role="alert" className="flex shrink-0 flex-wrap items-baseline gap-x-s gap-y-xs border-b border-line bg-warning-soft px-page py-s text-text">
+            <span className="font-medium text-warning">{warning.title}</span>
+            <span>{warning.says}</span>
+          </div>
+        )}
         <main className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto w-full max-w-[1440px] px-page pt-xl pb-page">{children}</div>
         </main>
