@@ -1,9 +1,22 @@
-use tonic::transport::Channel;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
+use prost::Message;
+use tonic::service::interceptor::InterceptedService;
+use tonic::transport::Channel;
+use tonic::{Request, Response, Status};
+
+use crate::apply::Outcome;
 use crate::configuration::Common;
 use crate::node::NodeName;
-use crate::proto::{nodes_client::NodesClient, nodes_server};
-use crate::{Change, Position, ports};
+use crate::proof::{Carry, NodeProof};
+use crate::proto::nodes_client::NodesClient;
+use crate::proto::{
+    Change, HereAnswer, HereRequest, ProposeAnswer, ProposeRequest, UsageAnswer, UsageRequest,
+    nodes_server,
+};
+use crate::raft::{Proposal, Raft, id};
+use crate::{Position, ports};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("no control node is leading right now")]
@@ -16,40 +29,157 @@ pub struct Usage {
     pub memory: f64,
 }
 
+type Up = NodesClient<InterceptedService<Channel, Carry>>;
+
 pub struct Proposer {
     from: NodeName,
-    up: Vec<NodesClient<Channel>>,
+    raft: Option<Raft>,
+    up: Vec<(u64, Up)>,
 }
 
 impl Proposer {
-    pub(crate) fn new(from: NodeName, common: &Common) -> Result<Self, virtax_program::Error> {
+    pub(crate) fn new(
+        from: NodeName,
+        common: &Common,
+        proof: &NodeProof,
+        raft: Option<Raft>,
+    ) -> Result<Self, virtax_program::Error> {
         let up = common
             .controls
             .iter()
             .map(|control| {
-                virtax_program::tcp_channel(control.at.as_str(), ports::NODES).map(NodesClient::new)
+                virtax_program::tcp_channel(control.at.as_str(), ports::NODES).map(|channel| {
+                    (
+                        id(&control.name),
+                        NodesClient::with_interceptor(channel, proof.carry()),
+                    )
+                })
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self { from, up })
+        Ok(Self { from, raft, up })
     }
 
     pub fn from(&self) -> &NodeName {
         &self.from
     }
 
-    pub fn controls(&self) -> &[NodesClient<Channel>] {
-        &self.up
+    pub async fn propose(&self, change: Change) -> Result<(Position, Option<Outcome>), NoLeader> {
+        self.propose_from(self.from.as_str(), change).await
     }
 
-    pub async fn propose(&self, change: Change) -> Result<Position, NoLeader> {
-        match change {}
+    pub(crate) async fn propose_from(
+        &self,
+        from: &str,
+        change: Change,
+    ) -> Result<(Position, Option<Outcome>), NoLeader> {
+        let proposal = Proposal {
+            from: from.to_owned(),
+            change: change.encode_to_vec(),
+        };
+        if let Some(raft) = &self.raft
+            && raft.is_leader()
+        {
+            return raft
+                .client_write(proposal)
+                .await
+                .map(|written| (Position(written.data.at), written.data.outcome))
+                .map_err(|error| {
+                    tracing::warn!(%error, "a change was not agreed");
+                    NoLeader
+                });
+        }
+        let leader = match &self.raft {
+            Some(raft) => raft.current_leader().await,
+            None => None,
+        };
+        let ordered = self
+            .up
+            .iter()
+            .filter(|(node, _)| leader.is_none_or(|leader| leader == *node))
+            .chain(
+                self.up
+                    .iter()
+                    .filter(|(node, _)| leader.is_some_and(|leader| leader != *node)),
+            );
+        for (_, up) in ordered {
+            let request = ProposeRequest {
+                from: from.to_owned(),
+                change: Some(change.clone()),
+            };
+            match up.clone().propose(request).await {
+                Ok(answer) => {
+                    let answer = answer.into_inner();
+                    let outcome = (!answer.outcome.is_empty())
+                        .then(|| serde_json::from_slice(&answer.outcome).ok())
+                        .flatten();
+                    return Ok((Position(answer.at), outcome));
+                }
+                Err(status) => tracing::debug!(%status, "a control node did not take a change"),
+            }
+        }
+        Err(NoLeader)
     }
 }
 
-pub struct Nodes;
+pub type Usages = Arc<Mutex<BTreeMap<String, Usage>>>;
 
-impl nodes_server::Nodes for Nodes {}
+pub struct Nodes {
+    proposer: Arc<Proposer>,
+    usage: Usages,
+}
 
-pub fn nodes() -> nodes_server::NodesServer<Nodes> {
-    nodes_server::NodesServer::new(Nodes)
+#[tonic::async_trait]
+impl nodes_server::Nodes for Nodes {
+    async fn propose(
+        &self,
+        request: Request<ProposeRequest>,
+    ) -> Result<Response<ProposeAnswer>, Status> {
+        let request = request.into_inner();
+        let change = request
+            .change
+            .ok_or_else(|| Status::invalid_argument("a proposal carries a change"))?;
+        let raft = self
+            .proposer
+            .raft
+            .as_ref()
+            .ok_or_else(|| Status::unavailable(NoLeader.to_string()))?;
+        if !raft.is_leader() {
+            return Err(Status::unavailable(NoLeader.to_string()));
+        }
+        let (at, outcome) = self
+            .proposer
+            .propose_from(&request.from, change)
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let outcome = outcome
+            .map(|outcome| serde_json::to_vec(&outcome))
+            .transpose()
+            .map_err(|error| Status::internal(error.to_string()))?
+            .unwrap_or_default();
+        Ok(Response::new(ProposeAnswer { at: at.0, outcome }))
+    }
+
+    async fn usage(&self, request: Request<UsageRequest>) -> Result<Response<UsageAnswer>, Status> {
+        let request = request.into_inner();
+        let usage = request.usage.unwrap_or_default();
+        if let Ok(mut known) = self.usage.lock() {
+            known.insert(
+                request.from,
+                Usage {
+                    load: usage.load,
+                    cpu: usage.cpu,
+                    memory: usage.memory,
+                },
+            );
+        }
+        Ok(Response::new(UsageAnswer {}))
+    }
+
+    async fn here(&self, _request: Request<HereRequest>) -> Result<Response<HereAnswer>, Status> {
+        Ok(Response::new(HereAnswer {}))
+    }
+}
+
+pub(crate) fn nodes(proposer: Arc<Proposer>, usage: Usages) -> Nodes {
+    Nodes { proposer, usage }
 }

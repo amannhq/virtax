@@ -1,15 +1,7 @@
 use std::net::SocketAddr;
 
-use virtax_cluster::ports;
-use virtax_cluster::proto::nodes_client::NodesClient;
-use virtax_cluster::proto::replica_client::ReplicaClient;
-use virtax_cluster::proto::{
-    LearnRequest, ProposeRequest, RestoreRequest, UsageRequest, VoteRequest,
-};
 use virtax_control_api::access::access_client::AccessClient;
 use virtax_control_api::certificate::certificate_client::CertificateClient;
-use virtax_control_api::cluster::cluster_client::ClusterClient;
-use virtax_control_api::disk::disk_client::DiskClient;
 use virtax_control_api::fs::fs_client::FsClient;
 use virtax_control_api::gateway::gateway_client::GatewayClient;
 use virtax_control_api::guest_service::guest_service_client::GuestServiceClient;
@@ -18,20 +10,18 @@ use virtax_control_api::host_service::host_service_client::HostServiceClient;
 use virtax_control_api::inside::inside_client::InsideClient;
 use virtax_control_api::issuer::issuer_client::IssuerClient;
 use virtax_control_api::machine::machine_client::MachineClient;
-use virtax_control_api::network::network_client::NetworkClient;
-use virtax_control_api::point::point_client::PointClient;
 use virtax_control_api::port::port_client::PortClient;
 use virtax_control_api::range::range_client::RangeClient;
 use virtax_control_api::secret::secret_client::SecretClient;
 use virtax_control_api::zone::zone_client::ZoneClient;
 use virtax_control_api::{
-    PORT, access, certificate, cluster, disk, fs, gateway, guest_service, host, host_service,
-    inside, issuer, machine, network, point, port, range, secret, zone,
+    PORT, access, certificate, fs, gateway, guest_service, host, host_service, inside, issuer,
+    machine, port, range, secret, zone,
 };
 use virtax_program::testing::{Running, loopback, tcp, unimplemented};
 
 #[tokio::test]
-async fn starts_answers_every_operation_unimplemented_and_stops() {
+async fn answers_what_is_not_built_yet_unimplemented_and_stops() {
     let directory = tempfile::tempdir().unwrap();
     let address = loopback();
     let config = directory.path().join("control.toml");
@@ -41,7 +31,6 @@ async fn starts_answers_every_operation_unimplemented_and_stops() {
             r#"
             [common]
             controls = [{{ name = "ctl-0", at = "{address}" }}]
-            ranges = []
             kek = "kek"
             node_key = "node-key"
 
@@ -49,7 +38,9 @@ async fn starts_answers_every_operation_unimplemented_and_stops() {
             name = "ctl-0"
             at = "{address}"
             listen = "{address}"
-            "#
+            keep = "{keep}"
+            "#,
+            keep = directory.path().join("keep").display()
         ),
     )
     .unwrap();
@@ -59,93 +50,6 @@ async fn starts_answers_every_operation_unimplemented_and_stops() {
     );
 
     let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
-
-    let mut cluster_api = ClusterClient::new(api.clone());
-    unimplemented(cluster_api.join(cluster::JoinRequest::default()).await);
-    unimplemented(cluster_api.drain(cluster::DrainRequest::default()).await);
-    unimplemented(
-        cluster_api
-            .exclude(cluster::ExcludeRequest::default())
-            .await,
-    );
-    unimplemented(
-        cluster_api
-            .include(cluster::IncludeRequest::default())
-            .await,
-    );
-    unimplemented(cluster_api.leave(cluster::LeaveRequest::default()).await);
-    unimplemented(cluster_api.nodes(cluster::NodesRequest::default()).await);
-    unimplemented(cluster_api.node(cluster::NodeRequest::default()).await);
-    unimplemented(
-        cluster_api
-            .undrain(cluster::UndrainRequest::default())
-            .await,
-    );
-    unimplemented(
-        cluster_api
-            .leadership(cluster::LeadershipRequest::default())
-            .await,
-    );
-    unimplemented(cluster_api.events(cluster::EventsRequest::default()).await);
-
-    let mut network_api = NetworkClient::new(api.clone());
-    unimplemented(network_api.create(network::CreateRequest::default()).await);
-    unimplemented(network_api.get(network::GetRequest::default()).await);
-    unimplemented(network_api.list(network::ListRequest::default()).await);
-    unimplemented(network_api.update(network::UpdateRequest::default()).await);
-    unimplemented(network_api.remove(network::RemoveRequest::default()).await);
-
-    let mut disk_api = DiskClient::new(api.clone());
-    unimplemented(disk_api.create(disk::CreateRequest::default()).await);
-    unimplemented(disk_api.from_image(disk::FromImageRequest::default()).await);
-    unimplemented(disk_api.from_url(disk::FromUrlRequest::default()).await);
-    unimplemented(disk_api.copy(disk::CopyRequest::default()).await);
-    unimplemented(disk_api.grow(disk::GrowRequest::default()).await);
-    unimplemented(disk_api.get(disk::GetRequest::default()).await);
-    unimplemented(disk_api.list(disk::ListRequest::default()).await);
-    unimplemented(disk_api.update(disk::UpdateRequest::default()).await);
-    unimplemented(disk_api.ready(disk::ReadyRequest::default()).await);
-    unimplemented(disk_api.remove(disk::RemoveRequest::default()).await);
-
-    let mut machine_api = MachineClient::new(api.clone());
-    unimplemented(machine_api.create(machine::CreateRequest::default()).await);
-    unimplemented(machine_api.get(machine::GetRequest::default()).await);
-    unimplemented(machine_api.list(machine::ListRequest::default()).await);
-    unimplemented(machine_api.update(machine::UpdateRequest::default()).await);
-    unimplemented(machine_api.remove(machine::RemoveRequest::default()).await);
-    unimplemented(machine_api.start(machine::StartRequest::default()).await);
-    unimplemented(machine_api.stop(machine::StopRequest::default()).await);
-    unimplemented(machine_api.pause(machine::PauseRequest::default()).await);
-    unimplemented(machine_api.resume(machine::ResumeRequest::default()).await);
-    unimplemented(
-        machine_api
-            .hibernate(machine::HibernateRequest::default())
-            .await,
-    );
-    unimplemented(machine_api.wake(machine::WakeRequest::default()).await);
-    unimplemented(machine_api.idle(machine::IdleRequest::default()).await);
-    unimplemented(
-        machine_api
-            .capture(machine::CaptureRequest::default())
-            .await,
-    );
-    unimplemented(machine_api.r#move(machine::MoveRequest::default()).await);
-    unimplemented(machine_api.resize(machine::ResizeRequest::default()).await);
-    unimplemented(machine_api.plug(machine::PlugRequest::default()).await);
-    unimplemented(machine_api.unplug(machine::UnplugRequest::default()).await);
-    unimplemented(machine_api.egress(machine::EgressRequest::default()).await);
-    unimplemented(
-        machine_api
-            .console(tokio_stream::iter(Vec::<machine::ConsoleRequest>::new()))
-            .await,
-    );
-
-    let mut point_api = PointClient::new(api.clone());
-    unimplemented(point_api.get(point::GetRequest::default()).await);
-    unimplemented(point_api.list(point::ListRequest::default()).await);
-    unimplemented(point_api.update(point::UpdateRequest::default()).await);
-    unimplemented(point_api.ready(point::ReadyRequest::default()).await);
-    unimplemented(point_api.remove(point::RemoveRequest::default()).await);
 
     let mut range_api = RangeClient::new(api.clone());
     unimplemented(range_api.get(range::GetRequest::default()).await);
@@ -378,28 +282,14 @@ async fn starts_answers_every_operation_unimplemented_and_stops() {
     unimplemented(fs_api.rename(fs::RenameRequest::default()).await);
     unimplemented(fs_api.realpath(fs::RealpathRequest::default()).await);
 
-    let mut nodes =
-        NodesClient::new(tcp(&mut running, SocketAddr::new(address.into(), ports::NODES)).await);
-    unimplemented(nodes.propose(ProposeRequest::default()).await);
-    unimplemented(nodes.usage(UsageRequest::default()).await);
-
-    let mut replica = ReplicaClient::new(
-        tcp(
-            &mut running,
-            SocketAddr::new(address.into(), ports::REPLICA),
-        )
-        .await,
+    let mut machines = MachineClient::new(api.clone());
+    unimplemented(
+        machines
+            .console(tokio_stream::iter(Vec::<machine::ConsoleRequest>::new()))
+            .await,
     );
-    unimplemented(replica.learn(LearnRequest::default()).await);
-    unimplemented(replica.restore(RestoreRequest::default()).await);
-    unimplemented(replica.vote(VoteRequest::default()).await);
 
     drop((
-        cluster_api,
-        network_api,
-        disk_api,
-        machine_api,
-        point_api,
         range_api,
         port_api,
         gateway_api,
@@ -413,8 +303,7 @@ async fn starts_answers_every_operation_unimplemented_and_stops() {
         guest_service_api,
         inside_api,
         fs_api,
-        nodes,
-        replica,
+        machines,
     ));
     assert!(running.stop().await.success());
 }

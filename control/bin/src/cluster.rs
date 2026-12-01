@@ -1,0 +1,480 @@
+use std::collections::BTreeMap;
+use std::pin::Pin;
+
+use tokio::sync::mpsc;
+use tokio_stream::Stream;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Code, Request, Response, Status};
+use virtax_cluster::proto::{
+    Control, DrainNode, ExcludeNode, IncludeNode, JoinNode, LeaveNode, Left, Member, NodeKind,
+    State, UndrainNode, change::Change, learner,
+};
+use virtax_cluster::{Ingress, NodeAddress, NodeName, Worker};
+use virtax_control_api::cluster::cluster_server::Cluster as Service;
+use virtax_control_api::cluster::{
+    DrainRequest, Event, EventsRequest, ExcludeRequest, IncludeRequest, JoinRequest,
+    LeadershipAnswer, LeadershipRequest, LeaveAnswer, LeaveRequest, NoSuchNode, NodeAnswer,
+    NodeRequest, NodesAnswer, NodesRequest, UndrainRequest, event, node_answer,
+};
+
+use crate::api::{Api, now};
+use crate::failure;
+
+fn no_such_node(node: &str) -> Status {
+    failure::failure(
+        Code::NotFound,
+        "no such node",
+        "virtax.control.cluster.NoSuchNode",
+        &NoSuchNode {
+            node: node.to_owned(),
+        },
+    )
+}
+
+fn member_name(member: &Member) -> &str {
+    match member.node.as_ref().and_then(|node| node.kind.as_ref()) {
+        Some(learner::Kind::Ingress(ingress)) => &ingress.name,
+        Some(learner::Kind::Worker(worker)) => &worker.name,
+        None => "",
+    }
+}
+
+fn controls(api: &Api) -> Vec<Control> {
+    api.cluster
+        .controls()
+        .iter()
+        .map(|control| Control {
+            name: control.name.to_string(),
+            at: control.at.to_string(),
+        })
+        .collect()
+}
+
+type Stream_<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+#[tonic::async_trait]
+impl Service for Api {
+    async fn join(&self, request: Request<JoinRequest>) -> Result<Response<Member>, Status> {
+        let node = request
+            .into_inner()
+            .node
+            .and_then(|node| node.kind)
+            .ok_or_else(|| {
+                Status::invalid_argument("a node that joins is an ingress node or a worker")
+            })?;
+        let (kind, name, at) = match &node {
+            learner::Kind::Ingress(ingress) => (NodeKind::Ingress, &ingress.name, &ingress.at),
+            learner::Kind::Worker(worker) => (NodeKind::Worker, &worker.name, &worker.at),
+        };
+        let member: Member = self
+            .propose(Change::Join(JoinNode {
+                name: name.clone(),
+                at: at.clone(),
+                kind: kind as i32,
+            }))
+            .await?;
+        let learner = match node {
+            learner::Kind::Ingress(ingress) => virtax_cluster::Learner::Ingress(Ingress {
+                name: NodeName::from(ingress.name),
+                at: NodeAddress::from(ingress.at),
+            }),
+            learner::Kind::Worker(worker) => virtax_cluster::Learner::Worker(Worker {
+                name: NodeName::from(worker.name),
+                at: NodeAddress::from(worker.at),
+            }),
+        };
+        if let Err(error) = self.cluster.learns(&learner).await {
+            tracing::warn!(%error, "the leader does not send changes to the new member yet");
+        }
+        Ok(Response::new(member))
+    }
+
+    async fn drain(&self, request: Request<DrainRequest>) -> Result<Response<Member>, Status> {
+        let node = request.into_inner().node;
+        self.propose(Change::Drain(DrainNode { node }))
+            .await
+            .map(Response::new)
+    }
+
+    async fn exclude(&self, request: Request<ExcludeRequest>) -> Result<Response<Member>, Status> {
+        let node = request.into_inner().node;
+        self.propose(Change::Exclude(ExcludeNode { node }))
+            .await
+            .map(Response::new)
+    }
+
+    async fn include(&self, request: Request<IncludeRequest>) -> Result<Response<Member>, Status> {
+        let node = request.into_inner().node;
+        self.propose(Change::Include(IncludeNode { node }))
+            .await
+            .map(Response::new)
+    }
+
+    async fn leave(&self, request: Request<LeaveRequest>) -> Result<Response<LeaveAnswer>, Status> {
+        let node = request.into_inner().node;
+        let left: Left = self
+            .propose(Change::Leave(LeaveNode { node: node.clone() }))
+            .await?;
+        if let Err(error) = self.cluster.forgets(&NodeName::from(node)).await {
+            tracing::warn!(%error, "the leader still sends changes to the node that left");
+        }
+        Ok(Response::new(LeaveAnswer { left: left.left }))
+    }
+
+    async fn nodes(
+        &self,
+        _request: Request<NodesRequest>,
+    ) -> Result<Response<NodesAnswer>, Status> {
+        Ok(Response::new(NodesAnswer {
+            controls: controls(self),
+            members: self.state().members,
+            leader: self.cluster.leader().map(|leader| leader.name.to_string()),
+        }))
+    }
+
+    async fn node(&self, request: Request<NodeRequest>) -> Result<Response<NodeAnswer>, Status> {
+        let name = request.into_inner().node;
+        if let Some(control) = controls(self)
+            .into_iter()
+            .find(|control| control.name == name)
+        {
+            return Ok(Response::new(NodeAnswer {
+                node: Some(node_answer::Node::Control(control)),
+            }));
+        }
+        self.state()
+            .members
+            .into_iter()
+            .find(|member| member_name(member) == name)
+            .map(|member| {
+                Response::new(NodeAnswer {
+                    node: Some(node_answer::Node::Member(member)),
+                })
+            })
+            .ok_or_else(|| no_such_node(&name))
+    }
+
+    async fn undrain(&self, request: Request<UndrainRequest>) -> Result<Response<Member>, Status> {
+        let node = request.into_inner().node;
+        self.propose(Change::Undrain(UndrainNode { node }))
+            .await
+            .map(Response::new)
+    }
+
+    async fn leadership(
+        &self,
+        _request: Request<LeadershipRequest>,
+    ) -> Result<Response<Stream_<LeadershipAnswer>>, Status> {
+        let mut leading = self.cluster.leading();
+        let cluster = std::sync::Arc::clone(&self.cluster);
+        let (send, receive) = mpsc::channel(8);
+        tokio::spawn(async move {
+            loop {
+                let leader = *leading.borrow_and_update();
+                if let Some(control) = leader.and_then(|id| cluster.control_of(id)) {
+                    let answer = LeadershipAnswer {
+                        leader: Some(Control {
+                            name: control.name.to_string(),
+                            at: control.at.to_string(),
+                        }),
+                    };
+                    if send.send(Ok(answer)).await.is_err() {
+                        break;
+                    }
+                }
+                if leading.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(receive))))
+    }
+
+    async fn events(
+        &self,
+        request: Request<EventsRequest>,
+    ) -> Result<Response<Stream_<Event>>, Status> {
+        let request = request.into_inner();
+        let follow = request.follow.unwrap_or(true);
+        let repository = std::sync::Arc::clone(self.cluster.repository());
+        let (send, receive) = mpsc::channel(64);
+        tokio::spawn(async move {
+            let (_, mut before) = repository.agreed();
+            if !follow {
+                return;
+            }
+            let mut position = virtax_cluster::Position::default();
+            loop {
+                let Some((at, after)) = repository
+                    .until(|_| {
+                        let (at, state) = repository.agreed();
+                        (at > position).then_some((at, state))
+                    })
+                    .await
+                else {
+                    break;
+                };
+                position = at;
+                for what in differences(&before, &after) {
+                    let event = Event {
+                        at: at.0,
+                        time: Some(now()),
+                        what: Some(what),
+                    };
+                    if !about(&event, request.machine.as_deref(), request.node.as_deref()) {
+                        continue;
+                    }
+                    if send.send(Ok(event)).await.is_err() {
+                        return;
+                    }
+                }
+                before = after;
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(receive))))
+    }
+}
+
+fn about(event: &Event, machine: Option<&str>, node: Option<&str>) -> bool {
+    use event::What;
+    let (of_machine, of_node): (Option<&str>, Vec<&str>) = match &event.what {
+        Some(What::MachineCreated(e)) => (Some(&e.machine), vec![]),
+        Some(What::MachineRemoved(e)) => (Some(&e.machine), vec![]),
+        Some(What::MachinePhase(e)) => (Some(&e.machine), vec![]),
+        Some(What::MachineMoved(e)) => (Some(&e.machine), vec![&e.from, &e.to]),
+        Some(What::PointCaptured(e)) => (Some(&e.of), vec![]),
+        Some(What::PointReady(e)) => (Some(&e.of), vec![]),
+        Some(What::PointRemoved(e)) => (Some(&e.of), vec![]),
+        Some(What::NodeJoined(e)) => (None, vec![&e.node]),
+        Some(What::NodeLeft(e)) => (None, vec![&e.node]),
+        Some(What::NodeMembership(e)) => (None, vec![&e.node]),
+        Some(What::NodeHealth(e)) => (None, vec![&e.node]),
+        Some(What::NodePlacement(e)) => (None, vec![&e.node]),
+        Some(What::LeaderElected(e)) => (None, vec![&e.node]),
+        _ => (None, vec![]),
+    };
+    machine.is_none_or(|machine| of_machine == Some(machine))
+        && node.is_none_or(|node| of_node.contains(&node))
+}
+
+fn by_id<T>(things: &[T], id: impl Fn(&T) -> &str) -> BTreeMap<&str, &T> {
+    things.iter().map(|thing| (id(thing), thing)).collect()
+}
+
+fn differences(before: &State, after: &State) -> Vec<event::What> {
+    use event::What;
+    use virtax_control_api::cluster::{
+        Changed, DiskCreated, DiskReady, DiskRemoved, MachineCreated, MachineMoved, MachinePhase,
+        MachineRemoved, NetworkCreated, NetworkRemoved, NodeHealth, NodeJoined, NodeLeft,
+        NodeMembership, NodePlacement, PointCaptured, PointReady, PointRemoved, changed,
+        node_health, node_membership, node_placement,
+    };
+    let mut events = Vec::new();
+
+    let (old, new) = (
+        by_id(&before.machines, |m| &m.id),
+        by_id(&after.machines, |m| &m.id),
+    );
+    for (id, machine) in &new {
+        match old.get(id) {
+            None => events.push(What::MachineCreated(MachineCreated {
+                machine: id.to_string(),
+            })),
+            Some(was) => {
+                if was.phase != machine.phase {
+                    events.push(What::MachinePhase(MachinePhase {
+                        machine: id.to_string(),
+                        from: was.phase,
+                        to: machine.phase,
+                    }));
+                }
+                if let (Some(from), Some(to)) = (&was.on, &machine.on)
+                    && from != to
+                {
+                    events.push(What::MachineMoved(MachineMoved {
+                        machine: id.to_string(),
+                        from: from.clone(),
+                        to: to.clone(),
+                    }));
+                }
+                if was.phase == machine.phase && was != machine {
+                    events.push(What::Changed(Changed {
+                        of: changed::Of::Machine as i32,
+                        id: id.to_string(),
+                        gone: false,
+                    }));
+                }
+            }
+        }
+    }
+    for id in old.keys().filter(|id| !new.contains_key(*id)) {
+        events.push(What::MachineRemoved(MachineRemoved {
+            machine: id.to_string(),
+        }));
+    }
+
+    let (old, new) = (
+        by_id(&before.disks, |d| &d.id),
+        by_id(&after.disks, |d| &d.id),
+    );
+    for (id, disk) in &new {
+        match old.get(id) {
+            None => events.push(What::DiskCreated(DiskCreated {
+                disk: id.to_string(),
+            })),
+            Some(was) if !was.ready && disk.ready => events.push(What::DiskReady(DiskReady {
+                disk: id.to_string(),
+            })),
+            Some(was) if was != disk => events.push(What::Changed(Changed {
+                of: changed::Of::Disk as i32,
+                id: id.to_string(),
+                gone: false,
+            })),
+            Some(_) => {}
+        }
+    }
+    for id in old.keys().filter(|id| !new.contains_key(*id)) {
+        events.push(What::DiskRemoved(DiskRemoved {
+            disk: id.to_string(),
+        }));
+    }
+
+    let (old, new) = (
+        by_id(&before.points, |p| &p.id),
+        by_id(&after.points, |p| &p.id),
+    );
+    for (id, point) in &new {
+        match old.get(id) {
+            None => events.push(What::PointCaptured(PointCaptured {
+                point: id.to_string(),
+                of: point.of.clone(),
+            })),
+            Some(was) if !was.ready && point.ready => events.push(What::PointReady(PointReady {
+                point: id.to_string(),
+                of: point.of.clone(),
+            })),
+            Some(was) if was != point => events.push(What::Changed(Changed {
+                of: changed::Of::Point as i32,
+                id: id.to_string(),
+                gone: false,
+            })),
+            Some(_) => {}
+        }
+    }
+    for (id, point) in old.iter().filter(|(id, _)| !new.contains_key(*id)) {
+        events.push(What::PointRemoved(PointRemoved {
+            point: id.to_string(),
+            of: point.of.clone(),
+        }));
+    }
+
+    let (old, new) = (
+        by_id(&before.networks, |n| &n.id),
+        by_id(&after.networks, |n| &n.id),
+    );
+    for (id, network) in &new {
+        match old.get(id) {
+            None => events.push(What::NetworkCreated(NetworkCreated {
+                network: id.to_string(),
+            })),
+            Some(was) if was != network => events.push(What::Changed(Changed {
+                of: changed::Of::Network as i32,
+                id: id.to_string(),
+                gone: false,
+            })),
+            Some(_) => {}
+        }
+    }
+    for id in old.keys().filter(|id| !new.contains_key(*id)) {
+        events.push(What::NetworkRemoved(NetworkRemoved {
+            network: id.to_string(),
+        }));
+    }
+
+    let (old, new) = (
+        by_id(&before.members, member_name),
+        by_id(&after.members, member_name),
+    );
+    for (name, member) in &new {
+        match old.get(name) {
+            None => events.push(What::NodeJoined(NodeJoined {
+                node: name.to_string(),
+            })),
+            Some(was) => {
+                if was.membership != member.membership {
+                    events.push(What::NodeMembership(NodeMembership {
+                        node: name.to_string(),
+                        to: match member.membership() {
+                            virtax_cluster::proto::Membership::Serving => {
+                                node_membership::To::Serving
+                            }
+                            virtax_cluster::proto::Membership::Draining => {
+                                node_membership::To::Draining
+                            }
+                            virtax_cluster::proto::Membership::Drained => {
+                                node_membership::To::Drained
+                            }
+                        } as i32,
+                    }));
+                }
+                if was.health != member.health {
+                    events.push(What::NodeHealth(NodeHealth {
+                        node: name.to_string(),
+                        to: match member.health() {
+                            virtax_cluster::proto::Health::Alive => node_health::To::Alive,
+                            virtax_cluster::proto::Health::Dead => node_health::To::Dead,
+                        } as i32,
+                    }));
+                }
+                if was.placement != member.placement {
+                    events.push(What::NodePlacement(NodePlacement {
+                        node: name.to_string(),
+                        to: match member.placement() {
+                            virtax_cluster::proto::Placement::Included => {
+                                node_placement::To::Included
+                            }
+                            virtax_cluster::proto::Placement::Excluded => {
+                                node_placement::To::Excluded
+                            }
+                        } as i32,
+                    }));
+                }
+            }
+        }
+    }
+    for name in old.keys().filter(|name| !new.contains_key(*name)) {
+        events.push(What::NodeLeft(NodeLeft {
+            node: name.to_string(),
+        }));
+    }
+
+    let stores = |state: &State| {
+        state
+            .stores
+            .iter()
+            .filter_map(|kept| kept.store.clone())
+            .collect::<Vec<_>>()
+    };
+    let (before_stores, after_stores) = (stores(before), stores(after));
+    let (old, new) = (
+        by_id(&before_stores, |s| &s.id),
+        by_id(&after_stores, |s| &s.id),
+    );
+    for (id, store) in &new {
+        if old.get(id).is_none_or(|was| was != store) {
+            events.push(What::Changed(Changed {
+                of: changed::Of::Store as i32,
+                id: id.to_string(),
+                gone: false,
+            }));
+        }
+    }
+    for id in old.keys().filter(|id| !new.contains_key(*id)) {
+        events.push(What::Changed(Changed {
+            of: changed::Of::Store as i32,
+            id: id.to_string(),
+            gone: true,
+        }));
+    }
+    events
+}

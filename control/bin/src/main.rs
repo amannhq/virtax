@@ -4,13 +4,23 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
-use tonic::transport::{Channel, Server};
-use virtax_cluster::proto::replica_client::ReplicaClient;
+use tonic::transport::Server;
 use virtax_cluster::{Cluster, Configuration, Control, Node, ports};
+
+use crate::api::Api;
+
+mod api;
+mod cluster;
+mod disk;
+mod failure;
+mod machine;
+mod network;
+mod point;
+mod things;
 use virtax_control_api::access::access_server::{self, AccessServer};
 use virtax_control_api::certificate::certificate_server::{self, CertificateServer};
-use virtax_control_api::cluster::cluster_server::{self, ClusterServer};
-use virtax_control_api::disk::disk_server::{self, DiskServer};
+use virtax_control_api::cluster::cluster_server::ClusterServer;
+use virtax_control_api::disk::disk_server::DiskServer;
 use virtax_control_api::fs::fs_server::{self, FsServer};
 use virtax_control_api::gateway::gateway_server::{self, GatewayServer};
 use virtax_control_api::guest_service::guest_service_server::{self, GuestServiceServer};
@@ -18,9 +28,9 @@ use virtax_control_api::host::host_server::{self, HostServer};
 use virtax_control_api::host_service::host_service_server::{self, HostServiceServer};
 use virtax_control_api::inside::inside_server::{self, InsideServer};
 use virtax_control_api::issuer::issuer_server::{self, IssuerServer};
-use virtax_control_api::machine::machine_server::{self, MachineServer};
-use virtax_control_api::network::network_server::{self, NetworkServer};
-use virtax_control_api::point::point_server::{self, PointServer};
+use virtax_control_api::machine::machine_server::MachineServer;
+use virtax_control_api::network::network_server::NetworkServer;
+use virtax_control_api::point::point_server::PointServer;
 use virtax_control_api::port::port_server::{self, PortServer};
 use virtax_control_api::range::range_server::{self, RangeServer};
 use virtax_control_api::secret::secret_server::{self, SecretServer};
@@ -32,18 +42,6 @@ struct Flags {
     config: PathBuf,
 }
 
-#[derive(Clone)]
-#[expect(dead_code, reason = "no operation of the control API is built yet")]
-struct Api {
-    cluster: Arc<Cluster>,
-    replicas: Vec<ReplicaClient<Channel>>,
-}
-
-impl cluster_server::Cluster for Api {}
-impl network_server::Network for Api {}
-impl disk_server::Disk for Api {}
-impl machine_server::Machine for Api {}
-impl point_server::Point for Api {}
 impl range_server::Range for Api {}
 impl port_server::Port for Api {}
 impl gateway_server::Gateway for Api {}
@@ -51,12 +49,12 @@ impl host_server::Host for Api {}
 impl zone_server::Zone for Api {}
 impl issuer_server::Issuer for Api {}
 impl certificate_server::Certificate for Api {}
-impl secret_server::Secret for Api {}
-impl access_server::Access for Api {}
 impl host_service_server::HostService for Api {}
 impl guest_service_server::GuestService for Api {}
 impl inside_server::Inside for Api {}
 impl fs_server::Fs for Api {}
+impl secret_server::Secret for Api {}
+impl access_server::Access for Api {}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -76,20 +74,10 @@ async fn run(flags: Flags) -> anyhow::Result<()> {
         name: own.name,
         at: own.at,
     });
-    let cluster = Cluster::new(node, common)?;
-    let replicas = cluster
-        .controls()
-        .iter()
-        .filter(|control| &control.name != cluster.node().name())
-        .map(|control| {
-            virtax_program::tcp_channel(control.at.as_str(), ports::REPLICA).map(ReplicaClient::new)
-        })
-        .collect::<Result<_, _>>()?;
+    let cluster = Cluster::start(node, common, &own.keep.join("control")).await?;
     let replica = cluster.replica();
-    let api = Api {
-        cluster: Arc::new(cluster),
-        replicas,
-    };
+    let nodes = cluster.nodes();
+    let api = Api::new(Arc::new(cluster));
 
     let stop = virtax_program::stop_on_signals()?;
     tokio::try_join!(
@@ -117,7 +105,7 @@ async fn run(flags: Flags) -> anyhow::Result<()> {
             stop.clone(),
         ),
         virtax_program::serve_tcp(
-            Server::builder().add_service(virtax_cluster::proposer::nodes()),
+            Server::builder().add_service(nodes),
             SocketAddr::new(own.listen, ports::NODES),
             stop.clone(),
         ),

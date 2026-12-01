@@ -1,18 +1,26 @@
+pub mod apply;
 pub mod configuration;
+pub mod kek;
 pub mod node;
+pub mod proof;
 pub mod proposer;
+pub mod raft;
 pub mod replica;
 pub mod repository;
 
 use std::collections::BTreeMap;
-
-use virtax_machine::proto::{Disk, Network, Point, Shape};
-use virtax_machine::{MachineId, Phase};
+use std::path::Path;
+use std::sync::Arc;
 
 pub use configuration::{Common, Configuration, IngressConfig, Own, WorkerConfig};
 pub use node::{Control, Ingress, Learner, Member, Node, NodeAddress, NodeName, Worker};
-pub use proposer::{NoLeader, Proposer, Usage};
+use openraft::BasicNode;
+use openraft::async_runtime::watch::WatchReceiver;
+pub use proposer::{NoLeader, Proposer, Usage, Usages};
 pub use repository::Repository;
+
+use crate::proof::NodeProof;
+use crate::raft::Raft;
 
 pub mod proto {
     tonic::include_proto!("virtax.cluster");
@@ -24,66 +32,71 @@ pub mod ports {
     pub const WORKERS: u16 = 7403;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Position(u64);
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Position(pub u64);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Change {}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Agreed {
-    pub change: Change,
+    pub change: proto::Change,
     pub at: Position,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Placed {
-    pub id: MachineId,
-    pub shape: Shape,
-    pub on: Option<NodeName>,
-    pub phase: Phase,
-    pub wanted: Phase,
-    pub name: Option<String>,
-    pub labels: BTreeMap<String, String>,
-    pub tags: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Wanted {
-    pub machine: MachineId,
-    pub wanted: Phase,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Transition {
-    pub machine: MachineId,
-    pub to: Phase,
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct State {
-    pub members: Vec<Member>,
-    pub machines: Vec<Placed>,
-    pub networks: Vec<Network>,
-    pub disks: Vec<Disk>,
-    pub points: Vec<Point>,
+#[derive(Debug, thiserror::Error)]
+pub enum Unstarted {
+    #[error(transparent)]
+    Channel(#[from] virtax_program::Error),
+    #[error(transparent)]
+    Raft(#[from] raft::Unstarted),
 }
 
 pub struct Cluster {
     node: Node,
     common: Common,
-    repository: Repository,
-    proposer: Proposer,
+    proof: NodeProof,
+    raft: Option<Raft>,
+    repository: Arc<Repository>,
+    proposer: Arc<Proposer>,
+    usage: Usages,
 }
 
 impl Cluster {
     pub fn new(node: Node, common: Common) -> Result<Self, virtax_program::Error> {
-        let proposer = Proposer::new(node.name().clone(), &common)?;
+        let proof = NodeProof::new(common.node_key.as_ref());
+        let proposer = Proposer::new(node.name().clone(), &common, &proof, None)?;
         Ok(Self {
             node,
             common,
-            repository: Repository::new(),
-            proposer,
+            proof,
+            raft: None,
+            repository: Arc::new(Repository::new(None)),
+            proposer: Arc::new(proposer),
+            usage: Usages::default(),
+        })
+    }
+
+    pub async fn start(node: Node, common: Common, keep: &Path) -> Result<Self, Unstarted> {
+        let proof = NodeProof::new(common.node_key.as_ref());
+        let (raft, shared) =
+            raft::start(node.name(), keep, raft::Network::new(proof.clone())).await?;
+        if let Node::Control(_) = node {
+            let voters: BTreeMap<u64, BasicNode> = common
+                .controls
+                .iter()
+                .map(|control| (raft::id(&control.name), BasicNode::new(control.at.as_str())))
+                .collect();
+            if let Err(error) = raft.initialize(voters).await {
+                tracing::debug!(%error, "the cluster was started before");
+            }
+        }
+        let proposer = Proposer::new(node.name().clone(), &common, &proof, Some(raft.clone()))?;
+        Ok(Self {
+            node,
+            common,
+            proof,
+            raft: Some(raft),
+            repository: Arc::new(Repository::new(Some(shared))),
+            proposer: Arc::new(proposer),
+            usage: Usages::default(),
         })
     }
 
@@ -91,19 +104,124 @@ impl Cluster {
         &self.node
     }
 
+    pub fn common(&self) -> &Common {
+        &self.common
+    }
+
     pub fn controls(&self) -> &[Control] {
         &self.common.controls
     }
 
-    pub fn repository(&self) -> &Repository {
+    pub fn repository(&self) -> &Arc<Repository> {
         &self.repository
     }
 
-    pub fn proposer(&self) -> &Proposer {
+    pub fn proposer(&self) -> &Arc<Proposer> {
         &self.proposer
     }
 
-    pub fn replica(&self) -> proto::replica_server::ReplicaServer<replica::Replica> {
-        proto::replica_server::ReplicaServer::new(replica::Replica)
+    pub fn usage(&self) -> &Usages {
+        &self.usage
+    }
+
+    pub fn leader(&self) -> Option<&Control> {
+        let raft = self.raft.as_ref()?;
+        let leader = raft.metrics().borrow_watched().current_leader?;
+        self.common
+            .controls
+            .iter()
+            .find(|control| raft::id(&control.name) == leader)
+    }
+
+    pub fn leading(&self) -> tokio::sync::watch::Receiver<Option<u64>> {
+        match &self.raft {
+            Some(raft) => {
+                let mut metrics = raft.metrics();
+                let (send, receive) =
+                    tokio::sync::watch::channel(metrics.borrow_watched().current_leader);
+                tokio::spawn(async move {
+                    while metrics.changed().await.is_ok() {
+                        let leader = metrics.borrow_watched().current_leader;
+                        send.send_if_modified(|known| {
+                            let changed = *known != leader;
+                            *known = leader;
+                            changed
+                        });
+                        if send.is_closed() {
+                            break;
+                        }
+                    }
+                });
+                receive
+            }
+            None => tokio::sync::watch::channel(None).1,
+        }
+    }
+
+    pub fn control_of(&self, id: u64) -> Option<&Control> {
+        self.common
+            .controls
+            .iter()
+            .find(|control| raft::id(&control.name) == id)
+    }
+
+    pub fn is_leader(&self) -> bool {
+        self.raft.as_ref().is_some_and(Raft::is_leader)
+    }
+
+    pub async fn learns(&self, learner: &Learner) -> Result<(), anyhow::Error> {
+        let raft = self
+            .raft
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("not a control node"))?;
+        let (name, at) = match learner {
+            Learner::Ingress(Ingress { name, at }) | Learner::Worker(Worker { name, at }) => {
+                (name, at)
+            }
+        };
+        raft.add_learner(raft::id(name), BasicNode::new(at.as_str()), false)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn forgets(&self, name: &NodeName) -> Result<(), anyhow::Error> {
+        let raft = self
+            .raft
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("not a control node"))?;
+        raft.change_membership(
+            openraft::ChangeMembers::RemoveNodes([raft::id(name)].into()),
+            false,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub fn replica(
+        &self,
+    ) -> tonic::service::interceptor::InterceptedService<
+        proto::replica_server::ReplicaServer<replica::Replica>,
+        proof::Check,
+    > {
+        let check = match self.raft {
+            Some(_) => self.proof.check(),
+            None => NodeProof::default().check(),
+        };
+        proto::replica_server::ReplicaServer::with_interceptor(
+            replica::Replica::new(self.raft.clone()),
+            check,
+        )
+    }
+
+    pub fn nodes(
+        &self,
+    ) -> tonic::service::interceptor::InterceptedService<
+        proto::nodes_server::NodesServer<proposer::Nodes>,
+        proof::Check,
+    > {
+        proto::nodes_server::NodesServer::with_interceptor(
+            proposer::nodes(Arc::clone(&self.proposer), Arc::clone(&self.usage)),
+            self.proof.check(),
+        )
     }
 }
