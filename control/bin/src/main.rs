@@ -14,6 +14,7 @@ mod access;
 mod acme;
 mod api;
 mod certificate;
+mod channels;
 mod cluster;
 mod disk;
 mod events;
