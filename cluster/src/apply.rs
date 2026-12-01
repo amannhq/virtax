@@ -1607,7 +1607,7 @@ fn moved(state: &mut proto::State, moved: proto::reported::Moved) -> Applied {
     let machine = &mut state.machines[at];
     machine.on = Some(moved.to.clone());
     machine.from = Some(moved.from.clone());
-    machine.set_phase(Phase::Paused);
+    machine.set_phase(Phase::Stopped);
     let disks: HashSet<String> = blocks(machine.shape.as_ref())
         .map(|block| block.disk.clone())
         .collect();
@@ -3352,7 +3352,8 @@ mod tests {
         ));
         assert_eq!(moved.on.as_deref(), Some(other));
         assert_eq!(moved.from.as_deref(), Some("m1.move.1"));
-        assert_eq!(moved.phase(), Phase::Paused);
+        assert_eq!(moved.phase(), Phase::Stopped);
+        assert_eq!(moved.wanted(), Phase::Running);
         assert_eq!(
             state.volumes[volume_at(&state, "d1").unwrap()]
                 .open
