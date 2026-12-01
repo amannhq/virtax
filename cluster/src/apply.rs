@@ -376,6 +376,10 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::HoldAddresses(hold) => hold_addresses(state, hold),
         Change::Built(built) => self::built(state, built),
         Change::Capacity(change) => place::capacity(state, change),
+        Change::SetOvercommit(change) => {
+            state.overcommit = change.overcommit;
+            Ok(Answer::of(&proto::Noted {}))
+        }
         Change::CertificateIssued(issued) => public::certificate_issued(state, issued),
         Change::CertificateFailed(failed) => public::certificate_failed(state, failed),
         Change::AcmeAccount(account) => public::acme_account(state, account),
