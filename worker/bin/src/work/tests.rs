@@ -1537,3 +1537,25 @@ async fn an_oci_machine_is_running_only_once_its_init_has_answered_begin() {
     working.await.unwrap().unwrap();
     let _ = serving.await;
 }
+
+#[test]
+fn a_warm_volume_no_machine_here_uses_is_idle() {
+    let names = |names: &[&str]| -> BTreeSet<VolumeName> {
+        names.iter().map(|name| VolumeName::from(*name)).collect()
+    };
+    let warm = names(&["in-use", "left", "dropped"]);
+    let dropped = names(&["dropped"]);
+    let in_use = VolumeName::from("in-use");
+    assert_eq!(
+        idle_volumes(&warm, &dropped, &BTreeSet::from([&in_use])),
+        vec![VolumeName::from("left")]
+    );
+    assert!(
+        idle_volumes(
+            &names(&["in-use"]),
+            &BTreeSet::new(),
+            &BTreeSet::from([&in_use])
+        )
+        .is_empty()
+    );
+}

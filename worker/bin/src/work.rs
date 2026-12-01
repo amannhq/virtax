@@ -356,6 +356,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 Err(error) => tracing::error!(point = %id, "{error:#}"),
             }
         }
+        self.drop_idle_volumes(&state);
         self.make_disks(&state);
         self.route();
         if let Err(error) = self.give_up_layers() {
@@ -439,6 +440,24 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
         }
         Ok(())
+    }
+
+    fn drop_idle_volumes(&self, state: &State) {
+        let used: BTreeSet<&VolumeName> = self
+            .running
+            .keys()
+            .filter_map(|id| state.machines.get(id))
+            .flat_map(|machine| machine.disks.iter().map(|disk| &disk.volume))
+            .collect();
+        let idle = self
+            .parts
+            .link
+            .heard
+            .read(|heard| idle_volumes(&heard.warm, &heard.dropped, &used));
+        for volume in idle {
+            tracing::info!(%volume, "no machine here uses this warm volume; it is dropped");
+            self.parts.link.order(Order::Drop(volume));
+        }
     }
 
     fn reached(&self, id: &MachineId, wanted: &Machine) -> bool {
@@ -1415,6 +1434,17 @@ enum Steer {
     Pause,
     Resume,
     Stop,
+}
+
+fn idle_volumes(
+    warm: &BTreeSet<VolumeName>,
+    dropped: &BTreeSet<VolumeName>,
+    used: &BTreeSet<&VolumeName>,
+) -> Vec<VolumeName> {
+    warm.difference(dropped)
+        .filter(|volume| !used.contains(volume))
+        .cloned()
+        .collect()
 }
 
 fn by(boot: &Boot) -> machine::boot::By {
