@@ -238,6 +238,14 @@
 
 @layer base {
   * {
+    scrollbar-width: none;
+  }
+  *::-webkit-scrollbar {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+  * {
     border-color: var(--line);
     outline-color: var(--focus);
   }
@@ -298,6 +306,5 @@
     flex: 1 1 0%;
     min-height: 0;
     overflow: auto;
-    scrollbar-gutter: stable;
   }
 }
