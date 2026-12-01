@@ -33,24 +33,22 @@ function VariablesField({ holds, set }: { holds: Environment["env"]; set: (env: 
       named="Name"
       blank=""
       add="Add a variable"
-      value={(now, change) => (
-        <div className="flex min-w-0 items-start gap-xs">
-          <SelectField<"text" | "secret">
-            label="From"
-            shape="segments"
-            bare
-            options={[
-              { value: "text", label: "Text" },
-              { value: "secret", label: "Secret" },
-            ]}
-            chosen={typeof now === "string" ? "text" : "secret"}
-            choose={(from) => change(from === "text" ? "" : unchosen)}
-          />
-          <div className="min-w-0 flex-1">
-            {typeof now === "string" ? <TextField label="Value" holds={now} set={change} mono /> : <SecretField label="Value" holds={now.store === "" ? undefined : now} set={(ref) => change(ref ?? "")} />}
-          </div>
-        </div>
+      lay="stacked"
+      beside={(now, change) => (
+        <SelectField<"text" | "secret">
+          label="From"
+          shape="segments"
+          options={[
+            { value: "text", label: "Text" },
+            { value: "secret", label: "Secret" },
+          ]}
+          chosen={typeof now === "string" ? "text" : "secret"}
+          choose={(from) => change(from === "text" ? "" : unchosen)}
+        />
       )}
+      value={(now, change) =>
+        typeof now === "string" ? <TextField label="Value" holds={now} set={change} mono /> : <SecretField label="Value" holds={now.store === "" ? undefined : now} set={(ref) => change(ref ?? "")} />
+      }
       optional
     />
   );
