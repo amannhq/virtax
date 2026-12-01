@@ -661,3 +661,43 @@ async fn a_save_the_storage_server_is_slow_on_is_never_ordered_twice() {
     assert_eq!(bench.here.lock().unwrap().saves, 1);
     bench.end().await;
 }
+
+#[tokio::test]
+async fn a_hibernation_whose_first_wait_fails_after_its_state_was_kept_completes_with_that_state() {
+    let bench = Bench::new().await;
+    bench.create("m-kept-first", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-kept-first", Phase::Running)).await;
+    bench.here.lock().unwrap().saving_slowly = true;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-kept-first".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    let id = MachineId::from("m-kept-first");
+    let point = hibernation_of(&bench.local, "m-kept-first");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !bench
+            .local
+            .state()
+            .points
+            .get(&point)
+            .is_some_and(|found| found.kept_in_pool)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the hibernation's state is kept");
+    without_bytes(&bench.local, &point);
+    reason_once(&id, |why| why.contains("said nothing")).await;
+    bench.here.lock().unwrap().saving_slowly = false;
+    want(&bench.local, phase_of("m-kept-first", Phase::Hibernated)).await;
+    assert_eq!(
+        bench.kept.lock().unwrap().get(&point.0),
+        Some(&vec![7, 7, 7])
+    );
+    bench.end().await;
+}

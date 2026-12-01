@@ -201,6 +201,7 @@ struct Shared<C, P> {
     using: Mutex<BTreeMap<MemoryLayerName, usize>>,
     routed: Mutex<Option<virtax_network::Routes>>,
     called_off: Mutex<BTreeSet<MachineId>>,
+    sent: Mutex<BTreeMap<PointId, Saved>>,
     guests: crate::services::Guests,
     library: Option<crate::services::library::Library>,
     wake: tokio::sync::mpsc::UnboundedSender<()>,
@@ -436,6 +437,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 using: Mutex::default(),
                 routed: Mutex::default(),
                 called_off: Mutex::default(),
+                sent: Mutex::default(),
                 guests: crate::services::Guests::default(),
                 library: None,
                 wake,
@@ -2304,6 +2306,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             tracing::warn!(%point, "the point's state is not kept yet: {error:#}");
             return;
         }
+        lock(&self.sent).insert(point.clone(), taken.state.clone());
         self.parts.link.order(Order::Keep {
             point: point.clone(),
             state: taken.state.clone(),
@@ -2331,17 +2334,29 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         .link
                         .heard
                         .read(|heard| heard.kept.contains(&point));
-                if !kept {
-                    let stopping = self.stopping.clone();
-                    match unless_stopped(&stopping, self.state_again()).await {
-                        Ok(again) => {
-                            tracing::info!(%id, %point, "the hibernation's state is not kept yet; it is taken again from the vmm and the storage server is ordered to keep it");
-                            taken.state = again;
-                            self.keep(&point, &taken).await;
+                if self
+                    .running
+                    .as_ref()
+                    .is_none_or(|running| running.phase != Phase::Paused)
+                {
+                    let error = anyhow!("it has run on since its state was taken");
+                    return self.call_off(state, id, &error).await;
+                }
+                let sent = lock(&self.sent).get(&point).cloned();
+                match sent {
+                    Some(sent) => taken.state = sent,
+                    None => {
+                        let stopping = self.stopping.clone();
+                        match unless_stopped(&stopping, self.state_again()).await {
+                            Ok(again) => taken.state = again,
+                            Err(error) if stopping.is_cancelled() => return Err(error),
+                            Err(error) => return self.call_off(state, id, &error).await,
                         }
-                        Err(error) if stopping.is_cancelled() => return Err(error),
-                        Err(error) => return self.call_off(state, id, &error).await,
                     }
+                }
+                if !kept {
+                    tracing::info!(%id, %point, "the hibernation's state is not kept yet; the storage server is ordered to keep it");
+                    self.keep(&point, &taken).await;
                 }
                 taken
             }
@@ -2389,6 +2404,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             return self.call_off(state, id, &error).await;
         }
         self.give_up_machine(id, Leaving::Leaves).await?;
+        lock(&self.sent).remove(&point);
         self.report(id, Phase::Hibernated);
         Ok(())
     }
@@ -2413,7 +2429,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 
     /// The state of the machine, taken again from its vmm, which still holds
     /// it paused as its hibernation left it. The bytes are never in the
-    /// cluster's state, so a hibernation that is carried on has to take them
+    /// cluster's state, so a hibernation that is carried on and that this
+    /// worker did not send them for itself, as after a restart, takes them
     /// again; the vmm is given [`STATE_AGAIN`] to give them.
     async fn state_again(&mut self) -> anyhow::Result<Saved> {
         let running = self
