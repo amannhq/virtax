@@ -126,48 +126,13 @@ pub fn standing(view: &View, gateway: &GatewayId, signed: &Signed) -> Result<(),
     Err(Ended::Machine(signed.machine.clone(), resting))
 }
 
-struct ActiveGateway;
-
-impl ActiveGateway {
-    fn enter() -> Self {
-        opentelemetry::global::meter("virtax-ingress")
-            .i64_up_down_counter(virtax_program::telemetry::metrics::ingress::CONNECTIONS_ACTIVE)
-            .with_unit("{connection}")
-            .build()
-            .add(
-                1,
-                &[opentelemetry::KeyValue::new(
-                    "virtax.ingress.kind",
-                    "gateway",
-                )],
-            );
-        Self
-    }
-}
-
-impl Drop for ActiveGateway {
-    fn drop(&mut self) {
-        opentelemetry::global::meter("virtax-ingress")
-            .i64_up_down_counter(virtax_program::telemetry::metrics::ingress::CONNECTIONS_ACTIVE)
-            .with_unit("{connection}")
-            .build()
-            .add(
-                -1,
-                &[opentelemetry::KeyValue::new(
-                    "virtax.ingress.kind",
-                    "gateway",
-                )],
-            );
-    }
-}
-
 pub async fn connection(
     config: Arc<russh::server::Config>,
     socket: TcpStream,
     handler: Connection,
     stop: CancellationToken,
 ) {
-    let _active = ActiveGateway::enter();
+    let _active = crate::metered::Active::enter(crate::metered::Kind::Gateway);
     let ends = handler.ends.clone();
     let gateway = handler.gateway.clone();
     let running = match russh::server::run_stream(config, socket, handler).await {

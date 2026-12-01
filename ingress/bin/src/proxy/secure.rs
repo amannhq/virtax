@@ -64,37 +64,7 @@ enum Inside {
     Bytes,
 }
 
-struct ActiveConnection(&'static str);
-
-impl ActiveConnection {
-    fn enter(kind: &'static str) -> Self {
-        opentelemetry::global::meter("virtax-ingress")
-            .i64_up_down_counter(virtax_program::telemetry::metrics::ingress::CONNECTIONS_ACTIVE)
-            .with_unit("{connection}")
-            .build()
-            .add(
-                1,
-                &[opentelemetry::KeyValue::new("virtax.ingress.kind", kind)],
-            );
-        Self(kind)
-    }
-}
-
-impl Drop for ActiveConnection {
-    fn drop(&mut self) {
-        opentelemetry::global::meter("virtax-ingress")
-            .i64_up_down_counter(virtax_program::telemetry::metrics::ingress::CONNECTIONS_ACTIVE)
-            .with_unit("{connection}")
-            .build()
-            .add(
-                -1,
-                &[opentelemetry::KeyValue::new("virtax.ingress.kind", self.0)],
-            );
-    }
-}
-
 pub async fn connection(stream: TcpStream, ends: Ends, learned: Learned, controls: Controls) {
-    let _active = ActiveConnection::enter("host");
     if let Err(refused) = handle(stream, ends, learned, controls).await {
         tracing::debug!(caller = %ends.caller, error = ?anyhow::Error::from(refused), "a connection to port 443 ended");
     }
@@ -200,6 +170,7 @@ async fn hosted(
     learned: Learned,
     name: DnsName,
 ) -> Result<(), Refused> {
+    let _active = crate::metered::Active::enter(crate::metered::Kind::Host);
     let preface = Preface::of(host.proxy_protocol, ends);
     match &host.mode {
         Mode::Pass => {

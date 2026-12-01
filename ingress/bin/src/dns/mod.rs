@@ -169,19 +169,38 @@ async fn conversation(mut stream: TcpStream, current: Current) {
 }
 
 fn respond(authority: &Authority, question: &[u8], transport: Transport) -> Option<Vec<u8>> {
+    let started = std::time::Instant::now();
+    let Replied { bytes, asked, code } = reply(authority, question, transport)?;
+    crate::metered::answered(asked, code, started);
+    bytes
+}
+
+struct Replied {
+    bytes: Option<Vec<u8>>,
+    asked: crate::metered::Asked,
+    code: ResponseCode,
+}
+
+fn reply(authority: &Authority, question: &[u8], transport: Transport) -> Option<Replied> {
     let request = match Message::from_vec(question) {
         Ok(request) => request,
-        Err(_) => return malformed(question),
+        Err(_) => {
+            return malformed(question).map(|bytes| Replied {
+                bytes: Some(bytes),
+                asked: crate::metered::Asked::Nothing,
+                code: ResponseCode::FormErr,
+            });
+        }
     };
     if request.metadata.message_type == MessageType::Response {
         return None;
     }
-    let started = std::time::Instant::now();
-    let question_type = request
+    let asked = request
         .queries
         .first()
-        .map(|q| q.query_type().to_string())
-        .unwrap_or_else(|| "NONE".to_owned());
+        .map_or(crate::metered::Asked::Nothing, |query| {
+            crate::metered::Asked::Type(query.query_type())
+        });
     let mut response = Message::response(request.metadata.id, request.metadata.op_code);
     response.metadata = Metadata::response_from_request(&request.metadata);
     response.add_queries(request.queries.iter().cloned());
@@ -196,7 +215,11 @@ fn respond(authority: &Authority, question: &[u8], transport: Transport) -> Opti
         response.set_edns(ours);
         if edns.version() > 0 {
             response.metadata.response_code = ResponseCode::BADVERS;
-            return encoded(&response, limit);
+            return Some(Replied {
+                bytes: encoded(&response, limit),
+                asked,
+                code: ResponseCode::BADVERS,
+            });
         }
     }
     match (request.metadata.op_code, request.queries.as_slice()) {
@@ -213,28 +236,11 @@ fn respond(authority: &Authority, question: &[u8], transport: Transport) -> Opti
         (OpCode::Query, _) => response.metadata.response_code = ResponseCode::FormErr,
         _ => response.metadata.response_code = ResponseCode::NotImp,
     }
-    let rcode = response.metadata.response_code.to_string();
-    let meter = opentelemetry::global::meter("virtax-ingress");
-    meter
-        .u64_counter(virtax_program::telemetry::metrics::ingress::DNS_QUERIES)
-        .with_unit("{query}")
-        .build()
-        .add(
-            1,
-            &[
-                opentelemetry::KeyValue::new("dns.question.type", question_type),
-                opentelemetry::KeyValue::new("dns.response.code", rcode.clone()),
-            ],
-        );
-    meter
-        .f64_histogram(virtax_program::telemetry::metrics::ingress::DNS_DURATION)
-        .with_unit("s")
-        .build()
-        .record(
-            started.elapsed().as_secs_f64(),
-            &[opentelemetry::KeyValue::new("dns.response.code", rcode)],
-        );
-    encoded(&response, limit)
+    Some(Replied {
+        bytes: encoded(&response, limit),
+        asked,
+        code: response.metadata.response_code,
+    })
 }
 
 fn fill(response: &mut Message, answer: Answer) {
