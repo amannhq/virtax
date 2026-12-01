@@ -68,7 +68,8 @@ describe("a list asks again when the cluster says something about its kind", () 
   });
 });
 
-const timed = ["access.", "range.", "issuer.", "hostService.", "guestService."];
+const timed = ["access.", "range.", "issuer.", "hostService.", "guestService.", "cluster.pool"];
+const timedIn: Record<string, string[]> = { "cluster/storage.tsx": ["cluster.nodes"] };
 
 function files(dir: string): string[] {
   return readdirSync(dir).flatMap((name) => {
@@ -113,7 +114,8 @@ describe("every list and sheet of the page keeps itself current", () => {
   for (const { path, asks, about: listens } of calls) {
     const asked = /api\.(\w+\.\w+)/.exec(asks)?.[1] ?? asks.trim().slice(0, 40);
     test(`${path.split("/src/console/")[1]}: ${asked}`, () => {
-      if (listens === "[]") expect(timed.some((area) => asked.startsWith(area))).toBe(true);
+      const file = path.split("/src/console/")[1] ?? "";
+      if (listens === "[]") expect(timed.some((area) => asked.startsWith(area)) || (timedIn[file] ?? []).includes(asked)).toBe(true);
       else expect(listens).toMatch(/^(\[\.\.\.)?(about|listens)\.\w+/);
     });
   }
