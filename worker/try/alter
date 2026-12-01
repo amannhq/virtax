@@ -1,0 +1,246 @@
+#!/bin/sh
+set -u
+
+if [ -z "${VIRTAX_API:-}" ]; then
+    echo "set VIRTAX_API to the control API's name, and VIRTAX_API_KEY or vx login to prove the caller" >&2
+    exit 2
+fi
+
+vx=${VX:-vx}
+image=${TRY_IMAGE:-docker.io/library/busybox:1.37}
+patience=${TRY_WAIT:-300}
+run=alter-$(date +%s)
+ledger=$(mktemp)
+failures=$(mktemp)
+
+failure() {
+    echo "NOT SHOWN: $*"
+    echo x >> "$failures"
+}
+
+say() {
+    echo
+    echo "== $*"
+}
+
+run() {
+    echo "\$ vx $*"
+    "$vx" "$@"
+    code=$?
+    [ "$code" -eq 0 ] || echo "(exit $code)"
+    return "$code"
+}
+
+json() {
+    "$vx" --json "$@" 2>/dev/null
+}
+
+field() {
+    python3 -c '
+import json, sys
+value = json.load(sys.stdin)
+for step in sys.argv[1:]:
+    if isinstance(value, list):
+        value = next((item for item in value if item.get("name") == step), None)
+    else:
+        value = value.get(step) if isinstance(value, dict) else None
+print("" if value is None else value)
+' "$@"
+}
+
+make() {
+    kind=$1
+    shift
+    echo "\$ vx $*" >&2
+    id=$(json "$@" | field id)
+    if [ -z "$id" ]; then
+        failure "vx $* made nothing"
+        return 1
+    fi
+    echo "made $id" >&2
+    echo "$kind $id" >> "$ledger"
+    echo "$id"
+}
+
+until_true() {
+    what=$1
+    shift
+    waited=0
+    until "$@"; do
+        waited=$((waited + 2))
+        if [ "$waited" -ge "$patience" ]; then
+            failure "$what"
+            return 1
+        fi
+        sleep 2
+    done
+    echo "shown: $what"
+}
+
+inside() {
+    machine=$1
+    shift
+    "$vx" machine exec "$machine" -- "$@" 2>/dev/null
+}
+
+phase_is() {
+    [ "$(json machine get "$1" | field phase)" = "$2" ]
+}
+
+disk_ready() {
+    [ "$(json disk get "$1" | field ready)" = "True" ]
+}
+
+has_address() {
+    inside "$1" ip -4 addr show "$2" | grep -q "inet $3/"
+}
+
+link_gone() {
+    ! inside "$1" ip link show "$2" >/dev/null
+}
+
+unmounted() {
+    ! mounted "$1" "$2"
+}
+
+pings() {
+    inside "$1" ping -c 2 -W 2 "$2" >/dev/null
+}
+
+mounted() {
+    inside "$1" cat /proc/mounts | grep -q " $2 "
+}
+
+kib() {
+    inside "$1" df -k "$2" | awk 'NR == 2 {print $2}'
+}
+
+larger() {
+    now=$(kib "$1" "$2")
+    [ -n "$now" ] && [ "$now" -gt "$3" ]
+}
+
+processors() {
+    [ "$(inside "$1" nproc)" = "$2" ]
+}
+
+mib() {
+    inside "$1" free -m | awk '/^Mem/ {print $2}'
+}
+
+memory_over() {
+    total=$(mib "$1")
+    [ -n "$total" ] && [ "$total" -gt "$2" ]
+}
+
+memory_under() {
+    total=$(mib "$1")
+    [ -n "$total" ] && [ "$total" -lt "$2" ]
+}
+
+plugs() {
+    "$vx" machine plug "$@" >/dev/null 2>&1
+}
+
+cleanup() {
+    say "removing what this run made"
+    for line in $(awk '{print $1 ":" $2}' "$ledger" | sort -r -t: -k1,1); do
+        kind=${line%%:*}
+        id=${line#*:}
+        case $kind in
+            machine)
+                "$vx" machine stop "$id" --force >/dev/null 2>&1
+                tries=0
+                until "$vx" machine remove "$id" >/dev/null 2>&1; do
+                    tries=$((tries + 1))
+                    [ "$tries" -ge 30 ] && { echo "left behind: the machine $id"; break; }
+                    sleep 2
+                done
+                ;;
+        esac
+    done
+    for line in $(awk '{print $1 ":" $2}' "$ledger"); do
+        kind=${line%%:*}
+        id=${line#*:}
+        case $kind in
+            disk) "$vx" disk remove "$id" >/dev/null 2>&1 || echo "left behind: the disk $id" ;;
+            network) "$vx" network remove "$id" >/dev/null 2>&1 || echo "left behind: the network $id" ;;
+        esac
+    done
+    rm -f "$ledger"
+}
+trap cleanup EXIT
+
+say "two networks and two machines: $run-a on $run-other, $run-b on $run-net"
+net=$(make network network create --name "$run-net") || exit 1
+other=$(make network network create --name "$run-other") || exit 1
+boot_a=$(make disk disk from-image "$image" --name "$run-a-boot") || exit 1
+boot_b=$(make disk disk from-image "$image" --name "$run-b-boot") || exit 1
+until_true "boot disk $boot_a is ready" disk_ready "$boot_a"
+until_true "boot disk $boot_b is ready" disk_ready "$boot_b"
+a=$(make machine machine create "$boot_a" --name "$run-a" --net "eth0=$other" \
+    --cpus 1 --memory 1G --most-cpus 4 --most-memory 4G -- sh -c 'sleep 1000000') || exit 1
+b=$(make machine machine create "$boot_b" --name "$run-b" --net "eth0=$net" -- sh -c 'sleep 1000000') || exit 1
+until_true "$run-a runs" phase_is "$a" running
+until_true "$run-b runs" phase_is "$b" running
+
+say "a net plugged into a running machine answers a ping from a machine on that network"
+run machine plug "$a" net eth1 "$net"
+address=$(json machine get "$a" | field shape devices eth1 address)
+echo "$run-a's eth1 is $address"
+[ -n "$address" ] || failure "$run-a's eth1 has an address"
+until_true "eth1 is set inside $run-a" has_address "$a" eth1 "$address"
+run machine exec "$a" -- ip -4 addr show eth1
+until_true "$run-b pings $address" pings "$b" "$address"
+run machine exec "$b" -- ping -c 3 -W 2 "$address"
+
+say "and is gone after unplug"
+run machine unplug "$a" eth1
+until_true "eth1 is gone inside $run-a" link_gone "$a" eth1
+run machine exec "$a" -- ip -4 addr
+if [ -z "$address" ] || pings "$b" "$address"; then
+    failure "$address no longer answers"
+else
+    echo "shown: $address no longer answers a ping from $run-b"
+fi
+
+say "a disk plugged into a running machine is mounted and written"
+data=$(make disk disk create 1G --name "$run-data") || exit 1
+until_true "disk $data is ready" disk_ready "$data"
+run machine plug "$a" block data "$data" --mount /data
+until_true "/data is mounted inside $run-a" mounted "$a" /data
+run machine exec "$a" -- sh -c "grep ' /data ' /proc/mounts; echo 'written in $run-a' > /data/proof && sync && cat /data/proof"
+
+say "unplugged, plugged into another machine and read"
+run machine unplug "$a" data
+until_true "/data is gone inside $run-a" unmounted "$a" /data
+echo "\$ vx machine plug $b block data $data --mount /data"
+until_true "the disk is plugged into $run-b" plugs "$b" block data "$data" --mount /data
+until_true "/data is mounted inside $run-b" mounted "$b" /data
+read_back=$(inside "$b" cat /data/proof)
+echo "\$ vx machine exec $b -- cat /data/proof"
+echo "$read_back"
+[ "$read_back" = "written in $run-a" ] && echo "shown: $run-b reads what $run-a wrote" || failure "$run-b reads what $run-a wrote"
+
+say "a disk grown under a running machine shows the new size in df inside"
+run machine exec "$b" -- df -k /data
+before=$(kib "$b" /data)
+run disk grow "$data" 2G
+until_true "df inside $run-b shows /data larger than 1.5 GiB (it was $before KiB)" larger "$b" /data 1572864
+run machine exec "$b" -- df -k /data
+
+say "nproc and free inside follow vx machine resize up and down"
+run machine exec "$a" -- sh -c 'nproc; free -m'
+run machine resize "$a" --cpus 3 --memory 3G
+until_true "nproc inside $run-a is 3" processors "$a" 3
+until_true "free inside $run-a shows more than 2.5 GiB" memory_over "$a" 2560
+run machine exec "$a" -- sh -c 'nproc; free -m'
+run machine resize "$a" --cpus 1 --memory 1G
+until_true "nproc inside $run-a is 1 again" processors "$a" 1
+until_true "free inside $run-a shows less than 2 GiB again" memory_under "$a" 2048
+run machine exec "$a" -- sh -c 'nproc; free -m'
+
+failed=$(wc -l < "$failures")
+rm -f "$failures"
+say "done: $failed not shown"
+[ "$failed" -eq 0 ]
