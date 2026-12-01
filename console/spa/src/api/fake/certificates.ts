@@ -1,3 +1,4 @@
+import { proves } from "@/api/types/certificates";
 import type { Api } from "../api";
 import type { CannotProveWildcard, Certificate, CertificateId, IssuerName, NoSuchCertificate, NoSuchIssuer, OutsideZones } from "../types/certificates";
 import type { DnsName, HostName, Zone } from "../types/names";
@@ -26,13 +27,20 @@ export function covers(certificate: Certificate, name: DnsName): boolean {
   });
 }
 
+function proving(world: World, issuer: Parameters<typeof proves>[0], hostnames: HostName[]): "http" | "dns" {
+  const way = proves(issuer);
+  if (way !== "both") return way;
+  return hostnames.every((hostname) => zoneOf(world, hostname)) ? "dns" : "http";
+}
+
 export function provable(world: World, issuer: IssuerName, hostnames: HostName[]): NoSuchIssuer | CannotProveWildcard | OutsideZones | undefined {
   const seen = world.issuers.find((each) => each.name === issuer);
   if (!seen) return noSuchIssuer(issuer);
   if (seen.kind !== "acme") return undefined;
+  const way = proving(world, seen, hostnames);
   for (const hostname of hostnames) {
-    if (seen.challenge === "http-01" && hostname.startsWith("*.")) return { failure: "invalid", reason: "an ACME issuer proving over HTTP cannot get a certificate for a wildcard", hostname };
-    if (seen.challenge === "dns-01" && !zoneOf(world, hostname)) return { failure: "invalid", reason: "an issuer that proves over DNS can only get names in the cluster's zones", hostname };
+    if (way === "http" && hostname.startsWith("*.")) return { failure: "invalid", reason: "an ACME issuer proving over HTTP cannot get a certificate for a wildcard", hostname };
+    if (way === "dns" && !zoneOf(world, hostname)) return { failure: "invalid", reason: "an issuer that proves over DNS can only get names in the cluster's zones", hostname };
   }
   return undefined;
 }
@@ -55,7 +63,7 @@ export function obtain(world: World, certificate: Certificate): void {
     const issuer = world.issuers.find((each) => each.name === (now.source.kind === "issuer" ? now.source.issuer : ""));
     const undelegated = now.hostnames.map((name) => zoneOf(world, name)).find((zone) => zone && !zone.delegated);
     const unresolved = world.hosts.some((host) => host.certificate === now.id && !host.resolves && host.dns.by === "owner");
-    if (issuer?.kind === "acme" && issuer.challenge === "dns-01" && undelegated) {
+    if (issuer?.kind === "acme" && proving(world, issuer, now.hostnames) === "dns" && undelegated) {
       later(15000, 30000, () => {
         const still = world.certificates.find((each) => each.id === certificate.id);
         if (!still || still.state !== "pending") return;
@@ -65,7 +73,7 @@ export function obtain(world: World, certificate: Certificate): void {
       });
       return;
     }
-    if (issuer?.kind === "acme" && issuer.challenge === "http-01" && unresolved) {
+    if (issuer?.kind === "acme" && proving(world, issuer, now.hostnames) === "http" && unresolved) {
       now.state = "failed";
       now.why = `urn:ietf:params:acme:error:dns :: DNS problem: NXDOMAIN looking up A for ${now.hostnames[0]} - check that a DNS record exists for this domain`;
       changed(world, "certificate", now.id);

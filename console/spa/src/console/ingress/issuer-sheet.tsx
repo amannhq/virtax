@@ -1,4 +1,5 @@
 import type { IssuerName } from "@/api/types/certificates";
+import { proves } from "@/api/types/certificates";
 import { Button } from "@/ui/button";
 import { Callout } from "@/ui/callout";
 import { CopyText } from "@/ui/copy";
@@ -49,9 +50,11 @@ export function IssuerSheet({ name }: { name: IssuerName }) {
                   Email: (one) => one.email,
                   Account: (one) => (one.account ? <CopyText value={one.account.keyId} /> : "Made by the cluster the first time it uses the issuer"),
                   Proof: (one) =>
-                    one.challenge === "http-01"
-                      ? "Over HTTP: the authority asks for a file on port 80 of each name, so each name must already reach the cluster, and none can be a wildcard."
-                      : "Over DNS: the authority asks for a TXT record under each name, which the cluster puts in its zone, so each name must be in one of the cluster's zones, handed to it. Wildcards work.",
+                    ({
+                      http: "Over HTTP: the authority asks for a file on port 80 of each name, so each name must already reach the cluster, and none can be a wildcard.",
+                      dns: "Over DNS: the authority asks for a TXT record under each name, which the cluster puts in its zone, so each name must be in one of the cluster's zones, handed to it. Wildcards work.",
+                      both: "Over DNS for names in the cluster's zones, wildcards included: the cluster puts the record the authority asks for in its zone. Over HTTP for any other name: the authority asks for a file on port 80, so the name must already reach the cluster.",
+                    })[proves(one)],
                 }}
               />
             ) : (
