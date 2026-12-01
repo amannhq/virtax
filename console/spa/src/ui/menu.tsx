@@ -1,42 +1,80 @@
-import { Fragment, useState } from "react";
+import { Fragment, useLayoutEffect, useRef, useState, type ComponentProps } from "react";
 import { Ellipsis, Loader2 } from "lucide-react";
 import { Button as ShadcnButton } from "@/ui/shadcn/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/ui/shadcn/dropdown-menu";
 import { act, type Action } from "./action";
 import { Hint } from "./button";
 
+const face =
+  "size-small rounded-m border border-transparent text-muted shadow-none transition-colors duration-quick ease-settle hover:bg-hover hover:text-text focus-visible:ring-[3px] focus-visible:ring-focus active:brightness-90 data-[state=open]:bg-hover data-[state=open]:text-text dark:hover:bg-hover";
+
+const item =
+  "cursor-pointer rounded-m px-m py-s text-body! text-text focus:bg-hover focus:text-text data-[off]:cursor-not-allowed data-[off]:text-faint data-[off]:focus:text-faint data-[variant=destructive]:text-danger data-[variant=destructive]:focus:bg-danger-soft data-[variant=destructive]:focus:text-danger dark:data-[variant=destructive]:focus:bg-danger-soft data-[off]:data-[variant=destructive]:text-faint";
+
 export function ActionMenu({ actions, label = "More" }: { actions: (Action | "line")[]; label?: string }) {
+  const [armed, setArmed] = useState(false);
   const [open, setOpen] = useState(false);
   const [working, setWorking] = useState(false);
+  const focusing = useRef(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const chosen = useRef(false);
 
-  const choose = async (action: Action) => {
-    setWorking(true);
-    try {
-      await act(action);
-    } finally {
-      setWorking(false);
-    }
+  useLayoutEffect(() => {
+    if (!armed || !focusing.current) return;
+    focusing.current = false;
+    trigger.current?.focus();
+  }, [armed]);
+
+  const choose = (action: Action) => {
+    chosen.current = true;
+    window.setTimeout(async () => {
+      setWorking(true);
+      try {
+        await act(action);
+      } finally {
+        setWorking(false);
+      }
+    }, 0);
   };
+
+  const button = (more: ComponentProps<typeof ShadcnButton>) => (
+    <ShadcnButton ref={trigger} type="button" variant="ghost" size="icon-sm" aria-label={label} aria-busy={working || undefined} className={face} {...more}>
+      {working ? <Loader2 className="size-3 animate-spin" aria-hidden /> : <Ellipsis className="size-4" aria-hidden />}
+    </ShadcnButton>
+  );
+
+  if (!armed) {
+    return button({
+      "aria-haspopup": "menu",
+      "aria-expanded": false,
+      onPointerEnter: () => setArmed(true),
+      onFocus: () => {
+        focusing.current = true;
+        setArmed(true);
+      },
+      onPointerDown: (event) => {
+        if (event.button !== 0 || event.ctrlKey) return;
+        event.preventDefault();
+        setArmed(true);
+        setOpen(true);
+      },
+    });
+  }
 
   return (
     <DropdownMenu open={open} onOpenChange={setOpen} modal={false}>
-      <Hint says={open ? undefined : label}>
-        <DropdownMenuTrigger asChild>
-          <ShadcnButton
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            aria-label={label}
-            aria-busy={working || undefined}
-            className="size-small rounded-m border border-transparent text-muted shadow-none transition-colors duration-quick ease-settle hover:bg-hover hover:text-text focus-visible:ring-[3px] focus-visible:ring-focus active:brightness-90 data-[state=open]:bg-hover data-[state=open]:text-text dark:hover:bg-hover"
-          >
-            {working ? <Loader2 className="size-3 animate-spin" aria-hidden /> : <Ellipsis className="size-4" aria-hidden />}
-          </ShadcnButton>
-        </DropdownMenuTrigger>
+      <Hint ready says={open ? undefined : label}>
+        <DropdownMenuTrigger asChild>{button({})}</DropdownMenuTrigger>
       </Hint>
       <DropdownMenuContent
         align="end"
         sideOffset={4}
+        onCloseAutoFocus={(event) => {
+          if (!chosen.current) return;
+          chosen.current = false;
+          const now = document.activeElement;
+          if (now !== null && now !== document.body && !trigger.current?.contains(now)) event.preventDefault();
+        }}
         className="z-menu! min-w-[180px] rounded-l border border-raised-border bg-raised p-xs text-text shadow-menu duration-160 ease-settle"
       >
         {actions.map((action, index) =>
@@ -55,9 +93,9 @@ export function ActionMenu({ actions, label = "More" }: { actions: (Action | "li
                       event.preventDefault();
                       return;
                     }
-                    void choose(action);
+                    choose(action);
                   }}
-                  className="cursor-pointer rounded-m px-m py-s text-body! text-text focus:bg-hover focus:text-text data-[off]:cursor-not-allowed data-[off]:text-faint data-[off]:focus:text-faint data-[variant=destructive]:text-danger data-[variant=destructive]:focus:bg-danger-soft data-[variant=destructive]:focus:text-danger dark:data-[variant=destructive]:focus:bg-danger-soft data-[off]:data-[variant=destructive]:text-faint"
+                  className={item}
                 >
                   {action.label}
                 </DropdownMenuItem>

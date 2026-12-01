@@ -12,11 +12,14 @@ export function Value({ of }: { of: ReactNode }) {
   return absent(of) ? <Dash /> : <>{of}</>;
 }
 
+const lined =
+  "[&>[data-emphasis=quiet]:first-child]:-ml-m [&>:first-child:not(.-ml-m)>[data-emphasis=quiet]:first-child]:-ml-m [&>:first-child:not(.-ml-m)>:first-child:not(.-ml-m)>[data-emphasis=quiet]:first-child]:-ml-m";
+
 export function Line({ name, children }: { name: string; children: ReactNode }) {
   return (
     <div className="contents">
       <dt className="min-w-0 truncate text-body text-muted">{name}</dt>
-      <dd className="min-w-0 text-body break-words text-text">{children}</dd>
+      <dd className={`min-w-0 text-body break-words text-text ${lined}`}>{children}</dd>
     </div>
   );
 }

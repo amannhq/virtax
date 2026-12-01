@@ -7,7 +7,7 @@ import type { Device, Disk, ImageSays, Inside, Network, Point, SecretStore } fro
 import type { Host, Zone } from "../types/names";
 import { seedLogs } from "./logs";
 import { settle } from "./phases";
-import { ago, ahead, between, emit, emptyWorld, id, type EventBody, type World } from "./state";
+import { ago, ahead, between, emit, emptyWorld, id, seeded, type EventBody, type World } from "./state";
 
 export const person: Person = { id: "112093847561029384756", email: "laur@boxd.sh", name: "Laurentiu Ciobanu" };
 
@@ -65,6 +65,10 @@ type Plan = {
 };
 
 export function seedRows(): World {
+  return seeded(20261201, seedWorld);
+}
+
+function seedWorld(): World {
   const world = seedEmpty();
   world.provider = "https://accounts.google.com";
   const history: { body: EventBody; secondsAgo: number }[] = [];

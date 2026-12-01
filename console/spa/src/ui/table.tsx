@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { flexRender, getCoreRowModel, getFilteredRowModel, getSortedRowModel, useReactTable, type ColumnDef, type SortingFn } from "@tanstack/react-table";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react";
+import { getCoreRowModel, getFilteredRowModel, getSortedRowModel, useReactTable, type ColumnDef, type SortingFn } from "@tanstack/react-table";
 import { ArrowDownIcon, ArrowUpIcon, Loader2 } from "lucide-react";
+import { alike } from "@/ui/lib/alike";
 import { cn } from "@/ui/lib/utils";
 import { Checkbox } from "@/ui/shadcn/checkbox";
 import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/ui/shadcn/table";
@@ -33,12 +34,14 @@ export type Empty = {
 
 type Sortable = string | number | Date;
 
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
 const compare: SortingFn<unknown> = (a, b, columnId) => {
   const x = a.getValue<Sortable>(columnId);
   const y = b.getValue<Sortable>(columnId);
   if (x instanceof Date && y instanceof Date) return x.getTime() - y.getTime();
   if (typeof x === "number" && typeof y === "number") return x - y;
-  return String(x).localeCompare(String(y), undefined, { numeric: true, sensitivity: "base" });
+  return collator.compare(String(x), String(y));
 };
 
 const control = 'button, a, input, textarea, select, label, [role="checkbox"], [role="menuitem"], [data-slot="button"], [data-slot="dropdown-menu-trigger"]';
@@ -102,19 +105,21 @@ export function DataTable<Row>({
         accessorFn: column.sorts ?? (() => ""),
         enableSorting: column.sorts !== undefined,
         sortingFn: compare as SortingFn<Row>,
-        cell: ({ row }) => column.shows(row.original),
       })),
     [columns],
   );
 
   const data = useMemo(() => (face?.state === "ready" ? face.value : []), [face]);
 
+  const sortable = columns.some((column) => column.heading === order.by && column.sorts);
+  const sorting = useMemo(() => (sortable ? [{ id: order.by, desc: order.going === "down" }] : []), [sortable, order.by, order.going]);
+
   const table = useReactTable<Row>({
     data,
     columns: defs,
     getRowId: (row) => id(row),
     state: {
-      sorting: columns.some((column) => column.heading === order.by && column.sorts) ? [{ id: order.by, desc: order.going === "down" }] : [],
+      sorting,
       globalFilter: words,
     },
     globalFilterFn: (row, _column, wanted: string) => {
@@ -130,6 +135,7 @@ export function DataTable<Row>({
     getSortedRowModel: getSortedRowModel(),
     getFilteredRowModel: getFilteredRowModel(),
     manualSorting: false,
+    autoResetAll: false,
     enableSortingRemoval: false,
   });
 
@@ -203,6 +209,32 @@ export function DataTable<Row>({
     box.current?.querySelector<HTMLElement>(`[data-at="${cursor}"]`)?.scrollIntoView({ block: "nearest" });
   }, [cursor]);
 
+  const lookKey = columns.map((column) => `${column.align ?? ""} ${column.mono ? "mono" : ""}`).join("\n");
+  const looks = useMemo<Look[]>(() => columns.map(({ align, mono }) => ({ align, mono })), [lookKey]);
+
+  const hands = useRef<Hands>({ press: () => {}, tick: () => {}, does: () => undefined });
+  useLayoutEffect(() => {
+    const byKey = new Map(shown.map((row) => [id(row), row]));
+    hands.current = {
+      press: (key, at, event) => {
+        setCursor(at);
+        const row = byKey.get(key);
+        if (!open || row === undefined || (event.target as HTMLElement).closest(control)) return;
+        if (window.getSelection()?.toString()) return;
+        open(row);
+      },
+      tick: (key, at, range) => {
+        const row = byKey.get(key);
+        if (row !== undefined) toggle(row, at, range);
+      },
+      does: (key, index, label) => {
+        const row = byKey.get(key);
+        const action = row === undefined ? undefined : actions?.(row)[index];
+        return action === undefined || action === "line" || action.label !== label ? undefined : action.does();
+      },
+    };
+  });
+
   const lead = selecting ? 1 : 0;
   const trail = actions ? 1 : 0;
   const span = columns.length + lead + trail;
@@ -242,11 +274,11 @@ export function DataTable<Row>({
                     sorted && "text-text",
                   )}
                 >
-                  {flexRender(header.column.columnDef.header, header.getContext())}
+                  {column.heading}
                   <Arrow className={cn("size-3 transition-opacity duration-quick", sorted ? "opacity-100" : "opacity-0 group-hover/sort:opacity-60")} />
                 </button>
               ) : (
-                flexRender(header.column.columnDef.header, header.getContext())
+                column.heading
               )}
             </TableHead>
           );
@@ -307,65 +339,23 @@ export function DataTable<Row>({
       shownRows.map((tableRow, at) => {
         const row = tableRow.original;
         const key = id(row);
-        const on = chosen.has(key);
-        const working = busy.has(row);
         return (
-          <TableRow
+          <DataRow
             key={key}
-            data-at={at}
-            data-state={on ? "selected" : undefined}
-            aria-selected={selecting ? on : undefined}
-            onClick={(event) => {
-              setCursor(at);
-              if (!open || (event.target as HTMLElement).closest(control)) return;
-              if (window.getSelection()?.toString()) return;
-              open(row);
-            }}
-            className={cn(
-              "group/row h-row border-line transition-colors duration-quick",
-              open && "cursor-pointer",
-              on ? "bg-accent-soft hover:bg-accent-soft data-[state=selected]:bg-accent-soft" : "hover:bg-hover",
-              cursor === at && !on && "bg-hover",
-              cursor === at && "shadow-[inset_2px_0_0_var(--accent)]",
-              !known.current.has(key) && "animate-in fade-in-0 duration-base ease-settle",
-            )}
-          >
-            {selecting && (
-              <TableCell className="w-[36px] py-0 pr-0 pl-m">
-                {working ? (
-                  <span className="flex size-4 items-center justify-center" aria-hidden>
-                    <Loader2 className="size-[14px] animate-spin text-muted" />
-                  </span>
-                ) : (
-                  <Checkbox
-                    aria-label={`Select ${key}`}
-                    checked={on}
-                    onClick={(event) => {
-                      event.preventDefault();
-                      toggle(row, at, event.shiftKey);
-                    }}
-                    className={cn(box_, anySelected ? "opacity-100" : "opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100")}
-                  />
-                )}
-              </TableCell>
-            )}
-            {tableRow.getVisibleCells().map((tableCell) => {
-              const column = columns.find((one) => one.heading === tableCell.column.id) as Column<Row>;
-              return (
-                <TableCell
-                  key={tableCell.id}
-                  className={cn(cell, "py-0 whitespace-nowrap text-body text-text", column.mono && "font-mono text-small", column.align === "end" && "text-right tabular-nums")}
-                >
-                  <div className={cn("max-w-[360px] truncate", column.align === "end" && "ml-auto")}>{flexRender(tableCell.column.columnDef.cell, tableCell.getContext())}</div>
-                </TableCell>
-              );
-            })}
-            {actions && (
-              <TableCell className="w-[44px] py-0 pr-s pl-0 text-right">
-                <ActionMenu actions={actions(row)} />
-              </TableCell>
-            )}
-          </TableRow>
+            name={key}
+            at={at}
+            cells={columns.map((column) => column.shows(row))}
+            looks={looks}
+            menu={actions?.(row)}
+            on={chosen.has(key)}
+            working={busy.has(row)}
+            here={cursor === at}
+            fresh={!known.current.has(key)}
+            selecting={selecting}
+            anySelected={anySelected}
+            opens={open !== undefined}
+            hands={hands}
+          />
         );
       })
     );
@@ -383,6 +373,104 @@ export function DataTable<Row>({
     </div>
   );
 }
+
+type Look = { align?: "start" | "end"; mono?: boolean };
+
+type Hands = {
+  press: (key: string, at: number, event: MouseEvent) => void;
+  tick: (key: string, at: number, range: boolean) => void;
+  does: (key: string, index: number, label: string) => Promise<unknown> | undefined;
+};
+
+type Line = {
+  name: string;
+  at: number;
+  cells: ReactNode[];
+  looks: Look[];
+  menu?: (Action | "line")[];
+  on: boolean;
+  working: boolean;
+  here: boolean;
+  fresh: boolean;
+  selecting: boolean;
+  anySelected: boolean;
+  opens: boolean;
+  hands: RefObject<Hands>;
+};
+
+function sameLine(a: Line, b: Line): boolean {
+  return (
+    a.name === b.name &&
+    a.at === b.at &&
+    a.on === b.on &&
+    a.working === b.working &&
+    a.here === b.here &&
+    a.selecting === b.selecting &&
+    a.anySelected === b.anySelected &&
+    a.opens === b.opens &&
+    a.looks === b.looks &&
+    alike(a.cells, b.cells) &&
+    alike(a.menu, b.menu)
+  );
+}
+
+const DataRow = memo(function DataRow({ name, at, cells, looks, menu, on, working, here, fresh, selecting, anySelected, opens, hands }: Line) {
+  const live = menu?.map((action, index) =>
+    action === "line" ? action : { ...action, does: () => hands.current.does(name, index, action.label) ?? action.does() },
+  );
+  return (
+    <TableRow
+      data-at={at}
+      data-state={on ? "selected" : undefined}
+      aria-selected={selecting ? on : undefined}
+      onClick={(event) => hands.current.press(name, at, event)}
+      className={cn(
+        "group/row h-row border-line transition-colors duration-quick",
+        opens && "cursor-pointer",
+        on ? "bg-accent-soft hover:bg-accent-soft data-[state=selected]:bg-accent-soft" : "hover:bg-hover",
+        here && !on && "bg-hover",
+        here && "shadow-[inset_2px_0_0_var(--accent)]",
+        fresh && "animate-in fade-in-0 duration-base ease-settle",
+      )}
+    >
+      {selecting && (
+        <TableCell className="w-[36px] py-0 pr-0 pl-m">
+          {working ? (
+            <span className="flex size-4 items-center justify-center" aria-hidden>
+              <Loader2 className="size-[14px] animate-spin text-muted" />
+            </span>
+          ) : (
+            <Checkbox
+              aria-label={`Select ${name}`}
+              checked={on}
+              onClick={(event) => {
+                event.preventDefault();
+                hands.current.tick(name, at, event.shiftKey);
+              }}
+              className={cn(box_, anySelected ? "opacity-100" : "opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100")}
+            />
+          )}
+        </TableCell>
+      )}
+      {cells.map((shown, index) => {
+        const look = looks[index];
+        return (
+          <TableCell
+            key={index}
+            className={cn("px-m py-0 whitespace-nowrap text-body text-text", look?.mono && "font-mono text-small", look?.align === "end" && "text-right tabular-nums")}
+          >
+            <div className={cn("max-w-[360px] truncate", look?.align === "end" && "ml-auto")}>{shown}</div>
+          </TableCell>
+        );
+      })}
+      {live && (
+        <TableCell className="w-[44px] py-0 pr-s pl-0 text-right">
+          <ActionMenu actions={live} />
+        </TableCell>
+      )}
+    </TableRow>
+  );
+}, sameLine);
 
 const box_ =
   "size-4 rounded-s border-line-strong bg-surface shadow-none transition-opacity duration-quick focus-visible:ring-[3px] focus-visible:ring-focus data-[state=checked]:border-accent data-[state=checked]:bg-accent data-[state=checked]:text-on-accent data-[state=indeterminate]:border-accent data-[state=indeterminate]:bg-accent data-[state=indeterminate]:text-on-accent dark:bg-surface dark:data-[state=checked]:bg-accent";

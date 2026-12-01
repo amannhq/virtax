@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 import { Hint } from "./button";
 
 export type Form = "ago" | "date" | "clock";
@@ -45,23 +45,56 @@ export function exactly(at: Date): string {
   return `${day(at, true)} ${two(at.getHours())}:${two(at.getMinutes())}:${two(at.getSeconds())} ${zone}`.trim();
 }
 
+type Clock = { now: number; listeners: Set<() => void>; timer?: number; subscribe: (listener: () => void) => () => void };
+
+const clocks = new Map<number, Clock>();
+
+function clockOf(every: number): Clock {
+  const known = clocks.get(every);
+  if (known !== undefined) return known;
+  const clock: Clock = {
+    now: Date.now(),
+    listeners: new Set(),
+    subscribe: (listener) => {
+      clock.listeners.add(listener);
+      if (clock.timer === undefined) {
+        clock.now = Date.now();
+        clock.timer = window.setInterval(() => {
+          clock.now = Date.now();
+          for (const each of clock.listeners) each();
+        }, every);
+      }
+      return () => {
+        clock.listeners.delete(listener);
+        if (clock.listeners.size > 0 || clock.timer === undefined) return;
+        window.clearInterval(clock.timer);
+        clock.timer = undefined;
+      };
+    },
+  };
+  clocks.set(every, clock);
+  return clock;
+}
+
+const never = () => () => {};
+
 function useNow(at: Date | undefined, ticking: boolean): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!ticking || !at) return;
-    const span = Math.abs(at.getTime() - now);
-    const wait = span < 60_000 ? 1000 : span < 3_600_000 ? 15_000 : 60_000;
-    const timer = setTimeout(() => setNow(Date.now()), wait);
-    return () => clearTimeout(timer);
-  }, [at, ticking, now]);
-  return now;
+  const span = at === undefined ? 0 : Math.abs(at.getTime() - Date.now());
+  const every = span < 60_000 ? 1000 : span < 3_600_000 ? 15_000 : 60_000;
+  const live = ticking && at !== undefined;
+  useSyncExternalStore(live ? clockOf(every).subscribe : never, () => (live ? clockOf(every).now : 0));
+  return Date.now();
+}
+
+function Exactly({ at }: { at: Date }) {
+  return <>{exactly(at)}</>;
 }
 
 export function Moment({ at, form }: { at: Date | undefined; form: Form }) {
   const now = useNow(at, form === "ago");
   if (!at) return <span className="text-faint">—</span>;
   return (
-    <Hint says={exactly(at)}>
+    <Hint says={<Exactly at={at} />}>
       <time dateTime={at.toISOString()} className="whitespace-nowrap tabular-nums">
         {written(at, form, now)}
       </time>

@@ -20,11 +20,7 @@ const columns: Column<Point>[] = [
   { heading: "State", shows: (point) => <PointMark point={point} />, waits: "mark" },
   { heading: "Disks", shows: (point) => point.disks.length, waits: "number", align: "end" },
   { heading: "Made", shows: (point) => <Moment at={new Date(point.made)} form="ago" />, sorts: (point) => point.made, waits: "word" },
-  { heading: "Labels", shows: (point) => (
-      <div className="w-[144px]">
-        <Labels labels={point.labels} tags={point.tags} />
-      </div>
-    ), waits: "chips" },
+  { heading: "Labels", shows: (point) => <Labels labels={point.labels} tags={point.tags} />, waits: "chips" },
 ];
 
 export function MachinePoints({ machine }: { machine: Placed }) {

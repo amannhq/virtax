@@ -76,11 +76,12 @@ export function SelectField<T>({
   const named = labelled(label, optional);
   const key = keyOf(options, chosen);
   const pick = (next: string) => choose(valueOf(options, next));
+  const naming: Naming = bare ? { "aria-label": named } : { "aria-labelledby": `${id}-label` };
 
   const control =
     shape === "menu" ? (
       options.length > 8 ? (
-        <Found id={id} named={named} options={options} chosen={key} pick={pick} none={none} className={triggerClassName} />
+        <Found id={id} named={named} bare={bare} options={options} chosen={key} pick={pick} none={none} className={triggerClassName} />
       ) : (
         <Select value={key === nothing && none === undefined ? "" : key} onValueChange={pick}>
           <SelectTrigger id={id} aria-label={bare ? named : undefined} className={cn(fieldBox, "h-control w-full gap-s px-s py-0 text-body data-[size=default]:h-control [&_svg:not([class*='text-'])]:text-faint", triggerClassName)}>
@@ -101,9 +102,9 @@ export function SelectField<T>({
         </Select>
       )
     ) : shape === "segments" ? (
-      <Segments id={id} options={options} chosen={key} pick={pick} none={none} />
+      <Segments naming={naming} options={options} chosen={key} pick={pick} none={none} />
     ) : (
-      <Cards id={id} options={options} chosen={key} pick={pick} none={none} />
+      <Cards naming={naming} options={options} chosen={key} pick={pick} none={none} />
     );
 
   if (bare) return control;
@@ -117,9 +118,12 @@ export function SelectField<T>({
   );
 }
 
+type Naming = { "aria-label": string } | { "aria-labelledby": string };
+
 function Found<T>({
   id,
   named,
+  bare,
   options,
   chosen,
   pick,
@@ -128,6 +132,7 @@ function Found<T>({
 }: {
   id: string;
   named: string;
+  bare?: boolean;
   options: Offered<T>[];
   chosen: string;
   pick: (key: string) => void;
@@ -160,6 +165,7 @@ function Found<T>({
           type="button"
           role="combobox"
           aria-expanded={open}
+          aria-label={bare ? named : undefined}
           className={cn(fieldBox, "flex h-control w-full items-center justify-between gap-s px-s text-left", className)}
         >
           <span className="truncate">{shown}</span>
@@ -179,7 +185,7 @@ function Found<T>({
   );
 }
 
-function Segments<T>({ id, options, chosen, pick, none }: { id: string; options: Offered<T>[]; chosen: string; pick: (key: string) => void; none?: string }) {
+function Segments<T>({ naming, options, chosen, pick, none }: { naming: Naming; options: Offered<T>[]; chosen: string; pick: (key: string) => void; none?: string }) {
   const bar = useRef<HTMLDivElement>(null);
   const [place, setPlace] = useState<{ left: number; width: number } | undefined>();
   const items: { key: string; label: string; off?: string }[] = [
@@ -204,7 +210,7 @@ function Segments<T>({ id, options, chosen, pick, none }: { id: string; options:
       type="single"
       value={chosen === nothing && none === undefined ? "" : chosen}
       onValueChange={(next) => next !== "" && pick(next)}
-      aria-labelledby={`${id}-label`}
+      {...naming}
       className="relative flex h-control w-fit gap-0 rounded-m bg-sunken p-hair"
     >
       {place && (
@@ -230,7 +236,7 @@ function Segments<T>({ id, options, chosen, pick, none }: { id: string; options:
   );
 }
 
-function Cards<T>({ id, options, chosen, pick, none }: { id: string; options: Offered<T>[]; chosen: string; pick: (key: string) => void; none?: string }) {
+function Cards<T>({ naming, options, chosen, pick, none }: { naming: Naming; options: Offered<T>[]; chosen: string; pick: (key: string) => void; none?: string }) {
   const items: { key: string; label: string; says?: string; off?: string }[] = [
     ...(none !== undefined ? [{ key: nothing, label: none }] : []),
     ...options.map((option, at) => ({ key: String(at), label: option.label, says: option.says, off: option.off })),
@@ -239,7 +245,7 @@ function Cards<T>({ id, options, chosen, pick, none }: { id: string; options: Of
     <RadioGroup
       value={chosen === nothing && none === undefined ? "" : chosen}
       onValueChange={pick}
-      aria-labelledby={`${id}-label`}
+      {...naming}
       className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-s"
     >
       {items.map((item) => {

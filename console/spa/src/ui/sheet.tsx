@@ -1,10 +1,47 @@
-import { useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Dialog as SheetPrimitive } from "radix-ui";
 import { Sheet as ShadcnSheet, SheetTitle } from "@/ui/shadcn/sheet";
 import { Button } from "./button";
 import { Confirm } from "./confirm";
 
 export type Breadth = "narrow" | "wide";
+
+type Placed = { me: string; depth: number; since: number };
+
+let stack: Placed[] = [];
+let counted = 0;
+const watchers = new Set<() => void>();
+
+function restack(next: Placed[]) {
+  stack = next;
+  for (const watcher of watchers) watcher();
+}
+
+function watch(watcher: () => void) {
+  watchers.add(watcher);
+  return () => {
+    watchers.delete(watcher);
+  };
+}
+
+function top(): string | undefined {
+  return stack.reduce<Placed | undefined>((best, one) => (best === undefined || one.depth > best.depth || (one.depth === best.depth && one.since > best.since) ? one : best), undefined)?.me;
+}
+
+const Depth = createContext(0);
+
+function useTopmost(open: boolean, depth: number): boolean {
+  const me = useId();
+  useEffect(() => {
+    if (!open) return;
+    restack([...stack.filter((one) => one.me !== me), { me, depth, since: ++counted }]);
+    return () => restack(stack.filter((one) => one.me !== me));
+  }, [me, open, depth]);
+  return useSyncExternalStore(watch, () => {
+    const now = top();
+    return now === undefined || now === me;
+  });
+}
 
 export function Sheet({
   title,
@@ -36,11 +73,15 @@ export function Sheet({
     setTimeout(close, 240);
   };
   const leave = () => (unsaved ? setAsking(true) : shut());
+  const depth = useContext(Depth);
+  const topmost = useTopmost(open, depth);
 
   return (
     <ShadcnSheet open={open} onOpenChange={(opened) => !opened && leave()}>
       <SheetPrimitive.Portal>
-        <SheetPrimitive.Overlay className="fixed inset-0 z-sheet bg-overlay/50 duration-240 ease-settle data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:animate-in data-[state=open]:fade-in-0" />
+        <SheetPrimitive.Overlay
+          className={`fixed inset-0 z-sheet bg-overlay/50 duration-240 ease-settle data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:animate-in data-[state=open]:fade-in-0 ${topmost ? "" : "opacity-0"}`}
+        />
         <SheetPrimitive.Content
           aria-describedby={undefined}
           onOpenAutoFocus={(event) => {
@@ -48,7 +89,13 @@ export function Sheet({
             (event.currentTarget as HTMLElement | null)?.focus();
           }}
           onInteractOutside={(event) => {
-            if (asking) event.preventDefault();
+            if (asking || !topmost) event.preventDefault();
+          }}
+          onEscapeKeyDown={(event) => {
+            if (!topmost) event.preventDefault();
+          }}
+          onFocusOutside={(event) => {
+            if (!topmost) event.preventDefault();
           }}
           className={`fixed inset-y-0 right-0 z-sheet [--behind:var(--raised)] flex h-full max-w-[calc(100vw-40px)] flex-col border-l border-raised-border bg-raised text-text shadow-sheet outline-none duration-240 ease-settle data-[state=closed]:animate-out data-[state=closed]:slide-out-to-right data-[state=open]:animate-in data-[state=open]:slide-in-from-right ${
             breadth === "wide" ? "w-wide" : "w-sheet"
@@ -73,7 +120,9 @@ export function Sheet({
             </div>
             {tabs}
           </header>
-          <div className="min-h-0 flex-1 overflow-y-auto p-xl">{children}</div>
+          <div className="min-h-0 flex-1 overflow-y-auto p-xl">
+            <Depth.Provider value={depth + 1}>{children}</Depth.Provider>
+          </div>
         </SheetPrimitive.Content>
       </SheetPrimitive.Portal>
       {asking && (

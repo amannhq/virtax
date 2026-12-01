@@ -13,12 +13,22 @@ export function Tabs<Key extends string>({ tabs, current, choose }: { tabs: Tab<
     if (!element) return;
     const measure = () => {
       const active = element.querySelector<HTMLElement>("[data-state=active]");
-      if (active) setUnder({ left: active.offsetLeft, width: active.offsetWidth });
+      if (!active) return;
+      const outer = element.getBoundingClientRect();
+      const inner = active.getBoundingClientRect();
+      const next = { left: inner.left - outer.left - element.clientLeft + element.scrollLeft, width: inner.width };
+      setUnder((now) => (now && Math.abs(now.left - next.left) < 0.1 && Math.abs(now.width - next.width) < 0.1 ? now : next));
     };
     measure();
     const watching = new ResizeObserver(measure);
     watching.observe(element);
-    return () => watching.disconnect();
+    for (const trigger of element.querySelectorAll("[role=tab]")) watching.observe(trigger);
+    let gone = false;
+    void document.fonts?.ready.then(() => !gone && measure());
+    return () => {
+      gone = true;
+      watching.disconnect();
+    };
   }, [current, tabs]);
 
   return (

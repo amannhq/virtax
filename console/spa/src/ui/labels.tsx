@@ -2,6 +2,10 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "@/ui/shadcn/badge";
 import { Hint } from "./button";
 
+const widest = 240;
+const gap = 4;
+const more = 40;
+
 const chip = "h-5 shrink-0 gap-0 rounded-s border-0 bg-sunken px-xs py-hair font-mono text-small! leading-4 font-regular text-text";
 
 function Chip({ children }: { children: ReactNode }) {
@@ -39,16 +43,14 @@ export function Labels({ labels, tags, fit = "line" }: { labels?: Record<string,
     const element = box.current;
     if (!element) return;
     const measure = () => {
-      const row = element.querySelector<HTMLElement>("[data-measure]");
-      const whole = row?.scrollWidth ?? 0;
+      const sizes = [...element.querySelectorAll<HTMLElement>("[data-measure] > [data-slot=badge]")].map((each) => each.getBoundingClientRect().width);
+      const whole = Math.ceil(sizes.reduce((sum, size, index) => sum + size + (index > 0 ? gap : 0), 0));
       setNatural(whole);
-      const width = Math.min(element.clientWidth || whole, whole, 320);
-      const sizes = [...element.querySelectorAll<HTMLElement>("[data-measure] > [data-slot=badge]")].map((each) => each.offsetWidth);
-      const more = 40;
+      const width = Math.min(element.clientWidth || whole, whole, widest) + 0.5;
       let used = 0;
       let count = 0;
       for (const [index, size] of sizes.entries()) {
-        const next = used + (count > 0 ? 4 : 0) + size;
+        const next = used + (count > 0 ? gap : 0) + size;
         const room = index === sizes.length - 1 ? width : width - more;
         if (next > room) break;
         used = next;
@@ -76,7 +78,7 @@ export function Labels({ labels, tags, fit = "line" }: { labels?: Record<string,
 
   const rest = chips.length - fits;
   return (
-    <div ref={box} style={{ width: natural === undefined ? undefined : Math.min(natural, 320) }} className="relative flex max-w-full min-w-0 items-center gap-xs overflow-hidden">
+    <div ref={box} style={{ width: natural === undefined ? undefined : Math.min(natural, widest) }} className="relative flex max-w-[min(100%,240px)] min-w-0 items-center gap-xs overflow-hidden">
       <div data-measure aria-hidden className="invisible absolute top-0 left-0 flex gap-xs">
         {chips.map((each) => (
           <Chip key={each.key}>{each.shown}</Chip>

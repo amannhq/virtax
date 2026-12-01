@@ -1,4 +1,4 @@
-import { cloneElement, createContext, useContext, useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
+import { cloneElement, createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { Loader2 } from "lucide-react";
 import { cn } from "@/ui/lib/utils";
 import { Button as ShadcnButton } from "@/ui/shadcn/button";
@@ -12,10 +12,19 @@ export type Size = "small" | "normal";
 
 export const InDialog = createContext(false);
 
-export function Hint({ says, children }: { says?: ReactNode; children: ReactElement }) {
-  const [armed, setArmed] = useState(false);
-  if (says === undefined || says === null || says === false || says === "") return children;
+export function Hint({ says, ready = false, children }: { says?: ReactNode; ready?: boolean; children: ReactElement }) {
+  const [armed, setArmed] = useState(ready);
+  const [open, setOpen] = useState(false);
+  const focusing = useRef(false);
+  const node = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!armed || !focusing.current) return;
+    focusing.current = false;
+    node.current?.focus();
+  }, [armed]);
+  const quiet = says === undefined || says === null || says === false || says === "";
   if (!armed) {
+    if (quiet) return children;
     const own = children.props as { onPointerEnter?: (event: unknown) => void; onFocus?: (event: unknown) => void };
     return cloneElement(children as ReactElement<Record<string, unknown>>, {
       onPointerEnter: (event: unknown) => {
@@ -24,20 +33,25 @@ export function Hint({ says, children }: { says?: ReactNode; children: ReactElem
       },
       onFocus: (event: unknown) => {
         own.onFocus?.(event);
+        focusing.current = true;
         setArmed(true);
       },
     });
   }
   return (
     <TooltipProvider delayDuration={400}>
-      <Tooltip>
-        <TooltipTrigger asChild>{children}</TooltipTrigger>
-        <TooltipContent
-          sideOffset={4}
-          className="z-menu! max-w-[320px] rounded-m bg-text px-s py-xs text-small text-canvas [&>span>svg]:bg-text [&>span>svg]:fill-text"
-        >
-          {says}
-        </TooltipContent>
+      <Tooltip open={open && !quiet} onOpenChange={setOpen}>
+        <TooltipTrigger asChild ref={node}>
+          {children}
+        </TooltipTrigger>
+        {!quiet && (
+          <TooltipContent
+            sideOffset={4}
+            className="z-menu! max-w-[320px] rounded-m bg-text px-s py-xs text-small text-canvas [&>span>svg]:bg-text [&>span>svg]:fill-text"
+          >
+            {says}
+          </TooltipContent>
+        )}
       </Tooltip>
     </TooltipProvider>
   );
@@ -101,6 +115,7 @@ export function Button({
       disabled={blocked}
       aria-busy={working || undefined}
       data-working={working || undefined}
+      data-emphasis={emphasis}
       onClick={press}
       className={cn(
         "gap-xs rounded-m px-m font-sans text-body font-medium transition-[background-color,color,filter,border-color] duration-quick ease-settle active:brightness-90 focus-visible:border-transparent focus-visible:ring-[3px] focus-visible:ring-focus disabled:opacity-50 has-[>svg]:px-m [&_svg:not([class*='size-'])]:size-4",
