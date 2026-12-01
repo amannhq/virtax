@@ -1024,6 +1024,7 @@ mod tests {
         cluster::Placed {
             id: "mac-1".into(),
             from: None,
+            moving: None,
             shape: Some(machine::Shape {
                 cpus: 2,
                 memory: 2 << 30,
