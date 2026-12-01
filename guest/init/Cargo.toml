@@ -20,6 +20,7 @@ guest = []
 bytes.workspace = true
 http-body.workspace = true
 libc.workspace = true
+thiserror.workspace = true
 libloading.workspace = true
 nix = { workspace = true, features = ["dir", "mount", "net", "signal", "term", "process", "user"] }
 prost.workspace = true

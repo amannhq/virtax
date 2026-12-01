@@ -43,6 +43,7 @@ struct Running {
 #[derive(Default)]
 struct State {
     begun: Option<BeginRequest>,
+    known: crate::nets::Known,
     dropped: bool,
     mounted: Vec<Mount>,
     stopping: bool,
@@ -51,6 +52,7 @@ struct State {
 }
 
 struct Changed {
+    known: crate::nets::Known,
     dropped: bool,
     mounted: Vec<Mount>,
     unmounted: Vec<Mount>,
@@ -62,7 +64,9 @@ impl Changed {
         wanted: Vec<Mount>,
         gone: Vec<Mount>,
         files: &[virtax_init_proto::init::File],
+        nets: &[virtax_init_proto::init::NetSettings],
     ) -> io::Result<()> {
+        self.known.set(nets).map_err(io::Error::other)?;
         let devices = Devices::open()?;
         if !self.dropped {
             disks::drop_into_image(&devices)?;
@@ -76,6 +80,7 @@ impl Changed {
             disks::mount_at(&devices, &mount.block, Path::new(&mount.at))?;
             self.mounted.push(mount);
         }
+        self.known.name_servers(Path::new("/"))?;
         write_files(files)
     }
 }
@@ -204,6 +209,7 @@ impl Machine {
         let machine = Arc::new(Self {
             state: Mutex::new(State {
                 begun: handoff.begun,
+                known: crate::nets::Known::default(),
                 dropped: handoff.dropped,
                 mounted: handoff.mounted,
                 stopping: handoff.stopping,
@@ -362,9 +368,14 @@ impl Machine {
 
     async fn begin(self: &Arc<Self>, request: BeginRequest) -> Result<BeginAnswer, Status> {
         let _serial = self.serial.lock().await;
-        let (dropped, mounted, stopping) = {
+        let (dropped, mounted, stopping, known) = {
             let state = self.state();
-            (state.dropped, state.mounted.clone(), state.stopping)
+            (
+                state.dropped,
+                state.mounted.clone(),
+                state.stopping,
+                state.known.clone(),
+            )
         };
         if stopping {
             return Err(Status::unavailable("the machine is stopping"));
@@ -381,13 +392,15 @@ impl Machine {
             .cloned()
             .collect();
         let files = request.files.clone();
+        let nets = request.nets.clone();
         let changed = tokio::task::spawn_blocking(move || {
             let mut changed = Changed {
+                known,
                 dropped,
                 mounted: Vec::new(),
                 unmounted: Vec::new(),
             };
-            let done = changed.make(wanted, gone, &files);
+            let done = changed.make(wanted, gone, &files, &nets);
             (changed, done)
         })
         .await
@@ -396,6 +409,7 @@ impl Machine {
             let mut state = self.state();
             let (changed, done) = changed;
             state.dropped = changed.dropped;
+            state.known = changed.known;
             state
                 .mounted
                 .retain(|mount| !changed.unmounted.contains(mount));

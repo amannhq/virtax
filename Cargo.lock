@@ -5207,6 +5207,7 @@ dependencies = [
  "sha2 0.11.1",
  "signal-hook",
  "tempfile",
+ "thiserror",
  "tokio",
  "tokio-stream",
  "tokio-util",
