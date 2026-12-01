@@ -2630,6 +2630,8 @@ fn local_copies_of_what_is_in_the_pool_are_dropped_while_reads_go_on_and_read_ba
     settle(&engine);
     let layers = place.dir.path().join("worker-0").join("layers");
     let before = on_disk(&layers);
+    let total = 64 << 30;
+    engine.room_seen(3 << 29, 0, total);
 
     let stop = AtomicBool::new(false);
     let freed = thread::scope(|scope| {
@@ -2652,6 +2654,7 @@ fn local_copies_of_what_is_in_the_pool_are_dropped_while_reads_go_on_and_read_ba
         freed
     });
     let after = on_disk(&layers);
+    engine.room_seen(total, 0, total);
     assert!(freed > 0, "something was dropped");
     assert!(
         after + freed / 2 <= before,
