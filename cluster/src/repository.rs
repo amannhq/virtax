@@ -75,6 +75,25 @@ impl Repository {
     pub fn subscribe(&self) -> Option<broadcast::Receiver<Agreed>> {
         self.shared.as_ref().map(|shared| shared.agreed())
     }
+
+    /// Follows this node's copy of the agreed state: it moves on with every
+    /// change applied and with every snapshot installed, which no agreed
+    /// change announces. `None` on a node that keeps no copy.
+    pub fn moves(&self) -> Option<Moves> {
+        self.shared.as_ref().map(|shared| Moves(shared.watch()))
+    }
+}
+
+/// This node's copy of the agreed state moving on; see [`Repository::moves`].
+pub struct Moves(tokio::sync::watch::Receiver<crate::raft::Current>);
+
+impl Moves {
+    /// Waits until the copy has moved on since it was last looked at, and
+    /// says where it is now; `None` once the node is gone.
+    pub async fn moved(&mut self) -> Option<Position> {
+        self.0.changed().await.ok()?;
+        Some(self.0.borrow_and_update().at)
+    }
 }
 
 pub struct Changes(Option<BroadcastStream<Agreed>>);

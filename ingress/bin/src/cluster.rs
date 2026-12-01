@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use virtax_cluster::configuration::SecretKey;
 use virtax_cluster::proto::{self, learner};
@@ -60,19 +60,17 @@ pub fn learn(
     stop: CancellationToken,
 ) -> Learned {
     let (send, learned) = watch::channel(Arc::new(current(&repository, kek.as_ref(), &ranges)));
-    let Some(mut agreed) = repository.subscribe() else {
+    let Some(mut moves) = repository.moves() else {
         return learned;
     };
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 () = stop.cancelled() => return,
-                next = agreed.recv() => match next {
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => return,
+                moved = moves.moved() => if moved.is_none() {
+                    return;
                 },
             }
-            while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) = agreed.try_recv() {}
             let view = current(&repository, kek.as_ref(), &ranges);
             tracing::info!(
                 at = view.at,
