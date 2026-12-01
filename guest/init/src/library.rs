@@ -119,6 +119,7 @@ async fn serve(root: &Root) -> (Ended, Handoff) {
     }
     crate::comeback::start();
     let listening = tokio::spawn(crate::comeback::listen());
+    let onlining = tokio::spawn(crate::processors::online());
     let replacing = Arc::new(Notify::new());
     let swap = Swap {
         library: root.library.clone(),
@@ -162,6 +163,7 @@ async fn serve(root: &Root) -> (Ended, Handoff) {
         () = told => tracing::warn!("calls still open after the grace period; dropping them"),
     }
     listening.abort();
+    onlining.abort();
     let reason = ended.borrow().unwrap_or(Ended::Ended);
     (reason, machine.hand_off().await)
 }

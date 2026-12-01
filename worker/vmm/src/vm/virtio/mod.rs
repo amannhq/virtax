@@ -1,4 +1,5 @@
 pub mod block;
+pub mod mem;
 pub mod net;
 pub mod pmem;
 pub mod tap;
@@ -109,6 +110,10 @@ pub trait Backend: Send {
     fn reset(&mut self);
     fn adopt(&mut self, _saved: &[u8]) -> bool {
         false
+    }
+    fn save_more(&self, _device: &mut saved::Device) {}
+    fn restore_more(&mut self, _device: &saved::Device) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 
@@ -516,7 +521,7 @@ impl Transport {
                     }),
             })
             .collect();
-        Ok(saved::Device {
+        let mut device = saved::Device {
             kind: self.label.kind.into(),
             name: self.label.name.clone(),
             config: self.config.bytes().to_vec(),
@@ -537,7 +542,17 @@ impl Transport {
                 self.backend.read_config(0, &mut config);
                 config
             },
-        })
+            plugged: None,
+        };
+        self.backend.save_more(&mut device);
+        Ok(device)
+    }
+
+    pub fn config_changed(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.config_vector != NO_VECTOR {
+            self.msix.trigger(self.config_vector);
+        }
     }
 
     pub fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()> {
@@ -548,6 +563,9 @@ impl Transport {
             device.name
         );
         self.stale = self.backend.adopt(&device.device_config);
+        self.backend
+            .restore_more(device)
+            .with_context(|| format!("{name} cannot take its state back"))?;
         let transport = device
             .transport
             .as_ref()
@@ -701,6 +719,10 @@ impl Function for Transport {
 
     fn restore(&mut self, device: &saved::Device) -> anyhow::Result<()> {
         Self::restore(self, device)
+    }
+
+    fn config_changed(&mut self) {
+        Self::config_changed(self);
     }
 }
 
