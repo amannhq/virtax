@@ -21,6 +21,7 @@ use crate::memory::Made;
 use crate::state::{Boot, Net, Shape, Source, Step, Stretch, Wanted};
 
 mod alter;
+mod machines;
 mod services;
 
 const MIB: u64 = 1 << 20;
@@ -526,6 +527,7 @@ struct Here {
     warming_slowly: BTreeSet<String>,
     saving_slowly: bool,
     keeping_fails: bool,
+    keeping_nothing: bool,
 }
 
 type Told = Result<wire::TalkAnswer, Status>;
@@ -591,10 +593,11 @@ impl FakeStorage {
                 }))]
             }
             O::Keep(keep) => {
-                self.kept
-                    .lock()
-                    .unwrap()
-                    .insert(keep.point.clone(), keep.state);
+                let state = match self.here.lock().unwrap().keeping_nothing {
+                    true => Vec::new(),
+                    false => keep.state,
+                };
+                self.kept.lock().unwrap().insert(keep.point.clone(), state);
                 vec![told(wire::told::Told::Kept(wire::TellKept {
                     point: keep.point,
                 }))]
@@ -3386,6 +3389,7 @@ struct Bench {
     processes: Arc<FakeProcesses>,
     memory: FakeMemory,
     here: Arc<Mutex<Here>>,
+    kept: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     stop: CancellationToken,
     working: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -3404,9 +3408,10 @@ impl Bench {
         let stop = CancellationToken::new();
         let link_at = directory.path().join("link.sock");
         let here: Arc<Mutex<Here>> = Arc::default();
+        let kept: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
         let storage = FakeStorage {
             cluster: local.clone(),
-            kept: Arc::default(),
+            kept: kept.clone(),
             here: here.clone(),
             lives: Arc::default(),
         };
@@ -3447,6 +3452,7 @@ impl Bench {
             processes,
             memory,
             here,
+            kept,
             stop,
             working,
         }

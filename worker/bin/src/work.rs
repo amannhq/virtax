@@ -34,6 +34,7 @@ const WARMING: Duration = Duration::from_secs(120);
 const DROPPING: Duration = Duration::from_secs(60);
 const FETCHING: Duration = Duration::from_secs(120);
 const KNOWING: Duration = Duration::from_secs(30);
+const STATE_AGAIN: Duration = Duration::from_secs(30);
 const LOCAL_EVERY: Duration = Duration::from_secs(60);
 const STILL_AFTER: Duration = Duration::from_secs(10);
 const MOVING_ON: Duration = Duration::from_secs(120);
@@ -169,6 +170,7 @@ struct Shared<C, P> {
     expecting: Mutex<BTreeMap<MachineId, Expected>>,
     using: Mutex<BTreeMap<MemoryLayerName, usize>>,
     routed: Mutex<Option<virtax_network::Routes>>,
+    called_off: Mutex<BTreeSet<MachineId>>,
     guests: crate::services::Guests,
     library: Option<crate::services::library::Library>,
     wake: tokio::sync::mpsc::UnboundedSender<()>,
@@ -380,6 +382,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 expecting: Mutex::default(),
                 using: Mutex::default(),
                 routed: Mutex::default(),
+                called_off: Mutex::default(),
                 guests: crate::services::Guests::default(),
                 library: None,
                 wake,
@@ -1055,8 +1058,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 if self.parts.link.heard.read(|heard| done(&state, heard)) {
                     return Ok(());
                 }
-                if let Some((order, why)) = self.parts.link.heard.failure(&of) {
-                    bail!("the storage server says {order:?} failed: {why}");
+                if let Some((_, why)) = self.parts.link.heard.failure(&of) {
+                    bail!("the storage server refused what was waited for ({what}): {why}");
                 }
                 tokio::select! {
                     _ = changes.changed() => {}
@@ -1431,6 +1434,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         wanted: &Machine,
     ) -> anyhow::Result<()> {
         let local = self.running.as_ref().map(|running| running.phase);
+        if wanted.wanted != Phase::Hibernated {
+            lock(&self.called_off).remove(id);
+        }
         match (local, wanted.wanted) {
             (None, Phase::Running | Phase::Paused) => {
                 self.start(state, id, wanted).await?;
@@ -1482,6 +1488,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 self.order(id, Steer::Stop { power_button }).await?;
                 self.give_up_machine(id, Leaving::Stays).await?;
                 self.report(id, Phase::Stopped);
+            }
+            (Some(phase @ (Phase::Running | Phase::Paused)), Phase::Hibernated)
+                if lock(&self.called_off).contains(id) =>
+            {
+                if phase == Phase::Running {
+                    self.alter(state, id, wanted).await;
+                    self.tell(id, wanted);
+                }
             }
             (Some(_), Phase::Hibernated) => {
                 self.hibernate(state, id).await?;
@@ -2128,6 +2142,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// Orders the storage server to keep `point`'s state, once this worker's
     /// copy of the state knows the point, so that it can answer for it.
     fn keep(&self, point: &PointId, taken: &Taken) {
+        if taken.state.0.is_empty() {
+            tracing::error!(%point, "a point's state is not kept without its bytes");
+            return;
+        }
         self.parts.link.order(Order::Keep {
             point: point.clone(),
             state: taken.state.clone(),
@@ -2145,7 +2163,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .map(|(point, found)| (point.clone(), found.taken.clone()))
             .unwrap_or_else(|| (PointId::from(fresh(&id.0)), None));
         let taken = match taken {
-            Some(taken) => {
+            Some(mut taken) => {
                 let kept = state
                     .points
                     .get(&point)
@@ -2156,8 +2174,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         .heard
                         .read(|heard| heard.kept.contains(&point));
                 if !kept {
-                    tracing::info!(%id, %point, "the hibernation's state is not kept yet; the storage server is ordered to keep it again");
-                    self.keep(&point, &taken);
+                    match self.state_again().await {
+                        Ok(again) => {
+                            tracing::info!(%id, %point, "the hibernation's state is not kept yet; it is taken again from the vmm and the storage server is ordered to keep it");
+                            taken.state = again;
+                            self.keep(&point, &taken);
+                        }
+                        Err(error) => return self.call_off(state, id, &error).await,
+                    }
                 }
                 taken
             }
@@ -2193,9 +2217,93 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         .context(
             "the machine stays held here, paused, until its hibernation is safe in the pool",
         )?;
+        if let Err(error) = self.read_back(&point, &taken.state).await {
+            return self.call_off(state, id, &error).await;
+        }
         self.give_up_machine(id, Leaving::Leaves).await?;
         self.report(id, Phase::Hibernated);
         Ok(())
+    }
+
+    /// Reads back the state the storage server says it keeps for `point`:
+    /// a machine is given up only once its hibernation's state comes back
+    /// from the pool as the bytes its vmm gave.
+    async fn read_back(&self, point: &PointId, sent: &Saved) -> anyhow::Result<()> {
+        if sent.0.is_empty() {
+            bail!("no state was taken for it");
+        }
+        let kept = self.fetch(point).await?;
+        if kept != *sent {
+            bail!(
+                "what the pool keeps for its point {point} is {} bytes, not the {} bytes saved",
+                kept.0.len(),
+                sent.0.len()
+            );
+        }
+        Ok(())
+    }
+
+    /// The state of the machine, taken again from its vmm, which still holds
+    /// it paused as its hibernation left it. The bytes are never in the
+    /// cluster's state, so a hibernation that is carried on has to take them
+    /// again; the vmm is given [`STATE_AGAIN`] to give them.
+    async fn state_again(&mut self) -> anyhow::Result<Saved> {
+        let running = self
+            .running
+            .as_mut()
+            .ok_or_else(|| anyhow!("it has no vmm on this worker any more"))?;
+        if running.phase != Phase::Paused {
+            bail!("it has run on since its state was taken");
+        }
+        let since = Instant::now();
+        loop {
+            let left = STATE_AGAIN.saturating_sub(since.elapsed());
+            let why =
+                match tokio::time::timeout(left, running.orders.save(vmm::SaveRequest {})).await {
+                    Ok(Ok(saved)) if !saved.get_ref().bytes.is_empty() => {
+                        return Ok(Saved(saved.into_inner().bytes));
+                    }
+                    Ok(Ok(_)) => "its vmm gave it empty".to_owned(),
+                    Ok(Err(status)) => format!("its vmm did not give it: {}", status.message()),
+                    Err(_) => format!(
+                        "its vmm did not give it within {} seconds",
+                        STATE_AGAIN.as_secs()
+                    ),
+                };
+            if since.elapsed() + ASKING >= STATE_AGAIN {
+                bail!(why);
+            }
+            tracing::warn!("the machine's state is asked of its vmm again: {why}");
+            tokio::time::sleep(ASKING).await;
+        }
+    }
+
+    /// Calls off the hibernation of `id`, whose state could not be taken
+    /// again: the machine goes on as the cluster last knew it, running or
+    /// paused, and says why it is not hibernated. The wish that stands is
+    /// not tried again on this worker; once the machine is wanted otherwise,
+    /// a later wish to hibernate it is.
+    async fn call_off(
+        &mut self,
+        state: &State,
+        id: &MachineId,
+        why: &anyhow::Error,
+    ) -> anyhow::Result<()> {
+        let before = state
+            .machines
+            .get(id)
+            .map_or(Phase::Running, |machine| machine.phase);
+        self.look(id).await;
+        let paused = self
+            .running
+            .as_ref()
+            .is_some_and(|running| running.phase == Phase::Paused);
+        if before == Phase::Running && paused {
+            self.order(id, Steer::Resume).await?;
+        }
+        lock(&self.called_off).insert(id.clone());
+        tracing::warn!(%id, "the hibernation is called off: {why:#}");
+        bail!("its hibernation was called off: its state could not be saved: {why}")
     }
 
     async fn move_out(
