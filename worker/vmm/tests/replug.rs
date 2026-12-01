@@ -143,7 +143,7 @@ async fn until_seen(console: &mut Console, vm: &Vm, wanted: &str, gone: &str) ->
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine with nets: needs root, KVM, the taps and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT, VIRTAX_TRY_TAPS"]
-async fn a_net_whose_address_changed_is_unplugged_and_plugged_in_again() {
+async fn a_machine_booted_by_kernel_keeps_its_net_when_carried_on_and_nets_plug_in_and_out() {
     virtax_program::logs();
     let taps: Vec<String> = wanted("VIRTAX_TRY_TAPS")
         .split(',')
@@ -235,9 +235,10 @@ async fn a_net_whose_address_changed_is_unplugged_and_plugged_in_again() {
         .await
         .unwrap()
     };
-    let after = until_seen(&mut console, &vm, "02:00:0a:40:00:02", "02:00:0a:40:00:03").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let after = until_seen(&mut console, &vm, "02:00:0a:40:00:03", "02:00:0a:40:00:02").await;
     println!(
-        "\nvirtax-try: carried on under 10.64.0.2 and {:?} later it has {after}",
+        "\nvirtax-try: carried on under 10.64.0.2 and {:?} later the machine keeps its device, {after}; init changes it in place",
         carried.elapsed()
     );
     let logged = console
@@ -272,7 +273,7 @@ async fn a_net_whose_address_changed_is_unplugged_and_plugged_in_again() {
         asked.elapsed()
     );
     assert_eq!(ejected, Ejected::ByTheMachine);
-    let without = until_seen(&mut console, &vm, "02:00:0a:40:00:02", "02:00:0a:40:00:09").await;
+    let without = until_seen(&mut console, &vm, "02:00:0a:40:00:03", "02:00:0a:40:00:09").await;
     println!("virtax-try: after the unplug the machine has {without}");
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
 }

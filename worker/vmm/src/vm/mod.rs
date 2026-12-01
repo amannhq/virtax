@@ -408,7 +408,10 @@ impl Vm {
         let processors = Processors::start(vcpus, buses.clone(), endings)?;
         if let Beginning::Carry(_) = beginning {
             arch::tell(&vm, &hotplug).context("cannot tell the machine it was carried on")?;
-            let stale = lock(&root).stale();
+            let stale = match fittings.boot {
+                crate::fitting::Boot::Firmware { .. } => lock(&root).stale(),
+                crate::fitting::Boot::Kernel { .. } => Vec::new(),
+            };
             for (slot, label) in stale {
                 let Some(net) = machine
                     .nets
