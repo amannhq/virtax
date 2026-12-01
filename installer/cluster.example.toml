@@ -1,5 +1,5 @@
 # Example Virtax cluster specification for `virtax-install up cluster.toml`.
-# Copy this file to `cluster.toml`, fill in your hosts and NVMe-oF storage, and run:
+# Generate this file with `virtax-install init`, fill in your hosts and NVMe-oF storage, and run:
 #   ./virtax-install up cluster.toml --dry-run
 #   ./virtax-install up cluster.toml
 
@@ -52,13 +52,15 @@ at = "10.20.63.10"
 # console_listen = "10.20.63.10:7480"  # defaults to `<listen>:7480`
 
 # Worker nodes: Ubuntu/Debian x86_64 hosts with KVM and the pinned kernel release.
+# Each worker owns a disjoint byte slice (`stretches`) of shared NVMe namespaces
+# where it allocates new storage segments (e.g. worker-0: 0..512GiB, worker-1: 512GiB..1TiB).
 [[worker]]
 name = "worker-0"
 ssh = "ubuntu@10.20.63.20"
 at = "10.20.63.20"
 outside = "eth0"
 spare = 2
-stretches = ["storage-1:0:549755813888"]
+stretches = ["storage-1:0..512GiB"]
 
 [worker.storage]
 local = "/var/lib/virtax/storage"

@@ -133,7 +133,8 @@ pub struct WorkerNode {
     pub outside: String,
     /// Spare capacity reserved by worker (defaults to 2)
     pub spare: Option<u32>,
-    /// Pool byte stretches assigned to this worker (e.g. ["pool-1:0:549755813888"])
+    /// Disjoint byte slices of shared NVMe pools owned by this worker for segment allocation
+    /// (e.g. ["storage-1:0..512GiB"] or ["storage-1:0:549755813888"])
     pub stretches: Vec<String>,
     /// NVMe-oF storage configuration
     pub storage: WorkerStorageSpec,
@@ -142,6 +143,26 @@ pub struct WorkerNode {
 impl WorkerNode {
     pub fn listen_ip(&self) -> IpAddr {
         self.listen.unwrap_or(IpAddr::V4(self.at))
+    }
+
+    pub fn resolved_stretches(&self) -> Result<Vec<ResolvedStretch>> {
+        self.stretches
+            .iter()
+            .map(|stretch| parse_stretch(&self.name, stretch, &self.storage.pools))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedStretch {
+    pub pool: String,
+    pub from: u64,
+    pub to: u64,
+}
+
+impl ResolvedStretch {
+    pub fn to_flag_value(&self) -> String {
+        format!("{}:{}:{}", self.pool, self.from, self.to)
     }
 }
 
@@ -257,6 +278,10 @@ impl ClusterSpec {
             node.console_listen_addr()?;
         }
 
+        // Track (from, to, worker_name, pool_name) per normalized NVMe namespace NGUID so no two
+        // workers accidentally allocate from overlapping ranges of the same shared namespace.
+        let mut by_nguid: BTreeMap<String, Vec<(u64, u64, String, String)>> = BTreeMap::new();
+
         for node in &self.worker {
             check_unique_name(&mut names, &node.name, "worker")?;
             check_non_empty(&node.ssh, "worker.ssh", &node.name)?;
@@ -277,7 +302,7 @@ impl ClusterSpec {
                     node.name
                 );
             }
-            check_uuid_hex(
+            normalize_uuid_hex(
                 &node.storage.target.host_id,
                 "storage.target.host_id",
                 &node.name,
@@ -296,15 +321,39 @@ impl ClusterSpec {
                     node.name
                 );
             }
+
+            let mut pool_nguids = BTreeMap::new();
             for (pool_name, pool) in &node.storage.pools {
-                check_uuid_hex(
+                let normalized = normalize_uuid_hex(
                     &pool.nguid,
                     &format!("storage.pools.{pool_name}.nguid"),
                     &node.name,
                 )?;
+                pool_nguids.insert(pool_name.as_str(), normalized);
             }
-            for stretch in &node.stretches {
-                validate_stretch(&node.name, stretch, &node.storage.pools)?;
+
+            for stretch in node.resolved_stretches()? {
+                if let Some(nguid) = pool_nguids.get(stretch.pool.as_str()) {
+                    by_nguid.entry(nguid.clone()).or_default().push((
+                        stretch.from,
+                        stretch.to,
+                        node.name.clone(),
+                        stretch.pool,
+                    ));
+                }
+            }
+        }
+
+        for (nguid, mut spans) in by_nguid {
+            spans.sort_by_key(|(from, to, _, _)| (*from, *to));
+            for pair in spans.windows(2) {
+                let (a_from, a_to, a_worker, a_pool) = &pair[0];
+                let (b_from, b_to, b_worker, b_pool) = &pair[1];
+                if b_from < a_to {
+                    bail!(
+                        "overlapping worker stretches on NVMe namespace {nguid}: worker '{a_worker}' ({a_pool}:{a_from}..{a_to}) overlaps worker '{b_worker}' ({b_pool}:{b_from}..{b_to}); each worker must own a disjoint byte range of a shared namespace"
+                    );
+                }
             }
         }
 
@@ -354,45 +403,99 @@ fn check_non_empty(value: &str, field: &str, node: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_uuid_hex(value: &str, field: &str, node: &str) -> Result<()> {
-    let hex_len = value.bytes().filter(|b| *b != b'-').count();
-    let valid_hex = value
-        .bytes()
-        .filter(|b| *b != b'-')
-        .all(|b| b.is_ascii_hexdigit());
-    if hex_len != 32 || !valid_hex {
+fn normalize_uuid_hex(value: &str, field: &str, node: &str) -> Result<String> {
+    let hex: String = value
+        .chars()
+        .filter(|c| *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!(
             "{field} for worker '{node}' must be 32 hex digits (with or without dashes), got {value:?}"
         );
     }
-    Ok(())
+    Ok(hex)
 }
 
-fn validate_stretch(
+pub fn parse_stretch(
     node: &str,
     stretch: &str,
     pools: &BTreeMap<String, NamespacePoolSpec>,
-) -> Result<()> {
+) -> Result<ResolvedStretch> {
     if stretch.chars().any(char::is_whitespace) {
         bail!("worker '{node}' stretch {stretch:?} cannot contain whitespace");
     }
-    let mut parts = stretch.split(':');
-    let (Some(pool), Some(from), Some(to), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        bail!("worker '{node}' stretch {stretch:?} must have format POOL:FROM:TO (in bytes)");
+    let Some((pool, rest)) = stretch.split_once(':') else {
+        bail!(
+            "worker '{node}' stretch {stretch:?} must have format POOL:FROM..TO (e.g. storage-1:0..512GiB) or POOL:FROM:TO"
+        );
     };
+    let (from_raw, to_raw) = if let Some((from, to)) = rest.split_once("..") {
+        if to.contains("..") || to.contains(':') {
+            bail!(
+                "worker '{node}' stretch {stretch:?} must have format POOL:FROM..TO or POOL:FROM:TO"
+            );
+        }
+        (from, to)
+    } else if let Some((from, to)) = rest.split_once(':') {
+        if to.contains(':') {
+            bail!(
+                "worker '{node}' stretch {stretch:?} must have format POOL:FROM..TO or POOL:FROM:TO"
+            );
+        }
+        (from, to)
+    } else {
+        bail!(
+            "worker '{node}' stretch {stretch:?} must have format POOL:FROM..TO (e.g. storage-1:0..512GiB) or POOL:FROM:TO"
+        );
+    };
+
     if !pools.contains_key(pool) {
         bail!("worker '{node}' stretch {stretch:?} references unknown pool {pool:?}");
     }
-    let from: u64 = from
-        .parse()
-        .with_context(|| format!("worker '{node}' stretch {stretch:?} has invalid start byte"))?;
-    let to: u64 = to
-        .parse()
-        .with_context(|| format!("worker '{node}' stretch {stretch:?} has invalid end byte"))?;
+    let from = parse_bytes(from_raw)
+        .with_context(|| format!("worker '{node}' stretch {stretch:?} has invalid start offset"))?;
+    let to = parse_bytes(to_raw)
+        .with_context(|| format!("worker '{node}' stretch {stretch:?} has invalid end offset"))?;
     if to <= from {
         bail!("worker '{node}' stretch {stretch:?} must have end > start");
     }
-    Ok(())
+    Ok(ResolvedStretch {
+        pool: pool.to_owned(),
+        from,
+        to,
+    })
+}
+
+fn parse_bytes(text: &str) -> Result<u64> {
+    if text.is_empty() {
+        bail!("byte size cannot be empty");
+    }
+    let split = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (digits, unit) = text.split_at(split);
+    if digits.is_empty() {
+        bail!("invalid byte size {text:?}");
+    }
+    let value: u64 = digits
+        .parse()
+        .with_context(|| format!("invalid byte size {text:?}"))?;
+    let multiplier: u64 = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "kib" | "k" => 1 << 10,
+        "mib" | "m" => 1 << 20,
+        "gib" | "g" => 1 << 30,
+        "tib" | "t" => 1 << 40,
+        "kb" => 1_000,
+        "mb" => 1_000_000,
+        "gb" => 1_000_000_000,
+        "tb" => 1_000_000_000_000,
+        _ => bail!(
+            "unknown size unit {unit:?} in {text:?} (use B, KiB, MiB, GiB, TiB, KB, MB, GB, TB)"
+        ),
+    };
+    value
+        .checked_mul(multiplier)
+        .ok_or_else(|| anyhow::anyhow!("byte size {text:?} overflows u64"))
 }

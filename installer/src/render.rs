@@ -54,7 +54,7 @@ pub fn render_all(spec: &ClusterSpec, state: &ClusterState) -> Result<RenderedCl
         let worker_toml = render_node_toml(&common, own_for_worker(node))?;
         validate_virtax_config(&node.name, &worker_toml)?;
         let storage_toml = render_storage_toml(node)?;
-        let worker_env = render_worker_env(node);
+        let worker_env = render_worker_env(node)?;
         workers.push(RenderedWorker {
             worker_toml,
             storage_toml,
@@ -301,15 +301,15 @@ fn render_storage_toml(node: &WorkerNode) -> Result<String> {
     })
 }
 
-fn render_worker_env(node: &WorkerNode) -> String {
+fn render_worker_env(node: &WorkerNode) -> Result<String> {
     let mut args = Vec::new();
     args.push("--outside".to_owned());
     args.push(node.outside.clone());
-    for stretch in &node.stretches {
+    for stretch in node.resolved_stretches()? {
         args.push("--stretch".to_owned());
-        args.push(stretch.clone());
+        args.push(stretch.to_flag_value());
     }
-    format!("VIRTAX_WORKER_ARGS=\"{}\"\n", args.join(" "))
+    Ok(format!("VIRTAX_WORKER_ARGS=\"{}\"\n", args.join(" ")))
 }
 
 fn render_ingress_env(node: &IngressNode) -> String {

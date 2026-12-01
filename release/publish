@@ -52,6 +52,13 @@ if [ "$no_latest" -eq 0 ]; then
     printf '%s\n' "$version" >"$scratch/latest"
     printf 'publish: updating %s/releases/latest -> %s\n' "$gcs_base" "$version"
     gcloud storage cp --cache-control="no-cache, max-age=0" "$scratch/latest" "$gcs_base/releases/latest"
+
+    latest_bins=("$src"/virtax-install-*)
+    if [ -e "${latest_bins[0]}" ]; then
+        printf 'publish: updating %s/latest/virtax-install-*\n' "$gcs_base"
+        gcloud storage cp --cache-control="no-cache, max-age=0" \
+            "$src"/virtax-install-* "$src/SHA256SUMS" "$gcs_base/latest/"
+    fi
 fi
 
 sed "s|^DEFAULT_BASE_URL=.*|DEFAULT_BASE_URL=\"$public_base\"|" "$here/install-vx.sh" >"$scratch/install-vx.sh"
@@ -66,7 +73,7 @@ Published virtax $version to $public_base
 CLI install:
   curl -fsSL $public_base/install-vx.sh | sh
 
-Cluster installer download (example for macOS arm64 / Linux x86_64):
-  curl -fsSLO $public_base/releases/$version/virtax-install-darwin-arm64
-  curl -fsSLO $public_base/releases/$version/virtax-install-linux-x86_64
+Cluster installer download (latest):
+  curl -fsSLO $public_base/latest/virtax-install-darwin-arm64
+  curl -fsSLO $public_base/latest/virtax-install-linux-x86_64
 DONE

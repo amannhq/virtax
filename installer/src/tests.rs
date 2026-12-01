@@ -4,6 +4,7 @@ use virtax_cluster::Configuration;
 use crate::render::render_all;
 use crate::spec::ClusterSpec;
 use crate::state::ClusterState;
+use crate::write_starter_config;
 
 const EXAMPLE: &str = include_str!("../cluster.example.toml");
 
@@ -116,7 +117,7 @@ name = "worker-0"
 ssh = "ubuntu@10.0.0.2"
 at = "10.0.0.2"
 outside = "eth0"
-stretches = ["missing-pool:0:1048576"]
+stretches = ["missing-pool:0..1MiB"]
 
 [worker.storage.target]
 paths = ["10.0.0.10:4420"]
@@ -145,4 +146,118 @@ at = "10.0.0.1"
         "https://storage.googleapis.com/virtax-releases"
     );
     assert_eq!(spec.release.version, "latest");
+}
+
+#[test]
+fn supports_human_readable_stretches_and_disjoint_multi_worker_slices() {
+    let two_workers = r#"
+[[control]]
+name = "ctl-0"
+ssh = "ubuntu@10.0.0.1"
+at = "10.0.0.1"
+
+[[worker]]
+name = "worker-0"
+ssh = "ubuntu@10.0.0.2"
+at = "10.0.0.2"
+outside = "eth0"
+stretches = ["storage-1:0..512GiB"]
+
+[worker.storage.target]
+paths = ["10.0.0.10:4420"]
+subsystem = "nqn.2024-08.example:block"
+host_nqn = "nqn.2014-08.example:worker-0"
+host_id = "9927973b-576a-4b2a-a9dc-46476fbd21e1"
+
+[worker.storage.pools.storage-1]
+nguid = "ce523a37-6d45-4c82-8c87-26be7a23ffe0"
+
+[[worker]]
+name = "worker-1"
+ssh = "ubuntu@10.0.0.3"
+at = "10.0.0.3"
+outside = "eth0"
+stretches = ["storage-1:512GiB..1TiB"]
+
+[worker.storage.target]
+paths = ["10.0.0.10:4420"]
+subsystem = "nqn.2024-08.example:block"
+host_nqn = "nqn.2014-08.example:worker-1"
+host_id = "419f308a-1a1b-424a-87bd-fec269a259ca"
+
+[worker.storage.pools.storage-1]
+nguid = "ce523a37-6d45-4c82-8c87-26be7a23ffe0"
+"#;
+    let spec = ClusterSpec::parse(two_workers).expect("disjoint slices should be valid");
+    let temp = TempDir::new().expect("temp dir");
+    let state = ClusterState::load_or_init(temp.path(), true).expect("init state");
+    let rendered = render_all(&spec, &state).expect("render");
+    assert!(
+        rendered.workers[0]
+            .worker_env
+            .contains("--stretch storage-1:0:549755813888")
+    );
+    assert!(
+        rendered.workers[1]
+            .worker_env
+            .contains("--stretch storage-1:549755813888:1099511627776")
+    );
+}
+
+#[test]
+fn rejects_overlapping_stretches_on_same_nvme_namespace() {
+    let overlapping = r#"
+[[control]]
+name = "ctl-0"
+ssh = "ubuntu@10.0.0.1"
+at = "10.0.0.1"
+
+[[worker]]
+name = "worker-0"
+ssh = "ubuntu@10.0.0.2"
+at = "10.0.0.2"
+outside = "eth0"
+stretches = ["pool-a:0..512GiB"]
+
+[worker.storage.target]
+paths = ["10.0.0.10:4420"]
+subsystem = "nqn.2024-08.example:block"
+host_nqn = "nqn.2014-08.example:worker-0"
+host_id = "9927973b-576a-4b2a-a9dc-46476fbd21e1"
+
+[worker.storage.pools.pool-a]
+nguid = "ce523a37-6d45-4c82-8c87-26be7a23ffe0"
+
+[[worker]]
+name = "worker-1"
+ssh = "ubuntu@10.0.0.3"
+at = "10.0.0.3"
+outside = "eth0"
+stretches = ["pool-b:256GiB..768GiB"]
+
+[worker.storage.target]
+paths = ["10.0.0.10:4420"]
+subsystem = "nqn.2024-08.example:block"
+host_nqn = "nqn.2014-08.example:worker-1"
+host_id = "419f308a-1a1b-424a-87bd-fec269a259ca"
+
+[worker.storage.pools.pool-b]
+nguid = "CE523A376D454C828C8726BE7A23FFE0"
+"#;
+    let error = ClusterSpec::parse(overlapping).expect_err("overlapping stretches should fail");
+    assert!(error.to_string().contains("overlapping worker stretches"));
+}
+
+#[test]
+fn init_writes_valid_template_and_guards_existing_file() {
+    let temp = TempDir::new().expect("temp dir");
+    let path = temp.path().join("cluster.toml");
+
+    write_starter_config(&path, false).expect("first init should succeed");
+    ClusterSpec::load(&path).expect("generated starter config should validate");
+
+    let error = write_starter_config(&path, false).expect_err("second init without force fails");
+    assert!(error.to_string().contains("already exists"));
+
+    write_starter_config(&path, true).expect("init with --force should overwrite");
 }

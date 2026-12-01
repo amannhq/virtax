@@ -35,7 +35,7 @@ This adds `vx-darwin-<arch>.tar.gz` and `virtax-install-darwin-<arch>` and updat
 ./release/publish 0.1.0
 ```
 
-This uploads `dist/0.1.0/*` to `gs://virtax-releases/releases/0.1.0/`, updates `releases/latest`, and publishes `install-vx.sh` configured for `https://storage.googleapis.com/virtax-releases`. Pass an explicit second argument (`./release/publish 0.1.0 gs://other-bucket`) to publish elsewhere.
+This uploads `dist/0.1.0/*` to `gs://virtax-releases/releases/0.1.0/`, updates `releases/latest` and `latest/virtax-install-*`, and publishes `install-vx.sh` configured for `https://storage.googleapis.com/virtax-releases`. Pass an explicit second argument (`./release/publish 0.1.0 gs://other-bucket`) to publish elsewhere.
 
 ## 2. Installing the `vx` CLI
 
@@ -49,14 +49,18 @@ Environment overrides:
 
 ## 3. Deploying a cluster with `virtax-install`
 
-1. Download the standalone `virtax-install` binary for your laptop next to your cluster config:
+1. Download the standalone `virtax-install` binary for your laptop into the directory for your cluster config:
 
    ```sh
-   curl -fsSLO https://storage.googleapis.com/virtax-releases/releases/latest/virtax-install-darwin-arm64
+   curl -fsSLO https://storage.googleapis.com/virtax-releases/latest/virtax-install-darwin-arm64
    chmod +x virtax-install-darwin-arm64
    ```
 
-2. Copy [cluster.example.toml](cluster.example.toml) to `cluster.toml` and fill in your hosts, NVMe-oF storage pools, and GCS release URL.
+2. Generate a starter `cluster.toml` and fill in your hosts, NVMe-oF storage pools, and disjoint per-worker `stretches` (e.g. `storage-1:0..512GiB`, `storage-1:512GiB..1TiB`):
+
+   ```sh
+   ./virtax-install-darwin-arm64 init
+   ```
 
 3. Validate your configuration and rendered node files without touching any servers:
 
@@ -73,6 +77,7 @@ Environment overrides:
 ### What `up` does
 
 - Persists generated secrets (`kek`, `node-key`, default self-signed CA if no custom issuers are set, and the operator `api-key`) in `.virtax-state/` next to `cluster.toml` (gitignored, mode `0700`/`0600`).
+- Validates worker `stretches` across all workers so no two workers allocate from overlapping byte ranges of the same NVMe namespace.
 - Runs parallel SSH preflight checks on all hosts (Ubuntu/Debian, `x86_64`, passwordless `sudo`, `systemd`, plus `/dev/kvm` and exact kernel match for `virtax_host.ko` on workers).
 - Installs and starts `virtax-control.service` and `virtax-console.service` on control nodes.
 - Opens an ephemeral `ssh -L` tunnel to the control plane leader (so private-network control APIs work over SSH without public exposure).
