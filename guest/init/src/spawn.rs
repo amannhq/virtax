@@ -312,6 +312,33 @@ unsafe fn close_others(keep: &[RawFd]) {
     unsafe { libc::syscall(libc::SYS_close_range, from, libc::c_uint::MAX, 0) };
 }
 
+/// # Safety
+///
+/// Only called in a child just forked from this process: it calls nothing that allocates or locks.
+unsafe fn mounts_of_its_own() {
+    // SAFETY: system calls on C string literals.
+    unsafe {
+        if libc::unshare(libc::CLONE_NEWNS) < 0 {
+            return;
+        }
+        libc::mount(
+            std::ptr::null(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null(),
+        );
+        libc::umount2(c"/proc".as_ptr(), libc::MNT_DETACH);
+        libc::mount(
+            c"proc".as_ptr(),
+            c"/proc".as_ptr(),
+            c"proc".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            std::ptr::null(),
+        );
+    }
+}
+
 pub fn join(plan: &Plan, world: Option<BorrowedFd<'_>>) -> io::Result<Joined> {
     let prepared = prepare(plan, None);
     let (failures, failing) = pipe()?;
@@ -345,6 +372,9 @@ pub fn join(plan: &Plan, world: Option<BorrowedFd<'_>>) -> io::Result<Joined> {
                 }
                 let pid = libc::fork();
                 if pid == 0 {
+                    if world >= 0 {
+                        mounts_of_its_own();
+                    }
                     become_it(&prepared, failing.as_raw_fd());
                 }
                 libc::close(failing.as_raw_fd());

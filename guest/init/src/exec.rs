@@ -99,12 +99,12 @@ pub async fn exec(
     }
     let user = users::find(Path::new("/"), first.user.as_deref()).map_err(no_such_user)?;
     let terminal = first.terminal;
-    let mut over: Vec<(String, String)> = Vec::new();
-    if terminal.is_some() {
-        over.push(("TERM".to_owned(), "xterm-256color".to_owned()));
-    }
-    over.extend(first.env.clone());
-    let variables = machine::environment(&machine.variables(), &user, over);
+    let variables = crate::environment::of_an_exec(
+        &machine.variables(),
+        &user,
+        first.env.clone(),
+        Path::new("/"),
+    );
     let cwd = first.cwd.as_ref().map_or_else(
         || {
             Some(user.home.clone())
