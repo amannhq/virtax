@@ -107,6 +107,9 @@ fn start(
         Some(state) => Beginning::Carry(state),
         None => Beginning::Boot,
     };
+    if std::env::var("VIRTAX_TRY_PAUSED").is_ok() && state.is_some() {
+        return Vm::start_paused(setup, beginning).expect("the machine comes up paused");
+    }
     Vm::start(setup, beginning).expect("the machine starts")
 }
 
@@ -235,6 +238,18 @@ async fn a_machine_booted_by_kernel_keeps_its_net_when_carried_on_and_nets_plug_
         .await
         .unwrap()
     };
+    if std::env::var("VIRTAX_TRY_PAUSED").is_ok() {
+        type_line(&vm, "echo virtax-try: awake-$((40 + 2))").await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            console.find("virtax-try: awake-42").is_none(),
+            "a machine started paused ran"
+        );
+        println!("\nvirtax-try: started paused from the state: 3 s later it has run nothing");
+        vm.resume();
+        let awake = console.wait("virtax-try: awake-42").await;
+        println!("virtax-try: resumed, it answers what was typed while it was paused: {awake}");
+    }
     tokio::time::sleep(Duration::from_secs(3)).await;
     let after = until_seen(&mut console, &vm, "02:00:0a:40:00:03", "02:00:0a:40:00:02").await;
     println!(

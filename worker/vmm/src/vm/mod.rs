@@ -307,6 +307,18 @@ fn room(machine: &Machine, size: u64) -> anyhow::Result<Room> {
 
 impl Vm {
     pub fn start(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
+        Self::start_as(setup, beginning, Wanted::Run)
+    }
+
+    pub fn start_paused(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
+        Self::start_as(setup, beginning, Wanted::Pause)
+    }
+
+    fn start_as(
+        setup: Setup<'_>,
+        beginning: Beginning<'_>,
+        wanted: Wanted,
+    ) -> anyhow::Result<Self> {
         let Setup {
             machine,
             fittings,
@@ -464,7 +476,7 @@ impl Vm {
             vm.clone(),
             arch::EVENT_INTERRUPT,
         ));
-        let gate = Arc::new(Gate::new(Wanted::Run, present.clone()));
+        let gate = Arc::new(Gate::new(wanted, present.clone()));
         let presence = Arc::new(Presence::new(gate.clone(), hotplug.clone(), telling));
         let clock = Arc::new(Mutex::new(arch::Clock::default()));
         let mut ports = Bus::default();
