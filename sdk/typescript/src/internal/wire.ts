@@ -193,6 +193,9 @@ export function failureOf(error: grpc.ServiceError): VirtaxError {
   if (error.code === grpc.status.DEADLINE_EXCEEDED) {
     return new VirtaxError({ class: "unavailable", code: "timed-out", message: error.details || "the call took longer than it was given" });
   }
+  if (error.code === grpc.status.UNIMPLEMENTED && (error.details === "" || error.details === "Not yet implemented")) {
+    return new VirtaxError({ class: "unavailable", code: "not-in-api", proposed: true, message: "the API does not do this yet" });
+  }
   if (error.code === grpc.status.CANCELLED) {
     return new VirtaxError({ class: "unavailable", code: "cancelled", message: error.details || "the call was cancelled" });
   }

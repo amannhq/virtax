@@ -104,6 +104,22 @@ async fn sizes(
     }
 }
 
+const DISK_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn tell_disk(engine: Arc<engine::Engine>, link: Arc<link::Link>, stop: CancellationToken) {
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(DISK_EVERY) => {}
+        }
+        let counted = engine.clone();
+        match tokio::task::spawn_blocking(move || counted.disk_usage()).await {
+            Ok(usage) => link.tell(engine::Told::Disk(usage)),
+            Err(_) => return,
+        }
+    }
+}
+
 pub async fn serve(
     config: Config,
     module: Arc<dyn memory::Module>,
@@ -150,6 +166,7 @@ pub async fn serve(
             .build()
     };
     let orders = orders::Orders::new(engine.clone(), link.clone(), module, blocks.clone());
+    tokio::spawn(tell_disk(engine.clone(), link.clone(), stop.clone()));
     let ending = tokio::spawn({
         let link = link.clone();
         let stop = stop.clone();

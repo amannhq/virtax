@@ -133,6 +133,13 @@ message TellLocal {
   repeated AnyLayer layers = 1;
 }
 
+message TellDisk {
+  uint64 size = 1;
+  uint64 used = 2;
+  uint64 unpushed = 3;
+  uint64 cached = 4;
+}
+
 message TellFailed {
   Ordered order = 1;
   string why = 2;
@@ -161,6 +168,7 @@ message Told {
     TellLocal local = 10;
     TellGivenBack given_back = 11;
     TellSizes sizes = 12;
+    TellDisk disk = 13;
   }
 }
 

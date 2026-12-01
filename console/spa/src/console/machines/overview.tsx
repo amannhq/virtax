@@ -38,6 +38,14 @@ export function Overview({ machine }: { machine: Placed }) {
             Kind: (it) => it.shape.kind,
             Made: (it) => <Moment at={new Date(it.made)} form="date" />,
             "Waiting for": (it) => it.waiting,
+            "Called off": (it) =>
+              it.calledOff && (
+                <span className="inline-flex flex-wrap items-baseline gap-x-xs">
+                  <span>{`Its ${it.calledOff.doing} was called off`}</span>
+                  <Moment at={new Date(it.calledOff.at)} form="ago" />
+                  <span>{it.calledOff.why}</span>
+                </span>
+              ),
             Worker: (it) => (it.on ? <CopyText value={it.on} /> : "None while it is stopped or hibernated"),
             "Last ended": (it) => it.ended && ("code" in it.ended ? `Its command exited with code ${it.ended.code}` : `Its command was ended by signal ${it.ended.signal}`),
           }}

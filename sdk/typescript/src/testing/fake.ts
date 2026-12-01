@@ -105,6 +105,10 @@ function unimplemented(name: string): grpc.ServiceError {
 
 function asStatus(error: unknown): grpc.ServiceError {
   if (error instanceof Failed) return error.status();
+  if (error instanceof Error && typeof (error as Partial<grpc.ServiceError>).code === "number") {
+    const given = error as Partial<grpc.ServiceError>;
+    return Object.assign(new Error(error.message), { code: given.code!, details: given.details ?? error.message, metadata: given.metadata ?? new grpc.Metadata() });
+  }
   const message = error instanceof Error ? error.message : String(error);
   return Object.assign(new Error(message), { code: grpc.status.INTERNAL, details: message, metadata: new grpc.Metadata() });
 }

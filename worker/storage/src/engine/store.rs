@@ -311,6 +311,7 @@ impl LayerStore {
     /// before this answers; it answers the files to delete, which the caller
     /// deletes once no read can be in them.
     pub fn drop_below(&self, to: u64) -> Result<Vec<PathBuf>, StoreError> {
+        self.fetches_ended();
         let from = self.local_from();
         let local_from = if from == u64::MAX { from } else { from.max(to) };
         if local_from != from {
@@ -397,6 +398,32 @@ impl LayerStore {
         }
     }
 
+    /// The local file of segment `ordinal` as it is, for a read: one that is
+    /// not there is a failure, never an empty file.
+    fn existing(&self, ordinal: u32) -> Result<Arc<File>, StoreError> {
+        if let Some(file) = self
+            .files
+            .read()
+            .ok()
+            .and_then(|files| files.get(&ordinal).cloned())
+        {
+            return Ok(file);
+        }
+        let mut files = self.files.write().map_err(|_| StoreError::Stopped)?;
+        if let Some(file) = files.get(&ordinal) {
+            return Ok(Arc::clone(file));
+        }
+        let path = self.dir.join(ordinal.to_string());
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(io(format!("opening {} to read it", path.display())))?;
+        let file = Arc::new(file);
+        files.insert(ordinal, Arc::clone(&file));
+        Ok(file)
+    }
+
     pub fn file(&self, ordinal: u32) -> Result<Arc<File>, StoreError> {
         if let Some(file) = self
             .files
@@ -446,7 +473,7 @@ impl LayerStore {
     }
 
     pub fn read_local(&self, address: u64, into: &mut [u8]) -> Result<(), StoreError> {
-        self.file(self.ordinal(address))?
+        self.existing(self.ordinal(address))?
             .read_exact_at(into, address % self.segment)
             .map_err(io(format!("reading layer {} locally", self.name)))
     }
@@ -811,5 +838,116 @@ mod tests {
             .read_local(2 * SEGMENT + 4096, &mut read)
             .expect("a local read");
         assert_eq!(read, [7; 4096]);
+    }
+
+    fn pooled_store(
+        root: &Path,
+        writer: mpsc::Sender<Stored>,
+        bytes: &[u8],
+    ) -> (Arc<LayerStore>, tempfile::TempDir) {
+        use super::super::cluster::{NodeName, PoolName, Segment, Use};
+        use super::super::place::Pools;
+        use super::super::pool::{FilePool, PoolIo};
+        const SEGMENT: u64 = 1 << 20;
+        let pooled = tempfile::tempdir().expect("a temporary directory");
+        let pool: Arc<dyn PoolIo> = Arc::new(
+            FilePool::create(&pooled.path().join("pool"), 4 * SEGMENT, 512).expect("a file pool"),
+        );
+        pool.write(0, bytes)
+            .expect("the pool takes the layer's bytes");
+        let pools = Pools::new(
+            NodeName::from("worker-0"),
+            SEGMENT,
+            HashMap::from([(PoolName::from("pool-a"), pool)]),
+        )
+        .expect("the pools");
+        let place = pools
+            .place(&Segment {
+                on: PoolName::from("pool-a"),
+                at: 0,
+                usage: Use::Free,
+            })
+            .expect("a place");
+        let store = LayerStore::open(
+            root,
+            "v-0",
+            SEGMENT,
+            SEGMENT / 4,
+            Opening::Pooled { end: SEGMENT },
+            writer,
+        )
+        .expect("the store opens")
+        .expect("the store is there");
+        store.set_place(0, place);
+        (store, pooled)
+    }
+
+    #[test]
+    fn a_drop_waits_for_a_fetched_chunk_being_kept_so_the_next_read_brings_it_from_the_pool_again()
+    {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let bytes: Vec<u8> = (0..1u32 << 20).map(|at| (at % 251) as u8 + 1).collect();
+        let (writer, kept) = mpsc::channel::<Stored>();
+        let (store, _pool) = pooled_store(root.path(), writer, &bytes);
+        let mut read = vec![0; 4096];
+        store.read(8192, &mut read).expect("a read from the pool");
+        assert_eq!(
+            read,
+            bytes[8192..8192 + 4096],
+            "the read has the pool's bytes"
+        );
+        let stored = kept
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the fetched chunk waits to be kept");
+
+        let dropping = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || store.drop_below(0).expect("the drop"))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !dropping.is_finished(),
+            "the drop waits for the chunk that is being kept"
+        );
+        stored.store.keep(&stored.fetch);
+        let doomed = dropping
+            .join()
+            .expect("the drop ends once the chunk is kept");
+        for path in &doomed {
+            fs::remove_file(path).expect("the dropped file is deleted");
+        }
+        assert!(!doomed.is_empty(), "the kept chunk's file is dropped");
+
+        let mut again = vec![0; 4096];
+        store
+            .read(8192, &mut again)
+            .expect("a read after the drop goes to the pool");
+        assert_eq!(
+            again,
+            bytes[8192..8192 + 4096],
+            "the pool's bytes, never zeros"
+        );
+    }
+
+    #[test]
+    fn a_read_of_a_local_file_that_is_not_there_fails_and_gives_no_zeros() {
+        const SEGMENT: u64 = 1 << 20;
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let store = LayerStore::open(
+            root.path(),
+            "v-0",
+            SEGMENT,
+            SEGMENT / 2,
+            Opening::Fresh { local_from: 0 },
+            chunk_writer(Arc::default()),
+        )
+        .expect("the store opens")
+        .expect("the store is there");
+        let mut read = [0xaa; 4096];
+        assert!(
+            store.read_local(SEGMENT + 4096, &mut read).is_err(),
+            "reading a segment that has no local file fails"
+        );
+        assert!(!store.dir().join("1").exists(), "a read makes no file");
     }
 }

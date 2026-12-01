@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   version:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     outputs:
       version: ${{ steps.compute.outputs.version }}
     steps:
@@ -41,7 +41,9 @@ jobs:
 
   build-linux:
     needs: version
-    runs-on: ubuntu-24.04
+    # The largest Linux size: the guest kernel and the release crates both
+    # build in parallel, and a release is run by hand and waited on.
+    runs-on: blacksmith-32vcpu-ubuntu-2404
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -58,6 +60,30 @@ jobs:
 
       - name: Install build toolchain
         run: ./setup
+
+      # Sticky disks keep the whole target directory between runs, the
+      # workspace's own crates included, and release/build keeps the guest
+      # kernel (guestlinux/) and the firmware (release-cache/) in it too, so an
+      # unchanged guest kernel is not rebuilt. The registry is its own disk
+      # rather than all of ~/.cargo, which holds the rustup toolchains.
+      - name: Sticky disk — cargo target
+        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        with:
+          key: ${{ github.repository }}-cargo-target
+          path: /home/runner/cargo-target
+
+      - name: Sticky disk — cargo registry
+        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        with:
+          key: ${{ github.repository }}-cargo-registry
+          path: /home/runner/.cargo/registry
+
+      - name: Point cargo at the sticky disk
+        run: |
+          set -euo pipefail
+          sudo chown -R "$USER" /home/runner/cargo-target /home/runner/.cargo/registry
+          echo "CARGO_TARGET_DIR=/home/runner/cargo-target" >> "$GITHUB_ENV"
+          du -sh /home/runner/cargo-target 2>/dev/null || echo "(empty on first run)"
 
       - name: Install pinned Ubuntu kernel headers
         env:
@@ -91,7 +117,9 @@ jobs:
 
   build-macos:
     needs: version
-    runs-on: macos-15
+    # Blacksmith's Apple Silicon runner, as in boxd: GitHub's own macOS arm64
+    # runners have gone unacquired for 15 minutes at a time.
+    runs-on: blacksmith-12vcpu-macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -121,7 +149,7 @@ jobs:
       - build-linux
       - build-macos
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@v4
 

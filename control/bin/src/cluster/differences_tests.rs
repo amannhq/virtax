@@ -383,6 +383,7 @@ fn each_move_or_hibernation_called_off_is_told_once_with_why() {
         doing: doing.into(),
         why: String::from(why),
         times,
+        at: None,
     };
     let before = State {
         machines: vec![Placed {

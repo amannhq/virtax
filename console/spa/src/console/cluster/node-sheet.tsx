@@ -131,6 +131,14 @@ export function NodeSheet({ name }: { name: NodeName }) {
                 "Memory in use": (one) => one.kind === "worker" && one.memoryInUse !== undefined && <ByteCount of={one.memoryInUse} />,
                 "Can be reclaimed": (one) => one.kind === "worker" && one.memoryReclaimable !== undefined && <ByteCount of={one.memoryReclaimable} />,
                 "Given to machines": (one) => one.kind === "worker" && one.memoryGiven !== undefined && <ByteCount of={one.memoryGiven} />,
+                Pool: (one) => one.kind === "worker" && one.pool !== undefined && <ByteCount of={one.pool} />,
+                "Pool free": (one) => one.kind === "worker" && one.poolFree !== undefined && <ByteCount of={one.poolFree} />,
+                Disk: (one) => one.kind === "worker" && one.disk !== undefined && <ByteCount of={one.disk} />,
+                "Disk used": (one) => one.kind === "worker" && one.diskUsed !== undefined && <ByteCount of={one.diskUsed} />,
+                "Not in the pool yet": (one) => one.kind === "worker" && one.diskUnpushed !== undefined && <ByteCount of={one.diskUnpushed} />,
+                "Cached from the pool": (one) => one.kind === "worker" && one.diskCached !== undefined && <ByteCount of={one.diskCached} />,
+                "Put away": (one) => one.kind === "worker" && one.memoryPutAway !== undefined && <ByteCount of={one.memoryPutAway} />,
+                "Room to put away": (one) => one.kind === "worker" && one.putAwayRoom !== undefined && <ByteCount of={one.putAwayRoom} />,
                 "May be given": (one) =>
                   one.kind === "worker" && one.overcommit !== undefined && (one.overcommit === "disabled" ? "Without limit" : `${one.overcommit} times its memory`),
               }}

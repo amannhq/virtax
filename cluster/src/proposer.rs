@@ -93,6 +93,10 @@ pub struct Usage {
     pub memory_reclaimable: Option<u64>,
     pub memory_put_away: Option<u64>,
     pub put_away_room: Option<u64>,
+    pub disk: Option<u64>,
+    pub disk_used: Option<u64>,
+    pub disk_unpushed: Option<u64>,
+    pub disk_cached: Option<u64>,
 }
 
 type Up = NodesClient<InterceptedService<crate::traced::Up, Carry>>;
@@ -161,6 +165,7 @@ impl Proposer {
         change: Change,
         trace: Option<virtax_program::TraceContext>,
     ) -> Result<(Position, Option<Outcome>), NotProposed> {
+        let change = stamped(change);
         let proposal = Proposal {
             from: from.to_owned(),
             change: change.encode_to_vec(),
@@ -311,6 +316,17 @@ impl Nodes {
         held.sort_by(|a, b| (&a.range, &a.address).cmp(&(&b.range, &b.address)));
         held
     }
+}
+
+/// A call-off told without its time is told at the time it is proposed.
+fn stamped(mut change: Change) -> Change {
+    if let Some(crate::proto::change::Change::Reported(reported)) = &mut change.change
+        && let Some(crate::proto::reported::Reported::Stayed(stayed)) = &mut reported.reported
+        && stayed.at.is_none()
+    {
+        stayed.at = Some(prost_types::Timestamp::from(std::time::SystemTime::now()));
+    }
+    change
 }
 
 fn report_kind(change: &Change) -> Option<String> {
@@ -564,6 +580,10 @@ impl nodes_server::Nodes for Nodes {
                     memory_reclaimable: usage.memory_reclaimable,
                     memory_put_away: usage.memory_put_away,
                     put_away_room: usage.put_away_room,
+                    disk: usage.disk,
+                    disk_used: usage.disk_used,
+                    disk_unpushed: usage.disk_unpushed,
+                    disk_cached: usage.disk_cached,
                 },
             );
         }

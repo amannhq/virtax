@@ -71,6 +71,11 @@ struct Row {
     memory_given: Option<u64>,
     pool: Option<u64>,
     pool_free: Option<u64>,
+    disk: Option<u64>,
+    disk_used: Option<u64>,
+    disk_unpushed: Option<u64>,
+    disk_cached: Option<u64>,
+    held: Option<String>,
     memory_put_away: Option<u64>,
     put_away_room: Option<u64>,
     overcommit: Option<String>,
@@ -114,6 +119,11 @@ fn control_row(control: &model::Control) -> Row {
         memory_given: None,
         pool: None,
         pool_free: None,
+        disk: None,
+        disk_used: None,
+        disk_unpushed: None,
+        disk_cached: None,
+        held: None,
         memory_put_away: None,
         put_away_room: None,
         overcommit: None,
@@ -145,6 +155,11 @@ fn member_row(member: &model::Member) -> Row {
         memory_given: member.memory_given.filter(|_| kind == Kind::Worker),
         pool: member.pool.filter(|_| kind == Kind::Worker),
         pool_free: member.pool_free.filter(|_| kind == Kind::Worker),
+        disk: member.disk.filter(|_| kind == Kind::Worker),
+        disk_used: member.disk_used.filter(|_| kind == Kind::Worker),
+        disk_unpushed: member.disk_unpushed.filter(|_| kind == Kind::Worker),
+        disk_cached: member.disk_cached.filter(|_| kind == Kind::Worker),
+        held: member.held.clone(),
         memory_put_away: member.memory_put_away.filter(|_| kind == Kind::Worker),
         put_away_room: member.put_away_room.filter(|_| kind == Kind::Worker),
         overcommit: overcommit(member).filter(|_| kind == Kind::Worker),
@@ -214,6 +229,7 @@ fn node_item(node: &Row) -> View {
             ("Membership", shown(node.membership)),
             ("Placement", shown(node.placement)),
             ("Health", shown(node.health)),
+            ("Held up by", node.held.clone().into()),
             ("Processors", node.cpus.map(|cpus| cpus.to_string()).into()),
             ("Memory", node.memory.map(shown::bytes).into()),
             ("Memory in use", node.memory_in_use.map(shown::bytes).into()),
@@ -224,6 +240,16 @@ fn node_item(node: &Row) -> View {
             ("Memory given", node.memory_given.map(shown::bytes).into()),
             ("Pool", node.pool.map(shown::bytes).into()),
             ("Pool free", node.pool_free.map(shown::bytes).into()),
+            ("Disk", node.disk.map(shown::bytes).into()),
+            ("Disk used", node.disk_used.map(shown::bytes).into()),
+            (
+                "Not in the pool yet",
+                node.disk_unpushed.map(shown::bytes).into(),
+            ),
+            (
+                "Cached from the pool",
+                node.disk_cached.map(shown::bytes).into(),
+            ),
             (
                 "Memory put away",
                 node.memory_put_away.map(shown::bytes).into(),
@@ -496,6 +522,50 @@ pub struct ClusterEvents {
 #[derive(Args)]
 pub struct ClusterVersion {}
 
+#[derive(Args)]
+pub struct ClusterPool {}
+
+fn pool(answer: &api::PoolAnswer) -> View {
+    let table = View::Table(Table {
+        headings: vec!["VOLUME", "SIZE", "USED", "HANDED", "FREE", "WORKERS"],
+        rows: answer
+            .volumes
+            .iter()
+            .map(|volume| {
+                let workers = volume
+                    .by
+                    .iter()
+                    .map(|one| {
+                        format!(
+                            "{} {} of {}",
+                            one.node,
+                            shown::bytes(one.used),
+                            shown::bytes(one.handed)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                vec![
+                    volume.volume.as_str().into(),
+                    shown::bytes(volume.size).into(),
+                    shown::bytes(volume.used).into(),
+                    shown::bytes(volume.handed).into(),
+                    shown::bytes(volume.size.saturating_sub(volume.used)).into(),
+                    workers.into(),
+                ]
+            })
+            .collect(),
+        empty: "The pool has no volumes.",
+    });
+    View::Column(vec![
+        table,
+        View::Text(format!(
+            "Kept for new disks, points and memory: {}.",
+            shown::bytes(answer.reserve)
+        )),
+    ])
+}
+
 fn version(answer: &api::VersionAnswer) -> View {
     let mut lines = vec![View::Text(format!(
         "The cluster runs build {}.",
@@ -514,6 +584,10 @@ fn version(answer: &api::VersionAnswer) -> View {
 pub enum Cluster {
     #[command(about = "Show which build of virtax the cluster runs")]
     Version(ClusterVersion),
+    #[command(
+        about = "Show the storage pool: each volume, how much of it is used and handed to which worker"
+    )]
+    Pool(ClusterPool),
     #[command(about = "Show which control node leads, and each new leader as it is elected")]
     Leader(ClusterLeader),
     #[command(about = "Show what happens in the cluster, as it happens")]
@@ -531,6 +605,13 @@ impl Cluster {
                     out.item(
                         json::of(&answer, "virtax.control.cluster.VersionAnswer"),
                         version(&answer),
+                    );
+                }
+                Self::Pool(_) => {
+                    let answer = control.pool(api::PoolRequest {}).await?.into_inner();
+                    out.item(
+                        json::of(&answer, "virtax.control.cluster.PoolAnswer"),
+                        pool(&answer),
                     );
                 }
                 Self::Leader(_) => {

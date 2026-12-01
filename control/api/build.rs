@@ -29,6 +29,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     methods(&files)?;
     tonic_prost_build::configure()
         .generate_default_stubs(true)
+        .type_attribute(
+            ".virtax.control.cluster.NodeAnswer.node",
+            "#[allow(clippy::large_enum_variant)]",
+        )
         .extern_path(".virtax.machine", "::virtax_machine::proto")
         .extern_path(".virtax.cluster", "::virtax_cluster::proto")
         .compile_fds(files)?;

@@ -675,6 +675,7 @@ async fn serve<C: cluster::Cluster>(
         tokio::task::spawn_blocking(move || maker(&node, &own, pools.as_deref(), scratch)).await??
     };
     let link = link::Link::open(flags.link, cluster.clone());
+    let heard = link.heard.clone();
     let paths = config::Paths {
         vmm: vmm_program(flags.vmm)?,
         vmms: flags.vmms,
@@ -755,7 +756,7 @@ async fn serve<C: cluster::Cluster>(
         },
         worker.work(stop.clone()),
         async {
-            measure::measure(cluster.clone(), stop.clone(), putting_away).await;
+            measure::measure(cluster.clone(), stop.clone(), putting_away, heard).await;
             anyhow::Ok(())
         },
         async {

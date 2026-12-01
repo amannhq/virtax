@@ -281,6 +281,10 @@ fn stayed(state: &mut proto::State, machine: &str, doing: proto::Doing, why: &st
             machine: String::from(machine),
             why: String::from(why),
             doing: doing.into(),
+            at: Some(prost_types::Timestamp {
+                seconds: 1_000,
+                nanos: 0,
+            }),
         }),
     ));
 }
@@ -339,10 +343,14 @@ fn a_worker_that_says_why_it_calls_a_hibernation_off_calls_it_off_and_the_why_is
         Reported::Kept(String::from("m1.hibernate.3")),
     ));
     transition(&mut state, "m1", Phase::Hibernated);
+    assert!(
+        state.called_off.is_empty() && state.machines[0].called_off.is_none(),
+        "a hibernation that goes through forgets the last call-off"
+    );
     stayed(&mut state, "m1", proto::Doing::Hibernation, "late");
     assert_eq!(state.machines[0].phase(), Phase::Hibernated);
-    assert_eq!(
-        state.called_off["m1"].times, 2,
+    assert!(
+        state.called_off.is_empty(),
         "a call-off told after the machine was hibernated is not one"
     );
     assert_eq!(state.machines[0].from.as_deref(), Some("m1.hibernate.3"));
@@ -357,4 +365,42 @@ fn a_worker_that_says_why_it_calls_a_hibernation_off_calls_it_off_and_the_why_is
         state.called_off.is_empty(),
         "a machine that is gone leaves no record"
     );
+}
+
+#[test]
+fn a_machine_shows_its_last_call_off_with_why_and_when_until_it_is_stopped() {
+    let mut state = cluster();
+    disk(&mut state, "d1");
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    transition(&mut state, "m1", Phase::Running);
+    hibernate(&mut state, "m1");
+    taken(&mut state, "m1.hibernate.1", "m1", "m1.a");
+    stayed(
+        &mut state,
+        "m1",
+        proto::Doing::Hibernation,
+        "its state could not be saved",
+    );
+    let shown = state.machines[0]
+        .called_off
+        .clone()
+        .expect("the machine shows it");
+    assert_eq!(shown.doing(), proto::Doing::Hibernation);
+    assert_eq!(shown.why, "its state could not be saved");
+    assert_eq!(shown.at.map(|at| at.seconds), Some(1_000));
+    transition(&mut state, "m1", Phase::Running);
+    assert!(
+        state.machines[0].called_off.is_some(),
+        "the phase told with the call-off keeps it"
+    );
+    done::<proto::Wanted>(apply(
+        &mut state,
+        change(Change::StopMachine(proto::StopMachine {
+            machine: String::from("m1"),
+            ..Default::default()
+        })),
+    ));
+    transition(&mut state, "m1", Phase::Stopped);
+    assert!(state.machines[0].called_off.is_none(), "a stop forgets it");
+    assert!(state.called_off.is_empty());
 }
