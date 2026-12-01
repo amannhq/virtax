@@ -25,6 +25,10 @@ pub trait Cluster: Send + Sync + 'static {
     fn routes(&self, _tap: &dyn Fn(&str, &str) -> String) -> Option<virtax_network::Routes> {
         None
     }
+
+    fn directory(&self) -> crate::dns::Directory {
+        crate::dns::Directory::default()
+    }
 }
 
 pub struct Local {

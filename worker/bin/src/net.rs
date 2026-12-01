@@ -330,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn machines_are_told_at_most_four_name_servers_of_the_configuration_that_are_ipv4_addresses() {
+    fn the_worker_asks_at_most_four_name_servers_of_the_configuration_that_are_ipv4_addresses() {
         let given = [
             "9.9.9.9",
             "dns.example",

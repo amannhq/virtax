@@ -2,6 +2,7 @@ mod cluster;
 mod config;
 mod console;
 mod control;
+mod dns;
 mod inside;
 mod link;
 mod maker;
@@ -428,7 +429,6 @@ fn network(
     flags: &NodeFlags,
     own: &virtax_cluster::Own,
     addresses: &str,
-    name_servers: &[String],
 ) -> anyhow::Result<virtax_network::Network> {
     let underlay: std::net::Ipv4Addr = own.at.as_str().parse().with_context(|| {
         format!(
@@ -443,12 +443,13 @@ fn network(
         None => None,
     };
     let addresses: virtax_network::Block = addresses.parse()?;
+    let gateway = net::gateway(addresses);
     Ok(virtax_network::Network::open(virtax_network::Settings {
         addresses,
-        gateway: net::gateway(addresses),
+        gateway,
         this: underlay,
         mtu: net::MTU,
-        name_servers: net::name_servers(name_servers),
+        name_servers: vec![gateway],
         underlay,
         pins: PathBuf::from(virtax_network::PIN_DIRECTORY),
         outside,
@@ -472,7 +473,6 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
     let Configuration { common, own } = Configuration::load(&config)?;
     let name = NodeName::from(own.name.as_str());
     let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
-    let name_servers = common.name_servers.clone();
     let addresses = common.addresses.clone();
     let kek = common.kek.clone();
     let node = Node::Learner(Learner::Worker(Worker {
@@ -517,7 +517,6 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
                     &flags,
                     &own,
                     addresses.as_str(),
-                    &name_servers,
                 )?))),
                 false => None,
             };
@@ -565,6 +564,14 @@ async fn serve<C: cluster::Cluster>(
         blocks: paths.blocks.clone(),
         assets: flags.vmm_assets.clone(),
     });
+    let gateway = net::gateway(nodes.common().addresses.as_str().parse()?);
+    let names = network.is_some().then(|| {
+        let upstream = net::name_servers(&nodes.common().name_servers)
+            .into_iter()
+            .map(|server| SocketAddr::new(server.into(), dns::PORT))
+            .collect();
+        dns::serve(gateway, upstream, cluster.clone(), stop.clone())
+    });
     let worker = work::Worker::new(work::Parts {
         cluster: cluster.clone(),
         link,
@@ -576,9 +583,8 @@ async fn serve<C: cluster::Cluster>(
         maker: made,
         network,
         nets: inside::Nets {
-            gateway: net::gateway(nodes.common().addresses.as_str().parse()?),
+            gateway,
             largest: net::MTU,
-            name_servers: net::name_servers(&nodes.common().name_servers),
         },
     })?;
     tokio::try_join!(
@@ -597,6 +603,12 @@ async fn serve<C: cluster::Cluster>(
         worker.work(stop.clone()),
         async {
             measure::measure(cluster.clone(), stop.clone()).await;
+            anyhow::Ok(())
+        },
+        async {
+            if let Some(names) = names {
+                names.await;
+            }
             anyhow::Ok(())
         },
     )?;

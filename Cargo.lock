@@ -5437,6 +5437,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "hickory-proto",
  "nix 0.32.0",
  "prost",
  "protox",

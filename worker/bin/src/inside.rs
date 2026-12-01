@@ -100,7 +100,6 @@ pub fn begin(
 pub struct Nets {
     pub gateway: Ipv4Addr,
     pub largest: u16,
-    pub name_servers: Vec<Ipv4Addr>,
 }
 
 impl Nets {
@@ -113,7 +112,7 @@ impl Nets {
                     address: address.to_string(),
                     gateway: self.gateway.to_string(),
                     largest: u32::from(self.largest),
-                    name_servers: self.name_servers.iter().map(ToString::to_string).collect(),
+                    name_servers: vec![self.gateway.to_string()],
                 })
             })
             .collect()
@@ -251,11 +250,11 @@ mod tests {
     }
 
     #[test]
-    fn each_net_is_told_with_its_address_the_gateway_the_largest_packet_and_the_name_servers() {
+    fn each_net_is_told_with_its_address_the_gateway_the_largest_packet_and_the_gateway_as_its_name_server()
+     {
         let nets = Nets {
             gateway: Ipv4Addr::new(10, 64, 0, 1),
             largest: 1450,
-            name_servers: vec![Ipv4Addr::new(9, 9, 9, 9), Ipv4Addr::new(1, 1, 1, 1)],
         };
         let shape = [
             Net {
@@ -286,14 +285,14 @@ mod tests {
                     address: "10.64.0.3".into(),
                     gateway: "10.64.0.1".into(),
                     largest: 1450,
-                    name_servers: vec!["9.9.9.9".into(), "1.1.1.1".into()],
+                    name_servers: vec!["10.64.0.1".into()],
                 },
                 init::NetSettings {
                     net: "eth1".into(),
                     address: "10.64.0.9".into(),
                     gateway: "10.64.0.1".into(),
                     largest: 1450,
-                    name_servers: vec!["9.9.9.9".into(), "1.1.1.1".into()],
+                    name_servers: vec!["10.64.0.1".into()],
                 },
             ]
         );

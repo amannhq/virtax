@@ -316,6 +316,10 @@ impl Cluster for Real {
         Some(crate::net::routes(&state, at.0, &self.node, tap))
     }
 
+    fn directory(&self) -> crate::dns::Directory {
+        crate::dns::Directory::new(&self.cluster.repository().state())
+    }
+
     async fn usage(&self, usage: Usage) {
         let request = cluster::UsageRequest {
             from: self.node.0.clone(),
