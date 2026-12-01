@@ -258,17 +258,23 @@ impl nodes_server::Nodes for Nodes {
         let request = request.into_inner();
         self.saw(&request.from);
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
-        let addresses = request
-            .config
-            .map(|config| config.addresses)
-            .unwrap_or_default();
-        let held = self.held(&addresses);
-        if leading && held != self.holds(&request.from) {
+        let config = request.config.unwrap_or_default();
+        let held = self.held(&config.addresses);
+        let listens = self
+            .repository
+            .agreed()
+            .1
+            .listeners
+            .iter()
+            .find(|listener| listener.node == request.from)
+            .and_then(|listener| listener.dns.clone());
+        if leading && (held != self.holds(&request.from) || config.dns != listens) {
             let change = Change {
                 change: Some(crate::proto::change::Change::HoldAddresses(
                     crate::proto::HoldAddresses {
                         node: request.from.clone(),
                         held,
+                        dns: config.dns,
                     },
                 )),
             };

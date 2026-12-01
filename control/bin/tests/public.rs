@@ -359,7 +359,7 @@ async fn ports_gateways_zones_and_hosts_are_kept_by_the_cluster_and_refused_as_t
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(example.name_servers, ["ns1.example.net"]);
+        assert!(example.name_servers.is_empty());
         let inside = zones
             .create(zone::CreateRequest {
                 domain: "app.example.com".to_owned(),
