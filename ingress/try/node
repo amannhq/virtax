@@ -46,12 +46,13 @@ up() {
 set -euo pipefail
 control=$1 place=$2 name=$3 at=$4 ports=$5 hosts=$6 dns_name=$7
 {
-    sed -n '/^\[common\]/,/^\[/{/^\[own\]/d;p}' "$control"
+    awk '/^\[/ { common = ($0 ~ /^\[\[?common[].]/) } common' "$control"
     printf '[own]\nname = "%s"\nat = "%s"\nlisten = "%s"\naddresses = ["%s", "%s"]\ndns = { address = "%s", name = "%s" }\nkeep = "%s/keep"\n' \
         "$name" "$at" "$at" "$ports" "$hosts" "$hosts" "$dns_name" "$place"
 } > "$place/ingress.toml"
 chmod 600 "$place/ingress.toml"
-grep -v -E '^(kek|node_key) *=' "$place/ingress.toml"
+grep -E '^\[|^(controls|ranges|default_issuer|kind|name) *=' "$place/ingress.toml" | sed -n '1,/^\[own\]/p'
+sed -n '/^\[own\]/,$p' "$place/ingress.toml" | tail -n +2
 SCRIPT
 
     say "joining the cluster as an ingress node"
