@@ -243,6 +243,7 @@ enum Style {
     Nested(&'static str),
     Cases,
     Bare(FieldDescriptor),
+    Word(FieldDescriptor),
     With,
 }
 
@@ -316,6 +317,9 @@ fn style(oneof: &OneofDescriptor) -> Style {
         ("virtax.machine.PortOrRange", _) => bare("port"),
         ("virtax.machine.Egress", _) => bare("everything"),
         ("virtax.control.host.CertificateChoice", _) => bare("certificate"),
+        ("virtax.cluster.Overcommit", _) => {
+            case_named(oneof, "disabled").map_or(Style::Cases, Style::Word)
+        }
         _ if all_messages(oneof) => Style::Tagged,
         _ => match secret_or(oneof) {
             Some(text) => Style::Bare(text),
@@ -459,6 +463,8 @@ fn oneof_value(message: &DynamicMessage, oneof: &OneofDescriptor) -> Option<Valu
         (Style::With, Wire::String(key)) => Value::String(key.clone()),
         (Style::With, _) => Value::String("session".into()),
         (Style::Bare(bare), _) if bare == case => value_json(&case, &value),
+        (Style::Word(word), _) if word == case => Value::String(word.name().to_owned()),
+        (Style::Word(_), _) => value_json(&case, &value),
         (Style::Bare(_), Wire::Message(inner)) => write(inner),
         (Style::Cases, Wire::Message(inner)) if flat_case(&case).is_some() => write(inner),
         _ => alone(&case, &value),
@@ -809,6 +815,20 @@ fn read_oneof(
             if let Some(case) = case {
                 message.set_field(&case, value);
             }
+            Ok(())
+        }
+        Style::Word(word) => {
+            if json.as_str() == Some(word.name()) {
+                message.set_field(&word, Wire::Bool(true));
+                return Ok(());
+            }
+            let Some(case) = oneof.fields().find(|case| case != &word) else {
+                return Err(ShapeError::Wrong {
+                    field: name,
+                    expected: "a number or the word it takes",
+                });
+            };
+            message.set_field(&case, read_value(&case, json)?);
             Ok(())
         }
         Style::Bare(bare) if !json.is_object() => match read_value(&bare, json) {
@@ -1322,6 +1342,32 @@ mod tests {
         assert_eq!(
             wire::<cluster::Member>(&shaped, "virtax.cluster.Member"),
             sized
+        );
+    }
+
+    #[test]
+    fn a_member_says_what_its_machines_may_be_given_as_a_number_or_disabled() {
+        let given = |most| cluster::Member {
+            memory_in_use: Some(20 << 30),
+            memory_given: Some(96 << 30),
+            overcommit: Some(cluster::Overcommit { most: Some(most) }),
+            ..member()
+        };
+        let times = given(cluster::overcommit::Most::Times(2.5));
+        let shaped = answer(&times, "virtax.cluster.Member");
+        assert_eq!(shaped["overcommit"], json!(2.5));
+        assert_eq!(shaped["memoryInUse"], json!(21_474_836_480_u64));
+        assert_eq!(shaped["memoryGiven"], json!(103_079_215_104_u64));
+        assert_eq!(
+            wire::<cluster::Member>(&shaped, "virtax.cluster.Member"),
+            times
+        );
+        let disabled = given(cluster::overcommit::Most::Disabled(true));
+        let shaped = answer(&disabled, "virtax.cluster.Member");
+        assert_eq!(shaped["overcommit"], json!("disabled"));
+        assert_eq!(
+            wire::<cluster::Member>(&shaped, "virtax.cluster.Member"),
+            disabled
         );
     }
 

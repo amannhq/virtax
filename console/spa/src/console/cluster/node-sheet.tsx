@@ -2,6 +2,7 @@ import type { Member, NodeName } from "@/api/types/cluster";
 import type { Event } from "@/api/types/control";
 import type { OutsideAddress, RangeName } from "@/api/types/ingress";
 import { Button } from "@/ui/button";
+import { ByteCount } from "@/ui/byte-count";
 import { CopyText } from "@/ui/copy";
 import { Details } from "@/ui/details";
 import { Feed } from "@/ui/feed";
@@ -125,6 +126,12 @@ export function NodeSheet({ name }: { name: NodeName }) {
                 Health: (one) => <HealthMark health={one.health} />,
                 Membership: (one) => <MembershipMark member={one} />,
                 Placement: (one) => (one.kind === "worker" ? <PlacementMark placement={one.placement} /> : "Not placed on: it runs no machines"),
+                Processors: (one) => (one.kind === "worker" ? one.cpus : undefined),
+                Memory: (one) => one.kind === "worker" && one.memoryTotal !== undefined && <ByteCount of={one.memoryTotal} />,
+                "Memory in use": (one) => one.kind === "worker" && one.memoryInUse !== undefined && <ByteCount of={one.memoryInUse} />,
+                "Given to machines": (one) => one.kind === "worker" && one.memoryGiven !== undefined && <ByteCount of={one.memoryGiven} />,
+                "May be given": (one) =>
+                  one.kind === "worker" && one.overcommit !== undefined && (one.overcommit === "disabled" ? "Without limit" : `${one.overcommit} times its memory`),
               }}
             />
           </div>
