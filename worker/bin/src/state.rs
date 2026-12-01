@@ -839,6 +839,9 @@ impl State {
         machine.phase = to;
         let disks = machine.disks.clone();
         let mut forgotten = None;
+        let called_off = matches!(to, Phase::Running | Phase::Paused)
+            && was != Phase::Hibernated
+            && machine.wanted == Phase::Hibernated;
         let open = match to {
             Phase::Running | Phase::Paused => {
                 forgotten = machine.from.take().filter(|_| was == Phase::Hibernated);
@@ -861,11 +864,24 @@ impl State {
                 volume.open = open.clone();
             }
         }
-        if let Some(point) = forgotten
-            && let Some(gone) = self.points.remove(&point)
-        {
-            for disk in gone.taken.into_iter().flat_map(|taken| taken.disks) {
-                self.volumes.remove(&disk.volume);
+        let mut gone: Vec<PointId> = forgotten.into_iter().collect();
+        if called_off {
+            gone.extend(
+                self.points
+                    .iter()
+                    .filter(|(_, point)| {
+                        point.of == *id
+                            && point.kept == Kept::ForTheMachineAlone
+                            && point.taken.is_some()
+                    })
+                    .map(|(point, _)| point.clone()),
+            );
+        }
+        for point in gone {
+            if let Some(gone) = self.points.remove(&point) {
+                for disk in gone.taken.into_iter().flat_map(|taken| taken.disks) {
+                    self.volumes.remove(&disk.volume);
+                }
             }
         }
         Ok(())
