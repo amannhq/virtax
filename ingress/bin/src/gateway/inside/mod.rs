@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use virtax_cluster::proof::NodeProof;
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -83,7 +84,7 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Pipe for T {}
 pub type Connection = Box<dyn Pipe>;
 
 #[derive(Debug, Clone, thiserror::Error)]
-#[error("init cannot be reached: {0}")]
+#[error("{0}")]
 pub struct Unreachable(pub String);
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -178,7 +179,7 @@ pub enum FileFailed {
     IoError(FilePath),
     #[error("the machine has no such user")]
     NoSuchUser(String),
-    #[error("init cannot be reached: {0}")]
+    #[error("{0}")]
     Unreachable(String),
 }
 
@@ -197,7 +198,7 @@ pub struct Contents {
 #[derive(Debug, Clone)]
 pub enum Backend {
     Fake(Arc<Fake>),
-    Reach(Learned),
+    Reach(Learned, NodeProof),
 }
 
 impl Backend {
@@ -208,7 +209,9 @@ impl Backend {
     pub fn init(&self, machine: &MachineId) -> Init {
         match self {
             Self::Fake(fake) => Init::Fake(Arc::clone(fake), machine.clone()),
-            Self::Reach(learned) => Init::Reach(Reach::new(learned.clone(), machine.clone())),
+            Self::Reach(learned, proof) => {
+                Init::Reach(Reach::new(learned.clone(), proof.clone(), machine.clone()))
+            }
         }
     }
 }

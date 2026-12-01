@@ -17,7 +17,7 @@ impl Nodes for Control {
         if request
             .metadata()
             .get("authorization")
-            .is_none_or(|proof| proof != "Bearer node key")
+            .is_none_or(|proof| proof.to_str().ok() != Some("Bearer node key"))
         {
             return Err(Status::permission_denied("no node key"));
         }

@@ -34,7 +34,18 @@ pub fn learn(
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
             }
-            send.send_replace(Arc::new(view(&repository.state(), kek.as_ref())));
+            while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) = agreed.try_recv() {}
+            let (at, _) = repository.agreed();
+            let view = view(&repository.state(), kek.as_ref());
+            tracing::info!(
+                at = at.0,
+                hosts = view.hosts.len(),
+                gateways = view.gateways.len(),
+                zones = view.zones.len(),
+                machines = view.machines.len(),
+                "learned the cluster's state"
+            );
+            send.send_replace(Arc::new(view));
         }
     });
     learned

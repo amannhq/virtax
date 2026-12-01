@@ -7,8 +7,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::{Code, Status, Streaming};
+use tonic::service::Interceptor;
+use tonic::transport::Endpoint;
+use tonic::{Code, Request, Status, Streaming};
 use virtax_cluster::ports;
+use virtax_cluster::proof::NodeProof;
 use virtax_init_proto::files as wire_files;
 use virtax_init_proto::init as wire;
 use virtax_machine::MachineId;
@@ -68,6 +71,7 @@ impl Method {
 #[derive(Debug, Clone)]
 pub struct Reach {
     learned: Learned,
+    proof: NodeProof,
     machine: MachineId,
 }
 
@@ -75,23 +79,67 @@ fn unreachable(status: &Status) -> Unreachable {
     Unreachable(status.message().to_owned())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    NoSuchMachine,
+    WrongPhase,
+    NoSuchOperation,
+    NobodyInside,
+}
+
+impl Refusal {
+    fn of(status: &Status) -> Option<Self> {
+        match (status.code(), status.message()) {
+            (Code::NotFound, "no such machine") => Some(Self::NoSuchMachine),
+            (Code::FailedPrecondition, "the machine cannot do this in the phase it is in") => {
+                Some(Self::WrongPhase)
+            }
+            (Code::InvalidArgument, "the method is not the path of an operation") => {
+                Some(Self::NoSuchOperation)
+            }
+            (Code::Unavailable, "nothing inside the machine answers") => Some(Self::NobodyInside),
+            _ => None,
+        }
+    }
+
+    fn line(self) -> &'static str {
+        match self {
+            Self::NoSuchMachine => "the machine is not on the worker it should be on; try again",
+            Self::WrongPhase => "the machine cannot do this in the phase it is in",
+            Self::NoSuchOperation => "the machine's init does not know this operation",
+            Self::NobodyInside => "nothing inside the machine answers",
+        }
+    }
+}
+
+fn refused(status: Status) -> Status {
+    match Refusal::of(&status) {
+        Some(refusal) => Status::aborted(refusal.line()),
+        None => status,
+    }
+}
+
 impl Reach {
-    pub fn new(learned: Learned, machine: MachineId) -> Self {
-        Self { learned, machine }
+    pub fn new(learned: Learned, proof: NodeProof, machine: MachineId) -> Self {
+        Self {
+            learned,
+            proof,
+            machine,
+        }
     }
 
     fn worker(&self) -> Result<String, Unreachable> {
         let view = self.learned.borrow();
         let machine = view
             .machine(&self.machine)
-            .ok_or_else(|| Unreachable(format!("no machine {}", self.machine)))?;
+            .ok_or_else(|| Unreachable(format!("the cluster has no machine {}", self.machine)))?;
         let on = machine
             .on
             .as_ref()
             .ok_or_else(|| Unreachable(format!("the machine {} is on no worker", self.machine)))?;
         let worker = view
             .worker(on)
-            .ok_or_else(|| Unreachable(format!("no worker {on}")))?;
+            .ok_or_else(|| Unreachable(format!("the cluster has no worker {on}")))?;
         Ok(match worker.at.as_str().parse::<IpAddr>() {
             Ok(address) => format!("http://{}", SocketAddr::new(address, ports::WORKERS)),
             Err(_) => format!("http://{}:{}", worker.at, ports::WORKERS),
@@ -106,9 +154,16 @@ impl Reach {
         let at = self
             .worker()
             .map_err(|Unreachable(reason)| Status::unavailable(reason))?;
-        let mut client = ReachClient::connect(at)
+        let channel = Endpoint::from_shared(at)
+            .map_err(|error| {
+                Status::aborted(format!("the machine's worker cannot be reached: {error}"))
+            })?
+            .connect()
             .await
-            .map_err(|error| Status::unavailable(error.to_string()))?;
+            .map_err(|error| {
+                Status::aborted(format!("the machine's worker cannot be reached: {error}"))
+            })?;
+        let mut client = ReachClient::new(channel);
         let start = CallRequest {
             request: Some(call_request::Request::Start(CallStart {
                 machine: self.machine.to_string(),
@@ -121,7 +176,10 @@ impl Reach {
             })),
         });
         let requests = tokio_stream::once(start).chain(chunks);
-        Ok(client.call(requests).await?.into_inner())
+        let proof = self.proof.carry().call(Request::new(()))?;
+        let mut request = Request::new(requests);
+        *request.metadata_mut() = proof.into_parts().0;
+        Ok(client.call(request).await.map_err(refused)?.into_inner())
     }
 
     async fn once<A: Message + Default>(

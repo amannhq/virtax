@@ -52,7 +52,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
     };
     let inside = match flags.fake_init {
         Some(root) => gateway::Backend::fake(root),
-        None => gateway::Backend::Reach(learned.clone()),
+        None => gateway::Backend::Reach(learned.clone(), proof.clone()),
     };
     tokio::spawn(gateway::serve(
         own.name.clone(),
