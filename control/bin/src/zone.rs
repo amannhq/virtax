@@ -9,7 +9,7 @@ use virtax_control_api::zone::{
     UnsetRequest, UpdateRequest,
 };
 
-use crate::api::{Api, new_id, now};
+use crate::api::{Api, Kind, new_id, now};
 use crate::failure::refused;
 use crate::things::matching;
 
@@ -18,7 +18,7 @@ impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Zone>, Status> {
         let request = request.into_inner();
         self.propose(Change::CreateZone(CreateZone {
-            id: new_id("zone"),
+            id: new_id(Kind::Zone),
             made: Some(now()),
             domain: request.domain,
             name_servers: self.cluster.common().name_servers.clone(),
@@ -57,6 +57,7 @@ impl Service for Api {
 
     async fn set(&self, request: Request<SetRequest>) -> Result<Response<Zone>, Status> {
         let request = request.into_inner();
+        crate::limits::values(request.kind(), &request.values)?;
         self.propose(Change::SetRecord(SetRecord {
             zone: request.zone,
             name: request.name,

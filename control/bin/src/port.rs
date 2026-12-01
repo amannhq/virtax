@@ -9,7 +9,7 @@ use virtax_control_api::port::{
     ReleaseAnswer, ReleaseRequest, UpdateRequest,
 };
 
-use crate::api::{Api, new_id, now};
+use crate::api::{Api, Kind, new_id, now};
 use crate::failure::refused;
 use crate::range::{config, seed};
 use crate::things::matches;
@@ -21,9 +21,10 @@ impl Service for Api {
         request: Request<AllocateRequest>,
     ) -> Result<Response<PublicPort>, Status> {
         let request = request.into_inner();
+        crate::limits::from(request.from.as_ref())?;
         let range = config(self.range(&request.range)?);
         self.propose(Change::AllocatePort(AllocatePort {
-            id: new_id("port"),
+            id: new_id(Kind::Port),
             made: Some(now()),
             ask: Some(Allocation {
                 range: Some(range),
@@ -98,6 +99,7 @@ impl Service for Api {
 
     async fn allow(&self, request: Request<AllowRequest>) -> Result<Response<PublicPort>, Status> {
         let request = request.into_inner();
+        crate::limits::from(request.from.as_ref())?;
         self.propose(Change::AllowPort(AllowPort {
             port: request.port,
             from: request.from,

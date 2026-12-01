@@ -73,6 +73,7 @@ message CreateDisk {
   uint64 size = 3;
   virtax.machine.Described described = 4;
   string live = 5;
+  string base = 6;
 }
 
 message ImageCredentials {
@@ -99,6 +100,7 @@ message DiskFromUrl {
   string url = 3;
   virtax.machine.Described described = 4;
   string live = 5;
+  string base = 6;
 }
 
 message CopyDisk {
@@ -564,4 +566,9 @@ message RenewCertificate {
 
 message RemoveCertificate {
   string certificate = 1;
+}
+
+message SegmentTaken {
+  string on = 1;
+  uint64 at = 2;
 }

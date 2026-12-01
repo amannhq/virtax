@@ -11,7 +11,7 @@ use virtax_control_api::host::{
     UpdateRequest, certificate_choice,
 };
 
-use crate::api::{Api, new_id, now};
+use crate::api::{Api, Kind, new_id, now};
 use crate::failure::refused;
 use crate::things::matches;
 
@@ -19,7 +19,7 @@ impl Api {
     fn shown(&self, choice: Option<CertificateChoice>) -> Result<HostCertificate, Status> {
         let issued = |issuer| {
             Choice::Issued(IssuedFor {
-                id: new_id("cert"),
+                id: new_id(Kind::Certificate),
                 made: Some(now()),
                 issuer: Some(issuer),
             })
@@ -56,6 +56,7 @@ impl Api {
 impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Host>, Status> {
         let request = request.into_inner();
+        crate::limits::from(request.from.as_ref())?;
         let mode = request.mode.map_or(Mode::Http, |mode| {
             Mode::try_from(mode).unwrap_or(Mode::Http)
         });
@@ -65,7 +66,7 @@ impl Service for Api {
             (_, choice) => Some(self.shown(choice)?),
         };
         self.propose(Change::CreateHost(CreateHost {
-            id: new_id("host"),
+            id: new_id(Kind::Host),
             made: Some(now()),
             hostname: request.hostname,
             mode: mode as i32,
@@ -145,6 +146,7 @@ impl Service for Api {
 
     async fn allow(&self, request: Request<AllowRequest>) -> Result<Response<Host>, Status> {
         let request = request.into_inner();
+        crate::limits::from(request.from.as_ref())?;
         self.propose(Change::AllowHost(AllowHost {
             host: request.host,
             from: request.from,

@@ -10,7 +10,7 @@ use virtax_cluster::configuration::Provider;
 use virtax_cluster::proto::Person;
 use virtax_control_api::access::{NoSuchAttempt, Refused};
 
-use crate::api::new_id;
+use crate::api::{Kind, new_id};
 use crate::failure;
 
 const ATTEMPT_LASTS: Duration = Duration::from_secs(600);
@@ -108,8 +108,8 @@ impl Signing {
 
     pub async fn begin(&self, provider: &Provider) -> Result<(String, String), Status> {
         let discovered = self.discover(provider).await?;
-        let attempt = new_id("attempt");
-        let nonce = new_id("nonce");
+        let attempt = new_id(Kind::Attempt);
+        let nonce = new_id(Kind::Nonce);
         let mut at = url::Url::parse(&discovered.authorization_endpoint).map_err(unreachable)?;
         at.query_pairs_mut()
             .append_pair("response_type", "code")

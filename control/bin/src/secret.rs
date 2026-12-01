@@ -12,7 +12,7 @@ use virtax_control_api::secret::{
 };
 use virtax_machine::proto::{NoSuchStore, SecretStore};
 
-use crate::api::{Api, new_id, now};
+use crate::api::{Api, Kind, new_id, now};
 use crate::failure;
 use crate::things::matches;
 
@@ -47,7 +47,7 @@ impl Service for Api {
     ) -> Result<Response<SecretStore>, Status> {
         let request = request.into_inner();
         self.propose(Change::CreateStore(CreateStore {
-            id: new_id("store"),
+            id: new_id(Kind::Store),
             made: Some(now()),
             sealed: self.seal_all(request.secrets)?,
             described: request.described,

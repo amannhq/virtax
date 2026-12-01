@@ -32,6 +32,7 @@ fn placed() -> Placed {
     Placed {
         id: "m-1".to_owned(),
         name: "web".to_owned(),
+        from: None,
         shape: Some(model::Shape {
             cpus: 2,
             memory: 2 << 30,

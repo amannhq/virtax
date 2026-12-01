@@ -142,6 +142,7 @@ named! {
 }
 
 failures! {
+    proto::SegmentTaken => "virtax.cluster.SegmentTaken", Conflict, "the segment is not free";
     model::NoSuchNetwork => "virtax.machine.NoSuchNetwork", Missing, "no such network";
     model::NoSuchDisk => "virtax.machine.NoSuchDisk", Missing, "no such disk";
     model::NoSuchPoint => "virtax.machine.NoSuchPoint", Missing, "no such point";
@@ -856,6 +857,7 @@ fn create_disk(state: &mut proto::State, change: proto::CreateDisk) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
+    given(&change.base, "the disk's base layer")?;
     given(&change.live, "the disk's live layer")?;
     let disk = model::Disk {
         id: change.id,
@@ -872,7 +874,10 @@ fn create_disk(state: &mut proto::State, change: proto::CreateDisk) -> Applied {
         state,
         disk,
         by,
-        vec![chain_layer(&change.live, Is::Live)],
+        vec![
+            chain_layer(&change.base, Is::Frozen),
+            chain_layer(&change.live, Is::Live),
+        ],
     ))
 }
 
@@ -910,6 +915,7 @@ fn disk_from_url(state: &mut proto::State, change: proto::DiskFromUrl) -> Applie
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
+    given(&change.base, "the disk's base layer")?;
     given(&change.live, "the disk's live layer")?;
     state.making.push(proto::Making {
         disk: change.id.clone(),
@@ -925,7 +931,10 @@ fn disk_from_url(state: &mut proto::State, change: proto::DiskFromUrl) -> Applie
         state,
         disk,
         by,
-        vec![chain_layer(&change.live, Is::Live)],
+        vec![
+            chain_layer(&change.base, Is::Frozen),
+            chain_layer(&change.live, Is::Live),
+        ],
     ))
 }
 
@@ -1372,6 +1381,7 @@ fn create_machine(state: &mut proto::State, change: proto::CreateMachine) -> App
         phase: Phase::Stopped as i32,
         wanted: Phase::Running as i32,
         made: change.made,
+        from: start.from.as_ref().map(|point| point.id.clone()),
         ..Default::default()
     };
     described(&mut machine, by);
@@ -1868,6 +1878,14 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
                 return Err(malformed("the segment and the layer it is granted to"));
             };
             given(&granted.by, "the worker the segment is granted to")?;
+            if let Some(known) = state
+                .segments
+                .iter()
+                .find(|known| known.on == segment.on && known.at == segment.at)
+                && !matches!(known.r#use, None | Some(proto::segment::Use::Free(_)))
+            {
+                return Err(segment_taken(known));
+            }
             let held = proto::segment::Use::Held(proto::segment::Held {
                 by: granted.by,
                 layer: Some(layer.clone()),
@@ -1971,8 +1989,73 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
             disk.failed = Some(failed.why);
             Ok(Answer::of(disk))
         }
+        Some(Reported::Taken(taken)) => {
+            given(&taken.point, "the point that was taken")?;
+            let of = taken
+                .of
+                .ok_or_else(|| malformed("what the point is made of"))?;
+            match state
+                .taken
+                .iter_mut()
+                .find(|known| known.point == taken.point)
+            {
+                Some(known) => known.taken = Some(of),
+                None => state.taken.push(proto::PointTaken {
+                    point: taken.point.clone(),
+                    taken: Some(of),
+                    kept: false,
+                }),
+            }
+            let hidden = !state.points.iter().any(|point| point.id == taken.point);
+            if hidden
+                && let Some(machine) = state
+                    .machines
+                    .iter_mut()
+                    .find(|machine| machine.wanted() == Phase::Hibernated && machine.from.is_none())
+            {
+                machine.from = Some(taken.point);
+            }
+            settle_points(state);
+            noted()
+        }
+        Some(Reported::Regions(regions)) => {
+            machine_at(state, &regions.machine)?;
+            state
+                .regions
+                .retain(|region| region.machine != regions.machine);
+            state
+                .regions
+                .extend(regions.are.into_iter().map(|region| proto::MachineRegion {
+                    machine: regions.machine.clone(),
+                    at: region.at,
+                    size: region.size,
+                    layers: region.layers,
+                }));
+            noted()
+        }
+        Some(Reported::Ended(ended)) => {
+            let at = machine_at(state, &ended.machine)?;
+            let machine = &mut state.machines[at];
+            machine.ended = match ended.how {
+                Some(proto::ended::How::Code(code)) => Some(proto::placed::Ended::Code(code)),
+                Some(proto::ended::How::Signal(signal)) => {
+                    Some(proto::placed::Ended::Signal(signal))
+                }
+                None => return Err(malformed("how the command ended")),
+            };
+            machine.set_wanted(Phase::Stopped);
+            Ok(Answer::of(&*machine))
+        }
         None => Err(malformed("what was reported")),
     }
+}
+
+fn segment_taken(segment: &proto::Segment) -> Refusal {
+    proto::SegmentTaken {
+        on: segment.on.clone(),
+        at: segment.at,
+    }
+    .into()
 }
 
 fn settle_points(state: &mut proto::State) {
@@ -2013,6 +2096,9 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     machine.set_phase(to);
     if to == Phase::Hibernated {
         machine.on = None;
+    }
+    if to == Phase::Running && machine.wanted() == Phase::Running {
+        machine.from = None;
     }
     let open = match to {
         Phase::Running | Phase::Paused => machine.on.clone(),
@@ -2097,6 +2183,7 @@ mod tests {
                 size: 1 << 30,
                 described: named("root"),
                 live: String::from("l1"),
+                base: String::from("base"),
             })),
         ));
         done::<model::Disk>(apply(
@@ -2193,6 +2280,7 @@ mod tests {
                 size: 1,
                 described: None,
                 live: String::from("l2"),
+                base: String::from("base"),
             })),
         ));
         apply(
@@ -2223,6 +2311,7 @@ mod tests {
                 size: 1,
                 described: None,
                 live: String::from("l2"),
+                base: String::from("base"),
             })),
         );
         let refusal = refused(apply(&mut state, efi_machine("m1", "d2", "10.1.0.2")));
@@ -2376,7 +2465,10 @@ mod tests {
                     .collect()
             })
             .collect();
-        assert_eq!(chains, vec![vec!["l1", "l2"], vec!["l1", "l3"]]);
+        assert_eq!(
+            chains,
+            vec![vec!["base", "l1", "l2"], vec!["base", "l1", "l3"]]
+        );
         let by = model::Matching {
             labels: HashMap::from([(String::from("env"), String::from("prod"))]),
             ..Default::default()
@@ -2650,5 +2742,88 @@ mod tests {
         ));
         assert_eq!(out.signed_out, "ann");
         assert!(state.sessions.is_empty());
+    }
+
+    fn report(state: &mut proto::State, reported: Reported) -> Outcome {
+        apply(
+            state,
+            change(Change::Reported(proto::Reported {
+                reported: Some(reported),
+            })),
+        )
+    }
+
+    #[test]
+    fn a_segment_is_granted_only_while_it_is_free() {
+        let mut state = cluster();
+        let grant = |by: &str| {
+            Reported::Granted(proto::reported::Granted {
+                granted: Some(proto::Segment {
+                    on: String::from("pool-0"),
+                    at: 7,
+                    r#use: None,
+                }),
+                to: Some(disk_layer("l1")),
+                by: String::from(by),
+            })
+        };
+        done::<proto::Noted>(report(&mut state, grant("w1")));
+        let taken = refused(report(&mut state, grant("w2")));
+        assert_eq!(taken.detail_type, "virtax.cluster.SegmentTaken");
+        assert_eq!(taken.code(), tonic::Code::FailedPrecondition);
+    }
+
+    #[test]
+    fn a_command_that_ended_leaves_its_machine_wanted_stopped_and_regions_are_kept() {
+        let mut state = cluster();
+        done::<proto::Placed>(apply(
+            &mut state,
+            change(Change::CreateMachine(proto::CreateMachine {
+                id: String::from("m1"),
+                made: None,
+                start: Some(model::Start {
+                    from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                        disk: String::from("d1"),
+                        size: Some(model::Size {
+                            cpus: 1,
+                            memory: 1 << 30,
+                            most: None,
+                        }),
+                        inside: Some(model::Inside {
+                            run: Some(model::Run {
+                                command: vec![String::from("true")],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                    }))),
+                }),
+                described: None,
+                devices: Vec::new(),
+                on: String::from("w1"),
+                idle: None,
+            })),
+        ));
+        done::<proto::Noted>(report(
+            &mut state,
+            Reported::Regions(proto::Regions {
+                machine: String::from("m1"),
+                are: vec![proto::MemoryRegion {
+                    at: 0,
+                    size: 1 << 30,
+                    layers: vec![String::from("mem-1")],
+                }],
+            }),
+        ));
+        assert_eq!(state.regions.len(), 1);
+        let ended = done::<proto::Placed>(report(
+            &mut state,
+            Reported::Ended(proto::Ended {
+                machine: String::from("m1"),
+                how: Some(proto::ended::How::Code(3)),
+            }),
+        ));
+        assert_eq!(ended.wanted(), Phase::Stopped);
+        assert_eq!(ended.ended, Some(proto::placed::Ended::Code(3)));
     }
 }

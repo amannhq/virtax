@@ -37,6 +37,8 @@ message OverLimit {
     WHAT_VALUE = 3;
     WHAT_TAGS = 4;
     WHAT_TAG = 5;
+    WHAT_RULES = 6;
+    WHAT_FROM = 7;
   }
   What what = 1;
 }
