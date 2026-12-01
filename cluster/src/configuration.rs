@@ -346,6 +346,52 @@ pub struct Common {
     pub dead_after: Seconds,
     #[serde(default = "an_hour")]
     pub left_behind: Seconds,
+    #[serde(default)]
+    pub overcommit: Overcommit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Overcommit {
+    Times(f64),
+    Disabled,
+}
+
+impl Eq for Overcommit {}
+
+impl Default for Overcommit {
+    fn default() -> Self {
+        Self::Times(2.0)
+    }
+}
+
+impl Overcommit {
+    pub fn proto(self) -> crate::proto::Overcommit {
+        use crate::proto::overcommit::Most;
+        crate::proto::Overcommit {
+            most: Some(match self {
+                Self::Times(times) => Most::Times(times),
+                Self::Disabled => Most::Disabled(true),
+            }),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Overcommit {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Given {
+            Times(f64),
+            Word(String),
+        }
+        match Given::deserialize(deserializer)? {
+            Given::Times(times) if times.is_finite() && times >= 1.0 => Ok(Self::Times(times)),
+            Given::Word(word) if word == "disabled" => Ok(Self::Disabled),
+            _ => Err(serde::de::Error::custom(
+                "overcommit is a number no less than 1, or \"disabled\"",
+            )),
+        }
+    }
 }
 
 fn thirty_days() -> Seconds {
@@ -580,6 +626,9 @@ mod only_tests;
 
 #[cfg(test)]
 mod challenges_tests;
+
+#[cfg(test)]
+mod overcommit_tests;
 
 #[cfg(test)]
 mod tests {

@@ -41,6 +41,23 @@ fn member_name(member: &Member) -> &str {
     }
 }
 
+fn given(state: State) -> Vec<Member> {
+    let members = state.members.clone();
+    members
+        .into_iter()
+        .map(|mut member| {
+            if matches!(
+                member.node.as_ref().and_then(|node| node.kind.as_ref()),
+                Some(learner::Kind::Worker(_))
+            ) {
+                let name = member_name(&member).to_owned();
+                member.memory_given = Some(virtax_cluster::apply::memory_given(&state, &name));
+            }
+            member
+        })
+        .collect()
+}
+
 fn controls(api: &Api) -> Vec<Control> {
     let builds = api.state().control_builds;
     api.cluster
@@ -160,7 +177,7 @@ impl Service for Api {
     ) -> Result<Response<NodesAnswer>, Status> {
         Ok(Response::new(NodesAnswer {
             controls: controls(self),
-            members: self.state().members,
+            members: given(self.state()),
             leader: self.cluster.leader().map(|leader| leader.name.to_string()),
         }))
     }
@@ -175,8 +192,7 @@ impl Service for Api {
                 node: Some(node_answer::Node::Control(control)),
             }));
         }
-        self.state()
-            .members
+        given(self.state())
             .into_iter()
             .find(|member| member_name(member) == name)
             .map(|member| {

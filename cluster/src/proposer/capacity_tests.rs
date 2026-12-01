@@ -1,0 +1,63 @@
+use super::*;
+
+const GIB: u64 = 1 << 30;
+
+fn usage(in_use: Option<u64>) -> crate::proto::Usage {
+    crate::proto::Usage {
+        cpus: 64,
+        memory_total: 512 * GIB,
+        memory_in_use: in_use,
+        ..Default::default()
+    }
+}
+
+fn member(in_use: Option<u64>) -> crate::proto::Member {
+    crate::proto::Member {
+        cpus: Some(64),
+        memory_total: Some(512 * GIB),
+        memory_in_use: in_use,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn memory_in_use_is_recorded_only_when_it_moves_by_more_than_a_little() {
+    assert!(
+        capacity_told(&member(None), "w", &usage(Some(GIB))).is_some(),
+        "first said"
+    );
+    let little = 512 * GIB / 100;
+    assert!(
+        capacity_told(
+            &member(Some(100 * GIB)),
+            "w",
+            &usage(Some(100 * GIB + little))
+        )
+        .is_none()
+    );
+    let told = capacity_told(
+        &member(Some(100 * GIB)),
+        "w",
+        &usage(Some(100 * GIB + little + 1)),
+    )
+    .unwrap();
+    assert_eq!(told.memory_in_use, Some(100 * GIB + little + 1));
+    assert!(
+        capacity_told(&member(Some(GIB)), "w", &usage(None)).is_none(),
+        "nothing said"
+    );
+    let small = crate::proto::Member {
+        memory_total: Some(16 * GIB),
+        memory_in_use: Some(GIB),
+        ..member(None)
+    };
+    let small_usage = crate::proto::Usage {
+        memory_total: 16 * GIB,
+        memory_in_use: Some(2 * GIB),
+        ..usage(None)
+    };
+    assert!(
+        capacity_told(&small, "w", &small_usage).is_none(),
+        "1 GiB at the least"
+    );
+}
