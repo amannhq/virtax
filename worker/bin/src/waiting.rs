@@ -19,6 +19,8 @@ pub enum Source {
     Resize,
     /// Init could not set some of the variables of the machine's command.
     Variables,
+    /// Init has not begun what the machine runs, though the worker keeps asking.
+    Begin,
 }
 
 const BETWEEN: &str = "; ";
