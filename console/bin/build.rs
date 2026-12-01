@@ -2,7 +2,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const PAGE: &str = "../spa";
-const PROTOS: [&str; 2] = ["../../control/api/proto", "../../machine/proto"];
+const PROTOS: [&str; 3] = [
+    "../../control/api/proto",
+    "../../machine/proto",
+    "../../cluster/proto",
+];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out = PathBuf::from(std::env::var("OUT_DIR")?);

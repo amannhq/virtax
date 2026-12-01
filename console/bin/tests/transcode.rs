@@ -1,35 +1,69 @@
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio_stream::StreamExt;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::BoxStream;
 use tonic::transport::Server;
-use tonic::{Code, Request, Response, Status};
-use virtax_console::{Api, Asked, Call, Class, Token};
+use tonic::{Code, Request, Response, Status, Streaming};
+use virtax_cluster::proto::{Control, Learner, Member, Placed, Worker, learner, placed::Ended};
+use virtax_console::{Api, Asked, Call, Class, Failure, Token};
 use virtax_control_api::cluster::cluster_server::{Cluster, ClusterServer};
 use virtax_control_api::cluster::{
-    Control, LeadershipAnswer, LeadershipRequest, NoSuchNode, Placed,
+    Event, EventsRequest, MachinePhase, NoSuchNode, NodeAnswer, NodeRequest, event, node_answer,
 };
 use virtax_control_api::machine::machine_server::{Machine, MachineServer};
-use virtax_control_api::machine::{CreateRequest, GetRequest};
-use virtax_machine::proto::{Phase, Shape, shape::BootBy};
+use virtax_control_api::machine::{
+    Chunk, ConsoleRequest, GetRequest, UpdateRequest, console_request,
+};
+use virtax_machine::proto::{
+    BlockDevice, Described, Device, Kind, Labels, Phase, Shape, Tags, device,
+};
 
 struct Fake;
 
 fn proof<T>(request: &Request<T>) -> String {
-    request
-        .metadata()
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
+    virtax_control_api::proof::carried(request.metadata())
         .unwrap_or("")
         .to_owned()
+}
+
+fn placed(id: String, described: Described) -> Placed {
+    Placed {
+        id,
+        shape: Some(Shape {
+            cpus: 2,
+            memory: 1 << 40,
+            most: None,
+            kind: Kind::Efi.into(),
+            devices: vec![Device {
+                kind: Some(device::Kind::Block(BlockDevice {
+                    name: "boot".to_owned(),
+                    disk: "d-1".to_owned(),
+                    mount_at: None,
+                })),
+            }],
+        }),
+        ended: Some(Ended::Code(3)),
+        on: Some("worker-1".to_owned()),
+        phase: Phase::Running.into(),
+        wanted: Phase::Paused.into(),
+        name: described.name.unwrap_or_default(),
+        labels: described
+            .labels
+            .map(|labels| labels.labels)
+            .unwrap_or_default(),
+        tags: described.tags.map(|tags| tags.tags).unwrap_or_default(),
+        ..Placed::default()
+    }
 }
 
 #[tonic::async_trait]
 impl Machine for Fake {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Placed>, Status> {
-        let label = proof(&request);
+        let caller = proof(&request);
         let machine = request.into_inner().machine;
         if machine == "gone" {
             return Err(virtax_program::failure(
@@ -41,62 +75,86 @@ impl Machine for Fake {
                 },
             ));
         }
-        Ok(Response::new(Placed {
-            id: machine,
-            label,
-            shape: Some(Shape {
-                cpus: 2,
-                memory: 1 << 40,
-                most: None,
-                boot: Some(BootBy::Firmware.into()),
-                devices: Vec::new(),
+        let described = Described {
+            name: Some(caller),
+            labels: Some(Labels {
+                labels: HashMap::from([("team".to_owned(), "storage".to_owned())]),
             }),
-            on: "worker-1".to_owned(),
-            phase: Phase::Running.into(),
-            wanted: Phase::Paused.into(),
-        }))
+            tags: Some(Tags {
+                tags: vec!["web".to_owned()],
+            }),
+        };
+        Ok(Response::new(placed(machine, described)))
     }
 
-    async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Placed>, Status> {
-        let created = request.into_inner();
-        Ok(Response::new(Placed {
-            id: "made".to_owned(),
-            label: created.label,
-            shape: Some(Shape {
-                cpus: created.cpus,
-                memory: created.memory,
-                most: None,
-                boot: created.boot,
-                devices: Vec::new(),
+    async fn update(&self, request: Request<UpdateRequest>) -> Result<Response<Placed>, Status> {
+        let update = request.into_inner();
+        Ok(Response::new(placed(
+            update.machine,
+            update.described.unwrap_or_default(),
+        )))
+    }
+
+    async fn console(
+        &self,
+        request: Request<Streaming<ConsoleRequest>>,
+    ) -> Result<Response<BoxStream<Chunk>>, Status> {
+        let mut typed = request.into_inner();
+        let Some(Ok(ConsoleRequest {
+            request: Some(console_request::Request::Machine(machine)),
+        })) = typed.next().await
+        else {
+            return Err(Status::invalid_argument(
+                "the first message names the machine",
+            ));
+        };
+        let echoed = typed.map(move |typed| match typed?.request {
+            Some(console_request::Request::Typed(chunk)) => Ok(Chunk {
+                bytes: [machine.as_bytes(), b":", chunk.bytes.as_slice()].concat(),
             }),
-            on: String::new(),
-            phase: Phase::Stopped.into(),
-            wanted: Phase::Stopped.into(),
-        }))
+            _ => Err(Status::invalid_argument("only typed chunks follow")),
+        });
+        Ok(Response::new(Box::pin(echoed)))
     }
 }
 
 #[tonic::async_trait]
 impl Cluster for Fake {
-    async fn leadership(
-        &self,
-        request: Request<LeadershipRequest>,
-    ) -> Result<Response<BoxStream<LeadershipAnswer>>, Status> {
-        let at = proof(&request);
-        let leader = |name: &str| {
-            Ok(LeadershipAnswer {
-                leader: Some(Control {
-                    name: name.to_owned(),
-                    at: at.clone(),
+    async fn node(&self, request: Request<NodeRequest>) -> Result<Response<NodeAnswer>, Status> {
+        let node = request.into_inner().node;
+        let answer = match node.as_str() {
+            "ctl-0" => node_answer::Node::Control(Control {
+                name: node,
+                at: "10.0.0.1".to_owned(),
+            }),
+            _ => node_answer::Node::Member(Member {
+                node: Some(Learner {
+                    kind: Some(learner::Kind::Worker(Worker {
+                        name: node,
+                        at: "10.0.0.2".to_owned(),
+                    })),
                 }),
-            })
+                ..Member::default()
+            }),
         };
-        let answers = vec![
-            leader("ctl-0"),
-            leader("ctl-1"),
-            Err(Status::unavailable("no leader")),
-        ];
-        Ok(Response::new(Box::pin(tokio_stream::iter(answers))))
+        Ok(Response::new(NodeAnswer { node: Some(answer) }))
+    }
+
+    async fn events(
+        &self,
+        _: Request<EventsRequest>,
+    ) -> Result<Response<BoxStream<Event>>, Status> {
+        let phase = Event {
+            at: 7,
+            time: None,
+            what: Some(event::What::MachinePhase(MachinePhase {
+                machine: "m-1".to_owned(),
+                from: Phase::Stopped.into(),
+                to: Phase::Running.into(),
+            })),
+        };
+        let events = vec![Ok(phase), Err(Status::unavailable("no leader"))];
+        Ok(Response::new(Box::pin(tokio_stream::iter(events))))
     }
 }
 
@@ -111,8 +169,7 @@ async fn fake() -> Api {
             .add_service(ClusterServer::new(Fake))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
-    let channel = virtax_program::tcp_channel(&at.ip().to_string(), at.port()).expect("an address");
-    Api::new(channel)
+    Api::new(virtax_client::reach_addresses(vec![at], None).route())
 }
 
 fn asked(area: &str, operation: &str, request: Value) -> Asked {
@@ -129,7 +186,7 @@ fn token() -> Token {
 }
 
 #[tokio::test]
-async fn an_answer_comes_back_as_json_with_the_spec_names() {
+async fn an_answer_comes_back_in_the_spec_shape() {
     let api = fake().await;
 
     let answer = api
@@ -144,34 +201,73 @@ async fn an_answer_comes_back_as_json_with_the_spec_names() {
         answer,
         json!({
             "id": "m-1",
-            "label": "Bearer secret-token",
-            "shape": { "cpus": 2, "memory": 1u64 << 40, "boot": "firmware", "devices": [] },
+            "shape": {
+                "cpus": 2,
+                "memory": 1u64 << 40,
+                "kind": "efi",
+                "devices": [{ "kind": "block", "name": "boot", "disk": "d-1" }],
+            },
+            "ended": { "code": 3 },
             "on": "worker-1",
             "phase": "running",
             "wanted": "paused",
+            "name": "secret-token",
+            "labels": { "team": "storage" },
+            "tags": ["web"],
         })
     );
 }
 
 #[tokio::test]
-async fn a_request_takes_the_spec_names_of_enums() {
+async fn a_request_in_the_spec_shape_reaches_the_control_api() {
     let api = fake().await;
 
     let answer = api
         .ask(
             asked(
                 "machine",
-                "create",
-                json!({ "label": "web-1", "cpus": 4, "memory": 1024, "boot": "kernel" }),
+                "update",
+                json!({ "machine": "m-2", "name": "web-1", "labels": { "env": "prod" }, "tags": ["a", "b"] }),
             ),
             Some(&token()),
         )
         .await
-        .expect("the machine is made");
+        .expect("the machine is updated");
 
-    assert_eq!(answer["label"], "web-1");
-    assert_eq!(answer["shape"]["cpus"], 4);
-    assert_eq!(answer["shape"]["boot"], "kernel");
+    assert_eq!(answer["id"], "m-2");
+    assert_eq!(answer["name"], "web-1");
+    assert_eq!(answer["labels"], json!({ "env": "prod" }));
+    assert_eq!(answer["tags"], json!(["a", "b"]));
+}
+
+#[tokio::test]
+async fn an_answer_that_is_one_of_several_is_that_one() {
+    let api = fake().await;
+
+    let control = api
+        .ask(
+            asked("cluster", "node", json!({ "node": "ctl-0" })),
+            Some(&token()),
+        )
+        .await
+        .expect("the node is there");
+    let member = api
+        .ask(
+            asked("cluster", "node", json!({ "node": "w-1" })),
+            Some(&token()),
+        )
+        .await
+        .expect("the node is there");
+
+    assert_eq!(control, json!({ "name": "ctl-0", "at": "10.0.0.1" }));
+    assert_eq!(
+        member,
+        json!({
+            "node": { "kind": "worker", "name": "w-1", "at": "10.0.0.2" },
+            "membership": "serving",
+            "health": "alive",
+        })
+    );
 }
 
 #[tokio::test]
@@ -208,26 +304,21 @@ async fn a_request_the_operation_does_not_take_is_invalid() {
 }
 
 #[tokio::test]
-async fn an_operation_not_built_yet_is_unavailable() {
+async fn an_operation_not_built_is_unavailable() {
     let api = fake().await;
 
     let stub = api
         .ask(asked("machine", "list", json!({})), Some(&token()))
         .await
         .expect_err("the fake has no list");
-    let area = api
-        .ask(asked("access", "me", json!({})), Some(&token()))
-        .await
-        .expect_err("there is no access area yet");
     let operation = api
         .ask(asked("machine", "fly", json!({})), Some(&token()))
         .await
         .expect_err("there is no such operation");
 
     assert_eq!(stub.class, Class::Unavailable);
-    assert_eq!(area.class, Class::Unavailable);
-    assert_eq!(area.details["area"], "access");
     assert_eq!(operation.class, Class::Unavailable);
+    assert_eq!(operation.details["operation"], "fly");
 }
 
 #[tokio::test]
@@ -248,11 +339,11 @@ async fn a_stream_is_followed_and_ends_with_its_failure() {
     let api = fake().await;
 
     let asking = api
-        .ask(asked("cluster", "leadership", json!({})), Some(&token()))
+        .ask(asked("cluster", "events", json!({})), Some(&token()))
         .await
         .expect_err("a stream is not asked");
     let following = api
-        .follow(asked("cluster", "leadership", json!({})), Some(&token()))
+        .follow(asked("cluster", "events", json!({})), Some(&token()))
         .expect("the stream can be followed");
     assert!(following.input.is_none());
     let mut answers = following.opening.open().await.expect("the stream opens");
@@ -265,14 +356,37 @@ async fn a_stream_is_followed_and_ends_with_its_failure() {
     assert_eq!(
         items,
         vec![
-            Ok(json!({ "leader": { "name": "ctl-0", "at": "Bearer secret-token" } })),
-            Ok(json!({ "leader": { "name": "ctl-1", "at": "Bearer secret-token" } })),
-            Err(virtax_console::Failure::new(
-                Class::Unavailable,
-                "no leader"
-            )),
+            Ok(json!({
+                "at": 7,
+                "what": "machine-phase",
+                "machine": "m-1",
+                "from": "stopped",
+                "to": "running",
+            })),
+            Err(Failure::new(Class::Unavailable, "no leader")),
         ]
     );
+}
+
+#[tokio::test]
+async fn what_the_page_sends_up_is_the_operation_input() {
+    let api = fake().await;
+
+    let following = api
+        .follow(
+            asked("machine", "console", json!({ "machine": "m-1" })),
+            Some(&token()),
+        )
+        .expect("the console can be followed");
+    let input = following.input.expect("the console takes input");
+    let mut answers = following.opening.open().await.expect("the stream opens");
+    input
+        .send(json!({ "bytes": "bHM=" }))
+        .await
+        .expect("the input is a chunk");
+    let echoed = answers.next().await;
+
+    assert_eq!(echoed, Some(Ok(json!({ "bytes": "bS0xOmxz" }))));
 }
 
 #[tokio::test]

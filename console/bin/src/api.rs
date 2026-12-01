@@ -1,6 +1,8 @@
 use std::str::FromStr;
 
-use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor, MethodDescriptor};
+use prost_reflect::{
+    DescriptorPool, DynamicMessage, FieldDescriptor, Kind, MessageDescriptor, MethodDescriptor,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
@@ -8,10 +10,10 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::codegen::http::uri::PathAndQuery;
-use tonic::metadata::MetadataValue;
 use tonic::{Request, Status, Streaming};
 
 use virtax_client::Route;
+use virtax_client::api::proof::Proof;
 
 use crate::failure::{Class, Failure};
 use crate::json;
@@ -21,6 +23,7 @@ static DESCRIPTORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/control.bi
 const CONTROL_PACKAGE: &str = "virtax.control.";
 const DETAIL_PREFIX: &str = "type.googleapis.com/";
 const INPUT_WAITING: usize = 16;
+const START: &str = "start";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Area {
@@ -231,7 +234,7 @@ impl Api {
 
     pub async fn ask(&self, asked: Asked, proof: Option<&Token>) -> Result<Value, Failure> {
         let answer = self.call(asked, proof).await?;
-        json::to_json(&answer).map_err(unreadable)
+        json::answer_to_json(&answer).map_err(unreadable)
     }
 
     pub async fn call(
@@ -268,12 +271,17 @@ impl Api {
                     .with("operation", asked.operation),
             );
         }
-        let first = message(method.input(), asked.request)?;
+        let (first, then) = match started(&method.input()) {
+            Some((start, then)) => (opening(&method.input(), &start, asked.request)?, then),
+            None => (
+                message(method.input(), asked.request)?,
+                Piece::Whole(method.input()),
+            ),
+        };
         let (sender, receiver) = mpsc::channel(INPUT_WAITING);
-        let input = method.is_client_streaming().then(|| Input {
-            to: sender,
-            of: method.input(),
-        });
+        let input = method
+            .is_client_streaming()
+            .then_some(Input { to: sender, then });
         let requests = tokio_stream::once(first).chain(ReceiverStream::new(receiver));
         let mut request = Request::new(requests);
         prove(&mut request, proof)?;
@@ -357,12 +365,50 @@ pub struct Following {
 
 pub struct Input {
     to: mpsc::Sender<DynamicMessage>,
-    of: MessageDescriptor,
+    then: Piece,
+}
+
+enum Piece {
+    Whole(MessageDescriptor),
+    Case(MessageDescriptor, FieldDescriptor),
+}
+
+fn started(input: &MessageDescriptor) -> Option<(FieldDescriptor, Piece)> {
+    let oneof = input
+        .oneofs()
+        .filter(|oneof| !oneof.is_synthetic())
+        .find(|oneof| oneof.fields().any(|case| case.name() == START))
+        .or_else(|| json::lone_oneof(input))?;
+    let mut cases: Vec<FieldDescriptor> = oneof.fields().collect();
+    let first = cases
+        .iter()
+        .position(|case| case.name() == START)
+        .unwrap_or_default();
+    let start = cases.remove(first);
+    let then = cases.into_iter().next()?;
+    Some((start, Piece::Case(input.clone(), then)))
+}
+
+fn opening(
+    outer: &MessageDescriptor,
+    start: &FieldDescriptor,
+    request: Value,
+) -> Result<DynamicMessage, Failure> {
+    match start.kind() {
+        Kind::Message(_) => case(outer, start, request),
+        _ => {
+            let value = request.get(start.json_name()).cloned().unwrap_or_default();
+            case(outer, start, value)
+        }
+    }
 }
 
 impl Input {
     pub async fn send(&self, input: Value) -> Result<(), Failure> {
-        let input = message(self.of.clone(), input)?;
+        let input = match &self.then {
+            Piece::Whole(whole) => message(whole.clone(), input)?,
+            Piece::Case(outer, then) => case(outer, then, input)?,
+        };
         if self.to.send(input).await.is_err() {
             tracing::debug!("the operation took no more input");
         }
@@ -405,7 +451,7 @@ impl Answers {
     pub async fn next(&mut self) -> Option<Result<Value, Failure>> {
         let next = self.answers.next().await?;
         Some(match next {
-            Ok(answer) => json::to_json(&answer).map_err(unreadable),
+            Ok(answer) => json::answer_to_json(&answer).map_err(unreadable),
             Err(status) => Err(self.api.failed(&status)),
         })
     }
@@ -431,6 +477,21 @@ fn message(descriptor: MessageDescriptor, request: Value) -> Result<DynamicMessa
     })
 }
 
+fn case(
+    outer: &MessageDescriptor,
+    chosen: &FieldDescriptor,
+    request: Value,
+) -> Result<DynamicMessage, Failure> {
+    json::case_from_json(outer.clone(), chosen, request).map_err(|error| {
+        Failure::new(
+            Class::Invalid,
+            "the request is not what the operation takes",
+        )
+        .with("message", chosen.name())
+        .with("error", error.to_string())
+    })
+}
+
 fn path(method: &MethodDescriptor) -> Result<PathAndQuery, Failure> {
     format!("/{}/{}", method.parent_service().full_name(), method.name())
         .parse()
@@ -442,9 +503,9 @@ fn path(method: &MethodDescriptor) -> Result<PathAndQuery, Failure> {
 
 fn prove<T>(request: &mut Request<T>, proof: Option<&Token>) -> Result<(), Failure> {
     if let Some(Token(token)) = proof {
-        let bearer =
-            MetadataValue::try_from(format!("Bearer {token}")).map_err(|_| Failure::unproven())?;
-        request.metadata_mut().insert("authorization", bearer);
+        Proof::new(token)
+            .map_err(|_| Failure::unproven())?
+            .carry(request.metadata_mut());
     }
     Ok(())
 }
