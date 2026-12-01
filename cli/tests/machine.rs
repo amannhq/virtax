@@ -346,7 +346,6 @@ fn the_group_lists_its_commands() {
         "resume",
         "hibernate",
         "wake",
-        "idle",
         "capture",
         "move",
         "resize",
@@ -381,7 +380,7 @@ fn a_command_says_its_words() {
     );
     let usage = text(&offline(&["machine", "create", "--help"]).stdout);
     assert!(usage.contains("restart-on-failure"));
-    assert!(usage.contains("--wake-on-connection"));
+    assert!(!usage.contains("idle"));
 }
 
 #[test]
@@ -452,7 +451,6 @@ async fn get_shows_a_machine() {
         User: www
 When it ends: restart
    Variables: PORT=80
-        Idle: pause after 10m, wake on a connection
       Labels: team=web
 
 "
