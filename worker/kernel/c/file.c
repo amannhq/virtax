@@ -1,5 +1,7 @@
 #include <linux/fs.h>
+#include <linux/bvec.h>
 #include <linux/highmem.h>
+#include <linux/uio.h>
 
 #include "virtax.h"
 
@@ -48,4 +50,41 @@ bool virtax_file_data(struct file *file, u64 from, u64 *data, u64 *hole)
 	*data = start >> PAGE_SHIFT;
 	*hole = (end + PAGE_SIZE - 1) >> PAGE_SHIFT;
 	return true;
+}
+
+struct file *virtax_file_open_away(const char *path, u64 *size)
+{
+	struct file *file = filp_open(path, O_RDWR | O_LARGEFILE | O_DIRECT, 0);
+
+	if (IS_ERR(file))
+		file = filp_open(path, O_RDWR | O_LARGEFILE, 0);
+	if (IS_ERR(file))
+		return NULL;
+	*size = i_size_read(file_inode(file));
+	return file;
+}
+
+static int virtax_file_page_io(struct file *file, u64 index, struct page *page, bool write)
+{
+	struct bio_vec vector;
+	struct iov_iter iterator;
+	loff_t position = (loff_t)index << PAGE_SHIFT;
+	ssize_t done;
+
+	bvec_set_page(&vector, page, PAGE_SIZE, 0);
+	iov_iter_bvec(&iterator, write ? ITER_SOURCE : ITER_DEST, &vector, 1, PAGE_SIZE);
+	done = write ? vfs_iter_write(file, &iterator, &position, 0) : vfs_iter_read(file, &iterator, &position, 0);
+	if (done < 0)
+		return done;
+	return done == PAGE_SIZE ? 0 : -EIO;
+}
+
+int virtax_file_write_at(struct file *file, u64 index, struct page *page)
+{
+	return virtax_file_page_io(file, index, page, true);
+}
+
+int virtax_file_read_at(struct file *file, u64 index, struct page *page)
+{
+	return virtax_file_page_io(file, index, page, false);
 }

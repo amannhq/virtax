@@ -118,6 +118,21 @@ pub const Forget = extern struct {
     reserved: u32,
 };
 
+pub const PutAway = extern struct {
+    into: Path,
+    keep: u64,
+    keeping: u64,
+    room: u64,
+    failure: Failure,
+    reserved: u32,
+};
+
+pub const Held = extern struct {
+    in_memory: u64,
+    put_away: u64,
+    room: u64,
+};
+
 pub const Open = extern struct {
     layer: Name,
     size: u64,
@@ -159,6 +174,8 @@ pub const control = struct {
     pub const holds = readWrite(8, Holds);
     pub const remove = readWrite(9, Remove);
     pub const forget = readWrite(10, Forget);
+    pub const put_away = readWrite(11, PutAway);
+    pub const held = readWrite(12, Held);
 };
 
 pub const memory = struct {
@@ -173,7 +190,7 @@ pub const storage = struct {
 };
 
 comptime {
-    for (.{ Import, Create, Export, Map, Freeze, Written, Receive, Holds, Remove, Forget, Open, Runs, Take }) |T| {
+    for (.{ Import, Create, Export, Map, Freeze, Written, Receive, Holds, Remove, Forget, PutAway, Held, Open, Runs, Take }) |T| {
         if (@sizeOf(T) >= 1 << 14) @compileError("an ioctl argument must stay under 16 KiB");
     }
 }

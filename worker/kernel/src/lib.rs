@@ -11,7 +11,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
-pub use control::Control;
+pub use control::{Control, Held, Keeping};
 pub use failures::{
     CreateFailure, Error, ExportFailure, ForgetFailure, FreezeFailure, LayerExists, LayerInUse,
     LayerIncomplete, NoSuchLayer, NoSuchMemory, NoSuchRegion, NotShared, OutgoingFailure,
@@ -69,6 +69,8 @@ mod tests {
         assert_eq!(size_of::<abi::Holds>(), 64 + 24 + 8);
         assert_eq!(size_of::<abi::Remove>(), 64 + 8);
         assert_eq!(size_of::<abi::Forget>(), 64 + 8);
+        assert_eq!(size_of::<abi::PutAway>(), 4096 + 32);
+        assert_eq!(size_of::<abi::Held>(), 24);
         assert_eq!(size_of::<abi::Open>(), 64 + 16);
         assert_eq!(size_of::<abi::Runs>(), 24);
     }

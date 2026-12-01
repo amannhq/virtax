@@ -1,5 +1,6 @@
 const std = @import("std");
 const kernel = @import("kernel.zig");
+const Away = @import("Away.zig");
 const Layer = @import("Layer.zig");
 const Memory = @import("Memory.zig");
 const Region = @import("Region.zig");
@@ -30,4 +31,5 @@ export fn virtax_host_forget() callconv(.c) void {
         region.destroy();
     }
     while (Layer.all) |layer| layer.unlist();
+    Away.close();
 }

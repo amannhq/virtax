@@ -153,6 +153,23 @@ pub struct Release {
 }
 
 #[repr(C)]
+pub struct PutAway {
+    pub into: Path,
+    pub keep: u64,
+    pub keeping: u64,
+    pub room: u64,
+    pub failure: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+pub struct Held {
+    pub in_memory: u64,
+    pub put_away: u64,
+    pub room: u64,
+}
+
+#[repr(C)]
 pub struct Take {
     pub memory: Name,
     pub size: u64,
@@ -170,6 +187,8 @@ nix::ioctl_readwrite!(receive, b'x', 7, Receive);
 nix::ioctl_readwrite!(holds, b'x', 8, Holds);
 nix::ioctl_readwrite!(remove, b'x', 9, Remove);
 nix::ioctl_readwrite!(forget, b'x', 10, Forget);
+nix::ioctl_readwrite!(put_away, b'x', 11, PutAway);
+nix::ioctl_readwrite!(held, b'x', 12, Held);
 nix::ioctl_readwrite!(take, b'x', 1, Take);
 nix::ioctl_readwrite!(release, b'x', 2, Release);
 nix::ioctl_readwrite!(outgoing, b'x', 1, Open);
@@ -194,5 +213,6 @@ macro_rules! plain {
 }
 
 plain!(
-    Import, Create, Export, Map, Freeze, Written, Receive, Holds, Remove, Forget, Open, Runs, Take
+    Import, Create, Export, Map, Freeze, Written, Receive, Holds, Remove, Forget, PutAway, Held,
+    Open, Runs, Take
 );
