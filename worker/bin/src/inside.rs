@@ -85,6 +85,7 @@ pub fn begin(
             })
             .collect(),
         machine: machine.to_owned(),
+        nets: Vec::new(),
     }
     .encode_to_vec()
 }

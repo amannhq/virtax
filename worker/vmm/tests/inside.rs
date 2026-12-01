@@ -340,6 +340,7 @@ async fn reaches_inside_a_machine_through_its_vmm() {
             mounts: Vec::new(),
             services: Vec::new(),
             machine: "virtax-inside".into(),
+            nets: Vec::new(),
         },
     )
     .await
