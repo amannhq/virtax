@@ -928,7 +928,7 @@ async fn the_clusters_own_names_reach_a_control_nodes_api_and_its_console() {
 }
 
 #[tokio::test]
-async fn an_own_name_lets_in_only_whom_it_names_and_says_when_no_console_answers() {
+async fn an_own_name_lets_in_only_whom_it_names_and_says_when_no_console_can_be_reached() {
     let at = address(23);
     let control = address(24);
     let made = certificate(&["api.example.test", "console.example.test"]);
@@ -947,8 +947,8 @@ async fn an_own_name_lets_in_only_whom_it_names_and_says_when_no_console_answers
 
     let mut send = http(tls(at, "console.example.test", &[]).await.unwrap()).await;
     let (status, body) = get(&mut send, "console.example.test", "/").await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-    assert_eq!(body, "the console does not answer\n");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body, "the console cannot be reached\n");
     ingress.stop().await;
 }
 
@@ -982,5 +982,45 @@ async fn a_control_node_that_does_not_answer_is_passed_over_for_the_next() {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(body.starts_with(&format!("console\n{path}\n")), "{body}");
     }
+    ingress.stop().await;
+}
+
+#[tokio::test]
+async fn the_handshake_ends_at_once_and_a_control_node_that_starts_late_is_waited_for() {
+    let at = address(28);
+    let late = address(29);
+    let made = certificate(&["api.example.test", "console.example.test"]);
+    let state = own_names(
+        &["api.example.test", "console.example.test"],
+        &made,
+        &[
+            own_name("api", "api.example.test", ""),
+            own_name("console", "console.example.test", ""),
+        ]
+        .concat(),
+    );
+    let ingress = Ingress::with_control(at, late, &state).await;
+    let asked = Instant::now();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        control_api(late).await;
+        console(late).await;
+    });
+
+    let mut api = tls(at, "api.example.test", &[b"h2"]).await.unwrap();
+    assert!(asked.elapsed() < Duration::from_secs(2));
+    assert_eq!(shown(&api), made.der);
+    let console_stream = tls(at, "console.example.test", &[]).await.unwrap();
+    assert!(asked.elapsed() < Duration::from_secs(2));
+
+    let mut greeting = [0u8; 12];
+    api.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(&greeting, b"control api\n");
+    assert!(asked.elapsed() >= Duration::from_secs(5));
+
+    let mut send = http(console_stream).await;
+    let (status, body) = get(&mut send, "console.example.test", "/late").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.starts_with("console\n/late\n"), "{body}");
     ingress.stop().await;
 }

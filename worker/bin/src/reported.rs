@@ -62,9 +62,10 @@ fn memory_region(region: &crate::state::Region) -> cluster::MemoryRegion {
 pub fn reporting(change: &Change) -> Reporting {
     use cluster::reported::Reported as R;
     let reported = match change {
-        Change::Transition { machine, to, .. } => R::Transition(cluster::Transition {
+        Change::Transition { machine, to, on } => R::Transition(cluster::Transition {
             machine: machine.0.clone(),
             to: phase(*to).into(),
+            on: on.0.clone(),
         }),
         Change::Whole(whole) => match layer(whole) {
             Some(name) => R::Whole(name),
@@ -103,6 +104,15 @@ pub fn reporting(change: &Change) -> Reporting {
             layer: layer.0.clone(),
             why: why.clone(),
         }),
+        Change::Moved { machine, to, from } => R::Moved(cluster::reported::Moved {
+            machine: machine.0.clone(),
+            to: to.0.clone(),
+            from: from.0.clone(),
+        }),
+        Change::Stayed { machine, why } => R::Stayed(cluster::reported::Stayed {
+            machine: machine.0.clone(),
+            why: why.clone(),
+        }),
         Change::Taken { point, taken } => R::Taken(cluster::TakenHere {
             point: point.0.clone(),
             of: Some(cluster::Taken {
@@ -116,6 +126,7 @@ pub fn reporting(change: &Change) -> Reporting {
                     })
                     .collect(),
             }),
+            machine: String::new(),
         }),
         Change::Regions { machine, regions } => R::Regions(cluster::Regions {
             machine: machine.0.clone(),
@@ -147,6 +158,7 @@ mod tests {
                 cluster::Transition {
                     machine: "m".into(),
                     to: Wire::Hibernated.into(),
+                    on: "worker-0".into(),
                 }
             ))
         );

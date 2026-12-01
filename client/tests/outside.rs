@@ -1,6 +1,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::ServerConfig;
@@ -20,6 +21,23 @@ use virtax_client::{Api, Control, OutsideApi, Unreachable, reach_outside_trustin
 struct Heard {
     proofs: Mutex<Vec<Option<String>>>,
     leadership: AtomicUsize,
+    hang: AtomicBool,
+}
+
+impl Heard {
+    fn asked(&self) -> usize {
+        self.proofs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
+#[derive(Clone)]
+enum Cut {
+    Never,
+    Before(Arc<AtomicUsize>),
+    OnceAsked(Arc<Heard>),
 }
 
 struct Fake(Arc<Heard>);
@@ -37,6 +55,9 @@ impl Cluster for Fake {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(proof);
+        if self.0.hang.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         Ok(Response::new(NodesAnswer {
             controls: vec![Control {
                 name: "one".to_owned(),
@@ -86,6 +107,10 @@ async fn fake(heard: &Arc<Heard>) -> SocketAddr {
 }
 
 async fn terminator(by: &Authority, name: &str, to: SocketAddr) -> u16 {
+    cutting(by, name, to, Cut::Never).await
+}
+
+async fn cutting(by: &Authority, name: &str, to: SocketAddr, cut: Cut) -> u16 {
     let key = KeyPair::generate().expect("a key");
     let leaf = CertificateParams::new(vec![name.to_owned()])
         .expect("parameters")
@@ -109,7 +134,18 @@ async fn terminator(by: &Authority, name: &str, to: SocketAddr) -> u16 {
     let port = listener.local_addr().expect("its address").port();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            if let Cut::Before(left) = &cut
+                && left
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok()
+            {
+                drop(stream);
+                continue;
+            }
             let acceptor = acceptor.clone();
+            let cut = cut.clone();
             tokio::spawn(async move {
                 let Ok(mut outside) = acceptor.accept(stream).await else {
                     return;
@@ -117,7 +153,20 @@ async fn terminator(by: &Authority, name: &str, to: SocketAddr) -> u16 {
                 let Ok(mut inside) = TcpStream::connect(to).await else {
                     return;
                 };
-                let _ = tokio::io::copy_bidirectional(&mut outside, &mut inside).await;
+                let asked = async {
+                    match &cut {
+                        Cut::OnceAsked(heard) => {
+                            while heard.asked() == 0 {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                        }
+                        Cut::Never | Cut::Before(_) => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut outside, &mut inside) => {}
+                    () = asked => {}
+                }
             });
         }
     });
@@ -168,6 +217,10 @@ async fn a_certificate_the_client_does_not_trust_is_refused() {
         .await
         .expect_err("no answer from an untrusted endpoint");
     assert_eq!(refused.code(), Code::Unavailable);
+    assert_eq!(
+        refused.message(),
+        "the API at localhost shows a certificate that is not trusted here"
+    );
     assert!(
         heard
             .proofs
@@ -191,6 +244,10 @@ async fn a_certificate_for_another_name_is_refused() {
         .await
         .expect_err("no answer from an endpoint with another name");
     assert_eq!(refused.code(), Code::Unavailable);
+    assert_eq!(
+        refused.message(),
+        "the API at localhost shows a certificate for another name"
+    );
     assert!(
         heard
             .proofs
@@ -208,4 +265,96 @@ async fn an_outside_name_that_dns_does_not_know_is_unreachable() {
         reached,
         Err(Unreachable::Lookup { .. } | Unreachable::NoAddresses { .. })
     ));
+}
+
+#[tokio::test]
+async fn a_call_that_could_not_be_sent_is_sent_again_until_the_api_answers() {
+    let heard = Arc::new(Heard::default());
+    let by = authority();
+    let port = cutting(
+        &by,
+        "localhost",
+        fake(&heard).await,
+        Cut::Before(Arc::new(AtomicUsize::new(3))),
+    )
+    .await;
+    let mut services = reach_outside_trusting(&localhost(), port, by.pem.as_bytes(), None)
+        .await
+        .expect("the API to be found");
+    let mut waiting = services.waiting();
+    let waited = tokio::spawn(async move {
+        loop {
+            if waiting.borrow_and_update().api {
+                return true;
+            }
+            if waiting.changed().await.is_err() {
+                return false;
+            }
+        }
+    });
+    let answer = services
+        .cluster
+        .nodes(NodesRequest {})
+        .await
+        .expect("an answer once the API takes the connection")
+        .into_inner();
+    assert_eq!(answer.leader.as_deref(), Some("one"));
+    assert_eq!(heard.asked(), 1);
+    assert!(waited.await.expect("the watch"));
+    assert!(!services.waiting().borrow().api);
+}
+
+#[tokio::test(start_paused = true)]
+async fn when_the_api_never_takes_the_call_it_says_so_in_plain_words() {
+    let heard = Arc::new(Heard::default());
+    let by = authority();
+    let port = cutting(
+        &by,
+        "localhost",
+        fake(&heard).await,
+        Cut::Before(Arc::new(AtomicUsize::new(usize::MAX))),
+    )
+    .await;
+    let mut services = reach_outside_trusting(&localhost(), port, by.pem.as_bytes(), None)
+        .await
+        .expect("the API to be found");
+    let started = tokio::time::Instant::now();
+    let refused = services
+        .cluster
+        .nodes(NodesRequest {})
+        .await
+        .expect_err("no answer");
+    assert_eq!(refused.code(), Code::Unavailable);
+    assert_eq!(refused.message(), "the API at localhost does not answer");
+    assert!(started.elapsed() <= virtax_client::LEADER_WAIT);
+    assert!(started.elapsed() >= Duration::from_secs(9));
+    assert_eq!(heard.asked(), 0);
+}
+
+#[tokio::test]
+async fn a_call_whose_connection_breaks_after_it_was_sent_is_not_made_again() {
+    let heard = Arc::new(Heard::default());
+    heard.hang.store(true, Ordering::SeqCst);
+    let by = authority();
+    let port = cutting(
+        &by,
+        "localhost",
+        fake(&heard).await,
+        Cut::OnceAsked(Arc::clone(&heard)),
+    )
+    .await;
+    let mut services = reach_outside_trusting(&localhost(), port, by.pem.as_bytes(), None)
+        .await
+        .expect("the API to be found");
+    let refused = services
+        .cluster
+        .nodes(NodesRequest {})
+        .await
+        .expect_err("the connection breaks");
+    assert_eq!(refused.code(), Code::Unavailable);
+    assert_eq!(
+        refused.message(),
+        "the connection to the API at localhost broke before it answered"
+    );
+    assert_eq!(heard.asked(), 1);
 }

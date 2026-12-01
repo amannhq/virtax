@@ -58,6 +58,14 @@ struct Changed {
     unmounted: Vec<Mount>,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum Unmade {
+    #[error("the disk {block} at {at} is in use inside the machine")]
+    Busy { block: String, at: String },
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
 impl Changed {
     fn make(
         &mut self,
@@ -66,7 +74,7 @@ impl Changed {
         files: &[virtax_init_proto::init::File],
         nets: &[virtax_init_proto::init::NetSettings],
         host: &str,
-    ) -> io::Result<()> {
+    ) -> Result<(), Unmade> {
         crate::hostname::set(host)?;
         self.known.set(nets).map_err(io::Error::other)?;
         let devices = Devices::open()?;
@@ -75,15 +83,26 @@ impl Changed {
             self.dropped = true;
         }
         for mount in gone {
-            disks::unmount(Path::new(&mount.at))?;
-            self.unmounted.push(mount);
+            match disks::unmount(Path::new(&mount.at)) {
+                Ok(how) => {
+                    tracing::info!(block = %mount.block, at = %mount.at, ?how, "a disk is let go");
+                    self.unmounted.push(mount);
+                }
+                Err(disks::Unmounting::Busy(_)) => {
+                    return Err(Unmade::Busy {
+                        block: mount.block,
+                        at: mount.at,
+                    });
+                }
+                Err(disks::Unmounting::Io(error)) => return Err(Unmade::Io(error)),
+            }
         }
         for mount in wanted {
             disks::mount_at(&devices, &mount.block, Path::new(&mount.at))?;
             self.mounted.push(mount);
         }
         self.known.name_servers(Path::new("/"))?;
-        write_files(files)
+        Ok(write_files(files)?)
     }
 }
 
@@ -417,7 +436,15 @@ impl Machine {
                 .mounted
                 .retain(|mount| !changed.unmounted.contains(mount));
             state.mounted.extend(changed.mounted);
-            done.map_err(internal)?;
+            done.map_err(|unmade| match unmade {
+                Unmade::Busy { block, at } => virtax_program::failure(
+                    tonic::Code::FailedPrecondition,
+                    format!("the disk {block} at {at} is in use inside the machine"),
+                    "virtax.init.DiskBusy",
+                    &virtax_init_proto::init::DiskBusy { block, at },
+                ),
+                Unmade::Io(error) => internal(error),
+            })?;
             state.begun = Some(request.clone());
             state.runs == 0
         };

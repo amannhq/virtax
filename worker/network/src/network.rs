@@ -16,12 +16,15 @@ use crate::entries::{self, Located};
 use crate::netlink::{Change, Kind, Netlink};
 use crate::outside;
 use crate::system;
-use crate::{CardName, Error, HostKind, Place, Position, Routes, Settings, TapName};
+use crate::{
+    CardName, Connections, Error, HostKind, OutsideFlow, Place, Position, PublicFlow, Routes,
+    Settings, TapName,
+};
 
 pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
 
-const MAPS: [&str; 12] = [
+const MAPS: [&str; 14] = [
     names::NETS,
     names::TAPS,
     names::HOSTS,
@@ -30,6 +33,8 @@ const MAPS: [&str; 12] = [
     names::FLOWS,
     names::PUBLIC,
     names::ENTERED,
+    names::OPENED,
+    names::LEFT,
     names::EGRESS,
     names::SEEN,
     names::CONFIG,
@@ -376,6 +381,101 @@ impl Network {
         Ok(())
     }
 
+    pub fn connections(&mut self, address: Ipv4Addr) -> Result<Connections, Error> {
+        let machine = address.octets();
+        let now = system::monotonic();
+        let public = entries_of::<maps::Through>(&mut self.ebpf, names::FLOWS, machine)?
+            .into_iter()
+            .filter_map(|(key, through)| {
+                Some(PublicFlow {
+                    flow: entries::flow(&key)?,
+                    ingress: Ipv4Addr::from(through.ingress),
+                })
+            })
+            .collect();
+        let card_of = self.settings.underlay;
+        let mut outside: Vec<OutsideFlow> =
+            entries_of::<u64>(&mut self.ebpf, names::OPENED, machine)?
+                .into_iter()
+                .filter_map(|(key, last)| {
+                    Some(OutsideFlow {
+                        flow: entries::flow(&key)?,
+                        card_of,
+                        idle: now.saturating_sub(Duration::from_nanos(last)),
+                        left: None,
+                    })
+                })
+                .collect();
+        outside.extend(
+            entries_of::<maps::Left>(&mut self.ebpf, names::LEFT, machine)?
+                .into_iter()
+                .filter_map(|(key, left)| {
+                    let until = Duration::from_nanos(left.until);
+                    Some(OutsideFlow {
+                        flow: entries::flow(&key)?,
+                        card_of: Ipv4Addr::from(left.worker),
+                        idle: Duration::ZERO,
+                        left: Some(until.checked_sub(now).filter(|left| !left.is_zero())?),
+                    })
+                }),
+        );
+        Ok(Connections { public, outside })
+    }
+
+    pub fn carry(&mut self, connections: &Connections, left_behind: Duration) -> Result<(), Error> {
+        let now = system::monotonic();
+        {
+            let mut flows = table::<maps::FlowKey, maps::Through>(&mut self.ebpf, names::FLOWS)?;
+            for public in &connections.public {
+                let through = maps::Through {
+                    ingress: public.ingress.octets(),
+                };
+                flows
+                    .insert(&entries::flow_key(&public.flow), &through, 0)
+                    .map_err(|source| Error::Map {
+                        name: names::FLOWS,
+                        source,
+                    })?;
+            }
+        }
+        let this = self.settings.underlay;
+        for outside in &connections.outside {
+            let key = entries::flow_key(&outside.flow);
+            let left = outside.left.unwrap_or(left_behind).min(left_behind);
+            if outside.idle >= left_behind || left.is_zero() {
+                continue;
+            }
+            if outside.card_of == this {
+                let last = now.saturating_sub(outside.idle);
+                table::<maps::FlowKey, u64>(&mut self.ebpf, names::OPENED)?
+                    .insert(&key, &nanos(last), 0)
+                    .map_err(|source| Error::Map {
+                        name: names::OPENED,
+                        source,
+                    })?;
+                continue;
+            }
+            let entry = maps::Left {
+                worker: outside.card_of.octets(),
+                _pad: [0; 4],
+                until: nanos(now + left),
+            };
+            table::<maps::FlowKey, maps::Left>(&mut self.ebpf, names::LEFT)?
+                .insert(&key, &entry, 0)
+                .map_err(|source| Error::Map {
+                    name: names::LEFT,
+                    source,
+                })?;
+        }
+        info!(
+            public = connections.public.len(),
+            outside = connections.outside.len(),
+            left_behind = left_behind.as_secs(),
+            "connections carried"
+        );
+        Ok(())
+    }
+
     pub fn seen(&mut self) -> Result<Vec<(Ipv4Addr, Duration)>, Error> {
         let taps: Vec<Address> = table::<u32, maps::Tap>(&mut self.ebpf, names::TAPS)?
             .iter()
@@ -718,6 +818,27 @@ where
         "brought up to date"
     );
     Ok(())
+}
+
+fn nanos(at: Duration) -> u64 {
+    u64::try_from(at.as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn entries_of<V: Pod>(
+    ebpf: &mut Ebpf,
+    name: &'static str,
+    machine: Address,
+) -> Result<Vec<(maps::FlowKey, V)>, Error> {
+    let table = table::<maps::FlowKey, V>(ebpf, name)?;
+    let mut found = Vec::new();
+    for entry in table.iter() {
+        match entry {
+            Ok((key, value)) if key.machine == machine => found.push((key, value)),
+            Ok(_) | Err(MapError::KeyNotFound) => {}
+            Err(source) => return Err(Error::Map { name, source }),
+        }
+    }
+    Ok(found)
 }
 
 fn unpin(path: &Path) -> Result<(), Error> {

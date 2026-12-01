@@ -1,12 +1,14 @@
 import type { BlockName, NetName } from "@/api/types/machine";
 import type { Device, DiskId, NetworkId } from "@/api/types/model";
 import { Button } from "@/ui/button";
+import { ListField } from "@/ui/list-field";
 import { Section } from "@/ui/section";
 import { SelectField } from "@/ui/select-field";
 import { TextField } from "@/ui/text-field";
 import { called } from "../words";
 import { useFreeDisks, useNetworks, type Draft, type LinedUp } from "./draft";
 import { EgressField } from "./egress-field";
+import { namesHint } from "./names";
 
 export function DeviceFields({ draft, set }: { draft: Draft; set: (next: Draft) => void }) {
   const disks = useFreeDisks();
@@ -106,6 +108,16 @@ export function DeviceFields({ draft, set }: { draft: Draft; set: (next: Draft) 
                     mono
                   />
                   <EgressField holds={device.egress} set={(egress) => change(at, { ...device, egress })} />
+                  <ListField
+                    label="Names on its network"
+                    holds={device.names ?? []}
+                    set={(names) => change(at, { ...device, names: names.length > 0 ? names : undefined })}
+                    add="Add a name"
+                    example="db"
+                    hint={namesHint}
+                    optional
+                    mono
+                  />
                 </div>
               )}
             </div>

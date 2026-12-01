@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -300,6 +301,8 @@ struct FakeWorker {
     send: UnboundedSender<TalkRequest>,
     said: Streaming<TalkAnswer>,
     cluster: FakeCluster,
+    locals: VecDeque<Vec<AnyLayer>>,
+    waiting: VecDeque<talk_answer::Said>,
 }
 
 impl FakeWorker {
@@ -315,10 +318,12 @@ impl FakeWorker {
             send,
             said,
             cluster: FakeCluster::default(),
+            locals: VecDeque::new(),
+            waiting: VecDeque::new(),
         }
     }
 
-    async fn hear(&mut self) -> talk_answer::Said {
+    async fn next(&mut self) -> talk_answer::Said {
         tokio::time::timeout(PATIENCE, self.said.message())
             .await
             .expect("the server says something in time")
@@ -326,6 +331,34 @@ impl FakeWorker {
             .expect("the conversation goes on")
             .said
             .expect("the fixture works")
+    }
+
+    async fn hear(&mut self) -> talk_answer::Said {
+        if let Some(said) = self.waiting.pop_front() {
+            return said;
+        }
+        loop {
+            match self.next().await {
+                talk_answer::Said::Told(virtax_storage::Told {
+                    told: Some(told::Told::Local(local)),
+                }) => self.locals.push_back(local.layers),
+                said => return said,
+            }
+        }
+    }
+
+    async fn local(&mut self) -> Vec<AnyLayer> {
+        if let Some(layers) = self.locals.pop_front() {
+            return layers;
+        }
+        loop {
+            match self.next().await {
+                talk_answer::Said::Told(virtax_storage::Told {
+                    told: Some(told::Told::Local(local)),
+                }) => return local.layers,
+                said => self.waiting.push_back(said),
+            }
+        }
     }
 
     async fn asked(&mut self) -> Asked {
@@ -718,6 +751,66 @@ async fn a_dropped_volume_is_no_longer_served_and_is_told_dropped() {
         })
     );
     drop(again);
+    server.stop().await;
+}
+
+fn disk(name: &str) -> AnyLayer {
+    AnyLayer {
+        kind: Some(any_layer::Kind::Disk(name.to_owned())),
+    }
+}
+
+#[tokio::test]
+async fn the_layers_kept_here_are_told_on_each_link_and_those_not_in_use_are_forgotten() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    assert_eq!(worker.local().await, vec![]);
+    worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
+        volume: "disk-l".to_owned(),
+    }));
+    worker.answer_volume("disk-l", 1 << 20).await;
+    assert!(matches!(worker.told().await, told::Told::Warm(_)));
+    let local = server.directory.path().join("local");
+    std::fs::create_dir_all(local.join("layers/gone-0")).expect("the fixture works");
+    std::fs::write(local.join("layers/gone-0/layer"), b"left").expect("the fixture works");
+    std::fs::write(local.join("memory/gone-memory"), b"left").expect("the fixture works");
+    std::fs::write(local.join("memory/gone-memory.new"), b"left").expect("the fixture works");
+    drop(worker);
+
+    let mut worker = server.talk().await;
+    let all = vec![disk("disk-l-live"), disk("gone-0"), memory("gone-memory")];
+    assert_eq!(worker.local().await, all);
+    assert!(matches!(worker.told().await, told::Told::Warm(_)));
+    worker.order(ordered::Order::Forget(virtax_storage::OrderForget {
+        layers: all.clone(),
+    }));
+    let told::Told::Failed(failed) = worker.told().await else {
+        panic!("a layer still served is refused");
+    };
+    assert_eq!(
+        failed.order.and_then(|order| order.order),
+        Some(ordered::Order::Forget(virtax_storage::OrderForget {
+            layers: vec![disk("disk-l-live")],
+        }))
+    );
+    assert!(failed.why.contains("served here"), "{}", failed.why);
+    worker.order(ordered::Order::Local(virtax_storage::OrderLocal {}));
+    assert_eq!(worker.local().await, vec![disk("disk-l-live")]);
+    assert!(!local.join("layers/gone-0").exists());
+    assert!(!local.join("memory/gone-memory").exists());
+    assert!(!local.join("memory/gone-memory.new").exists());
+
+    worker.order(ordered::Order::Forget(virtax_storage::OrderForget {
+        layers: vec![state("p1")],
+    }));
+    let told::Told::Failed(failed) = worker.told().await else {
+        panic!("a point's state is not kept here and cannot be forgotten");
+    };
+    assert!(matches!(
+        failed.order.and_then(|order| order.order),
+        Some(ordered::Order::Forget(_))
+    ));
+    drop(worker);
     server.stop().await;
 }
 

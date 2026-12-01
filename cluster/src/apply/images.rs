@@ -24,8 +24,71 @@ impl<'a> Digest<'a> {
         }
     }
 
-    fn layer(&self, generation: u32) -> String {
-        format!("image-{}-{generation}", &self.hex[..24])
+    fn stem(&self) -> String {
+        format!("image-{}-", &self.hex[..24])
+    }
+}
+
+fn mint(count: &mut u64, stem: &str) -> String {
+    *count += 1;
+    format!("{stem}n{count}")
+}
+
+fn old_name(layer: &str) -> bool {
+    layer
+        .rsplit_once('-')
+        .is_some_and(|(_, last)| !last.is_empty() && last.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+pub fn settle(state: &mut proto::State) {
+    let chains: Vec<(String, String)> = state
+        .volumes
+        .iter()
+        .flat_map(|volume| {
+            volume
+                .chain
+                .iter()
+                .map(|layer| (volume.name.clone(), layer.layer.clone()))
+        })
+        .collect();
+    for at in 0..state.images.len() {
+        let image = &state.images[at];
+        let named = chains.iter().any(|(_, layer)| *layer == image.layer);
+        let idle_reset = !named && (image.made || !image.maker.is_empty());
+        let segments = super::pool::has_segments(state, &super::disk_layer(&image.layer));
+        let stuck = named
+            && !image.made
+            && old_name(&image.layer)
+            && !segments
+            && chains.iter().all(|(volume, layer)| {
+                *layer != image.layer || state.making.iter().any(|making| making.disk == *volume)
+            });
+        if !idle_reset && !stuck {
+            continue;
+        }
+        let Ok(digest) = Digest::parse(&image.digest) else {
+            continue;
+        };
+        let old = image.layer.clone();
+        let fresh = mint(&mut state.image_names, &digest.stem());
+        let image = &mut state.images[at];
+        image.layer.clone_from(&fresh);
+        image.generation += 1;
+        if idle_reset {
+            image.made = false;
+            image.size = 0;
+            image.says = None;
+            image.maker.clear();
+            continue;
+        }
+        for volume in &mut state.volumes {
+            for layer in &mut volume.chain {
+                if layer.layer == old {
+                    layer.layer.clone_from(&fresh);
+                }
+            }
+        }
+        super::stored(state, super::disk_layer(&fresh));
     }
 }
 
@@ -51,11 +114,9 @@ pub fn resolved(state: &mut proto::State, resolved: proto::reported::Resolved) -
     let digest = Digest::parse(&resolved.digest)?;
     let Some(making) = making_at(state, &resolved.disk) else {
         let earlier = image_at(state, &resolved.digest).map(|image| &state.images[image]);
-        let named = frozen_first(state, &resolved.disk).is_some_and(|layer| {
-            earlier.is_some_and(|image| {
-                (1..=image.generation).any(|generation| digest.layer(generation) == layer)
-            })
-        });
+        let named = earlier.is_some()
+            && frozen_first(state, &resolved.disk)
+                .is_some_and(|layer| layer.starts_with(&digest.stem()));
         return match named {
             true => Ok(Answer::of(&state.disks[at])),
             false => Err(malformed("a disk that is being made from an image")),
@@ -78,7 +139,7 @@ pub fn resolved(state: &mut proto::State, resolved: proto::reported::Resolved) -
             state.images.push(proto::ImageLayer {
                 digest: resolved.digest.clone(),
                 generation: 1,
-                layer: digest.layer(1),
+                layer: mint(&mut state.image_names, &digest.stem()),
                 ..Default::default()
             });
             state.images.len() - 1
@@ -223,9 +284,9 @@ pub fn unreadable(state: &mut proto::State, report: proto::reported::Unreadable)
 }
 
 fn give_up(state: &mut proto::State, image: usize, why: &str) -> Result<(), Refusal> {
+    let digest = state.images[image].digest.clone();
+    let next = mint(&mut state.image_names, &Digest::parse(&digest)?.stem());
     let known = &mut state.images[image];
-    let digest = known.digest.clone();
-    let next = Digest::parse(&digest)?.layer(known.generation + 1);
     known.generation += 1;
     known.layer = next;
     known.made = false;

@@ -159,27 +159,20 @@ pub fn collect(state: &mut proto::State) {
         .iter()
         .map(|machine| machine.id.clone())
         .collect();
+    let moving = state
+        .machines
+        .iter()
+        .any(|machine| machine.moving.is_some());
     state.taken.retain(|taken| {
         points.contains(&taken.point)
+            || (moving && taken.machine.is_empty())
             || (!taken.machine.is_empty() && machines.contains(&taken.machine))
             || state
                 .machines
                 .iter()
                 .any(|machine| machine.from.as_deref() == Some(taken.point.as_str()))
     });
-    let chains: Vec<String> = state
-        .volumes
-        .iter()
-        .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.clone()))
-        .collect();
-    state.images.retain(|image| {
-        let generations = image
-            .layer
-            .rsplit_once('-')
-            .map_or(image.layer.as_str(), |(stem, _)| stem);
-        let prefix = format!("{generations}-");
-        chains.iter().any(|layer| layer.starts_with(&prefix))
-    });
+    super::images::settle(state);
     let referenced = Referenced::of(state);
     let members: HashSet<String> = members(state).into_iter().map(String::from).collect();
     for segment in &mut state.segments {
@@ -217,4 +210,16 @@ pub fn collect(state: &mut proto::State) {
         known.whole = false;
         !known.here.is_empty()
     });
+}
+
+pub fn seal(state: &mut proto::State, layer: &proto::StoredLayerName) {
+    for segment in &mut state.segments {
+        if let Some(Use::Held(held)) = &segment.r#use
+            && held.layer.as_ref() == Some(layer)
+        {
+            segment.r#use = Some(Use::Sealed(proto::segment::Sealed {
+                layer: Some(layer.clone()),
+            }));
+        }
+    }
 }

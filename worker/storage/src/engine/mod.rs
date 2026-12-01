@@ -19,11 +19,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use cluster::{
-    AnyLayer, Asking, Chain, Cluster, LayerName, MemoryLayerName, NoSuchLayer, NoSuchPoint,
-    NoSuchVolume, NodeName, PointId, PoolFull, PoolName, Segment, Told, Use, Volume, VolumeName,
+    AnyLayer, Asking, Chain, Cluster, LayerName, LocalLayer, MemoryLayerName, NoSuchLayer,
+    NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName, Segment, Told, Use, Volume,
+    VolumeName,
 };
 pub use disk::{Chunks, Disk};
-pub use engine::Engine;
+pub use engine::{Engine, InUse, Refused};
 pub use import::Imported;
 pub use place::{Readability, readability};
 pub use pool::{FilePool, PoolFailure, PoolIo, ReadDone, WriteDone};

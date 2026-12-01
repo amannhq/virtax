@@ -62,6 +62,7 @@ test("a certificate the client does not trust is refused", async () => {
   const server = await behindTls("localhost", "another.pem");
   const error = await (await client()).network.get("net_n1").catch((caught: unknown) => caught);
   expect(failed(error, "unavailable")).toBe(true);
+  expect((error as VirtaxError).failure.message).toBe("the API at localhost shows a certificate that is not trusted here");
   expect(server.calls).toEqual([]);
 });
 
@@ -69,6 +70,7 @@ test("a certificate for another name is refused", async () => {
   const server = await behindTls("elsewhere.example", "authority.pem");
   const error = await (await client()).network.get("net_n1").catch((caught: unknown) => caught);
   expect(failed(error, "unavailable")).toBe(true);
+  expect((error as VirtaxError).failure.message).toBe("the API at localhost shows a certificate for another name");
   expect(server.calls).toEqual([]);
 });
 

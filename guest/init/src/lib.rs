@@ -8,12 +8,14 @@ mod exec;
 pub mod files;
 mod handoff;
 mod hostname;
+mod kmsg;
 mod library;
 mod log;
 mod machine;
 #[allow(dead_code)]
 mod mount;
 mod nets;
+mod processors;
 mod services;
 mod spawn;
 mod tunnel;

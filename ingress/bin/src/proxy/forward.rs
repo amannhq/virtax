@@ -95,7 +95,7 @@ impl Forwarding {
                 let view = self.learned.borrow().clone();
                 match machine::reach(&view, to) {
                     Ok(at) => at.to_string(),
-                    Err(unreachable) => return bad_gateway(Gone::from(&unreachable)),
+                    Err(unreachable) => return unanswered(Gone::from(&unreachable)),
                 }
             }
             Upstream::Console(_) => CONSOLES.to_owned(),
@@ -139,7 +139,7 @@ impl Forwarding {
             Ok(response) => response,
             Err(error) => {
                 tracing::debug!(error = ?anyhow::Error::from(error), %at, "a request was not answered");
-                return bad_gateway(match self.to {
+                return unanswered(match self.to {
                     Upstream::Machine(_) => Gone::Silent,
                     Upstream::Console(_) => Gone::NoConsole,
                 });
@@ -247,19 +247,22 @@ impl From<&Unreachable> for Gone {
     }
 }
 
-fn bad_gateway(gone: Gone) -> Response<Body> {
+fn unanswered(gone: Gone) -> Response<Body> {
     let words = match gone {
         Gone::Stopped => "the machine is not running\n",
         Gone::Nowhere => "the machine cannot be reached\n",
         Gone::Silent => "the machine does not answer\n",
-        Gone::NoConsole => "the console does not answer\n",
+        Gone::NoConsole => "the console cannot be reached\n",
     };
     let mut response = Response::new(
         Full::new(Bytes::from_static(words.as_bytes()))
             .map_err(|never| match never {})
             .boxed(),
     );
-    *response.status_mut() = StatusCode::BAD_GATEWAY;
+    *response.status_mut() = match gone {
+        Gone::Stopped | Gone::Nowhere | Gone::Silent => StatusCode::BAD_GATEWAY,
+        Gone::NoConsole => StatusCode::SERVICE_UNAVAILABLE,
+    };
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),

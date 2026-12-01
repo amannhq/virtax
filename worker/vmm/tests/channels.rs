@@ -1,7 +1,7 @@
 use tonic::Code;
 use virtax_machine::proto as machine;
 use virtax_program::failure_detail;
-use virtax_program::testing::{Running, unimplemented, unix};
+use virtax_program::testing::{Running, unix};
 use virtax_vmm::vmm_client::VmmClient;
 use virtax_vmm::*;
 
@@ -125,7 +125,11 @@ async fn answers_orders_by_what_it_holds_and_stops() {
         Code::FailedPrecondition,
     );
     assert!(failure_detail::<Unoccupied>(&unoccupied, "virtax.vmm.Unoccupied").is_some());
-    unimplemented(vmm.resize(ResizeRequest::default()).await);
+    let unoccupied = failed(
+        vmm.resize(ResizeRequest::default()).await,
+        Code::FailedPrecondition,
+    );
+    assert!(failure_detail::<Unoccupied>(&unoccupied, "virtax.vmm.Unoccupied").is_some());
     failed(
         vmm.plug(PlugRequest::default()).await,
         Code::InvalidArgument,
@@ -401,4 +405,66 @@ async fn plugs_and_unplugs_the_devices_of_a_machine_not_yet_started() {
         .into_inner();
     assert_eq!(busy.holding.unwrap().nets.len(), 1);
     assert!(running.stop().await.success());
+}
+
+#[tokio::test]
+async fn resizes_a_machine_not_yet_started_up_to_its_most() {
+    let directory = tempfile::tempdir().unwrap();
+    let orders = directory.path().join("vmm.sock");
+    let blocks = directory.path().join("blocks.sock");
+    let mut running = Running::start(
+        env!("CARGO_BIN_EXE_virtax-vmm"),
+        &[
+            "--orders",
+            orders.to_str().unwrap(),
+            "--storage",
+            blocks.to_str().unwrap(),
+        ],
+    );
+    let mut vmm = VmmClient::new(unix(&mut running, &orders).await);
+    let mut machine = a_machine();
+    machine.most = Some(machine::Most {
+        cpus: 4,
+        memory: 1 << 30,
+    });
+    vmm.take(TakeRequest {
+        machine: Some(machine),
+        fittings: Some(its_fittings()),
+    })
+    .await
+    .unwrap();
+    let over = failed(
+        vmm.resize(ResizeRequest {
+            cpus: Some(5),
+            memory: None,
+        })
+        .await,
+        Code::InvalidArgument,
+    );
+    let detail: machine::OverMost = failure_detail(&over, "virtax.machine.OverMost").unwrap();
+    assert_eq!(
+        detail.most,
+        Some(machine::Most {
+            cpus: 4,
+            memory: 1 << 30
+        })
+    );
+    failed(
+        vmm.resize(ResizeRequest {
+            cpus: None,
+            memory: Some((1 << 30) + 1),
+        })
+        .await,
+        Code::InvalidArgument,
+    );
+    let busy = vmm
+        .resize(ResizeRequest {
+            cpus: Some(3),
+            memory: Some(512 << 20),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let holding = busy.holding.unwrap();
+    assert_eq!((holding.cpus, holding.memory), (3, 512 << 20));
 }

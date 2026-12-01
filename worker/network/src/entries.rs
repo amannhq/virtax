@@ -5,7 +5,7 @@ use std::net::Ipv4Addr;
 use virtax_network_maps::{self as maps, MOST_BLOCKS, MOST_RULES};
 
 use crate::{
-    Action, Block, Egress, Error, NetworkId, Position, Protocol, PublicRoute, Rule, Transport,
+    Action, Block, Egress, Error, Flow, NetworkId, Position, Protocol, PublicRoute, Rule, Transport,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +110,32 @@ pub(crate) fn port_key(address: Ipv4Addr, port: u16, transport: Transport) -> ma
         protocol: protocol(transport),
         _pad: 0,
     }
+}
+
+pub(crate) fn flow_key(flow: &Flow) -> maps::FlowKey {
+    maps::FlowKey {
+        machine: flow.machine.octets(),
+        caller: flow.other.octets(),
+        machine_port: flow.machine_port.to_be_bytes(),
+        caller_port: flow.other_port.to_be_bytes(),
+        protocol: protocol(flow.transport),
+        _pad: [0; 3],
+    }
+}
+
+pub(crate) fn flow(key: &maps::FlowKey) -> Option<Flow> {
+    let transport = match key.protocol {
+        maps::protocol::TCP => Transport::Tcp,
+        maps::protocol::UDP => Transport::Udp,
+        _ => return None,
+    };
+    Some(Flow {
+        machine: Ipv4Addr::from(key.machine),
+        machine_port: u16::from_be_bytes(key.machine_port),
+        other: Ipv4Addr::from(key.caller),
+        other_port: u16::from_be_bytes(key.caller_port),
+        transport,
+    })
 }
 
 pub(crate) fn public(route: &PublicRoute) -> Result<maps::Public, Error> {

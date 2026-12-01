@@ -48,7 +48,6 @@ export function machineActions(machine: Placed): (Action | "line")[] {
     },
     { label: "Move", does: async () => doing(id, "move"), off: phase === "running" ? undefined : "Only a running machine can be moved" },
     { label: "Resize", does: async () => doing(id, "resize"), off: phase === "running" ? undefined : "Only a running machine can be resized" },
-    { label: "When idle", does: async () => doing(id, "idle") },
     { label: "Edit name, labels and tags", does: async () => doing(id, "describe") },
     "line",
     {

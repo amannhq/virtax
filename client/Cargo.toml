@@ -13,6 +13,7 @@ http-body-util.workspace = true
 prost.workspace = true
 prost-reflect.workspace = true
 prost-types.workspace = true
+rustls.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
@@ -27,7 +28,6 @@ protox.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
-rustls.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls.workspace = true
 virtax-machine.workspace = true

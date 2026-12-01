@@ -140,7 +140,7 @@ export function machineArea(ctx: Ctx): Api["machine"] {
               ...(given.workdir ?? boot.says?.workdir ? { workdir: given.workdir ?? boot.says?.workdir } : {}),
               ...(given.user ?? boot.says?.user ? { user: given.user ?? boot.says?.user } : {}),
             };
-            for (const key of ["from", "cpus", "memory", "most", "devices", "on", "idle", "name", "labels", "tags"]) delete (inside as Record<string, unknown>)[key];
+            for (const key of ["from", "cpus", "memory", "most", "devices", "on", "name", "labels", "tags"]) delete (inside as Record<string, unknown>)[key];
           }
           devices = [{ kind: "block", name: "boot", disk: boot.id }, ...extra];
         }
@@ -166,7 +166,6 @@ export function machineArea(ctx: Ctx): Api["machine"] {
           made: now(),
         };
         if (inside) machine.inside = inside;
-        if (request.idle) machine.idle = request.idle;
         world.machines.push(machine);
         emit(world, { what: "machine-created", machine: machine.id });
         if (kind === "oci") seedLogs(world, machine, 0);
@@ -242,15 +241,6 @@ export function machineArea(ctx: Ctx): Api["machine"] {
         if ("failure" in machine) return machine;
         if (!place(world)) return noRoom;
         return want(world, machine, "running");
-      }),
-    idle: (request) =>
-      write(ctx, (world) => {
-        const machine = found(world, request.machine);
-        if ("failure" in machine) return machine;
-        if (request.idle) machine.idle = request.idle;
-        else delete machine.idle;
-        changed(world, "machine", machine.id);
-        return machine;
       }),
     capture: (request) =>
       write(ctx, (world) => {
@@ -330,6 +320,18 @@ export function machineArea(ctx: Ctx): Api["machine"] {
         const net = machine.shape.devices.find((device) => device.kind === "net" && device.name === request.net);
         if (!net || net.kind !== "net") return { failure: "missing" as const, reason: "the machine has no block or net of this name" as const, name: request.net };
         net.egress = request.egress;
+        changed(world, "machine", machine.id);
+        return machine;
+      }),
+    names: (request) =>
+      write(ctx, (world) => {
+        const machine = found(world, request.machine);
+        if ("failure" in machine) return machine;
+        const net = machine.shape.devices.find((device) => device.kind === "net" && device.name === request.net);
+        if (!net || net.kind !== "net") return { failure: "missing" as const, reason: "the machine has no block or net of this name" as const, name: request.net };
+        if (request.names.length > 16) return { failure: "invalid" as const, reason: "a name, a label or a tag is longer than it may be, or there are too many" as const, what: "names" as const };
+        if (request.names.length === 0) delete net.names;
+        else net.names = request.names;
         changed(world, "machine", machine.id);
         return machine;
       }),

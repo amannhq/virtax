@@ -1,6 +1,6 @@
 import type { NodeName } from "@/api/types/cluster";
 import type { BlockName, Bytes, NetName } from "@/api/types/machine";
-import { bootBlock, type Described, type Device, type Disk, type DiskId, type Network, type Egress, type Environment, type Idle, type NetworkId, type Point, type PointId, type Run, type SecretRef, type Start, type UsesService } from "@/api/types/model";
+import { bootBlock, type Described, type Device, type Disk, type DiskId, type Network, type Egress, type Environment, type NetworkId, type Point, type PointId, type Run, type SecretRef, type Start, type UsesService } from "@/api/types/model";
 import { fail, failed, type Failure } from "@/kit/failure";
 import { api } from "../console";
 import { useKept } from "../current";
@@ -16,7 +16,7 @@ export type Boot =
 
 export type LinedUp = { name: BlockName | NetName } & (
   | { kind: "block"; use: "copy" | "same" }
-  | { kind: "net"; network: NetworkId; address?: string; egress?: Egress }
+  | { kind: "net"; network: NetworkId; address?: string; egress?: Egress; names?: string[] }
 );
 
 export type Draft = {
@@ -32,7 +32,6 @@ export type Draft = {
   services: UsesService[];
   devices: Device[];
   on?: NodeName;
-  idle: Idle;
   described: Described;
 };
 
@@ -46,7 +45,6 @@ export const blank: Draft = {
   environment: {},
   services: [],
   devices: [],
-  idle: {},
   described: {},
 };
 
@@ -59,7 +57,7 @@ export function blankFrom(from?: { point: PointId } | { disk: DiskId }): Draft {
 export function linedUpFor(point: Point): LinedUp[] {
   return point.shape.devices
     .filter((device) => !(device.kind === "block" && device.name === bootBlock))
-    .map((device): LinedUp => (device.kind === "block" ? { kind: "block", name: device.name, use: "copy" } : { kind: "net", name: device.name, network: device.network, egress: device.egress }));
+    .map((device): LinedUp => (device.kind === "block" ? { kind: "block", name: device.name, use: "copy" } : { kind: "net", name: device.name, network: device.network, egress: device.egress, ...(device.names?.length ? { names: device.names } : {}) }));
 }
 
 export type Step = { says: string; state: "waiting" | "doing" | "done" | "failed" };
@@ -161,7 +159,7 @@ export async function make(draft: Draft, told: (steps: Step[]) => void = () => {
     if (copying) mark(says.copies, "doing");
     for (const device of draft.linedUp) {
       if (device.kind === "net") {
-        blocks.push({ kind: "net", name: device.name, network: device.network, address: device.address, egress: device.egress });
+        blocks.push({ kind: "net", name: device.name, network: device.network, address: device.address, egress: device.egress, ...(device.names?.length ? { names: device.names } : {}) });
         continue;
       }
       if (device.use === "same") {
@@ -196,8 +194,7 @@ export async function make(draft: Draft, told: (steps: Step[]) => void = () => {
       : draft.origin === "efi"
         ? { from: { kind: "efi", disk: bootDisk }, cpus, memory, ...most(draft, cpus, memory) }
         : { from: { kind: "oci", disk: bootDisk }, cpus, memory, ...most(draft, cpus, memory), ...inside };
-  const idle = Object.values(draft.idle).some((value) => value !== undefined) ? draft.idle : undefined;
-  const placed = await api.machine.create({ ...start, ...described, devices: [...blocks, ...draft.devices], on: draft.on, idle });
+  const placed = await api.machine.create({ ...start, ...described, devices: [...blocks, ...draft.devices], on: draft.on });
   if (failed(placed)) return failing(says.create, placed);
   mark(says.create, "done");
   return { machine: placed.id };

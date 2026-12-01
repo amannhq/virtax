@@ -79,7 +79,9 @@ message TakeRequest {
   Fittings fittings = 2;
 }
 
-message StartRequest {}
+message StartRequest {
+  optional bool paused = 1;
+}
 
 message StopRequest {}
 
