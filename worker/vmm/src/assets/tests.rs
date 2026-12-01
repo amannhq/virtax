@@ -48,6 +48,13 @@ fn extracted(image: &Path) -> (tempfile::TempDir, BTreeMap<PathBuf, Seen>) {
     (out, all)
 }
 
+fn regular(contents: &[u8], meta: Meta) -> Addition {
+    Addition::Regular {
+        meta,
+        contents: contents.to_vec(),
+    }
+}
+
 fn sample(root: &Path) {
     fs::create_dir_all(root.join("init/lib")).expect("dirs");
     fs::create_dir_all(root.join("services/web/bin")).expect("dirs");
@@ -158,31 +165,34 @@ fn a_file_added_later_appears_and_nothing_else_moves() {
     };
     let library = vec![9u8; 10_000];
     image
-        .add(&file, Path::new("init/0123abcd"), &library, meta)
+        .add(&file, Path::new("init/0123abcd"), &regular(&library, meta))
         .expect("added");
     image
-        .add(&file, Path::new("services/db/bin/db"), b"a service", meta)
+        .add(
+            &file,
+            Path::new("services/db/bin/db"),
+            &regular(b"a service", meta),
+        )
         .expect("added");
     for n in 0..60 {
         image
             .add(
                 &file,
                 Path::new(&format!("init/{n:064x}")),
-                n.to_string().as_bytes(),
-                meta,
+                &regular(n.to_string().as_bytes(), meta),
             )
             .expect("added");
     }
     assert!(matches!(
-        image.add(&file, Path::new("init/root"), b"x", meta),
+        image.add(&file, Path::new("init/root"), &regular(b"x", meta)),
         Err(Refused::Exists(_))
     ));
     assert!(matches!(
-        image.add(&file, Path::new("init/root/below"), b"x", meta),
+        image.add(&file, Path::new("init/root/below"), &regular(b"x", meta)),
         Err(Refused::NotADirectory(_))
     ));
     assert!(matches!(
-        image.add(&file, Path::new("../escape"), b"x", meta),
+        image.add(&file, Path::new("../escape"), &regular(b"x", meta)),
         Err(Refused::Path(_))
     ));
     let after = fs::read(&path).expect("read");

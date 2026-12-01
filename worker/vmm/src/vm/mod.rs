@@ -31,7 +31,7 @@ pub use memory::Backing;
 use processors::{Presence, Removed};
 use vcpu::{Buses, Gate, Processors, Wanted};
 use virtio::mem::{BLOCK, Mem, Plugged};
-use virtio::{Backend, Label, Transport, Windows};
+use virtio::{Backend, Changes, Label, Transport, Windows};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ending {
@@ -101,6 +101,7 @@ pub struct Vm {
     presence: Arc<Presence>,
     memory: Option<(usize, Arc<Plugged>)>,
     told: tokio::sync::watch::Receiver<u64>,
+    given: Arc<virtio::balloon::Given>,
 }
 
 const BAR: u64 = 0x8000;
@@ -127,7 +128,19 @@ impl Maker {
         u16::from(self.cpus)
     }
 
-    fn place(&self, slot: usize, label: Label, device: Box<dyn Backend>) -> anyhow::Result<()> {
+    fn place(&self, slot: usize, label: Label, mut device: Box<dyn Backend>) -> anyhow::Result<()> {
+        device.watch(Changes::new({
+            let root = Arc::downgrade(&self.root);
+            let label = label.clone();
+            move || {
+                if let Some(root) = root.upgrade() {
+                    let mut root = lock(&root);
+                    if let Some(slot) = root.slot_of(label.kind, &label.name) {
+                        root.config_changed(slot);
+                    }
+                }
+            }
+        }));
         let bar = arch::bars() + (u64::try_from(slot)? - 1) * BAR;
         let transport = Transport::new(
             label,
@@ -307,6 +320,18 @@ fn room(machine: &Machine, size: u64) -> anyhow::Result<Room> {
 
 impl Vm {
     pub fn start(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
+        Self::start_as(setup, beginning, Wanted::Run)
+    }
+
+    pub fn start_paused(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
+        Self::start_as(setup, beginning, Wanted::Pause)
+    }
+
+    fn start_as(
+        setup: Setup<'_>,
+        beginning: Beginning<'_>,
+        wanted: Wanted,
+    ) -> anyhow::Result<Self> {
         let Setup {
             machine,
             fittings,
@@ -459,12 +484,30 @@ impl Vm {
             None => None,
         };
 
+        let reporting = match beginning {
+            Beginning::Boot => true,
+            Beginning::Carry(state) => state
+                .devices
+                .iter()
+                .any(|device| device.kind() == saved::Kind::Balloon),
+        };
+        let given = Arc::new(virtio::balloon::Given::default());
+        if reporting {
+            maker.add(
+                Label {
+                    kind: saved::Kind::Balloon,
+                    name: "balloon".to_owned(),
+                },
+                Box::new(virtio::balloon::Balloon::new(given.clone())),
+            )?;
+        }
+
         let hotplug = Arc::new(Hotplug::new(
             root.clone(),
             vm.clone(),
             arch::EVENT_INTERRUPT,
         ));
-        let gate = Arc::new(Gate::new(Wanted::Run, present.clone()));
+        let gate = Arc::new(Gate::new(wanted, present.clone()));
         let presence = Arc::new(Presence::new(gate.clone(), hotplug.clone(), telling));
         let clock = Arc::new(Mutex::new(arch::Clock::default()));
         let mut ports = Bus::default();
@@ -597,6 +640,7 @@ impl Vm {
             presence,
             memory,
             told,
+            given,
         })
     }
 
@@ -616,6 +660,10 @@ impl Vm {
             cpus: u32::from(self.room.cpus),
             memory: self.size + self.room.memory,
         }
+    }
+
+    pub fn given_back(&self) -> u64 {
+        self.given.bytes()
     }
 
     pub fn told(&self) -> tokio::sync::watch::Receiver<u64> {

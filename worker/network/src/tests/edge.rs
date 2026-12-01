@@ -7,10 +7,11 @@ use aya::programs::tc::TcAttachType;
 use virtax_network_maps::{self as maps, Address, MOST_BLOCKS, names};
 
 use super::{
-    GATEWAY, attached, isolated, kernel_name, programs, read, receive, routes, tap, udp_frame,
+    GATEWAY, TcpSeen, attached, carries, isolated, kernel_name, programs, read, receive, routes,
+    tap, tcp_answer, tcp_frame, udp_frame,
 };
 use crate::netlink::{Change, Netlink};
-use crate::network::table;
+use crate::network::{EDGES, table};
 use crate::{
     Block, CardName, Edge, Error, Network, PublicRoute, Routes, Settings, TUNNEL, Target,
     Transport, system,
@@ -38,7 +39,7 @@ fn card(name: &str) -> CardName {
 }
 
 fn with_edge(mut settings: Settings, card: CardName) -> Settings {
-    settings.edge = Some(Edge { card });
+    settings.edges = vec![Edge { card }];
     settings
 }
 
@@ -128,9 +129,13 @@ fn an_edge_runs_back_out_before_from_other_hosts_and_at_the_edge_on_its_card_wit
             attached(index, TcAttachType::Ingress),
             [kernel_name("at_the_edge")]
         );
-        for name in ["at_the_edge", "back_out", names::PUBLIC, names::ENTERED] {
+        for name in ["back_out", names::PUBLIC, names::ENTERED] {
             assert!(pins.join(name).exists(), "{name} is pinned");
         }
+        assert!(
+            pins.join(EDGES).join("vx-edge").exists(),
+            "at_the_edge is pinned for its card"
+        );
 
         for name in SHARED {
             assert_eq!(
@@ -226,7 +231,7 @@ fn reopening_keeps_the_edge_in_order_moves_it_to_a_new_card_and_takes_it_away_wi
             attached(tunnel, TcAttachType::Ingress),
             [kernel_name("from_other_hosts")]
         );
-        for name in ["at_the_edge", "back_out", names::PUBLIC, names::ENTERED] {
+        for name in [EDGES, "back_out", names::PUBLIC, names::ENTERED] {
             assert!(!pins.join(name).exists(), "{name} is gone");
         }
         given.public.clear();
@@ -422,6 +427,145 @@ fn what_arrives_at_a_public_port_reaches_the_machine_here_with_the_callers_addre
                 == STRANGER)
             .is_none(),
             "a caller outside the blocks is not let in"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_edge_on_two_cards_carries_a_public_port_from_either_and_leaves_every_other_port_to_the_host()
+{
+    const SYN: u8 = 0x02;
+    const SYN_ACK: u8 = 0x12;
+    isolated("edge-shared", |settings| {
+        let first = tap("vx-card-f");
+        system::make_tap(&first).expect("the first card");
+        let first_card = system::queue(&first).expect("a queue of the first card");
+        let first_index = system::index(first.as_str()).expect("the first card");
+        let name = tap("vx-card-s");
+        system::make_tap(&name).expect("a card");
+        let card = system::queue(&name).expect("a queue of the card");
+        let index = system::index(name.as_str()).expect("the card");
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        netlink
+            .set(index, Change::Hardware(maps::hardware(GATEWAY.octets())))
+            .expect("the card's hardware address");
+        netlink.set(index, Change::Up).expect("the card up");
+        netlink.without_arp(index).expect("no ARP on the card");
+        netlink
+            .add_address(index, PUBLIC)
+            .expect("the public address");
+        netlink
+            .add_route(index, CALLER, PUBLIC)
+            .expect("a way back to the caller");
+        carries(&mut netlink, &name);
+        netlink
+            .set(
+                first_index,
+                Change::Hardware(maps::hardware(GATEWAY.octets())),
+            )
+            .expect("the first card's hardware address");
+        netlink
+            .set(first_index, Change::Up)
+            .expect("the first card up");
+        carries(&mut netlink, &first);
+
+        let mut settings = with_edge(settings, first.as_str().parse().expect("a device name"));
+        settings.edges.push(Edge {
+            card: name.as_str().parse().expect("a device name"),
+        });
+        let mut network = Network::open(settings).expect("the network opens");
+        let machine = tap("vx-shared-m");
+        network.tap(&machine, MACHINE).expect("the tap");
+        let mut given: Routes = routes(&machine);
+        given.public = vec![public(7777, Transport::Udp, target(MACHINE, 9999), None)];
+        network.apply(&given).expect("apply");
+        let queue = system::queue(&machine).expect("a queue of the tap, as a vmm opens it");
+        for index in [first_index, index] {
+            assert_eq!(
+                attached(index, TcAttachType::Ingress),
+                [kernel_name("at_the_edge")]
+            );
+        }
+
+        let _ssh = std::net::TcpListener::bind((PUBLIC, 22)).expect("the host's own SSH listener");
+        let _https =
+            std::net::TcpListener::bind((PUBLIC, 443)).expect("the host's own HTTPS listener");
+        let dns = std::net::UdpSocket::bind((PUBLIC, 53)).expect("the host's own DNS listener");
+        dns.set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("a timeout");
+
+        let send =
+            |frame: &[u8]| std::io::Write::write_all(&mut &card, frame).expect("the caller sends");
+        let seen = (0..15)
+            .find_map(|_| {
+                send(&udp_frame(
+                    (CALLER, 40000),
+                    (PUBLIC, 7777),
+                    b"to the public port",
+                ));
+                receive(&queue, Duration::from_millis(200), |seen| {
+                    seen.to == (MACHINE, 9999)
+                })
+            })
+            .expect("the given-out port reaches the machine from the second card");
+        assert_eq!(seen.from, CALLER);
+        let seen = (0..15)
+            .find_map(|_| {
+                let frame = udp_frame((CALLER, 40003), (PUBLIC, 7777), b"from the first card");
+                std::io::Write::write_all(&mut &first_card, &frame).expect("the caller sends");
+                receive(&queue, Duration::from_millis(200), |seen| {
+                    seen.to == (MACHINE, 9999) && seen.payload == b"from the first card"
+                })
+            })
+            .expect("the given-out port reaches the machine from the first card");
+        assert_eq!(seen.from, CALLER);
+
+        let mut buffer = [0; 64];
+        let heard = (0..15).find_map(|_| {
+            send(&udp_frame((CALLER, 40001), (PUBLIC, 53), b"a question"));
+            dns.recv_from(&mut buffer).ok()
+        });
+        let (read, from) = heard.expect("53 reaches the host's own listener");
+        assert_eq!(&buffer[..read], b"a question");
+        assert_eq!(from, (CALLER, 40001).into());
+
+        for port in [22, 443] {
+            let answered = (0..15).any(|_| {
+                send(&tcp_frame((CALLER, 40002), (PUBLIC, port), SYN));
+                let deadline = std::time::Instant::now() + Duration::from_millis(200);
+                let mut frame = vec![0; 65_536];
+                while std::time::Instant::now() < deadline {
+                    let mut wait = libc::pollfd {
+                        fd: std::os::fd::AsRawFd::as_raw_fd(&card),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: poll reads and writes one pollfd, which lives across the call.
+                    if unsafe { libc::poll(&raw mut wait, 1, 50) } <= 0 {
+                        continue;
+                    }
+                    let Ok(read) = std::io::Read::read(&mut &card, &mut frame) else {
+                        continue;
+                    };
+                    let wanted = TcpSeen {
+                        from: (PUBLIC, port),
+                        to: (CALLER, 40002),
+                        flags: SYN_ACK,
+                    };
+                    if tcp_answer(&frame[..read]) == Some(wanted) {
+                        return true;
+                    }
+                }
+                false
+            });
+            assert!(answered, "{port} reaches the host's own listener");
+        }
+        assert!(
+            receive(&queue, Duration::from_millis(300), |seen| seen.from
+                == CALLER)
+            .is_none(),
+            "nothing but the given-out port reaches the machine"
         );
     });
 }

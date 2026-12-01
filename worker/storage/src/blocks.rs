@@ -34,6 +34,7 @@ struct Ending {
     stop: EventFd,
     stopped: AtomicBool,
     connection: Mutex<Option<UnixStream>>,
+    channel: vhost::Channel,
 }
 
 impl Ending {
@@ -229,6 +230,24 @@ impl Blocks {
         }
     }
 
+    pub fn grown(&self, volume: &VolumeName) {
+        let ending = locked(&self.inner.attached)
+            .get(volume)
+            .map(|attachment| attachment.ending.clone());
+        let Some(ending) = ending else {
+            return;
+        };
+        match ending.channel.config_changed() {
+            Ok(true) => tracing::info!(%volume, "the vmm is told that the volume grew"),
+            Ok(false) => {
+                tracing::warn!(%volume, "the vmm gave no channel to be told on; its machine sees the new size once it reads the disk's configuration again")
+            }
+            Err(error) => {
+                tracing::warn!(%volume, %error, "the vmm cannot be told that the volume grew")
+            }
+        }
+    }
+
     async fn attach(&self, pid: Pid, volume: VolumeName, block: BlockName) -> Result<(), Refused> {
         let engine = self.inner.engine.clone();
         let warming = volume.clone();
@@ -274,6 +293,7 @@ impl Blocks {
             stop: EventFd::new(EFD_NONBLOCK).map_err(io)?,
             stopped: AtomicBool::new(false),
             connection: Mutex::new(None),
+            channel: vhost::Channel::default(),
         });
         let serving = Serving {
             inner: self.inner.clone(),
@@ -375,7 +395,13 @@ impl Serving {
         if let Some(stream) = self.accept() {
             tracing::info!(volume = %self.volume, pid = %self.pid, "the vmm connected");
             let id = vhost::id(self.block.as_str());
-            match vhost::serve(stream, self.disk.clone(), id, self.inner.queues) {
+            match vhost::serve(
+                stream,
+                self.disk.clone(),
+                id,
+                self.inner.queues,
+                &self.ending.channel,
+            ) {
                 Ok(()) => tracing::info!(volume = %self.volume, "the vmm disconnected"),
                 Err(error) => {
                     tracing::warn!(volume = %self.volume, %error, "the vmm's connection ended")

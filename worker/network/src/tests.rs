@@ -82,7 +82,7 @@ fn isolated<T: Send>(name: &str, test: impl FnOnce(Settings) -> T + Send) -> T {
         underlay: THIS,
         pins: pins.0.clone(),
         outside: None,
-        edge: None,
+        edges: Vec::new(),
     };
     std::thread::scope(|scope| {
         scope
@@ -177,7 +177,7 @@ fn the_network_opens_only_with_a_gateway_among_the_hosts_of_the_range() {
             underlay: THIS,
             pins: PathBuf::from("/nowhere"),
             outside: None,
-            edge: None,
+            edges: Vec::new(),
         });
         assert!(
             matches!(opened, Err(Error::Gateway { .. })),
@@ -856,6 +856,69 @@ fn udp_frame(from: (Ipv4Addr, u16), to: (Ipv4Addr, u16), payload: &[u8]) -> Vec<
     frame.extend([0, 0]);
     frame.extend(payload);
     frame
+}
+
+fn tcp_frame(from: (Ipv4Addr, u16), to: (Ipv4Addr, u16), flags: u8) -> Vec<u8> {
+    let mut segment = Vec::with_capacity(20);
+    segment.extend(from.1.to_be_bytes());
+    segment.extend(to.1.to_be_bytes());
+    segment.extend([0, 0, 0, 1, 0, 0, 0, 0, 0x50, flags, 0xff, 0xff, 0, 0, 0, 0]);
+    let mut pseudo = Vec::with_capacity(12 + segment.len());
+    pseudo.extend(from.0.octets());
+    pseudo.extend(to.0.octets());
+    pseudo.extend([0, 6]);
+    pseudo.extend(u16::try_from(segment.len()).expect("small").to_be_bytes());
+    pseudo.extend(&segment);
+    segment[16..18].copy_from_slice(&checksum(&pseudo).to_be_bytes());
+    let mut ip = vec![0x45, 0];
+    ip.extend(
+        u16::try_from(20 + segment.len())
+            .expect("small")
+            .to_be_bytes(),
+    );
+    ip.extend([0, 0, 0x40, 0, 64, 6, 0, 0]);
+    ip.extend(from.0.octets());
+    ip.extend(to.0.octets());
+    let sum = checksum(&ip);
+    ip[10..12].copy_from_slice(&sum.to_be_bytes());
+    let mut frame = vec![0; VIRTIO_NET_HEADER];
+    frame.extend(maps::hardware(GATEWAY.octets()));
+    frame.extend(maps::hardware(from.0.octets()));
+    frame.extend([0x08, 0x00]);
+    frame.extend(ip);
+    frame.extend(segment);
+    frame
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TcpSeen {
+    from: (Ipv4Addr, u16),
+    to: (Ipv4Addr, u16),
+    flags: u8,
+}
+
+fn tcp_answer(frame: &[u8]) -> Option<TcpSeen> {
+    let ethernet = frame.get(VIRTIO_NET_HEADER..)?;
+    if ethernet.get(12..14)? != [0x08, 0x00] {
+        return None;
+    }
+    let ip = ethernet.get(14..)?;
+    if *ip.get(9)? != 6 {
+        return None;
+    }
+    let tcp = ip.get(usize::from(ip.first()? & 0x0f) * 4..)?;
+    let address = |at: usize| -> Option<Ipv4Addr> {
+        Some(Ipv4Addr::from(
+            <[u8; 4]>::try_from(ip.get(at..at + 4)?).ok()?,
+        ))
+    };
+    let port =
+        |at: usize| -> Option<u16> { Some(u16::from_be_bytes([*tcp.get(at)?, *tcp.get(at + 1)?])) };
+    Some(TcpSeen {
+        from: (address(12)?, port(0)?),
+        to: (address(16)?, port(2)?),
+        flags: *tcp.get(13)?,
+    })
 }
 
 struct Seen {

@@ -161,11 +161,13 @@ fn settings(host: &Host) -> anyhow::Result<Settings> {
             .as_deref()
             .map(|card| card.parse::<CardName>().map(|card| Outside { card }))
             .transpose()?,
-        edge: host
+        edges: host
             .edge
             .as_deref()
             .map(|card| card.parse::<CardName>().map(|card| Edge { card }))
-            .transpose()?,
+            .transpose()?
+            .into_iter()
+            .collect(),
     })
 }
 

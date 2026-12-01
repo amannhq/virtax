@@ -14,8 +14,10 @@ mod access;
 mod acme;
 mod api;
 mod certificate;
+mod channels;
 mod cluster;
 mod disk;
+mod drain;
 mod events;
 mod failure;
 mod fs;
@@ -126,9 +128,11 @@ async fn run(config: PathBuf) -> anyhow::Result<()> {
     let stop = virtax_program::stop_on_signals()?;
     tokio::spawn(health::check(api.clone(), stop.clone()));
     tokio::spawn(issue::obtain(api.clone(), stop.clone()));
+    tokio::spawn(drain::drain(api.clone(), stop.clone()));
     tokio::spawn(
         Arc::clone(&api.events).record(Arc::clone(api.cluster.repository()), stop.clone()),
     );
+    tokio::spawn(Arc::clone(&api.events).leaders(Arc::clone(&api.cluster), stop.clone()));
     tokio::spawn(world::watch(api.clone(), stop.clone()));
     tokio::spawn(own::keep(api.clone(), stop.clone()));
     tokio::try_join!(
