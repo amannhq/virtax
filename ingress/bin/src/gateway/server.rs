@@ -132,6 +132,7 @@ pub async fn connection(
     handler: Connection,
     stop: CancellationToken,
 ) {
+    let _active = crate::metered::Active::enter(crate::metered::Kind::Gateway);
     let ends = handler.ends.clone();
     let gateway = handler.gateway.clone();
     let running = match russh::server::run_stream(config, socket, handler).await {

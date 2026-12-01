@@ -1,5 +1,19 @@
 mod log;
 mod machine;
+#[cfg(feature = "telemetry")]
+pub mod metrics;
+#[cfg(not(feature = "telemetry"))]
+pub mod metrics {
+    use std::sync::Arc;
+
+    use crate::{Control, Repository};
+
+    pub struct MetricsGuard;
+
+    pub fn observe(_: &super::Raft, _: &[Control], _: Arc<Repository>) -> MetricsGuard {
+        MetricsGuard
+    }
+}
 mod network;
 
 use std::fmt;
@@ -15,10 +29,36 @@ pub use log::Log;
 pub use machine::{Current, Machine, Shared};
 pub use network::Network;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceEnvelope {
+    pub traceparent: String,
+    pub tracestate: Option<String>,
+}
+
+impl From<virtax_program::TraceContext> for TraceEnvelope {
+    fn from(trace: virtax_program::TraceContext) -> Self {
+        Self {
+            traceparent: trace.traceparent,
+            tracestate: trace.tracestate,
+        }
+    }
+}
+
+impl From<TraceEnvelope> for virtax_program::TraceContext {
+    fn from(trace: TraceEnvelope) -> Self {
+        Self {
+            traceparent: trace.traceparent,
+            tracestate: trace.tracestate,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Proposal {
     pub from: String,
     pub change: Vec<u8>,
+    #[serde(default)]
+    pub trace: Option<TraceEnvelope>,
 }
 
 impl fmt::Display for Proposal {

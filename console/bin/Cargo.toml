@@ -23,7 +23,8 @@ tonic.workspace = true
 tracing.workspace = true
 virtax-client.workspace = true
 virtax-cluster.workspace = true
-virtax-program.workspace = true
+tracing-opentelemetry.workspace = true
+virtax-program = { workspace = true, features = ["otel"] }
 
 [dev-dependencies]
 serde_json.workspace = true

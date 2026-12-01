@@ -118,6 +118,12 @@ pub struct Blocks {
     inner: Arc<Inner>,
 }
 
+impl Blocks {
+    pub fn open_count(&self) -> u64 {
+        locked(&self.inner.attached).len() as u64
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 enum Cause {
     #[error("the storage server is stopping")]

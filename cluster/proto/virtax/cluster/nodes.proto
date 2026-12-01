@@ -18,6 +18,7 @@ service Nodes {
 message ProposeRequest {
   string from = 1;
   Change change = 2;
+  optional TraceContext trace = 3;
 }
 
 message ProposeAnswer {

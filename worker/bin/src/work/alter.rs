@@ -83,8 +83,68 @@ impl Told {
 }
 
 impl<C: Cluster, P: Processes> Hand<C, P> {
+    fn needs_alter(&self, state: &State, wanted: &Machine) -> bool {
+        let Some(running) = self.running.as_ref() else {
+            return false;
+        };
+        if running.phase != Phase::Running {
+            return false;
+        }
+        let had = &running.has;
+        if had.nets.iter().any(|net| !wanted.shape.nets.contains(net)) {
+            return true;
+        }
+        if had
+            .blocks
+            .iter()
+            .any(|disk| disk.name != wanted.shape.boot && !wanted.disks.contains(disk))
+        {
+            return true;
+        }
+        if wanted
+            .shape
+            .nets
+            .iter()
+            .any(|net| !had.nets.iter().any(|held| held.name == net.name))
+        {
+            return true;
+        }
+        if wanted.disks.iter().any(|disk| {
+            disk.name != wanted.shape.boot && !had.blocks.iter().any(|held| held.name == disk.name)
+        }) {
+            return true;
+        }
+        if had.blocks.iter().any(|disk| {
+            state
+                .volumes
+                .get(&disk.volume)
+                .is_some_and(|v| running.altered.sizes.get(&disk.volume) != Some(&v.size))
+        }) {
+            return true;
+        }
+        let size = (wanted.shape.cpus, wanted.shape.memory);
+        running.altered.asked != Some(size)
+            && !(running.altered.asked.is_none() && (had.cpus, had.memory) == size)
+    }
+
     pub(super) async fn alter(&mut self, state: &State, id: &MachineId, wanted: &Machine) {
-        match self.change(state, id, wanted).await {
+        use tracing::Instrument;
+        let result = if self.needs_alter(state, wanted) {
+            let span = super::raft_linked(
+                tracing::info_span!(
+                    parent: None,
+                    "virtax.machine.alter",
+                    otel.name = virtax_program::telemetry::metrics::spans::MACHINE_ALTER,
+                    "virtax.machine.id" = %id,
+                    "virtax.raft.position" = super::raft_position(self.triggered.as_ref(), self.at),
+                ),
+                self.triggered.as_ref(),
+            );
+            self.change(state, id, wanted).instrument(span).await
+        } else {
+            self.change(state, id, wanted).await
+        };
+        match result {
             Ok(()) => waiting::over(id, Source::Devices),
             Err(error) => {
                 tracing::warn!(%id, "the machine is not changed yet: {error:#}");
