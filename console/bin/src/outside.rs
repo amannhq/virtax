@@ -1,0 +1,120 @@
+use axum::extract::Request;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+
+use crate::failure::{Class, Failure};
+
+const FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+const FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scheme {
+    Http,
+    Https,
+}
+
+impl Scheme {
+    pub fn of(headers: &HeaderMap) -> Self {
+        match first(headers, &FORWARDED_PROTO) {
+            Some(scheme) if scheme.eq_ignore_ascii_case("https") => Self::Https,
+            _ => Self::Http,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+}
+
+fn first<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> {
+    headers
+        .get(name)?
+        .to_str()
+        .ok()?
+        .split(',')
+        .next()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn own(headers: &HeaderMap, origin: &HeaderValue) -> bool {
+    let Some(host) = first(headers, &FORWARDED_HOST).or_else(|| first(headers, &header::HOST))
+    else {
+        return false;
+    };
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    origin.eq_ignore_ascii_case(&format!("{}://{host}", Scheme::of(headers).name()))
+}
+
+pub async fn same_origin(request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    let acts = !matches!(*request.method(), Method::GET | Method::HEAD)
+        || headers.contains_key(header::UPGRADE);
+    if acts
+        && let Some(origin) = headers.get(header::ORIGIN)
+        && !own(headers, origin)
+    {
+        return Failure::new(
+            Class::Forbidden,
+            "the request comes from a page of another site",
+        )
+        .into_response();
+    }
+    next.run(request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        pairs
+            .iter()
+            .map(|(name, value)| {
+                (
+                    HeaderName::from_static(name),
+                    HeaderValue::from_static(value),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn behind_the_ingress_the_page_is_on_the_forwarded_name_over_tls() {
+        let forwarded = headers(&[
+            ("host", "10.20.63.10:7480"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-host", "app.staging.virtax.dev"),
+        ]);
+        assert_eq!(Scheme::of(&forwarded), Scheme::Https);
+        assert!(own(
+            &forwarded,
+            &HeaderValue::from_static("https://app.staging.virtax.dev")
+        ));
+        assert!(!own(
+            &forwarded,
+            &HeaderValue::from_static("http://app.staging.virtax.dev")
+        ));
+        assert!(!own(
+            &forwarded,
+            &HeaderValue::from_static("https://machine.staging.virtax.dev")
+        ));
+    }
+
+    #[test]
+    fn without_forwarding_the_page_is_on_the_host_it_asked() {
+        let direct = headers(&[("host", "localhost:5173")]);
+        assert_eq!(Scheme::of(&direct), Scheme::Http);
+        assert!(own(
+            &direct,
+            &HeaderValue::from_static("http://localhost:5173")
+        ));
+        assert!(!own(&direct, &HeaderValue::from_static("null")));
+    }
+}

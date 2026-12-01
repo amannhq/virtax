@@ -1,6 +1,7 @@
 mod api;
 mod failure;
 mod live;
+mod outside;
 mod page;
 mod questions;
 mod sessions;
@@ -58,7 +59,12 @@ pub fn console(api: Api, proving: Proving) -> Router {
             post(questions::sign_out).fallback(page::page),
         )
         .route("/console/ask", post(questions::ask).fallback(page::page))
+        .route(
+            "/console/proving",
+            post(questions::proving).fallback(page::page),
+        )
         .route("/live/follow", get(live::follow).fallback(page::page))
         .fallback(page::page)
+        .layer(axum::middleware::from_fn(outside::same_origin))
         .with_state(console)
 }

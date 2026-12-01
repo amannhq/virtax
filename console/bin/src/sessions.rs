@@ -6,6 +6,7 @@ use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue};
 
 use crate::api::Token;
+use crate::outside::Scheme;
 
 const COOKIE_NAME: &str = "virtax-console";
 const ATTEMPT_LIFE: Duration = Duration::from_secs(15 * 60);
@@ -104,7 +105,12 @@ impl Sessions {
         }
     }
 
-    pub fn attempting(&self, browser: Option<BrowserId>, attempt: String) -> Cookie {
+    pub fn attempting(
+        &self,
+        browser: Option<BrowserId>,
+        attempt: String,
+        scheme: Scheme,
+    ) -> Cookie {
         let now = SystemTime::now();
         let at = Instant::now();
         let mut browsers = self.browsers();
@@ -113,7 +119,7 @@ impl Sessions {
             Some(browser) => (browser, Cookie::Keep),
             None => {
                 let browser = BrowserId::fresh();
-                let cookie = Cookie::Set(cookie(&browser, None));
+                let cookie = Cookie::Set(cookie(&browser, None, scheme));
                 (browser, cookie)
             }
         };
@@ -134,7 +140,7 @@ impl Sessions {
             .map(|attempt| attempt.id.clone())
     }
 
-    pub fn signed_in(&self, browser: &BrowserId, session: Session) -> Cookie {
+    pub fn signed_in(&self, browser: &BrowserId, session: Session, scheme: Scheme) -> Cookie {
         let renewed = BrowserId::fresh();
         let lasts = session
             .until
@@ -149,18 +155,23 @@ impl Sessions {
                 session: Some(session),
             },
         );
-        Cookie::Set(cookie(&renewed, Some(lasts)))
+        Cookie::Set(cookie(&renewed, Some(lasts), scheme))
     }
 
-    pub fn forget(&self, browser: &BrowserId) -> Cookie {
+    pub fn forget(&self, browser: &BrowserId, scheme: Scheme) -> Cookie {
         self.browsers().remove(browser);
-        Cookie::Set(HeaderValue::from_static(
-            "virtax-console=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
-        ))
+        Cookie::Set(match scheme {
+            Scheme::Http => HeaderValue::from_static(
+                "virtax-console=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
+            ),
+            Scheme::Https => HeaderValue::from_static(
+                "virtax-console=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure",
+            ),
+        })
     }
 }
 
-fn cookie(browser: &BrowserId, lasts: Option<Duration>) -> HeaderValue {
+fn cookie(browser: &BrowserId, lasts: Option<Duration>, scheme: Scheme) -> HeaderValue {
     let mut cookie = format!(
         "{COOKIE_NAME}={}; Path=/; HttpOnly; SameSite=Lax",
         browser.0
@@ -168,9 +179,36 @@ fn cookie(browser: &BrowserId, lasts: Option<Duration>) -> HeaderValue {
     if let Some(lasts) = lasts {
         cookie.push_str(&format!("; Max-Age={}", lasts.as_secs()));
     }
+    if scheme == Scheme::Https {
+        cookie.push_str("; Secure");
+    }
     #[expect(
         clippy::expect_used,
         reason = "the cookie is made of a fixed name, hex digits and digits"
     )]
     HeaderValue::try_from(cookie).expect("a cookie is a header value")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(cookie: Cookie) -> String {
+        match cookie {
+            Cookie::Set(value) => value.to_str().unwrap_or_default().to_owned(),
+            Cookie::Keep => String::new(),
+        }
+    }
+
+    #[test]
+    fn a_cookie_is_secure_only_when_the_browser_came_over_tls() {
+        let sessions = Sessions::default();
+        let plain = set(sessions.attempting(None, "a-1".to_owned(), Scheme::Http));
+        let secure = set(sessions.attempting(None, "a-2".to_owned(), Scheme::Https));
+        assert!(!plain.contains("Secure"), "{plain}");
+        assert!(secure.ends_with("; Secure"), "{secure}");
+        let browser = BrowserId::fresh();
+        assert!(set(sessions.forget(&browser, Scheme::Https)).ends_with("; Secure"));
+        assert!(!set(sessions.forget(&browser, Scheme::Http)).contains("Secure"));
+    }
 }

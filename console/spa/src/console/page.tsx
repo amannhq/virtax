@@ -96,8 +96,17 @@ function Leader() {
   return leader ? <StatusMark tone="good" label={`Leader ${leader.name}`} /> : <StatusMark tone="bad" label="No leader" />;
 }
 
+function useTried(): boolean {
+  const [tried, setTried] = useState(false);
+  useEffect(() => {
+    void asked.proving().then((answer) => setTried(!failed(answer) && answer.proving === "key"));
+  }, []);
+  return tried;
+}
+
 export function Console() {
   const [signedOut, setSignedOut] = useState(false);
+  const tried = useTried();
   const me = useKept(() => api.access.me({}), [], [signedOut]);
   const here = useHere();
   const [look, setLook] = useLook();
@@ -135,6 +144,14 @@ export function Console() {
       title={`${words[here.at]} · virtax`}
       groups={groups}
       top={<Leader />}
+      warning={
+        tried
+          ? {
+              title: "Trial mode",
+              says: "This console has no sign-in: everyone who reaches it acts as the operator, with the API key it was started with.",
+            }
+          : undefined
+      }
       person={person}
       look={look}
       setLook={setLook}
