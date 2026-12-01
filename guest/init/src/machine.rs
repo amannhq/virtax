@@ -3,7 +3,7 @@ use std::ffi::CString;
 use std::io;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, chown};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -194,24 +194,55 @@ fn adopt(fd: i32) -> Option<OwnedFd> {
 
 fn write_files(files: &[virtax_init_proto::init::File]) -> io::Result<()> {
     for file in files {
-        let path = Path::new(&file.path);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, &file.bytes)?;
-        std::fs::set_permissions(
-            path,
-            std::fs::Permissions::from_mode(file.mode.unwrap_or(0o644)),
-        )?;
-        if let Some(user) = &file.user {
-            let owner =
-                users::find(Path::new("/"), Some(user)).map_err(|users::NoSuchUser(user)| {
-                    io::Error::other(format!("the machine has no user {user}"))
-                })?;
-            chown(path, Some(owner.identity.uid), Some(owner.identity.gid))?;
-        }
+        write_file(Path::new("/"), file)?;
     }
     Ok(())
+}
+
+fn write_file(root: &Path, file: &virtax_init_proto::init::File) -> io::Result<()> {
+    use std::io::Write;
+
+    let path = root.join(file.path.trim_start_matches('/'));
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other(format!("{} is not a file's path", file.path)))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other(format!("{} is not a file's path", file.path)))?;
+    std::fs::create_dir_all(parent)?;
+    let owner = match &file.user {
+        Some(user) => Some(
+            users::find(root, Some(user)).map_err(|users::NoSuchUser(user)| {
+                io::Error::other(format!("the machine has no user {user}"))
+            })?,
+        ),
+        None => None,
+    };
+    let mode = file.mode.unwrap_or(0o644);
+    let mut staged_name = std::ffi::OsString::from(".");
+    staged_name.push(name);
+    staged_name.push(format!(".virtax-{}", std::process::id()));
+    let staged = parent.join(staged_name);
+    let _ = std::fs::remove_file(&staged);
+    let written = (|| {
+        let mut handle = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&staged)?;
+        if let Some(owner) = &owner {
+            std::os::unix::fs::fchown(&handle, Some(owner.identity.uid), Some(owner.identity.gid))?;
+        }
+        handle.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        handle.write_all(&file.bytes)?;
+        handle.sync_all()?;
+        std::fs::rename(&staged, &path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    written
 }
 
 impl Machine {
@@ -697,5 +728,61 @@ impl Init for Service {
 
     async fn stop(&self, request: Request<StopRequest>) -> Result<Response<StopAnswer>, Status> {
         Ok(Response::new(self.0.stop(request.get_ref().grace).await))
+    }
+}
+
+#[cfg(test)]
+mod writing {
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+
+    fn file(path: &str, bytes: &[u8], mode: Option<u32>) -> virtax_init_proto::init::File {
+        virtax_init_proto::init::File {
+            path: path.into(),
+            bytes: bytes.to_vec(),
+            mode,
+            user: None,
+        }
+    }
+
+    #[test]
+    fn a_file_is_only_ever_seen_whole_and_with_its_own_mode() {
+        let root = tempfile::tempdir().unwrap();
+        write_file(
+            root.path(),
+            &file("/run/secrets/token", b"first", Some(0o600)),
+        )
+        .unwrap();
+        let path = root.path().join("run/secrets/token");
+        let first = std::fs::metadata(&path).unwrap();
+        assert_eq!(first.mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+
+        write_file(
+            root.path(),
+            &file("/run/secrets/token", b"second", Some(0o600)),
+        )
+        .unwrap();
+        let second = std::fs::metadata(&path).unwrap();
+        assert_ne!(
+            first.ino(),
+            second.ino(),
+            "a rewrite replaces the file at once"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        let left: Vec<_> = std::fs::read_dir(root.path().join("run/secrets"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("token")]);
+    }
+
+    #[test]
+    fn a_file_without_a_mode_is_readable_by_all() {
+        let root = tempfile::tempdir().unwrap();
+        write_file(root.path(), &file("/etc/motd", b"hello", None)).unwrap();
+        let written = std::fs::metadata(root.path().join("etc/motd")).unwrap();
+        assert_eq!(written.mode() & 0o777, 0o644);
     }
 }
