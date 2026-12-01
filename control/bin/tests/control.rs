@@ -362,14 +362,6 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
             .await
             .unwrap_err();
         assert_eq!(resized.code(), Code::Unavailable);
-        let unplugged = machines
-            .unplug(machine::UnplugRequest {
-                machine: placed.id.clone(),
-                name: "boot".to_owned(),
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(unplugged.code(), Code::Unavailable);
         let still = machines
             .get(machine::GetRequest {
                 machine: placed.id.clone(),

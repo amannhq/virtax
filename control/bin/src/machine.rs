@@ -152,17 +152,6 @@ impl Api {
             .collect()
     }
 
-    fn live(&self, id: &str) -> Result<bool, Status> {
-        let machine = self.machine(id)?;
-        let live = |phase: i32| {
-            matches!(
-                virtax_machine::proto::Phase::try_from(phase),
-                Ok(virtax_machine::proto::Phase::Running | virtax_machine::proto::Phase::Paused)
-            )
-        };
-        Ok(live(machine.phase) || live(machine.wanted))
-    }
-
     fn machine(&self, id: &str) -> Result<Placed, Status> {
         self.state()
             .machines
@@ -382,11 +371,6 @@ impl Service for Api {
 
     async fn plug(&self, request: Request<PlugRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
-        if self.live(&request.machine)? {
-            return Err(not_built(
-                "giving a running or paused machine a disk or a net is not built yet; stop it first",
-            ));
-        }
         crate::limits::devices(&request.device)?;
         let state = self.state();
         let device = self
@@ -402,11 +386,6 @@ impl Service for Api {
 
     async fn unplug(&self, request: Request<UnplugRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
-        if self.live(&request.machine)? {
-            return Err(not_built(
-                "taking a disk or a net from a running or paused machine is not built yet; stop it first",
-            ));
-        }
         self.propose(Change::UnplugDevice(UnplugDevice {
             machine: request.machine,
             name: request.name,
