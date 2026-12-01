@@ -423,6 +423,7 @@ impl FakeStorage {
                 vec![]
             }
             O::Local(wire::OrderLocal {}) => vec![self.local()],
+            O::Grow(_) => vec![],
         }
     }
 
