@@ -97,7 +97,10 @@ struct Running {
     phase: Phase,
     telling: Option<Telling>,
     begun: Arc<AtomicBool>,
+    given: Given,
 }
+
+type Given = Arc<Mutex<BTreeSet<String>>>;
 
 impl Running {
     fn reached(&self, wanted: &Machine) -> bool {
@@ -148,6 +151,7 @@ pub struct Worker<C, P> {
     captured: BTreeSet<PointId>,
     asked_local: Instant,
     absent: Option<Absent>,
+    guests: crate::services::Guests,
 }
 
 struct Absent {
@@ -223,7 +227,16 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             captured: BTreeSet::new(),
             asked_local: Instant::now(),
             absent: None,
+            guests: crate::services::Guests::default(),
         })
+    }
+
+    /// The guest services whose files this worker gives the machines that
+    /// have them; none unless given.
+    #[must_use]
+    pub fn with_guests(mut self, guests: crate::services::Guests) -> Self {
+        self.guests = guests;
+        self
     }
 
     fn node(&self) -> NodeName {
@@ -287,6 +300,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                             phase,
                             telling: None,
                             begun: Arc::new(AtomicBool::new(true)),
+                            given: Given::default(),
                         },
                     );
                 }
@@ -537,13 +551,21 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 return;
             }
         };
-        if running
-            .telling
-            .as_ref()
-            .is_some_and(|telling| telling.told == told)
+        let missing = crate::services::guest::missing(&self.guests, begin, &running.given);
+        if missing.is_empty()
+            && running
+                .telling
+                .as_ref()
+                .is_some_and(|telling| telling.told == told)
         {
             return;
         }
+        let gaining = crate::services::guest::gaining(
+            id,
+            running.orders.clone(),
+            missing,
+            Arc::clone(&running.given),
+        );
         let telling = crate::inside::tell(id.0.clone(), running.socket.clone(), told.clone());
         let begun = Arc::clone(&running.begun);
         let report =
@@ -558,6 +580,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 )
             });
         let task = tokio::spawn(async move {
+            gaining.await;
             telling.await;
             begun.store(true, Ordering::Release);
             if let Some((cluster, running)) = report {
@@ -853,6 +876,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         state: Option<&Saved>,
     ) -> anyhow::Result<Running> {
         let (socket, mut orders) = self.spare().await?;
+        let services = self.guests.of(wanted.begin.as_deref());
         let taps = self
             .held
             .0
@@ -908,7 +932,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 state: state.map(|saved| vmm::Saved {
                     bytes: saved.0.clone(),
                 }),
-                assets: assets(&wanted.boot),
+                assets: crate::services::guest::with_parts(assets(&wanted.boot), &services),
             }),
         };
         let started = async {
@@ -931,6 +955,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 phase,
                 telling: None,
                 begun: Arc::new(AtomicBool::new(false)),
+                given: Arc::new(Mutex::new(
+                    services.into_iter().map(|(service, _)| service).collect(),
+                )),
             }),
             Err(error) => {
                 self.parts.processes.end(&socket).await?;

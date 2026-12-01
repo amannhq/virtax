@@ -12,6 +12,7 @@ mod net;
 mod reach;
 mod real;
 mod reported;
+mod services;
 mod state;
 mod vmm;
 mod work;
@@ -466,6 +467,8 @@ fn vmm_program(given: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     }
 }
 
+const GUEST_SERVICES: &str = "services/guest";
+
 async fn run(flags: NodeFlags) -> anyhow::Result<()> {
     let stop = virtax_program::stop_on_signals()?;
     let config = flags.config.clone().context("the node's configuration")?;
@@ -537,6 +540,13 @@ async fn serve<C: cluster::Cluster>(
     flags: NodeFlags,
     stop: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
+    let guests = services::Guests::default();
+    guests.keep(
+        &own.keep.join(GUEST_SERVICES),
+        &nodes.common().guest_services,
+        Arc::new(services::Registry),
+        &stop,
+    );
     let replica = tokio::spawn(virtax_program::serve_tcp(
         Server::builder().add_service(nodes.replica()),
         SocketAddr::new(own.listen, ports::REPLICA),
@@ -580,7 +590,8 @@ async fn serve<C: cluster::Cluster>(
             largest: net::MTU,
             name_servers: net::name_servers(&nodes.common().name_servers),
         },
-    })?;
+    })?
+    .with_guests(guests);
     tokio::try_join!(
         async { replica.await?.map_err(anyhow::Error::from) },
         async {
