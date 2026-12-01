@@ -9,8 +9,8 @@ use virtax_machine::Bytes;
 use virtax_storage::engine::{
     AnyLayer, Asking, Chain, Cluster, Disk, DiskError, Engine, EngineConfig, EngineError, FilePool,
     LayerName, MemoryLayerName, NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PageSink,
-    PageSource, Pages, PointId, PoolFailure, PoolFull, PoolIo, PoolName, ReadDone, Segment, Told,
-    Use, Volume, VolumeName, WriteDone,
+    PageSource, Pages, PointId, PoolFailure, PoolFull, PoolIo, PoolName, ReadDone, Readability,
+    Segment, Told, Use, Volume, VolumeName, WriteDone, readability,
 };
 
 const MIB: u64 = 1 << 20;
@@ -1140,6 +1140,54 @@ fn an_imported_file_is_a_base_layer() {
         place.pool.read_bytes(),
         read_before,
         "the importing worker read the pool"
+    );
+}
+
+#[test]
+fn a_layer_imported_twice_is_unreadable_for_good_and_once_is_readable() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    let image = place.dir.path().join("image.ext4");
+    std::fs::write(&image, pattern(1, size as usize)).expect("an image");
+    let layer = AnyLayer::Disk(LayerName::from("image"));
+    let readability = |of: &AnyLayer| {
+        let segments = place.record.state.lock().expect("record").segments.clone();
+        readability(
+            NodeName::from("worker-2"),
+            place.segment,
+            HashMap::from([(
+                PoolName::from("pool-a"),
+                Arc::clone(&place.pool) as Arc<dyn PoolIo>,
+            )]),
+            of,
+            &segments,
+        )
+        .expect("the headers are read")
+    };
+    place
+        .worker("worker-0")
+        .import(&LayerName::from("image"), &image)
+        .expect("the first import");
+    assert_eq!(readability(&layer), Readability::Readable);
+
+    place
+        .worker("worker-1")
+        .import(&LayerName::from("image"), &image)
+        .expect("the second import");
+
+    assert!(
+        matches!(readability(&layer), Readability::Unreadable { why } if why.contains("segment 0")),
+        "{:?}",
+        readability(&layer)
+    );
+    place.record.put("v", size, &["image"], Some("v-0"), None);
+    assert!(matches!(
+        place.worker("worker-2").warm(&VolumeName::from("v")),
+        Err(EngineError::Corrupt(unreadable, _)) if unreadable == layer
+    ));
+    assert_eq!(
+        readability(&AnyLayer::Disk(LayerName::from("other"))),
+        Readability::Readable
     );
 }
 

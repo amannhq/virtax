@@ -25,6 +25,7 @@ pub use cluster::{
 pub use disk::{Chunks, Disk};
 pub use engine::Engine;
 pub use import::Imported;
+pub use place::{Readability, readability};
 pub use pool::{FilePool, PoolFailure, PoolIo, ReadDone, WriteDone};
 pub use virtax_host_module::Pages;
 

@@ -215,6 +215,28 @@ impl Pools {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Readability {
+    Readable,
+    Unreadable { why: String },
+}
+
+/// Whether the headers of `layer`'s segments, read from the pool, make one
+/// layer: an unreadable layer stays so, however often it is read.
+pub fn readability(
+    node: NodeName,
+    segment: u64,
+    pools: HashMap<PoolName, Arc<dyn PoolIo>>,
+    layer: &AnyLayer,
+    segments: &[Segment],
+) -> Result<Readability, EngineError> {
+    match Pools::new(node, segment, pools)?.find(layer, segments) {
+        Ok(_) => Ok(Readability::Readable),
+        Err(EngineError::Corrupt(_, why)) => Ok(Readability::Unreadable { why }),
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Stream {
     pub segment: u64,
