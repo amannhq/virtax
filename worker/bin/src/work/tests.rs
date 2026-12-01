@@ -259,6 +259,7 @@ impl Processes for FakeProcesses {
 #[derive(Clone)]
 struct FakeStorage {
     cluster: Arc<Local>,
+    kept: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
 }
 
 type Told = Result<wire::TalkAnswer, Status>;
@@ -281,7 +282,33 @@ impl FakeStorage {
     fn answer(&self, order: wire::ordered::Order) -> Vec<Told> {
         use wire::ordered::Order as O;
         match order {
-            O::Warm(_) => Vec::new(),
+            O::Warm(warm) => vec![told(wire::told::Told::Warm(wire::TellWarm {
+                volume: warm.volume,
+            }))],
+            O::Drop(drop) => vec![told(wire::told::Told::Dropped(wire::TellDropped {
+                volume: drop.volume,
+            }))],
+            O::Keep(keep) => {
+                self.kept
+                    .lock()
+                    .unwrap()
+                    .insert(keep.point.clone(), keep.state);
+                vec![told(wire::told::Told::Kept(wire::TellKept {
+                    point: keep.point,
+                }))]
+            }
+            O::Fetch(fetch) => {
+                let state = self.kept.lock().unwrap().get(&fetch.point).cloned();
+                state
+                    .map(|state| {
+                        told(wire::told::Told::Fetched(wire::TellFetched {
+                            point: fetch.point,
+                            state,
+                        }))
+                    })
+                    .into_iter()
+                    .collect()
+            }
             O::Freeze(freeze) => {
                 let old = self
                     .cluster
@@ -374,6 +401,7 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
     let link_at = directory.path().join("link.sock");
     let storage = FakeStorage {
         cluster: local.clone(),
+        kept: Arc::default(),
     };
     let serving = {
         let (at, stop) = (link_at.clone(), stop.clone());
@@ -549,6 +577,7 @@ async fn a_restarted_worker_finds_its_machines_and_spare_vmms_again() {
             serving_stop.clone(),
             FakeStorage {
                 cluster: local.clone(),
+                kept: Arc::default(),
             },
         );
         tokio::spawn(async move {

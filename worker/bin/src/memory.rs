@@ -78,8 +78,7 @@ impl Memory for Module {
         own: &MemoryLayerName,
     ) -> anyhow::Result<Made> {
         let over = over.iter().map(layer).collect::<anyhow::Result<Vec<_>>>()?;
-        let _named = layer(own)?;
-        Ok(control()?.create(Bytes(size), &over)??.into())
+        Ok(control()?.create(Bytes(size), &over, &layer(own)?)??.into())
     }
 
     fn map(&self, region: &RegionName, into: &str, at: u64) -> anyhow::Result<()> {
@@ -89,8 +88,9 @@ impl Memory for Module {
     }
 
     fn freeze(&self, region: &RegionName, own: &MemoryLayerName) -> anyhow::Result<Made> {
-        let _named = layer(own)?;
-        Ok(control()?.freeze(&region_name(region)?)??.into())
+        Ok(control()?
+            .freeze(&region_name(region)?, &layer(own)?)??
+            .into())
     }
 
     fn receive(&self, name: &MemoryLayerName, size: u64) -> anyhow::Result<()> {

@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,7 +10,7 @@ use virtax_storage::storage_link_client::StorageLinkClient;
 
 use crate::cluster::Cluster;
 use crate::names::*;
-use crate::state::{AnyLayer, Change, segment, wire_layer};
+use crate::state::{AnyLayer, Change, Saved, segment, wire_layer};
 
 const AGAIN: Duration = Duration::from_millis(500);
 
@@ -19,6 +20,9 @@ pub enum Order {
     Freeze { volume: VolumeName, live: LayerName },
     Save(MemoryLayerName),
     Bring(Vec<MemoryLayerName>),
+    Keep { point: PointId, state: Saved },
+    Fetch(PointId),
+    Drop(VolumeName),
 }
 
 impl From<Order> for wire::Ordered {
@@ -35,6 +39,12 @@ impl From<Order> for wire::Ordered {
                 Order::Bring(layers) => O::Bring(wire::OrderBring {
                     layers: layers.into_iter().map(|layer| layer.0).collect(),
                 }),
+                Order::Keep { point, state } => O::Keep(wire::OrderKeep {
+                    point: point.0,
+                    state: state.0,
+                }),
+                Order::Fetch(point) => O::Fetch(wire::OrderFetch { point: point.0 }),
+                Order::Drop(volume) => O::Drop(wire::OrderDrop { volume: volume.0 }),
             }),
         }
     }
@@ -53,30 +63,44 @@ impl TryFrom<wire::Ordered> for Order {
             },
             O::Save(save) => Order::Save(save.layer.into()),
             O::Bring(bring) => Order::Bring(bring.layers.into_iter().map(Into::into).collect()),
+            O::Keep(keep) => Order::Keep {
+                point: keep.point.into(),
+                state: Saved(keep.state),
+            },
+            O::Fetch(fetch) => Order::Fetch(fetch.point.into()),
+            O::Drop(drop) => Order::Drop(drop.volume.into()),
         })
     }
 }
 
+#[derive(Debug, Default)]
+pub struct Heard {
+    pub failed: Vec<(Order, String)>,
+    pub warm: BTreeSet<VolumeName>,
+    pub dropped: BTreeSet<VolumeName>,
+    pub fetched: BTreeMap<PointId, Saved>,
+}
+
 #[derive(Default)]
-pub struct Failures {
-    failed: Mutex<Vec<(Order, String)>>,
+pub struct Hearing {
+    heard: Mutex<Heard>,
     changed: watch::Sender<u64>,
 }
 
-impl Failures {
-    fn add(&self, order: Order, why: String) {
-        tracing::error!(?order, %why, "the storage server says an order failed");
-        self.failed
-            .lock()
-            .expect("the failures are not poisoned")
-            .push((order, why));
+impl Hearing {
+    fn change(&self, change: impl FnOnce(&mut Heard)) {
+        change(&mut self.heard.lock().expect("what was heard is not poisoned"));
         self.changed.send_modify(|generation| *generation += 1);
     }
 
-    pub fn find(&self, of: &dyn Fn(&Order) -> bool) -> Option<(Order, String)> {
-        let mut failed = self.failed.lock().expect("the failures are not poisoned");
-        let at = failed.iter().position(|(order, _)| of(order))?;
-        Some(failed.remove(at))
+    pub fn read<T>(&self, look: impl FnOnce(&Heard) -> T) -> T {
+        look(&self.heard.lock().expect("what was heard is not poisoned"))
+    }
+
+    pub fn failure(&self, of: &dyn Fn(&Order) -> bool) -> Option<(Order, String)> {
+        let mut heard = self.heard.lock().expect("what was heard is not poisoned");
+        let at = heard.failed.iter().position(|(order, _)| of(order))?;
+        Some(heard.failed.remove(at))
     }
 
     pub fn changes(&self) -> watch::Receiver<u64> {
@@ -87,19 +111,34 @@ impl Failures {
 #[derive(Clone)]
 pub struct Link {
     orders: mpsc::UnboundedSender<Order>,
-    pub failures: Arc<Failures>,
+    pub heard: Arc<Hearing>,
 }
 
 impl Link {
     pub fn open<C: Cluster>(at: PathBuf, cluster: Arc<C>) -> Self {
         let (orders, waiting) = mpsc::unbounded_channel();
-        let failures = Arc::new(Failures::default());
-        tokio::spawn(talk(at, cluster, waiting, failures.clone()));
-        Self { orders, failures }
+        let heard = Arc::new(Hearing::default());
+        tokio::spawn(talk(at, cluster, waiting, heard.clone()));
+        Self { orders, heard }
     }
 
     pub fn order(&self, order: Order) {
-        tracing::info!(?order, "ordering the storage server");
+        match &order {
+            Order::Warm(volume) | Order::Drop(volume) => self.heard.change(|heard| {
+                heard.warm.remove(volume);
+                heard.dropped.remove(volume);
+            }),
+            Order::Fetch(point) => self.heard.change(|heard| {
+                heard.fetched.remove(point);
+            }),
+            Order::Freeze { .. } | Order::Save(_) | Order::Bring(_) | Order::Keep { .. } => {}
+        }
+        match &order {
+            Order::Keep { point, state } => {
+                tracing::info!(%point, bytes = state.0.len(), "ordering the storage server to keep a point's state");
+            }
+            order => tracing::info!(?order, "ordering the storage server"),
+        }
         if self.orders.send(order).is_err() {
             tracing::error!("the link to the storage server is gone");
         }
@@ -110,7 +149,7 @@ async fn talk<C: Cluster>(
     at: PathBuf,
     cluster: Arc<C>,
     mut orders: mpsc::UnboundedReceiver<Order>,
-    failures: Arc<Failures>,
+    heard: Arc<Hearing>,
 ) {
     let mut connected_before = false;
     loop {
@@ -139,7 +178,7 @@ async fn talk<C: Cluster>(
                 }
                 message = said.message() => match message {
                     Ok(Some(wire::TalkAnswer { said: Some(said) })) => {
-                        if let Some(answered) = hear(cluster.as_ref(), &failures, said).await {
+                        if let Some(answered) = hear(cluster.as_ref(), &heard, said).await {
                             let request = wire::TalkRequest {
                                 from_worker: Some(wire::talk_request::FromWorker::Answered(answered)),
                             };
@@ -168,7 +207,7 @@ async fn talk<C: Cluster>(
 
 async fn hear<C: Cluster>(
     cluster: &C,
-    failures: &Failures,
+    heard: &Hearing,
     said: wire::talk_answer::Said,
 ) -> Option<wire::Answered> {
     match said {
@@ -177,7 +216,14 @@ async fn hear<C: Cluster>(
             told: Some(wire::told::Told::Failed(failed)),
         }) => {
             match failed.order.map(Order::try_from) {
-                Some(Ok(order)) => failures.add(order, failed.why),
+                Some(Ok(order)) => {
+                    tracing::error!(
+                        ?order,
+                        why = failed.why,
+                        "the storage server says an order failed"
+                    );
+                    heard.change(|heard| heard.failed.push((order, failed.why)));
+                }
                 _ => tracing::error!(
                     why = failed.why,
                     "the storage server says an unreadable order failed"
@@ -185,11 +231,42 @@ async fn hear<C: Cluster>(
             }
             None
         }
-        wire::talk_answer::Said::Told(told) => {
-            match change(told, cluster.node()) {
-                Some(change) => cluster.register(change),
-                None => tracing::warn!("the storage server told something unreadable"),
+        wire::talk_answer::Said::Told(wire::Told { told: Some(told) }) => {
+            use wire::told::Told as T;
+            match told {
+                T::Warm(warm) => {
+                    tracing::info!(volume = warm.volume, "told warm");
+                    heard.change(|heard| {
+                        heard.warm.insert(warm.volume.into());
+                    });
+                }
+                T::Dropped(dropped) => {
+                    tracing::info!(volume = dropped.volume, "told dropped");
+                    heard.change(|heard| {
+                        heard.dropped.insert(dropped.volume.into());
+                    });
+                }
+                T::Fetched(fetched) => {
+                    tracing::info!(
+                        point = fetched.point,
+                        bytes = fetched.state.len(),
+                        "told fetched"
+                    );
+                    heard.change(|heard| {
+                        heard
+                            .fetched
+                            .insert(fetched.point.into(), Saved(fetched.state));
+                    });
+                }
+                told => match change(told, cluster.node()) {
+                    Some(change) => cluster.register(change),
+                    None => tracing::warn!("the storage server told something unreadable"),
+                },
             }
+            None
+        }
+        wire::talk_answer::Said::Told(wire::Told { told: None }) => {
+            tracing::warn!("the storage server told nothing");
             None
         }
     }
@@ -199,12 +276,13 @@ fn layer(layer: Option<wire::AnyLayer>) -> Option<AnyLayer> {
     match layer?.kind? {
         wire::any_layer::Kind::Disk(name) => Some(AnyLayer::Disk(name.into())),
         wire::any_layer::Kind::Memory(name) => Some(AnyLayer::Memory(name.into())),
+        wire::any_layer::Kind::State(point) => Some(AnyLayer::State(point.into())),
     }
 }
 
-fn change(told: wire::Told, node: &NodeName) -> Option<Change> {
+fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
     use wire::told::Told as T;
-    Some(match told.told? {
+    Some(match told {
         T::Frozen(frozen) => Change::Frozen {
             volume: frozen.volume.into(),
             live: frozen.live.into(),
@@ -218,7 +296,8 @@ fn change(told: wire::Told, node: &NodeName) -> Option<Change> {
             layer: here.layer.into(),
             on: node.clone(),
         },
-        T::Failed(_) => return None,
+        T::Kept(kept) => Change::Kept(kept.point.into()),
+        T::Failed(_) | T::Warm(_) | T::Dropped(_) | T::Fetched(_) => return None,
     })
 }
 
@@ -255,6 +334,22 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
                 Err(refused) => {
                     tracing::warn!(question, %refused, "asked for a layer of memory");
                     To::MissingLayer(wire::NoSuchLayer { layer: name.0 })
+                }
+            }
+        }
+        Some(wire::asked::Ask::State(ask)) => {
+            let point = PointId::from(ask.point);
+            match cluster.state().state_segments(&point) {
+                Ok(segments) => {
+                    tracing::info!(question, %point, segments = segments.len(), "answered a point's state");
+                    To::State(wire::StateAnswer {
+                        point: point.0,
+                        segments,
+                    })
+                }
+                Err(refused) => {
+                    tracing::warn!(question, %refused, "asked for a point's state");
+                    To::MissingPoint(wire::NoSuchPoint { point: point.0 })
                 }
             }
         }

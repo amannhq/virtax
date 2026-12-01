@@ -142,6 +142,8 @@ pub struct Point {
     #[serde(default)]
     pub kept_in_pool: bool,
     #[serde(default)]
+    pub segments: Vec<Placed>,
+    #[serde(default)]
     pub ready: bool,
 }
 
@@ -185,6 +187,7 @@ pub struct State {
 pub enum AnyLayer {
     Disk(LayerName),
     Memory(MemoryLayerName),
+    State(PointId),
 }
 
 impl std::fmt::Display for AnyLayer {
@@ -192,6 +195,7 @@ impl std::fmt::Display for AnyLayer {
         match self {
             Self::Disk(layer) => write!(f, "disk layer {layer}"),
             Self::Memory(layer) => write!(f, "memory layer {layer}"),
+            Self::State(point) => write!(f, "the state of point {point}"),
         }
     }
 }
@@ -341,6 +345,7 @@ impl State {
             .values()
             .flat_map(|layer| &layer.segments)
             .chain(self.memory.values().flat_map(|layer| &layer.segments))
+            .chain(self.points.values().flat_map(|point| &point.segments))
             .map(|placed| (&placed.on, placed.at))
             .collect()
     }
@@ -377,6 +382,13 @@ impl State {
                     .memory
                     .get_mut(name)
                     .ok_or_else(|| Refused::NoSuchMemoryLayer(name.clone()))?
+                    .segments
+            }
+            AnyLayer::State(point) => {
+                &mut self
+                    .points
+                    .get_mut(point)
+                    .ok_or_else(|| Refused::NoSuchPoint(point.clone()))?
                     .segments
             }
         };
@@ -434,6 +446,18 @@ impl State {
             .collect())
     }
 
+    pub fn state_segments(&self, point: &PointId) -> Result<Vec<wire::Segment>, Refused> {
+        let found = self
+            .points
+            .get(point)
+            .ok_or_else(|| Refused::NoSuchPoint(point.clone()))?;
+        Ok(found
+            .segments
+            .iter()
+            .map(|placed| segment(placed, wire_state(point), found.kept_in_pool))
+            .collect())
+    }
+
     pub fn apply(&mut self, change: &Change) -> Result<(), Refused> {
         self.applied(change)?;
         let ready: Vec<PointId> = self
@@ -454,7 +478,7 @@ impl State {
         match change {
             Change::Transition { machine, to, on } => self.transition(machine, *to, on),
             Change::Taken { point, taken } => self.taken(point, taken),
-            Change::Kept(point) => {
+            Change::Kept(point) | Change::Whole(AnyLayer::State(point)) => {
                 self.points
                     .get_mut(point)
                     .ok_or_else(|| Refused::NoSuchPoint(point.clone()))?
@@ -659,10 +683,17 @@ fn wire_memory(name: &MemoryLayerName) -> wire::AnyLayer {
     }
 }
 
+fn wire_state(point: &PointId) -> wire::AnyLayer {
+    wire::AnyLayer {
+        kind: Some(wire::any_layer::Kind::State(point.0.clone())),
+    }
+}
+
 pub fn wire_layer(layer: &AnyLayer) -> wire::AnyLayer {
     match layer {
         AnyLayer::Disk(name) => wire_disk(name),
         AnyLayer::Memory(name) => wire_memory(name),
+        AnyLayer::State(point) => wire_state(point),
     }
 }
 
@@ -807,6 +838,7 @@ mod tests {
                 boot: state.machines[&MachineId::from("m")].boot.clone(),
                 taken: None,
                 kept_in_pool: false,
+                segments: Vec::new(),
                 ready: false,
             },
         );
@@ -876,6 +908,7 @@ mod tests {
                 boot: state.machines[&MachineId::from("m")].boot.clone(),
                 taken: None,
                 kept_in_pool: false,
+                segments: Vec::new(),
                 ready: false,
             },
         );

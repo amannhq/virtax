@@ -11,7 +11,7 @@ use virtax_vmm as vmm;
 
 use crate::cluster::Cluster;
 use crate::config::Paths;
-use crate::link::{Link, Order};
+use crate::link::{Heard, Link, Order};
 use crate::memory::{Memory, Outcome};
 use crate::names::*;
 use crate::state::{Change, Disk, Kept, Machine, Phase, Point, Region, Saved, State, Taken};
@@ -23,6 +23,9 @@ const FREEZING: Duration = Duration::from_secs(30);
 const SAVING: Duration = Duration::from_secs(600);
 const BRINGING: Duration = Duration::from_secs(600);
 const LETTING_GO: Duration = Duration::from_secs(10);
+const WARMING: Duration = Duration::from_secs(120);
+const DROPPING: Duration = Duration::from_secs(60);
+const FETCHING: Duration = Duration::from_secs(120);
 
 pub type Sockets = Arc<RwLock<BTreeMap<MachineId, PathBuf>>>;
 
@@ -54,6 +57,8 @@ impl HeldRegion {
 pub struct HeldMachine {
     pub regions: Vec<HeldRegion>,
     pub taps: Vec<String>,
+    #[serde(default)]
+    pub volumes: Vec<VolumeName>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -285,7 +290,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .collect();
         for id in gone {
             tracing::info!(%id, "the machine is no longer on this worker");
-            if let Err(error) = self.give_up_machine(&id).await {
+            if let Err(error) = self.give_up_machine(&id, Leaving::Leaves).await {
                 tracing::error!(%id, "{error:#}");
             }
         }
@@ -334,8 +339,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 self.report(id, wanted.wanted);
             }
             (None, Phase::Stopped) => {
-                if self.held.0.contains_key(id) {
-                    self.give_up_machine(id).await?;
+                if self
+                    .held
+                    .0
+                    .get(id)
+                    .is_some_and(|held| !held.regions.is_empty() || !held.taps.is_empty())
+                {
+                    self.give_up_machine(id, Leaving::Stays).await?;
                 }
                 if wanted.phase != Phase::Stopped {
                     self.report(id, Phase::Stopped);
@@ -344,17 +354,17 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             (None, Phase::Hibernated) => {
                 if matches!(wanted.phase, Phase::Running | Phase::Paused) {
                     tracing::warn!(%id, "the machine has no vmm here to hibernate; it is stopped");
-                    self.give_up_machine(id).await?;
+                    self.give_up_machine(id, Leaving::Stays).await?;
                     self.report(id, Phase::Stopped);
                 }
             }
             (Some(Phase::Stopped | Phase::Hibernated), _) => {
-                self.give_up_machine(id).await?;
+                self.give_up_machine(id, Leaving::Stays).await?;
                 self.report(id, Phase::Stopped);
             }
             (Some(_), Phase::Stopped) => {
                 self.order(id, Steer::Stop).await?;
-                self.give_up_machine(id).await?;
+                self.give_up_machine(id, Leaving::Stays).await?;
                 self.report(id, Phase::Stopped);
             }
             (Some(_), Phase::Hibernated) => {
@@ -408,18 +418,19 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         patience: Duration,
         what: &str,
         of: impl Fn(&Order) -> bool,
-        done: impl Fn(&State) -> bool,
+        done: impl Fn(&State, &Heard) -> bool,
     ) -> anyhow::Result<()> {
         let mut changes = self.parts.cluster.changes();
-        let mut failed = self.parts.link.failures.changes();
+        let mut failed = self.parts.link.heard.changes();
         let waiting = async {
             loop {
                 changes.mark_unchanged();
                 failed.mark_unchanged();
-                if done(&self.parts.cluster.state()) {
+                let state = self.parts.cluster.state();
+                if self.parts.link.heard.read(|heard| done(&state, heard)) {
                     return Ok(());
                 }
-                if let Some((order, why)) = self.parts.link.failures.find(&of) {
+                if let Some((order, why)) = self.parts.link.heard.failure(&of) {
                     bail!("the storage server says {order:?} failed: {why}");
                 }
                 tokio::select! {
@@ -433,10 +444,51 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .map_err(|_| anyhow!("waited {patience:?} for {what}"))?
     }
 
-    fn warm(&self, disks: &[Disk]) {
-        for disk in disks {
-            self.parts.link.order(Order::Warm(disk.volume.clone()));
+    async fn warm(&self, disks: &[Disk]) -> anyhow::Result<()> {
+        let volumes: Vec<VolumeName> = disks.iter().map(|disk| disk.volume.clone()).collect();
+        for volume in &volumes {
+            self.parts.link.order(Order::Warm(volume.clone()));
         }
+        self.until(
+            WARMING,
+            "the storage server to say each volume is warm",
+            |order| matches!(order, Order::Warm(volume) if volumes.contains(volume)),
+            |_, heard| volumes.iter().all(|volume| heard.warm.contains(volume)),
+        )
+        .await
+    }
+
+    async fn drop_volumes(&self, volumes: &[VolumeName]) {
+        for volume in volumes {
+            self.parts.link.order(Order::Drop(volume.clone()));
+        }
+        let dropped = self
+            .until(
+                DROPPING,
+                "the storage server to say each volume is dropped",
+                |order| matches!(order, Order::Drop(volume) if volumes.contains(volume)),
+                |_, heard| volumes.iter().all(|volume| heard.dropped.contains(volume)),
+            )
+            .await;
+        if let Err(error) = dropped {
+            tracing::warn!("{error:#}");
+        }
+    }
+
+    async fn fetch(&self, point: &PointId) -> anyhow::Result<Saved> {
+        self.parts.link.order(Order::Fetch(point.clone()));
+        self.until(
+            FETCHING,
+            "the storage server to bring the point's state",
+            |order| matches!(order, Order::Fetch(fetched) if fetched == point),
+            |_, heard| heard.fetched.contains_key(point),
+        )
+        .await?;
+        self.parts
+            .link
+            .heard
+            .read(|heard| heard.fetched.get(point).cloned())
+            .ok_or_else(|| anyhow!("the state of {point} was fetched and is gone"))
     }
 
     async fn bring(&self, state: &State, layers: &[MemoryLayerName]) -> anyhow::Result<()> {
@@ -464,7 +516,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             BRINGING,
             "the storage server to bring the memory",
             |order| matches!(order, Order::Bring(brought) if brought.iter().any(|layer| names.contains(layer))),
-            |state| {
+            |state, _| {
                 names.iter().all(|layer| {
                     state
                         .memory
@@ -483,16 +535,20 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         wanted: &Machine,
     ) -> anyhow::Result<()> {
         let from = match &wanted.from {
-            Some(point) => Some(
-                state
+            Some(point) => {
+                let mut taken = state
                     .points
                     .get(point)
                     .and_then(|found| found.taken.clone())
-                    .ok_or_else(|| anyhow!("{id} starts from {point}, which is not taken"))?,
-            ),
+                    .ok_or_else(|| anyhow!("{id} starts from {point}, which is not taken"))?;
+                if taken.on != self.node() {
+                    taken.state = self.fetch(point).await?;
+                }
+                Some(taken)
+            }
             None => None,
         };
-        self.warm(&wanted.disks);
+        self.warm(&wanted.disks).await?;
         let regions: Vec<Region> = match &from {
             Some(taken) => taken.memory.clone(),
             None => vec![Region {
@@ -513,7 +569,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let held = match made {
             Ok(held) => held,
             Err(error) => {
-                self.give_up_machine(id).await?;
+                self.give_up_machine(id, Leaving::Stays).await?;
                 return Err(error);
             }
         };
@@ -532,7 +588,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 Ok(())
             }
             Err(error) => {
-                self.give_up_machine(id).await?;
+                self.give_up_machine(id, Leaving::Stays).await?;
                 Err(error)
             }
         }
@@ -545,6 +601,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         regions: &[Region],
     ) -> anyhow::Result<HeldMachine> {
         let entry = self.held.0.entry(id.clone()).or_default();
+        entry.volumes = wanted
+            .disks
+            .iter()
+            .map(|disk| disk.volume.clone())
+            .collect();
         let memory = memory_name(id);
         for region in regions {
             let own = MemoryLayerName::from(fresh(&id.0));
@@ -758,7 +819,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 FREEZING,
                 "the storage server to say each disk is frozen",
                 |order| matches!(order, Order::Freeze { live, .. } if lives.iter().any(|(_, ours)| ours == live)),
-                |state| {
+                |state, _| {
                     lives.iter().all(|(volume, live)| {
                         state
                             .volumes
@@ -815,7 +876,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             point: point.clone(),
             taken: taken.clone(),
         });
-        self.parts.cluster.register(Change::Kept(point.clone()));
+        self.parts.link.order(Order::Keep {
+            point: point.clone(),
+            state: taken.state.clone(),
+        });
         if let Some(entry) = self.held.0.get(id) {
             self.parts.cluster.register(Change::Regions {
                 machine: id.clone(),
@@ -861,19 +925,19 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             SAVING,
             "the machine's memory to be in the pool",
             |order| matches!(order, Order::Save(layer) if layers.contains(layer)),
-            |state| {
+            |state, _| {
                 layers
                     .iter()
                     .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
             },
         )
         .await?;
-        self.give_up_machine(id).await?;
+        self.give_up_machine(id, Leaving::Leaves).await?;
         self.report(id, Phase::Hibernated);
         Ok(())
     }
 
-    async fn give_up_machine(&mut self, id: &MachineId) -> anyhow::Result<()> {
+    async fn give_up_machine(&mut self, id: &MachineId, leaving: Leaving) -> anyhow::Result<()> {
         if let Some(running) = self.running.remove(id) {
             self.sockets_remove(id);
             self.parts.processes.end(&running.socket).await?;
@@ -896,7 +960,18 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         for tap in &held.taps {
             crate::vmm::remove_tap(tap);
         }
-        self.held.0.remove(id);
+        match leaving {
+            Leaving::Stays => {
+                if let Some(entry) = self.held.0.get_mut(id) {
+                    entry.regions.clear();
+                    entry.taps.clear();
+                }
+            }
+            Leaving::Leaves => {
+                self.drop_volumes(&held.volumes).await;
+                self.held.0.remove(id);
+            }
+        }
         self.keep_held();
         Ok(())
     }
@@ -946,6 +1021,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaving {
+    Stays,
+    Leaves,
 }
 
 enum Steer {

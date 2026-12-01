@@ -190,6 +190,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                                 boot: found.boot.clone(),
                                 taken: None,
                                 kept_in_pool: false,
+                                segments: Vec::new(),
                                 ready: false,
                             },
                         );
@@ -228,6 +229,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                         boot: found.boot.clone(),
                         taken: None,
                         kept_in_pool: false,
+                        segments: Vec::new(),
                         ready: false,
                     },
                 );
