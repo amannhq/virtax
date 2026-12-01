@@ -69,6 +69,10 @@ struct Row {
     memory_in_use: Option<u64>,
     memory_reclaimable: Option<u64>,
     memory_given: Option<u64>,
+    pool: Option<u64>,
+    pool_free: Option<u64>,
+    memory_put_away: Option<u64>,
+    put_away_room: Option<u64>,
     overcommit: Option<String>,
 }
 
@@ -108,6 +112,10 @@ fn control_row(control: &model::Control) -> Row {
         memory_in_use: None,
         memory_reclaimable: None,
         memory_given: None,
+        pool: None,
+        pool_free: None,
+        memory_put_away: None,
+        put_away_room: None,
         overcommit: None,
     }
 }
@@ -135,6 +143,10 @@ fn member_row(member: &model::Member) -> Row {
         memory_in_use: member.memory_in_use.filter(|_| kind == Kind::Worker),
         memory_reclaimable: member.memory_reclaimable.filter(|_| kind == Kind::Worker),
         memory_given: member.memory_given.filter(|_| kind == Kind::Worker),
+        pool: member.pool.filter(|_| kind == Kind::Worker),
+        pool_free: member.pool_free.filter(|_| kind == Kind::Worker),
+        memory_put_away: member.memory_put_away.filter(|_| kind == Kind::Worker),
+        put_away_room: member.put_away_room.filter(|_| kind == Kind::Worker),
         overcommit: overcommit(member).filter(|_| kind == Kind::Worker),
     }
 }
@@ -210,6 +222,16 @@ fn node_item(node: &Row) -> View {
                 node.memory_reclaimable.map(shown::bytes).into(),
             ),
             ("Memory given", node.memory_given.map(shown::bytes).into()),
+            ("Pool", node.pool.map(shown::bytes).into()),
+            ("Pool free", node.pool_free.map(shown::bytes).into()),
+            (
+                "Memory put away",
+                node.memory_put_away.map(shown::bytes).into(),
+            ),
+            (
+                "Room to put away",
+                node.put_away_room.map(shown::bytes).into(),
+            ),
             ("Overcommit", node.overcommit.clone().into()),
             ("Build", build(node)),
         ],

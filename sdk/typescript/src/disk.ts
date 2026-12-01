@@ -8,6 +8,8 @@ export interface Disk extends Described {
   readonly frozen: boolean;
   readonly from?: { readonly image: string } | { readonly disk: DiskId } | { readonly point: PointId };
   readonly own?: Bytes;
+  /** Why a disk that is not ready yet is waiting, in plain words, while it waits. */
+  readonly waiting?: string;
 }
 
 export interface Disks {
