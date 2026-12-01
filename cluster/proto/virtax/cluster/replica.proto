@@ -12,25 +12,31 @@ service Replica {
 
 message LearnRequest {
   repeated Agreed changes = 1;
+  bytes raft = 2;
 }
 
 message LearnAnswer {
   uint64 at = 1;
+  bytes raft = 2;
 }
 
 message RestoreRequest {
   State state = 1;
   uint64 at = 2;
+  bytes raft = 3;
 }
 
 message RestoreAnswer {
   uint64 at = 1;
+  bytes raft = 2;
 }
 
 message VoteRequest {
   Control for = 1;
+  bytes raft = 2;
 }
 
 message VoteAnswer {
   bool granted = 1;
+  bytes raft = 2;
 }

@@ -8,6 +8,7 @@ import "virtax/machine/model.proto";
 import "virtax/cluster/ingress.proto";
 import "virtax/cluster/access.proto";
 import "virtax/cluster/storage.proto";
+import "virtax/cluster/changes.proto";
 
 message Control {
   string name = 1;
@@ -65,6 +66,55 @@ message Member {
 message Change {
   oneof change {
     Reported reported = 1;
+    JoinNode join = 2;
+    DrainNode drain = 3;
+    ExcludeNode exclude = 4;
+    IncludeNode include = 5;
+    LeaveNode leave = 6;
+    UndrainNode undrain = 7;
+    FoundHealth health = 8;
+    LeaderElected leader_elected = 9;
+    CreateNetwork create_network = 10;
+    UpdateNetwork update_network = 11;
+    RemoveNetwork remove_network = 12;
+    CreateDisk create_disk = 13;
+    DiskFromImage disk_from_image = 14;
+    DiskFromUrl disk_from_url = 15;
+    CopyDisk copy_disk = 16;
+    GrowDisk grow_disk = 17;
+    UpdateDisk update_disk = 18;
+    RemoveDisk remove_disk = 19;
+    CreateMachine create_machine = 20;
+    UpdateMachine update_machine = 21;
+    RemoveMachine remove_machine = 22;
+    StartMachine start_machine = 23;
+    StopMachine stop_machine = 24;
+    PauseMachine pause_machine = 25;
+    ResumeMachine resume_machine = 26;
+    HibernateMachine hibernate_machine = 27;
+    WakeMachine wake_machine = 28;
+    IdleMachine idle_machine = 29;
+    CaptureMachine capture_machine = 30;
+    MoveMachine move_machine = 31;
+    ResizeMachine resize_machine = 32;
+    PlugDevice plug_device = 33;
+    UnplugDevice unplug_device = 34;
+    SetEgress set_egress = 35;
+    SetEnvironment set_environment = 36;
+    SetServices set_services = 37;
+    UpdatePoint update_point = 38;
+    RemovePoint remove_point = 39;
+    CreateStore create_store = 40;
+    UpdateStore update_store = 41;
+    SetSecret set_secret = 42;
+    SetAllSecrets set_all_secrets = 43;
+    RemoveSecret remove_secret = 44;
+    RemoveStore remove_store = 45;
+    CreateKey create_key = 46;
+    UpdateKey update_key = 47;
+    RevokeKey revoke_key = 48;
+    StartSession start_session = 49;
+    SignOut sign_out = 50;
   }
 }
 
@@ -113,14 +163,48 @@ message State {
   repeated Host hosts = 9;
   repeated Zone zones = 10;
   repeated KeptCertificate certificates = 11;
-  repeated virtax.machine.SecretStore stores = 12;
-  repeated ApiKey keys = 13;
+  repeated KeptStore stores = 12;
+  repeated KeptKey keys = 13;
   repeated Http01 challenges = 14;
   repeated Volume volumes = 15;
   repeated Segment segments = 16;
   repeated StoredLayer layers = 17;
   repeated PointTaken taken = 18;
   repeated MachineRegion regions = 19;
+  repeated KeptSession sessions = 20;
+  repeated Making making = 21;
+}
+
+message KeptStore {
+  virtax.machine.SecretStore store = 1;
+  map<string, bytes> sealed = 2;
+}
+
+message KeptKey {
+  ApiKey key = 1;
+  bytes hash = 2;
+}
+
+message KeptSession {
+  Person person = 1;
+  bytes hash = 2;
+  google.protobuf.Timestamp until = 3;
+}
+
+message Making {
+  string disk = 1;
+  oneof from {
+    string image = 2;
+    string url = 3;
+    uint64 empty = 5;
+  }
+  ImageCredentials credentials = 4;
+}
+
+message ReadyDisk {
+  string disk = 1;
+  uint64 size = 2;
+  virtax.machine.ImageSays says = 3;
 }
 
 message Reported {
@@ -153,7 +237,7 @@ message Reported {
     Here here = 5;
     Gone gone = 6;
     string kept = 7;
-    string ready = 8;
+    ReadyDisk ready = 8;
     Failed failed = 9;
   }
 }

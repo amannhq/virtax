@@ -18,6 +18,7 @@ message ProposeRequest {
 
 message ProposeAnswer {
   uint64 at = 1;
+  bytes outcome = 2;
 }
 
 message Usage {

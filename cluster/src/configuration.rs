@@ -266,6 +266,12 @@ pub struct Own {
     pub addresses: Vec<AddressBlock>,
     pub dns: Option<Dns>,
     pub spare: Option<u32>,
+    #[serde(default = "kept_in")]
+    pub keep: PathBuf,
+}
+
+fn kept_in() -> PathBuf {
+    PathBuf::from("/var/lib/virtax")
 }
 
 impl Own {
