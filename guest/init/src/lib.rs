@@ -15,6 +15,7 @@ mod machine;
 #[allow(dead_code)]
 mod mount;
 mod nets;
+mod processors;
 mod services;
 mod spawn;
 mod tunnel;

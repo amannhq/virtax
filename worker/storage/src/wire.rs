@@ -261,6 +261,7 @@ pub enum Order {
     Keep { point: PointId, state: Vec<u8> },
     Fetch(PointId),
     Drop(VolumeName),
+    Grow { volume: VolumeName, size: u64 },
     Forget(Vec<LocalLayer>),
     Local,
 }
@@ -292,6 +293,10 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             .collect::<Result<_, _>>()
             .map(Order::Forget),
         Some(crate::ordered::Order::Local(crate::OrderLocal {})) => Ok(Order::Local),
+        Some(crate::ordered::Order::Grow(grow)) => Ok(Order::Grow {
+            volume: volume_name(grow.volume)?,
+            size: grow.size,
+        }),
         None => Err(Unreadable("an order of no kind")),
     }
 }

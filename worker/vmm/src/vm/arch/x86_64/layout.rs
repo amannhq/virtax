@@ -6,6 +6,8 @@ pub const ECAM: u64 = 0xe000_0000;
 pub const ECAM_SIZE: u64 = 1 << 20;
 pub const HOTPLUG: u64 = ECAM + ECAM_SIZE;
 pub const HOTPLUG_SIZE: u64 = crate::vm::hotplug::SIZE;
+pub const PROCESSORS: u64 = HOTPLUG + 0x1000;
+pub const PROCESSORS_SIZE: u64 = crate::vm::processors::SIZE;
 pub const IOAPIC: u64 = 0xfec0_0000;
 pub const LAPIC: u64 = 0xfee0_0000;
 pub const MMIO64_SIZE: u64 = 64 << 30;
@@ -62,10 +64,6 @@ pub fn ram(size: u64) -> Vec<Stretch> {
     stretches
 }
 
-pub fn mmio64(size: u64) -> u64 {
-    top(size).next_multiple_of(1 << 30)
-}
-
 pub fn top(size: u64) -> u64 {
     ram(size)
         .last()
@@ -73,8 +71,16 @@ pub fn top(size: u64) -> u64 {
         .max(HIGH)
 }
 
-pub fn assets(size: u64) -> u64 {
-    mmio64(size) + MMIO64_SIZE
+pub fn above(size: u64) -> u64 {
+    top(size).next_multiple_of(1 << 30)
+}
+
+pub fn mmio64(size: u64, more: u64) -> u64 {
+    (above(size) + more).next_multiple_of(1 << 30)
+}
+
+pub fn assets(size: u64, more: u64) -> u64 {
+    mmio64(size, more) + MMIO64_SIZE
 }
 
 #[cfg(test)]
@@ -91,7 +97,7 @@ mod tests {
                 offset: 0
             }]
         );
-        assert_eq!(mmio64(1 << 30), HIGH);
+        assert_eq!(mmio64(1 << 30, 0), HIGH);
     }
 
     #[test]
@@ -106,6 +112,14 @@ mod tests {
                 offset: LOW_END
             }
         );
-        assert_eq!(mmio64(4 << 30), 5 << 30);
+        assert_eq!(mmio64(4 << 30, 0), 5 << 30);
+    }
+
+    #[test]
+    fn memory_to_grow_into_lies_between_memory_and_the_window() {
+        assert_eq!(above(1 << 30), HIGH);
+        assert_eq!(mmio64(1 << 30, 3 << 30), 7 << 30);
+        assert_eq!(mmio64(1 << 30, (3 << 30) - (128 << 20)), 7 << 30);
+        assert_eq!(assets(1 << 30, 3 << 30), (7 << 30) + MMIO64_SIZE);
     }
 }

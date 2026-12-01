@@ -1,4 +1,4 @@
-import type { Described, DiskId, PointId, Ref } from "./common.js";
+import type { Cancel, Described, DiskId, PointId, Ref } from "./common.js";
 import type { Disk } from "./disk.js";
 import type { EfiPoint, OciPoint } from "./point.js";
 import type { SecretRef } from "./secret.js";
@@ -36,11 +36,11 @@ export interface EfiResume extends ImageCommon {
 export type Image = OciImage | EfiImage | OciResume | EfiResume;
 
 export interface Images {
-  oci(reference: string, options?: { credentials?: { username: string; password: string | SecretRef } } & Described): Promise<OciImage>;
-  oci(disk: Ref<Disk>): Promise<OciImage>;
+  oci(reference: string, options?: { credentials?: { username: string; password: string | SecretRef } } & Described & Cancel): Promise<OciImage>;
+  oci(disk: Ref<Disk>, options?: Cancel): Promise<OciImage>;
 
   efi(disk: Ref<Disk>): Promise<EfiImage>;
-  efi(from: { url: string }, options?: Described): Promise<EfiImage>;
+  efi(from: { url: string }, options?: Described & Cancel): Promise<EfiImage>;
 
   point(point: OciPoint, options?: { disk?: Ref<Disk> }): Promise<OciResume>;
   point(point: EfiPoint, options?: { disk?: Ref<Disk> }): Promise<EfiResume>;

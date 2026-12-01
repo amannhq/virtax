@@ -15,6 +15,7 @@ pub mod wrapped {
     pub const NORMAL: u32 = 1;
     pub const SENT_ON: u32 = 2;
     pub const PUBLIC: u32 = 3;
+    pub const LEFT: u32 = 4;
 }
 
 pub mod place {
@@ -77,6 +78,14 @@ pub struct FlowKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Through {
     pub ingress: Address,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Left {
+    pub worker: Address,
+    pub _pad: [u8; 4],
+    pub until: u64,
 }
 
 pub const MOST_BLOCKS: usize = 16;
@@ -171,6 +180,8 @@ pub mod names {
     pub const FLOWS: &str = "VIRTAX_FLOWS";
     pub const PUBLIC: &str = "VIRTAX_PUBLIC";
     pub const ENTERED: &str = "VIRTAX_ENTERED";
+    pub const OPENED: &str = "VIRTAX_OPENED";
+    pub const LEFT: &str = "VIRTAX_LEFT";
     pub const EGRESS: &str = "VIRTAX_EGRESS";
     pub const SEEN: &str = "VIRTAX_SEEN";
     pub const CONFIG: &str = "VIRTAX_CONFIG";
@@ -184,6 +195,7 @@ pub mod most {
     pub const SERVICES: u32 = 256;
     pub const PORTS: u32 = 65_536;
     pub const FLOWS: u32 = 262_144;
+    pub const LEFT: u32 = 65_536;
 }
 
 pub mod reason {
@@ -203,6 +215,7 @@ pub mod reason {
     pub const DHCP: u32 = 13;
     pub const BLOCKED: u32 = 14;
     pub const REWRITING: u32 = 15;
+    pub const NOT_LEFT_HERE: u32 = 16;
 }
 
 #[repr(C)]
@@ -217,7 +230,9 @@ pub struct Trace {
 
 #[cfg(feature = "user")]
 mod user {
-    use super::{Back, Config, Egress, FlowKey, Host, Net, PortKey, Public, Tap, Through, Trace};
+    use super::{
+        Back, Config, Egress, FlowKey, Host, Left, Net, PortKey, Public, Tap, Through, Trace,
+    };
 
     macro_rules! pod {
         ($($t:ty),*) => {$(
@@ -227,6 +242,6 @@ mod user {
     }
 
     pod!(
-        Net, Tap, Host, PortKey, FlowKey, Through, Public, Back, Egress, Config, Trace
+        Net, Tap, Host, PortKey, FlowKey, Through, Left, Public, Back, Egress, Config, Trace
     );
 }

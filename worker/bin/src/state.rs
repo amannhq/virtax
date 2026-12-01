@@ -317,6 +317,7 @@ pub enum Change {
     },
     Taken {
         point: PointId,
+        machine: MachineId,
         taken: Taken,
     },
     Kept(PointId),
@@ -641,7 +642,7 @@ impl State {
     fn applied(&mut self, change: &Change) -> Result<(), Refused> {
         match change {
             Change::Transition { machine, to, on } => self.transition(machine, *to, on),
-            Change::Taken { point, taken } => self.taken(point, taken),
+            Change::Taken { point, taken, .. } => self.taken(point, taken),
             Change::Kept(point) | Change::Whole(AnyLayer::State(point)) => {
                 self.points
                     .get_mut(point)
@@ -1129,6 +1130,7 @@ mod tests {
         state
             .apply(&Change::Taken {
                 point: "p".into(),
+                machine: "m".into(),
                 taken: taken.clone(),
             })
             .unwrap();
@@ -1187,6 +1189,7 @@ mod tests {
         state
             .apply(&Change::Taken {
                 point: "m.sleep".into(),
+                machine: "m".into(),
                 taken: Taken {
                     on: node(),
                     state: Saved(Vec::new()),

@@ -510,6 +510,22 @@ impl Engine {
         Ok(())
     }
 
+    pub fn grow(&self, volume: &VolumeName, size: u64) -> Result<bool, EngineError> {
+        let Some(disk) = self.disk(volume) else {
+            return Ok(false);
+        };
+        match disk.grow(size) {
+            Ok(from) if from < size => {
+                tracing::info!(%volume, from, to = size, "the volume grew");
+                Ok(true)
+            }
+            Ok(_) => Ok(false),
+            Err(from) => Err(EngineError::Invalid(format!(
+                "volume {volume} is {from} bytes and does not shrink to {size}"
+            ))),
+        }
+    }
+
     pub fn drop_volume(&self, volume: &VolumeName) -> Result<(), EngineError> {
         if self.disk(volume).is_none() {
             let record = match self.shared.cluster.volume(volume) {

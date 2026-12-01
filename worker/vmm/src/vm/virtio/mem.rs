@@ -1,0 +1,599 @@
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use virtio_queue::{Queue, QueueT};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
+
+use super::{
+    Activation, Active, Backend, Position, Positions, RING_EVENT_IDX, RING_INDIRECT_DESC, VERSION_1,
+};
+use crate::proto::saved;
+use crate::vm::bus::lock;
+
+pub const BLOCK: u64 = 128 << 20;
+const QUEUE_SIZE: u16 = 128;
+const UNPLUGGED_INACCESSIBLE: u64 = 1 << 1;
+const CONFIG: usize = 56;
+const REQUEST: usize = 24;
+const RESPONSE: u32 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Request {
+    Plug { at: u64, blocks: u64 },
+    Unplug { at: u64, blocks: u64 },
+    UnplugAll,
+    State { at: u64, blocks: u64 },
+}
+
+impl Request {
+    fn read(bytes: &[u8; REQUEST]) -> Option<Self> {
+        let kind = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let at = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+        let blocks = u64::from(u16::from_le_bytes([bytes[16], bytes[17]]));
+        match kind {
+            0 => Some(Self::Plug { at, blocks }),
+            1 => Some(Self::Unplug { at, blocks }),
+            2 => Some(Self::UnplugAll),
+            3 => Some(Self::State { at, blocks }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Plugged,
+    Unplugged,
+    Mixed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Response {
+    Ack,
+    Nack,
+    Error,
+    State(State),
+}
+
+impl Response {
+    fn bytes(self) -> [u8; RESPONSE as usize] {
+        let (kind, state) = match self {
+            Self::Ack => (0u16, 0u16),
+            Self::Nack => (1, 0),
+            Self::Error => (3, 0),
+            Self::State(State::Plugged) => (0, 0),
+            Self::State(State::Unplugged) => (0, 1),
+            Self::State(State::Mixed) => (0, 2),
+        };
+        let mut bytes = [0; RESPONSE as usize];
+        bytes[0..2].copy_from_slice(&kind.to_le_bytes());
+        bytes[8..10].copy_from_slice(&state.to_le_bytes());
+        bytes
+    }
+}
+
+pub struct Region {
+    pub at: u64,
+    pub size: u64,
+    pub file: Arc<File>,
+    pub offset: u64,
+}
+
+struct Blocks {
+    at: u64,
+    plugged: Vec<bool>,
+    requested: u64,
+    file: Arc<File>,
+    offset: u64,
+}
+
+impl Blocks {
+    fn size(&self) -> u64 {
+        self.plugged.len() as u64 * BLOCK
+    }
+
+    fn plugged_size(&self) -> u64 {
+        self.plugged.iter().filter(|plugged| **plugged).count() as u64 * BLOCK
+    }
+
+    fn range(&self, at: u64, blocks: u64) -> Option<std::ops::Range<usize>> {
+        let offset = at.checked_sub(self.at)?;
+        if !offset.is_multiple_of(BLOCK) || blocks == 0 {
+            return None;
+        }
+        let first = usize::try_from(offset / BLOCK).ok()?;
+        let end = first.checked_add(usize::try_from(blocks).ok()?)?;
+        (end <= self.plugged.len()).then_some(first..end)
+    }
+
+    fn give_back(&self, range: std::ops::Range<usize>) {
+        let start = self.offset + range.start as u64 * BLOCK;
+        let length = range.len() as u64 * BLOCK;
+        let (Ok(start), Ok(length)) = (i64::try_from(start), i64::try_from(length)) else {
+            return;
+        };
+        // SAFETY: fallocate takes an open descriptor and plain numbers.
+        let done = unsafe {
+            libc::fallocate(
+                self.file.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                start,
+                length,
+            )
+        };
+        if done != 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "cannot give unplugged memory back to the host");
+        }
+    }
+
+    fn answer(&mut self, request: Request) -> Response {
+        match request {
+            Request::Plug { at, blocks } => {
+                let Some(range) = self.range(at, blocks) else {
+                    return Response::Error;
+                };
+                if self.plugged[range.clone()].iter().any(|plugged| *plugged) {
+                    return Response::Error;
+                }
+                if self.plugged_size() + blocks * BLOCK > self.requested {
+                    return Response::Nack;
+                }
+                self.plugged[range].fill(true);
+                Response::Ack
+            }
+            Request::Unplug { at, blocks } => {
+                let Some(range) = self.range(at, blocks) else {
+                    return Response::Error;
+                };
+                if self.plugged[range.clone()].iter().any(|plugged| !*plugged) {
+                    return Response::Error;
+                }
+                self.give_back(range.clone());
+                self.plugged[range].fill(false);
+                Response::Ack
+            }
+            Request::UnplugAll => {
+                self.give_back(0..self.plugged.len());
+                self.plugged.fill(false);
+                Response::Ack
+            }
+            Request::State { at, blocks } => {
+                let Some(range) = self.range(at, blocks) else {
+                    return Response::Error;
+                };
+                let blocks = &self.plugged[range];
+                Response::State(if blocks.iter().all(|plugged| *plugged) {
+                    State::Plugged
+                } else if blocks.iter().all(|plugged| !*plugged) {
+                    State::Unplugged
+                } else {
+                    State::Mixed
+                })
+            }
+        }
+    }
+
+    fn config(&self) -> [u8; CONFIG] {
+        let mut config = [0; CONFIG];
+        let size = self.size();
+        for (at, value) in [
+            (0, BLOCK),
+            (16, self.at),
+            (24, size),
+            (32, size),
+            (40, self.plugged_size()),
+            (48, self.requested),
+        ] {
+            config[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        config
+    }
+}
+
+pub struct Plugged {
+    blocks: Mutex<Blocks>,
+    changed: Condvar,
+    told: tokio::sync::watch::Sender<u64>,
+}
+
+impl Plugged {
+    pub fn new(region: Region, told: tokio::sync::watch::Sender<u64>) -> Self {
+        let count = usize::try_from(region.size / BLOCK).unwrap_or(0);
+        Self {
+            blocks: Mutex::new(Blocks {
+                at: region.at,
+                plugged: vec![false; count],
+                requested: 0,
+                file: region.file,
+                offset: region.offset,
+            }),
+            changed: Condvar::new(),
+            told,
+        }
+    }
+
+    pub fn size(&self) -> u64 {
+        lock(&self.blocks).size()
+    }
+
+    pub fn plugged(&self) -> u64 {
+        lock(&self.blocks).plugged_size()
+    }
+
+    pub fn request(&self, size: u64) {
+        lock(&self.blocks).requested = size;
+    }
+
+    pub fn settle(&self, patience: Duration) -> u64 {
+        let deadline = Instant::now() + patience;
+        let mut blocks = lock(&self.blocks);
+        while blocks.plugged_size() != blocks.requested {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            blocks = self
+                .changed
+                .wait_timeout(blocks, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        blocks.plugged_size()
+    }
+
+    fn answer(&self, request: Request) -> Response {
+        let (response, changed) = {
+            let mut blocks = lock(&self.blocks);
+            let before = blocks.plugged_size();
+            let response = blocks.answer(request);
+            (response, blocks.plugged_size() != before)
+        };
+        if changed {
+            self.changed.notify_all();
+            self.told.send_modify(|count| *count += 1);
+        }
+        response
+    }
+
+    pub fn save(&self) -> saved::Plugged {
+        let blocks = lock(&self.blocks);
+        let mut bits = vec![0u8; blocks.plugged.len().div_ceil(8)];
+        for (index, plugged) in blocks.plugged.iter().enumerate() {
+            if *plugged {
+                bits[index / 8] |= 1 << (index % 8);
+            }
+        }
+        saved::Plugged {
+            requested: blocks.requested,
+            blocks: bits,
+        }
+    }
+
+    pub fn restore(&self, saved: &saved::Plugged) -> anyhow::Result<()> {
+        let mut blocks = lock(&self.blocks);
+        anyhow::ensure!(
+            saved.blocks.len() == blocks.plugged.len().div_ceil(8),
+            "the state's memory to grow into has {} bytes of blocks where the machine has {}",
+            saved.blocks.len(),
+            blocks.plugged.len().div_ceil(8)
+        );
+        for (index, plugged) in blocks.plugged.iter_mut().enumerate() {
+            *plugged = saved.blocks[index / 8] & (1 << (index % 8)) != 0;
+        }
+        blocks.requested = saved.requested.min(blocks.size());
+        Ok(())
+    }
+}
+
+struct Worker {
+    stop: EventFd,
+    thread: JoinHandle<Queue>,
+}
+
+pub struct Mem {
+    plugged: Arc<Plugged>,
+    worker: Option<Worker>,
+}
+
+impl Mem {
+    pub fn new(plugged: Arc<Plugged>) -> Self {
+        Self {
+            plugged,
+            worker: None,
+        }
+    }
+}
+
+impl Backend for Mem {
+    fn id(&self) -> u16 {
+        24
+    }
+
+    fn class(&self) -> u32 {
+        0x05_80_00
+    }
+
+    fn features(&self) -> u64 {
+        VERSION_1 | RING_EVENT_IDX | RING_INDIRECT_DESC | UNPLUGGED_INACCESSIBLE
+    }
+
+    fn queues(&self) -> u16 {
+        1
+    }
+
+    fn queue_size(&self) -> u16 {
+        QUEUE_SIZE
+    }
+
+    fn read_config(&self, offset: u64, data: &mut [u8]) {
+        let config = lock(&self.plugged.blocks).config();
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = usize::try_from(offset)
+                .ok()
+                .and_then(|offset| config.get(offset + index))
+                .copied()
+                .unwrap_or(0);
+        }
+    }
+
+    fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
+        self.reset();
+        let Some(active) = activation.queues.into_iter().next().flatten() else {
+            return Ok(());
+        };
+        let stop = EventFd::new(EFD_NONBLOCK)?;
+        let serving = Serving {
+            memory: activation.memory,
+            plugged: self.plugged.clone(),
+            stop: stop.try_clone()?,
+            active,
+        };
+        let thread = std::thread::Builder::new()
+            .name("virtax-mem".into())
+            .spawn(move || serving.run())?;
+        self.worker = Some(Worker { stop, thread });
+        Ok(())
+    }
+
+    fn quiesce(&mut self) -> anyhow::Result<Positions> {
+        let Some(worker) = self.worker.take() else {
+            return Ok(vec![None]);
+        };
+        worker.stop.write(1)?;
+        let queue = worker
+            .thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("the memory device's queue thread panicked"))?;
+        Ok(vec![Some(Position::of(&queue))])
+    }
+
+    fn reset(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.stop.write(1);
+            let _ = worker.thread.join();
+        }
+    }
+
+    fn save_more(&self, device: &mut saved::Device) {
+        device.plugged = Some(self.plugged.save());
+    }
+
+    fn restore_more(&mut self, device: &saved::Device) -> anyhow::Result<()> {
+        match &device.plugged {
+            Some(plugged) => self.plugged.restore(plugged),
+            None => anyhow::bail!("the state of the memory device has no blocks"),
+        }
+    }
+}
+
+impl Drop for Mem {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+
+struct Serving {
+    memory: GuestMemoryMmap,
+    plugged: Arc<Plugged>,
+    stop: EventFd,
+    active: Active,
+}
+
+impl Serving {
+    fn run(mut self) -> Queue {
+        if let Err(error) = self.serve() {
+            tracing::warn!(%error, "the memory device's queue failed");
+        }
+        loop {
+            let mut polled = [
+                libc::pollfd {
+                    fd: self.active.kick.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.stop.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: polled is a valid array of two pollfd that outlives the call.
+            let ready = unsafe { libc::poll(polled.as_mut_ptr(), 2, -1) };
+            if ready < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if polled[1].revents != 0 {
+                break;
+            }
+            if polled[0].revents != 0 {
+                let _ = self.active.kick.read();
+                if let Err(error) = self.serve() {
+                    tracing::warn!(%error, "the memory device's queue failed");
+                    break;
+                }
+            }
+        }
+        self.active.queue
+    }
+
+    fn serve(&mut self) -> Result<(), virtio_queue::Error> {
+        let memory = &self.memory;
+        let queue: &mut Queue = &mut self.active.queue;
+        loop {
+            queue.disable_notification(memory)?;
+            while let Some(chain) = queue.pop_descriptor_chain(memory) {
+                let head = chain.head_index();
+                let descriptors: Vec<_> = chain.collect();
+                let written = answer(memory, &self.plugged, &descriptors);
+                queue.add_used(memory, head, written)?;
+            }
+            if !queue.enable_notification(memory)? {
+                break;
+            }
+        }
+        if queue.needs_notification(memory)? {
+            self.active.interrupt.trigger();
+        }
+        Ok(())
+    }
+}
+
+fn answer(
+    memory: &GuestMemoryMmap,
+    plugged: &Plugged,
+    descriptors: &[virtio_queue::desc::split::Descriptor],
+) -> u32 {
+    let (Some(request), Some(response)) = (descriptors.first(), descriptors.last()) else {
+        return 0;
+    };
+    if descriptors.len() < 2 || !response.is_write_only() || response.len() < RESPONSE {
+        return 0;
+    }
+    let mut bytes = [0u8; REQUEST];
+    let answered = match memory.read_slice(&mut bytes, request.addr()) {
+        Ok(()) => Request::read(&bytes).map_or(Response::Error, |request| plugged.answer(request)),
+        Err(_) => Response::Error,
+    };
+    match memory.write_slice(&answered.bytes(), GuestAddress(response.addr().0)) {
+        Ok(()) => RESPONSE,
+        Err(_) => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blocks(count: usize, requested: u64) -> Blocks {
+        Blocks {
+            at: 4 << 30,
+            plugged: vec![false; count],
+            requested,
+            file: Arc::new(crate::vm::memory::plain(count as u64 * BLOCK).unwrap()),
+            offset: 0,
+        }
+    }
+
+    #[test]
+    fn blocks_are_plugged_up_to_the_requested_size_and_no_further() {
+        let mut blocks = blocks(4, 2 * BLOCK);
+        let at = 4 << 30;
+        assert_eq!(
+            blocks.answer(Request::Plug { at, blocks: 2 }),
+            Response::Ack
+        );
+        assert_eq!(blocks.plugged_size(), 2 * BLOCK);
+        assert_eq!(
+            blocks.answer(Request::Plug {
+                at: at + 2 * BLOCK,
+                blocks: 1
+            }),
+            Response::Nack
+        );
+        assert_eq!(
+            blocks.answer(Request::Plug { at, blocks: 1 }),
+            Response::Error
+        );
+        assert_eq!(
+            blocks.answer(Request::State { at, blocks: 3 }),
+            Response::State(State::Mixed)
+        );
+    }
+
+    #[test]
+    fn unplugging_frees_blocks_and_refuses_what_is_not_plugged() {
+        let mut blocks = blocks(4, 4 * BLOCK);
+        let at = 4 << 30;
+        assert_eq!(
+            blocks.answer(Request::Plug { at, blocks: 4 }),
+            Response::Ack
+        );
+        assert_eq!(
+            blocks.answer(Request::Unplug {
+                at: at + BLOCK,
+                blocks: 2
+            }),
+            Response::Ack
+        );
+        assert_eq!(blocks.plugged_size(), 2 * BLOCK);
+        assert_eq!(
+            blocks.answer(Request::Unplug {
+                at: at + BLOCK,
+                blocks: 1
+            }),
+            Response::Error
+        );
+        assert_eq!(
+            blocks.answer(Request::State {
+                at: at + BLOCK,
+                blocks: 2
+            }),
+            Response::State(State::Unplugged)
+        );
+        assert_eq!(blocks.answer(Request::UnplugAll), Response::Ack);
+        assert_eq!(blocks.plugged_size(), 0);
+    }
+
+    #[test]
+    fn a_request_outside_the_region_or_off_a_block_is_an_error() {
+        let mut blocks = blocks(2, 2 * BLOCK);
+        let at = 4 << 30;
+        for request in [
+            Request::Plug {
+                at: at - BLOCK,
+                blocks: 1,
+            },
+            Request::Plug {
+                at: at + 1,
+                blocks: 1,
+            },
+            Request::Plug { at, blocks: 3 },
+            Request::Plug { at, blocks: 0 },
+        ] {
+            assert_eq!(blocks.answer(request), Response::Error, "{request:?}");
+        }
+    }
+
+    #[test]
+    fn the_configuration_says_where_the_region_is_and_how_much_is_plugged() {
+        let mut blocks = blocks(3, 3 * BLOCK);
+        blocks.answer(Request::Plug {
+            at: 4 << 30,
+            blocks: 1,
+        });
+        let config = blocks.config();
+        let field = |at: usize| u64::from_le_bytes(config[at..at + 8].try_into().unwrap());
+        assert_eq!(field(0), BLOCK);
+        assert_eq!(field(16), 4 << 30);
+        assert_eq!(field(24), 3 * BLOCK);
+        assert_eq!(field(40), BLOCK);
+        assert_eq!(field(48), 3 * BLOCK);
+    }
+}

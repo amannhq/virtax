@@ -1,14 +1,14 @@
-import type { Bytes, Described, DiskId, Matching, NetworkId, Ref, SecretName, StoreId } from "../common.js";
+import type { Cancel, Bytes, Described, DiskId, Matching, NetworkId, Ref, SecretName, StoreId } from "../common.js";
 import type { Disk, Disks } from "../disk.js";
 import type { EfiImage, EfiResume, Images, OciImage, OciResume } from "../image.js";
 import type { Network, Networks } from "../network.js";
 import type { EfiPoint, OciPoint } from "../point.js";
-import type { Secret, SecretRef, SecretStore, Secrets } from "../secret.js";
+import type { SecretRef, SecretStore, Secrets } from "../secret.js";
 import { VirtaxError } from "../errors.js";
 import { bytes, describing, described, matching, present, ref } from "./convert.js";
 import { inward, outward } from "./ids.js";
 import { mac, secretRefIn, type Machines$ } from "./machines.js";
-import { notInApi, type Wire } from "./wire.js";
+import type { Wire } from "./wire.js";
 
 type W = Record<string, any>;
 
@@ -22,8 +22,7 @@ export class Networks$ implements Networks {
     private readonly machines: Machines$,
   ) {}
 
-  async create(options: { range?: string } & Described = {}): Promise<Network> {
-    if (options.range !== undefined) throw notInApi("range of network.create");
+  async create(options: Described = {}): Promise<Network> {
     return networkOut(await this.wire.unary("Network", "Create", describing(options)));
   }
 
@@ -99,8 +98,8 @@ export class Disks$ implements Disks {
     await this.wire.unary("Disk", "Remove", { disk: inward("disk", ref(disk)) });
   }
 
-  async readyRaw(disk: DiskId): Promise<W> {
-    const raw = await this.wire.unary("Disk", "Ready", { disk: inward("disk", disk) });
+  async readyRaw(disk: DiskId, cancel: Cancel = {}): Promise<W> {
+    const raw = await this.wire.unary("Disk", "Ready", { disk: inward("disk", disk) }, cancel);
     unmade(raw);
     return raw;
   }
@@ -127,27 +126,29 @@ export class Images$ implements Images {
     private readonly disks: Disks$,
   ) {}
 
-  oci(reference: string, options?: { credentials?: { username: string; password: string | SecretRef } } & Described): Promise<OciImage>;
-  oci(disk: Ref<Disk>): Promise<OciImage>;
-  async oci(from: string | Ref<Disk>, options: { credentials?: { username: string; password: string | SecretRef } } & Described = {}): Promise<OciImage> {
+  oci(reference: string, options?: { credentials?: { username: string; password: string | SecretRef } } & Described & Cancel): Promise<OciImage>;
+  oci(disk: Ref<Disk>, options?: Cancel): Promise<OciImage>;
+  async oci(from: string | Ref<Disk>, options: { credentials?: { username: string; password: string | SecretRef } } & Described & Cancel = {}): Promise<OciImage> {
+    const cancel: Cancel = options.signal !== undefined ? { signal: options.signal } : {};
     if (typeof from === "string" && !from.startsWith("dsk_")) {
       const request: W = { image: from, ...describing(options) };
       if (options.credentials !== undefined) {
         const { username, password } = options.credentials;
         request["credentials"] = { username, ...(typeof password === "string" ? { text: password } : { secret: secretRefIn(password) }) };
       }
-      const made = await this.wire.unary("Disk", "FromImage", request);
-      return ociImage(await this.disks.readyRaw(outward("disk", made["id"])));
+      const made = await this.wire.unary("Disk", "FromImage", request, cancel);
+      return ociImage(await this.disks.readyRaw(outward("disk", made["id"]), cancel));
     }
-    return ociImage(await this.disks.readyRaw(ref(from as Ref<Disk>)));
+    return ociImage(await this.disks.readyRaw(ref(from as Ref<Disk>), cancel));
   }
 
   efi(disk: Ref<Disk>): Promise<EfiImage>;
-  efi(from: { url: string }, options?: Described): Promise<EfiImage>;
-  async efi(from: Ref<Disk> | { url: string }, options: Described = {}): Promise<EfiImage> {
+  efi(from: { url: string }, options?: Described & Cancel): Promise<EfiImage>;
+  async efi(from: Ref<Disk> | { url: string }, options: Described & Cancel = {}): Promise<EfiImage> {
     if (typeof from === "object" && "url" in from) {
-      const made = await this.wire.unary("Disk", "FromUrl", { url: from.url, ...describing(options) });
-      const ready = await this.disks.readyRaw(outward("disk", made["id"]));
+      const cancel: Cancel = options.signal !== undefined ? { signal: options.signal } : {};
+      const made = await this.wire.unary("Disk", "FromUrl", { url: from.url, ...describing(options) }, cancel);
+      const ready = await this.disks.readyRaw(outward("disk", made["id"]), cancel);
       return { kind: "efi", disk: outward("disk", ready["id"]) };
     }
     return { kind: "efi", disk: ref(from) };
@@ -202,23 +203,14 @@ export class Secrets$ implements Secrets {
     await this.wire.unary("Secret", "RemoveStore", { store: inward("store", ref(store)) });
   }
 
-  async set(store: Ref<SecretStore>, name: SecretName, value: string | Uint8Array): Promise<Secret> {
-    const secret = { store: ref(store), name };
-    await this.wire.unary("Secret", "Set", { secret: secretRefIn(secret), value: bytes(value) });
-    return { store: secret.store, name, set: new Date(), usedBy: [] };
+  async set(store: Ref<SecretStore>, name: SecretName, value: string | Uint8Array): Promise<SecretStore> {
+    return storeOut(await this.wire.unary("Secret", "Set", { secret: secretRefIn({ store: ref(store), name }), value: bytes(value) }));
   }
 
   async setAll(store: Ref<SecretStore>, secrets: Readonly<Record<SecretName, string>>): Promise<SecretStore> {
     return storeOut(await this.wire.unary("Secret", "SetAll", { store: inward("store", ref(store)), secrets: secretsIn(secrets) }));
   }
 
-  async get(_secret: SecretRef): Promise<Secret> {
-    throw notInApi("secret.get");
-  }
-
-  async list(_store: Ref<SecretStore>): Promise<Secret[]> {
-    throw notInApi("secret.list");
-  }
 
   async remove(secret: SecretRef): Promise<void> {
     await this.wire.unary("Secret", "Remove", { secret: secretRefIn(secret) });

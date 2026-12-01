@@ -2,4 +2,69 @@ syntax = "proto3";
 
 package virtax.worker;
 
-service Workers {}
+service Workers {
+  rpc Expect(ExpectRequest) returns (ExpectAnswer);
+  rpc Bring(Coming) returns (BringAnswer);
+  rpc Forget(ForgetRequest) returns (ForgetAnswer);
+}
+
+message ExpectRequest {
+  string machine = 1;
+  string from = 2;
+}
+
+message ExpectAnswer {
+  string expecting = 1;
+}
+
+enum Transport {
+  TRANSPORT_TCP = 0;
+  TRANSPORT_UDP = 1;
+}
+
+message Flow {
+  string machine = 1;
+  uint32 machine_port = 2;
+  string other = 3;
+  uint32 other_port = 4;
+  Transport transport = 5;
+}
+
+message PublicFlow {
+  Flow flow = 1;
+  string ingress = 2;
+}
+
+message OutsideFlow {
+  Flow flow = 1;
+  string card_of = 2;
+  uint64 idle_ms = 3;
+  optional uint64 left_ms = 4;
+}
+
+message Connections {
+  repeated PublicFlow public = 1;
+  repeated OutsideFlow outside = 2;
+}
+
+message Coming {
+  string machine = 1;
+  repeated string memory = 2;
+  repeated string volumes = 3;
+  optional Connections connections = 4;
+  uint64 left_behind_ms = 5;
+  string from = 6;
+}
+
+message BringAnswer {
+  string brought = 1;
+}
+
+message ForgetRequest {
+  string machine = 1;
+  string from = 2;
+}
+
+message ForgetAnswer {
+  string forgotten = 1;
+}

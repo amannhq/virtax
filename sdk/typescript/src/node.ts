@@ -43,5 +43,4 @@ export interface Nodes {
 export interface Cluster {
   leadership(options?: Cancel): AsyncIterable<Node>;
   leader(): Promise<Node>;
-  totals(): Promise<{ workers: number; machines: number; cpus: number; memory: Bytes; memoryUsed: Bytes; pool: Bytes; poolUsed: Bytes }>;
 }

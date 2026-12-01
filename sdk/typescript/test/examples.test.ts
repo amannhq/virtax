@@ -118,7 +118,7 @@ test("hibernate: hibernate, capture asleep, and wake", async () => {
 test("host-service: read the configuration; the runtime on a worker is not in the API", async () => {
   await quietly(() => metadataService(client));
   expect(await client.hostService.get("metadata")).toMatchObject({ address: "169.254.169.254", config: { region: "eu" }, env: { MODE: "strict" } });
-  expect(await code(whoIsCalling("10.232.0.2"))).toBe("not-in-api");
+  expect(await code(whoIsCalling("10.232.0.2"))).toBe("not-a-host-service");
 });
 
 test("ids: literals and a checked string; a disk's id where a machine's is wanted finds no machine", async () => {
@@ -148,7 +148,7 @@ test("ingress: ranges, the four ways to a public port, cutting over, a custom do
   expect((await client.machine.net(forked, "main")).public).toEqual([{ port: port!.id }]);
   await quietly(() => customDomain(client, machine));
   expect(await client.host.list({ machine: machine.id })).toHaveLength(2);
-  expect(await code(website(client, machine, "www.example.org", { issuer: "letsencrypt-http" }))).toBe("not-in-api");
+  await quietly(() => website(client, machine, "www.example.org", { issuer: "letsencrypt-http" }));
   const made = await quietly(() => certificates(client));
   expect(made.map((certificate) => certificate.state)).toEqual(["issued", "issued", "issued"]);
 });
@@ -162,14 +162,10 @@ test("inside: addresses, a command, a shell, a tunnel, files, logs, a variable a
   expect([exit, new TextDecoder().decode(output)]).toEqual([0, "Linux fake 6.18.0 x86_64 GNU/Linux\n"]);
 });
 
-test("operate: nodes, the leader, growing a machine; a move held still at most is not in the API", async () => {
+test("operate: nodes, the leader, growing a machine, moving it, and a worker leaving", async () => {
   const machine = await aMachine();
-  expect(await code(quietly(() => operate(client, "worker-1")))).toBe("not-in-api");
-  expect(await client.machine.get(machine.id)).toMatchObject({ cpus: 6, memory: GiB(10) });
-  await client.machine.move(machine);
-  expect((await client.machine.get(machine.id)).on).toBe("worker-2");
-  await client.node.drain("worker-2");
-  await client.node.leave("worker-2");
+  await quietly(() => operate(client, "worker-1"));
+  expect(await client.machine.get(machine.id)).toMatchObject({ cpus: 6, memory: GiB(10), on: "worker-2" });
   const left = [];
   for await (const event of client.events.watch({ after: 0 })) {
     left.push(event.what);

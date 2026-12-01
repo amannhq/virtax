@@ -20,6 +20,7 @@ use crate::maker::{Hooks, Made as MadeDisk, Maker};
 use crate::memory::Made;
 use crate::state::{Boot, Net, Shape, Source, Step, Stretch, Wanted};
 
+mod alter;
 mod services;
 
 const MIB: u64 = 1 << 20;
@@ -117,8 +118,19 @@ impl Memory for FakeMemory {
 
 #[derive(Default)]
 struct Held {
-    holding: Option<(String, i32)>,
+    holding: Option<(machine::Machine, i32)>,
     taken_with_state: bool,
+    did: Vec<Did>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Did {
+    Began {
+        nets: Vec<String>,
+        mounts: Vec<String>,
+    },
+    Plugged(String),
+    Unplugged(String),
 }
 
 type Begun = Arc<Mutex<Vec<init::BeginRequest>>>;
@@ -133,15 +145,12 @@ type Silent = Arc<std::sync::atomic::AtomicBool>;
 impl FakeVmm {
     fn busy(&self) -> Result<Response<vmm::Busy>, Status> {
         let held = self.0.lock().unwrap();
-        let (id, phase) = held
+        let (machine, phase) = held
             .holding
             .clone()
             .ok_or_else(|| Status::failed_precondition("this vmm has no machine"))?;
         Ok(Response::new(vmm::Busy {
-            holding: Some(machine::Machine {
-                id,
-                ..Default::default()
-            }),
+            holding: Some(machine),
             phase,
         }))
     }
@@ -186,10 +195,7 @@ impl Vmm for FakeVmm {
                 .as_ref()
                 .is_some_and(|fittings| fittings.state.is_some());
             held.holding = Some((
-                request
-                    .machine
-                    .map(|machine| machine.id)
-                    .unwrap_or_default(),
+                request.machine.unwrap_or_default(),
                 machine::Phase::Stopped.into(),
             ));
         }
@@ -216,6 +222,68 @@ impl Vmm for FakeVmm {
         Ok(Response::new(vmm::Saved {
             bytes: vec![7, 7, 7],
         }))
+    }
+
+    async fn plug(
+        &self,
+        request: Request<vmm::PlugRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        {
+            let mut held = self.0.lock().unwrap();
+            let (machine, phase) = held
+                .holding
+                .as_mut()
+                .ok_or_else(|| Status::failed_precondition("this vmm has no machine"))?;
+            if *phase != i32::from(machine::Phase::Running) {
+                return Err(Status::failed_precondition("the machine does not run"));
+            }
+            let name = match request.into_inner().plug {
+                Some(vmm::plug_request::Plug::Block(vmm::PlugBlock {
+                    block: Some(block), ..
+                })) => {
+                    let name = block.name.clone();
+                    machine.blocks.push(block);
+                    name
+                }
+                Some(vmm::plug_request::Plug::Net(vmm::PlugNet { net: Some(net), .. })) => {
+                    let name = net.name.clone();
+                    machine.nets.push(net);
+                    name
+                }
+                _ => return Err(Status::invalid_argument("nothing to plug")),
+            };
+            held.did.push(Did::Plugged(name));
+        }
+        self.busy()
+    }
+
+    async fn unplug(
+        &self,
+        request: Request<vmm::UnplugRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        {
+            let mut held = self.0.lock().unwrap();
+            let (machine, phase) = held
+                .holding
+                .as_mut()
+                .ok_or_else(|| Status::failed_precondition("this vmm has no machine"))?;
+            if *phase != i32::from(machine::Phase::Running) {
+                return Err(Status::failed_precondition("the machine does not run"));
+            }
+            let name = match request.into_inner().unplug {
+                Some(vmm::unplug_request::Unplug::Block(name)) => {
+                    machine.blocks.retain(|block| block.name != name);
+                    name
+                }
+                Some(vmm::unplug_request::Unplug::Net(name)) => {
+                    machine.nets.retain(|net| net.name != name);
+                    name
+                }
+                None => return Err(Status::invalid_argument("nothing to unplug")),
+            };
+            held.did.push(Did::Unplugged(name));
+        }
+        self.busy()
     }
 
     async fn call(
@@ -261,6 +329,14 @@ impl Vmm for FakeVmm {
         let answer = init::BeginAnswer {
             began: begun.machine.clone(),
         };
+        self.0.lock().unwrap().did.push(Did::Began {
+            nets: begun.nets.iter().map(|net| net.net.clone()).collect(),
+            mounts: begun
+                .mounts
+                .iter()
+                .map(|mount| mount.block.clone())
+                .collect(),
+        });
         self.1.lock().unwrap().push(begun);
         Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
             vmm::Characters {
@@ -276,6 +352,7 @@ struct FakeProcesses {
     begun: Begun,
     silent: Silent,
     stops: Stops,
+    taps: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl FakeProcesses {
@@ -294,11 +371,14 @@ impl FakeProcesses {
 }
 
 impl Processes for FakeProcesses {
-    fn make_tap(&self, _: &str) -> anyhow::Result<()> {
+    fn make_tap(&self, tap: &str) -> anyhow::Result<()> {
+        self.taps.lock().unwrap().insert(tap.to_owned());
         Ok(())
     }
 
-    fn remove_tap(&self, _: &str) {}
+    fn remove_tap(&self, tap: &str) {
+        self.taps.lock().unwrap().remove(tap);
+    }
 
     fn spawn(&self, socket: &Path) -> anyhow::Result<()> {
         let stop = CancellationToken::new();
@@ -347,6 +427,8 @@ struct FakeStorage {
 struct Here {
     local: Vec<wire::AnyLayer>,
     forgotten: Vec<wire::AnyLayer>,
+    dropped: Vec<String>,
+    grown: Vec<(String, u64)>,
 }
 
 type Told = Result<wire::TalkAnswer, Status>;
@@ -372,9 +454,12 @@ impl FakeStorage {
             O::Warm(warm) => vec![told(wire::told::Told::Warm(wire::TellWarm {
                 volume: warm.volume,
             }))],
-            O::Drop(drop) => vec![told(wire::told::Told::Dropped(wire::TellDropped {
-                volume: drop.volume,
-            }))],
+            O::Drop(drop) => {
+                self.here.lock().unwrap().dropped.push(drop.volume.clone());
+                vec![told(wire::told::Told::Dropped(wire::TellDropped {
+                    volume: drop.volume,
+                }))]
+            }
             O::Keep(keep) => {
                 self.kept
                     .lock()
@@ -423,6 +508,14 @@ impl FakeStorage {
                 vec![]
             }
             O::Local(wire::OrderLocal {}) => vec![self.local()],
+            O::Grow(grow) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .grown
+                    .push((grow.volume, grow.size));
+                vec![]
+            }
         }
     }
 
@@ -1712,6 +1805,8 @@ async fn a_layer_absent_twice_while_the_cluster_moves_on_is_ordered_forgotten() 
     let here = Arc::new(Mutex::new(Here {
         local: vec![disk("a"), disk("b"), memory.clone()],
         forgotten: Vec::new(),
+        dropped: Vec::new(),
+        grown: Vec::new(),
     }));
     let storage = FakeStorage {
         cluster: Arc::new(
@@ -2054,4 +2149,120 @@ async fn an_oci_machine_is_shut_down_through_init_before_its_vmm_is_stopped() {
     stop.cancel();
     working.await.unwrap().unwrap();
     let _ = serving.await;
+}
+
+#[tokio::test]
+async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_move_is_called_off() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-1".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    want(
+        &local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: eth0("10.64.0.3"),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+        },
+    )
+    .await;
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.on = Some("worker-0".into());
+                m.wanted = Phase::Stopped;
+            }
+        })
+        .unwrap();
+    let processes = Arc::new(FakeProcesses::default());
+    let stop = CancellationToken::new();
+    let (peers, asked) = crate::peers::peers();
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(directory.path().join("link.sock"), local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 0,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap()
+    .answering(asked);
+    let working = tokio::spawn(worker.work(stop.clone()));
+    let tap = crate::vmm::tap_name("vx", "m", "eth0");
+    use crate::proto::workers_server::Workers;
+    let expect = || {
+        tonic::Request::new(crate::proto::ExpectRequest {
+            machine: "m".into(),
+            from: "worker-0".into(),
+        })
+    };
+
+    let refused = peers.expect(expect()).await;
+    assert!(
+        refused.is_err(),
+        "a machine not moving here is not expected"
+    );
+    assert!(processes.taps.lock().unwrap().is_empty());
+
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.moving = Some("worker-1".into());
+            }
+        })
+        .unwrap();
+    peers
+        .expect(expect())
+        .await
+        .expect("a machine moving here is expected");
+    assert!(processes.taps.lock().unwrap().contains(&tap));
+
+    peers
+        .forget(tonic::Request::new(crate::proto::ForgetRequest {
+            machine: "m".into(),
+            from: "worker-0".into(),
+        }))
+        .await
+        .expect("a move called off is forgotten");
+    assert!(processes.taps.lock().unwrap().is_empty());
+
+    stop.cancel();
+    working.await.unwrap().unwrap();
 }
