@@ -3702,6 +3702,9 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "tracing",
+ "virtax-pool",
+ "virtax-storage",
 ]
 
 [[package]]
