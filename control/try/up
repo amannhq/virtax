@@ -21,6 +21,7 @@ setting() {
 VIRTAX_CONTROL_RANGES=$(setting VIRTAX_CONTROL_RANGES "")
 VIRTAX_CONTROL_NAME_SERVERS=$(setting VIRTAX_CONTROL_NAME_SERVERS '"1.1.1.1", "8.8.8.8"')
 VIRTAX_CONTROL_DEFAULT_ISSUER=$(setting VIRTAX_CONTROL_DEFAULT_ISSUER try)
+VIRTAX_CONTROL_OVERCOMMIT=$(setting VIRTAX_CONTROL_OVERCOMMIT 2)
 case "$count" in
 1) addresses=$(setting VIRTAX_CONTROL_ADDRESSES 10.20.63.10) ;;
 3) addresses=$(setting VIRTAX_CONTROL_ADDRESSES "") ;;
@@ -41,7 +42,7 @@ ssh "$host" "if ls $work/ctl-*.pid >/dev/null 2>&1; then echo 'control nodes are
 scp -q target/release/virtax-control "$host:$work/virtax-control.new"
 scp -q target/release/virtax-console "$host:$work/virtax-console.new"
 ssh "$host" "cd $work && mv virtax-control.new virtax-control && mv virtax-console.new virtax-console"
-ssh "$host" VIRTAX_CONTROL_RANGES="'$VIRTAX_CONTROL_RANGES'" VIRTAX_CONTROL_NAME_SERVERS="'$VIRTAX_CONTROL_NAME_SERVERS'" VIRTAX_CONTROL_DEFAULT_ISSUER="'$VIRTAX_CONTROL_DEFAULT_ISSUER'" bash -s -- "$count" $addresses <<REMOTE
+ssh "$host" VIRTAX_CONTROL_RANGES="'$VIRTAX_CONTROL_RANGES'" VIRTAX_CONTROL_NAME_SERVERS="'$VIRTAX_CONTROL_NAME_SERVERS'" VIRTAX_CONTROL_DEFAULT_ISSUER="'$VIRTAX_CONTROL_DEFAULT_ISSUER'" VIRTAX_CONTROL_OVERCOMMIT="'$VIRTAX_CONTROL_OVERCOMMIT'" bash -s -- "$count" $addresses <<REMOTE
 set -euo pipefail
 cd $work
 count=\$1
@@ -53,6 +54,8 @@ mkdir -p settings
 printf '%s' "\$VIRTAX_CONTROL_RANGES" >settings/VIRTAX_CONTROL_RANGES
 printf '%s' "\$servers" >settings/VIRTAX_CONTROL_NAME_SERVERS
 printf '%s' "\$VIRTAX_CONTROL_DEFAULT_ISSUER" >settings/VIRTAX_CONTROL_DEFAULT_ISSUER
+printf '%s' "\$VIRTAX_CONTROL_OVERCOMMIT" >settings/VIRTAX_CONTROL_OVERCOMMIT
+case "\$VIRTAX_CONTROL_OVERCOMMIT" in disabled) overcommit='"disabled"' ;; *) overcommit=\$VIRTAX_CONTROL_OVERCOMMIT ;; esac
 printf '%s' "\${addresses[*]}" >settings/VIRTAX_CONTROL_ADDRESSES
 [ -s kek ] || openssl rand -hex 32 >kek
 [ -s node-key ] || openssl rand -hex 32 >node-key
@@ -80,6 +83,7 @@ node_key = "\$(cat node-key)"
 ranges = [\$VIRTAX_CONTROL_RANGES]
 name_servers = [\$servers]
 default_issuer = "\$VIRTAX_CONTROL_DEFAULT_ISSUER"
+overcommit = \$overcommit
 \$(cat common.toml 2>/dev/null || true)
 \$(cat sign-in.toml 2>/dev/null || true)
 

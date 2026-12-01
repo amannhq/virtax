@@ -596,6 +596,9 @@ impl RangeConfig {
 mod only_tests;
 
 #[cfg(test)]
+mod overcommit_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

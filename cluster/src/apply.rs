@@ -2756,6 +2756,10 @@ mod order;
 #[cfg(test)]
 mod order_tests;
 mod place;
+
+pub fn memory_given(state: &proto::State, worker: &str) -> u64 {
+    place::given_to(state, worker)
+}
 mod pool;
 pub(crate) mod public;
 mod waiting;
