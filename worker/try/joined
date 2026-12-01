@@ -54,7 +54,8 @@ stretch() {
 worker_joined_up() {
     local node=$1 at=$2 directory
     directory=$(worker_dir "$node")
-    mkdir -p "$directory/vmm" "$directory/keep"
+    local keep=${keep_dir:-$directory/keep}
+    mkdir -p "$directory/vmm" "$keep"
     {
         cat "$bin/common.toml"
         echo
@@ -62,7 +63,7 @@ worker_joined_up() {
         echo "name = \"$node\""
         echo "at = \"$at\""
         echo "listen = \"$at\""
-        echo "keep = \"$directory/keep\""
+        echo "keep = \"$keep\""
         echo "spare = 1"
     } >"$directory/node.toml"
     chmod 600 "$directory/node.toml"
