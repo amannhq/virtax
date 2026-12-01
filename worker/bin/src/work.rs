@@ -1090,6 +1090,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         };
         self.parts.cluster.register(Change::Taken {
             point: point.clone(),
+            machine: id.clone(),
             taken: taken.clone(),
         });
         let node = self.node();
