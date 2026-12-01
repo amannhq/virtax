@@ -112,6 +112,7 @@ impl TryFrom<wire::Ordered> for Order {
                     .collect::<Result<_, _>>()?,
             ),
             O::Local(wire::OrderLocal {}) => Order::Local,
+            O::Grow(_) => return Err(()),
         })
     }
 }
