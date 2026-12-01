@@ -171,6 +171,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                         wanted: Phase::Running,
                         from: None,
                         regions: Vec::new(),
+                        moving: None,
                         begin: None,
                     },
                 );
@@ -287,6 +288,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                         wanted: Phase::Running,
                         from: Some(point.clone()),
                         regions: Vec::new(),
+                        moving: None,
                         begin: None,
                     },
                 );

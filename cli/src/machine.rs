@@ -15,7 +15,7 @@ use crate::failure::Failure;
 use crate::files::Fs;
 use crate::inside::{self, Call, Env, Exec, GuestServices, INTERRUPTED, Logs, Raw, Tunnel};
 use crate::json;
-use crate::making::{self, IdleFlags, Kind, Making};
+use crate::making::{self, Kind, Making};
 use crate::out::{Item, Shown, Status, Table, View};
 use crate::shown;
 use crate::words::{
@@ -48,10 +48,6 @@ pub enum Machine {
     Hibernate(Id),
     #[command(about = "Wake a hibernated machine where it left off")]
     Wake(Id),
-    #[command(
-        about = "Say what happens to a machine by itself when it is idle; with no flags, nothing"
-    )]
-    Idle(Idle),
     #[command(about = "Capture a point: the machine's memory and disks at one instant")]
     Capture(Capture),
     #[command(about = "Move a running machine to another worker without stopping it")]
@@ -110,7 +106,6 @@ impl Machine {
             Self::Resume(id) => lifecycle(Lifecycle::Resume, id, cx).await,
             Self::Hibernate(id) => lifecycle(Lifecycle::Hibernate, id, cx).await,
             Self::Wake(id) => lifecycle(Lifecycle::Wake, id, cx).await,
-            Self::Idle(command) => command.run(cx).await,
             Self::Capture(command) => command.run(cx).await,
             Self::Move(command) => command.run(cx).await,
             Self::Resize(command) => command.run(cx).await,
@@ -279,23 +274,6 @@ fn variables(environment: &model::Environment) -> Vec<String> {
         .collect()
 }
 
-pub fn idling(idle: Option<&model::Idle>) -> Option<String> {
-    let idle = idle?;
-    let parts: Vec<String> = [
-        idle.pause_after
-            .map(|after| format!("pause after {}", shown::span(after))),
-        idle.hibernate_after
-            .map(|after| format!("hibernate after {}", shown::span(after))),
-        idle.wake_on_connection
-            .unwrap_or(false)
-            .then(|| "wake on a connection".to_owned()),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    (!parts.is_empty()).then(|| parts.join(", "))
-}
-
 fn labelled(labels: &std::collections::HashMap<String, String>) -> Vec<String> {
     shown::labelled(
         &labels
@@ -352,6 +330,7 @@ pub fn machine_item(machine: &Placed) -> View {
             ("Kind", kind_word(shape.kind()).into()),
             ("Phase", phase(machine).into()),
             ("Worker", machine.on.clone().into()),
+            ("Moving to", machine.moving.clone().into()),
             ("Processors", processors.into()),
             ("Memory", memory.into()),
             ("Devices", devices(machine).into()),
@@ -406,7 +385,6 @@ pub fn machine_item(machine: &Placed) -> View {
                     .unwrap_or_default()
                     .into(),
             ),
-            ("Idle", idling(machine.idle.as_ref()).into()),
             ("Labels", labelled(&machine.labels).into()),
             ("Tags", machine.tags.clone().into()),
         ],
@@ -490,7 +468,7 @@ impl Create {
             described: Some(making::described(&self.describe)),
             devices: self.making.devices(),
             on: self.making.on.clone(),
-            idle: making::idle_of(&self.making.idle),
+            idle: None,
         };
         let made = cx
             .control()
@@ -694,35 +672,6 @@ impl Stop {
 }
 
 #[derive(Args)]
-pub struct Idle {
-    #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
-    pub machine: String,
-    #[command(flatten)]
-    pub idle: IdleFlags,
-}
-
-impl Idle {
-    async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::IdleRequest {
-            machine: self.machine,
-            idle: making::idle_of(&self.idle),
-        };
-        let machine = cx
-            .control()
-            .await?
-            .machine
-            .idle(request)
-            .await?
-            .into_inner();
-        let view = View::Text(match idling(machine.idle.as_ref()) {
-            Some(idling) => format!("When it is idle, the machine {} will {idling}.", machine.id),
-            None => format!("The machine {} is left as it is when idle.", machine.id),
-        });
-        placed_answer(cx, &machine, view)
-    }
-}
-
-#[derive(Args)]
 pub struct Capture {
     #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
     pub machine: String,
@@ -866,6 +815,7 @@ impl Plug {
                     network: self.thing,
                     address: self.address,
                     egress: None,
+                    names: Vec::new(),
                 })),
             },
         };

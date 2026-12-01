@@ -20,6 +20,8 @@ pub trait Cluster: Send + Sync + 'static {
 
     fn register(&self, change: Change);
 
+    fn decide(&self, change: Change) -> impl Future<Output = Result<(), String>> + Send;
+
     fn grant(&self, layer: &AnyLayer) -> impl Future<Output = Result<Placed, Refused>> + Send;
 
     fn usage(&self, usage: Usage) -> impl Future<Output = ()> + Send;
@@ -126,6 +128,15 @@ impl Cluster for Local {
                 tracing::warn!(?change, %refused, "the cluster turned a change down")
             }
             Err(error) => tracing::error!(?change, "cannot keep the state: {error:#}"),
+        }
+    }
+
+    async fn decide(&self, change: Change) -> Result<(), String> {
+        proposing(&reported::reporting(&change));
+        match self.change(|state| state.apply(&change)) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(refused)) => Err(refused.to_string()),
+            Err(error) => Err(format!("cannot keep the state: {error:#}")),
         }
     }
 
