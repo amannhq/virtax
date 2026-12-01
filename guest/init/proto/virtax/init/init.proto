@@ -67,6 +67,7 @@ message BeginRequest {
   repeated UsesService services = 5;
   string machine = 6;
   repeated NetSettings nets = 7;
+  optional string name = 8;
 }
 
 message BeginAnswer {

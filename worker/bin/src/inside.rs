@@ -90,6 +90,7 @@ pub fn begin(
             .collect(),
         machine: machine.to_owned(),
         nets: Vec::new(),
+        name: None,
     }
     .encode_to_vec()
 }
