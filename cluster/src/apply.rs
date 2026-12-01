@@ -2130,6 +2130,9 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
         Some(Reported::Failed(failed)) => images::disk_failed(state, failed),
         Some(Reported::Resolved(resolved)) => images::resolved(state, resolved),
         Some(Reported::Unreadable(unreadable)) => images::unreadable(state, unreadable),
+        Some(Reported::Moved(_) | Reported::Stayed(_)) => {
+            Err(malformed("a move, which the cluster does not apply yet"))
+        }
         Some(Reported::Taken(taken)) => {
             given(&taken.point, "the point that was taken")?;
             let of = taken
@@ -2424,6 +2427,7 @@ mod tests {
                 reported: Some(Reported::Transition(proto::Transition {
                     machine: String::from(machine),
                     to: to as i32,
+                    on: String::new(),
                 })),
             })),
         ));
@@ -3787,6 +3791,7 @@ mod tests {
             Reported::Transition(proto::Transition {
                 machine: String::from("m1"),
                 to: Phase::Running as i32,
+                on: String::new(),
             }),
         ));
         done::<proto::Wanted>(apply(

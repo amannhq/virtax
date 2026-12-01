@@ -338,6 +338,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
             reported::Reported::Transition(Transition {
                 machine: placed.id.clone(),
                 to: Phase::Running as i32,
+                on: String::new(),
             }),
         )
         .await;
@@ -396,6 +397,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
             reported::Reported::Transition(Transition {
                 machine: placed.id.clone(),
                 to: Phase::Stopped as i32,
+                on: String::new(),
             }),
         )
         .await;
