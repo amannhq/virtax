@@ -1,4 +1,4 @@
-import type { Described, DiskId, MachineId, Matching, PointId, Ref } from "../common.js";
+import type { Cancel, Described, DiskId, MachineId, Matching, PointId, Ref } from "../common.js";
 import type { Point, Points } from "../point.js";
 import { describing, described, matching, ref } from "./convert.js";
 import { inward, outward } from "./ids.js";
@@ -38,8 +38,8 @@ export class Points$ implements Points {
   update = async (point: Ref<Point>, as: Described): Promise<Point> =>
     pointOut(await this.wire.unary("Point", "Update", { point: inward("point", ref(point)), ...describing(as) }));
 
-  async ready(point: Ref<Point>): Promise<Point> {
-    return pointOut(await this.wire.unary("Point", "Ready", { point: inward("point", ref(point)) }));
+  async ready(point: Ref<Point>, cancel: Cancel = {}): Promise<Point> {
+    return pointOut(await this.wire.unary("Point", "Ready", { point: inward("point", ref(point)) }, cancel));
   }
 
   async remove(point: Ref<Point>): Promise<void> {

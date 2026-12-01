@@ -1,4 +1,4 @@
-import type { Bytes, Cancel, Described, DiskId, Duplex, HostId, Json, MachineId, Matching, Milliseconds, NetworkId, NodeName, PortId, Ref, Seconds, ServiceName, Update } from "./common.js";
+import type { Bytes, Cancel, Described, DiskId, Duplex, HostId, Json, MachineId, Matching, NetworkId, NodeName, PortId, Ref, Seconds, ServiceName, Update } from "./common.js";
 import type { Disk } from "./disk.js";
 import type { EfiImage, EfiResume, OciImage, OciResume } from "./image.js";
 import type { Egress, Network } from "./network.js";
@@ -51,6 +51,11 @@ export type DeviceState = BlockState | NetState;
 
 export type Kind = "oci" | "efi";
 
+export interface Wanted {
+  readonly machine: MachineId;
+  readonly wanted: Phase;
+}
+
 export interface Run {
   command?: readonly string[];
   args?: readonly string[];
@@ -89,6 +94,7 @@ interface MachineCommon extends Described {
   readonly on: NodeName;
   readonly phase: Phase;
   readonly wanted: Phase;
+  readonly moving?: NodeName;
 }
 
 export interface OciMachine extends MachineCommon {
@@ -153,9 +159,7 @@ export interface MoveProgress {
   readonly machine: MachineId;
   readonly from: NodeName;
   readonly to: NodeName;
-  readonly step: "preparing" | "copying-memory" | "switching-over" | "done" | "failed";
-  readonly remaining?: Bytes;
-  readonly heldStill?: Milliseconds;
+  readonly step: "preparing" | "done" | "failed";
 }
 
 type Inside = OciMachine | MachineId;
@@ -181,22 +185,22 @@ export interface Machines {
   block(machine: Ref<Machine>, name: string): Promise<BlockState>;
   remove(machine: Ref<Machine>): Promise<void>;
 
-  start(machine: Ref<Machine>): Promise<Machine>;
-  stop(machine: Ref<Machine>, options?: { force?: boolean; grace?: Seconds }): Promise<Machine>;
-  restart(machine: Ref<Machine>, options?: { force?: boolean; grace?: Seconds }): Promise<Machine>;
+  start(machine: Ref<Machine>): Promise<Wanted>;
+  stop(machine: Ref<Machine>, options?: { force?: boolean; grace?: Seconds }): Promise<Wanted>;
+  restart(machine: Ref<Machine>, options?: { force?: boolean; grace?: Seconds }): Promise<Wanted>;
 
-  pause(machine: Ref<Machine>): Promise<Machine>;
-  resume(machine: Ref<Machine>): Promise<Machine>;
+  pause(machine: Ref<Machine>): Promise<Wanted>;
+  resume(machine: Ref<Machine>): Promise<Wanted>;
 
-  hibernate(machine: Ref<Machine>): Promise<Machine>;
-  wake(machine: Ref<Machine>): Promise<Machine>;
+  hibernate(machine: Ref<Machine>): Promise<Wanted>;
+  wake(machine: Ref<Machine>): Promise<Wanted>;
 
 
   capture(machine: OciMachine, options?: Described): Promise<OciPoint>;
   capture(machine: EfiMachine, options?: Described): Promise<EfiPoint>;
   capture(machine: Machine | MachineId, options?: Described): Promise<Point>;
 
-  move(machine: Ref<Machine>, options?: { to?: NodeName; heldStillAtMost?: Milliseconds } & Cancel): Promise<Machine>;
+  move(machine: Ref<Machine>, options?: { to?: NodeName } & Cancel): Promise<Machine>;
   moving(machine: Ref<Machine>, options?: Cancel): AsyncIterable<MoveProgress>;
 
   addDevice(machine: Ref<Machine>, device: Device): Promise<Machine>;

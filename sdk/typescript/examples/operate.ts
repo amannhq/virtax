@@ -15,12 +15,9 @@ export async function operate(client: Client, worker: NodeName): Promise<void> {
   await client.machine.addDevice(machine, client.machine.device.block({ name: "scratch", disk: scratch, mountAt: "/scratch" }));
   await client.machine.removeDevice(machine, "scratch");
 
-  const moved = client.machine.move(machine, { heldStillAtMost: 50 });
-  for await (const progress of client.machine.moving(machine)) {
-    console.log(progress.step, progress.remaining, progress.heldStill);
-    if (progress.step === "done" || progress.step === "failed") break;
-  }
-  console.log("now on", (await moved).on);
+  await client.machine.move(machine);
+  for await (const progress of client.machine.moving(machine)) console.log(progress.step, progress.from, "to", progress.to);
+  console.log("now on", (await client.machine.get(machine.id)).on);
 
   await client.node.drain(worker);
   await client.node.leave(worker);

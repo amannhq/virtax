@@ -23,11 +23,12 @@ import type {
   Process,
   Shape,
   UsesService,
+  Wanted,
 } from "../machine.js";
 import { VirtaxError } from "../errors.js";
 import { bytes, concat, describing, described, enumValue, matching, present, ref, time, word } from "./convert.js";
 import { inward, outward } from "./ids.js";
-import { notInApi, type Wire } from "./wire.js";
+import type { Wire } from "./wire.js";
 import { Files } from "./fs.js";
 import { pointOut } from "./points.js";
 
@@ -191,6 +192,24 @@ function environmentOf(inside: W | undefined): Environment {
   };
 }
 
+const movingEvery = 500;
+const restartEvery = 250;
+
+function pause(ms: number, signal: AbortSignal | undefined): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve(false);
+    const stop = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", stop);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener("abort", stop, { once: true });
+  });
+}
+
 export interface Around {
   disks: Map<string, number>;
   public: Map<string, ({ port: PortId } | { host: HostId })[]>;
@@ -231,6 +250,7 @@ export function machineOut(wire: W, around: Around): Machine {
     memory: shape.memory,
     devices,
     on: wire["on"] ?? "",
+    ...(present(wire, "moving") && wire["moving"] ? { moving: wire["moving"] } : {}),
     phase: phaseOut(wire["phase"]),
     wanted: phaseOut(wire["wanted"]),
   };
@@ -291,19 +311,20 @@ export class Machines$ implements Machines {
     for (const machine of machines) {
       for (const device of machine["shape"]?.["devices"] ?? []) if (device["block"]) wanted.add(device["block"]["disk"]);
     }
-    if (wanted.size > 0) {
-      if (wanted.size === 1) {
-        const [disk] = wanted;
-        const found = await this.wire.unary("Disk", "Get", { disk }).catch(() => undefined);
-        if (found) disks.set(outward("disk", found["id"]), found["size"]);
-      } else {
-        for (const disk of (await this.wire.unary("Disk", "List", {}))["disks"] ?? []) disks.set(outward("disk", disk["id"]), disk["size"]);
+    const sizes = async (): Promise<void> => {
+      if (wanted.size === 0) return;
+      if (machines.length === 1) {
+        const found = await Promise.all([...wanted].map((disk) => this.wire.unary("Disk", "Get", { disk }).catch(() => undefined)));
+        for (const disk of found) if (disk) disks.set(outward("disk", disk["id"]), disk["size"]);
+        return;
       }
-    }
+      for (const disk of (await this.wire.unary("Disk", "List", {}))["disks"] ?? []) disks.set(outward("disk", disk["id"]), disk["size"]);
+    };
     const publics = new Map<string, ({ port: PortId } | { host: HostId })[]>();
     const add = (key: string, entry: { port: PortId } | { host: HostId }) => publics.set(key, [...(publics.get(key) ?? []), entry]);
     const one = machines.length === 1 ? { machine: machines[0]!["id"] } : {};
-    const [ports, hosts] = await Promise.all([
+    const [, ports, hosts] = await Promise.all([
+      sizes(),
       this.wire.unary("Port", "List", one).catch(() => ({ ports: [] })),
       this.wire.unary("Host", "List", one).catch(() => ({ hosts: [] })),
     ]);
@@ -403,45 +424,41 @@ export class Machines$ implements Machines {
     await this.wire.unary("Machine", "Remove", { machine: inward("machine", ref(machine)) });
   }
 
-  async #wanted(operation: string, machine: Ref<Machine>, extra: W = {}): Promise<Machine> {
-    const id = ref(machine);
-    await this.wire.unary("Machine", operation, { machine: inward("machine", id), ...extra });
-    return this.get(id);
+  async #wanted(operation: string, machine: Ref<Machine>, extra: W = {}): Promise<Wanted> {
+    const answer = await this.wire.unary("Machine", operation, { machine: inward("machine", ref(machine)), ...extra });
+    return { machine: outward("machine", answer["machine"]), wanted: phaseOut(answer["wanted"]) };
   }
 
-  start(machine: Ref<Machine>): Promise<Machine> {
+  start(machine: Ref<Machine>): Promise<Wanted> {
     return this.#wanted("Start", machine);
   }
 
-  stop(machine: Ref<Machine>, options: { force?: boolean; grace?: Seconds } = {}): Promise<Machine> {
+  stop(machine: Ref<Machine>, options: { force?: boolean; grace?: Seconds } = {}): Promise<Wanted> {
     return this.#wanted("Stop", machine, { ...(options.force !== undefined ? { force: options.force } : {}), ...(options.grace !== undefined ? { grace: options.grace } : {}) });
   }
 
-  async restart(machine: Ref<Machine>, options: { force?: boolean; grace?: Seconds } = {}): Promise<Machine> {
+  async restart(machine: Ref<Machine>, options: { force?: boolean; grace?: Seconds } = {}): Promise<Wanted> {
     const id = ref(machine);
-    let stopped = await this.stop(id, options);
-    if (stopped.phase !== "stopped") {
-      for await (const now of this.watch(id)) {
-        stopped = now;
-        if (now.phase === "stopped") break;
-      }
+    await this.stop(id, options);
+    while (phaseOut((await this.wire.unary("Machine", "Get", { machine: inward("machine", id) }))["phase"]) !== "stopped") {
+      await pause(restartEvery, undefined);
     }
     return this.start(id);
   }
 
-  pause(machine: Ref<Machine>): Promise<Machine> {
+  pause(machine: Ref<Machine>): Promise<Wanted> {
     return this.#wanted("Pause", machine);
   }
 
-  resume(machine: Ref<Machine>): Promise<Machine> {
+  resume(machine: Ref<Machine>): Promise<Wanted> {
     return this.#wanted("Resume", machine);
   }
 
-  hibernate(machine: Ref<Machine>): Promise<Machine> {
+  hibernate(machine: Ref<Machine>): Promise<Wanted> {
     return this.#wanted("Hibernate", machine);
   }
 
-  wake(machine: Ref<Machine>): Promise<Machine> {
+  wake(machine: Ref<Machine>): Promise<Wanted> {
     return this.#wanted("Wake", machine);
   }
 
@@ -450,18 +467,25 @@ export class Machines$ implements Machines {
     return pointOut(await this.wire.unary("Machine", "Capture", { machine: inward("machine", ref(machine)), ...describing(options) }));
   }
 
-  move(machine: Ref<Machine>, options: { to?: NodeName; heldStillAtMost?: number } & Cancel = {}): Promise<Machine> {
-    if (options.heldStillAtMost !== undefined) {
-      const refused = Promise.reject(notInApi("heldStillAtMost of machine.move"));
-      refused.catch(() => {});
-      return refused;
-    }
-    return (async () =>
-      this.out(await this.wire.unary("Machine", "Move", { machine: inward("machine", ref(machine)), ...(options.to !== undefined ? { to: options.to } : {}) }, options)))();
+  async move(machine: Ref<Machine>, options: { to?: NodeName } & Cancel = {}): Promise<Machine> {
+    return this.out(await this.wire.unary("Machine", "Move", { machine: inward("machine", ref(machine)), ...(options.to !== undefined ? { to: options.to } : {}) }, options));
   }
 
-  moving(_machine: Ref<Machine>, _options?: Cancel): AsyncIterable<MoveProgress> {
-    return failing(notInApi("machine.moving"));
+  async *moving(machine: Ref<Machine>, options: Cancel = {}): AsyncIterable<MoveProgress> {
+    const id = ref(machine);
+    const placed = (): Promise<W> => this.wire.unary("Machine", "Get", { machine: inward("machine", id) }, options);
+    const first = await placed();
+    const to: string | undefined = first["moving"] || undefined;
+    if (to === undefined) return;
+    const from: string = first["on"] ?? "";
+    yield { machine: id, from, to, step: "preparing" };
+    for (;;) {
+      if (!(await pause(movingEvery, options.signal))) return;
+      const now = await placed();
+      if (now["moving"]) continue;
+      yield { machine: id, from, to, step: now["on"] === to ? "done" : "failed" };
+      return;
+    }
   }
 
   async addDevice(machine: Ref<Machine>, device: Device): Promise<Machine> {
