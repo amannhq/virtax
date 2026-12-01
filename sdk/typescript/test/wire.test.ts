@@ -235,3 +235,15 @@ test("a write is sent in chunks of at most a mebibyte, whatever it is given as",
   await c.machine.fs.write("mch_m1", "/parts", [new Uint8Array(2 ** 20 + 10), new Uint8Array(5)]);
   expect(sizes).toEqual([2 ** 20, 10, 5]);
 });
+
+test("an issuer says the ways it proves a name, and an older answer with one way still reads as a list", async () => {
+  await serve({
+    "Issuer.Get": ({ request }) =>
+      request.issuer === "both"
+        ? { issuer: { acme: { name: "both", directory: "https://acme.example/directory", challenges: ["CHALLENGE_HTTP_01", "CHALLENGE_DNS_01"] } }, default: true }
+        : { issuer: { acme: { name: "older", directory: "https://acme.example/directory", challenge: "CHALLENGE_DNS_01" } }, default: false },
+  });
+  const c = await client();
+  expect(await c.issuer.get("both")).toMatchObject({ kind: "acme", challenges: ["http-01", "dns-01"] });
+  expect(await c.issuer.get("older")).toMatchObject({ kind: "acme", challenges: ["dns-01"] });
+});

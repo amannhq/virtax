@@ -366,7 +366,9 @@ function issuerOut(wire: W): Issuer {
     kind: "acme",
     directory: acme["directory"],
     ...(present(acme, "email") && acme["email"] !== "" ? { email: acme["email"] } : {}),
-    challenge: word(acme["challenge"], "challenge") as "http-01" | "dns-01",
+    challenges: ((acme["challenges"] ?? []).length > 0 ? acme["challenges"] : [acme["challenge"]]).map(
+      (challenge: string) => word(challenge, "challenge") as "http-01" | "dns-01",
+    ),
   };
 }
 
