@@ -1300,6 +1300,8 @@ mod tests {
                 "membership": "draining",
                 "placement": "excluded",
                 "health": "alive",
+                "cpus": 0,
+                "memoryTotal": 0,
             })
         );
         assert_eq!(
