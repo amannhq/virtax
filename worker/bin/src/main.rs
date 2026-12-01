@@ -9,6 +9,7 @@ mod measure;
 mod memory;
 mod names;
 mod net;
+mod peers;
 mod reach;
 mod real;
 mod reported;
@@ -27,15 +28,11 @@ use clap::{Args, Parser, Subcommand};
 use tonic::transport::Server;
 use virtax_cluster::{Configuration, Learner, Node, Worker, ports};
 
-#[expect(
-    clippy::match_single_binding,
-    reason = "the generated server of a service with no operations yet"
-)]
 mod proto {
     tonic::include_proto!("virtax.worker");
 }
 
-use proto::workers_server::{self, WorkersServer};
+use proto::workers_server::WorkersServer;
 
 use crate::cluster::Local;
 use crate::control::{Answer, Awaited, Request};
@@ -344,10 +341,6 @@ impl From<Want> for Request {
     }
 }
 
-struct Peers;
-
-impl workers_server::Workers for Peers {}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     virtax_program::logs();
@@ -612,12 +605,14 @@ async fn serve<C: cluster::Cluster>(
         },
     })?
     .with_guests(guests);
+    let (peers, asked) = peers::peers();
+    let worker = worker.answering(asked);
     tokio::try_join!(
         async { replica.await?.map_err(anyhow::Error::from) },
         async {
             virtax_program::serve_tcp(
                 Server::builder()
-                    .add_service(WorkersServer::with_interceptor(Peers, proof.check()))
+                    .add_service(WorkersServer::with_interceptor(peers, proof.check()))
                     .add_service(reach::reach(sockets, proof.check())),
                 SocketAddr::new(own.listen, ports::WORKERS),
                 stop.clone(),
