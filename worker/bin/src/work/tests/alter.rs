@@ -109,6 +109,7 @@ async fn running(most: Option<crate::state::Most>) -> Trial {
                 cluster: local.clone(),
                 kept: Arc::default(),
                 here: here.clone(),
+                lives: Arc::default(),
             },
         );
         tokio::spawn(async move {
