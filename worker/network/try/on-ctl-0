@@ -15,7 +15,7 @@ hostjson() {
     cat <<JSON
 {
   "gateway": "10.240.0.1", "this": "10.20.63.10", "underlay": "10.20.63.10", "mtu": 1450,
-  "name_servers": ["1.1.1.1", "8.8.8.8"], "outside": "$card",
+  "name_servers": ["1.1.1.1", "8.8.8.8"], "outside": "$card", "services": ["10.240.0.53"],
   "nets": [
     {"address": "10.240.1.1", "network": "blue", "here": "virtax-net-a", "at": 1, "egress": $1},
     {"address": "10.240.1.2", "network": "blue", "here": "virtax-net-b", "at": 1},
@@ -49,6 +49,12 @@ on "$work/machine" type a '! ping -c 2 -W 2 10.240.2.1'
 say "the host reaches a machine, and a machine the gateway"
 on ping -c 2 -W 2 10.240.1.1 | sed 's/^/host: /'
 on "$work/machine" type b ping -c 2 -W 2 10.240.0.1
+
+say "a host service at 10.240.0.53 sees the machine's own address as the caller's"
+on timeout 30 socat TCP-LISTEN:9000,bind=10.240.0.53,reuseaddr 'SYSTEM:echo the service sees \$SOCAT_PEERADDR' &
+sleep 1
+on "$work/machine" type b 'nc -w 3 10.240.0.53 9000 </dev/null'
+wait
 
 say "a reaches the internet, under the host's own address"
 on "$work/machine" type a ping -c 2 -W 2 1.1.1.1
