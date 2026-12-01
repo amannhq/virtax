@@ -84,6 +84,8 @@ test("machines: listed, pausing and resuming, restarting, watched, egress by rul
   const rules = [{ action: "allow" as const, to: "10.0.0.0/8", protocol: "tcp" as const, ports: [443, { from: 8000, to: 8100 }] }, { action: "deny" as const, to: "0.0.0.0/0" }];
   expect((await client.machine.net(await client.machine.setEgress(machine, "net0", rules), "net0")).egress).toEqual(rules);
   expect((await client.machine.setEgress(machine, "net0", false)).devices.find((d) => d.kind === "net")).toMatchObject({ egress: false });
+  expect((await client.machine.net(await client.machine.setNames(machine, "net0", ["db", "db.backend.internal"]), "net0")).names).toEqual(["db", "db.backend.internal"]);
+  expect((await client.machine.net(await client.machine.setNames(machine, "net0", []), "net0")).names).toEqual([]);
   await client.machine.addCpu(machine, 2);
   expect((await client.machine.removeCpu(machine)).cpus).toBe(2);
   expect((await client.machine.removeMemory(machine, MiB(512))).memory).toBe(MiB(512));
@@ -194,4 +196,16 @@ test("nodes and the cluster: one node, joining, excluding, the leader as a strea
 test("access: keys need a person", async () => {
   expect(await client.access.me()).toEqual({ person: { id: "person-1", email: "ada@example.com", name: "Ada" }, with: "key_ofprogram" });
   expect(await code(client.access.createKey())).toBe("needs-person");
+});
+
+test("a net made with names is found by them, and setNames replaces them", async () => {
+  const made = await client.machine.create({
+    name: "named",
+    cpus: 1,
+    memory: GiB(1),
+    from: await client.image.oci("docker.io/library/alpine:3"),
+    devices: [client.machine.device.net({ network, name: "net0", names: ["db", "db.backend.internal"] })],
+  });
+  expect((await client.machine.net(made, "net0")).names).toEqual(["db", "db.backend.internal"]);
+  expect((await client.machine.net(await client.machine.setNames(made, "net0", ["cache"]), "net0")).names).toEqual(["cache"]);
 });

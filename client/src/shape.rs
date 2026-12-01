@@ -1374,6 +1374,7 @@ mod tests {
                 "name": "eth0",
                 "network": "net-1",
                 "egress": [{"action": "deny", "to": "10.0.0.0/8", "protocol": "tcp", "ports": [22, {"from": 8000, "to": 8100}]}],
+                "names": ["db", "db.backend.internal"],
             }],
             "idle": {"pauseAfter": 600},
         });
@@ -1441,9 +1442,7 @@ mod tests {
             answer_to_json(&request(&given, "virtax.control.machine.CreateRequest").expect("read"));
         assert_eq!(shaped["from"], given["from"]);
         assert_eq!(shaped["env"], given["env"]);
-        let mut devices = given["devices"].clone();
-        devices[0]["names"] = json!([]);
-        assert_eq!(shaped["devices"], devices);
+        assert_eq!(shaped["devices"], given["devices"]);
         assert_eq!(shaped["most"], given["most"]);
     }
 

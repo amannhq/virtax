@@ -20,6 +20,7 @@ export interface NetDevice {
   readonly network: NetworkId;
   readonly ip?: string;
   readonly egress?: Egress;
+  readonly names?: readonly string[];
 }
 
 export type Device = BlockDevice | NetDevice;
@@ -41,6 +42,7 @@ export interface NetState {
   readonly ip: string;
   readonly mac: string;
   readonly egress: Egress;
+  readonly names: readonly string[];
   readonly public: readonly ({ port: PortId } | { host: HostId })[];
   readonly traffic?: { readonly received: Bytes; readonly sent: Bytes };
 }
@@ -160,7 +162,7 @@ type Inside = OciMachine | MachineId;
 
 export interface DeviceBuilders {
   block(options: { disk: Ref<Disk>; name?: string; mountAt?: string }): BlockDevice;
-  net(options: { network: Ref<Network>; name?: string; ip?: string; egress?: Egress }): NetDevice;
+  net(options: { network: Ref<Network>; name?: string; ip?: string; egress?: Egress; names?: readonly string[] }): NetDevice;
 }
 
 export interface Machines {
@@ -205,6 +207,7 @@ export interface Machines {
   removeMemory(machine: Ref<Machine>, amount: Bytes): Promise<Machine>;
 
   setEgress(machine: Ref<Machine>, net: string, egress: Egress): Promise<Machine>;
+  setNames(machine: Ref<Machine>, net: string, names: readonly string[]): Promise<Machine>;
 
   console(machine: Ref<Machine>, options?: Cancel): Promise<Duplex>;
 

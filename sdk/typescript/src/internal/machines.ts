@@ -88,9 +88,10 @@ export function deviceOut(wire: W): Device {
     return device;
   }
   const net = wire["net"];
-  const device: { kind: "net"; name: string; network: NetworkId; ip?: string; egress?: Egress } = { kind: "net", name: net["name"], network: outward("network", net["network"]) };
+  const device: { kind: "net"; name: string; network: NetworkId; ip?: string; egress?: Egress; names?: string[] } = { kind: "net", name: net["name"], network: outward("network", net["network"]) };
   if (present(net, "address") && net["address"] !== "") device.ip = net["address"];
   if (present(net, "egress")) device.egress = egressOut(net["egress"]);
+  if ((net["names"] ?? []).length > 0) device.names = [...net["names"]];
   return device;
 }
 
@@ -104,6 +105,7 @@ export function deviceIn(device: Device): W {
       network: inward("network", device.network),
       ...(device.ip !== undefined ? { address: device.ip } : {}),
       ...(device.egress !== undefined ? { egress: egressIn(device.egress) } : {}),
+      ...(device.names !== undefined ? { names: [...device.names] } : {}),
     },
   };
 }
@@ -217,6 +219,7 @@ export function machineOut(wire: W, around: Around): Machine {
       ip,
       mac: ip === "" ? "" : mac(ip),
       egress: device.egress ?? true,
+      names: device.names ?? [],
       public: around.public.get(`${id}/${device.name}`) ?? [],
     };
   });
@@ -272,6 +275,7 @@ export class Machines$ implements Machines {
       network: ref(options.network),
       ...(options.ip !== undefined ? { ip: options.ip } : {}),
       ...(options.egress !== undefined ? { egress: options.egress } : {}),
+      ...(options.names !== undefined ? { names: [...options.names] } : {}),
     }),
   };
 
@@ -498,6 +502,10 @@ export class Machines$ implements Machines {
 
   async setEgress(machine: Ref<Machine>, net: string, egress: Egress): Promise<Machine> {
     return this.out(await this.wire.unary("Machine", "Egress", { machine: inward("machine", ref(machine)), net, egress: egressIn(egress) }));
+  }
+
+  async setNames(machine: Ref<Machine>, net: string, names: readonly string[]): Promise<Machine> {
+    return this.out(await this.wire.unary("Machine", "Names", { machine: inward("machine", ref(machine)), net, names: [...names] }));
   }
 
   async console(machine: Ref<Machine>, options: Cancel = {}): Promise<Duplex> {
