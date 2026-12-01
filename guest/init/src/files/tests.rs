@@ -20,6 +20,7 @@ use virtax_init_proto::files::{
 };
 use virtax_program::failure_detail;
 
+use super::passwd::from_tables;
 use super::{Files, Place, User, not_begun};
 
 const HOME: &[u8] = b"/home/me";
@@ -245,6 +246,7 @@ impl Machine {
 
 fn me() -> User {
     User {
+        name: "me".to_owned(),
         uid: nix::unistd::getuid().as_raw(),
         gid: nix::unistd::getgid().as_raw(),
         groups: nix::unistd::getgroups()
@@ -881,6 +883,7 @@ async fn operations_are_done_as_the_machines_user() {
         return;
     }
     let nobody = User {
+        name: "nobody".to_owned(),
         uid: 65534,
         gid: 65534,
         groups: vec![65534],
@@ -986,7 +989,7 @@ async fn a_named_user_is_looked_up_in_the_machines_own_files() {
     assert_eq!(machine.realpath(b".").await.unwrap(), b"/home/someone");
     machine.by(None);
     assert_eq!(machine.realpath(b".").await.unwrap(), HOME);
-    let found = User::named(fs::File::open(&machine.root).unwrap().as_fd(), "someone").unwrap();
+    let found = User::resolve(fs::File::open(&machine.root).unwrap().as_fd(), "someone").unwrap();
     let mut groups = me.groups.clone();
     groups.push(gid);
     groups.sort_unstable();
@@ -994,6 +997,7 @@ async fn a_named_user_is_looked_up_in_the_machines_own_files() {
     assert_eq!(
         found,
         User {
+            name: "someone".to_owned(),
             uid: me.uid,
             gid,
             groups,
@@ -1007,7 +1011,16 @@ async fn a_user_the_machine_does_not_have_is_refused_by_every_operation() {
     let mut machine = Machine::start().await;
     users(&machine, "root:x:0:0:root:/root:/bin/sh\n", "root:x:0:\n");
     fs::write(machine.at("there"), b"x").unwrap();
-    for name in ["stranger", "0", "", "root:x"] {
+    for name in [
+        "stranger",
+        "",
+        "root:x",
+        "stranger:root",
+        ":0",
+        "0:",
+        "4294967295",
+        "99999999999",
+    ] {
         machine.by(Some(name));
         let refusals = [
             machine.stat(b"/there").await.err(),
@@ -1039,6 +1052,7 @@ async fn the_named_user_is_who_the_operation_is_done_as() {
         return;
     }
     let nobody = User {
+        name: "nobody".to_owned(),
         uid: 65534,
         gid: 65534,
         groups: vec![65534],
@@ -1085,4 +1099,158 @@ async fn the_named_user_is_who_the_operation_is_done_as() {
     machine.by(Some("root"));
     let written = machine.write(b"/by-root", b"x").await.unwrap();
     assert_eq!((written.uid, written.gid), (0, 0));
+}
+
+const PASSWD: &[u8] = b"root:x:0:0:root:/root:/bin/sh
+alice:x:1000:1000:Alice:/home/alice:/bin/sh
+odd:x:1001:1001::relative:/bin/sh
+";
+const GROUP: &[u8] = b"root:x:0:
+alice:x:1000:
+staff:x:50:alice,bob
+docker:x:998:alice
+";
+
+fn resolved(written: &str) -> (String, u32, u32, Vec<u32>, String) {
+    let user = from_tables(PASSWD, GROUP, written).unwrap();
+    (
+        user.name,
+        user.uid,
+        user.gid,
+        user.groups,
+        String::from_utf8(user.home).unwrap(),
+    )
+}
+
+#[test]
+fn a_user_is_written_as_a_name_or_a_number_and_then_a_group() {
+    assert_eq!(
+        resolved("alice"),
+        (
+            "alice".into(),
+            1000,
+            1000,
+            vec![50, 998, 1000],
+            "/home/alice".to_owned()
+        )
+    );
+    assert_eq!(resolved("1000"), resolved("alice"));
+    assert_eq!(
+        resolved("0"),
+        ("root".into(), 0, 0, vec![0], "/root".to_owned())
+    );
+    assert_eq!(
+        resolved("1000:1000"),
+        (
+            "alice".into(),
+            1000,
+            1000,
+            vec![50, 998, 1000],
+            "/home/alice".to_owned()
+        )
+    );
+    assert_eq!(
+        resolved("alice:staff"),
+        (
+            "alice".into(),
+            1000,
+            50,
+            vec![50, 998],
+            "/home/alice".to_owned()
+        )
+    );
+    assert_eq!(
+        resolved("alice:50"),
+        (
+            "alice".into(),
+            1000,
+            50,
+            vec![50, 998],
+            "/home/alice".to_owned()
+        )
+    );
+    assert_eq!(
+        resolved("alice:7777"),
+        (
+            "alice".into(),
+            1000,
+            7777,
+            vec![50, 998, 7777],
+            "/home/alice".to_owned()
+        )
+    );
+    assert_eq!(
+        resolved("4242"),
+        ("4242".into(), 4242, 4242, vec![4242], "/".to_owned())
+    );
+    assert_eq!(
+        resolved("4242:staff"),
+        ("4242".into(), 4242, 50, vec![50], "/".to_owned())
+    );
+    assert_eq!(
+        resolved("odd"),
+        ("odd".into(), 1001, 1001, vec![1001], "/".to_owned())
+    );
+}
+
+#[test]
+fn a_name_or_a_group_the_machine_lacks_is_no_such_user() {
+    for written in [
+        "bob",
+        "alice:nobody",
+        "4242:nobody",
+        "",
+        ":",
+        ":staff",
+        "alice:",
+        "alice:staff:more",
+        "4294967295",
+        "0:4294967295",
+        "4294967296",
+        "-1",
+        "+1",
+    ] {
+        assert_eq!(
+            from_tables(PASSWD, GROUP, written).err(),
+            Some(written.to_owned()),
+            "{written:?}"
+        );
+    }
+    assert_eq!(from_tables(b"", b"", "0").unwrap().home, b"/");
+    assert_eq!(from_tables(b"", b"", "root").err(), Some("root".to_owned()));
+}
+
+#[tokio::test]
+async fn a_user_can_be_named_by_number() {
+    if !nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let mut machine = Machine::start().await;
+    fs::set_permissions(&machine.root, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(
+        machine.root.parent().unwrap(),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    users(
+        &machine,
+        "root:x:0:0:root:/root:/bin/sh\nguest:x:4000:4000::/home/guest:/bin/sh\n",
+        "root:x:0:\nguest:x:4000:\nreaders:x:4242:guest\n",
+    );
+    fs::create_dir_all(machine.at("home/guest")).unwrap();
+    std::os::unix::fs::chown(machine.at("home/guest"), Some(4000), Some(4000)).unwrap();
+
+    machine.by(Some("4000:4242"));
+    let written = machine.write(b"numbered", b"x").await.unwrap();
+    assert_eq!((written.uid, written.gid), (4000, 4242));
+    assert!(machine.at("home/guest/numbered").exists());
+
+    machine.by(Some("65534"));
+    assert_eq!(machine.realpath(b".").await.unwrap(), b"/");
+    let status = refused(machine.write(b"x", b"x").await, Code::PermissionDenied);
+    assert_eq!(path_of::<proto::Denied>(&status, "Denied"), b"x");
+    fs::create_dir(machine.at("open")).unwrap();
+    fs::set_permissions(machine.at("open"), fs::Permissions::from_mode(0o777)).unwrap();
+    let written = machine.write(b"/open/theirs", b"x").await.unwrap();
+    assert_eq!((written.uid, written.gid), (65534, 65534));
 }
