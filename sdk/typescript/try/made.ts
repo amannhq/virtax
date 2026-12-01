@@ -36,11 +36,17 @@ export class Made {
   readonly things: Thing[] = [];
   example = "setup";
   #cleaning: Promise<void> | undefined;
+  readonly #calls: Calls;
+  #closing = false;
 
   constructor(calls: Calls) {
+    this.#calls = calls;
     calls.sending = (operation, request) => {
       const making = makes[operation];
       if (making === undefined) return request;
+      if (this.#closing) {
+        throw new VirtaxError({ class: "unavailable", code: "interrupted", proposed: true, message: "what the examples made is being removed, so nothing more is made" });
+      }
       const described: Record<string, unknown> = { ...((request as { described?: Record<string, unknown> }).described ?? {}) };
       const given = typeof described["name"] === "string" && described["name"] !== "" ? (described["name"] as string) : making.word;
       described["name"] = given.startsWith("try-") ? given : `try-${slug(this.example)}-${given}`.slice(0, 128);
@@ -55,11 +61,20 @@ export class Made {
   }
 
   cleanUp(client: Client, say: (line: string) => void): Promise<void> {
+    this.#closing = true;
     this.#cleaning ??= this.#cleanUp(client, say);
     return this.#cleaning;
   }
 
+  async #settled(): Promise<void> {
+    const until = Date.now() + 10_000;
+    while (Date.now() < until && [...this.#calls.pending.keys()].some((operation) => operation in makes)) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
   async #cleanUp(client: Client, say: (line: string) => void): Promise<void> {
+    await this.#settled();
     const done = new Set<string>();
     const left: string[] = [];
     let removed = 0;

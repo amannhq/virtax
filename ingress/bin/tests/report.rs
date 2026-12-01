@@ -87,6 +87,7 @@ async fn tells_the_control_nodes_what_its_configuration_says() {
                     name: "ns1.example.test".to_owned(),
                 }),
             }),
+            build: virtax_cluster::BUILD.to_owned(),
         }
     );
     assert!(running.stop().await.success());
