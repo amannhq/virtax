@@ -108,6 +108,7 @@ struct Running {
     given: Given,
     after: After,
     library_checked: Arc<AtomicBool>,
+    boots: u64,
 }
 
 type Given = Arc<Mutex<BTreeSet<String>>>;
@@ -252,12 +253,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// A machine found running in `socket`'s vmm, which is not starting now.
-fn found_running(socket: PathBuf, orders: Orders, phase: Phase, has: alter::Has) -> Running {
+fn found_running(
+    socket: PathBuf,
+    orders: Orders,
+    phase: Phase,
+    has: alter::Has,
+    boots: u64,
+) -> Running {
     Running {
         socket,
         orders,
         phase,
         has,
+        boots,
         altered: alter::Altered::default(),
         telling: None,
         begun: Arc::new(AtomicBool::new(true)),
@@ -282,8 +290,8 @@ async fn found_again<C: Cluster, P: Processes>(
         .cloned()?;
     let mut orders = vmm::vmm_client::VmmClient::new(virtax_program::unix_channel(&socket));
     match holding(&mut orders).await {
-        Ok(Holding::Machine(held, phase, has)) if held == *id => {
-            Some(found_running(socket, orders, phase, has))
+        Ok(Holding::Machine(held, phase, has, boots)) if held == *id => {
+            Some(found_running(socket, orders, phase, has, boots))
         }
         Ok(_) | Err(_) => None,
     }
@@ -335,7 +343,7 @@ fn refused(what: &'static str) -> impl FnOnce(tonic::Status) -> anyhow::Error {
 
 enum Holding {
     Nothing,
-    Machine(MachineId, Phase, alter::Has),
+    Machine(MachineId, Phase, alter::Has, u64),
 }
 
 async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
@@ -351,6 +359,7 @@ async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
                 MachineId::from(held.id.as_str()),
                 phase(busy.phase)?,
                 alter::Has::from(&held),
+                busy.boots,
             )
         }
         Some(vmm::holding_answer::Holding::Spare(_)) | None => Holding::Nothing,
@@ -466,7 +475,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     tracing::info!(socket = %socket.display(), "found a spare vmm");
                     lock(&self.shared.spares).push(socket);
                 }
-                Ok(Holding::Machine(id, phase, has)) => {
+                Ok(Holding::Machine(id, phase, has, boots)) => {
                     tracing::info!(%id, %phase, socket = %socket.display(), "found a machine running");
                     self.shared.sockets_insert(&id, &socket);
                     let slot = self.slots.entry(id).or_default();
@@ -474,7 +483,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         phase,
                         has: has.clone(),
                     });
-                    slot.running = Some(found_running(socket, orders, phase, has));
+                    slot.running = Some(found_running(socket, orders, phase, has, boots));
                 }
                 Err(error) => {
                     tracing::warn!(socket = %socket.display(), "a vmm socket nobody answers on is removed: {error:#}");
@@ -1250,15 +1259,27 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 
-    /// Asks the machine's vmm what it holds, and how.
+    /// Asks the machine's vmm what it holds, and how. A machine that booted
+    /// again since it was last looked at, having restarted itself, keeps
+    /// nothing inside as it was: init is told everything again, the guest
+    /// services' files included.
     async fn look(&mut self, id: &MachineId) {
         let Some(running) = self.running.as_mut() else {
             return;
         };
         match holding(&mut running.orders).await {
-            Ok(Holding::Machine(held, phase, has)) if held == *id => {
+            Ok(Holding::Machine(held, phase, has, boots)) if held == *id => {
                 running.phase = phase;
                 running.has = has;
+                if boots != running.boots {
+                    tracing::info!(%id, boots, "the machine restarted itself; init is told everything again");
+                    running.boots = boots;
+                    running.telling = None;
+                    running.begun = Arc::new(AtomicBool::new(false));
+                    running.library_checked = Arc::default();
+                    running.given = Given::default();
+                    running.altered = alter::Altered::default();
+                }
             }
             Ok(_) => {
                 tracing::warn!(%id, "the vmm no longer holds the machine");
@@ -1873,15 +1894,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .as_ref()
                     .map(alter::Has::from)
                     .unwrap_or_default(),
+                busy.boots,
             ))
         }
         .await;
         match started {
-            Ok((phase, has)) => Ok(Running {
+            Ok((phase, has, boots)) => Ok(Running {
                 socket,
                 orders,
                 phase,
                 has,
+                boots,
                 altered: alter::Altered::default(),
                 telling: None,
                 begun: Arc::new(AtomicBool::new(false)),
