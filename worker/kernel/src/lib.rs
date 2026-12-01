@@ -70,7 +70,7 @@ mod tests {
         assert_eq!(size_of::<abi::Remove>(), 64 + 8);
         assert_eq!(size_of::<abi::Forget>(), 64 + 8);
         assert_eq!(size_of::<abi::PutAway>(), 4096 + 32);
-        assert_eq!(size_of::<abi::Held>(), 24);
+        assert_eq!(size_of::<abi::Held>(), 40);
         assert_eq!(size_of::<abi::Open>(), 64 + 16);
         assert_eq!(size_of::<abi::Runs>(), 24);
     }

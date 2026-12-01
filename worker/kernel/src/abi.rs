@@ -167,6 +167,8 @@ pub struct Held {
     pub in_memory: u64,
     pub put_away: u64,
     pub room: u64,
+    pub layers: u64,
+    pub regions: u64,
 }
 
 #[repr(C)]
