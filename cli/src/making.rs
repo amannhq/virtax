@@ -304,6 +304,7 @@ impl Making {
                 workdir: self.workdir.clone(),
                 user: self.user.clone(),
                 when_it_ends: self.when_it_ends.map(|when| when_it_ends(when).into()),
+                stop_signal: None,
             }),
             environment: Some(environment(inner)?),
             services: self::services(&self.service, services)?,
