@@ -131,7 +131,7 @@ fn keeps_no_trace(cluster: &Cluster) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_s_trace_reaches_a_follower_but_never_the_state() {
-    let keep = tempfile::tempdir().unwrap();
+    let keep = tempfile::tempdir().expect("a directory");
     let common = common(&[address(22), address(23)]);
     let first = control(&common, 0, keep.path()).await;
     let second = control(&common, 1, keep.path()).await;

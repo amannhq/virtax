@@ -41,7 +41,7 @@ impl PushMetricExporter for Captured {
                 }
             }
         }
-        *self.0.lock().unwrap() = points;
+        *self.0.lock().expect("captured points") = points;
         Ok(())
     }
 
@@ -172,7 +172,7 @@ async fn raft_metrics_follow_the_log_and_only_the_leader_says_how_far_behind_oth
     opentelemetry::global::set_meter_provider(provider.clone());
     let collect = || {
         provider.force_flush().expect("collected");
-        captured.0.lock().unwrap().clone()
+        captured.0.lock().expect("captured points").clone()
     };
     let value = |points: &Points, name: &str| {
         points
@@ -181,7 +181,7 @@ async fn raft_metrics_follow_the_log_and_only_the_leader_says_how_far_behind_oth
             .map(|(_, _, value)| *value)
     };
 
-    let keep = tempfile::tempdir().unwrap();
+    let keep = tempfile::tempdir().expect("a directory");
     let common = common(&[address(20)]);
     let leader = control(&common, 0, keep.path()).await;
     let at = propose(&leader.cluster, network("net-0"), None).await;
