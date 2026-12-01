@@ -326,6 +326,8 @@ pub(crate) fn capacity_told(
         memory_in_use: in_use,
         overcommit,
         memory_reclaimable: reclaimable,
+        memory_put_away: None,
+        put_away_room: None,
         pool: if pool { usage.pool.clone() } else { Vec::new() },
         segment: if pool { usage.segment } else { 0 },
     })

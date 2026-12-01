@@ -10,10 +10,12 @@ fn releasePage(region: *Region, index: u64) bool {
     const chain = @atomicLoad(*Chain, &region.chain, .acquire);
     const own = chain.top();
     if (own.is != .own) return false;
-    const page = kernel.store.take(own.store, index) orelse return false;
+    const away = kernel.store.slot(own.store, index) != 0;
+    const page = kernel.store.take(own.store, index);
+    if (page == null and !away) return false;
     region.markReleased(index);
     region.zap(index, 1);
-    kernel.page.put(page);
+    if (page) |taken| kernel.page.put(taken);
     return true;
 }
 

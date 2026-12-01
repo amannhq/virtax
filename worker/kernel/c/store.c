@@ -1,8 +1,29 @@
+#include <linux/atomic.h>
 #include <linux/highmem.h>
 #include <linux/slab.h>
 #include <linux/xarray.h>
 
 #include "virtax.h"
+
+static atomic64_t virtax_held = ATOMIC64_INIT(0);
+
+u64 virtax_held_pages(void)
+{
+	return atomic64_read(&virtax_held);
+}
+
+static void virtax_gone(u64 pages)
+{
+	if (!pages)
+		return;
+	atomic64_sub(pages, &virtax_held);
+	virtax_away_freed();
+}
+
+static u64 virtax_slot_of(void *entry)
+{
+	return xa_is_value(entry) ? xa_to_value(entry) : 0;
+}
 
 void *virtax_store_new(void)
 {
@@ -16,15 +37,23 @@ void *virtax_store_new(void)
 void virtax_store_free(struct xarray *store)
 {
 	unsigned long index;
+	u64 pages = 0;
 	void *entry;
 
 	xa_for_each(store, index, entry) {
-		if (!xa_is_value(entry))
+		u64 slot = virtax_slot_of(entry);
+
+		if (!xa_is_value(entry)) {
 			put_page(entry);
+			pages++;
+		} else if (slot) {
+			virtax_away_free_slot(slot - 1);
+		}
 		cond_resched();
 	}
 	xa_destroy(store);
 	kfree(store);
+	virtax_gone(pages);
 }
 
 struct page *virtax_store_get(struct xarray *store, u64 index)
@@ -34,9 +63,40 @@ struct page *virtax_store_get(struct xarray *store, u64 index)
 	return xa_is_value(entry) ? NULL : entry;
 }
 
+static struct page *virtax_store_get_held(struct xarray *store, u64 index, u64 *slot)
+{
+	struct page *page = NULL;
+	void *entry;
+
+	rcu_read_lock();
+	for (;;) {
+		entry = xa_load(store, index);
+		*slot = virtax_slot_of(entry);
+		if (!entry || xa_is_value(entry)) {
+			page = NULL;
+			break;
+		}
+		page = entry;
+		if (get_page_unless_zero(page)) {
+			if (xa_load(store, index) == entry)
+				break;
+			put_page(page);
+		}
+	}
+	rcu_read_unlock();
+	return page;
+}
+
+u64 virtax_store_slot(struct xarray *store, u64 index)
+{
+	return virtax_slot_of(xa_load(store, index));
+}
+
 bool virtax_store_absent(struct xarray *store, u64 index)
 {
-	return xa_is_value(xa_load(store, index));
+	void *entry = xa_load(store, index);
+
+	return xa_is_value(entry) && xa_to_value(entry) == 0;
 }
 
 struct page *virtax_store_offer(struct xarray *store, u64 index, struct page *page, int *failed)
@@ -47,16 +107,61 @@ struct page *virtax_store_offer(struct xarray *store, u64 index, struct page *pa
 		*failed = xa_err(old);
 		return NULL;
 	}
-	if (!old)
+	if (!old) {
+		atomic64_inc(&virtax_held);
 		return page;
+	}
+	return xa_is_value(old) ? NULL : old;
+}
+
+bool virtax_store_put_away(struct xarray *store, u64 index, struct page *page, u64 slot)
+{
+	void *old = xa_cmpxchg(store, index, page, xa_mk_value(slot + 1), GFP_KERNEL);
+
+	if (old != page)
+		return false;
+	put_page(page);
+	virtax_gone(1);
+	return true;
+}
+
+struct page *virtax_store_bring(struct xarray *store, u64 index, u64 slot, struct page *page, bool *brought)
+{
+	void *old = xa_cmpxchg(store, index, xa_mk_value(slot + 1), page, GFP_KERNEL);
+
+	*brought = false;
+	if (xa_is_err(old))
+		return NULL;
+	if (old == xa_mk_value(slot + 1)) {
+		atomic64_inc(&virtax_held);
+		*brought = true;
+		return page;
+	}
 	return xa_is_value(old) ? NULL : old;
 }
 
 struct page *virtax_store_take(struct xarray *store, u64 index)
 {
 	void *entry = xa_erase(store, index);
+	u64 slot = virtax_slot_of(entry);
 
-	return xa_is_value(entry) ? NULL : entry;
+	if (slot)
+		virtax_away_free_slot(slot - 1);
+	if (!entry || xa_is_value(entry))
+		return NULL;
+	virtax_gone(1);
+	return entry;
+}
+
+bool virtax_store_drop(struct xarray *store, u64 index, struct page *page)
+{
+	void *old = xa_cmpxchg(store, index, page, NULL, GFP_KERNEL);
+
+	if (old != page)
+		return false;
+	put_page(page);
+	virtax_gone(1);
+	return true;
 }
 
 void virtax_store_mark_absent(struct xarray *store, u64 index)
@@ -71,6 +176,20 @@ bool virtax_store_next(struct xarray *store, u64 *index)
 
 	cond_resched();
 	xa_for_each_start(store, found, entry, *index) {
+		if (!xa_is_value(entry) || xa_to_value(entry)) {
+			*index = found;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool virtax_store_next_page(struct xarray *store, u64 *index)
+{
+	unsigned long found;
+	void *entry;
+
+	xa_for_each_start(store, found, entry, *index) {
 		if (!xa_is_value(entry)) {
 			*index = found;
 			return true;
@@ -79,28 +198,60 @@ bool virtax_store_next(struct xarray *store, u64 *index)
 	return false;
 }
 
+struct page *virtax_store_read(struct xarray *store, u64 index, struct page *bounce)
+{
+	for (;;) {
+		u64 slot;
+		struct page *page = virtax_store_get_held(store, index, &slot);
+
+		if (page) {
+			copy_highpage(bounce, page);
+			put_page(page);
+			return bounce;
+		}
+		if (!slot)
+			return NULL;
+		if (virtax_away_read(slot - 1, bounce) < 0)
+			return NULL;
+		if (virtax_store_slot(store, index) == slot)
+			return bounce;
+	}
+}
+
 int virtax_store_export(struct xarray *store, struct file *file)
 {
+	struct page *bounce = alloc_page(GFP_KERNEL);
 	unsigned long index;
 	void *entry;
 	int error;
 
+	if (!bounce)
+		return -ENOMEM;
 	error = vfs_truncate(&file->f_path, 0);
 	if (error)
-		return error;
+		goto out;
 	xa_for_each(store, index, entry) {
 		loff_t position = (loff_t)index << PAGE_SHIFT;
+		struct page *page;
 		void *address;
 		ssize_t written;
 
-		if (xa_is_value(entry))
+		if (xa_is_value(entry) && !xa_to_value(entry))
 			continue;
-		address = kmap_local_page(entry);
+		page = virtax_store_read(store, index, bounce);
+		if (!page)
+			continue;
+		address = kmap_local_page(page);
 		written = kernel_write(file, address, PAGE_SIZE, &position);
 		kunmap_local(address);
-		if (written != PAGE_SIZE)
-			return written < 0 ? written : -EIO;
+		if (written != PAGE_SIZE) {
+			error = written < 0 ? written : -EIO;
+			goto out;
+		}
 		cond_resched();
 	}
-	return vfs_fsync(file, 0);
+	error = vfs_fsync(file, 0);
+out:
+	__free_page(bounce);
+	return error;
 }
