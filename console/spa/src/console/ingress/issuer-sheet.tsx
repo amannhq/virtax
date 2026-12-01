@@ -1,0 +1,73 @@
+import type { IssuerName } from "@/api/types/certificates";
+import { Button } from "@/ui/button";
+import { Callout } from "@/ui/callout";
+import { CopyText } from "@/ui/copy";
+import { Details } from "@/ui/details";
+import { Problem } from "@/ui/problem";
+import { Section } from "@/ui/section";
+import { Sheet } from "@/ui/sheet";
+import { StatusMark } from "@/ui/status";
+import { api } from "../console";
+import { useKept } from "../current";
+import { close, go } from "../places";
+import { issuerKind } from "./issuers";
+
+export function IssuerSheet({ name }: { name: IssuerName }) {
+  const issuer = useKept(() => api.issuer.get({ issuer: name }), [], [name]);
+
+  if (issuer.state === "failed") {
+    return (
+      <Sheet title={name} close={close}>
+        <Callout tone="problem" title="This issuer could not be loaded">
+          <Problem of={issuer.failure} />
+        </Callout>
+      </Sheet>
+    );
+  }
+  const it = issuer.state === "ready" ? issuer.value : undefined;
+
+  return (
+    <Sheet title={name} mark={it?.default ? <StatusMark tone="good" label="default" /> : <StatusMark tone="resting" label="from the configuration" />} close={close}>
+      <div className="flex flex-col gap-xl">
+        <Section title="The issuer" says="Set in the cluster's configuration; it cannot be changed here.">
+          <div className="flex flex-col gap-m">
+            {it?.kind === "ca" ? (
+              <Details
+                of={it}
+                fields={{
+                  Kind: issuerKind,
+                  "Each certificate lasts": (one) => `${one.days ?? 90} days`,
+                  "Its own certificate": (one) => <CopyText value={one.certificate} showing="block" />,
+                }}
+              />
+            ) : it?.kind === "acme" ? (
+              <Details
+                of={it}
+                fields={{
+                  Kind: issuerKind,
+                  Directory: (one) => <CopyText value={one.directory} />,
+                  Email: (one) => one.email,
+                  Account: (one) => (one.account ? <CopyText value={one.account.keyId} /> : "Made by the cluster the first time it uses the issuer"),
+                  Proof: (one) =>
+                    one.challenge === "http-01"
+                      ? "Over HTTP: the authority asks for a file on port 80 of each name, so each name must already reach the cluster, and none can be a wildcard."
+                      : "Over DNS: the authority asks for a TXT record under each name, which the cluster puts in its zone, so each name must be in one of the cluster's zones, handed to it. Wildcards work.",
+                }}
+              />
+            ) : (
+              <Details of={undefined} fields={{ Kind: () => "", Directory: () => "", Proof: () => "" }} />
+            )}
+            {it?.default && <p className="text-muted">Hosts that name neither a certificate nor an issuer get their certificate from this one.</p>}
+          </div>
+        </Section>
+        <Section title="Its certificates">
+          <div>
+            <Button size="small" does={() => go({ at: "certificates", issuer: name })}>
+              Show the certificates from this issuer
+            </Button>
+          </div>
+        </Section>
+      </div>
+    </Sheet>
+  );
+}
