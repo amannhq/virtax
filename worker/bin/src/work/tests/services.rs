@@ -437,10 +437,7 @@ async fn a_machine_gets_its_guest_services_files_when_it_starts_and_gains_the_on
     let told = told_times(&processes.begun, "m", 2).await;
     assert_eq!(told[1].services.len(), 2);
     let (_, gained) = processes.seen("m").unwrap();
-    assert_eq!(
-        gained,
-        ["services/later.json", "services/later/bin/service"]
-    );
+    assert_eq!(gained, ["services"]);
 
     trial.end(working).await;
 }
