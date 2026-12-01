@@ -1076,7 +1076,17 @@ fn provable(
                     .into());
                 }
             }
+            proto::Proof::Either => {}
         }
+    }
+    if issuer.proof() == proto::Proof::Either
+        && names.iter().any(|name| name.starts_with("*."))
+        && let Some(outside) = names.iter().find(|name| zone_of(state, name).is_none())
+    {
+        return Err(proto::OutsideZones {
+            hostname: outside.clone(),
+        }
+        .into());
     }
     Ok(())
 }
@@ -1198,6 +1208,9 @@ pub(super) fn settle_hosts(state: &mut proto::State) {
 
 #[cfg(test)]
 mod resolves_tests;
+
+#[cfg(test)]
+mod either_tests;
 
 pub(super) fn host_resolved(state: &mut proto::State, change: proto::HostResolved) -> Applied {
     let at = host_at(state, &change.host)?;

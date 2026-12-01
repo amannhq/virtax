@@ -25,7 +25,15 @@ fn seen(issuer: &Issuer) -> IssuerSeen {
                 .map(|account| issuer_seen::acme::Account {
                     key_id: account.key_id.clone(),
                 }),
-            challenge: challenge(acme.challenge) as i32,
+            challenge: acme
+                .challenges
+                .first()
+                .map_or(0, |first| challenge(*first) as i32),
+            challenges: acme
+                .challenges
+                .iter()
+                .map(|each| challenge(*each) as i32)
+                .collect(),
         }),
     };
     IssuerSeen { kind: Some(kind) }
@@ -41,9 +49,13 @@ fn challenge(challenge: Challenge) -> proto::Challenge {
 fn proof(issuer: &Issuer) -> Proof {
     match issuer {
         Issuer::Ca(_) => Proof::Signed,
-        Issuer::Acme(acme) => match acme.challenge {
-            Challenge::Http01 => Proof::Http01,
-            Challenge::Dns01 => Proof::Dns01,
+        Issuer::Acme(acme) => match (
+            acme.proves(Challenge::Dns01),
+            acme.proves(Challenge::Http01),
+        ) {
+            (true, true) => Proof::Either,
+            (false, _) => Proof::Http01,
+            (true, false) => Proof::Dns01,
         },
     }
 }

@@ -167,3 +167,48 @@ fn a_failed_order_is_tried_again_at_once_when_what_it_failed_for_changed() {
         "the zone is handed over now"
     );
 }
+
+fn both() -> configuration::Acme {
+    toml::from_str(
+        "name = \"letsencrypt\"\ndirectory = \"https://acme\"\nchallenges = [\"dns-01\", \"http-01\"]\n",
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_issuer_that_proves_both_ways_uses_dns_in_a_handed_over_zone_and_http_elsewhere() {
+    let mut state = State {
+        zones: vec![zone()],
+        ..Default::default()
+    };
+    let inside = vec![String::from("api.staging.virtax.dev")];
+    let outside = vec![String::from("demo3.virtax.dev")];
+    let mixed = vec![
+        String::from("api.staging.virtax.dev"),
+        String::from("demo3.virtax.dev"),
+    ];
+    let wildcard = vec![String::from("*.staging.virtax.dev")];
+    assert_eq!(
+        way(&state, &inside, &both()),
+        configuration::Challenge::Http01,
+        "the zone is not handed over yet"
+    );
+    state.zones[0].delegated = true;
+    assert_eq!(
+        way(&state, &inside, &both()),
+        configuration::Challenge::Dns01
+    );
+    assert_eq!(
+        way(&state, &outside, &both()),
+        configuration::Challenge::Http01
+    );
+    assert_eq!(
+        way(&state, &mixed, &both()),
+        configuration::Challenge::Http01,
+        "not every name is in a handed-over zone"
+    );
+    assert_eq!(
+        way(&state, &wildcard, &both()),
+        configuration::Challenge::Dns01
+    );
+}
