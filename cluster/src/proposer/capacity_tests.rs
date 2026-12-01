@@ -61,3 +61,21 @@ fn memory_in_use_is_recorded_only_when_it_moves_by_more_than_a_little() {
         "1 GiB at the least"
     );
 }
+
+#[test]
+fn a_worker_s_ratio_is_recorded_when_it_says_another() {
+    let four = crate::proto::Overcommit {
+        most: Some(crate::proto::overcommit::Most::Times(4.0)),
+    };
+    let told = crate::proto::Usage {
+        overcommit: Some(four),
+        ..usage(None)
+    };
+    let recorded = capacity_told(&member(None), "w", &told).unwrap();
+    assert_eq!(recorded.overcommit, Some(four));
+    let same = crate::proto::Member {
+        overcommit: Some(four),
+        ..member(None)
+    };
+    assert!(capacity_told(&same, "w", &told).is_none());
+}

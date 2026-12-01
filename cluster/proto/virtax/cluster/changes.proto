@@ -660,9 +660,6 @@ message Overcommit {
   }
 }
 
-message SetOvercommit {
-  Overcommit overcommit = 1;
-}
 
 message HoldAddresses {
   string node = 1;

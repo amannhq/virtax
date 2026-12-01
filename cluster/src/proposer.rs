@@ -306,12 +306,15 @@ pub(crate) fn capacity_told(
     let in_use = usage
         .memory_in_use
         .filter(|told| in_use_moved(member.memory_in_use, *told, usage.memory_total));
-    (sized || in_use.is_some()).then(|| crate::proto::Capacity {
+    let overcommit = usage
+        .overcommit
+        .filter(|told| member.overcommit.as_ref() != Some(told));
+    (sized || in_use.is_some() || overcommit.is_some()).then(|| crate::proto::Capacity {
         node: from.to_owned(),
         cpus: usage.cpus,
         memory_total: usage.memory_total,
         memory_in_use: in_use,
-        overcommit: None,
+        overcommit,
     })
 }
 
