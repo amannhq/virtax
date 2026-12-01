@@ -102,7 +102,7 @@ fn named(name: &str) -> Option<Described> {
 async fn machine(api: &Channel, running: &mut Running, address: Ipv4Addr) -> String {
     let key: NodeKey = toml::Value::String("node-key".to_owned())
         .try_into()
-        .unwrap();
+        .expect("the machine is made");
     let nodes_at = tcp(running, SocketAddr::new(address.into(), ports::NODES)).await;
     let mut up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
     ClusterClient::new(api.clone())
@@ -115,13 +115,13 @@ async fn machine(api: &Channel, running: &mut Running, address: Ipv4Addr) -> Str
             }),
         })
         .await
-        .unwrap();
+        .expect("the machine is made");
     let network = NetworkClient::new(api.clone())
         .create(network::CreateRequest {
             described: named("front"),
         })
         .await
-        .unwrap()
+        .expect("the machine is made")
         .into_inner();
     let mut disks = DiskClient::new(api.clone());
     let made = disks
@@ -130,7 +130,7 @@ async fn machine(api: &Channel, running: &mut Running, address: Ipv4Addr) -> Str
             described: named("root"),
         })
         .await
-        .unwrap()
+        .expect("the machine is made")
         .into_inner();
     up.propose(ProposeRequest {
         from: "worker-0".to_owned(),
@@ -145,13 +145,13 @@ async fn machine(api: &Channel, running: &mut Running, address: Ipv4Addr) -> Str
         }),
     })
     .await
-    .unwrap();
+    .expect("the machine is made");
     disks
         .ready(disk::ReadyRequest {
             disk: made.id.clone(),
         })
         .await
-        .unwrap();
+        .expect("the machine is made");
     MachineClient::new(api.clone())
         .create(machine::CreateRequest {
             start: Some(Start {
@@ -184,7 +184,7 @@ async fn machine(api: &Channel, running: &mut Running, address: Ipv4Addr) -> Str
             idle: None,
         })
         .await
-        .unwrap()
+        .expect("the machine is made")
         .into_inner()
         .id
 }
@@ -202,7 +202,7 @@ async fn ports_gateways_zones_and_hosts_are_kept_by_the_cluster_and_refused_as_t
     let config = configure(directory.path(), address);
     let mut running = Running::start(
         env!("CARGO_BIN_EXE_virtax-control"),
-        &["--config", config.to_str().unwrap()],
+        &["--config", config.to_str().unwrap(), "--open"],
     );
     let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
     led(&api).await;

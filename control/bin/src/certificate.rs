@@ -233,3 +233,21 @@ impl Service for Api {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CERTIFICATE: &[u8] = include_bytes!("../tests/fixtures/certificate.pem");
+    const KEY: &[u8] = include_bytes!("../tests/fixtures/key.pem");
+
+    #[test]
+    fn a_given_certificate_says_the_names_it_covers_and_when_it_runs_out() {
+        let read = read(CERTIFICATE, KEY).unwrap();
+        assert_eq!(read.hostnames, ["app.example.com", "*.preview.example.com"]);
+        assert!(read.expires > 2_000_000_000);
+        assert_eq!(super::read(KEY, KEY), None);
+        assert_eq!(super::read(CERTIFICATE, CERTIFICATE), None);
+        assert_eq!(super::read(b"nonsense", KEY), None);
+    }
+}
