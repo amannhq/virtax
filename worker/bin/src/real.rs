@@ -498,7 +498,13 @@ fn begin(placed: &cluster::Placed, secrets: &Stores<'_>) -> Option<Vec<u8>> {
             })
         })
         .collect();
-    Some(crate::inside::begin(&placed.id, inside, mounts, secrets))
+    Some(crate::inside::begin(
+        &placed.id,
+        &placed.name,
+        inside,
+        mounts,
+        secrets,
+    ))
 }
 
 pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
