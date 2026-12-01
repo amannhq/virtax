@@ -421,6 +421,9 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
             )?;
             let at = machine_at(state, &change.machine)?;
             let machine = &mut state.machines[at];
+            if machine.phase() == Phase::Hibernated && machine.on.is_none() {
+                return stop_hibernated(state, change.machine);
+            }
             machine.gently = (!change.force).then_some(change.grace);
             match machine.gently {
                 Some(_) => Ok(wanted(machine)),
@@ -2629,6 +2632,24 @@ fn settle_points(state: &mut proto::State) {
         }
     }
 }
+
+fn stop_hibernated(state: &mut proto::State, machine: String) -> Applied {
+    transitioned(
+        state,
+        proto::Transition {
+            machine: machine.clone(),
+            to: Phase::Stopped as i32,
+            on: String::new(),
+        },
+    )?;
+    let at = machine_at(state, &machine)?;
+    let machine = &mut state.machines[at];
+    machine.from = None;
+    Ok(wanted(machine))
+}
+
+#[cfg(test)]
+mod hibernated_stop_tests;
 
 fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Applied {
     let at = machine_at(state, &transition.machine)?;
