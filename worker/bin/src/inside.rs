@@ -17,6 +17,7 @@ const BEGIN: &str = "/virtax.init.Init/Begin";
 const STOP: &str = "/virtax.init.Init/Stop";
 const PATIENCE: Duration = Duration::from_secs(120);
 const AGAIN: Duration = Duration::from_secs(1);
+const FIRST_PAUSE: Duration = Duration::from_millis(50);
 const LONGEST: Duration = Duration::from_secs(60);
 
 fn run(run: &model::Run) -> init::Run {
@@ -166,7 +167,7 @@ pub async fn stop(socket: &PathBuf, grace: Duration) -> anyhow::Result<()> {
 pub async fn tell(machine: String, socket: PathBuf, told: init::BeginRequest) {
     let begin = told.encode_to_vec();
     let started = Instant::now();
-    let mut pause = AGAIN;
+    let mut pause = FIRST_PAUSE;
     let mut warned = false;
     let mut tries: u32 = 0;
     loop {
@@ -306,12 +307,18 @@ mod tests {
     }
 
     #[test]
-    fn begin_is_tried_again_with_a_pause_that_grows_to_a_minute() {
-        let pauses: Vec<u64> = std::iter::successors(Some(AGAIN), |pause| Some(longer(*pause)))
-            .take(9)
-            .map(|pause| pause.as_secs())
-            .collect();
-        assert_eq!(pauses, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+    fn begin_is_tried_again_soon_and_then_with_a_pause_that_grows_to_a_minute() {
+        let pauses: Vec<u128> =
+            std::iter::successors(Some(FIRST_PAUSE), |pause| Some(longer(*pause)))
+                .take(13)
+                .map(|pause| pause.as_millis())
+                .collect();
+        assert_eq!(
+            pauses,
+            [
+                50, 100, 200, 400, 800, 1_600, 3_200, 6_400, 12_800, 25_600, 51_200, 60_000, 60_000
+            ]
+        );
     }
 
     #[test]
