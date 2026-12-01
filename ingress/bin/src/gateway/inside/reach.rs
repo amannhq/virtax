@@ -216,6 +216,7 @@ impl Reach {
             }),
             timeout: exec.timeout.map(|timeout| timeout.as_secs_f64()),
             typed: None,
+            keep: None,
         };
         let _ = send.send(Bytes::from(first.encode_to_vec())).await;
         tokio::spawn(async move {

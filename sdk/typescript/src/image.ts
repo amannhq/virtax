@@ -17,6 +17,8 @@ export interface OciImage extends ImageCommon {
     readonly env: Readonly<Record<string, string>>;
     readonly workdir?: string;
     readonly user?: string;
+    /** The signal the image names to end its command, when it names one. */
+    readonly stopSignal?: string;
   };
 }
 

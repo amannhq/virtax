@@ -265,6 +265,7 @@ export function machineOut(wire: W, around: Around): Machine {
     args: run["args"] ?? [],
     ...(present(run, "workdir") ? { workdir: run["workdir"] } : {}),
     ...(present(run, "user") ? { user: run["user"] } : {}),
+    ...(present(run, "stop_signal") && run["stop_signal"] ? { stopSignal: run["stop_signal"] } : {}),
     env: envOut(inside["environment"]?.["env"]),
     services: servicesOut(inside["services"]),
     ...(wire["ended"] === "signal" ? { ended: { signal: wire["signal"] } } : wire["ended"] === "code" ? { ended: { code: wire["code"] } } : {}),
@@ -279,6 +280,7 @@ function runIn(options: W): W {
   if (options["workdir"] !== undefined) out["workdir"] = options["workdir"];
   if (options["user"] !== undefined) out["user"] = options["user"];
   if (options["whenItEnds"] !== undefined) out["when_it_ends"] = enumValue(options["whenItEnds"], "when_it_ends");
+  if (options["stopSignal"] !== undefined) out["stop_signal"] = options["stopSignal"];
   return out;
 }
 
@@ -363,7 +365,7 @@ export class Machines$ implements Machines {
     };
     if (given["on"] !== undefined) request["on"] = given["on"];
     if ("point" in from) {
-      for (const field of ["cpus", "memory", "most", "command", "args", "env", "envFrom", "files", "services"]) {
+      for (const field of ["cpus", "memory", "most", "command", "args", "workdir", "user", "whenItEnds", "stopSignal", "env", "envFrom", "files", "services"]) {
         if (given[field] !== undefined) throw new VirtaxError({ class: "invalid", code: "not-from-a-point", proposed: true, message: `a machine from a point takes no ${field}` });
       }
       request["start"] = { point: { point: inward("point", from["point"]), disk: inward("disk", from["disk"]) } };

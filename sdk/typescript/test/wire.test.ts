@@ -197,6 +197,26 @@ test("the SDK says its own version, the one in its package.json", async () => {
   expect(sdkVersion).toBe(manifest.version);
 });
 
+test("a machine's stop signal is sent when it is made and read back, and an image says its own", async () => {
+  let made: any;
+  await serve({
+    "Disk.FromImage": () => ({ id: "dsk_i1" }),
+    "Disk.Ready": () => ({ id: "dsk_i1", ready: true, says: { image: "docker.io/library/debian:13", command: ["/sbin/init"], args: [], env: {}, stop_signal: "RTMIN+3" } }),
+    "Machine.Create": ({ request }) => {
+      made = request;
+      return { id: "mch_m1", shape: { cpus: 1, memory: 2 ** 30, kind: "KIND_OCI", devices: [] }, inside: { run: request.start.oci.inside.run }, phase: "PHASE_STOPPED", wanted: "PHASE_RUNNING" };
+    },
+    "Port.List": () => ({ ports: [] }),
+    "Host.List": () => ({ hosts: [] }),
+  });
+  const c = await client();
+  const image = await c.image.oci("docker.io/library/debian:13");
+  expect(image.defaults.stopSignal).toBe("RTMIN+3");
+  const machine = await c.machine.create({ cpus: 1, memory: 2 ** 30, from: image, stopSignal: "RTMIN+3", user: "1000" });
+  expect(made.start.oci.inside.run).toMatchObject({ stop_signal: "RTMIN+3", user: "1000" });
+  expect(machine).toMatchObject({ stopSignal: "RTMIN+3", user: "1000" });
+});
+
 test("a write is sent in chunks of at most a mebibyte, whatever it is given as", async () => {
   const sizes: number[] = [];
   await serve({
