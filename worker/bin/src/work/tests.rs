@@ -158,7 +158,18 @@ struct FakeVmm(
     Stops,
     StopTakes,
     PowerButtons,
+    Starts,
 );
+
+/// Whether the stand-in vmms refuse to start their machine, and how many
+/// starts they were asked for.
+#[derive(Default)]
+struct StartsOf {
+    refusing: std::sync::atomic::AtomicBool,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+type Starts = Arc<StartsOf>;
 
 type Stops = Arc<Mutex<Vec<f64>>>;
 
@@ -241,6 +252,14 @@ impl Vmm for FakeVmm {
         &self,
         request: Request<vmm::StartRequest>,
     ) -> Result<Response<vmm::Busy>, Status> {
+        self.6
+            .asked
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.6.refusing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Status::failed_precondition(
+                "the state cannot be read: it is not a state a vmm saved",
+            ));
+        }
         match request.into_inner().paused {
             Some(true) => self.to(machine::Phase::Paused),
             Some(false) | None => {
@@ -435,6 +454,7 @@ struct FakeProcesses {
     stops: Stops,
     stop_takes: StopTakes,
     power_buttons: PowerButtons,
+    starts: Starts,
     taps: Arc<Mutex<BTreeSet<String>>>,
 }
 
@@ -481,6 +501,7 @@ impl Processes for FakeProcesses {
             self.stops.clone(),
             self.stop_takes.clone(),
             self.power_buttons.clone(),
+            self.starts.clone(),
         );
         self.running
             .lock()

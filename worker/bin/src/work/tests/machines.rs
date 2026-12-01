@@ -374,3 +374,41 @@ async fn a_points_state_is_ordered_kept_only_once_the_cluster_has_agreed_on_the_
     stop.cancel();
     working.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn a_start_the_vmm_refuses_is_tried_again_after_a_while_and_left_after_a_few_tries_until_the_wish_changes()
+ {
+    use std::sync::atomic::Ordering;
+    let bench = Bench::new().await;
+    let starts = bench.processes.starts.clone();
+    starts.refusing.store(true, Ordering::SeqCst);
+    bench.create("m-refused", "10.64.0.3").await;
+    let id = MachineId::from("m-refused");
+    reason_once(&id, |why| why.contains("not a state a vmm saved")).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        starts.asked.load(Ordering::SeqCst),
+        1,
+        "a refused start is not tried again at once"
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        starts.asked.load(Ordering::SeqCst),
+        TRIES as usize,
+        "after a few tries the machine is left as it is"
+    );
+    assert_eq!(bench.phase("m-refused"), Phase::Stopped);
+    starts.refusing.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(starts.asked.load(Ordering::SeqCst), TRIES as usize);
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-refused".into(),
+            phase: Phase::Paused,
+        },
+    )
+    .await;
+    want(&bench.local, phase_of("m-refused", Phase::Paused)).await;
+    bench.end().await;
+}
