@@ -69,7 +69,13 @@ impl Told {
 }
 
 impl<C: Cluster, P: Processes> Worker<C, P> {
-    pub(super) async fn alter(&mut self, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
+    pub(super) async fn alter(&mut self, id: &MachineId, wanted: &Machine) {
+        if let Err(error) = self.change(id, wanted).await {
+            tracing::warn!(%id, "the machine is not changed yet: {error:#}");
+        }
+    }
+
+    async fn change(&mut self, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
         let Some(running) = self.running.get(id) else {
             return Ok(());
         };
@@ -89,7 +95,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         for disk in had
             .blocks
             .iter()
-            .filter(|disk| !wanted.disks.contains(disk))
+            .filter(|disk| disk.name != wanted.shape.boot && !wanted.disks.contains(disk))
         {
             match told.without(&Device::Block(disk)) {
                 true => {
@@ -116,7 +122,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let coming: Vec<Disk> = wanted
             .disks
             .iter()
-            .filter(|disk| !has.blocks.iter().any(|held| held.name == disk.name))
+            .filter(|disk| {
+                disk.name != wanted.shape.boot
+                    && !has.blocks.iter().any(|held| held.name == disk.name)
+            })
             .cloned()
             .collect();
         if !coming.is_empty() {

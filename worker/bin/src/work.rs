@@ -489,7 +489,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             (Some(Phase::Paused), Phase::Running) => {
                 self.order(id, Steer::Resume).await?;
-                self.alter(id, wanted).await?;
+                self.alter(id, wanted).await;
                 self.tell(id, wanted);
                 if self.reached(id, wanted) {
                     self.report(id, Phase::Running);
@@ -503,7 +503,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             (Some(phase @ (Phase::Running | Phase::Paused)), _) => {
                 if phase == Phase::Running {
-                    self.alter(id, wanted).await?;
+                    self.alter(id, wanted).await;
                     self.tell(id, wanted);
                 }
                 if wanted.phase != phase && (phase == Phase::Paused || self.reached(id, wanted)) {
