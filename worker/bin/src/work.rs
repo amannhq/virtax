@@ -96,8 +96,7 @@ struct Running {
     orders: Orders,
     phase: Phase,
     has: alter::Has,
-    sizes: BTreeMap<VolumeName, u64>,
-    waiting: Option<String>,
+    altered: alter::Altered,
     telling: Option<Telling>,
     begun: Arc<AtomicBool>,
     given: Given,
@@ -308,8 +307,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                             orders,
                             phase,
                             has,
-                            sizes: BTreeMap::new(),
-                            waiting: None,
+                            altered: alter::Altered::default(),
                             telling: None,
                             begun: Arc::new(AtomicBool::new(true)),
                             given: Given::default(),
@@ -805,7 +803,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             Some(taken) => taken.memory.clone(),
             None => vec![Region {
                 at: 0,
-                size: wanted.shape.memory,
+                size: wanted.most().memory,
                 layers: Vec::new(),
             }],
         };
@@ -921,8 +919,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 cpus: wanted.shape.cpus,
                 memory: wanted.shape.memory,
                 most: Some(machine::Most {
-                    cpus: wanted.shape.cpus,
-                    memory: wanted.shape.memory,
+                    cpus: wanted.most().cpus,
+                    memory: wanted.most().memory,
                 }),
                 blocks: wanted
                     .disks
@@ -992,8 +990,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 orders,
                 phase,
                 has,
-                sizes: BTreeMap::new(),
-                waiting: None,
+                altered: alter::Altered::default(),
                 telling: None,
                 begun: Arc::new(AtomicBool::new(false)),
                 given: Arc::new(Mutex::new(

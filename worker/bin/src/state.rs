@@ -166,9 +166,17 @@ impl Point {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Most {
+    pub cpus: u32,
+    pub memory: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Machine {
     pub shape: Shape,
+    #[serde(default)]
+    pub most: Option<Most>,
     pub boot: Boot,
     pub disks: Vec<Disk>,
     pub on: Option<NodeName>,
@@ -181,6 +189,15 @@ pub struct Machine {
     pub begin: Option<Vec<u8>>,
     #[serde(default)]
     pub moving: Option<NodeName>,
+}
+
+impl Machine {
+    pub fn most(&self) -> Most {
+        self.most.unwrap_or(Most {
+            cpus: self.shape.cpus,
+            memory: self.shape.memory,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1023,6 +1040,7 @@ mod tests {
 
     fn machine(disks: Vec<Disk>) -> Machine {
         Machine {
+            most: None,
             shape: Shape {
                 cpus: 1,
                 memory: MIB,

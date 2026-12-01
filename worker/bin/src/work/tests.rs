@@ -131,6 +131,10 @@ enum Did {
     },
     Plugged(String),
     Unplugged(String),
+    Resized {
+        cpus: u32,
+        memory: u64,
+    },
 }
 
 type Begun = Arc<Mutex<Vec<init::BeginRequest>>>;
@@ -253,6 +257,35 @@ impl Vmm for FakeVmm {
                 _ => return Err(Status::invalid_argument("nothing to plug")),
             };
             held.did.push(Did::Plugged(name));
+        }
+        self.busy()
+    }
+
+    async fn resize(
+        &self,
+        request: Request<vmm::ResizeRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        {
+            let mut held = self.0.lock().unwrap();
+            let (machine, phase) = held
+                .holding
+                .as_mut()
+                .ok_or_else(|| Status::failed_precondition("this vmm has no machine"))?;
+            if *phase != i32::from(machine::Phase::Running) {
+                return Err(Status::failed_precondition("the machine does not run"));
+            }
+            let request = request.into_inner();
+            let most = machine.most.unwrap_or_default();
+            let cpus = request.cpus.unwrap_or(machine.cpus);
+            let memory = request.memory.unwrap_or(machine.memory);
+            if cpus > most.cpus || memory > most.memory {
+                return Err(Status::failed_precondition(
+                    "over what the machine can reach",
+                ));
+            }
+            machine.cpus = cpus;
+            machine.memory = memory;
+            held.did.push(Did::Resized { cpus, memory });
         }
         self.busy()
     }
@@ -1476,6 +1509,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
             state.machines.insert(
                 "n".into(),
                 Machine {
+                    most: None,
                     shape: Shape {
                         nets: eth0("10.64.0.4"),
                         ..point.shape
@@ -1714,6 +1748,7 @@ fn a_warm_volume_no_machine_here_uses_is_idle() {
 fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
     let mut state = State::new(64 * MIB, Vec::new());
     let machine = |on: Option<&str>, wanted: Phase| Machine {
+        most: None,
         shape: Shape {
             cpus: 1,
             memory: 64 * MIB,
