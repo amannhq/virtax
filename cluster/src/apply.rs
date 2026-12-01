@@ -408,12 +408,21 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::StartMachine(change) => {
             want(state, &change.machine, &[Phase::Stopped], Phase::Running)
         }
-        Change::StopMachine(change) => want(
-            state,
-            &change.machine,
-            &[Phase::Running, Phase::Paused, Phase::Hibernated],
-            Phase::Stopped,
-        ),
+        Change::StopMachine(change) => {
+            let answer = want(
+                state,
+                &change.machine,
+                &[Phase::Running, Phase::Paused, Phase::Hibernated],
+                Phase::Stopped,
+            )?;
+            let at = machine_at(state, &change.machine)?;
+            let machine = &mut state.machines[at];
+            machine.gently = (!change.force).then_some(change.grace);
+            match machine.gently {
+                Some(_) => Ok(wanted(machine)),
+                None => Ok(answer),
+            }
+        }
         Change::PauseMachine(change) => {
             want(state, &change.machine, &[Phase::Running], Phase::Paused)
         }
@@ -1542,6 +1551,7 @@ fn wanted(machine: &proto::Placed) -> Answer {
     Answer::of(&proto::Wanted {
         machine: machine.id.clone(),
         wanted: machine.wanted,
+        gently: machine.gently,
     })
 }
 
@@ -1552,6 +1562,7 @@ fn want(state: &mut proto::State, id: &str, from: &[Phase], to: Phase) -> Applie
         return Err(wrong_phase(machine.wanted()));
     }
     machine.set_wanted(to);
+    machine.gently = None;
     Ok(wanted(machine))
 }
 
@@ -2332,6 +2343,9 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     machine.set_phase(to);
     if to == Phase::Hibernated {
         machine.on = None;
+    }
+    if to == Phase::Stopped {
+        machine.gently = None;
     }
     if matches!(to, Phase::Running | Phase::Paused) && !transition.on.is_empty() {
         machine.on = Some(transition.on.clone());
@@ -3380,6 +3394,35 @@ mod tests {
         assert_eq!(running.from, None);
         assert_eq!(running.on.as_deref(), Some(other));
         assert!(state.taken.iter().all(|known| known.point != "m1.move.1"));
+    }
+
+    #[test]
+    fn a_stop_that_is_not_forced_carries_how_long_the_machine_is_given() {
+        let mut state = cluster();
+        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        transition(&mut state, "m1", Phase::Running);
+        let stop = |machine: &str, force: bool, grace: u64| {
+            change(Change::StopMachine(proto::StopMachine {
+                machine: String::from(machine),
+                force,
+                grace,
+            }))
+        };
+        let gentle: proto::Wanted = done(apply(&mut state, stop("m1", false, 30)));
+        assert_eq!(gentle.gently, Some(30));
+        assert_eq!(state.machines[0].gently, Some(30));
+        transition(&mut state, "m1", Phase::Stopped);
+        assert_eq!(state.machines[0].gently, None);
+        done::<proto::Removed>(apply(
+            &mut state,
+            change(Change::RemoveMachine(proto::RemoveMachine {
+                machine: String::from("m1"),
+            })),
+        ));
+        done::<proto::Placed>(apply(&mut state, efi_machine("m2", "d1", "10.1.0.3")));
+        transition(&mut state, "m2", Phase::Running);
+        let forced: proto::Wanted = done(apply(&mut state, stop("m2", true, 30)));
+        assert_eq!(forced.gently, None);
     }
 
     #[test]

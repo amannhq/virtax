@@ -34,6 +34,7 @@ fn placed() -> Placed {
         name: "web".to_owned(),
         from: None,
         moving: None,
+        gently: None,
         shape: Some(model::Shape {
             cpus: 2,
             memory: 2 << 30,
@@ -143,6 +144,7 @@ impl m::machine_server::Machine for Fake {
         Ok(Response::new(Wanted {
             machine: request.into_inner().machine,
             wanted: model::Phase::Running.into(),
+            gently: None,
         }))
     }
 }
