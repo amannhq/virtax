@@ -1,19 +1,59 @@
-# Example Virtax cluster specification for `virtax-install up cluster.toml`.
-# Generate this file with `virtax-install init`, fill in your hosts and NVMe-oF storage, and run:
-#   ./virtax-install up cluster.toml --dry-run
-#   ./virtax-install up cluster.toml
+# =============================================================================
+# Virtax Cluster Specification (`cluster.toml`)
+# =============================================================================
+#
+# Quickstart:
+#   1. Generate this file:   ./virtax-install init
+#   2. Edit the sections below for your servers and NVMe-oF storage.
+#   3. Dry-run locally:      ./virtax-install up cluster.toml --dry-run
+#   4. Deploy (idempotent):  ./virtax-install up cluster.toml
+#
+# How authentication & state work:
+#   - `virtax-install` uses your local `ssh` (respecting ~/.ssh/config, ssh-agent,
+#     and ProxyJump). Every `ssh` target below must work non-interactively with
+#     passwordless sudo (`ssh <target> 'sudo -n true'`).
+#   - Cluster secrets (`kek`, `node-key`, default self-signed CA, and the minted
+#     operator `api-key`) are created once and saved in `.virtax-state/` next to
+#     this file (mode 0700/0600; keep it private and out of git).
+#   - Re-running `virtax-install up cluster.toml` is idempotent: use it to apply
+#     config changes, add nodes, or roll out a newer release version.
 
+# -----------------------------------------------------------------------------
+# Release source (optional)
+# -----------------------------------------------------------------------------
+# Where target servers download prebuilt Virtax server & guest bundles from.
+# If you omit this entire section, it defaults to the official bucket below at
+# `version = "latest"`.
 [release]
-# Public HTTPS base URL of the GCS bucket/prefix populated by `release/publish`.
-# Optional: defaults to https://storage.googleapis.com/virtax-releases.
 url = "https://storage.googleapis.com/virtax-releases"
-# Use "latest" or pin an explicit release version such as "0.1.0".
+# Use "latest" or pin a specific release tag (e.g. "0.0.1" or "20261201-abc123").
 version = "latest"
 
+# -----------------------------------------------------------------------------
+# Cluster-wide settings
+# -----------------------------------------------------------------------------
 [cluster]
+# Private overlay CIDR assigned to VMs ("machines") inside the cluster.
+# Every VM gets an IP from this range; workers route traffic between VMs across
+# hosts over Virtax's eBPF overlay, and internal host services bind here too.
+# Defaults to "10.64.0.0/10" (RFC 6598 CGNAT space) if omitted — only change
+# this if 10.64.0.0/10 overlaps with your private/corporate network.
+# addresses = "10.64.0.0/10"
+
+# Upstream DNS servers that workers forward external VM DNS queries to.
 name_servers = ["1.1.1.1", "8.8.8.8"]
 
-# Public IP ranges handed out for TCP/UDP ports and HTTP/HTTPS hosts.
+# Public IP ranges that Virtax allocates when users expose VMs via the CLI (`vx`),
+# web console, or TypeScript SDK:
+#   - use = "ports": raw TCP/UDP port forwards (`vx port`) and SSH gateways (`vx gateway`).
+#   - use = "hosts": HTTPS hostnames (`vx host`) terminated with TLS by ingress.
+#
+# These IPs must also be listed on at least one [[ingress]] node's `addresses`
+# below (and routed to that ingress host by your network/provider).
+#
+# Tip: if you share the same public IP for both `ports` and `hosts` (or DNS),
+# add `only = [{ from = 10000, to = 65535 }]` on the `ports` range so port
+# allocations never collide with 53/80/443.
 [[cluster.ranges]]
 name = "ports"
 use = "ports"
@@ -24,17 +64,43 @@ name = "hosts"
 use = "hosts"
 blocks = ["203.0.113.11/32"]
 
-# Optional: configure OIDC sign-in for the web console and `vx login`.
+# Optional: expose the control plane gRPC API and web console through ingress on
+# public HTTPS hostnames with automatic TLS certificates.
+#
+# This is the endpoint external `vx` CLI users and the TypeScript SDK connect to:
+#   - SDK / CLI API:  https://api.example.com  (routes to control plane :7400)
+#   - Web console:    https://console.example.com (routes to virtax-console :7480)
+# Point DNS A records for these hostnames at your ingress `hosts` IP.
+# Use `from = ["..."]` to restrict access to specific source CIDRs if desired.
+#
+# [cluster.api]
+# hostname = "api.example.com"
+# # issuer = "letsencrypt"           # optional; defaults to default_issuer
+# # from = ["198.51.100.0/24"]       # optional source IP allowlist
+#
+# [cluster.console]
+# hostname = "console.example.com"
+# # issuer = "letsencrypt"
+# # from = ["198.51.100.0/24"]
+
+# Optional: OIDC sign-in provider for the web console and `vx login`.
+# Without this, the cluster is still usable with operator API keys (including
+# the one minted automatically into `.virtax-state/api-key`).
+#
 # [cluster.sign_in]
 # issuer = "https://accounts.google.com"
-# client = "your-client-id"
-# secret = "your-client-secret"
+# client = "your-oidc-client-id"
+# secret = "your-oidc-client-secret"
 # console = "https://console.example.com"
-# admit = { domains = ["example.com"] }
+# admit = { domains = ["example.com"], emails = ["admin@other.com"] }
 
-# Optional: configure custom certificate issuers (e.g. Let's Encrypt ACME).
-# If omitted, virtax-install generates a self-signed CA issuer named "default"
-# and stores it in .virtax-state/.
+# Optional: TLS certificate issuers used for [cluster.api], [cluster.console],
+# and user HTTPS hosts (`vx host`). Supports `kind = "acme"` (Let's Encrypt)
+# and `kind = "ca"` (private CA).
+#
+# If omitted, `virtax-install` generates a self-signed CA issuer named "default"
+# in `.virtax-state/` so TLS works immediately for testing.
+#
 # default_issuer = "letsencrypt"
 # [[cluster.issuers]]
 # kind = "acme"
@@ -43,42 +109,92 @@ blocks = ["203.0.113.11/32"]
 # email = "ops@example.com"
 # challenge = ["http-01", "dns-01"]
 
-# Control plane: define 1 node (dev/small) or 3 nodes (HA).
+# -----------------------------------------------------------------------------
+# Control plane nodes (1 node for dev/small, or 3 nodes for HA Raft quorum)
+# -----------------------------------------------------------------------------
+# Runs `virtax-control.service` (Raft state + gRPC API on :7400) and
+# `virtax-console.service` (web UI on :7480 by default).
+# Control nodes may live on a private network: `virtax-install` tunnels over SSH
+# to talk to the Raft leader during provisioning.
 [[control]]
 name = "ctl-0"
+# SSH target from your laptop (user@host or an alias from ~/.ssh/config).
 ssh = "ubuntu@10.20.63.10"
+# Cluster-reachable IP/address advertised to other control, worker, and ingress nodes.
 at = "10.20.63.10"
-# listen = "10.20.63.10"               # defaults to `at`
-# console_listen = "10.20.63.10:7480"  # defaults to `<listen>:7480`
+# Optional: IP to bind control ports on (defaults to `at`).
+# listen = "10.20.63.10"
+# Optional: address:port for virtax-console (defaults to `<listen>:7480`).
+# console_listen = "10.20.63.10:7480"
 
-# Worker nodes: Ubuntu/Debian x86_64 hosts with KVM and the pinned kernel release.
-# Each worker owns a disjoint byte slice (`stretches`) of shared NVMe namespaces
-# where it allocates new storage segments (e.g. worker-0: 0..512GiB, worker-1: 512GiB..1TiB).
+# -----------------------------------------------------------------------------
+# Worker nodes (optional — omit to test a control-only cluster first)
+# -----------------------------------------------------------------------------
+# Ubuntu/Debian x86_64 hosts with KVM (/dev/kvm) and the Ubuntu generic kernel
+# version matching the release's prebuilt `virtax_host.ko` (checked in preflight).
+# Runs `virtax-storage.service` and `virtax-worker.service` (spawns `virtax-vmm`
+# per VM).
 [[worker]]
 name = "worker-0"
 ssh = "ubuntu@10.20.63.20"
+# Worker's underlay IPv4 address (used for VM overlay tunneling and worker gRPC :7402).
 at = "10.20.63.20"
+# Host network interface with a default route, used for VM outbound internet NAT.
 outside = "eth0"
+# Spare capacity headroom reserved on this worker (defaults to 2).
 spare = 2
+# Disjoint byte slices ("stretches") of shared NVMe-oF namespaces owned by this
+# worker for allocating new storage segments.
+#
+# Why offsets? Every worker attaches to the same raw NVMe namespaces (no filesystem)
+# so any worker can read frozen VM disks/snapshots from anywhere, while each worker
+# allocates new segments strictly inside its own byte slice to avoid write races
+# (e.g. on a 1 TiB volume: worker-0 gets `0..512GiB`, worker-1 gets `512GiB..1TiB`).
+#
+# Accepts human sizes (`POOL:FROM..TO`, e.g. KiB/MiB/GiB/TiB) or raw bytes (`POOL:FROM:TO`).
+# `virtax-install` validates that no two workers overlap on the same NVMe NGUID.
 stretches = ["storage-1:0..512GiB"]
 
 [worker.storage]
+# Local directory on the worker for write-back segment caching before flushing to NVMe-oF.
 local = "/var/lib/virtax/storage"
 
+# Shared NVMe-oF TCP target reachable from this worker.
 [worker.storage.target]
+# One or more NVMe-oF controller endpoints (`ip:port`, typically port 4420).
 paths = ["10.248.213.180:4420", "10.248.213.181:4420"]
+# NVMe-oF target subsystem NQN.
 subsystem = "nqn.2024-08.example:virtax-block"
+# Host NQN presented by this worker when connecting to the NVMe-oF target.
 host_nqn = "nqn.2014-08.example:worker-0"
+# Unique 32-hex-digit (UUID) NVMe host ID for this worker.
 host_id = "9927973b-576a-4b2a-a9dc-46476fbd21e1"
 
+# Named NVMe namespaces on the target above. Keys (e.g. `storage-1`) are the pool
+# names referenced in `stretches`. Each `nguid` is the namespace's 32-hex-digit NGUID.
 [worker.storage.pools.storage-1]
 nguid = "ce523a37-6d45-4c82-8c87-26be7a23ffe0"
 
-# Ingress nodes: assume their `at` and `addresses` IPs are already configured on the host.
+# -----------------------------------------------------------------------------
+# Ingress nodes (optional — required once you expose public hosts/ports/DNS/API)
+# -----------------------------------------------------------------------------
+# Runs `virtax-ingress.service`, terminating public HTTPS hosts, raw TCP/UDP
+# ports, SSH gateways, and authoritative DNS, and forwarding traffic over the
+# cluster overlay to VMs and the control plane.
+#
+# Assumes the host's network interfaces already have `at` and all `addresses`
+# configured (the installer does not run `ip addr add`).
 [[ingress]]
 name = "ingress-0"
 ssh = "ubuntu@10.20.63.11"
+# Cluster-internal IP for Raft learner sync and overlay traffic to workers.
 at = "10.20.63.11"
+# Public IP addresses/CIDRs already assigned to this host that it should serve
+# (should include the IPs defined in [[cluster.ranges]] above).
 addresses = ["203.0.113.10", "203.0.113.11"]
+# Optional: authoritative DNS listener (UDP/TCP 53) for zones managed via `vx zone`
+# and ACME dns-01 challenges. `address` must be one of `addresses` above; `name`
+# is the public NS hostname delegated to this IP.
 dns = { address = "203.0.113.11", name = "ns1.example.com" }
+# Optional: host NIC(s) to attach Virtax's eBPF edge data plane to (`--edge`).
 # edge = ["eth0"]
