@@ -208,3 +208,15 @@ test("a net made with names is found by them, and setNames replaces them", async
   expect((await client.machine.net(made, "net0")).names).toEqual(["db", "db.backend.internal"]);
   expect((await client.machine.net(await client.machine.setNames(made, "net0", ["cache"]), "net0")).names).toEqual(["cache"]);
 });
+
+test("the fake refuses to remove a network a machine still has a net on, names a ports range's spans, and answers exec at once", async () => {
+  await aMachine("holds-the-network");
+  expect(await code(client.network.remove(network))).toBe("network-in-use");
+  expect((await client.range.get("public")).only).toEqual([
+    { from: 20000, to: 29999 },
+    { from: 61000, to: 65535 },
+  ]);
+  const machine = await aMachine("runs-a-command");
+  const ran = await client.machine.exec(machine, ["uname", "-a"]);
+  expect([ran.code, new TextDecoder().decode(ran.output)]).toEqual([0, "Linux fake 6.18.0 x86_64 GNU/Linux\n"]);
+});

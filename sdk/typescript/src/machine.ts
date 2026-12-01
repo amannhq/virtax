@@ -95,7 +95,7 @@ interface MachineCommon extends Described {
   readonly memory: Bytes;
   readonly devices: readonly DeviceState[];
   readonly on: NodeName;
-  /** The machine's phase, not its command's: an oci machine whose command has ended is still running (see `ended`). */
+  /** The machine's phase, not its command's. When an oci machine's command ends, the machine stops, unless `whenItEnds` says to start the command again in the same machine; `ended` says how the command last ended. */
   readonly phase: Phase;
   /** The phase the machine is wanted in. A call such as `start` changes this at once; the machine's worker then brings `phase` to it. */
   readonly wanted: Phase;
