@@ -62,9 +62,10 @@ fn memory_region(region: &crate::state::Region) -> cluster::MemoryRegion {
 pub fn reporting(change: &Change) -> Reporting {
     use cluster::reported::Reported as R;
     let reported = match change {
-        Change::Transition { machine, to, .. } => R::Transition(cluster::Transition {
+        Change::Transition { machine, to, on } => R::Transition(cluster::Transition {
             machine: machine.0.clone(),
             to: phase(*to).into(),
+            on: on.0.clone(),
         }),
         Change::Whole(whole) => match layer(whole) {
             Some(name) => R::Whole(name),
@@ -147,6 +148,7 @@ mod tests {
                 cluster::Transition {
                     machine: "m".into(),
                     to: Wire::Hibernated.into(),
+                    on: "worker-0".into(),
                 }
             ))
         );

@@ -148,10 +148,6 @@ impl Held {
     }
 }
 
-fn unbuilt(what: &str) -> Status {
-    Status::unimplemented(format!("{what} is not built"))
-}
-
 impl Orders {
     pub fn new(storage: Storage, assets: PathBuf) -> Self {
         let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -383,9 +379,6 @@ impl vmm_server::Vmm for Orders {
             };
             if held.phase != Phase::Stopped {
                 return Err(wrong_phase(held.phase));
-            }
-            if matches!(held.fittings.boot, crate::fitting::Boot::Firmware { .. }) {
-                return Err(unbuilt("booting by firmware"));
             }
             let state = held.fittings.state.take();
             if let Err(error) = shared.boot(held, state.as_ref()) {

@@ -338,9 +338,43 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
             reported::Reported::Transition(Transition {
                 machine: placed.id.clone(),
                 to: Phase::Running as i32,
+                on: String::new(),
             }),
         )
         .await;
+        let moved = machines
+            .r#move(machine::MoveRequest {
+                machine: placed.id.clone(),
+                to: Some("worker-9".to_owned()),
+            })
+            .await
+            .unwrap_err();
+        assert_ne!(moved.code(), Code::Ok);
+        let resized = machines
+            .resize(machine::ResizeRequest {
+                machine: placed.id.clone(),
+                cpus: Some(2),
+                memory: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(resized.code(), Code::Unavailable);
+        let unplugged = machines
+            .unplug(machine::UnplugRequest {
+                machine: placed.id.clone(),
+                name: "boot".to_owned(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(unplugged.code(), Code::Unavailable);
+        let still = machines
+            .get(machine::GetRequest {
+                machine: placed.id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(still.on, placed.on, "nothing but the worker moves a machine");
         let wanted = machines
             .stop(machine::StopRequest {
                 machine: placed.id.clone(),
@@ -362,6 +396,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
             reported::Reported::Transition(Transition {
                 machine: placed.id.clone(),
                 to: Phase::Stopped as i32,
+                on: String::new(),
             }),
         )
         .await;

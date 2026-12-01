@@ -11,7 +11,8 @@ use virtax_control_api::access::Unproven;
 use crate::api::Api;
 use crate::failure;
 
-const OPEN: [&str; 5] = [
+const OPEN: [&str; 6] = [
+    "/virtax.control.cluster.Cluster/Leadership",
     "/virtax.control.access.Access/Provider",
     "/virtax.control.access.Access/Begin",
     "/virtax.control.access.Access/Finish",

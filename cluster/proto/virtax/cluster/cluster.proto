@@ -183,6 +183,7 @@ message Placed {
   repeated string tags = 12;
   google.protobuf.Timestamp made = 13;
   optional string from = 14;
+  optional string moving = 15;
 }
 
 message Wanted {
@@ -193,6 +194,7 @@ message Wanted {
 message Transition {
   string machine = 1;
   virtax.machine.Phase to = 2;
+  string on = 3;
 }
 
 message State {
@@ -321,6 +323,15 @@ message Reported {
     string layer = 1;
     string why = 2;
   }
+  message Moved {
+    string machine = 1;
+    string to = 2;
+    string from = 3;
+  }
+  message Stayed {
+    string machine = 1;
+    string why = 2;
+  }
   oneof reported {
     Transition transition = 1;
     Granted granted = 2;
@@ -336,6 +347,8 @@ message Reported {
     Ended ended = 12;
     Resolved resolved = 13;
     Unreadable unreadable = 14;
+    Moved moved = 15;
+    Stayed stayed = 16;
     string empty = 17;
   }
 }

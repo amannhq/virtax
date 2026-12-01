@@ -267,6 +267,56 @@ pub fn registers(vcpu: &VcpuFd, entry: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
+const PROTECTED_GDT: [u64; 4] = [
+    0,
+    0x00cf_9b00_0000_ffff,
+    0x00cf_9300_0000_ffff,
+    0x008f_8b00_0000_ffff,
+];
+const PROTECTION_ENABLE: u64 = 1;
+const EXTENSION_TYPE: u64 = 1 << 4;
+
+pub fn protected_mode(memory: &GuestMemoryMmap) -> anyhow::Result<()> {
+    for (index, entry) in PROTECTED_GDT.iter().enumerate() {
+        memory.write_obj(*entry, GuestAddress(layout::GDT + index as u64 * 8))?;
+    }
+    memory.write_obj(0u64, GuestAddress(layout::IDT))?;
+    Ok(())
+}
+
+pub fn pvh_registers(vcpu: &VcpuFd, entry: u64) -> anyhow::Result<()> {
+    let mut sregs = vcpu.get_sregs()?;
+    sregs.gdt.base = layout::GDT;
+    sregs.gdt.limit = (PROTECTED_GDT.len() * 8 - 1) as u16;
+    sregs.idt.base = layout::IDT;
+    sregs.idt.limit = 7;
+    let data = segment(PROTECTED_GDT[2], 2);
+    sregs.cs = segment(PROTECTED_GDT[1], 1);
+    sregs.ds = data;
+    sregs.es = data;
+    sregs.fs = data;
+    sregs.gs = data;
+    sregs.ss = data;
+    sregs.tr = segment(PROTECTED_GDT[3], 3);
+    sregs.cr0 = PROTECTION_ENABLE | EXTENSION_TYPE;
+    sregs.cr3 = 0;
+    sregs.cr4 = 0;
+    sregs.efer = 0;
+    vcpu.set_sregs(&sregs)?;
+    vcpu.set_regs(&kvm_regs {
+        rflags: 0x2,
+        rip: entry,
+        rbx: layout::PVH_START,
+        ..Default::default()
+    })?;
+    vcpu.set_fpu(&kvm_fpu {
+        fcw: 0x37f,
+        mxcsr: 0x1f80,
+        ..Default::default()
+    })?;
+    Ok(())
+}
+
 pub fn local_interrupts(vcpu: &VcpuFd) -> anyhow::Result<()> {
     let mut lapic = vcpu.get_lapic()?;
     for (offset, mode) in [(0x350usize, 0x7u32), (0x360, 0x4)] {
@@ -294,6 +344,20 @@ mod tests {
         assert_eq!(width(3), 2);
         assert_eq!(width(4), 2);
         assert_eq!(width(5), 3);
+    }
+
+    #[test]
+    fn the_firmware_starts_in_flat_32_bit_protected_mode() {
+        let code = segment(PROTECTED_GDT[1], 1);
+        assert_eq!(
+            (code.l, code.db, code.present, code.type_, code.selector),
+            (0, 1, 1, 0xb, 8)
+        );
+        assert_eq!((code.base, code.limit), (0, 0xffff_ffff));
+        let data = segment(PROTECTED_GDT[2], 2);
+        assert_eq!((data.db, data.type_, data.limit), (1, 0x3, 0xffff_ffff));
+        let task = segment(PROTECTED_GDT[3], 3);
+        assert_eq!((task.type_, task.present, task.unusable), (0xb, 1, 0));
     }
 
     #[test]

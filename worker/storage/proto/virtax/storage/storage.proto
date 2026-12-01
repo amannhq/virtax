@@ -129,6 +129,10 @@ message TellDropped {
   string volume = 1;
 }
 
+message TellLocal {
+  repeated AnyLayer layers = 1;
+}
+
 message TellFailed {
   Ordered order = 1;
   string why = 2;
@@ -145,6 +149,7 @@ message Told {
     TellKept kept = 7;
     TellFetched fetched = 8;
     TellDropped dropped = 9;
+    TellLocal local = 10;
   }
 }
 
@@ -219,6 +224,12 @@ message OrderDrop {
   string volume = 1;
 }
 
+message OrderForget {
+  repeated AnyLayer layers = 1;
+}
+
+message OrderLocal {}
+
 message Ordered {
   oneof order {
     OrderWarm warm = 1;
@@ -228,6 +239,8 @@ message Ordered {
     OrderKeep keep = 5;
     OrderFetch fetch = 6;
     OrderDrop drop = 7;
+    OrderForget forget = 8;
+    OrderLocal local = 9;
   }
 }
 
