@@ -59,6 +59,7 @@ fn member(kind: learner::Kind, membership: Membership, placement: Option<Placeme
         membership: membership.into(),
         placement: placement.map(Into::into),
         health: Health::Alive.into(),
+        ..Default::default()
     }
 }
 
