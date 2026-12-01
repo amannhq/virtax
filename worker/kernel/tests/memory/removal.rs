@@ -161,10 +161,16 @@ fn nothing_is_left_once_everything_is_removed() {
         first >> 20,
         last >> 20
     );
+    let held = control.held().expect("the test machine can do this");
+    assert_eq!(
+        (held.in_memory, held.put_away, held.layers, held.regions),
+        (Bytes(0), Bytes(0), 0, 0),
+        "the module holds no page, no layer and no region once everything is removed"
+    );
     if quiet() {
         assert!(
-            last + (64 << 20) >= first,
-            "nothing is left once everything is removed"
+            last + (256 << 20) >= first,
+            "free memory does not shrink by more than its noise once everything is removed"
         );
     }
 }

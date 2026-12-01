@@ -131,6 +131,8 @@ pub const Held = extern struct {
     in_memory: u64,
     put_away: u64,
     room: u64,
+    layers: u64,
+    regions: u64,
 };
 
 pub const Open = extern struct {
