@@ -189,6 +189,8 @@ pub struct Machine {
     pub begin: Option<Vec<u8>>,
     #[serde(default)]
     pub moving: Option<NodeName>,
+    #[serde(default)]
+    pub gently: Option<std::time::Duration>,
 }
 
 impl Machine {
@@ -1081,6 +1083,7 @@ mod tests {
             from: None,
             regions: Vec::new(),
             moving: None,
+            gently: None,
             begin: None,
         }
     }

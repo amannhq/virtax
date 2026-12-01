@@ -173,6 +173,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                         from: None,
                         regions: Vec::new(),
                         moving: None,
+                        gently: None,
                         begin: None,
                     },
                 );
@@ -291,6 +292,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                         from: Some(point.clone()),
                         regions: Vec::new(),
                         moving: None,
+                        gently: None,
                         begin: None,
                     },
                 );
