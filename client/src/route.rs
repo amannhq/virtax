@@ -239,6 +239,16 @@ impl State {
         }
     }
 
+    fn unlead(&mut self, at: SocketAddr) {
+        if self
+            .leading
+            .as_ref()
+            .is_some_and(|leading| leading.at == at)
+        {
+            self.leading = None;
+        }
+    }
+
     fn lead(&mut self, leader: Control, at: SocketAddr) {
         if self
             .leading
@@ -303,7 +313,7 @@ async fn follow(shared: Arc<Shared>, at: SocketAddr, carry: Carry) {
             Ok(channel) => {
                 shared.change(|state| state.node(at, Node::Answering(channel.clone())));
                 listen(&shared, channel, carry.clone(), &mut pause).await;
-                shared.change(|state| state.node(at, Node::Trying));
+                shared.change(|state| state.unlead(at));
             }
             Err(error) => {
                 tracing::debug!(%at, %error, "control node does not answer");
