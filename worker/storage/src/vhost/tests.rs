@@ -81,8 +81,12 @@ impl Block for Gated {
 }
 
 fn memfd() -> File {
+    memfd_named(c"virtax-test")
+}
+
+fn memfd_named(name: &std::ffi::CStr) -> File {
     // SAFETY: memfd_create takes a nul-terminated name and flags and returns a new descriptor.
-    let fd = unsafe { libc::memfd_create(c"virtax-test".as_ptr(), 0) };
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), 0) };
     assert!(fd >= 0);
     // SAFETY: the descriptor was just created and nothing else owns it.
     let file = unsafe { File::from_raw_fd(fd) };
@@ -144,9 +148,12 @@ fn check_ring(file: &File, before_kick: impl FnOnce()) {
                 block,
                 id("gated"),
                 1,
-                &super::Channel::default(),
-                &watcher(),
-                "gated",
+                super::Around {
+                    channel: &super::Channel::default(),
+                    watcher: &watcher(),
+                    volume: "gated",
+                    mapped: &Arc::default(),
+                },
             )
         }
     });
@@ -327,9 +334,12 @@ fn a_frontend_that_gave_a_channel_is_told_on_it_when_the_disk_grows_and_reads_th
                 block,
                 id("growing"),
                 1,
-                &told,
-                &watcher(),
-                "growing",
+                super::Around {
+                    channel: &told,
+                    watcher: &watcher(),
+                    volume: "growing",
+                    mapped: &Arc::default(),
+                },
             )
         }
     });
@@ -448,7 +458,16 @@ struct Ring {
 }
 
 fn ring<B: Block>(block: Arc<B>, watcher: Arc<super::Watcher>) -> Ring {
-    let file = memfd();
+    ring_with(block, watcher, c"virtax-ring", Arc::default())
+}
+
+fn ring_with<B: Block>(
+    block: Arc<B>,
+    watcher: Arc<super::Watcher>,
+    name: &std::ffi::CStr,
+    mapped: Arc<super::Mapped>,
+) -> Ring {
+    let file = memfd_named(name);
     let region =
         MmapRegion::from_file(FileOffset::new(file.try_clone().unwrap(), 0), MEMORY).unwrap();
     let user = region.as_ptr() as u64;
@@ -462,9 +481,12 @@ fn ring<B: Block>(block: Arc<B>, watcher: Arc<super::Watcher>) -> Ring {
             block,
             id("held"),
             1,
-            &super::Channel::default(),
-            &watcher,
-            "held",
+            super::Around {
+                channel: &super::Channel::default(),
+                watcher: &watcher,
+                volume: "held",
+                mapped: &mapped,
+            },
         )
     });
     let mut frontend = Frontend::from_stream(ours, 1);
@@ -773,4 +795,88 @@ fn a_vmm_that_stops_the_queues_to_save_or_stop_its_machine_gets_every_waiting_wr
     assert!(done.contains(&"write 12288".to_owned()), "{done:?}");
     drop(stopping.join().unwrap());
     serving.join().unwrap().unwrap();
+}
+
+fn seen(name: &str) -> (usize, usize) {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let mapped = maps.lines().filter(|line| line.contains(name)).count();
+    let open = std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+        .filter(|target| target.to_string_lossy().contains(name))
+        .count();
+    (mapped, open)
+}
+
+fn until_seen(name: &str, wanted: (usize, usize), within: Duration) {
+    let started = std::time::Instant::now();
+    while seen(name) != wanted {
+        assert!(
+            started.elapsed() < within,
+            "{name} is mapped and open {:?} times, not {wanted:?}",
+            seen(name)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn stuck(name: &std::ffi::CStr) -> (Ring, Arc<Gated>, Arc<super::Mapped>, (usize, usize)) {
+    let block = Arc::new(Gated::default());
+    let mapped = Arc::new(super::Mapped::default());
+    let ring = ring_with(block.clone(), watcher(), name, mapped.clone());
+    read_request(&ring.memory, 0, 8);
+    ring.submit(1);
+    while block.started.load(Ordering::SeqCst) < 1 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let before = seen(&format!("memfd:{}", name.to_str().unwrap()));
+    assert_eq!(
+        before,
+        (2, 3),
+        "the test and the server each map the memory"
+    );
+    (ring, block, mapped, before)
+}
+
+#[test]
+fn a_vmm_gone_with_a_request_stuck_in_flight_has_its_machine_s_memory_let_go_at_once() {
+    let (ring, block, _, (mapped, open)) = stuck(c"virtax-gone");
+    let Ring {
+        frontend,
+        serving,
+        memory,
+        ..
+    } = ring;
+    drop(frontend);
+    until_seen(
+        "memfd:virtax-gone",
+        (mapped - 1, open - 1),
+        Duration::from_secs(2),
+    );
+    assert!(!serving.is_finished(), "the request is still in flight");
+    block.open();
+    serving.join().unwrap().unwrap();
+    assert_eq!(memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(), 0);
+    assert_eq!(
+        memory
+            .read_obj::<u8>(GuestAddress(BUFFERS + 0x1000))
+            .unwrap(),
+        0,
+        "what the stuck request read went to memory of the server's own"
+    );
+}
+
+#[test]
+fn a_vmm_seen_gone_before_its_connection_ends_has_its_machine_s_memory_let_go_at_once() {
+    let (ring, block, mapped_memory, (mapped, open)) = stuck(c"virtax-seen-gone");
+    mapped_memory.let_go();
+    until_seen(
+        "memfd:virtax-seen-gone",
+        (mapped - 1, open - 1),
+        Duration::from_millis(500),
+    );
+    block.open();
+    drop(ring.frontend);
+    ring.serving.join().unwrap().unwrap();
 }
