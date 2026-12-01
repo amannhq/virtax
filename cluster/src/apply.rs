@@ -371,6 +371,7 @@ pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
 fn applied(state: &mut proto::State, change: Change) -> Applied {
     match change {
         Change::HoldAddresses(hold) => hold_addresses(state, hold),
+        Change::Capacity(change) => place::capacity(state, change),
         Change::CertificateIssued(issued) => public::certificate_issued(state, issued),
         Change::CertificateFailed(failed) => public::certificate_failed(state, failed),
         Change::AcmeAccount(account) => public::acme_account(state, account),
@@ -695,6 +696,7 @@ fn join(state: &mut proto::State, change: proto::JoinNode) -> Applied {
         membership: proto::Membership::Serving as i32,
         placement,
         health: proto::Health::Alive as i32,
+        ..Default::default()
     };
     state.members.push(member.clone());
     Ok(Answer::of(&member))
@@ -1583,6 +1585,9 @@ fn lines_up(point: &model::Point, ours: &[model::device::Kind]) -> Result<(), Re
     Ok(())
 }
 
+#[cfg(test)]
+mod placement_tests;
+
 fn create_machine(state: &mut proto::State, change: proto::CreateMachine) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
@@ -1610,7 +1615,20 @@ fn create_machine(state: &mut proto::State, change: proto::CreateMachine) -> App
     if let Some(point) = &start.from {
         lines_up(point, &devices)?;
     }
-    worker_at(state, &change.on)?;
+    let need = place::Need {
+        cpus: start.cpus,
+        memory: start.memory,
+    };
+    let unready = start
+        .from
+        .as_ref()
+        .filter(|point| !point.ready)
+        .and_then(|point| machine_at(state, &point.of).ok())
+        .and_then(|at| state.machines[at].on.clone());
+    let on = match unready {
+        Some(theirs) if change.on.is_empty() => place::on(state, &theirs, need, None)?,
+        _ => place::on(state, &change.on, need, None)?,
+    };
     let boot = model::device::Kind::Block(model::BlockDevice {
         name: String::from(BOOT_BLOCK),
         disk: start.disk,
@@ -1635,7 +1653,7 @@ fn create_machine(state: &mut proto::State, change: proto::CreateMachine) -> App
         shape: Some(shape),
         inside: start.inside,
         idle: change.idle,
-        on: Some(change.on),
+        on: Some(on),
         phase: Phase::Stopped as i32,
         wanted: Phase::Running as i32,
         made: change.made,
@@ -1712,15 +1730,18 @@ fn want(state: &mut proto::State, id: &str, from: &[Phase], to: Phase) -> Applie
 }
 
 fn start(state: &mut proto::State, change: proto::StartMachine) -> Applied {
-    if !change.on.is_empty() {
-        worker_at(state, &change.on)?;
-    }
-    want(state, &change.machine, &[Phase::Stopped], Phase::Running)?;
     let at = machine_at(state, &change.machine)?;
-    let machine = &mut state.machines[at];
-    if !change.on.is_empty() {
-        machine.on = Some(change.on);
+    if state.machines[at].wanted() != Phase::Stopped {
+        return Err(wrong_phase(state.machines[at].wanted()));
     }
+    let need = place::Need::of(state.machines[at].shape.as_ref());
+    let on = match (&state.machines[at].on, change.on.is_empty()) {
+        (Some(on), true) => on.clone(),
+        _ => place::on(state, &change.on, need, None)?,
+    };
+    let machine = &mut state.machines[at];
+    machine.set_wanted(Phase::Running);
+    machine.on = Some(on);
     Ok(wanted(machine))
 }
 
@@ -1735,10 +1756,11 @@ fn wake(state: &mut proto::State, change: proto::WakeMachine) -> Applied {
     if state.machines[at].wanted() != Phase::Hibernated {
         return Err(wrong_phase(state.machines[at].wanted()));
     }
-    worker_at(state, &change.on)?;
+    let need = place::Need::of(state.machines[at].shape.as_ref());
+    let on = place::on(state, &change.on, need, None)?;
     let machine = &mut state.machines[at];
     machine.set_wanted(Phase::Running);
-    machine.on = Some(change.on);
+    machine.on = Some(on);
     Ok(wanted(machine))
 }
 
@@ -1755,17 +1777,13 @@ fn move_machine(state: &mut proto::State, change: proto::MoveMachine) -> Applied
     if !matches!(wanted, Phase::Running | Phase::Paused) {
         return Err(wrong_phase(wanted));
     }
-    let worker = worker_at(state, &change.to)?;
-    let member = &state.members[worker];
-    let takes = member.membership() == proto::Membership::Serving
-        && member.health() == proto::Health::Alive
-        && member
-            .placement
-            .is_none_or(|placement| placement == proto::Placement::Included as i32);
-    if !takes || state.machines[at].on.as_deref() == Some(change.to.as_str()) {
+    let from = state.machines[at].on.clone();
+    if from.as_deref() == Some(change.to.as_str()) {
         return Err(model::NoRoom {}.into());
     }
-    state.machines[at].moving = Some(change.to);
+    let need = place::Need::of(state.machines[at].shape.as_ref());
+    let to = place::on(state, &change.to, need, from.as_deref())?;
+    state.machines[at].moving = Some(to);
     Ok(Answer::of(&state.machines[at]))
 }
 
@@ -2639,6 +2657,7 @@ mod images;
 mod order;
 #[cfg(test)]
 mod order_tests;
+mod place;
 mod pool;
 mod public;
 mod waiting;

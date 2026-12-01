@@ -61,6 +61,8 @@ message Member {
   Membership membership = 2;
   optional Placement placement = 3;
   Health health = 4;
+  uint32 cpus = 5;
+  uint64 memory_total = 6;
 }
 
 message Change {
@@ -147,6 +149,7 @@ message Change {
     ApprovePairing approve_pairing = 102;
     TakePairing take_pairing = 103;
     SetNames set_names = 104;
+    Capacity capacity = 105;
     SetOwnNames set_own_names = 97;
     GivenCertificate given_certificate = 84;
     IssueCertificate issue_certificate = 85;

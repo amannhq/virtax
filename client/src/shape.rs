@@ -1285,6 +1285,7 @@ mod tests {
             membership: cluster::Membership::Draining.into(),
             placement: Some(cluster::Placement::Excluded.into()),
             health: cluster::Health::Alive.into(),
+            ..Default::default()
         }
     }
 

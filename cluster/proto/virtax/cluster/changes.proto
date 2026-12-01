@@ -637,6 +637,12 @@ message RangeHeld {
   repeated string blocks = 4;
 }
 
+message Capacity {
+  string node = 1;
+  uint32 cpus = 2;
+  uint64 memory_total = 3;
+}
+
 message HoldAddresses {
   string node = 1;
   repeated RangeHeld held = 2;
