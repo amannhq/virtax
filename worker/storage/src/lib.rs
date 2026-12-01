@@ -69,9 +69,19 @@ const SIZES: std::time::Duration = std::time::Duration::from_secs(60);
 /// made larger is larger here without a restart.
 async fn sizes(
     pools: std::collections::HashMap<engine::PoolName, Arc<dyn engine::PoolIo>>,
+    link: Arc<link::Link>,
     stop: CancellationToken,
 ) {
+    let mut told = None;
     loop {
+        let now: std::collections::BTreeMap<String, u64> = pools
+            .iter()
+            .map(|(name, pool)| (name.as_str().to_owned(), pool.size()))
+            .collect();
+        if told.as_ref() != Some(&now) {
+            link.sizes(now.clone());
+            told = Some(now);
+        }
         tokio::select! {
             () = stop.cancelled() => return,
             () = tokio::time::sleep(SIZES) => {}
@@ -97,7 +107,7 @@ pub async fn serve(
 ) -> Result<(), Error> {
     let link = link::Link::new();
     let pools = pools::open(&config.pools)?;
-    tokio::spawn(sizes(pools.clone(), stop.clone()));
+    tokio::spawn(sizes(pools.clone(), link.clone(), stop.clone()));
     let engine = engine::Engine::new(engine::EngineConfig {
         node: engine::NodeName::from(config.node.as_str()),
         local: config.local.clone(),
