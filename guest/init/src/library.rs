@@ -106,6 +106,10 @@ async fn serve(root: &Root) -> (Ended, Handoff) {
         Handoff::default()
     });
     let machine = Machine::resume(handoff);
+    let settling = tokio::spawn(crate::settle::run({
+        let machine = Arc::clone(&machine);
+        move || machine.place().ok()
+    }));
     let replacing = Arc::new(Notify::new());
     let swap = Swap {
         library: root.library.clone(),
@@ -148,6 +152,7 @@ async fn serve(root: &Root) -> (Ended, Handoff) {
         },
         () = told => tracing::warn!("calls still open after the grace period; dropping them"),
     }
+    settling.abort();
     let reason = ended.borrow().unwrap_or(Ended::Ended);
     (reason, machine.hand_off().await)
 }

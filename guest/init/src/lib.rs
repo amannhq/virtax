@@ -12,6 +12,7 @@ mod machine;
 #[allow(dead_code)]
 mod mount;
 mod services;
+mod settle;
 mod spawn;
 mod tunnel;
 mod users;
