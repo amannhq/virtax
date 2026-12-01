@@ -984,6 +984,7 @@ impl Egress {
 }
 
 const LEAVE: u8 = 0x1d;
+const DELIVERED_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn typed(bytes: Vec<u8>) -> api::ConsoleRequest {
     api::ConsoleRequest {
@@ -1030,6 +1031,11 @@ async fn console(id: Id, cx: &mut Cx) -> Ran {
                     }
                     if left.is_some() {
                         drop(raw);
+                        drop(sender);
+                        let _ = tokio::time::timeout(DELIVERED_WITHIN, async {
+                            while let Ok(Some(_)) = answers.message().await {}
+                        })
+                        .await;
                         return Ok(0);
                     }
                 }
