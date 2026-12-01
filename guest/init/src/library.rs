@@ -92,10 +92,17 @@ pub fn run(root: Root) -> Ended {
 }
 
 fn logs() {
-    let _ = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            EnvFilter::try_from_env("VIRTAX_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    let _ = tracing_subscriber::registry()
+        .with(EnvFilter::try_from_env("VIRTAX_LOG").unwrap_or_else(|_| EnvFilter::new("info")))
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(crate::kmsg::Kmsg)
+                .with_ansi(false)
+                .without_time()
+                .with_target(false),
         )
         .try_init();
 }
@@ -112,6 +119,7 @@ async fn serve(root: &Root) -> (Ended, Handoff) {
     }
     crate::comeback::start();
     let listening = tokio::spawn(crate::comeback::listen());
+    let onlining = tokio::spawn(crate::processors::online());
     let replacing = Arc::new(Notify::new());
     let swap = Swap {
         library: root.library.clone(),
@@ -155,6 +163,7 @@ async fn serve(root: &Root) -> (Ended, Handoff) {
         () = told => tracing::warn!("calls still open after the grace period; dropping them"),
     }
     listening.abort();
+    onlining.abort();
     let reason = ended.borrow().unwrap_or(Ended::Ended);
     (reason, machine.hand_off().await)
 }

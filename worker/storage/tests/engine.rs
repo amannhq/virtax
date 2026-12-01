@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use virtax_machine::Bytes;
 use virtax_storage::engine::{
     AnyLayer, Asking, Chain, Cluster, Disk, DiskError, Engine, EngineConfig, EngineError, FilePool,
-    LayerName, MemoryLayerName, NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PageSink,
-    PageSource, Pages, PointId, PoolFailure, PoolFull, PoolIo, PoolName, ReadDone, Readability,
-    Segment, Told, Use, Volume, VolumeName, WriteDone, readability,
+    InUse, LayerName, LocalLayer, MemoryLayerName, NoSuchLayer, NoSuchPoint, NoSuchVolume,
+    NodeName, PageSink, PageSource, Pages, PointId, PoolFailure, PoolFull, PoolIo, PoolName,
+    ReadDone, Readability, Refused, Segment, Told, Use, Volume, VolumeName, WriteDone, readability,
 };
 
 const MIB: u64 = 1 << 20;
@@ -922,9 +922,28 @@ fn a_dropped_volume_is_pushed_and_given_up_and_warms_again_from_the_pool() {
         place.record.told().last(),
         Some(&Told::Dropped(volume.clone()))
     );
+    let fresh = place
+        .record
+        .told()
+        .iter()
+        .find_map(|told| match told {
+            Told::Frozen {
+                volume: frozen,
+                live,
+            } if *frozen == volume && live.as_str() != "v-1" => Some(live.clone()),
+            _ => None,
+        })
+        .expect("the written live layer is frozen when the volume is dropped");
     assert!(place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))));
+    assert!(
+        place.record.whole(&AnyLayer::Disk(LayerName::from("v-1"))),
+        "what was written to the live layer is whole in the pool once the volume is dropped"
+    );
     assert!(engine.disk(&volume).is_none());
     assert!(!layers.join("v-0").exists() && !layers.join("v-1").exists());
+    place
+        .record
+        .put("v", size, &["v-0", "v-1"], Some(fresh.as_str()), None);
     assert!(layers.join("w-0").exists());
     assert!(engine.settle(Duration::from_secs(1)));
 
@@ -938,10 +957,21 @@ fn a_dropped_volume_is_pushed_and_given_up_and_warms_again_from_the_pool() {
         .expect("drop what is not there");
 
     model.check(&engine.warm(&volume).expect("warm again on this worker"));
+    let frozen_before = place.record.told().len();
     engine.drop_volume(&volume).expect("drop");
-    place
-        .record
-        .put("v", size, &["v-0"], Some("v-1"), Some("worker-1"));
+    assert!(
+        !place.record.told()[frozen_before..]
+            .iter()
+            .any(|told| matches!(told, Told::Frozen { .. })),
+        "a live layer nothing was written to is left as it is"
+    );
+    place.record.put(
+        "v",
+        size,
+        &["v-0", "v-1"],
+        Some(fresh.as_str()),
+        Some("worker-1"),
+    );
     let other = place.worker("worker-1");
     model.check(&other.warm(&volume).expect("warm on another worker"));
 }
@@ -1869,5 +1899,68 @@ fn bring_on_the_pool() {
     println!(
         "bring on the pool: done, {} MiB moved",
         limited.moved.load(Ordering::Relaxed) / MIB
+    );
+}
+
+#[test]
+fn the_layers_kept_here_are_listed_and_forgotten_unless_a_warm_volume_uses_them() {
+    let place = Place::small();
+    let size = 16 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    place
+        .record
+        .put("w", size, &[], Some("w-0"), Some("worker-0"));
+    let memory = MemoryLayerName::try_from("m-1").expect("a name");
+    {
+        let engine = place.worker("worker-0");
+        assert_eq!(engine.local_layers().expect("the local layers"), vec![]);
+        for volume in ["v", "w"] {
+            let disk = engine.warm(&VolumeName::from(volume)).expect("warm");
+            disk.write(0, &pattern(3, 8192)).expect("a write");
+            disk.flush().expect("a flush");
+        }
+        let failing = Source {
+            pages: vec![Pages {
+                from: Bytes(0),
+                size: Bytes(8 * MIB),
+            }],
+            memory: vec![0; 8 * MIB as usize],
+            fail_after: Some(0),
+            reads: AtomicU64::new(0),
+        };
+        assert!(engine.save_memory(&memory, &failing).is_err());
+        settle(&engine);
+        engine.stop();
+    }
+    let engine = place.worker("worker-0");
+    let (v, w) = (LayerName::from("v-0"), LayerName::from("w-0"));
+    let all = vec![
+        LocalLayer::Disk(v.clone()),
+        LocalLayer::Disk(w.clone()),
+        LocalLayer::Memory(memory.clone()),
+    ];
+    assert_eq!(engine.local_layers().expect("the local layers"), all);
+
+    engine.warm(&VolumeName::from("v")).expect("warm");
+    assert_eq!(
+        engine.forget(&all).expect("forget"),
+        vec![Refused {
+            layer: LocalLayer::Disk(v.clone()),
+            by: InUse::Served,
+        }]
+    );
+    let local = place.dir.path().join("worker-0");
+    assert!(local.join("layers/v-0").exists());
+    assert!(!local.join("layers/w-0").exists());
+    assert!(!local.join("memory/m-1").exists());
+    assert_eq!(
+        engine.local_layers().expect("the local layers"),
+        vec![LocalLayer::Disk(v)]
+    );
+    assert_eq!(
+        engine.forget(&all[1..]).expect("forget what is gone"),
+        vec![]
     );
 }

@@ -1,4 +1,4 @@
-use virtax_client::{Api, Proof};
+use virtax_client::{Api, Proof, Waiting};
 
 use crate::api;
 use crate::failure::Failure;
@@ -38,12 +38,18 @@ impl Cx {
 }
 
 fn say_when_waiting(control: &Control, out: Out) {
-    let mut waiting = control.waiting_for_leader();
+    let mut waiting = control.waiting();
     tokio::spawn(async move {
+        let mut was = Waiting::default();
         while waiting.changed().await.is_ok() {
-            if *waiting.borrow_and_update() {
+            let now = *waiting.borrow_and_update();
+            if now.leader && !was.leader {
                 out.status(Status::Doing, "Waiting for a leader…");
             }
+            if now.api && !was.api {
+                out.status(Status::Doing, "Waiting for the API…");
+            }
+            was = now;
         }
     });
 }

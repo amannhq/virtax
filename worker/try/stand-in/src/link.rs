@@ -148,6 +148,7 @@ impl TryFrom<wire::Ordered> for Order {
             },
             O::Fetch(fetch) => Order::Fetch(fetch.point.into()),
             O::Drop(drop) => Order::Drop(drop.volume.into()),
+            O::Forget(_) | O::Local(_) | O::Grow(_) => return Err(()),
         })
     }
 }
@@ -176,6 +177,9 @@ fn hear(cluster: &Cluster, said: wire::talk_answer::Said) -> Option<wire::Answer
                 Some(wire::told::Told::Dropped(dropped)) => {
                     tracing::info!(volume = dropped.volume, "told dropped");
                     cluster.here(|here| here.served.insert(dropped.volume.into(), Served::Dropped));
+                }
+                Some(wire::told::Told::Local(local)) => {
+                    tracing::debug!(layers = local.layers.len(), "told the layers kept locally");
                 }
                 Some(wire::told::Told::Fetched(fetched)) => {
                     tracing::info!(
@@ -220,7 +224,7 @@ fn change(told: wire::told::Told) -> Option<Change> {
         T::Whole(whole) => Change::Whole(layer(whole.layer)?),
         T::Here(here) => Change::Here(here.layer.into()),
         T::Kept(kept) => Change::Kept(kept.point.into()),
-        T::Failed(_) | T::Warm(_) | T::Dropped(_) | T::Fetched(_) => return None,
+        T::Failed(_) | T::Warm(_) | T::Dropped(_) | T::Fetched(_) | T::Local(_) => return None,
     })
 }
 

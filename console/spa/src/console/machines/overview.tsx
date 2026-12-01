@@ -88,24 +88,6 @@ export function Overview({ machine }: { machine: Placed }) {
           }}
         />
       </Section>
-      <Section
-        title="When idle"
-        says="What virtax does with the machine by itself while no packet goes to or from any of its nets."
-        actions={
-          <Button size="small" does={() => doing(machine.id, "idle", "overview")}>
-            Change
-          </Button>
-        }
-      >
-        <Details<Placed>
-          of={machine}
-          fields={{
-            Pause: (it) => (it.idle?.pauseAfter ? `After ${it.idle.pauseAfter} seconds idle; the next packet resumes it` : "Never"),
-            Hibernate: (it) => (it.idle?.hibernateAfter ? `After ${it.idle.hibernateAfter} seconds idle` : "Never"),
-            "Wake on a connection": (it) => (it.idle?.wakeOnConnection ? "Yes, through a public port or a host" : "No"),
-          }}
-        />
-      </Section>
     </div>
   );
 }

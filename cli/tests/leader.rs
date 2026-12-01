@@ -108,3 +108,41 @@ async fn vx_says_it_waits_for_a_leader_and_then_answers() {
     );
     assert_eq!(asked.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vx_says_it_waits_for_the_api_and_then_answers() {
+    let at = "127.42.0.22";
+    let address: SocketAddr = format!("{at}:7400").parse().expect("an address");
+    let asked = Arc::new(AtomicUsize::new(0));
+    let fake = Leaderless {
+        refusals: 0,
+        asked: Arc::clone(&asked),
+    };
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let listener = TcpListener::bind(address).await.expect("a free address");
+        Server::builder()
+            .add_service(ClusterServer::new(fake))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+    });
+    let home = std::env::temp_dir().join(format!("vx-api-{}", std::process::id()));
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_vx"))
+        .args(["node", "list"])
+        .env("VIRTAX_API", at)
+        .env("VIRTAX_API_KEY", "a-key")
+        .env("HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .await
+        .expect("vx runs");
+    let stderr = String::from_utf8(output.stderr).expect("text");
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(stderr, "│ Waiting for the API…\n");
+    assert!(
+        String::from_utf8(output.stdout)
+            .expect("text")
+            .contains("c-1")
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}

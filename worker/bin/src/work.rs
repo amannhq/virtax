@@ -12,7 +12,7 @@ use virtax_vmm as vmm;
 
 use crate::cluster::Cluster;
 use crate::config::Paths;
-use crate::link::{Heard, Link, Order};
+use crate::link::{Heard, Link, LocalLayer, Order};
 use crate::maker::{ClusterHooks, Maker, Readability};
 use crate::memory::{Memory, Outcome};
 use crate::names::*;
@@ -31,6 +31,9 @@ const LETTING_GO: Duration = Duration::from_secs(10);
 const WARMING: Duration = Duration::from_secs(120);
 const DROPPING: Duration = Duration::from_secs(60);
 const FETCHING: Duration = Duration::from_secs(120);
+const LOCAL_EVERY: Duration = Duration::from_secs(60);
+const STILL_AFTER: Duration = Duration::from_secs(10);
+const MOVING_ON: Duration = Duration::from_secs(120);
 
 pub type Sockets = Arc<RwLock<BTreeMap<MachineId, PathBuf>>>;
 
@@ -94,12 +97,24 @@ struct Running {
     phase: Phase,
     telling: Option<Telling>,
     begun: Arc<AtomicBool>,
+    given: Given,
+    after: After,
 }
+
+type Given = Arc<Mutex<BTreeSet<String>>>;
+type After = Arc<Mutex<Option<virtax_init_proto::init::Hook>>>;
 
 impl Running {
     fn reached(&self, wanted: &Machine) -> bool {
         wanted.begin.is_none() || self.begun.load(Ordering::Acquire)
     }
+}
+
+struct Handed {
+    frozen: Duration,
+    saved: Duration,
+    dropped: Duration,
+    agreed: Duration,
 }
 
 struct Telling {
@@ -136,6 +151,15 @@ pub struct Worker<C, P> {
     unmade: Started,
     routed: Option<virtax_network::Routes>,
     captured: BTreeSet<PointId>,
+    asked_local: Instant,
+    absent: Option<Absent>,
+    guests: crate::services::Guests,
+}
+
+struct Absent {
+    seen: Instant,
+    position: u64,
+    layers: BTreeSet<LocalLayer>,
 }
 
 fn fresh(of: &str) -> String {
@@ -203,7 +227,18 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             unmade: Started::default(),
             routed: None,
             captured: BTreeSet::new(),
+            asked_local: Instant::now(),
+            absent: None,
+            guests: crate::services::Guests::default(),
         })
+    }
+
+    /// The guest services whose files this worker gives the machines that
+    /// have them; none unless given.
+    #[must_use]
+    pub fn with_guests(mut self, guests: crate::services::Guests) -> Self {
+        self.guests = guests;
+        self
     }
 
     fn node(&self) -> NodeName {
@@ -267,6 +302,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                             phase,
                             telling: None,
                             begun: Arc::new(AtomicBool::new(true)),
+                            given: Given::default(),
+                            after: After::default(),
                         },
                     );
                 }
@@ -316,11 +353,26 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
         }
         let here: BTreeSet<MachineId> = state.here(&node).map(|(id, _)| id.clone()).collect();
+        let kept: BTreeSet<MachineId> = self
+            .running
+            .iter()
+            .filter(|(id, running)| {
+                !here.contains(*id) && runs_elsewhere_by_mistake(&state, id, running.phase)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &kept {
+            let on = state
+                .machines
+                .get(id)
+                .and_then(|machine| machine.on.clone());
+            tracing::warn!(%id, ?on, "the state places the machine on another worker, but it runs here and nothing moved it: it is kept running here");
+        }
         let gone: Vec<MachineId> = self
             .running
             .keys()
             .chain(self.held.0.keys())
-            .filter(|id| !here.contains(*id))
+            .filter(|id| !here.contains(*id) && !kept.contains(*id))
             .cloned()
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -362,6 +414,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         if let Err(error) = self.give_up_layers() {
             tracing::error!("{error:#}");
         }
+        self.forget_layers(&state);
         if let Err(error) = self.stock().await {
             tracing::error!("{error:#}");
         }
@@ -411,7 +464,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 self.give_up_machine(id, Leaving::Stays).await?;
                 self.report(id, Phase::Stopped);
             }
-            (Some(_), Phase::Stopped) => {
+            (Some(phase), Phase::Stopped) => {
+                if phase == Phase::Running && wanted.begin.is_some() {
+                    self.shut_down(id).await;
+                }
                 self.order(id, Steer::Stop).await?;
                 self.give_up_machine(id, Leaving::Stays).await?;
                 self.report(id, Phase::Stopped);
@@ -429,6 +485,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 if self.reached(id, wanted) {
                     self.report(id, Phase::Running);
                 }
+            }
+            (Some(Phase::Running), Phase::Running)
+                if wanted.moving.as_ref().is_some_and(|to| *to != self.node()) =>
+            {
+                let to = wanted.moving.clone().expect("the machine is moving");
+                self.move_out(id, wanted, &to).await?;
             }
             (Some(phase @ (Phase::Running | Phase::Paused)), _) => {
                 if phase == Phase::Running {
@@ -460,6 +522,21 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         }
     }
 
+    async fn shut_down(&self, id: &MachineId) {
+        let Some(running) = self.running.get(id) else {
+            return;
+        };
+        let started = Instant::now();
+        match crate::inside::stop(&running.socket, crate::inside::GRACE).await {
+            Ok(()) => {
+                tracing::info!(%id, took_ms = started.elapsed().as_millis(), "init shut the machine down")
+            }
+            Err(error) => {
+                tracing::warn!(%id, "the machine is ended without init having shut it down: {error:#}")
+            }
+        }
+    }
+
     fn reached(&self, id: &MachineId, wanted: &Machine) -> bool {
         self.running
             .get(id)
@@ -477,14 +554,27 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 return;
             }
         };
-        if running
-            .telling
-            .as_ref()
-            .is_some_and(|telling| telling.told == told)
+        let missing = crate::services::guest::missing(id, &self.guests, begin, &running.given);
+        if missing.is_empty()
+            && running
+                .telling
+                .as_ref()
+                .is_some_and(|telling| telling.told == told)
         {
             return;
         }
+        let gaining = crate::services::guest::gaining(
+            id,
+            running.orders.clone(),
+            missing,
+            Arc::clone(&running.given),
+        );
         let telling = crate::inside::tell(id.0.clone(), running.socket.clone(), told.clone());
+        let (after, mut told_orders, machine) = (
+            Arc::clone(&running.after),
+            running.orders.clone(),
+            id.clone(),
+        );
         let begun = Arc::clone(&running.begun);
         let report =
             (wanted.wanted == Phase::Running && wanted.phase != Phase::Running).then(|| {
@@ -498,7 +588,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 )
             });
         let task = tokio::spawn(async move {
+            gaining.await;
             telling.await;
+            let moment = after.lock().ok().and_then(|mut after| after.take());
+            if let Some(moment) = moment {
+                crate::services::hooks::tell(&machine, &mut told_orders, moment).await;
+            }
             begun.store(true, Ordering::Release);
             if let Some((cluster, running)) = report {
                 cluster.register(running);
@@ -704,6 +799,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .await;
         match taken {
             Ok(running) => {
+                if let Ok(mut after) = running.after.lock() {
+                    *after = crate::services::hooks::after_start(state, id, wanted.from.as_ref());
+                }
                 self.sockets_insert(id, &running.socket);
                 self.running.insert(id.clone(), running);
                 self.parts.cluster.register(Change::Regions {
@@ -793,6 +891,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         state: Option<&Saved>,
     ) -> anyhow::Result<Running> {
         let (socket, mut orders) = self.spare().await?;
+        let services = self.guests.of(wanted.begin.as_deref());
         let taps = self
             .held
             .0
@@ -848,7 +947,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 state: state.map(|saved| vmm::Saved {
                     bytes: saved.0.clone(),
                 }),
-                assets: assets(&wanted.boot),
+                assets: crate::services::guest::with_parts(assets(&wanted.boot), &services),
             }),
         };
         let started = async {
@@ -857,7 +956,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .await
                 .map_err(refused("take the machine"))?;
             let busy = orders
-                .start(vmm::StartRequest {})
+                .start(vmm::StartRequest { paused: None })
                 .await
                 .map_err(refused("start the machine"))?
                 .into_inner();
@@ -871,6 +970,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 phase,
                 telling: None,
                 begun: Arc::new(AtomicBool::new(false)),
+                given: Arc::new(Mutex::new(
+                    services.into_iter().map(|(service, _)| service).collect(),
+                )),
+                after: After::default(),
             }),
             Err(error) => {
                 self.parts.processes.end(&socket).await?;
@@ -924,6 +1027,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .get_mut(id)
             .ok_or_else(|| anyhow!("{id} has no vmm here"))?;
         let was = running.phase;
+        if was == Phase::Running && found.begin.is_some() {
+            crate::services::hooks::tell(
+                id,
+                &mut running.orders,
+                virtax_init_proto::init::Hook::BeforeCapture,
+            )
+            .await;
+        }
         if was == Phase::Running {
             running
                 .orders
@@ -1107,6 +1218,131 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         Ok(())
     }
 
+    async fn move_out(
+        &mut self,
+        id: &MachineId,
+        wanted: &Machine,
+        to: &NodeName,
+    ) -> anyhow::Result<()> {
+        let point = PointId::from(fresh(&id.0));
+        let still = Instant::now();
+        tracing::info!(%id, %to, "moving the machine: it is held still");
+        let handed = match self.hand_over(id, wanted, to, &point, still).await {
+            Ok(handed) => handed,
+            Err(why) => {
+                tracing::warn!(%id, %to, "the move is called off: {why:#}");
+                self.stay(id, wanted, &format!("{why:#}")).await;
+                return Ok(());
+            }
+        };
+        let moved_on = self
+            .until(
+                MOVING_ON,
+                "the worker the machine moved to to run it",
+                |_| false,
+                |state, _| {
+                    state.machines.get(id).is_some_and(|machine| {
+                        machine.on.as_ref() == Some(to) && machine.phase == Phase::Running
+                    })
+                },
+            )
+            .await;
+        let held = still.elapsed();
+        match &moved_on {
+            Ok(()) => tracing::info!(
+                %id,
+                %to,
+                held_ms = held.as_millis(),
+                frozen_ms = handed.frozen.as_millis(),
+                saved_ms = handed.saved.as_millis(),
+                dropped_ms = handed.dropped.as_millis(),
+                agreed_ms = handed.agreed.as_millis(),
+                "the machine moved and runs there"
+            ),
+            Err(error) => {
+                tracing::warn!(%id, %to, "the machine moved but does not run there yet: {error:#}")
+            }
+        }
+        self.give_up_machine(id, Leaving::Leaves).await
+    }
+
+    async fn hand_over(
+        &mut self,
+        id: &MachineId,
+        wanted: &Machine,
+        to: &NodeName,
+        point: &PointId,
+        still: Instant,
+    ) -> anyhow::Result<Handed> {
+        let taken = self
+            .held_still(id, point, &Kept::ForTheMachineAlone)
+            .await?;
+        let frozen = still.elapsed();
+        let layers: Vec<MemoryLayerName> = taken
+            .memory
+            .iter()
+            .flat_map(|region| region.layers.iter().cloned())
+            .collect();
+        self.until(
+            STILL_AFTER.saturating_sub(still.elapsed()),
+            "the machine's memory and state to be in the pool",
+            |order| {
+                matches!(order, Order::Save(layer) if layers.contains(layer))
+                    || matches!(order, Order::Keep { point: kept, .. } if kept == point)
+            },
+            |state, heard| {
+                layers
+                    .iter()
+                    .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
+                    && heard.kept.contains(point)
+            },
+        )
+        .await?;
+        let saved = still.elapsed();
+        let volumes: Vec<VolumeName> = wanted
+            .disks
+            .iter()
+            .map(|disk| disk.volume.clone())
+            .collect();
+        self.drop_volumes(&volumes).await;
+        let dropped = still.elapsed();
+        if dropped > STILL_AFTER {
+            bail!(
+                "the machine would be held still for {} ms, more than {} ms",
+                dropped.as_millis(),
+                STILL_AFTER.as_millis()
+            );
+        }
+        self.parts
+            .cluster
+            .decide(Change::Moved {
+                machine: id.clone(),
+                to: to.clone(),
+                from: point.clone(),
+            })
+            .await
+            .map_err(|refused| anyhow!("the cluster refused the move: {refused}"))?;
+        Ok(Handed {
+            frozen,
+            saved,
+            dropped,
+            agreed: still.elapsed(),
+        })
+    }
+
+    async fn stay(&mut self, id: &MachineId, wanted: &Machine, why: &str) {
+        if let Err(error) = self.warm(&wanted.disks).await {
+            tracing::error!(%id, "the volumes of a machine whose move was called off do not warm again: {error:#}");
+        }
+        if let Err(error) = self.order(id, Steer::Resume).await {
+            tracing::error!(%id, "a machine whose move was called off does not resume: {error:#}");
+        }
+        self.parts.cluster.register(Change::Stayed {
+            machine: id.clone(),
+            why: why.to_owned(),
+        });
+    }
+
     async fn give_up_machine(&mut self, id: &MachineId, leaving: Leaving) -> anyhow::Result<()> {
         if let Some(running) = self.running.remove(id) {
             self.sockets_remove(id);
@@ -1191,6 +1427,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             match &making.step {
                 Step::Resolve(image) => self.resolve(disk, image),
                 Step::Wait => {}
+                Step::Fail(why) => {
+                    if self.unmade.first(disk, Stage::Make) {
+                        tracing::warn!(%disk, why, "the disk cannot be made");
+                        self.parts.cluster.register(Change::DiskFailed {
+                            disk: disk.clone(),
+                            why: why.clone(),
+                        });
+                    }
+                }
                 Step::Make {
                     source,
                     layer,
@@ -1391,6 +1636,59 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         Ok(())
     }
 
+    fn forget_layers(&mut self, state: &State) {
+        if self.asked_local.elapsed() >= LOCAL_EVERY {
+            self.parts.link.order(Order::Local);
+            self.asked_local = Instant::now();
+        }
+        let Some(local) = self.parts.link.heard.take_local() else {
+            return;
+        };
+        let held: BTreeSet<&MemoryLayerName> = self
+            .held
+            .0
+            .values()
+            .flat_map(|held| &held.regions)
+            .flat_map(|region| region.under.iter().chain(std::iter::once(&region.own)))
+            .chain(&self.saving)
+            .collect();
+        let absent: BTreeSet<LocalLayer> = local
+            .into_iter()
+            .filter(|layer| match layer {
+                LocalLayer::Disk(name) => !state.has_disk_layer(name),
+                LocalLayer::Memory(name) => {
+                    !state.memory.contains_key(name)
+                        && !state.in_points(name)
+                        && !held.contains(name)
+                }
+            })
+            .collect();
+        let position = self.parts.cluster.position();
+        let before = match self.absent.take() {
+            Some(before) if before.seen.elapsed() < LOCAL_EVERY => {
+                self.absent = Some(Absent {
+                    layers: before.layers.intersection(&absent).cloned().collect(),
+                    ..before
+                });
+                return;
+            }
+            before => before,
+        };
+        if let Some(before) = before
+            && position > before.position
+        {
+            let forgotten: Vec<LocalLayer> = before.layers.intersection(&absent).cloned().collect();
+            if !forgotten.is_empty() {
+                self.parts.link.order(Order::Forget(forgotten));
+            }
+        }
+        self.absent = Some(Absent {
+            seen: Instant::now(),
+            position,
+            layers: absent,
+        });
+    }
+
     async fn stock(&mut self) -> anyhow::Result<()> {
         self.spares.retain(|socket| socket.exists());
         while self.spares.len() < self.parts.spare {
@@ -1434,6 +1732,13 @@ enum Steer {
     Pause,
     Resume,
     Stop,
+}
+
+fn runs_elsewhere_by_mistake(state: &State, id: &MachineId, phase: Phase) -> bool {
+    matches!(phase, Phase::Running | Phase::Paused)
+        && state.machines.get(id).is_some_and(|machine| {
+            matches!(machine.wanted, Phase::Running | Phase::Paused) && machine.on.is_some()
+        })
 }
 
 fn idle_volumes(

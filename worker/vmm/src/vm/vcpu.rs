@@ -22,6 +22,7 @@ pub enum Wanted {
 struct GateState {
     wanted: Wanted,
     parked: usize,
+    present: Vec<bool>,
 }
 
 pub struct Gate {
@@ -30,11 +31,26 @@ pub struct Gate {
 }
 
 impl Gate {
-    pub fn new(wanted: Wanted) -> Self {
+    pub fn new(wanted: Wanted, present: Vec<bool>) -> Self {
         Self {
-            state: Mutex::new(GateState { wanted, parked: 0 }),
+            state: Mutex::new(GateState {
+                wanted,
+                parked: 0,
+                present,
+            }),
             changed: Condvar::new(),
         }
+    }
+
+    pub fn set_present(&self, id: usize, present: bool) {
+        if let Some(slot) = lock(&self.state).present.get_mut(id) {
+            *slot = present;
+        }
+        self.changed.notify_all();
+    }
+
+    pub fn present(&self) -> Vec<bool> {
+        lock(&self.state).present.clone()
     }
 
     pub fn set(&self, wanted: Wanted) {
@@ -46,11 +62,21 @@ impl Gate {
         lock(&self.state).wanted
     }
 
-    fn park(&self) -> Wanted {
+    fn wanted_by(&self, id: usize) -> Wanted {
+        let state = lock(&self.state);
+        match state.wanted {
+            Wanted::Run if !state.present.get(id).copied().unwrap_or(false) => Wanted::Pause,
+            wanted => wanted,
+        }
+    }
+
+    fn park(&self, id: usize) -> Wanted {
         let mut state = lock(&self.state);
         state.parked += 1;
         self.changed.notify_all();
-        while state.wanted == Wanted::Pause {
+        while state.wanted == Wanted::Pause
+            || (state.wanted == Wanted::Run && !state.present.get(id).copied().unwrap_or(false))
+        {
             state = self
                 .changed
                 .wait(state)
@@ -123,12 +149,12 @@ pub struct Processors {
 
 impl Processors {
     pub fn start(
+        gate: Arc<Gate>,
         vcpus: Vec<VcpuFd>,
         buses: Arc<Buses>,
         endings: UnboundedSender<Ending>,
     ) -> std::io::Result<Self> {
         install();
-        let gate = Arc::new(Gate::new(Wanted::Run));
         let vcpus: Vec<Vcpu> = vcpus
             .into_iter()
             .map(|vcpu| Arc::new(Mutex::new(vcpu)))
@@ -140,7 +166,7 @@ impl Processors {
             let endings = endings.clone();
             let thread = std::thread::Builder::new()
                 .name(format!("virtax-cpu-{id}"))
-                .spawn(move || run(vcpu, &gate, &buses, &endings))?;
+                .spawn(move || run(id, vcpu, &gate, &buses, &endings))?;
             running.push(Processor { thread });
         }
         Ok(Self {
@@ -154,7 +180,11 @@ impl Processors {
         &self.vcpus
     }
 
-    fn kick(&self) {
+    pub fn present(&self) -> Vec<bool> {
+        self.gate.present()
+    }
+
+    pub fn kick(&self) {
         for processor in &self.running {
             // SAFETY: the thread has not been joined, so its pthread_t is valid; the signal's handler is installed.
             unsafe { libc::pthread_kill(processor.thread.as_pthread_t(), kick_signal()) };
@@ -204,14 +234,14 @@ fn settle(vcpu: &mut VcpuFd) {
     vcpu.set_kvm_immediate_exit(0);
 }
 
-fn run(cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSender<Ending>) {
+fn run(id: usize, cell: Vcpu, gate: &Gate, buses: &Buses, endings: &UnboundedSender<Ending>) {
     RUN.with(|run| run.set(lock(&cell).get_kvm_run()));
     let ending = loop {
-        match gate.wanted() {
+        match gate.wanted_by(id) {
             Wanted::Run => {}
             Wanted::Pause => {
                 settle(&mut lock(&cell));
-                match gate.park() {
+                match gate.park(id) {
                     Wanted::Stop => break None,
                     _ => continue,
                 }

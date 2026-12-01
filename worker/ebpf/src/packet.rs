@@ -10,7 +10,7 @@ pub const ARP: [u8; 2] = [0x08, 0x06];
 
 const ETHERNET: usize = size_of::<Ethernet>();
 const LONGEST_IPV4: usize = 60;
-const HEADERS: usize = ETHERNET + LONGEST_IPV4 + size_of::<Ports>();
+const HEADERS: usize = ETHERNET + LONGEST_IPV4 + size_of::<Tcp>();
 const FRAGMENT_OFFSET: u16 = 0x1fff;
 
 #[repr(C)]
@@ -62,6 +62,21 @@ impl sealed::Header for Ethernet {}
 impl sealed::Header for Ipv4 {}
 impl sealed::Header for Arp {}
 impl sealed::Header for Ports {}
+impl sealed::Header for Tcp {}
+
+#[repr(C)]
+pub struct Tcp {
+    pub ports: Ports,
+    pub sequence: [u8; 4],
+    pub acknowledged: [u8; 4],
+    pub offset: u8,
+    pub flags: u8,
+}
+
+pub mod tcp {
+    pub const FIN: u8 = 0x01;
+    pub const RST: u8 = 0x04;
+}
 
 #[derive(Clone, Copy)]
 pub struct Frame {
@@ -151,6 +166,16 @@ impl Packet {
             protocol: self.ip.protocol,
             _pad: [0; 3],
         })
+    }
+
+    pub fn tcp_flags(&self) -> u8 {
+        let first = u16::from_be_bytes(self.ip.fragment) & FRAGMENT_OFFSET == 0;
+        if self.ip.protocol != protocol::TCP || !first {
+            return 0;
+        }
+        self.frame
+            .header::<Tcp>(self.transport)
+            .map_or(0, |tcp| tcp.flags)
     }
 
     pub fn ports(&self) -> Option<Ports> {

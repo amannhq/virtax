@@ -16,13 +16,27 @@ pub trait Cluster: Send + Sync + 'static {
 
     fn changes(&self) -> watch::Receiver<u64>;
 
+    fn position(&self) -> u64;
+
     fn register(&self, change: Change);
+
+    fn decide(&self, change: Change) -> impl Future<Output = Result<(), String>> + Send;
 
     fn grant(&self, layer: &AnyLayer) -> impl Future<Output = Result<Placed, Refused>> + Send;
 
     fn usage(&self, usage: Usage) -> impl Future<Output = ()> + Send;
 
     fn routes(&self, _tap: &dyn Fn(&str, &str) -> String) -> Option<virtax_network::Routes> {
+        None
+    }
+
+    /// The machine placed on this node that has `address` on one of its nets.
+    fn placed_at(&self, _address: &str) -> Option<virtax_cluster::proto::Placed> {
+        None
+    }
+
+    /// The value of the secret `name` of the store `store`, when it exists.
+    fn secret(&self, _store: &str, _name: &str) -> Option<Vec<u8>> {
         None
     }
 }
@@ -112,6 +126,10 @@ impl Cluster for Local {
         self.changed.subscribe()
     }
 
+    fn position(&self) -> u64 {
+        *self.changed.borrow()
+    }
+
     fn register(&self, change: Change) {
         proposing(&reported::reporting(&change));
         match self.change(|state| state.apply(&change)) {
@@ -120,6 +138,15 @@ impl Cluster for Local {
                 tracing::warn!(?change, %refused, "the cluster turned a change down")
             }
             Err(error) => tracing::error!(?change, "cannot keep the state: {error:#}"),
+        }
+    }
+
+    async fn decide(&self, change: Change) -> Result<(), String> {
+        proposing(&reported::reporting(&change));
+        match self.change(|state| state.apply(&change)) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(refused)) => Err(refused.to_string()),
+            Err(error) => Err(format!("cannot keep the state: {error:#}")),
         }
     }
 

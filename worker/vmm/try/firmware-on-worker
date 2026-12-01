@@ -1,0 +1,73 @@
+#!/bin/bash
+set -euo pipefail
+export PATH="$PATH:/usr/sbin:/sbin"
+
+firmware_url=https://github.com/cloud-hypervisor/edk2/releases/download/ch-97eeb7b09/CLOUDHV.fd
+firmware_sha256=dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624
+image_url=https://cloud.debian.org/images/cloud/bookworm/20261117-2665/debian-12-genericcloud-amd64-20261117-2665.tar.xz
+image_sha256=8a10598199974c0000fb04b7b32a995acadb3cc6dd6eeb61fd42ae3bb9388761
+
+host=${1:-worker-0}
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}/firmware
+work=/var/tmp/virtax-inside/firmware
+tap=virtax-inside0
+
+fetch() {
+    if ! echo "$2  $3" | sha256sum --check --status 2>/dev/null; then
+        curl -fsSL --retry 3 -o "$3" "$1"
+        echo "$2  $3" | sha256sum --check --quiet
+    fi
+}
+
+mkdir -p "$cache"
+fetch "$firmware_url" "$firmware_sha256" "$cache/CLOUDHV.fd"
+fetch "$image_url" "$image_sha256" "$cache/image.tar.xz"
+
+seed=$(mktemp -d)
+trap 'rm -rf "$seed"' EXIT
+cat >"$seed/meta-data" <<'META'
+instance-id: virtax-inside-firmware
+local-hostname: virtax-inside
+META
+cat >"$seed/user-data" <<'USER'
+#cloud-config
+password: virtax
+chpasswd: {expire: false}
+runcmd:
+  - "echo virtax-try: cloud-init ran > /dev/ttyS0"
+USER
+genisoimage -quiet -output "$seed/seed.iso" -volid cidata -joliet -rock "$seed/user-data" "$seed/meta-data"
+
+cd "$repository"
+test=$(cargo test --release --package virtax-vmm --test firmware --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/firmware-[^"]*"' | cut -d'"' -f4)
+
+ssh "$host" "test ! -e $work && mkdir -p $work"
+scp -q "$test" "$cache/CLOUDHV.fd" "$cache/image.tar.xz" "$seed/seed.iso" "$host:$work/"
+ssh "$host" sudo bash -s -- "$(basename "$test")" <<REMOTE
+set -euo pipefail
+cleanup() {
+    ip link del $tap 2>/dev/null || true
+    rm -rf $work
+    rmdir /var/tmp/virtax-inside 2>/dev/null || true
+}
+trap cleanup EXIT
+tar -xSJf $work/image.tar.xz -C $work
+rm $work/image.tar.xz
+ip tuntap add dev $tap mode tap multi_queue vnet_hdr
+ip link set $tap up
+cd $work
+TMPDIR=$work \
+VIRTAX_LOG=\${VIRTAX_LOG:-info} \
+VIRTAX_TRY_FIRMWARE=$work/CLOUDHV.fd \
+VIRTAX_TRY_DISK=$work/disk.raw \
+VIRTAX_TRY_SEED=$work/seed.iso \
+VIRTAX_TRY_TAP=$tap \
+VIRTAX_TRY_ADDRESS=10.255.77.2 \
+VIRTAX_TRY_CARRIED_ADDRESS=10.255.77.3 \
+VIRTAX_TRY_CPUS=${VIRTAX_TRY_CPUS:-2} \
+VIRTAX_TRY_MEMORY_MIB=${VIRTAX_TRY_MEMORY_MIB:-2048} \
+    ./"\$1" --ignored --nocapture
+REMOTE

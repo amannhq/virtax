@@ -15,7 +15,7 @@ pub use proof::{Carry, InvalidProof, Proof};
 pub use route::Route;
 pub use virtax_cluster::proto::Control;
 pub use virtax_control_api as api;
-pub use wait::LEADER_WAIT;
+pub use wait::{LEADER_WAIT, Waiting};
 
 pub type Link = InterceptedService<Route, Carry>;
 
@@ -93,8 +93,8 @@ impl Services {
         self.route.clone()
     }
 
-    pub fn waiting_for_leader(&self) -> tokio::sync::watch::Receiver<bool> {
-        self.route.waiting_for_leader()
+    pub fn waiting(&self) -> tokio::sync::watch::Receiver<Waiting> {
+        self.route.waiting()
     }
 }
 

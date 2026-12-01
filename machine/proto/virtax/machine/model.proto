@@ -44,6 +44,10 @@ message OverLimit {
   What what = 1;
 }
 
+message NotAName {
+  string name = 1;
+}
+
 message Network {
   string id = 1;
   string name = 2;

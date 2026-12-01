@@ -47,6 +47,7 @@ export function Devices({ machine }: { machine: Placed }) {
     { heading: "Network", shows: (net) => <Quiet words={net.network} does={() => go({ at: "networks", open: net.network })} />, waits: "id", mono: true },
     { heading: "Address", shows: (net) => net.address && <CopyText value={net.address} />, waits: "id", mono: true },
     { heading: "May send out", shows: (net) => egressWords(net.egress), waits: "word" },
+    { heading: "Names", shows: (net) => (net.names ?? []).join(", "), waits: "word", mono: true },
   ];
 
   return (
@@ -85,7 +86,7 @@ export function Devices({ machine }: { machine: Placed }) {
           again={asTheMachineHasThem}
         />
       </Section>
-      <Section title="Nets" says="Each network card the machine has: the network it is on, its address, and what it may send to the outside.">
+      <Section title="Nets" says="Each network card the machine has: the network it is on, its address, what it may send to the outside, and the names other machines on its network find it by.">
         <DataTable<NetDevice>
           rows={{ state: "ready", value: nets }}
           noun={["net", "nets"]}
@@ -95,6 +96,7 @@ export function Devices({ machine }: { machine: Placed }) {
           columns={netColumns}
           actions={(net) => [
             { label: "Change what it may send out", does: async () => doing(machine.id, { egress: net.name }, "devices") },
+            { label: "Change its names", does: async () => doing(machine.id, { names: net.name }, "devices") },
             "line",
             {
               label: "Unplug",

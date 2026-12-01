@@ -69,6 +69,21 @@ impl fmt::Display for AnyLayer {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LocalLayer {
+    Disk(LayerName),
+    Memory(MemoryLayerName),
+}
+
+impl fmt::Display for LocalLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LocalLayer::Disk(layer) => write!(f, "disk layer {layer}"),
+            LocalLayer::Memory(layer) => write!(f, "memory layer {layer}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chain {
     pub frozen: Vec<LayerName>,
@@ -116,6 +131,7 @@ pub enum Told {
     Kept(PointId),
     Fetched { point: PointId, state: Vec<u8> },
     Dropped(VolumeName),
+    Local(Vec<LocalLayer>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

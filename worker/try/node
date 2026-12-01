@@ -77,6 +77,13 @@ node_down() {
         "$bin"/*) kill -9 "$pid" 2>/dev/null ;;
         esac
     done
+    for user in $(getent passwd | cut -d: -f1 | grep '^virtax-'); do
+        pkill -TERM -u "$user" 2>/dev/null
+    done
+    sleep 1
+    for user in $(getent passwd | cut -d: -f1 | grep '^virtax-'); do
+        pkill -KILL -u "$user" 2>/dev/null && say "the host service of $user is ended"
+    done
     for device in $(ip -o link show | grep -oE 'virtax-x[0-9a-f]+' | sort -u); do
         ip link del "$device" 2>/dev/null
     done

@@ -2,6 +2,7 @@ import * as grpc from "@grpc/grpc-js";
 import * as loader from "@grpc/proto-loader";
 import protobuf from "protobufjs";
 import { lookup } from "node:dns/promises";
+import { connect as handshake } from "node:tls";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -82,6 +83,7 @@ const protoRoots = [
   join(repository, "control", "api", "proto"),
   join(repository, "machine", "proto"),
   join(repository, "cluster", "proto"),
+  join(repository, "guest", "init", "proto"),
   join(packageRoot, "proto"),
 ].filter((root) => existsSync(root));
 
@@ -106,6 +108,17 @@ function load(): { root: protobuf.Root; definition: loader.PackageDefinition } {
   root.loadSync(protoFiles(), { keepCase: true });
   root.resolveAll();
   return { root, definition: loader.fromJSON(root.toJSON(), { keepCase: true, ...conversion }) };
+}
+
+export function serviceIn(file: string, name: string): Record<string, Method> {
+  const root = new protobuf.Root();
+  root.resolvePath = (_origin, target) => resolve(target);
+  root.loadSync([file], { keepCase: true });
+  root.resolveAll();
+  const definition = loader.fromJSON(root.toJSON(), { keepCase: true, ...conversion });
+  const found = definition[name];
+  if (found === undefined || "format" in found) throw notInApi(name);
+  return found as unknown as Record<string, Method>;
 }
 
 let loaded: ReturnType<typeof load> | undefined;
@@ -159,7 +172,7 @@ const statusType = protobuf.Root.fromJSON({
   },
 }).lookupType("google.rpc.Status");
 
-function failureOf(error: grpc.ServiceError): VirtaxError {
+export function failureOf(error: grpc.ServiceError): VirtaxError {
   const cls = classes[error.code];
   const detail = detailOf(error.metadata?.get("grpc-status-details-bin")[0]);
   if (cls === undefined) {
@@ -227,13 +240,16 @@ function noLeader(error: grpc.ServiceError): boolean {
 }
 
 class Waiting {
-  #first: number | undefined;
+  readonly #started = Date.now();
   #pause = firstPause;
+
+  left(): number {
+    return this.#started + leaderWaitNow - Date.now();
+  }
 
   again(error: grpc.ServiceError): number | undefined {
     if (!noLeader(error)) return undefined;
-    this.#first ??= Date.now();
-    if (Date.now() - this.#first + this.#pause > leaderWaitNow) return undefined;
+    if (this.left() < this.#pause) return undefined;
     const pause = this.#pause;
     this.#pause = Math.min(this.#pause * 2, longestPause);
     return pause;
@@ -251,6 +267,35 @@ function pausing(ms: number, signal: AbortSignal | undefined): Promise<boolean> 
     const stop = () => done(false);
     const timer = setTimeout(() => done(true), ms);
     signal?.addEventListener("abort", stop, { once: true });
+  });
+}
+
+const untrustedCodes = new Set([
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "CERT_UNTRUSTED",
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "CERT_REVOKED",
+  "CERT_SIGNATURE_FAILURE",
+]);
+
+function certificateOf(host: string, port: number, roots: Buffer | undefined): Promise<"untrusted" | "misnamed" | undefined> {
+  return new Promise((resolve) => {
+    const socket = handshake({ host, port, servername: host, ALPNProtocols: ["h2"], ...(roots === undefined ? {} : { ca: roots }) }, () => {
+      socket.destroy();
+      resolve(undefined);
+    });
+    socket.setTimeout(2_000, () => {
+      socket.destroy();
+      resolve(undefined);
+    });
+    socket.on("error", (error: NodeJS.ErrnoException) => {
+      resolve(error.code === "ERR_TLS_CERT_ALTNAME_INVALID" ? "misnamed" : untrustedCodes.has(error.code ?? "") ? "untrusted" : undefined);
+    });
   });
 }
 
@@ -329,13 +374,46 @@ export class Wire {
     return client;
   }
 
+  async #ready(waiting: Waiting, signal: AbortSignal | undefined): Promise<grpc.Client> {
+    let probed = false;
+    for (;;) {
+      const client = this.#client();
+      const slice = Math.min(waiting.left(), 1_000);
+      const ready = slice > 0 && (await new Promise<boolean>((resolve) => client.waitForReady(Date.now() + slice, (error) => resolve(!error))));
+      if (ready) return client;
+      if (this.#outside !== undefined && !probed) {
+        probed = true;
+        const refused = await certificateOf(this.#outside, outside.port, outside.roots);
+        if (refused !== undefined) throw this.#plain(refused);
+      }
+      if (this.#closed || signal?.aborted || waiting.left() <= 0) throw this.#plain("does-not-answer");
+      if (this.#outside === undefined) {
+        if (this.#leader !== undefined) this.#leader = undefined;
+        else this.#next += 1;
+      }
+    }
+  }
+
+  #plain(what: "does-not-answer" | "broke" | "untrusted" | "misnamed"): VirtaxError {
+    const at = this.#outside === undefined ? undefined : `the API at ${this.#outside}`;
+    const messages = {
+      "does-not-answer": at === undefined ? "no control node of the API answers" : `${at} does not answer`,
+      broke: at === undefined ? "the connection to a control node broke before it answered" : `the connection to ${at} broke before it answered`,
+      untrusted: `${at} shows a certificate that is not trusted here`,
+      misnamed: `${at} shows a certificate for another name`,
+    };
+    const message = messages[what];
+    return new VirtaxError({ class: "unavailable", code: "unreachable", proposed: true, message });
+  }
+
   #failed(error: grpc.ServiceError): VirtaxError {
+    const local = error.code === grpc.status.UNAVAILABLE && !error.metadata?.get("content-type").length;
     if (this.#outside === undefined && error.code === grpc.status.UNAVAILABLE && !error.metadata?.get("grpc-status-details-bin").length) {
       if (this.#leader !== undefined) this.#leader = undefined;
       else this.#next += 1;
       if (!this.#closed) void this.findLeader();
     }
-    return failureOf(error);
+    return local ? this.#plain("broke") : failureOf(error);
   }
 
   #options(cancel?: Cancel): { call: grpc.CallOptions; signal: AbortSignal | undefined } {
@@ -352,12 +430,19 @@ export class Wire {
     watching?.started(operation);
     const waiting = new Waiting();
     return new Promise((resolve, reject) => {
-      const attempt = () => {
-        const call = this.#client().makeUnaryRequest(found.path, found.requestSerialize, found.responseDeserialize, request, this.#metadata, options, (error, answer) => {
+      const attempt = async () => {
+        let client: grpc.Client;
+        try {
+          client = await this.#ready(waiting, signal);
+        } catch (failure) {
+          watching?.failed(operation, failure as VirtaxError);
+          return reject(failure);
+        }
+        const call = client.makeUnaryRequest(found.path, found.requestSerialize, found.responseDeserialize, request, this.#metadata, options, (error, answer) => {
           signal?.removeEventListener("abort", abort);
           const pause = error ? waiting.again(error) : undefined;
           if (error && pause !== undefined && !this.#closed) {
-            void pausing(pause, signal).then((going) => (going && !this.#closed ? attempt() : give(error)));
+            void pausing(pause, signal).then((going) => (going && !this.#closed ? void attempt() : give(error)));
           } else if (error) {
             give(error);
           } else {
@@ -373,7 +458,7 @@ export class Wire {
         watching?.failed(operation, failure);
         reject(failure);
       };
-      attempt();
+      void attempt();
     });
   }
 
@@ -384,7 +469,29 @@ export class Wire {
     const watching = watcher;
     watching?.started(operation);
     return new Promise((resolve, reject) => {
-      const call = this.#client().makeClientStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, this.#metadata, options, (error, answer) => {
+      void this.#ready(new Waiting(), signal).then(
+        (client) => this.#uploading(client, found, options, signal, operation, watching, requests, resolve, reject),
+        (failure: VirtaxError) => {
+          watching?.failed(operation, failure);
+          reject(failure);
+        },
+      );
+    });
+  }
+
+  #uploading(
+    client: grpc.Client,
+    found: Method,
+    options: grpc.CallOptions,
+    signal: AbortSignal | undefined,
+    operation: string,
+    watching: Watcher | undefined,
+    requests: AsyncIterable<object> | Iterable<object>,
+    resolve: (answer: unknown) => void,
+    reject: (error: unknown) => void,
+  ): void {
+    {
+      const call = client.makeClientStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, this.#metadata, options, (error, answer) => {
         signal?.removeEventListener("abort", abort);
         if (error) {
           const failure = this.#failed(error);
@@ -408,18 +515,20 @@ export class Wire {
           reject(error);
         }
       })();
-    });
+    }
   }
 
   stream(service: string, name: string, request: object, cancel?: Cancel): AsyncIterable<any> {
     const found = method(service, name);
     const { call: options, signal } = this.#options(cancel);
-    const open = () => {
-      const call = this.#client().makeServerStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, request, this.#metadata, options);
+    const waiting = new Waiting();
+    const open = async () => {
+      const client = await this.#ready(waiting, signal);
+      const call = client.makeServerStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, request, this.#metadata, options);
       call.on("error", () => {});
       return call;
     };
-    return this.#answers(`${service}.${name}`, open(), signal, open);
+    return this.#answers(`${service}.${name}`, open, signal, waiting, true);
   }
 
   duplex(service: string, name: string, cancel?: Cancel): Duplex {
@@ -428,7 +537,7 @@ export class Wire {
     const call = this.#client().makeBidiStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, this.#metadata, options);
     call.on("error", () => {});
     return {
-      answers: this.#answers(`${service}.${name}`, call, signal),
+      answers: this.#answers(`${service}.${name}`, async () => call, signal, new Waiting(), false),
       send: (request) =>
         new Promise<void>((resolve, reject) => {
           call.write(request, (error: Error | null | undefined) => (error ? reject(error) : resolve()));
@@ -442,18 +551,19 @@ export class Wire {
 
   async *#answers(
     operation: string,
-    first: grpc.ClientReadableStream<unknown> | grpc.ClientDuplexStream<unknown, unknown>,
+    open: () => Promise<grpc.ClientReadableStream<unknown> | grpc.ClientDuplexStream<unknown, unknown>>,
     signal: AbortSignal | undefined,
-    again?: () => grpc.ClientReadableStream<unknown>,
+    waiting: Waiting,
+    again: boolean,
   ): AsyncGenerator<any> {
-    let call = first;
-    const abort = () => call.cancel();
+    let call: grpc.ClientReadableStream<unknown> | grpc.ClientDuplexStream<unknown, unknown> | undefined;
+    const abort = () => call?.cancel();
     signal?.addEventListener("abort", abort, { once: true });
     const watching = watcher;
     watching?.started(operation);
     let failed = false;
-    const waiting = new Waiting();
     try {
+      call = await open();
       for (;;) {
         let answered = false;
         try {
@@ -465,10 +575,15 @@ export class Wire {
         } catch (error) {
           const pause = again && !answered && !signal?.aborted ? waiting.again(error as grpc.ServiceError) : undefined;
           if (pause === undefined || !(await pausing(pause, signal)) || this.#closed) throw error;
-          call = again!();
+          call = await open();
         }
       }
     } catch (error) {
+      if (error instanceof VirtaxError) {
+        failed = true;
+        watching?.failed(operation, error);
+        throw error;
+      }
       if (signal?.aborted && (error as grpc.ServiceError).code === grpc.status.CANCELLED) return;
       const failure = this.#failed(error as grpc.ServiceError);
       failed = true;
@@ -477,7 +592,7 @@ export class Wire {
     } finally {
       if (!failed) watching?.answered(operation, undefined);
       signal?.removeEventListener("abort", abort);
-      call.cancel();
+      call?.cancel();
     }
   }
 

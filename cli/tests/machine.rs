@@ -3,11 +3,13 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
 
+use std::sync::Mutex;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::BoxStream;
+
 use tonic::{Code, Request, Response, Status, Streaming, async_trait};
 use virtax_cluster::proto::{Placed, Wanted};
 use virtax_control_api::fs as f;
@@ -32,7 +34,9 @@ fn placed() -> Placed {
     Placed {
         id: "m-1".to_owned(),
         name: "web".to_owned(),
+        waiting: None,
         from: None,
+        moving: None,
         shape: Some(model::Shape {
             cpus: 2,
             memory: 2 << 30,
@@ -117,12 +121,22 @@ fn entry(name: &str, kind: f::EntryType, size: u64) -> f::Entry {
 
 struct Fake;
 
+type Stopped = (String, Option<bool>, Option<u64>);
+
+static STOPPED: Mutex<Vec<Stopped>> = Mutex::new(Vec::new());
+
 #[async_trait]
 impl m::machine_server::Machine for Fake {
     async fn get(&self, request: Request<m::GetRequest>) -> Result<Response<Placed>, Status> {
         let machine = request.into_inner().machine;
         if machine == "m-1" {
             Ok(Response::new(placed()))
+        } else if machine == "m-moving" {
+            Ok(Response::new(Placed {
+                id: machine,
+                moving: Some("worker-2".to_owned()),
+                ..placed()
+            }))
         } else {
             Err(no_such_machine(&machine))
         }
@@ -170,6 +184,18 @@ impl m::machine_server::Machine for Fake {
             }
         }
         Ok(Response::new(machine))
+    }
+
+    async fn stop(&self, request: Request<m::StopRequest>) -> Result<Response<Wanted>, Status> {
+        let request = request.into_inner();
+        STOPPED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((request.machine.clone(), request.force, request.grace));
+        Ok(Response::new(Wanted {
+            machine: request.machine,
+            wanted: model::Phase::Stopped.into(),
+        }))
     }
 
     async fn start(&self, request: Request<m::StartRequest>) -> Result<Response<Wanted>, Status> {
@@ -379,7 +405,6 @@ fn the_group_lists_its_commands() {
         "resume",
         "hibernate",
         "wake",
-        "idle",
         "capture",
         "move",
         "resize",
@@ -415,7 +440,7 @@ fn a_command_says_its_words() {
     );
     let usage = text(&offline(&["machine", "create", "--help"]).stdout);
     assert!(usage.contains("restart-on-failure"));
-    assert!(usage.contains("--wake-on-connection"));
+    assert!(!usage.contains("idle"));
 }
 
 #[test]
@@ -486,7 +511,6 @@ async fn get_shows_a_machine() {
         User: www
 When it ends: restart
    Variables: PORT=80
-        Idle: pause after 10m, wake on a connection
       Labels: team=web
 
 "
@@ -751,4 +775,42 @@ fn known_as_names_a_net_the_machine_is_given() {
     ]);
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(text(&output.stderr), "error: --known-as is for a net\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_sends_force_and_grace() {
+    let api = serve(43).await;
+    for words in [
+        &["machine", "stop", "m-stop-1"][..],
+        &["machine", "stop", "m-stop-2", "--force"],
+        &["machine", "stop", "m-stop-3", "--grace", "1m30s"],
+    ] {
+        let output = vx(api, words, b"").await;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    }
+    let stopped = STOPPED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    for expected in [
+        ("m-stop-1".to_owned(), None, None),
+        ("m-stop-2".to_owned(), Some(true), None),
+        ("m-stop-3".to_owned(), None, Some(90)),
+    ] {
+        assert!(stopped.contains(&expected), "{expected:?} in {stopped:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_shows_where_a_machine_is_moving_to() {
+    let api = serve(44).await;
+    let output = vx(api, &["machine", "get", "m-moving"], b"").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("Worker: worker-1\n   Moving to: worker-2\n"),
+        "{}",
+        text(&output.stdout)
+    );
+    let output = vx(api, &["machine", "get", "m-1"], b"").await;
+    assert!(!text(&output.stdout).contains("Moving to"));
 }

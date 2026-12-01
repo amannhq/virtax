@@ -20,6 +20,8 @@ use crate::maker::{Hooks, Made as MadeDisk, Maker};
 use crate::memory::Made;
 use crate::state::{Boot, Net, Shape, Source, Step, Stretch, Wanted};
 
+mod services;
+
 const MIB: u64 = 1 << 20;
 
 #[derive(Default)]
@@ -122,7 +124,9 @@ struct Held {
 type Begun = Arc<Mutex<Vec<init::BeginRequest>>>;
 
 #[derive(Clone, Default)]
-struct FakeVmm(Arc<Mutex<Held>>, Begun, Silent);
+struct FakeVmm(Arc<Mutex<Held>>, Begun, Silent, Stops);
+
+type Stops = Arc<Mutex<Vec<f64>>>;
 
 type Silent = Arc<std::sync::atomic::AtomicBool>;
 
@@ -236,6 +240,19 @@ impl Vmm for FakeVmm {
             .into_inner()
             .message()
             .await?
+            .ok_or_else(|| Status::invalid_argument("init is asked nothing"))?;
+        if said.method == "/virtax.init.Init/Stop" {
+            let stop = init::StopRequest::decode(said.said.unwrap_or_default().bytes.as_slice())
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            self.3.lock().unwrap().push(stop.grace);
+            let answer = init::StopAnswer { stopped: true };
+            return Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
+                vmm::Characters {
+                    bytes: answer.encode_to_vec(),
+                },
+            )]))));
+        }
+        let said = Some(said)
             .filter(|said| said.method == "/virtax.init.Init/Begin")
             .and_then(|said| said.said)
             .ok_or_else(|| Status::invalid_argument("init is asked nothing it knows"))?;
@@ -258,6 +275,7 @@ struct FakeProcesses {
     running: Arc<Mutex<BTreeMap<PathBuf, (CancellationToken, FakeVmm)>>>,
     begun: Begun,
     silent: Silent,
+    stops: Stops,
 }
 
 impl FakeProcesses {
@@ -284,7 +302,12 @@ impl Processes for FakeProcesses {
 
     fn spawn(&self, socket: &Path) -> anyhow::Result<()> {
         let stop = CancellationToken::new();
-        let vmm = FakeVmm(Arc::default(), self.begun.clone(), self.silent.clone());
+        let vmm = FakeVmm(
+            Arc::default(),
+            self.begun.clone(),
+            self.silent.clone(),
+            self.stops.clone(),
+        );
         self.running
             .lock()
             .unwrap()
@@ -317,6 +340,13 @@ impl Processes for FakeProcesses {
 struct FakeStorage {
     cluster: Arc<Local>,
     kept: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    here: Arc<Mutex<Here>>,
+}
+
+#[derive(Default)]
+struct Here {
+    local: Vec<wire::AnyLayer>,
+    forgotten: Vec<wire::AnyLayer>,
 }
 
 type Told = Result<wire::TalkAnswer, Status>;
@@ -386,7 +416,21 @@ impl FakeStorage {
                 .into_iter()
                 .map(|layer| told(wire::told::Told::Here(wire::TellHere { layer })))
                 .collect(),
+            O::Forget(forget) => {
+                let mut here = self.here.lock().unwrap();
+                here.local.retain(|layer| !forget.layers.contains(layer));
+                here.forgotten.extend(forget.layers);
+                vec![]
+            }
+            O::Local(wire::OrderLocal {}) => vec![self.local()],
+            O::Grow(_) => vec![],
         }
+    }
+
+    fn local(&self) -> Told {
+        told(wire::told::Told::Local(wire::TellLocal {
+            layers: self.here.lock().unwrap().local.clone(),
+        }))
     }
 }
 
@@ -399,6 +443,10 @@ impl StorageLink for FakeStorage {
         let mut from_worker = request.into_inner();
         let (saying, said) = mpsc::channel(64);
         let storage = self.clone();
+        saying
+            .send(storage.local())
+            .await
+            .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
         tokio::spawn(async move {
             while let Ok(Some(message)) = from_worker.message().await {
                 if let Some(wire::talk_request::FromWorker::Ordered(wire::Ordered {
@@ -504,6 +552,7 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
     let storage = FakeStorage {
         cluster: local.clone(),
         kept: Arc::default(),
+        here: Arc::default(),
     };
     let serving = {
         let (at, stop) = (link_at.clone(), stop.clone());
@@ -715,6 +764,7 @@ async fn a_restarted_worker_finds_its_machines_and_spare_vmms_again() {
             FakeStorage {
                 cluster: local.clone(),
                 kept: Arc::default(),
+                here: Arc::default(),
             },
         );
         tokio::spawn(async move {
@@ -903,9 +953,18 @@ impl Cluster for Recorded {
         self.local.changes()
     }
 
+    fn position(&self) -> u64 {
+        self.local.position()
+    }
+
     fn register(&self, change: Change) {
         self.registered.lock().unwrap().push(change.clone());
         self.local.register(change);
+    }
+
+    async fn decide(&self, change: Change) -> Result<(), String> {
+        self.registered.lock().unwrap().push(change.clone());
+        self.local.decide(change).await
     }
 
     async fn grant(
@@ -1224,6 +1283,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
             FakeStorage {
                 cluster: local.clone(),
                 kept: Arc::default(),
+                here: Arc::default(),
             },
         );
         tokio::spawn(async move {
@@ -1339,6 +1399,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
                     wanted: Phase::Running,
                     from: Some("p".into()),
                     regions: Vec::new(),
+                    moving: None,
                     begin: Some(begin_of("n", &[])),
                 },
             );
@@ -1438,6 +1499,7 @@ async fn an_oci_machine_is_running_only_once_its_init_has_answered_begin() {
             FakeStorage {
                 cluster: local.clone(),
                 kept: Arc::default(),
+                here: Arc::default(),
             },
         );
         tokio::spawn(async move {
@@ -1558,4 +1620,439 @@ fn a_warm_volume_no_machine_here_uses_is_idle() {
         )
         .is_empty()
     );
+}
+
+#[test]
+fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
+    let mut state = State::new(64 * MIB, Vec::new());
+    let machine = |on: Option<&str>, wanted: Phase| Machine {
+        shape: Shape {
+            cpus: 1,
+            memory: 64 * MIB,
+            boot: "root".into(),
+            nets: Vec::new(),
+        },
+        boot: Boot::Kernel {
+            kernel: "/kernel".into(),
+            command_line: String::new(),
+            assets: None,
+        },
+        disks: Vec::new(),
+        on: on.map(NodeName::from),
+        phase: wanted,
+        wanted,
+        from: None,
+        begin: None,
+        regions: Vec::new(),
+        moving: None,
+    };
+    state
+        .machines
+        .insert("moved".into(), machine(Some("worker-1"), Phase::Running));
+    state
+        .machines
+        .insert("stopping".into(), machine(Some("worker-1"), Phase::Stopped));
+    state
+        .machines
+        .insert("hibernating".into(), machine(None, Phase::Hibernated));
+    let id = |name: &str| MachineId::from(name);
+    assert!(runs_elsewhere_by_mistake(
+        &state,
+        &id("moved"),
+        Phase::Running
+    ));
+    assert!(runs_elsewhere_by_mistake(
+        &state,
+        &id("moved"),
+        Phase::Paused
+    ));
+    assert!(!runs_elsewhere_by_mistake(
+        &state,
+        &id("moved"),
+        Phase::Stopped
+    ));
+    assert!(!runs_elsewhere_by_mistake(
+        &state,
+        &id("stopping"),
+        Phase::Running
+    ));
+    assert!(!runs_elsewhere_by_mistake(
+        &state,
+        &id("hibernating"),
+        Phase::Running
+    ));
+    assert!(!runs_elsewhere_by_mistake(
+        &state,
+        &id("removed"),
+        Phase::Running
+    ));
+}
+
+#[tokio::test]
+async fn a_layer_absent_twice_while_the_cluster_moves_on_is_ordered_forgotten() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    cluster
+        .local
+        .change(|state| {
+            state.layers.insert(
+                "a".into(),
+                crate::state::Layer {
+                    is: crate::state::LayerIs::Frozen { whole: true },
+                    segments: Vec::new(),
+                },
+            )
+        })
+        .unwrap();
+    let disk = |name: &str| wire::AnyLayer {
+        kind: Some(wire::any_layer::Kind::Disk(name.to_owned())),
+    };
+    let memory = wire::AnyLayer {
+        kind: Some(wire::any_layer::Kind::Memory("c".to_owned())),
+    };
+    let here = Arc::new(Mutex::new(Here {
+        local: vec![disk("a"), disk("b"), memory.clone()],
+        forgotten: Vec::new(),
+    }));
+    let storage = FakeStorage {
+        cluster: Arc::new(
+            Local::open(
+                "worker-0".into(),
+                directory.path().join("fake.json"),
+                || State::new(64 * MIB, Vec::new()),
+            )
+            .unwrap(),
+        ),
+        kept: Arc::default(),
+        here: here.clone(),
+    };
+    let stop = CancellationToken::new();
+    let at = directory.path().join("link.sock");
+    tokio::spawn({
+        let (at, stop) = (at.clone(), stop.clone());
+        async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        }
+    });
+    let maker = Arc::new(CountingMaker::default());
+    let mut worker = maker_worker(directory.path(), cluster.clone(), maker);
+    worker.parts.link = Link::open(at, cluster.clone());
+    let forgotten = || here.lock().unwrap().forgotten.clone();
+    async fn told_local(worker: &mut Worker<Recorded, FakeProcesses>, cluster: &Recorded) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !worker.parts.link.heard.read(|heard| heard.local.is_some()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the storage server tells what it keeps");
+        worker.forget_layers(&cluster.state());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    fn a_minute_on(worker: &mut Worker<Recorded, FakeProcesses>, cluster: &Recorded) {
+        let ago = Instant::now() - LOCAL_EVERY;
+        worker.asked_local = ago;
+        if let Some(absent) = worker.absent.as_mut() {
+            absent.seen = ago;
+        }
+        worker.forget_layers(&cluster.state());
+    }
+
+    told_local(&mut worker, &cluster).await;
+    assert_eq!(forgotten(), vec![], "absent once, nothing is forgotten");
+
+    a_minute_on(&mut worker, &cluster);
+    told_local(&mut worker, &cluster).await;
+    assert_eq!(
+        forgotten(),
+        vec![],
+        "absent twice while the cluster stood still, nothing is forgotten"
+    );
+
+    cluster.local.change(|state| state.counter += 1).unwrap();
+    a_minute_on(&mut worker, &cluster);
+    told_local(&mut worker, &cluster).await;
+    assert_eq!(forgotten(), vec![disk("b"), memory]);
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn a_machine_moving_away_is_held_put_in_the_pool_handed_over_and_let_go_once_it_runs_there() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || {
+                State::new(
+                    64 * MIB,
+                    vec![Stretch {
+                        on: "pool".into(),
+                        from: 0,
+                        to: 1 << 30,
+                    }],
+                )
+            },
+        )
+        .unwrap(),
+    );
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let serving = {
+        let (at, stop, storage) = (
+            link_at.clone(),
+            stop.clone(),
+            FakeStorage {
+                cluster: local.clone(),
+                kept: Arc::default(),
+                here: Arc::default(),
+            },
+        );
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        })
+    };
+    let processes = Arc::new(FakeProcesses::default());
+    let memory = FakeMemory::default();
+    let sockets = Sockets::default();
+    want(
+        &local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: Vec::new(),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+        },
+    )
+    .await;
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(link_at, local.clone()),
+        memory: Arc::new(memory.clone()),
+        processes: processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: sockets.clone(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let working = tokio::spawn(worker.work(stop.clone()));
+    want(&local, phase_of("m", Phase::Running)).await;
+
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.moving = Some("worker-1".into());
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while local.state().machines[&MachineId::from("m")].on != Some("worker-1".into()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the machine is handed over to worker-1");
+    let state = local.state();
+    let m = &state.machines[&MachineId::from("m")];
+    assert_eq!(m.moving, None);
+    let point = m
+        .from
+        .clone()
+        .expect("the machine is carried on from its own point");
+    let taken = state.points[&point]
+        .taken
+        .clone()
+        .expect("the point was taken");
+    assert!(
+        state.points[&point].kept_in_pool,
+        "the machine's state is in the pool"
+    );
+    assert!(
+        taken
+            .memory
+            .iter()
+            .flat_map(|region| &region.layers)
+            .all(|layer| state.memory[layer].whole),
+        "all of the machine's memory is in the pool"
+    );
+    assert_eq!(state.volumes[&VolumeName::from("m.root")].frozen.len(), 1);
+    assert!(
+        sockets.read().unwrap().contains_key(&MachineId::from("m")),
+        "it is held, not let go, until it runs there"
+    );
+
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.phase = Phase::Running;
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while sockets.read().unwrap().contains_key(&MachineId::from("m"))
+            || !memory.0.lock().unwrap().regions.is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker lets the machine go once it runs on the other worker");
+
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let _ = serving.await;
+}
+
+#[tokio::test]
+async fn an_oci_machine_is_shut_down_through_init_before_its_vmm_is_stopped() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let serving = {
+        let (at, stop, storage) = (
+            link_at.clone(),
+            stop.clone(),
+            FakeStorage {
+                cluster: local.clone(),
+                kept: Arc::default(),
+                here: Arc::default(),
+            },
+        );
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        })
+    };
+    let processes = Arc::new(FakeProcesses::default());
+    want(
+        &local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: eth0("10.64.0.3"),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+        },
+    )
+    .await;
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.begin = Some(begin_of("m", &[]));
+            }
+        })
+        .unwrap();
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(link_at, local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let working = tokio::spawn(worker.work(stop.clone()));
+
+    want(&local, phase_of("m", Phase::Running)).await;
+    assert!(processes.stops.lock().unwrap().is_empty());
+    want(
+        &local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    want(&local, phase_of("m", Phase::Stopped)).await;
+    assert_eq!(
+        processes.stops.lock().unwrap().as_slice(),
+        [crate::inside::GRACE.as_secs_f64()],
+        "init is asked to shut the machine down, with the grace, before it is ended"
+    );
+
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let _ = serving.await;
 }

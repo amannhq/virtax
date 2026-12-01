@@ -66,6 +66,7 @@ impl Said {
             Told::Here(layer) => {
                 self.here.insert(layer.clone());
             }
+            Told::Local(_) => {}
         }
     }
 
@@ -139,6 +140,12 @@ fn telling(told: crate::Told) -> crate::TalkAnswer {
     crate::TalkAnswer {
         said: Some(crate::talk_answer::Said::Told(told)),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Remembered {
+    Yes,
+    No,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -263,13 +270,23 @@ impl Link {
     }
 
     pub fn failed(&self, order: crate::Ordered, why: String) {
+        self.fail(order, why, Remembered::Yes);
+    }
+
+    pub fn refused(&self, order: crate::Ordered, why: String) {
+        self.fail(order, why, Remembered::No);
+    }
+
+    fn fail(&self, order: crate::Ordered, why: String, remembered: Remembered) {
         tracing::warn!(?order, %why, "an order failed");
         let failed = crate::TellFailed {
             order: Some(order),
             why,
         };
         let mut state = self.state();
-        state.said.failed.push(failed.clone());
+        if remembered == Remembered::Yes {
+            state.said.failed.push(failed.clone());
+        }
         if let Some(talk) = &state.talk {
             let _ = talk.out.send(Ok(telling(crate::Told {
                 told: Some(crate::told::Told::Failed(failed)),
@@ -335,6 +352,7 @@ impl crate::storage_link_server::StorageLink for LinkService {
         let (out, said) = unbounded_channel();
         let id = self.link.open(out);
         tracing::info!("the worker opened the link");
+        self.orders.order(wire::Order::Local);
         let link = self.link.clone();
         let orders = self.orders.clone();
         tokio::spawn(async move {

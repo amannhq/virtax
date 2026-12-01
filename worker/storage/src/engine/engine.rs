@@ -1,27 +1,58 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::fs;
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use super::cluster::{AnyLayer, Asking, LayerName, Segment, Told, VolumeName};
+use super::cluster::{
+    AnyLayer, Asking, LayerName, LocalLayer, MemoryLayerName, Segment, Told, VolumeName,
+};
 use super::disk::{Chain, Disk};
 use super::extents::ExtentMap;
 use super::format::{BLOCK, BLOCK_U64, MapHeader, Pushed, decode_extents, tag};
 use super::layer::{Layer, Log, Phase, push, replay};
 use super::place::{Found, Stream};
 use super::shared::Shared;
-use super::store::{LayerStore, Opening, StoreError};
+use super::store::{LayerStore, Opening, StoreError, escaped, unescaped};
 use super::{EngineConfig, EngineError};
 
 type Slot = Arc<Mutex<Option<Arc<Disk>>>>;
 
 const CHUNKS_EVERY: Duration = Duration::from_secs(10);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InUse {
+    Served,
+    Pushed,
+    Saved,
+    Brought,
+}
+
+impl fmt::Display for InUse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            InUse::Served => "served here",
+            InUse::Pushed => "being pushed to the pool",
+            InUse::Saved => "being saved to the pool",
+            InUse::Brought => "being brought from the pool",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub layer: LocalLayer,
+    pub by: InUse,
+}
+
 pub struct Engine {
     pub(super) shared: Arc<Shared>,
     volumes: Arc<Mutex<HashMap<VolumeName, Slot>>>,
     layers: Mutex<HashMap<LayerName, Arc<Layer>>>,
     pushing: Mutex<Vec<Arc<Layer>>>,
+    forgetting: RwLock<()>,
+    pub(super) memory_work: Mutex<HashMap<MemoryLayerName, InUse>>,
 }
 
 impl From<StoreError> for EngineError {
@@ -77,6 +108,8 @@ impl Engine {
             volumes: Arc::clone(&volumes),
             layers: Mutex::new(HashMap::new()),
             pushing: Mutex::new(Vec::new()),
+            forgetting: RwLock::new(()),
+            memory_work: Mutex::new(HashMap::new()),
         });
         let shared = Arc::clone(&engine.shared);
         engine
@@ -112,6 +145,7 @@ impl Engine {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
+        let _opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
         let slot = self.slot(volume)?;
         let mut slot = slot.lock().map_err(|_| EngineError::Stopped)?;
         if let Some(disk) = slot.as_ref() {
@@ -438,6 +472,7 @@ impl Engine {
     }
 
     pub fn freeze(&self, volume: &VolumeName, live: LayerName) -> Result<(), EngineError> {
+        let _opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
         let disk = self
             .disk(volume)
             .ok_or_else(|| EngineError::NotWarm(volume.clone()))?;
@@ -496,6 +531,12 @@ impl Engine {
                 return Ok(());
             }
             self.warm(volume)?;
+        }
+        if let Some(disk) = self.disk(volume)
+            && let Some(live) = disk.chain().live.clone()
+            && live.written()
+        {
+            self.freeze(volume, fresh_live(volume))?;
         }
         let slot = self
             .volumes
@@ -564,6 +605,70 @@ impl Engine {
         Ok(())
     }
 
+    pub fn local_layers(&self) -> Result<Vec<LocalLayer>, EngineError> {
+        let mut local: Vec<LocalLayer> = kept_names(&self.shared.layers_root)?
+            .into_iter()
+            .map(|name| LocalLayer::Disk(LayerName::from(name)))
+            .collect();
+        let mut memory: Vec<String> = kept_names(&self.shared.memory_root)?;
+        memory.dedup();
+        local.extend(
+            memory
+                .into_iter()
+                .filter_map(|name| MemoryLayerName::try_from(name).ok())
+                .map(LocalLayer::Memory),
+        );
+        Ok(local)
+    }
+
+    pub fn forget(&self, layers: &[LocalLayer]) -> Result<Vec<Refused>, EngineError> {
+        let _forgetting = self.forgetting.write().map_err(|_| EngineError::Stopped)?;
+        let served = self.layers_in_use();
+        let pushed: BTreeSet<LayerName> = self.left_to_push().into_iter().collect();
+        let mut refused = Vec::new();
+        for layer in layers {
+            let by = match layer {
+                LocalLayer::Disk(name) if served.contains(name) => Some(InUse::Served),
+                LocalLayer::Disk(name) if pushed.contains(name) => Some(InUse::Pushed),
+                LocalLayer::Disk(name) => {
+                    self.forget_disk(name)?;
+                    None
+                }
+                LocalLayer::Memory(name) => self.forget_memory(name)?,
+            };
+            match by {
+                Some(by) => {
+                    tracing::info!(%layer, %by, "a layer the cluster has forgotten is still in use here");
+                    refused.push(Refused {
+                        layer: layer.clone(),
+                        by,
+                    });
+                }
+                None => {
+                    tracing::info!(%layer, "a layer the cluster has forgotten is forgotten here")
+                }
+            }
+        }
+        Ok(refused)
+    }
+
+    fn forget_disk(&self, name: &LayerName) -> Result<(), EngineError> {
+        let known = self
+            .layers
+            .lock()
+            .map_err(|_| EngineError::Stopped)?
+            .remove(name);
+        let Some(layer) = known else {
+            return remove_dir(&self.shared.layers_root.join(escaped(name.as_str())), name);
+        };
+        layer.dropped();
+        layer.store.fetches_ended();
+        if let Ok(mut pushing) = self.pushing.lock() {
+            pushing.retain(|held| !Arc::ptr_eq(held, &layer));
+        }
+        remove_layer_dir(&layer)
+    }
+
     pub fn write_out(&self) {
         let layers: Vec<Arc<Layer>> = self
             .layers
@@ -609,6 +714,42 @@ impl Engine {
         }
         self.shared.join();
     }
+}
+
+const WRITING: &str = ".new";
+
+fn kept_names(root: &Path) -> Result<Vec<String>, EngineError> {
+    let entries = fs::read_dir(root).map_err(|source| EngineError::Io {
+        what: format!("listing {}", root.display()),
+        source,
+    })?;
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let file = entry.file_name().into_string().ok()?;
+            unescaped(file.strip_suffix(WRITING).unwrap_or(&file))
+        })
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+fn remove_dir(dir: &Path, name: &LayerName) -> Result<(), EngineError> {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(EngineError::Io {
+            what: format!("removing layer {name} from this worker's disk"),
+            source,
+        }),
+    }
+}
+
+fn fresh_live(volume: &VolumeName) -> LayerName {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    LayerName::from(format!("{volume}.{nanos:x}"))
 }
 
 fn remove_layer_dir(layer: &Layer) -> Result<(), EngineError> {

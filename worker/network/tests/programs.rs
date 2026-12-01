@@ -7,8 +7,8 @@ use aya::programs::SchedClassifier;
 use aya::{Ebpf, EbpfLoader, Pod};
 use tempfile::TempDir;
 use virtax_network_maps::{
-    Address, Block, Config, Egress, Hardware, Host, MOST_NAME_SERVERS, MOST_RULES, Net, Rule, Tap,
-    Trace, flags, hardware, host, names, place, protocol, reason, verdict, wrapped,
+    Address, Block, Config, Egress, FlowKey, Hardware, Host, Left, MOST_NAME_SERVERS, MOST_RULES,
+    Net, Rule, Tap, Trace, flags, hardware, host, names, place, protocol, reason, verdict, wrapped,
 };
 
 // The TC actions of linux/pkt_cls.h.
@@ -1061,5 +1061,174 @@ fn from_this_host_to_anything_but_a_machine_is_dropped() {
     dropped(
         &kernel.sent_by_this_host(&wrapped_packet(THIS_HOST, OUTSIDE)),
         reason::NO_ROUTE,
+    );
+}
+
+fn outside_flow(machine: Address, port: u16) -> FlowKey {
+    FlowKey {
+        machine,
+        caller: OUTSIDE,
+        machine_port: 40000u16.to_be_bytes(),
+        caller_port: port.to_be_bytes(),
+        protocol: protocol::TCP,
+        _pad: [0; 3],
+    }
+}
+
+fn tcp_with(flags: u8, port: u16) -> Vec<u8> {
+    let mut segment = tcp(40000, port);
+    segment[13] = flags;
+    from_machine(SENDER, OUTSIDE, protocol::TCP, &segment)
+}
+
+impl Kernel {
+    fn leave_behind(&mut self, port: u16, worker: Address, until: u64) {
+        let left = Left {
+            worker,
+            _pad: [0; 4],
+            until,
+        };
+        self.hash::<FlowKey, Left>(names::LEFT)
+            .insert(&outside_flow(SENDER, port), &left, 0)
+            .expect("left behind");
+    }
+
+    fn left(&mut self, port: u16) -> Option<Left> {
+        self.hash::<FlowKey, Left>(names::LEFT)
+            .get(&outside_flow(SENDER, port), 0)
+            .ok()
+    }
+
+    fn opened(&mut self, port: u16) -> Option<u64> {
+        self.hash::<FlowKey, u64>(names::OPENED)
+            .get(&outside_flow(SENDER, port), 0)
+            .ok()
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn what_a_machine_opens_to_the_outside_is_known_by_its_flow() {
+    let mut kernel = Kernel::new();
+    assert!(kernel.opened(443).is_none());
+    into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)));
+    assert!(kernel.opened(443).is_some());
+    into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(SERVICE, 53)));
+    let to_the_service = FlowKey {
+        caller: SERVICE,
+        ..outside_flow(SENDER, 53)
+    };
+    assert!(
+        kernel
+            .hash::<FlowKey, u64>(names::OPENED)
+            .get(&to_the_service, 0)
+            .is_err()
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_connection_left_behind_leaves_through_the_worker_it_was_opened_on() {
+    let mut kernel = Kernel::new();
+    kernel.leave_behind(443, OTHER_WORKER, u64::MAX);
+    let packet = tcp_from_sender(OUTSIDE, 443);
+    let run = kernel.sent_by_the_machine(&packet);
+    wrapped_to(&run, OTHER_WORKER, wrapped::LEFT);
+    assert_eq!(run.packet, packet);
+    assert!(kernel.opened(443).is_none());
+    into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 444)));
+    assert!(kernel.opened(444).is_some());
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_connection_left_behind_still_keeps_the_nets_rules() {
+    let mut kernel = Kernel::new();
+    kernel.leave_behind(443, OTHER_WORKER, u64::MAX);
+    kernel.egress(
+        SENDER,
+        rules(&[rule(false, (OUTSIDE, 32), protocol::TCP, every_port())]),
+    );
+    dropped(
+        &kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)),
+        reason::EGRESS,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_connection_left_behind_leaves_here_once_its_time_is_up() {
+    let mut kernel = Kernel::new();
+    kernel.leave_behind(443, OTHER_WORKER, 1);
+    into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)));
+    assert!(kernel.left(443).is_none());
+    assert!(kernel.opened(443).is_some());
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_connection_left_behind_ends_with_a_reset_and_winds_down_after_a_fin() {
+    const FIN_ACK: u8 = 0x11;
+    const RST: u8 = 0x04;
+    let mut kernel = Kernel::new();
+    kernel.leave_behind(443, OTHER_WORKER, u64::MAX);
+    wrapped_to(
+        &kernel.sent_by_the_machine(&tcp_with(FIN_ACK, 443)),
+        OTHER_WORKER,
+        wrapped::LEFT,
+    );
+    let left = kernel.left(443).expect("still left behind while it closes");
+    assert!(left.until < u64::MAX);
+    wrapped_to(
+        &kernel.sent_by_the_machine(&tcp_with(RST, 443)),
+        OTHER_WORKER,
+        wrapped::LEFT,
+    );
+    assert!(kernel.left(443).is_none());
+}
+
+fn left_from(source: Address, destination: Address) -> Vec<u8> {
+    frame(
+        [0x02, 0, 0, 0, 0, 0x99],
+        [0x02, 0, 0, 0, 0, 0x98],
+        ETHERNET_IPV4,
+        &ipv4(source, destination, protocol::TCP, &tcp(40000, 443)),
+    )
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn the_worker_a_machine_left_takes_its_left_behind_connections_to_the_outside() {
+    let mut kernel = Kernel::new();
+    let packet = left_from(MOVED, OUTSIDE);
+    let run = kernel.sent_by_another_host(&packet, NEW_WORKER, wrapped::LEFT);
+    into_the_host(&run);
+    assert_eq!(run.packet[6..], packet[6..]);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_left_behind_packet_is_refused_unless_its_machine_moved_to_the_sender_and_it_leaves() {
+    let mut kernel = Kernel::new();
+    for (packet, wrapper) in [
+        (left_from(MOVED, OUTSIDE), OTHER_WORKER),
+        (left_from(REMOTE, OUTSIDE), NEW_WORKER),
+        (left_from(SENDER, OUTSIDE), NEW_WORKER),
+        (left_from(MOVED, SENDER), NEW_WORKER),
+        (left_from(MOVED, THIS_HOST), NEW_WORKER),
+        (left_from(MOVED, INGRESS), NEW_WORKER),
+    ] {
+        dropped(
+            &kernel.sent_by_another_host(&packet, wrapper, wrapped::LEFT),
+            reason::NOT_LEFT_HERE,
+        );
+    }
+    kernel.egress(
+        MOVED,
+        rules(&[rule(false, (OUTSIDE, 32), protocol::TCP, every_port())]),
+    );
+    dropped(
+        &kernel.sent_by_another_host(&left_from(MOVED, OUTSIDE), NEW_WORKER, wrapped::LEFT),
+        reason::EGRESS,
     );
 }

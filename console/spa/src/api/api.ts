@@ -52,7 +52,7 @@ import type {
   DiskInUse,
   Egress,
   Environment,
-  Idle,
+  InternalName,
   Kind,
   Matching,
   Mismatch,
@@ -70,6 +70,7 @@ import type {
   NothingToRun,
   NotReady,
   NotSmaller,
+  OverLimit,
   Point,
   PointId,
   SecretInUse,
@@ -151,7 +152,7 @@ export type Api = {
 
   machine: {
     create(
-      request: Start & Described & { devices?: Device[]; on?: NodeName; idle?: Idle },
+      request: Start & Described & { devices?: Device[]; on?: NodeName },
     ): Answer<
       | Placed
       | NameTwice
@@ -182,7 +183,6 @@ export type Api = {
     resume(request: { machine: MachineId }): Answer<Wanted | NoSuchMachine | WrongPhase | NoLeader>;
     hibernate(request: { machine: MachineId }): Answer<Wanted | NoSuchMachine | WrongPhase | NoLeader>;
     wake(request: { machine: MachineId }): Answer<Wanted | NoSuchMachine | WrongPhase | NoRoom | NoLeader>;
-    idle(request: { machine: MachineId; idle?: Idle }): Answer<Placed | NoSuchMachine | NoLeader>;
     capture(request: { machine: MachineId } & Described): Answer<Point | NoSuchMachine | WrongPhase | NoLeader>;
     move(request: { machine: MachineId; to?: NodeName }): Answer<Placed | NoSuchMachine | NoSuchNode | NotWorker | WrongPhase | NoRoom | NoLeader>;
     resize(request: { machine: MachineId; cpus?: number; memory?: Bytes }): Answer<Placed | NoSuchMachine | WrongPhase | OverMost | NoLeader>;
@@ -191,6 +191,7 @@ export type Api = {
     ): Answer<Placed | NoSuchMachine | WrongPhase | NameInUse | NoSuchDisk | NotReady | DiskInUse | DiskFrozen | NoSuchNetwork | AddressTaken | NoLeader>;
     unplug(request: { machine: MachineId; name: BlockName | NetName }): Answer<Placed | NoSuchMachine | WrongPhase | NoSuchDevice | BootBlockStays | NoLeader>;
     egress(request: { machine: MachineId; net: NetName; egress: Egress }): Answer<Placed | NoSuchMachine | NoSuchDevice | NoLeader>;
+    names(request: { machine: MachineId; net: NetName; names: InternalName[] }): Answer<Placed | NoSuchMachine | NoSuchDevice | OverLimit | NoLeader>;
     console(request: { machine: MachineId }): Stream<Chunk, Chunk, NoSuchMachine | WrongPhase | Unreachable>;
   };
 

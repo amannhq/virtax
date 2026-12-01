@@ -2,8 +2,8 @@ use virtax_host_module::MemoryLayerName;
 use virtax_machine::VolumeName;
 
 use crate::engine::{
-    AnyLayer, Chain, LayerName, NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId,
-    PoolFull, PoolName, Segment, Told, Use, Volume,
+    AnyLayer, Chain, LayerName, LocalLayer, NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName,
+    PointId, PoolFull, PoolName, Segment, Told, Use, Volume,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -59,6 +59,25 @@ pub fn any_layer_out(layer: &AnyLayer) -> crate::AnyLayer {
             AnyLayer::Disk(name) => crate::any_layer::Kind::Disk(name.as_str().to_owned()),
             AnyLayer::Memory(name) => crate::any_layer::Kind::Memory(name.as_str().to_owned()),
             AnyLayer::State(point) => crate::any_layer::Kind::State(point.as_str().to_owned()),
+        }),
+    }
+}
+
+fn local_layer(layer: crate::AnyLayer) -> Result<LocalLayer, Unreadable> {
+    match any_layer(Some(layer))? {
+        AnyLayer::Disk(name) => Ok(LocalLayer::Disk(name)),
+        AnyLayer::Memory(name) => Ok(LocalLayer::Memory(name)),
+        AnyLayer::State(_) => Err(Unreadable(
+            "a point's state, which this worker keeps nothing of on its own disk",
+        )),
+    }
+}
+
+pub fn local_layer_out(layer: &LocalLayer) -> crate::AnyLayer {
+    crate::AnyLayer {
+        kind: Some(match layer {
+            LocalLayer::Disk(name) => crate::any_layer::Kind::Disk(name.as_str().to_owned()),
+            LocalLayer::Memory(name) => crate::any_layer::Kind::Memory(name.as_str().to_owned()),
         }),
     }
 }
@@ -226,6 +245,9 @@ pub fn told(told: &Told) -> crate::Told {
             Told::Here(layer) => crate::told::Told::Here(crate::TellHere {
                 layer: layer.as_str().to_owned(),
             }),
+            Told::Local(layers) => crate::told::Told::Local(crate::TellLocal {
+                layers: layers.iter().map(local_layer_out).collect(),
+            }),
         }),
     }
 }
@@ -239,6 +261,8 @@ pub enum Order {
     Keep { point: PointId, state: Vec<u8> },
     Fetch(PointId),
     Drop(VolumeName),
+    Forget(Vec<LocalLayer>),
+    Local,
 }
 
 pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
@@ -261,6 +285,50 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
         }),
         Some(crate::ordered::Order::Fetch(fetch)) => point_id(fetch.point).map(Order::Fetch),
         Some(crate::ordered::Order::Drop(drop)) => volume_name(drop.volume).map(Order::Drop),
+        Some(crate::ordered::Order::Forget(forget)) => forget
+            .layers
+            .into_iter()
+            .map(local_layer)
+            .collect::<Result<_, _>>()
+            .map(Order::Forget),
+        Some(crate::ordered::Order::Local(crate::OrderLocal {})) => Ok(Order::Local),
+        Some(crate::ordered::Order::Grow(_)) => Err(Unreadable("an order to grow a volume")),
         None => Err(Unreadable("an order of no kind")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kept() -> Vec<LocalLayer> {
+        vec![
+            LocalLayer::Disk(LayerName::from("v-0")),
+            LocalLayer::Memory(MemoryLayerName::try_from("m-1").expect("a name")),
+        ]
+    }
+
+    #[test]
+    fn the_local_layers_and_the_orders_about_them_cross_the_wire_whole() {
+        let crate::told::Told::Local(local) = told(&Told::Local(kept())).told.expect("a tell")
+        else {
+            panic!("told local");
+        };
+        let forget = crate::Ordered {
+            order: Some(crate::ordered::Order::Forget(crate::OrderForget {
+                layers: local.layers,
+            })),
+        };
+        assert_eq!(order(forget), Ok(Order::Forget(kept())));
+        let local = crate::Ordered {
+            order: Some(crate::ordered::Order::Local(crate::OrderLocal {})),
+        };
+        assert_eq!(order(local), Ok(Order::Local));
+        let state = crate::Ordered {
+            order: Some(crate::ordered::Order::Forget(crate::OrderForget {
+                layers: vec![any_layer_out(&AnyLayer::State(PointId::from("p1")))],
+            })),
+        };
+        assert!(order(state).is_err());
     }
 }
