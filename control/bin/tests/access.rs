@@ -14,6 +14,7 @@ use tonic::transport::Channel;
 use virtax_control_api::PORT;
 use virtax_control_api::access::access_client::AccessClient;
 use virtax_control_api::access::{self, me_answer};
+use virtax_control_api::cluster::{self, cluster_client::ClusterClient};
 use virtax_control_api::network;
 use virtax_control_api::network::network_client::NetworkClient;
 use virtax_control_api::proof::Proof;
@@ -149,6 +150,21 @@ async fn a_person_signs_in_makes_a_key_pairs_a_program_and_nothing_is_open_witho
             .await
             .unwrap_err();
         assert_eq!(wrong.code(), Code::PermissionDenied);
+
+        let mut cluster = ClusterClient::new(api.clone());
+        let mut leaders = cluster
+            .leadership(cluster::LeadershipRequest {})
+            .await
+            .expect("which control node leads is told without proof")
+            .into_inner();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(60), leaders.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.leader.unwrap().name, "ctl-0");
+        let nodes = cluster.nodes(cluster::NodesRequest {}).await.unwrap_err();
+        assert_eq!(nodes.code(), Code::PermissionDenied);
 
         let mut open = AccessClient::new(api.clone());
         let issuer = open
