@@ -76,7 +76,7 @@ test("machines: listed, pausing and resuming, restarting, watched, idle, egress 
       if (seen.length === 2) stop.abort();
     }
   })();
-  await Bun.sleep(50);
+  while (cluster.state.listeners.size === 0) await new Promise((resolve) => setImmediate(resolve));
   await client.machine.pause(machine);
   await watching;
   expect(seen).toEqual(["running", "paused"]);

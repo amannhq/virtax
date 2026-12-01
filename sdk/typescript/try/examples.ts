@@ -1,6 +1,10 @@
 import { GiB, VirtaxError, type Machine, type Network, type OciMachine, type OciPoint, type PublicPort, type PublicRange } from "@virtax/sdk";
 import { api, describeFailure, reach, watchCalls, type Calls } from "./reach.js";
 
+function say(line: string): void {
+  process.stdout.write(`${line}\n`);
+}
+
 const target = api();
 const calls = watchCalls();
 const seconds = Number(process.env["VIRTAX_TRY_TIMEOUT"] ?? 120);
@@ -8,7 +12,7 @@ const image = process.env["VIRTAX_TRY_IMAGE"] ?? "docker.io/library/nginx:1.29";
 const worker = process.env["VIRTAX_TRY_OPERATE"];
 const keep = process.env["VIRTAX_TRY_KEEP"] === "1";
 
-console.log(`examples: ${target.host}:${target.port}, ${target.key === undefined ? "no API key" : "with an API key"}, ${seconds}s for each`);
+say(`examples: ${target.host}:${target.port}, ${target.key === undefined ? "no API key" : "with an API key"}, ${seconds}s for each`);
 
 const sdkCall = new WeakMap<object, string>();
 
@@ -80,12 +84,12 @@ async function attempt<T>(name: string, run: () => Promise<T>, limit = seconds):
   clearTimeout(timer);
   if (outcome === "timeout") {
     const waiting = [...calls.pending.keys()].filter((operation) => !before.has(operation));
-    console.log(`stuck ${name}: nothing came back after ${limit}s${waiting.length ? `; waiting for ${waiting.join(", ")}` : ""}`);
+    say(`stuck ${name}: nothing came back after ${limit}s${waiting.length ? `; waiting for ${waiting.join(", ")}` : ""}`);
     results.push({ name, ok: false });
     return undefined;
   }
   if (outcome.ran) {
-    console.log(`ok    ${name}`);
+    say(`ok    ${name}`);
     results.push({ name, ok: true });
     return outcome.value as T;
   }
@@ -93,17 +97,17 @@ async function attempt<T>(name: string, run: () => Promise<T>, limit = seconds):
   const at = error && typeof error === "object" ? sdkCall.get(error) : undefined;
   const operation = error instanceof VirtaxError ? calls.failedAt.get(error) : undefined;
   const where = [at, operation ?? (error instanceof VirtaxError ? "no call made" : undefined)].filter(Boolean).join(" -> ");
-  console.log(`fail  ${name}${where ? ` at ${where}` : ""}: ${describeFailure(error)}`);
+  say(`fail  ${name}${where ? ` at ${where}` : ""}: ${describeFailure(error)}`);
   results.push({ name, ok: false });
   return undefined;
 }
 
 function skip(name: string, why: string): void {
-  console.log(`skip  ${name}: ${why}`);
+  say(`skip  ${name}: ${why}`);
 }
 
 const client = await reach(target).catch((error: unknown) => {
-  console.log(`fail  connect: ${describeFailure(error)}`);
+  say(`fail  connect: ${describeFailure(error)}`);
   process.exit(1);
 });
 const sdk = watched(client, "client");
@@ -203,13 +207,13 @@ if (needs("template.bake", warm, network)) await attempt("template.bake", () => 
 await cleanUp(calls);
 
 const ran = results.filter((result) => result.ok).length;
-console.log(`\n${ran} of ${results.length} ran to the end`);
+say(`\n${ran} of ${results.length} ran to the end`);
 await client.close();
 process.exit(0);
 
 async function cleanUp(made: Calls): Promise<void> {
   if (keep) {
-    console.log("keep  what the examples made (VIRTAX_TRY_KEEP=1)");
+    say("keep  what the examples made (VIRTAX_TRY_KEEP=1)");
     return;
   }
   const ids = (prefix: string) => [...new Set(made.made.filter((call) => call.operation.startsWith(prefix)).map((call) => call.answer["id"] as string | undefined))].filter(Boolean) as string[];
@@ -240,6 +244,6 @@ async function cleanUp(made: Calls): Promise<void> {
       }
     }
   }
-  console.log(`clean removed ${removed} things the examples made${left.length ? `; left ${left.length}:` : ""}`);
-  for (const thing of left) console.log(`        ${thing}`);
+  say(`clean removed ${removed} things the examples made${left.length ? `; left ${left.length}:` : ""}`);
+  for (const thing of left) say(`        ${thing}`);
 }

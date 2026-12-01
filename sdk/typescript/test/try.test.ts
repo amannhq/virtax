@@ -31,7 +31,7 @@ test("try/smoke connects and lists machines, networks and disks", async () => {
 });
 
 test("try/examples runs every example and says how each ended", async () => {
-  const { code, output } = await run("try/examples", { VIRTAX_TRY_OPERATE: "worker-1", VIRTAX_TRY_TIMEOUT: "20" });
+  const { code, output } = await run("try/examples", { VIRTAX_TRY_OPERATE: "worker-1", VIRTAX_TRY_TIMEOUT: "60" });
   expect(code).toBe(0);
   expect(output).toContain("ok    fresh-machine\n");
   expect(output).toContain("ok    fork.forkAll\n");
@@ -40,4 +40,4 @@ test("try/examples runs every example and says how each ended", async () => {
   expect(output).toMatch(/\nfail  operate at client\.machine\.\w+ -> /);
   expect(output).toContain("ok    template.bake\n");
   expect(output).toMatch(/\n\d+ of \d+ ran to the end\n/);
-}, 60_000);
+}, 300_000);

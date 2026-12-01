@@ -186,7 +186,7 @@ export class Wire {
     if (this.#known.length === 0) {
       throw new VirtaxError({ class: "unavailable", code: "no-address", proposed: true, message: `${this.#endpoint} has no address` });
     }
-    void this.findLeader();
+    await this.findLeader();
   }
 
   async findLeader(): Promise<void> {
