@@ -60,67 +60,9 @@ fn begin_mounting(machine: &str, blocks: &[&str]) -> Vec<u8> {
     begin.encode_to_vec()
 }
 
-struct Watched {
-    local: Arc<Local>,
-    registered: Mutex<Vec<Change>>,
-}
-
-impl Cluster for Watched {
-    fn node(&self) -> &NodeName {
-        self.local.node()
-    }
-
-    fn state(&self) -> State {
-        self.local.state()
-    }
-
-    fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.local.changes()
-    }
-
-    fn position(&self) -> u64 {
-        self.local.position()
-    }
-
-    fn register(&self, change: Change) {
-        self.registered.lock().unwrap().push(change.clone());
-        self.local.register(change);
-    }
-
-    async fn decide(&self, change: Change) -> Result<(), String> {
-        self.local.decide(change).await
-    }
-
-    async fn grant(
-        &self,
-        layer: &crate::state::AnyLayer,
-    ) -> Result<crate::state::Placed, crate::state::Refused> {
-        self.local.grant(layer).await
-    }
-
-    async fn usage(&self, usage: virtax_cluster::Usage) {
-        self.local.usage(usage).await;
-    }
-}
-
-impl Watched {
-    fn waits(&self) -> Vec<String> {
-        self.registered
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|change| match change {
-                Change::Waiting { why, .. } => Some(why.clone().unwrap_or_default()),
-                _ => None,
-            })
-            .collect()
-    }
-}
-
 struct Trial {
     directory: tempfile::TempDir,
     local: Arc<Local>,
-    cluster: Arc<Watched>,
     stop: CancellationToken,
     here: Arc<Mutex<Here>>,
     processes: Arc<FakeProcesses>,
@@ -217,13 +159,9 @@ async fn running(most: Option<crate::state::Most>) -> Trial {
         m.begin = Some(begin_mounting("m", &[]));
         m.most = most;
     });
-    let cluster = Arc::new(Watched {
-        local: local.clone(),
-        registered: Mutex::default(),
-    });
     let worker = Worker::new(Parts {
-        cluster: cluster.clone(),
-        link: Link::open(link_at, cluster.clone()),
+        cluster: local.clone(),
+        link: Link::open(link_at, local.clone()),
         memory: Arc::new(FakeMemory::default()),
         processes: processes.clone(),
         paths: Paths {
@@ -245,7 +183,6 @@ async fn running(most: Option<crate::state::Most>) -> Trial {
     Trial {
         directory,
         local,
-        cluster,
         stop,
         here,
         processes,
@@ -437,13 +374,9 @@ async fn a_running_machine_is_resized_up_and_down_within_its_most_once_for_each_
     until_did(&trial.processes, "m", |did| did.contains(&down)).await;
 
     change_machine(&trial.local, &|m| m.shape.cpus = 8);
+    let id = MachineId::from("m");
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !trial
-            .cluster
-            .waits()
-            .iter()
-            .any(|why| why.contains("cannot be changed to 8 processors"))
-        {
+        while !crate::waiting::holds(&id, crate::waiting::Source::Resize) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -457,18 +390,11 @@ async fn a_running_machine_is_resized_up_and_down_within_its_most_once_for_each_
 
     change_machine(&trial.local, &|m| m.shape.cpus = 1);
     tokio::time::timeout(Duration::from_secs(10), async {
-        while trial
-            .cluster
-            .waits()
-            .last()
-            .is_none_or(|why| !why.is_empty())
-        {
+        while crate::waiting::holds(&id, crate::waiting::Source::Resize) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .expect("the wait is said to be over");
-    let waits = trial.cluster.waits();
-    assert_eq!(waits.len(), 2, "{waits:?}");
     trial.end().await;
 }
