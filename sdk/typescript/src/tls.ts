@@ -14,7 +14,8 @@ export interface AcmeIssuer {
   readonly kind: "acme";
   readonly directory: string;
   readonly email?: string;
-  readonly challenge: "http-01" | "dns-01";
+  /** The ways this issuer may prove a name, one or both. With both, a certificate is proven over DNS when every name of it lies in a zone handed to the cluster, which a wildcard needs, and over HTTP otherwise. */
+  readonly challenges: readonly ("http-01" | "dns-01")[];
 }
 
 export type Issuer = CaIssuer | AcmeIssuer;

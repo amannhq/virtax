@@ -991,8 +991,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Issuer.List": () => ({
       issuers: [
         { ca: { name: "internal", certificate: "-----BEGIN CERTIFICATE-----", days: 90 } },
-        { acme: { name: "letsencrypt-dns", directory: "https://acme-v02.api.letsencrypt.org/directory", challenge: "CHALLENGE_DNS_01" } },
-        { acme: { name: "letsencrypt-http", directory: "https://acme-v02.api.letsencrypt.org/directory", challenge: "CHALLENGE_HTTP_01" } },
+        { acme: { name: "letsencrypt-dns", directory: "https://acme-v02.api.letsencrypt.org/directory", challenges: ["CHALLENGE_DNS_01"] } },
+        { acme: { name: "letsencrypt-http", directory: "https://acme-v02.api.letsencrypt.org/directory", challenges: ["CHALLENGE_HTTP_01"] } },
+        { acme: { name: "letsencrypt", directory: "https://acme-v02.api.letsencrypt.org/directory", challenges: ["CHALLENGE_HTTP_01", "CHALLENGE_DNS_01"] } },
       ],
       default: "letsencrypt-http",
     }),
