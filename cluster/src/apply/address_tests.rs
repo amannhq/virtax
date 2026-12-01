@@ -94,7 +94,6 @@ fn create(id: &str, disk: &str, network: &str) -> proto::Change {
             })),
         }],
         on: String::from("w1"),
-        idle: None,
     }))
 }
 

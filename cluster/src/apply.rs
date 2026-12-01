@@ -437,12 +437,6 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
             Phase::Hibernated,
         ),
         Change::WakeMachine(change) => wake(state, change),
-        Change::IdleMachine(change) => {
-            let at = machine_at(state, &change.machine)?;
-            let machine = &mut state.machines[at];
-            machine.idle = change.idle;
-            Ok(Answer::of(machine))
-        }
         Change::CaptureMachine(change) => capture(state, change),
         Change::MoveMachine(change) => move_machine(state, change),
         Change::ResizeMachine(change) => resize(state, change),
@@ -1652,7 +1646,6 @@ fn create_machine(state: &mut proto::State, change: proto::CreateMachine) -> App
         id: change.id,
         shape: Some(shape),
         inside: start.inside,
-        idle: change.idle,
         on: Some(on),
         phase: Phase::Stopped as i32,
         wanted: Phase::Running as i32,
@@ -2767,7 +2760,6 @@ mod tests {
                 })),
             }],
             on: String::from("w1"),
-            idle: None,
         }))
     }
 
@@ -4380,7 +4372,6 @@ mod tests {
                 described: None,
                 devices: Vec::new(),
                 on: String::from("w1"),
-                idle: None,
             })),
         ));
         done::<proto::Noted>(report(
@@ -4433,7 +4424,6 @@ mod tests {
                 described: None,
                 devices: Vec::new(),
                 on: String::from("w1"),
-                idle: None,
             })),
         ));
         done::<proto::Placed>(report(

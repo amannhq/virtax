@@ -207,12 +207,6 @@ message Inside {
   repeated UsesService services = 3;
 }
 
-message Idle {
-  optional uint64 pause_after = 1;
-  optional uint64 hibernate_after = 2;
-  optional bool wake_on_connection = 3;
-}
-
 message FromOci {
   string disk = 1;
   Size size = 2;

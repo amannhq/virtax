@@ -82,7 +82,6 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
             })),
         }],
         on: String::from("w1"),
-        idle: None,
     }))
 }
 
@@ -163,7 +162,6 @@ fn bare_machine(id: &str, disk: &str, on: &str) -> proto::Change {
         described: None,
         devices: Vec::new(),
         on: String::from(on),
-        idle: None,
     }))
 }
 

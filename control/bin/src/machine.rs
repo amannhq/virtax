@@ -4,17 +4,17 @@ use std::pin::Pin;
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming};
 use virtax_cluster::proto::{
-    CaptureMachine, CapturedDisk, CreateMachine, HibernateMachine, IdleMachine, MoveMachine,
-    NewDevice, NewNet, PauseMachine, Placed, PlugDevice, RemoveMachine, Removed, ResumeMachine,
-    SetEgress, SetNames, StartMachine, State, StopMachine, UnplugDevice, UpdateMachine,
-    WakeMachine, Wanted, change::Change, new_device,
+    CaptureMachine, CapturedDisk, CreateMachine, HibernateMachine, MoveMachine, NewDevice, NewNet,
+    PauseMachine, Placed, PlugDevice, RemoveMachine, Removed, ResumeMachine, SetEgress, SetNames,
+    StartMachine, State, StopMachine, UnplugDevice, UpdateMachine, WakeMachine, Wanted,
+    change::Change, new_device,
 };
 use virtax_control_api::machine::machine_server::Machine as Service;
 use virtax_control_api::machine::{
     CaptureRequest, Chunk, ConsoleRequest, CreateRequest, EgressRequest, GetRequest,
-    HibernateRequest, IdleRequest, ListAnswer, ListRequest, MoveRequest, NamesRequest, NotBuilt,
-    PauseRequest, PlugRequest, RemoveAnswer, RemoveRequest, ResizeRequest, ResumeRequest,
-    StartRequest, StopRequest, UnplugRequest, UpdateRequest, WakeRequest, console_request,
+    HibernateRequest, ListAnswer, ListRequest, MoveRequest, NamesRequest, NotBuilt, PauseRequest,
+    PlugRequest, RemoveAnswer, RemoveRequest, ResizeRequest, ResumeRequest, StartRequest,
+    StopRequest, UnplugRequest, UpdateRequest, WakeRequest, console_request,
 };
 use virtax_machine::proto::{Device, NoSuchMachine, Point, device, start};
 
@@ -101,7 +101,6 @@ impl Service for Api {
         let request = request.into_inner();
         let state = self.state();
         crate::limits::devices(&request.devices)?;
-        idle_built(request.idle.as_ref())?;
         if let Some(start::From::Oci(oci)) =
             request.start.as_ref().and_then(|start| start.from.as_ref())
         {
@@ -115,7 +114,6 @@ impl Service for Api {
             described: request.described,
             devices,
             on: request.on.unwrap_or_default(),
-            idle: request.idle,
         }))
         .await
         .map(Response::new)
@@ -227,17 +225,6 @@ impl Service for Api {
         self.propose(Change::WakeMachine(WakeMachine {
             machine,
             on: String::new(),
-        }))
-        .await
-        .map(Response::new)
-    }
-
-    async fn idle(&self, request: Request<IdleRequest>) -> Result<Response<Placed>, Status> {
-        let request = request.into_inner();
-        idle_built(request.idle.as_ref())?;
-        self.propose(Change::IdleMachine(IdleMachine {
-            machine: request.machine,
-            idle: request.idle,
         }))
         .await
         .map(Response::new)
@@ -382,18 +369,4 @@ pub fn not_built(what: &str) -> Status {
             what: what.to_owned(),
         },
     )
-}
-
-fn idle_built(idle: Option<&virtax_machine::proto::Idle>) -> Result<(), Status> {
-    let set = idle.is_some_and(|idle| {
-        idle.pause_after.is_some()
-            || idle.hibernate_after.is_some()
-            || idle.wake_on_connection == Some(true)
-    });
-    match set {
-        true => Err(not_built(
-            "acting on a machine's idleness is not built yet: nothing would pause, hibernate or wake it",
-        )),
-        false => Ok(()),
-    }
 }
