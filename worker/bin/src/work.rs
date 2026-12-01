@@ -393,13 +393,7 @@ fn phase(value: i32) -> anyhow::Result<Phase> {
 }
 
 fn refused(what: &'static str) -> impl FnOnce(tonic::Status) -> anyhow::Error {
-    move |status| {
-        anyhow!(
-            "the vmm refused to {what}: {} ({:?})",
-            status.message(),
-            status.code()
-        )
-    }
+    move |status| anyhow!("the vmm refused to {what}: {}", status.message())
 }
 
 enum Holding {
@@ -1162,7 +1156,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     return Ok(());
                 }
                 if let Some((_, why)) = heard.failure(&of) {
-                    bail!("the storage server refused what was waited for ({what}): {why}");
+                    bail!("the storage server refused it while waiting for {what}: {why}");
                 }
                 let unanswered = heard.unanswered(&of);
                 let silence = match unanswered
@@ -1177,7 +1171,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     silences += 1;
                     if silences >= SILENCES {
                         bail!(
-                            "the storage server said nothing for {} seconds, {SILENCES} times, while it was waited for ({what})",
+                            "the storage server said nothing for {} seconds, {SILENCES} times, while waiting for {what}",
                             silence.as_secs()
                         );
                     }
@@ -1215,7 +1209,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let warmed = self
             .until(
                 WARMING,
-                "the storage server to say each volume is warm",
+                "its disks to be ready",
                 |order| matches!(order, Order::Warm(volume) if volumes.contains(volume)),
                 |_, heard| volumes.iter().all(|volume| heard.warm.contains(volume)),
             )
@@ -1233,7 +1227,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let dropped = self
             .until(
                 DROPPING,
-                "the storage server to say each volume is dropped",
+                "its disks to be let go",
                 |order| matches!(order, Order::Drop(volume) if volumes.contains(volume)),
                 |_, heard| volumes.iter().all(|volume| heard.dropped.contains(volume)),
             )
@@ -1247,7 +1241,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         self.parts.link.order(Order::Fetch(point.clone()));
         self.until(
             FETCHING,
-            "the storage server to bring the point's state",
+            "the state of its point to come from the pool",
             |order| matches!(order, Order::Fetch(fetched) if fetched == point),
             |_, heard| heard.fetched.contains_key(point),
         )
@@ -1583,7 +1577,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     Phase::Paused => {
                         if self.running.as_ref().map(|running| running.phase) != Some(Phase::Paused)
                         {
-                            self.order(id, Steer::Pause).await?;
+                            self.order(Steer::Pause).await?;
                         }
                         self.report(id, Phase::Paused);
                     }
@@ -1623,7 +1617,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     }
                     (gently, _) => gently,
                 };
-                self.order(id, Steer::Stop { power_button }).await?;
+                self.order(Steer::Stop { power_button }).await?;
                 self.give_up_machine(id, Leaving::Stays).await?;
                 self.report(id, Phase::Stopped);
             }
@@ -1639,11 +1633,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 self.hibernate(state, id).await?;
             }
             (Some(Phase::Running), Phase::Paused) => {
-                self.order(id, Steer::Pause).await?;
+                self.order(Steer::Pause).await?;
                 self.report(id, Phase::Paused);
             }
             (Some(Phase::Paused), Phase::Running) => {
-                self.order(id, Steer::Resume).await?;
+                self.order(Steer::Resume).await?;
                 self.alter(state, id, wanted).await;
                 self.tell(id, wanted);
                 if self.reached(wanted) {
@@ -1763,11 +1757,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         });
     }
 
-    async fn order(&mut self, id: &MachineId, order: Steer) -> anyhow::Result<()> {
+    async fn order(&mut self, order: Steer) -> anyhow::Result<()> {
         let running = self
             .running
             .as_mut()
-            .ok_or_else(|| anyhow!("{id} has no vmm here"))?;
+            .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
         let busy = match order {
             Steer::Pause => running
                 .orders
@@ -1799,9 +1793,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 Some(found) if found.here.contains(&node) => None,
                 Some(found) if found.whole => Some(Ok((layer.clone(), found.size))),
                 Some(_) => Some(Err(anyhow!(
-                    "memory layer {layer} is neither here nor in the pool yet"
+                    "its memory is neither on this worker nor in the pool yet"
                 ))),
-                None => Some(Err(anyhow!("no such memory layer {layer}"))),
+                None => Some(Err(anyhow!("a part of its memory is known nowhere"))),
             })
             .collect::<anyhow::Result<_>>()?;
         if lacking.is_empty() {
@@ -1813,7 +1807,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .parts
                 .memory
                 .receive(layer, *size)
-                .with_context(|| format!("memory layer {layer} cannot be received"))?;
+                .with_context(|| String::from("its memory cannot be received from the pool"))?;
             if received == Received::HeldAlready {
                 tracing::info!(%layer, "a layer of memory is here already from an earlier try; it is brought again whole");
             }
@@ -1822,7 +1816,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.parts.link.order(Order::Bring(names.clone()));
         self.until(
             BRINGING,
-            "the storage server to bring the memory",
+            "its memory to come from the pool",
             |order| matches!(order, Order::Bring(brought) if brought.iter().any(|layer| names.contains(layer))),
             |state, _| {
                 names.iter().all(|layer| {
@@ -1848,7 +1842,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .points
                     .get(point)
                     .and_then(|found| found.taken.clone())
-                    .ok_or_else(|| anyhow!("{id} starts from {point}, which is not taken"))?;
+                    .ok_or_else(|| {
+                        anyhow!("it starts from point {point}, which has not been taken yet")
+                    })?;
                 if taken.on != self.shared.node() {
                     taken.state = self.fetch(point).await?;
                 }
@@ -2092,7 +2088,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .0
             .get(id)
             .cloned()
-            .ok_or_else(|| anyhow!("{id} has no memory here"))?;
+            .ok_or_else(|| anyhow!("it has no memory on this worker"))?;
         let made = state
             .points
             .get(point)
@@ -2118,7 +2114,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let running = self
             .running
             .as_mut()
-            .ok_or_else(|| anyhow!("{id} has no vmm here"))?;
+            .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
         let was = running.phase;
         if was == Phase::Running && found.begin.is_some() {
             crate::services::hooks::tell(
@@ -2174,7 +2170,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let waited = self
             .until(
                 FREEZING,
-                "the storage server to say each disk is frozen",
+                "its disks to be frozen",
                 |order| matches!(order, Order::Freeze { live, .. } if lives.iter().any(|(_, ours)| ours == live)),
                 |_, heard| {
                     lives
@@ -2187,7 +2183,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let running = self
                 .running
                 .as_mut()
-                .ok_or_else(|| anyhow!("{id} has no vmm here"))?;
+                .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
             if was == Phase::Running {
                 running
                     .orders
@@ -2281,7 +2277,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let agreed = self
             .until(
                 KNOWING,
-                "the cluster to have agreed on the point's taking",
+                "the cluster to agree that its point was taken",
                 |_| false,
                 |_, _| {
                     cluster
@@ -2351,7 +2347,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             &self.stopping,
             self.until(
                 SAVING,
-                "the machine's memory and state to be in the pool",
+                "its memory and state to be in the pool",
                 |order| {
                     matches!(order, Order::Save(layer) if layers.contains(layer))
                         || matches!(order, Order::Keep { point: kept, .. } if *kept == point)
@@ -2459,7 +2455,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .as_ref()
             .is_some_and(|running| running.phase == Phase::Paused);
         if before == Phase::Running && paused {
-            self.order(id, Steer::Resume).await?;
+            self.order(Steer::Resume).await?;
         }
         lock(&self.called_off).insert(id.clone());
         tracing::warn!(%id, "the hibernation is called off: {why:#}");
@@ -2553,7 +2549,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .collect();
         self.until(
             STILL_AFTER.saturating_sub(still.elapsed()),
-            "the machine's memory and state to be in the pool",
+            "its memory and state to be in the pool",
             |order| {
                 matches!(order, Order::Save(layer) if layers.contains(layer))
                     || matches!(order, Order::Keep { point: kept, .. } if kept == point)
@@ -2680,7 +2676,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .0
             .get(id)
             .cloned()
-            .ok_or_else(|| anyhow!("{id} has no memory here"))?;
+            .ok_or_else(|| anyhow!("it has no memory on this worker"))?;
         let lives: Vec<(VolumeName, LayerName)> = wanted
             .disks
             .iter()
@@ -2689,7 +2685,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let running = self
             .running
             .as_mut()
-            .ok_or_else(|| anyhow!("{id} has no vmm here"))?;
+            .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
         let was = running.phase;
         let still = Instant::now();
         if was == Phase::Running {
@@ -2714,7 +2710,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let waited = self
             .until(
                 FREEZING,
-                "the storage server to say each disk is frozen",
+                "its disks to be frozen",
                 |order| matches!(order, Order::Freeze { live, .. } if lives.iter().any(|(_, ours)| ours == live)),
                 |_, heard| {
                     lives
@@ -2727,7 +2723,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let running = self
                 .running
                 .as_mut()
-                .ok_or_else(|| anyhow!("{id} has no vmm here"))?;
+                .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
             running
                 .orders
                 .resume(vmm::ResumeRequest {})
@@ -2843,7 +2839,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             tracing::error!(%id, "the volumes of a machine whose move was called off do not warm again: {error:#}");
         }
         if wanted.wanted == Phase::Running
-            && let Err(error) = self.order(id, Steer::Resume).await
+            && let Err(error) = self.order(Steer::Resume).await
         {
             tracing::error!(%id, "a machine whose move was called off does not resume: {error:#}");
         }
@@ -2877,7 +2873,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 outcome = self.parts.memory.remove(&region.name)?;
             }
             if outcome == Outcome::InUse {
-                bail!("region {} of {id} is still in use", region.name);
+                bail!("its memory on this worker is still in use");
             }
             tracing::info!(%id, region = %region.name, ?outcome, "a region is given up");
         }

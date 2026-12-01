@@ -525,9 +525,58 @@ async fn work_on_orders_the_storage_server_never_answers_fails_with_the_reason_a
     .await;
     assert!(
         why.starts_with("the machine stays held here, paused, until its hibernation is safe in the pool: the storage server said nothing for ")
-            && why.ends_with(" seconds, 3 times, while it was waited for (the machine's memory and state to be in the pool)"),
+            && why.ends_with(" seconds, 3 times, while waiting for its memory and state to be in the pool"),
         "{why}"
     );
     assert_eq!(bench.regions(), 1, "nothing of the machine is given up");
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn a_machine_says_why_it_waits_in_words_without_the_forms_a_program_holds_things_in() {
+    use std::sync::atomic::Ordering;
+    let bench = Bench::new().await;
+    bench
+        .processes
+        .starts
+        .refusing
+        .store(true, Ordering::SeqCst);
+    bench.create("m-words", "10.64.0.3").await;
+    let why = reason_once(&MachineId::from("m-words"), |_| true).await;
+    assert_eq!(
+        why,
+        "the vmm refused to start the machine: the state cannot be read: it is not a state a vmm saved"
+    );
+    bench
+        .processes
+        .starts
+        .refusing
+        .store(false, Ordering::SeqCst);
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-words".into(),
+            phase: Phase::Paused,
+        },
+    )
+    .await;
+    want(&bench.local, phase_of("m-words", Phase::Paused)).await;
+    bench.here.lock().unwrap().keeping_fails = true;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-words".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    let why = reason_once(&MachineId::from("m-words"), |why| why.contains("pool")).await;
+    let point = hibernation_of(&bench.local, "m-words");
+    assert_eq!(
+        why,
+        format!(
+            "the machine stays held here, paused, until its hibernation is safe in the pool: the storage server refused it while waiting for its memory and state to be in the pool: no such point {point}"
+        )
+    );
     bench.end().await;
 }
