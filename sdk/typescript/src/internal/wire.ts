@@ -320,6 +320,9 @@ function certificateOf(host: string, port: number, roots: Buffer | undefined): P
   });
 }
 
+export const flowWindow = 32 << 20;
+const channelOptions: grpc.ChannelOptions = { "grpc-node.flow_control_window": flowWindow };
+
 function hostPort(address: string, port: number): string {
   return address.includes(":") ? `[${address}]:${port}` : `${address}:${port}`;
 }
@@ -379,7 +382,7 @@ export class Wire {
     const target = hostPort(address, dialer.port);
     let client = this.#clients.get(target);
     if (client === undefined) {
-      client = new grpc.Client(target, grpc.credentials.createInsecure());
+      client = new grpc.Client(target, grpc.credentials.createInsecure(), channelOptions);
       this.#clients.set(target, client);
     }
     return client;
@@ -389,7 +392,7 @@ export class Wire {
     const target = outside.port === outsidePort ? host : `${host}:${outside.port}`;
     let client = this.#clients.get(target);
     if (client === undefined) {
-      client = new grpc.Client(target, grpc.credentials.createSsl(outside.roots ?? null));
+      client = new grpc.Client(target, grpc.credentials.createSsl(outside.roots ?? null), channelOptions);
       this.#clients.set(target, client);
     }
     return client;
