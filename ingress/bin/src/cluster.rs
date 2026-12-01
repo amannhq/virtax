@@ -97,7 +97,7 @@ pub fn view(state: &proto::State, kek: Option<&SecretKey>) -> View {
         certificates: state
             .certificates
             .iter()
-            .filter_map(|kept| certificate(kept, kek))
+            .filter_map(|kept| certificate(kept, &state.stores, kek))
             .collect(),
         gateways: state
             .gateways
@@ -328,12 +328,43 @@ fn opened(kek: Option<&SecretKey>, sealed: &[u8]) -> Result<String, String> {
     String::from_utf8(plain).map_err(|_| "the key is not PEM".to_owned())
 }
 
-fn certificate(kept: &proto::KeptCertificate, kek: Option<&SecretKey>) -> Option<Certificate> {
+fn secret(
+    stores: &[proto::KeptStore],
+    kek: Option<&SecretKey>,
+    reference: Option<&virtax_machine::proto::SecretRef>,
+) -> Result<String, String> {
+    let reference = reference.ok_or_else(|| "a secret is not named".to_owned())?;
+    let sealed = stores
+        .iter()
+        .find(|kept| {
+            kept.store
+                .as_ref()
+                .is_some_and(|store| store.id == reference.store)
+        })
+        .and_then(|kept| kept.sealed.get(&reference.name))
+        .ok_or_else(|| format!("no secret {}/{}", reference.store, reference.name))?;
+    opened(kek, sealed)
+}
+
+fn certificate(
+    kept: &proto::KeptCertificate,
+    stores: &[proto::KeptStore],
+    kek: Option<&SecretKey>,
+) -> Option<Certificate> {
     let described = kept.certificate.as_ref()?;
     let read = (|| {
-        if kept.chain.is_empty() || kept.key.is_empty() {
-            return Err("not issued".to_owned());
-        }
+        let (chain, key) = match &described.source {
+            Some(proto::certificate::Source::Secrets(secrets)) => (
+                secret(stores, kek, secrets.certificate.as_ref())?,
+                secret(stores, kek, secrets.key.as_ref())?,
+            ),
+            Some(proto::certificate::Source::Issuer(_)) | None => {
+                if kept.chain.is_empty() || kept.key.is_empty() {
+                    return Err("not issued".to_owned());
+                }
+                (kept.chain.clone(), opened(kek, &kept.key)?)
+            }
+        };
         Ok::<_, String>(Certificate {
             id: CertificateId::from(described.id.as_str()),
             hostnames: described
@@ -341,8 +372,8 @@ fn certificate(kept: &proto::KeptCertificate, kek: Option<&SecretKey>) -> Option
                 .iter()
                 .map(|name| HostName::try_from(name.clone()).map_err(|error| error.to_string()))
                 .collect::<Result<_, _>>()?,
-            chain: kept.chain.clone(),
-            key: opened(kek, &kept.key)?,
+            chain,
+            key,
         })
     })();
     skipped("certificate", &described.id, read)
@@ -543,6 +574,41 @@ mod tests {
             view.held_by(&node).collect::<Vec<_>>(),
             vec![("198.51.100.1".parse().unwrap(), RangeUse::Hosts)]
         );
+    }
+
+    #[test]
+    fn reads_a_certificate_made_elsewhere_from_its_secrets() {
+        let kek = kek();
+        let mut state = state();
+        state.certificates[0].chain.clear();
+        state.certificates[0].key.clear();
+        state.certificates[0].certificate.as_mut().unwrap().source = Some(
+            proto::certificate::Source::Secrets(proto::certificate::FromSecrets {
+                certificate: Some(virtax_machine::proto::SecretRef {
+                    store: "sto_1".to_owned(),
+                    name: "cert".to_owned(),
+                }),
+                key: Some(virtax_machine::proto::SecretRef {
+                    store: "sto_1".to_owned(),
+                    name: "key".to_owned(),
+                }),
+            }),
+        );
+        state.stores.push(proto::KeptStore {
+            store: Some(virtax_machine::proto::SecretStore {
+                id: "sto_1".to_owned(),
+                ..Default::default()
+            }),
+            sealed: [
+                ("cert".to_owned(), kek::seal(&kek, b"SECRET CHAIN").unwrap()),
+                ("key".to_owned(), kek::seal(&kek, b"SECRET KEY").unwrap()),
+            ]
+            .into(),
+        });
+        let view = view(&state, Some(&kek));
+        let certificate = view.certificate(&CertificateId::from("c1")).unwrap();
+        assert_eq!(certificate.chain, "SECRET CHAIN");
+        assert_eq!(certificate.key, "SECRET KEY");
     }
 
     #[test]
