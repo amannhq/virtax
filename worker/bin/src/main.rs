@@ -611,7 +611,14 @@ async fn serve<C: cluster::Cluster>(
             name_servers: net::name_servers(&nodes.common().name_servers),
         },
     })?
-    .with_guests(guests);
+    .with_guests(guests)
+    .with_library(
+        flags
+            .assets
+            .as_deref()
+            .zip(flags.library.as_deref())
+            .map(|(assets, name)| services::library::Library::in_assets(assets, name)),
+    );
     tokio::try_join!(
         async { replica.await?.map_err(anyhow::Error::from) },
         async {
