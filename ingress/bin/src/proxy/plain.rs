@@ -10,7 +10,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 
 use super::preface::Ends;
-use crate::state::{DnsName, Learned, Mode, View};
+use crate::state::{DnsName, Learned, Mode, Served, View};
 
 const CHALLENGES: &str = "/.well-known/acme-challenge/";
 
@@ -45,16 +45,22 @@ fn answer<B>(view: &View, request: &Request<B>) -> Answer {
     let Some(name) = asked_for(request) else {
         return Answer::Refused;
     };
-    match view.host_for(&name).map(|host| &host.mode) {
-        Some(Mode::Http { .. }) => {
-            let path = request
-                .uri()
-                .path_and_query()
-                .map_or("/", http::uri::PathAndQuery::as_str);
-            Answer::Redirect(format!("https://{name}{path}"))
-        }
-        Some(Mode::Tls { .. } | Mode::Pass) | None => Answer::Refused,
+    match view.served_for(&name) {
+        Some(Served::Own(_)) => redirect(&name, request),
+        Some(Served::Host(host)) => match host.mode {
+            Mode::Http { .. } => redirect(&name, request),
+            Mode::Tls { .. } | Mode::Pass => Answer::Refused,
+        },
+        None => Answer::Refused,
     }
+}
+
+fn redirect<B>(name: &DnsName, request: &Request<B>) -> Answer {
+    let path = request
+        .uri()
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    Answer::Redirect(format!("https://{name}{path}"))
 }
 
 fn asked_for<B>(request: &Request<B>) -> Option<DnsName> {

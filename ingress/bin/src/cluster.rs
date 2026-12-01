@@ -12,9 +12,9 @@ use virtax_machine::{MachineId, Phase};
 use crate::addresses::AddressBlock;
 use crate::state::{
     Certificate, CertificateId, Challenge, DnsName, DnsRecord, Gateway, GatewayId, Held, Host,
-    HostId, HostName, HostTarget, Learned, Machine, Mode, Net, PortTarget, Protocol, PublicPort,
-    Range, RangeConfig, RangeName, RangeUse, RecordKind, SshKey, SshKeyId, View, Worker, Zone,
-    ZoneId,
+    HostId, HostName, HostTarget, Learned, Machine, Mode, Net, NotAName, OwnName, PortTarget,
+    Program, Protocol, PublicPort, Range, RangeConfig, RangeName, RangeUse, RecordKind, SshKey,
+    SshKeyId, View, Worker, Zone, ZoneId,
 };
 
 fn current(repository: &Repository, kek: Option<&SecretKey>, ranges: &[RangeConfig]) -> View {
@@ -114,8 +114,27 @@ pub fn view(state: &proto::State, kek: Option<&SecretKey>) -> View {
             .collect(),
         ports: state.ports.iter().filter_map(port).collect(),
         ingresses: state.members.iter().filter_map(ingress).collect(),
+        own_names: state.own_names.iter().filter_map(own_name).collect(),
         at: 0,
     }
+}
+
+fn own_name(own: &proto::OwnName) -> Option<OwnName> {
+    let read = (|| {
+        Ok::<_, String>(OwnName {
+            program: match own.program() {
+                proto::own_name::Program::Api => Program::Api,
+                proto::own_name::Program::Console => Program::Console,
+            },
+            hostname: own
+                .hostname
+                .parse()
+                .map_err(|error: NotAName| error.to_string())?,
+            certificate: CertificateId::from(own.certificate.as_str()),
+            from: from(&own.from).map_err(|error| error.to_string())?,
+        })
+    })();
+    skipped("own name", &own.hostname, read)
 }
 
 fn ingress(member: &proto::Member) -> Option<Worker> {
@@ -514,6 +533,20 @@ mod tests {
                 hostname: "a.example.test".to_owned(),
                 certificate: String::new(),
             }],
+            own_names: vec![
+                proto::OwnName {
+                    program: proto::own_name::Program::Api.into(),
+                    hostname: "api.example.test".to_owned(),
+                    certificate: "c1".to_owned(),
+                    from: vec!["192.0.2.0/24".to_owned()],
+                },
+                proto::OwnName {
+                    program: proto::own_name::Program::Console.into(),
+                    hostname: "not a name".to_owned(),
+                    certificate: "c1".to_owned(),
+                    from: Vec::new(),
+                },
+            ],
             ..Default::default()
         }
     }
@@ -553,6 +586,11 @@ mod tests {
         assert_eq!(view.gateways[0].keys[0].users, None);
         assert_eq!(view.zones[0].records.len(), 1);
         assert_eq!(view.challenge("t").unwrap().answer, "t.print");
+        assert_eq!(view.own_names.len(), 1);
+        let api = &view.own_names[0];
+        assert_eq!(api.program, Program::Api);
+        assert_eq!(api.certificate, CertificateId::from("c1"));
+        assert_eq!(api.from.as_ref().map(Vec::len), Some(1));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -18,6 +18,7 @@ use hyper_util::server::conn::auto;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
+use super::control::{self, Controls};
 use super::machine::{self, Preface, Unanswered, Unreachable};
 use crate::state::{DnsName, HostTarget, Learned};
 
@@ -37,9 +38,14 @@ const HOP_BY_HOP: [HeaderName; 6] = [
     header::TRANSFER_ENCODING,
 ];
 
+pub enum Upstream {
+    Machine(HostTarget),
+    Console(Controls),
+}
+
 pub struct Forwarding {
     learned: Learned,
-    to: HostTarget,
+    to: Upstream,
     caller: IpAddr,
     name: DnsName,
     client: Client<Connector, Incoming>,
@@ -59,7 +65,7 @@ enum Upgrading {
 impl Forwarding {
     pub fn new(
         learned: Learned,
-        to: HostTarget,
+        to: Upstream,
         preface: Preface,
         caller: IpAddr,
         name: DnsName,
@@ -77,12 +83,19 @@ impl Forwarding {
     }
 
     async fn pass(&self, mut request: Request<Incoming>) -> Response<Body> {
-        let view = self.learned.borrow().clone();
-        let at = match machine::reach(&view, &self.to) {
-            Ok(at) => at,
-            Err(unreachable) => return bad_gateway(Gone::from(&unreachable)),
+        let at = match &self.to {
+            Upstream::Machine(to) => {
+                let view = self.learned.borrow().clone();
+                match machine::reach(&view, to) {
+                    Ok(at) => at.to_string(),
+                    Err(unreachable) => return bad_gateway(Gone::from(&unreachable)),
+                }
+            }
+            Upstream::Console(controls) => match controls.first(control::CONSOLE) {
+                Some(at) => at,
+                None => return bad_gateway(Gone::NoConsole),
+            },
         };
-        drop(view);
         let upgrading = upgrading(&request);
         let downstream = match upgrading {
             Upgrading::Yes => Some(hyper::upgrade::on(&mut request)),
@@ -116,13 +129,16 @@ impl Forwarding {
         parts
             .headers
             .insert(X_FORWARDED_PROTO, HeaderValue::from_static("https"));
-        parts.uri = upstream(at, &parts.uri);
+        parts.uri = upstream(&at, &parts.uri);
         parts.version = Version::HTTP_11;
         let mut response = match self.client.request(Request::from_parts(parts, body)).await {
             Ok(response) => response,
             Err(error) => {
-                tracing::debug!(error = ?anyhow::Error::from(error), "the machine did not answer a request");
-                return bad_gateway(Gone::Silent);
+                tracing::debug!(error = ?anyhow::Error::from(error), %at, "a request was not answered");
+                return bad_gateway(match self.to {
+                    Upstream::Machine(_) => Gone::Silent,
+                    Upstream::Console(_) => Gone::NoConsole,
+                });
             }
         };
         match (downstream, response.status()) {
@@ -183,13 +199,13 @@ fn strip(headers: &mut HeaderMap, upgrading: Upgrading) {
     }
 }
 
-fn upstream(at: SocketAddr, uri: &Uri) -> Uri {
+fn upstream(at: &str, uri: &Uri) -> Uri {
     let path = uri
         .path_and_query()
         .map_or("/", http::uri::PathAndQuery::as_str);
     Uri::builder()
         .scheme("http")
-        .authority(at.to_string())
+        .authority(at)
         .path_and_query(path)
         .build()
         .unwrap_or_else(|_| Uri::from_static("/"))
@@ -215,6 +231,7 @@ enum Gone {
     Stopped,
     Nowhere,
     Silent,
+    NoConsole,
 }
 
 impl From<&Unreachable> for Gone {
@@ -231,6 +248,7 @@ fn bad_gateway(gone: Gone) -> Response<Body> {
         Gone::Stopped => "the machine is not running\n",
         Gone::Nowhere => "the machine cannot be reached\n",
         Gone::Silent => "the machine does not answer\n",
+        Gone::NoConsole => "the console does not answer\n",
     };
     let mut response = Response::new(
         Full::new(Bytes::from_static(words.as_bytes()))
@@ -257,13 +275,13 @@ impl tower::Service<Uri> for Connector {
     fn call(&mut self, uri: Uri) -> Self::Future {
         let preface = self.preface;
         Box::pin(async move {
-            let at: SocketAddr = uri
+            let at = uri
                 .authority()
-                .and_then(|authority| authority.as_str().parse().ok())
+                .map(|authority| authority.as_str().to_owned())
                 .ok_or_else(|| {
                     Unanswered::Refused(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "not a machine's address",
+                        "no address to dial",
                     ))
                 })?;
             machine::dial(at, preface).await.map(TokioIo::new)
