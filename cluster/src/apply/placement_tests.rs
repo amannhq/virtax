@@ -173,8 +173,22 @@ fn no_room(outcome: Outcome) {
     }
 }
 
+fn overcommit(state: &mut proto::State, most: proto::overcommit::Most) {
+    done::<proto::Noted>(apply(
+        state,
+        change(Change::SetOvercommit(proto::SetOvercommit {
+            overcommit: Some(proto::Overcommit { most: Some(most) }),
+        })),
+    ));
+}
+
+fn strict(state: &mut proto::State) {
+    overcommit(state, proto::overcommit::Most::Times(1.0));
+}
+
 fn two_workers() -> proto::State {
     let mut state = proto::State::default();
+    strict(&mut state);
     worker(&mut state, "big", 16, 20 << 30);
     worker(&mut state, "small", 8, 10 << 30);
     state
@@ -196,7 +210,7 @@ fn creates_made_at_the_same_moment_spread_over_the_workers_by_room_until_none_is
     }
     let count = |name: &str| on.iter().filter(|on| *on == name).count();
     assert_eq!((count("big"), count("small")), (20, 10));
-    assert_eq!(on[..10].iter().filter(|on| *on == "big").count(), 10);
+    assert_eq!(on[..3], ["big", "small", "big"], "spread from the first");
     no_room(apply(&mut state, creates[30].clone()));
 }
 
@@ -290,6 +304,7 @@ fn a_worker_that_has_not_said_its_size_is_picked_only_when_no_other_has_room() {
             kind: proto::NodeKind::Worker as i32,
         })),
     ));
+    strict(&mut state);
     worker(&mut state, "said", 4, 1 << 30);
     assert_eq!(state.members[0].cpus, None);
     assert_eq!(state.members[0].memory_total, None);
@@ -299,4 +314,105 @@ fn a_worker_that_has_not_said_its_size_is_picked_only_when_no_other_has_room() {
     assert_eq!(first.on.as_deref(), Some("said"));
     let second: proto::Placed = done(apply(&mut state, bare_machine("m1", "d1", "")));
     assert_eq!(second.on.as_deref(), Some("unsaid"));
+}
+
+fn in_use(state: &mut proto::State, name: &str, cpus: u32, memory_total: u64, in_use: u64) {
+    done::<proto::Member>(apply(
+        state,
+        change(Change::Capacity(proto::Capacity {
+            node: String::from(name),
+            cpus,
+            memory_total,
+            memory_in_use: Some(in_use),
+        })),
+    ));
+}
+
+fn make(state: &mut proto::State, count: usize) -> Vec<Outcome> {
+    let start = state.machines.len();
+    (start..start + count)
+        .map(|at| {
+            disk(state, &format!("d{at}"));
+            apply(
+                state,
+                bare_machine(&format!("m{at}"), &format!("d{at}"), ""),
+            )
+        })
+        .collect()
+}
+
+fn one_worker(most: Option<proto::overcommit::Most>) -> proto::State {
+    let mut state = proto::State::default();
+    if let Some(most) = most {
+        overcommit(&mut state, most);
+    }
+    worker(&mut state, "w", 64, 10 << 30);
+    state
+}
+
+#[test]
+fn what_its_machines_are_given_may_be_more_than_the_worker_has_up_to_the_ratio() {
+    let mut state = one_worker(None);
+    let made = make(&mut state, 20);
+    assert!(
+        made.iter()
+            .all(|outcome| matches!(outcome, Outcome::Done(_))),
+        "20 GiB given on 10 GiB, at the ratio of 2"
+    );
+    assert_eq!(super::place::given_to(&state, "w"), 20 << 30);
+    no_room(make(&mut state, 1).remove(0));
+}
+
+#[test]
+fn with_the_ratio_disabled_only_the_memory_in_use_keeps_a_machine_out() {
+    let mut state = one_worker(Some(proto::overcommit::Most::Disabled(true)));
+    let made = make(&mut state, 100);
+    assert!(
+        made.iter()
+            .all(|outcome| matches!(outcome, Outcome::Done(_))),
+        "100 GiB given on 10 GiB"
+    );
+    in_use(&mut state, "w", 64, 10 << 30, (9 << 30) + (512 << 20));
+    no_room(make(&mut state, 1).remove(0));
+}
+
+#[test]
+fn memory_in_use_that_leaves_no_room_refuses_though_little_is_given() {
+    let mut state = one_worker(None);
+    in_use(&mut state, "w", 64, 10 << 30, 9 << 30);
+    let made = make(&mut state, 1);
+    assert!(matches!(made[0], Outcome::Done(_)), "1 GiB is free");
+    in_use(&mut state, "w", 64, 10 << 30, (9 << 30) + 1);
+    no_room(make(&mut state, 1).remove(0));
+    assert_eq!(super::place::given_to(&state, "w"), 1 << 30);
+}
+
+#[test]
+fn creates_at_once_spread_by_what_each_worker_was_given_for_its_size() {
+    let mut state = proto::State::default();
+    worker(&mut state, "big", 64, 40 << 30);
+    worker(&mut state, "small", 64, 20 << 30);
+    let mut on = Vec::new();
+    for outcome in make(&mut state, 30) {
+        match outcome {
+            Outcome::Done(answer) => on.push(answer.decode::<proto::Placed>().unwrap().on.unwrap()),
+            Outcome::Refused(refusal) => panic!("refused: {refusal:?}"),
+        }
+    }
+    let count = |name: &str| on.iter().filter(|on| *on == name).count();
+    assert_eq!((count("big"), count("small")), (20, 10));
+}
+
+#[test]
+fn a_changed_ratio_moves_and_stops_nothing() {
+    let mut state = one_worker(None);
+    let made = make(&mut state, 20);
+    assert!(
+        made.iter()
+            .all(|outcome| matches!(outcome, Outcome::Done(_)))
+    );
+    let before = state.machines.clone();
+    strict(&mut state);
+    assert_eq!(state.machines, before);
+    no_room(make(&mut state, 1).remove(0));
 }

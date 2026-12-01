@@ -1,5 +1,3 @@
-use std::cmp::Reverse;
-
 use super::{Answer, Applied, Phase, Refusal, given, member_name, model, proto, worker_at};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -25,7 +23,7 @@ pub fn takes_machines(member: &proto::Member) -> bool {
             .is_none_or(|placement| placement == proto::Placement::Included as i32)
 }
 
-fn given_to(state: &proto::State, worker: &str) -> u64 {
+pub fn given_to(state: &proto::State, worker: &str) -> u64 {
     state
         .machines
         .iter()
@@ -39,29 +37,72 @@ fn given_to(state: &proto::State, worker: &str) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-fn room(state: &proto::State, member: &proto::Member, need: Need) -> Option<Option<u64>> {
-    let name = member_name(member)?;
-    if !takes_machines(member) || member.cpus.is_some_and(|cpus| need.cpus > cpus) {
-        return None;
+fn ratio(state: &proto::State) -> Option<f64> {
+    use proto::overcommit::Most;
+    match state
+        .overcommit
+        .as_ref()
+        .and_then(|overcommit| overcommit.most)
+    {
+        Some(Most::Times(times)) => Some(times),
+        Some(Most::Disabled(_)) => None,
+        None => Some(2.0),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Room {
+    Unknown,
+    Given { given: u64, total: u64 },
+}
+
+fn takes(state: &proto::State, worker: &str, member: &proto::Member, cpus: u32, more: u64) -> bool {
+    if member.cpus.is_some_and(|most| cpus > most) {
+        return false;
     }
     let Some(total) = member.memory_total else {
-        return Some(None);
+        return true;
     };
-    let left = total
-        .checked_sub(given_to(state, name))?
-        .checked_sub(need.memory)?;
-    Some(Some(left))
+    let in_use = member.memory_in_use.unwrap_or(0);
+    let free = total.checked_sub(in_use).is_some_and(|free| free >= more);
+    let given = given_to(state, worker).saturating_add(more);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "bytes of memory are far below 2^53"
+    )]
+    let under = ratio(state).is_none_or(|times| given as f64 <= total as f64 * times);
+    free && under
+}
+
+fn room(state: &proto::State, member: &proto::Member, need: Need) -> Option<Room> {
+    let name = member_name(member)?;
+    if !takes_machines(member) || !takes(state, name, member, need.cpus, need.memory) {
+        return None;
+    }
+    Some(match member.memory_total {
+        Some(total) => Room::Given {
+            given: given_to(state, name),
+            total,
+        },
+        None => Room::Unknown,
+    })
+}
+
+fn before(one: Room, other: Room) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (one, other) {
+        (Room::Given { given: a, total: x }, Room::Given { given: b, total: y }) => {
+            (u128::from(a) * u128::from(y)).cmp(&(u128::from(b) * u128::from(x)))
+        }
+        (Room::Given { .. }, Room::Unknown) => Ordering::Less,
+        (Room::Unknown, Room::Given { .. }) => Ordering::Greater,
+        (Room::Unknown, Room::Unknown) => Ordering::Equal,
+    }
 }
 
 pub fn grows(state: &proto::State, worker: &str, cpus: u32, more: u64) -> Result<(), Refusal> {
     let at = worker_at(state, worker)?;
-    let member = &state.members[at];
-    let room = member.memory_total.is_none_or(|total| {
-        total
-            .checked_sub(given_to(state, worker))
-            .is_some_and(|left| left >= more)
-    });
-    match room && member.cpus.is_none_or(|most| cpus <= most) {
+    match takes(state, worker, &state.members[at], cpus, more) {
         true => Ok(()),
         false => Err(model::NoRoom {}.into()),
     }
@@ -74,7 +115,7 @@ pub fn pick(state: &proto::State, need: Need, not: Option<&str>) -> Result<Strin
         .enumerate()
         .filter(|(_, member)| super::is_worker(member) && member_name(member) != not)
         .filter_map(|(at, member)| Some((at, room(state, member, need)?)))
-        .max_by_key(|&(at, left)| (left.is_some(), left, Reverse(at)))
+        .min_by(|(a, one), (b, other)| before(*one, *other).then(a.cmp(b)))
         .and_then(|(at, _)| member_name(&state.members[at]).map(String::from))
         .ok_or_else(|| model::NoRoom {}.into())
 }
@@ -106,5 +147,8 @@ pub fn capacity(state: &mut proto::State, change: proto::Capacity) -> Applied {
     let member = &mut state.members[at];
     member.cpus = (change.cpus != 0).then_some(change.cpus);
     member.memory_total = (change.memory_total != 0).then_some(change.memory_total);
+    if change.memory_in_use.is_some() {
+        member.memory_in_use = change.memory_in_use;
+    }
     Ok(Answer::of(&*member))
 }

@@ -285,6 +285,37 @@ impl Nodes {
     }
 }
 
+const IN_USE_STEP: u64 = 1 << 30;
+
+fn in_use_moved(recorded: Option<u64>, told: u64, total: u64) -> bool {
+    let Some(recorded) = recorded else {
+        return true;
+    };
+    recorded.abs_diff(told) > IN_USE_STEP.max(total / 100)
+}
+
+pub(crate) fn capacity_told(
+    member: &crate::proto::Member,
+    from: &str,
+    usage: &crate::proto::Usage,
+) -> Option<crate::proto::Capacity> {
+    let sized = (usage.cpus, usage.memory_total) != (0, 0)
+        && (member.cpus.unwrap_or(0), member.memory_total.unwrap_or(0))
+            != (usage.cpus, usage.memory_total);
+    let in_use = usage
+        .memory_in_use
+        .filter(|told| in_use_moved(member.memory_in_use, *told, usage.memory_total));
+    (sized || in_use.is_some()).then(|| crate::proto::Capacity {
+        node: from.to_owned(),
+        cpus: usage.cpus,
+        memory_total: usage.memory_total,
+        memory_in_use: in_use,
+    })
+}
+
+#[cfg(test)]
+mod capacity_tests;
+
 impl Nodes {
     async fn record_build(&self, from: &str, build: &str) {
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
@@ -397,7 +428,6 @@ impl nodes_server::Nodes for Nodes {
             );
         }
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
-        let told = (usage.cpus, usage.memory_total);
         let recorded = self
             .repository
             .agreed()
@@ -410,17 +440,13 @@ impl nodes_server::Nodes for Nodes {
                     Some(crate::proto::learner::Kind::Worker(worker)) if worker.name == request.from
                 )
             })
-            .map(|member| (member.cpus.unwrap_or(0), member.memory_total.unwrap_or(0)));
-        if leading && told != (0, 0) && recorded.is_some_and(|recorded| recorded != told) {
+            .cloned();
+        if leading
+            && let Some(member) = recorded
+            && let Some(capacity) = capacity_told(&member, &request.from, &usage)
+        {
             let change = Change {
-                change: Some(crate::proto::change::Change::Capacity(
-                    crate::proto::Capacity {
-                        node: request.from.clone(),
-                        cpus: usage.cpus,
-                        memory_total: usage.memory_total,
-                        memory_in_use: None,
-                    },
-                )),
+                change: Some(crate::proto::change::Change::Capacity(capacity)),
             };
             if let Err(error) = self.proposer.propose(change).await {
                 tracing::warn!(%error, node = request.from, "the worker's size is not recorded");
