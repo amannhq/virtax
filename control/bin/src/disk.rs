@@ -106,6 +106,16 @@ impl Service for Api {
 
     async fn grow(&self, request: Request<GrowRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
+        let open = self
+            .state()
+            .volumes
+            .iter()
+            .any(|volume| volume.name == request.disk && volume.open.is_some());
+        if open {
+            return Err(crate::machine::not_built(
+                "growing a disk that a running machine has is not built yet; stop the machine first",
+            ));
+        }
         self.propose(Change::GrowDisk(GrowDisk {
             disk: request.disk,
             size: request.size,

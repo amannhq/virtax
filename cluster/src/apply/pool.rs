@@ -159,8 +159,13 @@ pub fn collect(state: &mut proto::State) {
         .iter()
         .map(|machine| machine.id.clone())
         .collect();
+    let moving = state
+        .machines
+        .iter()
+        .any(|machine| machine.moving.is_some());
     state.taken.retain(|taken| {
         points.contains(&taken.point)
+            || (moving && taken.machine.is_empty())
             || (!taken.machine.is_empty() && machines.contains(&taken.machine))
             || state
                 .machines
@@ -217,4 +222,16 @@ pub fn collect(state: &mut proto::State) {
         known.whole = false;
         !known.here.is_empty()
     });
+}
+
+pub fn seal(state: &mut proto::State, layer: &proto::StoredLayerName) {
+    for segment in &mut state.segments {
+        if let Some(Use::Held(held)) = &segment.r#use
+            && held.layer.as_ref() == Some(layer)
+        {
+            segment.r#use = Some(Use::Sealed(proto::segment::Sealed {
+                layer: Some(layer.clone()),
+            }));
+        }
+    }
 }

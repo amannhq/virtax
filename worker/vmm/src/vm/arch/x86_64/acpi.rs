@@ -243,7 +243,7 @@ fn dsdt(size: u64) -> Vec<u8> {
     table.as_slice().to_vec()
 }
 
-fn fadt(dsdt: u64) -> Vec<u8> {
+fn fadt(dsdt: u64, timer: Option<u16>) -> Vec<u8> {
     let port = |address: u16| {
         GAS::new(
             Space::SystemIo,
@@ -264,6 +264,17 @@ fn fadt(dsdt: u64) -> Vec<u8> {
     builder.sleep_control_reg = port(layout::POWER + SLEEP_CONTROL);
     builder.sleep_status_reg = port(layout::POWER + SLEEP_STATUS);
     builder.hypervisor_vendor_identity = u64::from_le_bytes(*b"VIRTAX\0\0").into();
+    if let Some(timer) = timer {
+        builder.pm_tmr_blk = u32::from(timer).into();
+        builder.pm_tmr_len = 4;
+        builder.x_pm_tmr_blk = GAS::new(
+            Space::SystemIo,
+            32,
+            0,
+            AccessSize::DwordAccess,
+            u64::from(timer),
+        );
+    }
     bytes(&builder.finalize())
 }
 
@@ -287,7 +298,12 @@ fn mcfg() -> Vec<u8> {
     bytes(&table)
 }
 
-pub fn write(memory: &GuestMemoryMmap, size: u64, cpus: u8) -> anyhow::Result<()> {
+pub fn write(
+    memory: &GuestMemoryMmap,
+    size: u64,
+    cpus: u8,
+    timer: Option<u16>,
+) -> anyhow::Result<()> {
     let mut at = layout::ACPI + 0x100;
     let mut place = |table: Vec<u8>| -> anyhow::Result<u64> {
         let here = at;
@@ -300,7 +316,7 @@ pub fn write(memory: &GuestMemoryMmap, size: u64, cpus: u8) -> anyhow::Result<()
         Ok(here)
     };
     let dsdt = place(dsdt(size))?;
-    let fadt = place(fadt(dsdt))?;
+    let fadt = place(fadt(dsdt, timer))?;
     let madt = place(madt(cpus))?;
     let mcfg = place(mcfg())?;
     let mut xsdt = XSDT::new(OEM, TABLE, REVISION);
@@ -318,6 +334,19 @@ mod tests {
 
     fn has(table: &[u8], name: &[u8]) -> bool {
         table.windows(name.len()).any(|window| window == name)
+    }
+
+    #[test]
+    fn only_a_machine_with_the_acpi_timer_names_it() {
+        const PM_TMR_BLK: usize = 76;
+        const PM_TMR_LEN: usize = 91;
+        let without = fadt(0x1000, None);
+        assert_eq!(&without[PM_TMR_BLK..PM_TMR_BLK + 4], &[0; 4]);
+        assert_eq!(without[PM_TMR_LEN], 0);
+        let with = fadt(0x1000, Some(0x608));
+        assert_eq!(&with[PM_TMR_BLK..PM_TMR_BLK + 4], &0x608u32.to_le_bytes());
+        assert_eq!(with[PM_TMR_LEN], 4);
+        assert_eq!(with.len(), without.len());
     }
 
     #[test]

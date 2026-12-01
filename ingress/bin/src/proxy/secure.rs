@@ -128,11 +128,11 @@ async fn own_name(
 ) -> Result<(), Refused> {
     match own.program {
         Program::Api => {
-            let mut control = controls.dial(control::API).await?;
             let mut tls = StartHandshake::from_parts(accepted, stream)
                 .into_stream(config)
                 .await
                 .map_err(Refused::Handshake)?;
+            let mut control = controls.dial(control::API).await?;
             copy(&mut tls, &mut control).await
         }
         Program::Console => {

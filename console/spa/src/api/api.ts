@@ -53,6 +53,7 @@ import type {
   Egress,
   Environment,
   Idle,
+  InternalName,
   Kind,
   Matching,
   Mismatch,
@@ -70,6 +71,7 @@ import type {
   NothingToRun,
   NotReady,
   NotSmaller,
+  OverLimit,
   Point,
   PointId,
   SecretInUse,
@@ -191,6 +193,7 @@ export type Api = {
     ): Answer<Placed | NoSuchMachine | WrongPhase | NameInUse | NoSuchDisk | NotReady | DiskInUse | DiskFrozen | NoSuchNetwork | AddressTaken | NoLeader>;
     unplug(request: { machine: MachineId; name: BlockName | NetName }): Answer<Placed | NoSuchMachine | WrongPhase | NoSuchDevice | BootBlockStays | NoLeader>;
     egress(request: { machine: MachineId; net: NetName; egress: Egress }): Answer<Placed | NoSuchMachine | NoSuchDevice | NoLeader>;
+    names(request: { machine: MachineId; net: NetName; names: InternalName[] }): Answer<Placed | NoSuchMachine | NoSuchDevice | OverLimit | NoLeader>;
     console(request: { machine: MachineId }): Stream<Chunk, Chunk, NoSuchMachine | WrongPhase | Unreachable>;
   };
 

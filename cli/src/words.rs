@@ -145,12 +145,12 @@ pub fn size(word: &str) -> Result<u64, String> {
     let wrong = || format!("'{word}' is not a size, such as 512MiB or 20G");
     let (digits, unit) = split_number(word);
     let amount = number(digits).ok_or_else(wrong)?;
-    let power = match unit {
-        "" | "B" => 0,
-        "KiB" | "K" => 1,
-        "MiB" | "M" => 2,
-        "GiB" | "G" => 3,
-        "TiB" | "T" => 4,
+    let power = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 0,
+        "kib" | "k" => 1,
+        "mib" | "m" => 2,
+        "gib" | "g" => 3,
+        "tib" | "t" => 4,
         _ => return Err(wrong()),
     };
     amount
@@ -393,6 +393,14 @@ mod tests {
         assert_eq!(size("20G"), Ok(20 << 30));
         assert_eq!(size("1K"), Ok(1024));
         assert_eq!(size("2TiB"), Ok(2 << 40));
+        assert_eq!(size("2g"), Ok(2 << 30));
+        assert_eq!(size("2gib"), Ok(2 << 30));
+        assert_eq!(size("512mib"), Ok(512 << 20));
+        assert_eq!(size("512MIB"), Ok(512 << 20));
+        assert_eq!(size("4k"), Ok(4096));
+        assert_eq!(size("1t"), Ok(1 << 40));
+        assert_eq!(size("7b"), Ok(7));
+        assert!(size("2gb").is_err());
         assert!(size("1.5G").is_err());
         assert!(size("G").is_err());
         assert!(size("20GB").is_err());

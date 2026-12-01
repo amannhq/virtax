@@ -12,7 +12,7 @@ use virtax_vmm as vmm;
 
 use crate::cluster::Cluster;
 use crate::config::Paths;
-use crate::link::{Heard, Link, Order};
+use crate::link::{Heard, Link, LocalLayer, Order};
 use crate::maker::{ClusterHooks, Maker, Readability};
 use crate::memory::{Memory, Outcome};
 use crate::names::*;
@@ -31,6 +31,7 @@ const LETTING_GO: Duration = Duration::from_secs(10);
 const WARMING: Duration = Duration::from_secs(120);
 const DROPPING: Duration = Duration::from_secs(60);
 const FETCHING: Duration = Duration::from_secs(120);
+const LOCAL_EVERY: Duration = Duration::from_secs(60);
 
 pub type Sockets = Arc<RwLock<BTreeMap<MachineId, PathBuf>>>;
 
@@ -136,6 +137,14 @@ pub struct Worker<C, P> {
     unmade: Started,
     routed: Option<virtax_network::Routes>,
     captured: BTreeSet<PointId>,
+    asked_local: Instant,
+    absent: Option<Absent>,
+}
+
+struct Absent {
+    seen: Instant,
+    position: u64,
+    layers: BTreeSet<LocalLayer>,
 }
 
 fn fresh(of: &str) -> String {
@@ -203,6 +212,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             unmade: Started::default(),
             routed: None,
             captured: BTreeSet::new(),
+            asked_local: Instant::now(),
+            absent: None,
         })
     }
 
@@ -316,11 +327,26 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
         }
         let here: BTreeSet<MachineId> = state.here(&node).map(|(id, _)| id.clone()).collect();
+        let kept: BTreeSet<MachineId> = self
+            .running
+            .iter()
+            .filter(|(id, running)| {
+                !here.contains(*id) && runs_elsewhere_by_mistake(&state, id, running.phase)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &kept {
+            let on = state
+                .machines
+                .get(id)
+                .and_then(|machine| machine.on.clone());
+            tracing::warn!(%id, ?on, "the state places the machine on another worker, but it runs here and nothing moved it: it is kept running here");
+        }
         let gone: Vec<MachineId> = self
             .running
             .keys()
             .chain(self.held.0.keys())
-            .filter(|id| !here.contains(*id))
+            .filter(|id| !here.contains(*id) && !kept.contains(*id))
             .cloned()
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -362,6 +388,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         if let Err(error) = self.give_up_layers() {
             tracing::error!("{error:#}");
         }
+        self.forget_layers(&state);
         if let Err(error) = self.stock().await {
             tracing::error!("{error:#}");
         }
@@ -1391,6 +1418,59 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         Ok(())
     }
 
+    fn forget_layers(&mut self, state: &State) {
+        if self.asked_local.elapsed() >= LOCAL_EVERY {
+            self.parts.link.order(Order::Local);
+            self.asked_local = Instant::now();
+        }
+        let Some(local) = self.parts.link.heard.take_local() else {
+            return;
+        };
+        let held: BTreeSet<&MemoryLayerName> = self
+            .held
+            .0
+            .values()
+            .flat_map(|held| &held.regions)
+            .flat_map(|region| region.under.iter().chain(std::iter::once(&region.own)))
+            .chain(&self.saving)
+            .collect();
+        let absent: BTreeSet<LocalLayer> = local
+            .into_iter()
+            .filter(|layer| match layer {
+                LocalLayer::Disk(name) => !state.has_disk_layer(name),
+                LocalLayer::Memory(name) => {
+                    !state.memory.contains_key(name)
+                        && !state.in_points(name)
+                        && !held.contains(name)
+                }
+            })
+            .collect();
+        let position = self.parts.cluster.position();
+        let before = match self.absent.take() {
+            Some(before) if before.seen.elapsed() < LOCAL_EVERY => {
+                self.absent = Some(Absent {
+                    layers: before.layers.intersection(&absent).cloned().collect(),
+                    ..before
+                });
+                return;
+            }
+            before => before,
+        };
+        if let Some(before) = before
+            && position > before.position
+        {
+            let forgotten: Vec<LocalLayer> = before.layers.intersection(&absent).cloned().collect();
+            if !forgotten.is_empty() {
+                self.parts.link.order(Order::Forget(forgotten));
+            }
+        }
+        self.absent = Some(Absent {
+            seen: Instant::now(),
+            position,
+            layers: absent,
+        });
+    }
+
     async fn stock(&mut self) -> anyhow::Result<()> {
         self.spares.retain(|socket| socket.exists());
         while self.spares.len() < self.parts.spare {
@@ -1434,6 +1514,13 @@ enum Steer {
     Pause,
     Resume,
     Stop,
+}
+
+fn runs_elsewhere_by_mistake(state: &State, id: &MachineId, phase: Phase) -> bool {
+    matches!(phase, Phase::Running | Phase::Paused)
+        && state.machines.get(id).is_some_and(|machine| {
+            matches!(machine.wanted, Phase::Running | Phase::Paused) && machine.on.is_some()
+        })
 }
 
 fn idle_volumes(

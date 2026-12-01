@@ -9,6 +9,8 @@ import { seedLogs } from "./logs";
 import { settle } from "./phases";
 import { ago, ahead, between, emit, emptyWorld, id, seeded, type EventBody, type World } from "./state";
 
+const fakeNames: Record<string, string[]> = { "postgres-main": ["db", "db.backend.internal"], "api-1": ["api"], "api-2": ["api"], "redis-cache": ["cache"] };
+
 export const person: Person = { id: "112093847561029384756", email: "laur@boxd.sh", name: "Laurentiu Ciobanu" };
 
 const GiB = 1024 ** 3;
@@ -215,7 +217,7 @@ function seedWorld(): World {
     const devices: Device[] = [
       { kind: "block", name: "boot", disk: boot.id },
       ...(plan.extra?.(world) ?? []),
-      { kind: "net", name: "eth0", network: network(plan.network), address: address(), egress: plan.name.startsWith("build") ? [{ action: "deny", to: "10.0.0.0/8" }, { action: "allow", to: "0.0.0.0/0", protocol: "tcp", ports: [443, 80, 22] }] : true },
+      { kind: "net", name: "eth0", network: network(plan.network), address: address(), egress: plan.name.startsWith("build") ? [{ action: "deny", to: "10.0.0.0/8" }, { action: "allow", to: "0.0.0.0/0", protocol: "tcp", ports: [443, 80, 22] }] : true, ...(fakeNames[plan.name] ? { names: fakeNames[plan.name] } : {}) },
     ];
     const machine: Placed = {
       id: id("mch"),
