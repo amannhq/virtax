@@ -113,6 +113,10 @@ pub fn reporting(change: &Change) -> Reporting {
             machine: machine.0.clone(),
             why: why.clone(),
         }),
+        Change::Waiting { machine, why } => R::Waiting(cluster::reported::Waiting {
+            machine: machine.0.clone(),
+            why: (!why.is_empty()).then(|| why.clone()),
+        }),
         Change::Taken {
             point,
             machine,

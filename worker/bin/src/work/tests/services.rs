@@ -8,6 +8,9 @@ struct Seen {
     holding: Option<(String, i32)>,
     assets: Vec<String>,
     gained: Vec<String>,
+    library: Option<String>,
+    asked_which: usize,
+    replaced: Vec<String>,
 }
 
 type Heard = Arc<Mutex<Vec<(String, init::Hook)>>>;
@@ -143,6 +146,28 @@ impl Vmm for ServicesVmm {
                     answered: vec!["try-echo".to_owned()],
                 };
                 Ok(Self::answer(answer.encode_to_vec()))
+            }
+            "/virtax.init.Root/Which" => {
+                let mut seen = self.0.lock().unwrap();
+                seen.asked_which += 1;
+                let library = seen
+                    .library
+                    .clone()
+                    .unwrap_or_else(|| "init-old".to_owned());
+                Ok(Self::answer(init::WhichAnswer { library }.encode_to_vec()))
+            }
+            "/virtax.init.Root/Replace" => {
+                let asked = init::ReplaceRequest::decode(bytes.as_slice())
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
+                let mut seen = self.0.lock().unwrap();
+                seen.replaced.push(asked.library.clone());
+                seen.library = Some(asked.library.clone());
+                Ok(Self::answer(
+                    init::ReplaceAnswer {
+                        library: asked.library,
+                    }
+                    .encode_to_vec(),
+                ))
             }
             "/virtax.init.Init/Stop" => Ok(Self::answer(
                 init::StopAnswer { stopped: true }.encode_to_vec(),
@@ -494,5 +519,65 @@ async fn guest_services_are_told_before_a_capture_and_after_a_start_from_a_point
             init::Hook::AfterWake
         ]
     );
+    trial.end(working).await;
+}
+
+#[tokio::test]
+async fn a_running_machine_whose_init_is_another_version_gains_this_workers_library_and_uses_it() {
+    let trial = Trial::new(Vec::new());
+    let processes = Arc::new(ServicesProcesses::default());
+    want(
+        &trial.local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    trial.create("m", "m.root", Some("/assets".into())).await;
+    begin(&trial.local, "m", &[]);
+    let library = crate::services::library::Library::in_assets(Path::new("/assets"), "init-new");
+    let worker = trial
+        .worker(
+            &processes,
+            FakeMemory::default(),
+            None,
+            crate::services::Guests::default(),
+        )
+        .with_library(Some(library));
+    let working = tokio::spawn(worker.work(trial.stop.clone()));
+    want(&trial.local, phase_of("m", Phase::Running)).await;
+
+    let seen = |processes: &ServicesProcesses| {
+        processes
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .find_map(|(_, vmm)| {
+                let seen = vmm.0.lock().unwrap();
+                seen.holding
+                    .is_some()
+                    .then(|| (seen.gained.clone(), seen.replaced.clone(), seen.asked_which))
+            })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while seen(&processes).is_none_or(|(_, replaced, _)| replaced.is_empty()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the root is told to use this worker's library");
+    let (gained, replaced, asked) = seen(&processes).unwrap();
+    assert_eq!(gained, ["init/init-new"]);
+    assert_eq!(replaced, ["init-new"]);
+    assert_eq!(asked, 1);
+
+    begin(&trial.local, "m", &["nothing-new"]);
+    told_times(&processes.begun, "m", 2).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_, replaced, asked) = seen(&processes).unwrap();
+    assert_eq!((replaced.len(), asked), (1, 1));
     trial.end(working).await;
 }
