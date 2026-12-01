@@ -1,5 +1,6 @@
 pub mod apply;
 pub mod configuration;
+pub mod heard;
 pub mod kek;
 pub mod node;
 pub mod proof;
@@ -58,6 +59,7 @@ pub struct Cluster {
     proposer: Arc<Proposer>,
     usage: Usages,
     seen: Seen,
+    heard: Arc<heard::Heard>,
 }
 
 impl Cluster {
@@ -73,6 +75,7 @@ impl Cluster {
             proposer: Arc::new(proposer),
             usage: Usages::default(),
             seen: Seen::default(),
+            heard: Arc::default(),
         })
     }
 
@@ -100,6 +103,7 @@ impl Cluster {
             proposer: Arc::new(proposer),
             usage: Usages::default(),
             seen: Seen::default(),
+            heard: Arc::default(),
         })
     }
 
@@ -133,7 +137,11 @@ impl Cluster {
 
     pub fn leader(&self) -> Option<&Control> {
         let raft = self.raft.as_ref()?;
-        let leader = raft.metrics().borrow_watched().current_leader?;
+        let leader = heard::effective(
+            raft.metrics().borrow_watched().current_leader,
+            raft::id(self.node.name()),
+            &self.heard,
+        )?;
         self.common
             .controls
             .iter()
@@ -144,11 +152,21 @@ impl Cluster {
         match &self.raft {
             Some(raft) => {
                 let mut metrics = raft.metrics();
-                let (send, receive) =
-                    tokio::sync::watch::channel(metrics.borrow_watched().current_leader);
+                let (me, heard) = (raft::id(self.node.name()), Arc::clone(&self.heard));
+                let (send, receive) = tokio::sync::watch::channel(heard::effective(
+                    metrics.borrow_watched().current_leader,
+                    me,
+                    &heard,
+                ));
                 tokio::spawn(async move {
-                    while metrics.changed().await.is_ok() {
-                        let leader = metrics.borrow_watched().current_leader;
+                    let mut tick = tokio::time::interval(heard::LEADER_LOST_AFTER / 8);
+                    loop {
+                        tokio::select! {
+                            changed = metrics.changed() => if changed.is_err() { break },
+                            _ = tick.tick() => {}
+                        }
+                        let leader =
+                            heard::effective(metrics.borrow_watched().current_leader, me, &heard);
                         send.send_if_modified(|known| {
                             let changed = *known != leader;
                             *known = leader;
@@ -215,7 +233,7 @@ impl Cluster {
             None => NodeProof::default().check(),
         };
         proto::replica_server::ReplicaServer::with_interceptor(
-            replica::Replica::new(self.raft.clone()),
+            replica::Replica::new(self.raft.clone(), Arc::clone(&self.heard)),
             check,
         )
     }
