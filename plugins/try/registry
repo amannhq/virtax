@@ -1,0 +1,39 @@
+#!/bin/bash
+# Puts the try registry on ctl-0 and the try services' images in it, from
+# nothing: builds go-containerregistry's crane (the version the image code
+# uses), installs it as /var/tmp/virtax-registry/crane, (re)starts it as the
+# transient unit virtax-registry serving 10.20.63.10:5000 with its blobs in
+# /var/tmp/virtax-registry/blobs, and runs ./push. The registry keeps its
+# manifests in memory: after it restarts, run this again.
+# Undo: ssh ctl-0 'sudo systemctl stop virtax-registry; sudo rm -rf /var/tmp/virtax-registry'
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+host=${HOST:-ctl-0}
+address=${REGISTRY:-10.20.63.10:5000}
+place=/var/tmp/virtax-registry
+
+version=$(sed -n 's/^\s*github.com\/google\/go-containerregistry \(v[^ ]*\).*/\1/p' worker/images/go.mod | head -1)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+GOBIN="$work" CGO_ENABLED=0 go install "github.com/google/go-containerregistry/cmd/crane@$version"
+scp -q "$work/crane" "$host:/tmp/virtax-crane"
+ssh "$host" bash -s -- "$place" "$address" <<'REMOTE'
+set -euo pipefail
+place=$1 address=$2
+sudo install -D -m 755 /tmp/virtax-crane "$place/crane"
+rm -f /tmp/virtax-crane
+sudo mkdir -p "$place/blobs"
+if systemctl is-active --quiet virtax-registry; then
+    sudo systemctl stop virtax-registry
+fi
+sudo systemctl reset-failed virtax-registry 2>/dev/null || true
+sudo systemd-run --unit virtax-registry --description "virtax try registry" \
+    "$place/crane" registry serve --address "$address" --disk "$place/blobs" >/dev/null
+for _ in $(seq 50); do
+    curl -sf "http://$address/v2/" >/dev/null && break
+    sleep 0.2
+done
+echo "the try registry serves $address: $(systemctl is-active virtax-registry)"
+REMOTE
+REGISTRY=$address CRANE=$place/crane HOST=$host plugins/try/push

@@ -1,0 +1,203 @@
+#!/bin/bash
+# Shows the services track on a running cluster, through vx alone, with
+# machines named services-…: (1) a guest service called through the control
+# API, (2) the hooks it is told of across a capture, a start from the point, a
+# hibernation and a wake, (3) a guest service given to a running machine, (4) a
+# host service that learns which machine calls it and calls that machine's
+# guest service through its worker, and (5) the versions of init's library a
+# machine has. Everything it makes is removed at the end unless KEEP=1.
+#
+# The configuration must have the guest service try-echo and the host service
+# try-who of plugins/try (see plugins/try/registry), and vx must reach the
+# control API (VIRTAX_API and VIRTAX_API_KEY, or vx login).
+set -euo pipefail
+
+vx=${VX:-vx}
+image=${IMAGE:-docker.io/library/alpine:3.20}
+guest=${GUEST_SERVICE:-try-echo}
+host_at=${HOST_SERVICE_AT:-10.64.255.250}
+say_method=/virtax.echo.Echo/Say
+failed=0
+machines=()
+points=()
+disks=()
+network=""
+
+say() {
+    printf '\n== %s\n' "$*"
+}
+
+show() {
+    printf '$ %s\n' "$*"
+    "$@"
+}
+
+check() {
+    if [ "$2" = "$3" ]; then
+        echo "ok    $1"
+    else
+        echo "FAIL  $1: wanted [$2], got [$3]"
+        failed=1
+    fi
+}
+
+json() {
+    local words=() before=yes word
+    for word in "$@"; do
+        if [ "$word" = -- ] && [ $before = yes ]; then
+            words+=(--json --)
+            before=no
+        else
+            words+=("$word")
+        fi
+    done
+    [ $before = yes ] && words+=(--json)
+    "$vx" "${words[@]}"
+}
+
+phase() {
+    json machine get "$1" | jq -r .phase
+}
+
+until_phase() {
+    local now=""
+    for _ in $(seq 600); do
+        now=$(phase "$1")
+        [ "$now" = "$2" ] && return 0
+        sleep 0.5
+    done
+    echo "$1 is $now, not $2, after 5 minutes" >&2
+    return 1
+}
+
+# Says text to the try guest service of a machine and prints its answer: the
+# message is virtax.echo.Said, a string in field 1.
+echo_says() {
+    local machine=$1 text=$2
+    { printf '\x0a'; printf "\\x$(printf %02x ${#text})"; printf '%s' "$text"; } |
+        "$vx" machine call "$machine" "$guest" "$say_method" |
+        python3 -c '
+import sys
+b = sys.stdin.buffer.read()
+i, n, s = 1, 0, 0
+while True:
+    c = b[i]; i += 1; n |= (c & 0x7f) << s; s += 7
+    if c < 0x80:
+        break
+sys.stdout.write(b[i:i + n].decode())'
+}
+
+told() {
+    echo_says "$1" "what were you told?" | sed -n 's/.*told so far: \[\(.*\)\]/\1/p'
+}
+
+inside() {
+    "$vx" machine exec --no-terminal "$1" -- sh -c "$2"
+}
+
+clean() {
+    [ "${KEEP:-}" = 1 ] && { say "KEEP=1: everything made is left"; return; }
+    say "removing what was made"
+    for machine in "${machines[@]}"; do
+        "$vx" machine stop "$machine" >/dev/null 2>&1 || true
+    done
+    for machine in "${machines[@]}"; do
+        for _ in $(seq 120); do
+            [ "$(phase "$machine" 2>/dev/null || echo gone)" != running ] && break
+            sleep 0.5
+        done
+        "$vx" machine remove "$machine" >/dev/null 2>&1 || true
+    done
+    for point in "${points[@]}"; do "$vx" point remove "$point" >/dev/null 2>&1 || true; done
+    for disk in "${disks[@]}"; do "$vx" disk remove "$disk" >/dev/null 2>&1 || true; done
+    [ -n "$network" ] && { "$vx" network remove "$network" >/dev/null 2>&1 || true; }
+}
+trap clean EXIT
+
+say "a network and a disk from $image"
+network=$(json network create --name services-net | jq -r .id)
+echo "network $network"
+made() {
+    local disk
+    disk=$(json disk from-image "$image" --name "$1" | jq -r .id)
+    disks+=("$disk")
+    "$vx" disk wait "$disk" >/dev/null
+    echo "$disk"
+}
+root=$(made services-echo-root)
+echo "disk $root"
+
+say "1. a machine with the guest service $guest, called through the control API"
+echo_machine=$(json machine create "$root" --name services-echo --service "$guest" \
+    --config "$guest={\"greeting\":\"hello\"}" --net "eth0=$network" \
+    --command /bin/sleep -- infinity | jq -r .id)
+machines+=("$echo_machine")
+until_phase "$echo_machine" running
+printf '$ printf <Said "hello"> | %s machine call %s %s %s\n' "$vx" services-echo "$guest" "$say_method"
+answer=$(echo_says "$echo_machine" hello)
+echo "$answer"
+case "$answer" in
+*"says back \"hello\""*) check "the guest service answers through the control API" yes yes ;;
+*) check "the guest service answers through the control API" yes no ;;
+esac
+check "it was configured for its machine" yes "$([[ $answer == *"machine $echo_machine"* ]] && echo yes || echo no)"
+check "nothing told yet" "" "$(told "$echo_machine")"
+
+say "2. hooks: a capture, a start from the point, a hibernation and a wake"
+point=$(json machine capture "$echo_machine" --name services-echo-point | jq -r .id)
+points+=("$point")
+"$vx" point wait "$point" >/dev/null
+echo "point $point"
+check "before a capture, the machine was told" HOOK_BEFORE_CAPTURE "$(told "$echo_machine")"
+boot=$(json point get "$point" | jq -r '.disks[] | select(.name == "boot") | .disk')
+copy=$(json disk copy "$boot" --name services-echo-copy-root | jq -r .id)
+disks=("$copy" "${disks[@]}")
+"$vx" disk wait "$copy" >/dev/null
+copied=$(json machine create "$copy" --point "$point" --name services-echo-copy | jq -r .id)
+machines=("$copied" "${machines[@]}")
+until_phase "$copied" running
+check "a machine started from the point was told after the start" \
+    "HOOK_BEFORE_CAPTURE, HOOK_AFTER_START_FROM_POINT" "$(told "$copied")"
+show "$vx" machine hibernate "$echo_machine" >/dev/null
+until_phase "$echo_machine" hibernated
+show "$vx" machine wake "$echo_machine" >/dev/null
+until_phase "$echo_machine" running
+check "a machine that hibernated and woke was told before and after" \
+    "HOOK_BEFORE_CAPTURE, HOOK_BEFORE_CAPTURE, HOOK_AFTER_WAKE" "$(told "$echo_machine")"
+
+say "3. a guest service given to a running machine"
+later_root=$(made services-later-root)
+later=$(json machine create "$later_root" --name services-later --net "eth0=$network" \
+    --command /bin/sleep -- infinity | jq -r .id)
+machines=("$later" "${machines[@]}")
+until_phase "$later" running
+show "$vx" machine services "$later" "$guest" >/dev/null
+answer=""
+for _ in $(seq 60); do
+    answer=$(echo_says "$later" "given later" 2>/dev/null) && break
+    sleep 1
+done
+echo "$answer"
+check "the service given while it runs answers" yes "$([[ $answer == *"given later"* ]] && echo yes || echo no)"
+inside "$later" "ls /virtax/services"
+
+say "4. a host service at $host_at learns who calls it, and calls that machine's guest service"
+printf '$ %s machine exec services-echo -- wget -qO- http://%s/\n' "$vx" "$host_at"
+answer=$(inside "$echo_machine" "wget -qO- http://$host_at/")
+echo "$answer"
+check "the host service knows the caller" yes "$([[ $answer == *"you are machine $echo_machine"* ]] && echo yes || echo no)"
+printf '$ %s machine exec services-echo -- wget -qO- "http://%s/?say=from+the+host"\n' "$vx" "$host_at"
+answer=$(inside "$echo_machine" "wget -qO- 'http://$host_at/?say=from+the+host'")
+echo "$answer"
+check "it calls the caller's guest service through its worker" yes "$([[ $answer == *'says back "from the host"'* ]] && echo yes || echo no)"
+answer=$(inside "$later" "wget -qO- http://$host_at/")
+check "another machine is known as itself" yes "$([[ $answer == *"you are machine $later"* ]] && echo yes || echo no)"
+
+say "5. init's library: every version a machine has, and the one it uses"
+inside "$echo_machine" "ls -l /virtax/init"
+echo "A machine runs its worker's library; one carried on from a point taken under another"
+echo "version gains this worker's and is told to use it (the worker logs"
+echo "\"the machine's init uses this worker's library now\")."
+
+if [ $failed = 0 ]; then say "all shown"; else say "something failed"; fi
+exit $failed
