@@ -1,0 +1,245 @@
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+use crate::names::MachineId;
+
+/// What can hold a machine back on this worker. A machine's `waiting` says
+/// the reasons of all of them together, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Source {
+    /// The worker cannot make the machine as the state wants it.
+    Worker,
+    /// A guest service of the machine cannot be started.
+    GuestServices,
+    /// A disk the state takes away is still in use inside the machine.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "alter says it when its disk changes come")
+    )]
+    DiskInUse,
+    /// The vmm refuses the size the state wants the machine to have.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "alter says it when its resize comes")
+    )]
+    Resize,
+    /// Init could not set some of the variables of the machine's command.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "said once init's begin answer names the variables it could not set"
+        )
+    )]
+    Variables,
+}
+
+const BETWEEN: &str = "; ";
+
+type Report = Box<dyn Fn(&MachineId, Option<String>) + Send + Sync>;
+
+#[derive(Default)]
+struct Reasons(BTreeMap<MachineId, BTreeMap<Source, String>>);
+
+impl Reasons {
+    fn joined(&self, machine: &MachineId) -> Option<String> {
+        self.0.get(machine).map(|reasons| {
+            reasons
+                .values()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(BETWEEN)
+        })
+    }
+
+    /// Sets what `source` says for `machine`, nothing when `why` is `None`,
+    /// and answers the machine's `waiting` to report when it is no longer
+    /// what was reported.
+    fn set(
+        &mut self,
+        machine: &MachineId,
+        source: Source,
+        why: Option<String>,
+    ) -> Option<Option<String>> {
+        let before = self.joined(machine);
+        let reasons = self.0.entry(machine.clone()).or_default();
+        match why.filter(|why| !why.is_empty()) {
+            Some(why) => reasons.insert(source, why),
+            None => reasons.remove(&source),
+        };
+        if reasons.is_empty() {
+            self.0.remove(machine);
+        }
+        let after = self.joined(machine);
+        (after != before).then_some(after)
+    }
+}
+
+struct Waiting {
+    reasons: Mutex<Reasons>,
+    report: OnceLock<Report>,
+}
+
+fn waiting() -> &'static Waiting {
+    static WAITING: OnceLock<Waiting> = OnceLock::new();
+    WAITING.get_or_init(|| Waiting {
+        reasons: Mutex::default(),
+        report: OnceLock::new(),
+    })
+}
+
+fn set(machine: &MachineId, source: Source, why: Option<String>) {
+    let waiting = waiting();
+    let mut reasons = waiting
+        .reasons
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(now) = reasons.set(machine, source, why)
+        && let Some(report) = waiting.report.get()
+    {
+        report(machine, now);
+    }
+}
+
+/// Has a machine's `waiting` told to the cluster: all its reasons together,
+/// or `None` once none is left. Once set, it stays.
+pub fn report_with(report: impl Fn(&MachineId, Option<String>) + Send + Sync + 'static) {
+    let _ = waiting().report.set(Box::new(report));
+}
+
+/// Says why `source` holds `machine` back, in place of what it said before.
+/// The machine's `waiting` is reported when its text changes.
+pub fn says(machine: &MachineId, source: Source, why: impl Into<String>) {
+    set(machine, source, Some(why.into()));
+}
+
+/// Says that `source` no longer holds `machine` back. The machine's `waiting`
+/// is reported when its text changes, and as over when no reason is left.
+pub fn over(machine: &MachineId, source: Source) {
+    set(machine, source, None);
+}
+
+/// Whether `source` holds `machine` back.
+#[cfg(test)]
+pub fn holds(machine: &MachineId, source: Source) -> bool {
+    waiting()
+        .reasons
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .0
+        .get(machine)
+        .is_some_and(|reasons| reasons.contains_key(&source))
+}
+
+/// Drops what this worker said for `machine`, which is no longer here; nothing
+/// is reported.
+pub fn forget(machine: &MachineId) {
+    waiting()
+        .reasons
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .0
+        .remove(machine);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reasons_of_every_source_are_reported_together_and_over_only_when_none_is_left() {
+        let machine = MachineId::from("mch_waits");
+        let mut reasons = Reasons::default();
+        let mut told = Vec::new();
+        let mut set = |source, why: Option<&str>| {
+            if let Some(now) = reasons.set(&machine, source, why.map(str::to_owned)) {
+                told.push(now);
+            }
+        };
+        set(Source::GuestServices, None);
+        set(Source::Resize, Some("the vmm refuses 4 processors"));
+        set(
+            Source::GuestServices,
+            Some("the files of try-echo are not here yet"),
+        );
+        set(
+            Source::GuestServices,
+            Some("the files of try-echo are not here yet"),
+        );
+        set(Source::Worker, Some("the disk is not ready"));
+        set(Source::GuestServices, None);
+        set(Source::Worker, None);
+        set(Source::Worker, None);
+        set(Source::Resize, None);
+        set(Source::Resize, None);
+        assert_eq!(
+            told,
+            [
+                Some("the vmm refuses 4 processors".to_owned()),
+                Some(
+                    "the files of try-echo are not here yet; the vmm refuses 4 processors"
+                        .to_owned()
+                ),
+                Some(
+                    "the disk is not ready; the files of try-echo are not here yet; the vmm refuses 4 processors"
+                        .to_owned()
+                ),
+                Some("the disk is not ready; the vmm refuses 4 processors".to_owned()),
+                Some("the vmm refuses 4 processors".to_owned()),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_reason_is_no_reason() {
+        let machine = MachineId::from("mch_empty");
+        let mut reasons = Reasons::default();
+        assert_eq!(
+            reasons.set(&machine, Source::Variables, Some(String::new())),
+            None
+        );
+        assert_eq!(
+            reasons.set(
+                &machine,
+                Source::Variables,
+                Some("variable A is not set: no".into())
+            ),
+            Some(Some("variable A is not set: no".into()))
+        );
+        assert_eq!(
+            reasons.set(&machine, Source::Variables, Some(String::new())),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn a_report_goes_out_through_the_one_place() {
+        static TOLD: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
+        report_with(|machine, why| {
+            TOLD.lock().unwrap().push((machine.to_string(), why));
+        });
+        let machine = MachineId::from("mch_one_place");
+        says(&machine, Source::DiskInUse, "dsk_a is mounted at /data");
+        assert!(holds(&machine, Source::DiskInUse));
+        over(&machine, Source::DiskInUse);
+        says(&machine, Source::Worker, "no room");
+        forget(&machine);
+        over(&machine, Source::Worker);
+        let told: Vec<Option<String>> = TOLD
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(by, _)| by == "mch_one_place")
+            .map(|(_, why)| why.clone())
+            .collect();
+        assert_eq!(
+            told,
+            [
+                Some("dsk_a is mounted at /data".to_owned()),
+                None,
+                Some("no room".to_owned()),
+            ]
+        );
+    }
+}

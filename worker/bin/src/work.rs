@@ -21,6 +21,7 @@ use crate::state::{
     Step, Taken,
 };
 use crate::vmm::{Orders, Processes};
+use crate::waiting;
 
 const TICK: Duration = Duration::from_secs(5);
 const ASKING: Duration = Duration::from_secs(2);
@@ -116,25 +117,6 @@ impl Running {
     }
 }
 
-#[derive(Default)]
-struct Waits(BTreeMap<MachineId, String>);
-
-impl Waits {
-    fn says(&mut self, id: &MachineId, why: &str) -> bool {
-        match self.0.get(id) {
-            Some(said) if said == why => false,
-            _ => {
-                self.0.insert(id.clone(), why.to_owned());
-                true
-            }
-        }
-    }
-
-    fn over(&mut self, id: &MachineId) -> bool {
-        self.0.remove(id).is_some()
-    }
-}
-
 struct Expected {
     from: NodeName,
     nets: Vec<(String, std::net::Ipv4Addr)>,
@@ -186,7 +168,6 @@ pub struct Worker<C, P> {
     captured: BTreeSet<PointId>,
     asked: Option<tokio::sync::mpsc::Receiver<crate::peers::Asking>>,
     expecting: BTreeMap<MachineId, Expected>,
-    waits: Waits,
     lives: BTreeMap<VolumeName, LayerName>,
     asked_local: Instant,
     absent: Option<Absent>,
@@ -269,7 +250,6 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             captured: BTreeSet::new(),
             asked: None,
             expecting: BTreeMap::new(),
-            waits: Waits::default(),
             lives: BTreeMap::new(),
             asked_local: Instant::now(),
             absent: None,
@@ -600,23 +580,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         .get(id)
                         .map_or(Phase::Stopped, |running| running.phase)
                         == wanted.wanted
-                        && self.waits.over(id)
                     {
-                        self.parts.cluster.register(Change::Waiting {
-                            machine: id.clone(),
-                            why: None,
-                        });
+                        waiting::over(id, waiting::Source::Worker);
                     }
                 }
                 Err(error) => {
                     tracing::error!(%id, "{error:#}");
-                    let why = format!("{error:#}");
-                    if self.waits.says(id, &why) {
-                        self.parts.cluster.register(Change::Waiting {
-                            machine: id.clone(),
-                            why: Some(why),
-                        });
-                    }
+                    waiting::says(id, waiting::Source::Worker, format!("{error:#}"));
                 }
             }
         }
@@ -1933,6 +1903,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     }
 
     async fn give_up_machine(&mut self, id: &MachineId, leaving: Leaving) -> anyhow::Result<()> {
+        if matches!(leaving, Leaving::Leaves) {
+            waiting::forget(id);
+        }
         if let Some(running) = self.running.remove(id) {
             self.sockets_remove(id);
             self.parts.processes.end(&running.socket).await?;
