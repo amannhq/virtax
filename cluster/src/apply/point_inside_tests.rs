@@ -212,3 +212,47 @@ fn a_machine_from_a_point_keeps_what_it_was_told_when_the_point_s_machine_goes_a
         .unwrap();
     assert_eq!(kept.inside, Some(ran()));
 }
+
+#[test]
+fn a_machine_from_a_point_not_ready_yet_goes_on_the_worker_the_point_was_taken_on() {
+    let mut state = template();
+    done::<proto::Member>(apply(
+        &mut state,
+        change(Change::Join(proto::JoinNode {
+            name: String::from("w2"),
+            at: String::from("10.0.0.2"),
+            kind: proto::NodeKind::Worker as i32,
+        })),
+    ));
+    done::<proto::Member>(apply(
+        &mut state,
+        change(Change::Capacity(proto::Capacity {
+            node: String::from("w2"),
+            cpus: 64,
+            memory_total: 1 << 40,
+            ..Default::default()
+        })),
+    ));
+    assert!(!state.points[0].ready);
+    remove(&mut state, "m1");
+    let mut elsewhere = efi_machine("m3", "d3", "10.1.0.4");
+    if let Some(Change::CreateMachine(create)) = &mut elsewhere.change {
+        create.on.clear();
+    }
+    let other: proto::Placed = done(apply(&mut state, elsewhere));
+    assert_eq!(
+        other.on.as_deref(),
+        Some("w2"),
+        "by room, a machine goes on w2"
+    );
+    let mut made = from_point("m2", "p1", "d2", "10.1.0.3");
+    if let Some(Change::CreateMachine(create)) = &mut made.change {
+        create.on.clear();
+    }
+    let placed: proto::Placed = done(apply(&mut state, made));
+    assert_eq!(
+        placed.on.as_deref(),
+        Some("w1"),
+        "where the point's state is"
+    );
+}

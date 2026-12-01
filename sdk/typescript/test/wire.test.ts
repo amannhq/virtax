@@ -196,3 +196,22 @@ test("the SDK says its own version, the one in its package.json", async () => {
   const manifest = await Bun.file(new URL("../package.json", import.meta.url)).json();
   expect(sdkVersion).toBe(manifest.version);
 });
+
+test("a write is sent in chunks of at most a mebibyte, whatever it is given as", async () => {
+  const sizes: number[] = [];
+  await serve({
+    "Fs.Write": (call: any) =>
+      new Promise((resolve) => {
+        call.on("data", (request: any) => {
+          if (request["chunk"]) sizes.push(request["chunk"]["bytes"].byteLength);
+        });
+        call.on("end", () => resolve({}));
+      }),
+  });
+  const c = await client();
+  await c.machine.fs.write("mch_m1", "/big", new Uint8Array(3.5 * 2 ** 20));
+  expect(sizes).toEqual([2 ** 20, 2 ** 20, 2 ** 20, 2 ** 19]);
+  sizes.length = 0;
+  await c.machine.fs.write("mch_m1", "/parts", [new Uint8Array(2 ** 20 + 10), new Uint8Array(5)]);
+  expect(sizes).toEqual([2 ** 20, 10, 5]);
+});

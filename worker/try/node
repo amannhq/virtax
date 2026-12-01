@@ -131,7 +131,24 @@ up)
     from_the_control_node
     ship "$host"
     ship_control "$host"
-    echo "control_at=$control_at library=$library outside=${VIRTAX_TRY_OUTSIDE:-} firmware=${firmware_url:+1}" | ssh "$host" "cat >$remote/bin/node.env"
+    case "${VIRTAX_TRY_NETWORK:-on}" in
+    on)
+        outside=${VIRTAX_TRY_OUTSIDE:-$(ssh "$host" "ip -4 route show default | awk '{print \$5; exit}'")}
+        test -n "$outside" || {
+            echo "$host has no default route to tell the card to the outside by: give VIRTAX_TRY_OUTSIDE=CARD, or VIRTAX_TRY_NETWORK=off for a worker without a network" >&2
+            exit 1
+        }
+        ;;
+    off)
+        outside=""
+        echo "virtax-demo: WARNING: $host comes up WITHOUT its network (VIRTAX_TRY_NETWORK=off): no routes, no virtax-net0, its machines get no working net and host services cannot bind their address" >&2
+        ;;
+    *)
+        echo "VIRTAX_TRY_NETWORK is on (the default) or off, not '$VIRTAX_TRY_NETWORK'" >&2
+        exit 2
+        ;;
+    esac
+    echo "control_at=$control_at library=$library outside=$outside firmware=${firmware_url:+1}" | ssh "$host" "cat >$remote/bin/node.env"
     there node_up "$host" "${addresses[$host]}"
     ;;
 status)

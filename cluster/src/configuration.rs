@@ -271,7 +271,36 @@ pub struct Acme {
     pub directory: String,
     pub email: Option<String>,
     pub account: Option<Account>,
-    pub challenge: Challenge,
+    #[serde(alias = "challenge", deserialize_with = "one_or_more")]
+    pub challenges: Vec<Challenge>,
+}
+
+impl Acme {
+    pub fn proves(&self, challenge: Challenge) -> bool {
+        self.challenges.contains(&challenge)
+    }
+}
+
+fn one_or_more<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Challenge>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Given {
+        One(Challenge),
+        More(Vec<Challenge>),
+    }
+    let mut challenges = match Given::deserialize(deserializer)? {
+        Given::One(challenge) => vec![challenge],
+        Given::More(challenges) => challenges,
+    };
+    challenges.dedup();
+    if challenges.is_empty() {
+        return Err(serde::de::Error::custom(
+            "an ACME issuer proves names one way at least: dns-01, http-01 or both",
+        ));
+    }
+    Ok(challenges)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -594,6 +623,9 @@ impl RangeConfig {
 
 #[cfg(test)]
 mod only_tests;
+
+#[cfg(test)]
+mod challenges_tests;
 
 #[cfg(test)]
 mod overcommit_tests;

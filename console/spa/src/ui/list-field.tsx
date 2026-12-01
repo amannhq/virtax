@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { GripVertical } from "lucide-react";
 import { cn } from "@/ui/lib/utils";
-import { Button } from "@/ui/button";
-import { Inline, TextField, labelled } from "@/ui/text-field";
+import { AddButton, RemoveButton } from "@/ui/button";
+import { FieldLabel, Inline, TextField } from "@/ui/text-field";
 
 export function Reorderable({
   count,
@@ -110,7 +110,7 @@ export function ListField({
 
   return (
     <div ref={box} className="flex min-w-0 flex-col gap-xs">
-      <span className="text-small text-muted">{labelled(label, optional)}</span>
+      <FieldLabel label={label} optional={optional} />
       <Inline.Provider value={true}>
         <Reorderable count={holds.length} move={(from, to) => set(moved(holds, from, to))}>
           {(at, grip) => (
@@ -141,20 +141,20 @@ export function ListField({
                   }}
                 />
               </div>
-              <Button emphasis="quiet" size="small" does={() => set(holds.filter((_, here) => here !== at))}>
-                Remove
-              </Button>
+              <RemoveButton does={() => set(holds.filter((_, here) => here !== at))} />
             </>
           )}
         </Reorderable>
       </Inline.Provider>
-      <div className="-ml-m">
-        <Button emphasis="quiet" size="small" does={() => {
-          set([...holds, ""]);
-          setFocusAt(holds.length);
-        }}>
+      <div>
+        <AddButton
+          does={() => {
+            set([...holds, ""]);
+            setFocusAt(holds.length);
+          }}
+        >
           {add}
-        </Button>
+        </AddButton>
       </div>
       <Under problem={problem} hint={hint} />
     </div>

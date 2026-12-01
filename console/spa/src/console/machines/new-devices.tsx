@@ -1,6 +1,6 @@
 import type { BlockName, NetName } from "@/api/types/machine";
 import type { Device, DiskId, NetworkId } from "@/api/types/model";
-import { Button } from "@/ui/button";
+import { AddButton, RemoveButton } from "@/ui/button";
 import { ListField } from "@/ui/list-field";
 import { Section } from "@/ui/section";
 import { SelectField } from "@/ui/select-field";
@@ -74,9 +74,7 @@ export function DeviceFields({ draft, set }: { draft: Draft; set: (next: Draft) 
                   className="flex-1"
                 />
                 <div className="box-content flex h-control items-center pt-5">
-                  <Button emphasis="quiet" size="small" does={() => set({ ...draft, devices: devices.filter((_, here) => here !== at) })}>
-                    Remove
-                  </Button>
+                  <RemoveButton does={() => set({ ...draft, devices: devices.filter((_, here) => here !== at) })} />
                 </div>
               </div>
               {device.kind === "block" ? (
@@ -123,12 +121,12 @@ export function DeviceFields({ draft, set }: { draft: Draft; set: (next: Draft) 
             </div>
           ))}
           <div className="flex items-center gap-s">
-            <Button size="small" does={() => set({ ...draft, devices: [...devices, { kind: "block", name: `data${blocks + 1}`, disk: "" }] })}>
+            <AddButton does={() => set({ ...draft, devices: [...devices, { kind: "block", name: `data${blocks + 1}`, disk: "" }] })}>
               Add a disk
-            </Button>
-            <Button size="small" does={() => set({ ...draft, devices: [...devices, { kind: "net", name: `eth${nets}`, network: networks[0]?.id ?? "", egress: true }] })}>
+            </AddButton>
+            <AddButton does={() => set({ ...draft, devices: [...devices, { kind: "net", name: `eth${nets}`, network: networks[0]?.id ?? "", egress: true }] })}>
               Add a net
-            </Button>
+            </AddButton>
           </div>
         </div>
       </Section>
