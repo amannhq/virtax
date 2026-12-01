@@ -943,6 +943,7 @@ fn new_disk(
         size: disk.size,
         chain,
         open: None,
+        held: None,
     });
     let answer = Answer::of(&disk);
     state.disks.push(disk);
@@ -2612,6 +2613,7 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
         Some(Reported::RoomWanted(report)) => room::wanted(state, report),
         Some(Reported::RoomGiven(report)) => room::given_back(state, report),
         Some(Reported::GivenBack(report)) => pool::given_back(state, &report),
+        Some(Reported::Dropped(_)) => noted(),
         Some(Reported::Transition(transition)) => transitioned(state, transition),
         Some(Reported::Granted(granted)) => {
             let (Some(segment), Some(layer)) = (granted.granted, granted.to) else {
