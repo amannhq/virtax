@@ -149,5 +149,19 @@ export type SecretStore = {
 
 export type NoSuchStore = Missing<"no such secret store", { store: StoreId }>;
 export type NoSuchSecret = Missing<"no such secret", { secret: SecretRef }>;
+
+export type CredentialId = string;
+export type RegistryName = string;
+
+export type RegistryCredential = {
+  id: CredentialId;
+  registry: RegistryName;
+  username: string;
+  secret?: SecretRef;
+  made: Rfc3339;
+} & Described;
+
+export type NoSuchCredential = Missing<"no such registry credential", { credential: CredentialId }>;
+export type OtherRegistry = Invalid<"the credential is for another registry than the image's", { credential: CredentialId; registry: RegistryName; image: ImageName }>;
 export type SecretInUse = Conflict<"something still refers to the secret", { secret: SecretRef }>;
 export type StoreInUse = Conflict<"something still refers to a secret in the store", { store: StoreId }>;

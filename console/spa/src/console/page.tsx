@@ -26,6 +26,7 @@ import { Machines } from "./machines/machines";
 import { Networks } from "./networks/networks";
 import { go, useHere, type At } from "./places";
 import { Points } from "./points/points";
+import { Credentials } from "./registries/credentials";
 import { Stores } from "./secrets/stores";
 
 const words: Record<At, string> = {
@@ -41,6 +42,7 @@ const words: Record<At, string> = {
   ranges: "Ranges",
   issuers: "Issuers",
   secrets: "Secrets",
+  credentials: "Registry credentials",
   nodes: "Nodes",
   services: "Services",
   events: "Events",
@@ -135,7 +137,7 @@ export function Console() {
   const groups: Group[] = [
     { places: [place("machines"), place("disks"), place("networks"), place("points")] },
     { heading: "From outside", places: [place("ports"), place("gateways"), place("hosts"), place("zones"), place("certificates"), place("ranges"), place("issuers")] },
-    { heading: "Secrets", places: [place("secrets")] },
+    { heading: "Secrets", places: [place("secrets"), place("credentials")] },
     { heading: "Cluster", places: [place("nodes"), place("services"), place("events")] },
     { heading: "You", places: [place("keys")] },
   ];
@@ -176,6 +178,7 @@ export function Console() {
         {here.at === "ranges" && <Ranges place={here} />}
         {here.at === "issuers" && <Issuers place={here} />}
         {here.at === "secrets" && <Stores place={here} />}
+        {here.at === "credentials" && <Credentials place={here} />}
         {here.at === "nodes" && <Nodes place={here} />}
         {here.at === "services" && <Services place={here} />}
         {here.at === "events" && <Events place={here} />}

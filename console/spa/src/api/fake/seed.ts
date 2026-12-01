@@ -248,6 +248,10 @@ function seedWorld(): World {
     { id: id("sto"), name: "registry", secrets: ["ghcr-token"], tags: ["ci"], made: ago(86400 * 12) },
   ];
   world.stores = stores;
+  world.credentials = [
+    { id: id("rcr"), registry: "ghcr.io", username: "acme-ci", secret: { store: stores.find((each) => each.name === "registry")!.id, name: "ghcr-token" }, name: "acme on GitHub", tags: ["ci"], made: ago(86400 * 11) },
+    { id: id("rcr"), registry: "docker.io", username: "acmeops", made: ago(86400 * 3) },
+  ];
   for (const store of stores) world.values.set(store.id, new Map(store.secrets.map((name) => [name, new TextEncoder().encode(`${name}-value`)])));
   const store = (name: string): string => stores.find((each) => each.name === name)!.id;
 

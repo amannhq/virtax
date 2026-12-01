@@ -22,6 +22,7 @@ use crate::state::{Boot, Net, Shape, Source, Step, Stretch, Wanted};
 
 mod alter;
 mod disks;
+mod hibernation;
 mod machines;
 mod services;
 
@@ -160,7 +161,95 @@ struct FakeVmm(
     StopTakes,
     PowerButtons,
     Starts,
+    Option<Arc<States>>,
 );
+
+/// The states the stand-in vmms saved, when they are strict as the real one
+/// is: each save of a machine is a state of its own, known bytes that name
+/// the machine and the save, and a vmm takes a machine from a state only when
+/// it is the last one saved of that machine.
+#[derive(Default)]
+struct States {
+    saved: Mutex<BTreeMap<String, Vec<Vec<u8>>>>,
+    restored: Mutex<Vec<(String, Vec<u8>)>>,
+    ran: Mutex<BTreeSet<String>>,
+    saves_left: Mutex<BTreeMap<String, usize>>,
+}
+
+const STATE_BYTES: usize = 32 << 10;
+
+impl States {
+    /// The state of `machine` as a save gives it: the same bytes while the
+    /// machine has not run since its last save, new ones once it has.
+    fn save(&self, machine: &str) -> Result<Vec<u8>, Status> {
+        if let Some(left) = self.saves_left.lock().unwrap().get_mut(machine) {
+            match left.checked_sub(1) {
+                Some(fewer) => *left = fewer,
+                None => return Err(Status::unavailable("the vmm cannot save the machine now")),
+            }
+        }
+        let ran = self.ran.lock().unwrap().remove(machine);
+        let mut saved = self.saved.lock().unwrap();
+        let of = saved.entry(machine.to_owned()).or_default();
+        if !ran && let Some(last) = of.last() {
+            return Ok(last.clone());
+        }
+        let named = format!("the state of {machine}, save {} ", of.len() + 1);
+        let bytes: Vec<u8> = named.bytes().cycle().take(STATE_BYTES).collect();
+        of.push(bytes.clone());
+        Ok(bytes)
+    }
+
+    fn running(&self, machine: &str) {
+        self.ran.lock().unwrap().insert(machine.to_owned());
+    }
+
+    /// Lets the vmm save `machine` only `saves` more times.
+    fn saves_left(&self, machine: &str, saves: usize) {
+        self.saves_left
+            .lock()
+            .unwrap()
+            .insert(machine.to_owned(), saves);
+    }
+
+    fn restore(&self, machine: &str, state: &[u8]) -> Result<(), Status> {
+        let last = self
+            .saved
+            .lock()
+            .unwrap()
+            .get(machine)
+            .and_then(|saved| saved.last().cloned());
+        if last.as_deref() != Some(state) {
+            return Err(Status::failed_precondition(format!(
+                "the state cannot be read: it is not a state a vmm saved ({} bytes for {machine})",
+                state.len()
+            )));
+        }
+        self.restored
+            .lock()
+            .unwrap()
+            .push((machine.to_owned(), state.to_vec()));
+        Ok(())
+    }
+
+    fn last(&self, machine: &str) -> Option<Vec<u8>> {
+        self.saved
+            .lock()
+            .unwrap()
+            .get(machine)
+            .and_then(|saved| saved.last().cloned())
+    }
+
+    fn restored_of(&self, machine: &str) -> Vec<Vec<u8>> {
+        self.restored
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(of, _)| of == machine)
+            .map(|(_, state)| state.clone())
+            .collect()
+    }
+}
 
 /// Whether the stand-in vmms refuse to start their machine, and how many
 /// starts they were asked for.
@@ -192,6 +281,19 @@ impl FakeVmm {
             phase,
             boots: held.boots,
         }))
+    }
+
+    fn ran_strictly(&self) {
+        let machine = self
+            .0
+            .lock()
+            .unwrap()
+            .holding
+            .as_ref()
+            .map(|(machine, _)| machine.id.clone());
+        if let (Some(states), Some(machine)) = (&self.7, machine) {
+            states.running(&machine);
+        }
     }
 
     fn to(&self, phase: machine::Phase) -> Result<Response<vmm::Busy>, Status> {
@@ -241,6 +343,20 @@ impl Vmm for FakeVmm {
                 .fittings
                 .as_ref()
                 .is_some_and(|fittings| fittings.state.is_some());
+            if let Some(states) = &self.7 {
+                let machine = request
+                    .machine
+                    .as_ref()
+                    .map(|machine| machine.id.clone())
+                    .unwrap_or_default();
+                if let Some(state) = request
+                    .fittings
+                    .as_ref()
+                    .and_then(|fittings| fittings.state.as_ref())
+                {
+                    states.restore(&machine, &state.bytes)?;
+                }
+            }
             held.holding = Some((
                 request.machine.unwrap_or_default(),
                 machine::Phase::Stopped.into(),
@@ -265,6 +381,7 @@ impl Vmm for FakeVmm {
             Some(true) => self.to(machine::Phase::Paused),
             Some(false) | None => {
                 self.0.lock().unwrap().ran = true;
+                self.ran_strictly();
                 self.to(machine::Phase::Running)
             }
         }
@@ -284,13 +401,26 @@ impl Vmm for FakeVmm {
 
     async fn resume(&self, _: Request<vmm::ResumeRequest>) -> Result<Response<vmm::Busy>, Status> {
         self.0.lock().unwrap().ran = true;
+        self.ran_strictly();
         self.to(machine::Phase::Running)
     }
 
     async fn save(&self, _: Request<vmm::SaveRequest>) -> Result<Response<vmm::Saved>, Status> {
-        Ok(Response::new(vmm::Saved {
-            bytes: vec![7, 7, 7],
-        }))
+        let bytes = match &self.7 {
+            Some(states) => {
+                let machine = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .holding
+                    .as_ref()
+                    .map(|(machine, _)| machine.id.clone())
+                    .ok_or_else(|| Status::failed_precondition("this vmm has no machine"))?;
+                states.save(&machine)?
+            }
+            None => vec![7, 7, 7],
+        };
+        Ok(Response::new(vmm::Saved { bytes }))
     }
 
     async fn plug(
@@ -456,6 +586,8 @@ struct FakeProcesses {
     stop_takes: StopTakes,
     power_buttons: PowerButtons,
     starts: Starts,
+    states: Option<Arc<States>>,
+    serving: Option<tokio::runtime::Handle>,
     ended_within: Arc<Mutex<Vec<Duration>>>,
     taps: Arc<Mutex<BTreeSet<String>>>,
 }
@@ -504,13 +636,18 @@ impl Processes for FakeProcesses {
             self.stop_takes.clone(),
             self.power_buttons.clone(),
             self.starts.clone(),
+            self.states.clone(),
         );
         self.running
             .lock()
             .unwrap()
             .insert(socket.to_owned(), (stop.clone(), vmm.clone()));
         let at = socket.to_owned();
-        tokio::spawn(async move {
+        let serving = self
+            .serving
+            .clone()
+            .unwrap_or_else(tokio::runtime::Handle::current);
+        serving.spawn(async move {
             virtax_program::serve_unix(
                 tonic::transport::Server::builder().add_service(VmmServer::new(vmm)),
                 &at,

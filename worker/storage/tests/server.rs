@@ -303,6 +303,7 @@ struct FakeWorker {
     cluster: FakeCluster,
     locals: VecDeque<Vec<AnyLayer>>,
     waiting: VecDeque<talk_answer::Said>,
+    sizes: Vec<virtax_storage::TellSizes>,
 }
 
 impl FakeWorker {
@@ -320,17 +321,26 @@ impl FakeWorker {
             cluster: FakeCluster::default(),
             locals: VecDeque::new(),
             waiting: VecDeque::new(),
+            sizes: Vec::new(),
         }
     }
 
     async fn next(&mut self) -> talk_answer::Said {
-        tokio::time::timeout(PATIENCE, self.said.message())
-            .await
-            .expect("the server says something in time")
-            .expect("the fixture works")
-            .expect("the conversation goes on")
-            .said
-            .expect("the fixture works")
+        loop {
+            let said = tokio::time::timeout(PATIENCE, self.said.message())
+                .await
+                .expect("the server says something in time")
+                .expect("the fixture works")
+                .expect("the conversation goes on")
+                .said
+                .expect("the fixture works");
+            match said {
+                talk_answer::Said::Told(virtax_storage::Told {
+                    told: Some(told::Told::Sizes(sizes)),
+                }) => self.sizes.push(sizes),
+                said => return said,
+            }
+        }
     }
 
     async fn hear(&mut self) -> talk_answer::Said {
@@ -1521,5 +1531,23 @@ async fn a_grown_volume_is_served_at_its_new_size_and_never_shrinks() {
         failed.why
     );
     drop(worker);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_worker_is_told_how_large_each_pool_volume_is_and_told_again_on_a_new_link() {
+    let server = Server::start().await;
+    for _ in 0..2 {
+        let mut worker = server.talk().await;
+        worker.order(ordered::Order::Local(virtax_storage::OrderLocal {}));
+        worker.local().await;
+        let told = worker
+            .sizes
+            .last()
+            .expect("the pool volumes' sizes are told");
+        assert!(!told.pools.is_empty(), "{told:?}");
+        assert!(told.pools.iter().all(|pool| pool.size > 0), "{told:?}");
+        drop(worker);
+    }
     server.stop().await;
 }

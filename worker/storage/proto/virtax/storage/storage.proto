@@ -138,6 +138,15 @@ message TellFailed {
   string why = 2;
 }
 
+message PoolSize {
+  string pool = 1;
+  uint64 size = 2;
+}
+
+message TellSizes {
+  repeated PoolSize pools = 1;
+}
+
 message Told {
   oneof told {
     TellPushed pushed = 1;
@@ -150,7 +159,16 @@ message Told {
     TellFetched fetched = 8;
     TellDropped dropped = 9;
     TellLocal local = 10;
+    TellGivenBack given_back = 11;
+    TellSizes sizes = 12;
   }
+}
+
+// Segments of a live layer's log that nothing reads any more: the worker
+// reports them to the cluster, which may hand them out again.
+message TellGivenBack {
+  string layer = 1;
+  repeated Segment segments = 2;
 }
 
 message VolumeAnswer {

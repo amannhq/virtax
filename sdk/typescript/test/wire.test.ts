@@ -122,6 +122,7 @@ test("a stream of events arrives as the sketch's events", async () => {
       call.write({ at: 1, time: { seconds: 10, nanos: 0 }, machine_phase: { machine: "mch_m1", from: "PHASE_STOPPED", to: "PHASE_RUNNING" } });
       call.write({ at: 2, time: { seconds: 11, nanos: 0 }, changed: { of: "OF_HOST", id: "hst_h1", gone: false } });
       call.write({ at: 3, time: { seconds: 12, nanos: 0 }, node_health: { node: "w1", to: "TO_DEAD" } });
+      call.write({ at: 4, time: { seconds: 13, nanos: 0 }, machine_called_off: { machine: "mch_m1", doing: "DOING_MOVE", why: "the other worker has no room" } });
     },
   });
   const events = [];
@@ -129,6 +130,7 @@ test("a stream of events arrives as the sketch's events", async () => {
   expect(events).toEqual([
     { at: 1, time: new Date(10_000), what: "machine-phase", machine: "mch_m1", from: "stopped", to: "running" },
     { at: 3, time: new Date(12_000), what: "node-health", node: "w1", health: "dead" },
+    { at: 4, time: new Date(13_000), what: "machine-called-off", machine: "mch_m1", doing: "move", why: "the other worker has no room" },
   ]);
 });
 

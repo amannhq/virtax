@@ -1,13 +1,13 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
 use virtax_cluster::Usage;
 
 use crate::names::NodeName;
 use crate::reported::{self, Reporting};
-use crate::state::{AnyLayer, Change, Placed, Refused, State};
+use crate::state::{AnyLayer, Change, Placed, Refused, State, Stretch};
 
 pub trait Cluster: Send + Sync + 'static {
     fn node(&self) -> &NodeName;
@@ -33,6 +33,23 @@ pub trait Cluster: Send + Sync + 'static {
     fn grant(&self, layer: &AnyLayer) -> impl Future<Output = Result<Placed, Refused>> + Send;
 
     fn usage(&self, usage: Usage) -> impl Future<Output = ()> + Send;
+
+    /// Asks the cluster to hand this worker one more piece of the pool; once
+    /// it answers, the piece is in [`State::handed`].
+    fn room(&self) -> impl Future<Output = Result<(), String>> + Send {
+        async { Err(String::from("no room of the pool is handed out here")) }
+    }
+
+    /// Gives a piece of the pool this worker has no segment in back to the
+    /// cluster.
+    fn give_back(&self, piece: Stretch) -> impl Future<Output = Result<(), String>> + Send {
+        async move {
+            Err(format!(
+                "{}:{}:{} cannot be given back here",
+                piece.on.0, piece.from, piece.to
+            ))
+        }
+    }
 
     fn routes(&self, _tap: &dyn Fn(&str, &str) -> String) -> Option<virtax_network::Routes> {
         None
@@ -64,8 +81,8 @@ pub trait Cluster: Send + Sync + 'static {
 pub struct Local {
     node: NodeName,
     path: PathBuf,
-    state: Mutex<State>,
-    changed: watch::Sender<u64>,
+    state: Arc<Mutex<State>>,
+    changed: Arc<watch::Sender<u64>>,
     usage: Mutex<Option<Usage>>,
 }
 
@@ -83,10 +100,23 @@ impl Local {
         Ok(Self {
             node,
             path,
-            state: Mutex::new(state),
-            changed: watch::Sender::new(0),
+            state: Arc::new(Mutex::new(state)),
+            changed: Arc::new(watch::Sender::new(0)),
             usage: Mutex::new(None),
         })
+    }
+
+    /// Another worker on the same stand-in: it shares the state, and the pool
+    /// with it.
+    #[cfg(test)]
+    pub fn beside(&self, node: NodeName) -> Self {
+        Self {
+            node,
+            path: self.path.clone(),
+            state: Arc::clone(&self.state),
+            changed: Arc::clone(&self.changed),
+            usage: Mutex::new(None),
+        }
     }
 
     pub fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> anyhow::Result<T> {
@@ -182,5 +212,24 @@ impl Cluster for Local {
     async fn usage(&self, usage: Usage) {
         tracing::debug!(?usage, "usage");
         *self.usage.lock().expect("the usage is not poisoned") = Some(usage);
+    }
+
+    async fn room(&self) -> Result<(), String> {
+        let node = self.node.clone();
+        let handed = self
+            .change(|state| state.hand_out(&node))
+            .map_err(|error| format!("cannot keep the state: {error:#}"))?
+            .map_err(|refused| refused.to_string())?;
+        tracing::info!(node = %self.node, on = %handed.on, from = handed.from, to = handed.to, "the stand-in hands a piece of the pool");
+        Ok(())
+    }
+
+    async fn give_back(&self, piece: Stretch) -> Result<(), String> {
+        let node = self.node.clone();
+        self.change(|state| state.take_back(&node, &piece))
+            .map_err(|error| format!("cannot keep the state: {error:#}"))?
+            .map_err(|refused| refused.to_string())?;
+        tracing::info!(node = %self.node, on = %piece.on, from = piece.from, to = piece.to, "a piece of the pool is given back to the stand-in");
+        Ok(())
     }
 }

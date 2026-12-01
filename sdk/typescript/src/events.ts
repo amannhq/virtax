@@ -13,6 +13,8 @@ export type ClusterEvent = Base &
     | { what: "machine-created" | "machine-removed"; machine: MachineId }
     | { what: "machine-phase"; machine: MachineId; from: Phase; to: Phase }
     | { what: "machine-moved"; machine: MachineId; from: NodeName; to: NodeName }
+    /** A move or a hibernation was called off: the machine is where it was and as it was; `why` is the worker's reason in plain words. */
+    | { what: "machine-called-off"; machine: MachineId; doing: "move" | "hibernation"; why: string }
     | { what: "disk-created" | "disk-ready" | "disk-removed"; disk: DiskId }
     | { what: "point-captured" | "point-ready" | "point-removed"; point: PointId; of: MachineId }
     | { what: "network-created" | "network-removed"; network: NetworkId }

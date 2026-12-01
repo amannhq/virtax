@@ -175,6 +175,18 @@ impl Cluster for View {
                 }
             }
         }
+        if let Told::GivenBack { layer, segments } = &told {
+            let layer = AnyLayer::Disk(layer.clone());
+            for segment in &mut state.segments {
+                let named = segments
+                    .iter()
+                    .any(|(on, at)| *on == segment.on && *at == segment.at);
+                let held = matches!(&segment.usage, Use::Held { by, layer: held } if *by == self.node && *held == layer);
+                if named && held {
+                    segment.usage = Use::Free;
+                }
+            }
+        }
         state.told.push((self.node.clone(), told));
     }
 }
@@ -823,12 +835,12 @@ fn a_live_log_is_read_back_from_its_newest_checkpoint_after_a_restart() {
         scribble(&mut model, &disk, 42, 50);
         disk.flush().expect("a flush");
         settle(&engine);
+        engine.stop();
         let found = stats(&engine, "v-0");
         assert!(
             found.checkpoint > 4096,
             "no checkpoint was written: {found:?}"
         );
-        engine.stop();
         found.checkpoint
     };
     let engine = place.worker("worker-0");
@@ -886,9 +898,9 @@ fn a_live_layer_opens_on_another_worker_from_its_checkpoint_in_the_pool() {
     disk.flush().expect("a flush");
     settle(&other);
     model.check(&disk);
+    other.stop();
     let later = stats(&other, "v-0");
     assert!(later.checkpoint > found.replayed_from, "{later:?}");
-    other.stop();
     place
         .record
         .put("v", size, &[], Some("v-0"), Some("worker-2"));
@@ -931,6 +943,153 @@ fn a_live_log_without_a_checkpoint_is_read_back_from_its_start() {
     let disk = other.warm(&VolumeName::from("v")).expect("warm elsewhere");
     assert_eq!(stats(&other, "v-0").replayed_from, 4096);
     model.check(&disk);
+}
+
+fn held(record: &Record, layer: &str) -> usize {
+    segments_of(record, &AnyLayer::Disk(LayerName::from(layer)))
+}
+
+fn local_files(place: &Place, node: &str, layer: &str) -> usize {
+    std::fs::read_dir(place.dir.path().join(node).join("layers").join(layer))
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+#[test]
+fn a_region_written_over_and_over_keeps_the_log_near_what_its_map_reaches() {
+    let place = Place::small();
+    let size = 64 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    model.write(&disk, 16 * MIB, &pattern(3, (8 * MIB) as usize));
+    let mut most = 0;
+    for round in 0..300u64 {
+        let at = (round * 37 % 16) * 256 * 1024;
+        model.write(&disk, at, &pattern(round + 10, 256 * 1024));
+        if round % 50 == 49 {
+            disk.flush().expect("a flush");
+            settle(&engine);
+            most = most.max(held(&place.record, "v-0"));
+        }
+    }
+    disk.flush().expect("a flush");
+    settle(&engine);
+    let found = stats(&engine, "v-0");
+    let reached: u64 = found.live.values().sum();
+    assert!(!found.given_back.is_empty(), "{found:?}");
+    let in_the_pool = held(&place.record, "v-0") as u64 * 4 * MIB;
+    assert!(
+        in_the_pool <= reached + reached / 4 + 12 * 4 * MIB,
+        "the pool holds {in_the_pool} bytes of the log for {reached} a read reaches; {found:?}"
+    );
+    assert!(
+        (most as u64) * 4 * MIB < 160 * MIB,
+        "the log reached {most} segments, for 75 MiB written"
+    );
+    assert!(local_files(&place, "worker-0", "v-0") <= held(&place.record, "v-0"));
+    model.check(&disk);
+    engine.stop();
+    drop(disk);
+    drop(engine);
+    let engine = place.worker("worker-0");
+    let disk = engine
+        .warm(&VolumeName::from("v"))
+        .expect("warm after a restart");
+    model.check(&disk);
+    engine.stop();
+    drop(disk);
+    drop(engine);
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other
+        .warm(&VolumeName::from("v"))
+        .expect("warm on another worker");
+    model.check(&disk);
+    for round in 0..100u64 {
+        model.write(
+            &disk,
+            (round % 8) * MIB,
+            &pattern(round + 500, MIB as usize),
+        );
+    }
+    model.check(&disk);
+    other
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("freeze");
+    settle(&other);
+    model.check(&disk);
+    place
+        .record
+        .put("copy", size, &["v-0"], Some("copy-0"), None);
+    let third = place.worker("worker-2");
+    model.check(
+        &third
+            .warm(&VolumeName::from("copy"))
+            .expect("warm the copy"),
+    );
+}
+
+#[test]
+fn a_log_cleaned_while_it_is_written_and_stopped_in_the_middle_reads_the_same_everywhere() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let mut given_back = false;
+    for cycle in 0..8u64 {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        model.check(&disk);
+        scribble(&mut model, &disk, 700 + cycle, 400);
+        disk.flush().expect("a flush");
+        if cycle % 2 == 1 {
+            settle(&engine);
+            given_back |= !stats(&engine, "v-0").given_back.is_empty();
+        } else {
+            thread::sleep(Duration::from_millis(30 * cycle));
+        }
+        model.check(&disk);
+        engine.stop();
+    }
+    assert!(given_back, "no segment was ever given back");
+    let in_the_pool = held(&place.record, "v-0") as u64 * 4 * MIB;
+    assert!(
+        in_the_pool < 3 * size,
+        "the pool holds {in_the_pool} bytes of the log of a {size}-byte disk"
+    );
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    model.check(&disk);
+    scribble(&mut model, &disk, 990, 200);
+    let mut at_freeze = Model::new(size);
+    at_freeze.bytes.clone_from(&model.bytes);
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("freeze");
+    scribble(&mut model, &disk, 991, 100);
+    settle(&engine);
+    model.check(&disk);
+    place
+        .record
+        .put("copy", size, &["v-0"], Some("copy-0"), None);
+    let other = place.worker("worker-1");
+    at_freeze.check(
+        &other
+            .warm(&VolumeName::from("copy"))
+            .expect("warm the copy"),
+    );
 }
 
 #[test]
@@ -2434,4 +2593,161 @@ fn a_place_past_a_pool_volume_that_did_not_grow_asks_its_size_once_however_often
         "the size is asked once, not on every try"
     );
     model.check(&disk);
+}
+
+fn on_disk(path: &std::path::Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => std::fs::read_dir(path)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| on_disk(&entry.path()))
+                    .sum()
+            })
+            .unwrap_or(0),
+        Ok(metadata) => metadata.blocks() * 512,
+        Err(_) => 0,
+    }
+}
+
+#[test]
+fn local_copies_of_what_is_in_the_pool_are_dropped_while_reads_go_on_and_read_back_from_the_pool() {
+    let place = Place::small();
+    let size = 16 * MIB;
+    let volume = VolumeName::from("v");
+    place.record.put("v", size, &[], Some("v-0"), None);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(size);
+    scribble(&mut model, &disk, 81, 200);
+    engine
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("freeze");
+    place.record.put("v", size, &["v-0"], Some("v-1"), None);
+    scribble(&mut model, &disk, 82, 200);
+    disk.flush().expect("a flush");
+    settle(&engine);
+    let layers = place.dir.path().join("worker-0").join("layers");
+    let before = on_disk(&layers);
+
+    let stop = AtomicBool::new(false);
+    let freed = thread::scope(|scope| {
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut rounds = 0;
+                    while !stop.load(Ordering::Acquire) || rounds == 0 {
+                        model.check(&disk);
+                        rounds += 1;
+                    }
+                })
+            })
+            .collect();
+        let freed = engine.make_room(u64::MAX);
+        stop.store(true, Ordering::Release);
+        for reader in readers {
+            reader.join().expect("every read in flight reads right");
+        }
+        freed
+    });
+    let after = on_disk(&layers);
+    assert!(freed > 0, "something was dropped");
+    assert!(
+        after + freed / 2 <= before,
+        "the local copies are gone from the disk: {before} bytes before, {after} after, {freed} said freed"
+    );
+    model.check(&disk);
+    settle(&engine);
+    model.check(&disk);
+    scribble(&mut model, &disk, 83, 50);
+    disk.flush().expect("a flush");
+    settle(&engine);
+    model.check(&disk);
+
+    place
+        .record
+        .put("v", size, &["v-0", "v-1"], None, Some("worker-1"));
+    drop(disk);
+    engine.drop_volume(&volume).expect("drop");
+    let other = place.worker("worker-1");
+    let read = other.warm(&volume).expect("warm on another worker");
+    model.check(&read);
+    drop(read);
+    other.stop();
+    drop(other);
+    let theirs = place.dir.path().join("worker-1").join("layers");
+    let cached = on_disk(&theirs);
+    assert!(cached > 0, "what another worker read is kept there");
+    let again = place.worker("worker-1");
+    let freed = again.make_room(u64::MAX);
+    assert!(
+        freed > 0 && on_disk(&theirs) < cached,
+        "layers nothing uses are dropped whole"
+    );
+    model.check(&again.warm(&volume).expect("warm again from the pool"));
+}
+
+#[test]
+fn a_disk_short_of_room_has_its_cache_dropped_and_what_reads_fetch_is_not_kept_until_there_is_room()
+{
+    let place = Place::small();
+    let size = 16 * MIB;
+    let volume = VolumeName::from("v");
+    place.record.put("v", size, &[], Some("v-0"), None);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(size);
+    scribble(&mut model, &disk, 91, 200);
+    disk.flush().expect("a flush");
+    drop(disk);
+    engine.drop_volume(&volume).expect("drop");
+    let frozen = place
+        .record
+        .told()
+        .iter()
+        .find_map(|told| match told {
+            Told::Frozen { live, .. } => Some(live.clone()),
+            _ => None,
+        })
+        .expect("the written layer is frozen when the volume is dropped");
+    place
+        .record
+        .put("v", size, &["v-0"], Some(frozen.as_str()), Some("worker-1"));
+
+    let other = place.worker("worker-1");
+    let theirs = place.dir.path().join("worker-1").join("layers");
+    let read = other.warm(&volume).expect("warm on another worker");
+    model.check(&read);
+    let cached = on_disk(&theirs);
+    assert!(cached >= 4 * MIB, "what was read is kept: {cached}");
+
+    let total = 1 << 40;
+    other.room_seen(0, 0, total);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while on_disk(&theirs) * 2 > cached {
+        assert!(std::time::Instant::now() < deadline, "room is made");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let short = on_disk(&theirs);
+    for _ in 0..3 {
+        model.check(&read);
+    }
+    assert!(
+        on_disk(&theirs) <= short + MIB,
+        "while the disk is short what reads fetch is not kept: {short} then {}",
+        on_disk(&theirs)
+    );
+
+    other.room_seen(total, 0, total);
+    model.check(&read);
+    other.settle(Duration::from_secs(1));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while on_disk(&theirs) < cached / 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "with room again what is read is kept"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
 }

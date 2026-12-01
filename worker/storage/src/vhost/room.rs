@@ -218,7 +218,10 @@ pub struct Watcher {
     budget: u64,
     gates: Mutex<Vec<Weak<Gate>>>,
     signal: Arc<Signal>,
+    seen: Mutex<Option<Seen>>,
 }
+
+type Seen = Box<dyn Fn(Free, u64) + Send + Sync>;
 
 impl Watcher {
     pub fn start(room: Arc<dyn Room>, budget: u64) -> std::io::Result<Arc<Self>> {
@@ -227,6 +230,7 @@ impl Watcher {
             budget,
             gates: Mutex::new(Vec::new()),
             signal: Arc::new(Signal::default()),
+            seen: Mutex::new(None),
         });
         let watching = Arc::downgrade(&watcher);
         let signal = watcher.signal.clone();
@@ -257,10 +261,19 @@ impl Watcher {
         gate
     }
 
+    /// Has `seen` told what the disk has free and the reserve, every time the
+    /// watcher looks.
+    pub fn tell_room(&self, seen: impl Fn(Free, u64) + Send + Sync + 'static) {
+        *locked(&self.seen) = Some(Box::new(seen));
+    }
+
     fn look(&self) {
         let local = match self.room.free() {
             Ok(free) => {
                 let reserve = reserve(free.total);
+                if let Some(seen) = locked(&self.seen).as_ref() {
+                    seen(free, reserve);
+                }
                 (free.free < reserve).then_some(Short::Local {
                     free: free.free,
                     reserve,

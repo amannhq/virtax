@@ -1,6 +1,7 @@
 import type { Described } from "@/api/types/model";
 import { limits } from "@/api/types/model";
 import { failed, type Failure } from "@/kit/failure";
+import { Fold } from "@/ui/fold";
 import { Form } from "@/ui/form";
 import { LabelsField } from "@/ui/labels-field";
 import { tell } from "@/ui/notice";
@@ -53,5 +54,24 @@ export function Describe({ thing, title, update, close }: { thing: Described; ti
         <Describing described={editing} set={setEditing} />
       </Form>
     </Sheet>
+  );
+}
+
+export function NameField({ described, set }: { described: Described; set: (next: Described) => void }) {
+  return <TextField label="Name" holds={described.name ?? ""} set={(name) => set({ ...described, name })} hint="Names need not be unique. The id tells things apart." optional />;
+}
+
+export function labelsNow(described: Described): string {
+  const labels = Object.keys(described.labels ?? {}).length;
+  const tags = (described.tags ?? []).length;
+  if (labels === 0 && tags === 0) return "None";
+  return [labels > 0 && `${labels} ${labels === 1 ? "label" : "labels"}`, tags > 0 && `${tags} ${tags === 1 ? "tag" : "tags"}`].filter(Boolean).join(", ");
+}
+
+export function LabelsFold({ described, set }: { described: Described; set: (next: Described) => void }) {
+  return (
+    <Fold title="Labels and tags" now={labelsNow(described)} changed={Object.keys(described.labels ?? {}).length > 0 || (described.tags ?? []).length > 0}>
+      <LabelsField labels={described.labels ?? {}} tags={described.tags ?? []} set={(next) => set({ ...described, ...next })} limits={limits} />
+    </Fold>
   );
 }

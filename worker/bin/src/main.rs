@@ -16,6 +16,7 @@ mod peers;
 mod reach;
 mod real;
 mod reported;
+mod room;
 mod services;
 mod state;
 mod vmm;
@@ -542,6 +543,7 @@ async fn serve<C: cluster::Cluster>(
     stop: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
     let sockets = work::Sockets::default();
+    tokio::spawn(room::tend(cluster.clone(), stop.clone()));
     {
         let cluster = cluster.clone();
         waiting::report_with(move |machine, why| {

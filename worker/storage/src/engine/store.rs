@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use super::format::{HAVE_BYTES, LayerState, PIECE, decode_have, encode_have};
@@ -57,13 +57,20 @@ pub struct Stored {
     fetch: Arc<Fetch>,
 }
 
-pub fn chunk_writer() -> mpsc::Sender<Stored> {
+/// Keeps each fetched chunk on the worker's disk, unless the disk is `tight`:
+/// then the chunk is only handed to whoever waits for it, so that what a read
+/// brings from the pool does not fill the disk again as room is being made.
+pub fn chunk_writer(tight: Arc<std::sync::atomic::AtomicBool>) -> mpsc::Sender<Stored> {
     let (sender, receiver) = mpsc::channel::<Stored>();
     std::thread::Builder::new()
         .name("virtax-chunks".to_owned())
         .spawn(move || {
             for stored in receiver {
-                stored.store.keep(&stored.fetch);
+                if tight.load(Ordering::Acquire) {
+                    stored.store.fetch_ended(stored.fetch.chunk);
+                } else {
+                    stored.store.keep(&stored.fetch);
+                }
             }
         })
         .map_err(|error| tracing::error!(%error, "the chunk writer did not start"))
@@ -79,7 +86,7 @@ pub struct LayerStore {
     local_from: AtomicU64,
     files: RwLock<HashMap<u32, Arc<File>>>,
     places: RwLock<BTreeMap<u32, PoolPlace>>,
-    have: Box<[AtomicU64]>,
+    have: RwLock<Vec<AtomicU64>>,
     have_file: Mutex<Option<File>>,
     fetching: Mutex<HashMap<u64, Arc<Fetch>>>,
     fetched: Condvar,
@@ -184,7 +191,7 @@ impl LayerStore {
             local_from,
         };
         let pooled_chunks = pooled_end.min(local_from).div_ceil(chunk);
-        let have: Box<[AtomicU64]> = (0..pooled_chunks.div_ceil(64))
+        let have: Vec<AtomicU64> = (0..pooled_chunks.div_ceil(64))
             .map(|_| AtomicU64::new(0))
             .collect();
         let store = Arc::new(Self {
@@ -195,7 +202,7 @@ impl LayerStore {
             local_from: AtomicU64::new(local_from),
             files: RwLock::new(HashMap::new()),
             places: RwLock::new(BTreeMap::new()),
-            have,
+            have: RwLock::new(have),
             have_file: Mutex::new(None),
             fetching: Mutex::new(HashMap::new()),
             fetched: Condvar::new(),
@@ -203,6 +210,7 @@ impl LayerStore {
         });
         if keep {
             store.load_have()?;
+            store.remove_strays();
         }
         if !keep || found.as_ref() != Some(&state) {
             store.save_state(&state)?;
@@ -247,15 +255,106 @@ impl LayerStore {
     }
 
     fn mark(&self, chunk: u64) {
-        if let Some(word) = self.have.get((chunk / 64) as usize) {
+        let have = self.have.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(word) = have.get((chunk / 64) as usize) {
             word.fetch_or(1 << (chunk % 64), Ordering::Release);
         }
     }
 
     fn has(&self, chunk: u64) -> bool {
-        self.have
-            .get((chunk / 64) as usize)
+        let have = self.have.read().unwrap_or_else(PoisonError::into_inner);
+        have.get((chunk / 64) as usize)
             .is_some_and(|word| word.load(Ordering::Acquire) & (1 << (chunk % 64)) != 0)
+    }
+
+    fn has_any(&self, chunks: std::ops::Range<u64>) -> bool {
+        chunks.into_iter().any(|chunk| self.has(chunk))
+    }
+
+    fn ordinal_files(&self) -> Vec<u32> {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+            .collect()
+    }
+
+    fn chunks_of(&self, ordinal: u32) -> std::ops::Range<u64> {
+        let from = u64::from(ordinal) * self.segment;
+        from / self.chunk..(from + self.segment).div_ceil(self.chunk)
+    }
+
+    fn below_local(&self, ordinal: u32) -> bool {
+        (u64::from(ordinal) + 1).saturating_mul(self.segment) <= self.local_from()
+    }
+
+    /// Removes the files of segments that lie wholly below `local_from` and
+    /// keep no fetched chunk: what a drop that stopped before deleting left.
+    fn remove_strays(&self) {
+        for ordinal in self.ordinal_files() {
+            if self.below_local(ordinal) && !self.has_any(self.chunks_of(ordinal)) {
+                let path = self.dir.join(ordinal.to_string());
+                if let Err(error) = fs::remove_file(&path) {
+                    tracing::warn!(path = %path.display(), %error, "a file a drop left was not removed");
+                }
+            }
+        }
+    }
+
+    /// Lets go of every local copy of what is in the pool below `to`, a
+    /// segment boundary no higher than what is pushed: `local_from` rises to
+    /// it, and every fetched chunk is forgotten. The new record is on the disk
+    /// before this answers; it answers the files to delete, which the caller
+    /// deletes once no read can be in them.
+    pub fn drop_below(&self, to: u64) -> Result<Vec<PathBuf>, StoreError> {
+        let from = self.local_from();
+        let local_from = if from == u64::MAX { from } else { from.max(to) };
+        if local_from != from {
+            self.save_state(&LayerState {
+                layer: self.name.clone(),
+                segment: self.segment,
+                chunk: self.chunk,
+                local_from,
+            })?;
+        }
+        {
+            let mut have_file = self.have_file.lock().map_err(|_| StoreError::Stopped)?;
+            *have_file = None;
+            let path = self.dir.join("have");
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io(format!("removing {}", path.display()))(error)),
+            }
+        }
+        {
+            let mut have = self.have.write().map_err(|_| StoreError::Stopped)?;
+            let pooled = local_from.min(u64::MAX - self.chunk).div_ceil(self.chunk);
+            let words = if local_from == u64::MAX {
+                have.len() as u64
+            } else {
+                pooled.div_ceil(64)
+            };
+            have.clear();
+            have.extend((0..words).map(|_| AtomicU64::new(0)));
+        }
+        self.local_from.store(local_from, Ordering::Release);
+        let doomed: Vec<u32> = self
+            .ordinal_files()
+            .into_iter()
+            .filter(|ordinal| self.below_local(*ordinal))
+            .collect();
+        if let Ok(mut files) = self.files.write() {
+            for ordinal in &doomed {
+                files.remove(ordinal);
+            }
+        }
+        Ok(doomed
+            .into_iter()
+            .map(|ordinal| self.dir.join(ordinal.to_string()))
+            .collect())
     }
 
     pub fn set_place(&self, ordinal: u32, place: PoolPlace) {
@@ -266,6 +365,25 @@ impl LayerStore {
 
     pub fn place(&self, ordinal: u32) -> Option<PoolPlace> {
         self.places.read().ok()?.get(&ordinal).cloned()
+    }
+
+    /// Lets go of segment `ordinal` of the log: its local file is deleted and
+    /// its place in the pool forgotten, and answered.
+    pub fn give_back(&self, ordinal: u32) -> Result<Option<PoolPlace>, StoreError> {
+        if let Ok(mut files) = self.files.write() {
+            files.remove(&ordinal);
+        }
+        let path = self.dir.join(ordinal.to_string());
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io(format!("removing {}", path.display()))(error)),
+        }
+        Ok(self
+            .places
+            .write()
+            .ok()
+            .and_then(|mut places| places.remove(&ordinal)))
     }
 
     pub fn has_ordinal(&self, ordinal: u32) -> bool {
@@ -332,7 +450,11 @@ impl LayerStore {
     }
 
     pub fn pooled_chunks(&self) -> u64 {
-        self.have.len() as u64 * 64
+        self.have
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len() as u64
+            * 64
     }
 
     pub fn chunk_size(&self) -> u64 {
@@ -500,7 +622,7 @@ impl LayerStore {
         self.fetch_ended(fetch.chunk);
     }
 
-    fn fetch_ended(&self, chunk: u64) {
+    pub(super) fn fetch_ended(&self, chunk: u64) {
         if let Ok(mut fetching) = self.fetching.lock() {
             fetching.remove(&chunk);
         }
@@ -596,5 +718,53 @@ mod tests {
             commands(16 << 20, 9 << 20, 4096)[0],
             (9 << 20, (9 << 20) + GRAIN)
         );
+    }
+
+    #[test]
+    fn a_drop_that_stops_before_deleting_leaves_files_the_next_open_removes() {
+        const SEGMENT: u64 = 1 << 20;
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let open = |opening| {
+            LayerStore::open(
+                root.path(),
+                "v-0",
+                SEGMENT,
+                SEGMENT / 2,
+                opening,
+                chunk_writer(Arc::default()),
+            )
+            .expect("the store opens")
+            .expect("the store is there")
+        };
+        let store = open(Opening::Fresh { local_from: 0 });
+        for ordinal in 0..3u64 {
+            store
+                .write_local(ordinal * SEGMENT + 4096, &[7; 4096])
+                .expect("a local write");
+        }
+        let doomed = store.drop_below(2 * SEGMENT).expect("the drop is recorded");
+        assert_eq!(doomed.len(), 2, "{doomed:?}");
+        assert!(doomed.iter().all(|path| path.exists()));
+        drop(store);
+
+        let store = open(Opening::Recover);
+        assert_eq!(
+            store.local_from(),
+            2 * SEGMENT,
+            "the drop's record survives"
+        );
+        assert!(
+            doomed.iter().all(|path| !path.exists()),
+            "the files the drop left are removed when the store opens again"
+        );
+        assert!(
+            store.dir().join("2").exists(),
+            "what is above local_from stays"
+        );
+        let mut read = [0; 4096];
+        store
+            .read_local(2 * SEGMENT + 4096, &mut read)
+            .expect("a local read");
+        assert_eq!(read, [7; 4096]);
     }
 }

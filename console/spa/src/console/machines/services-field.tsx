@@ -42,6 +42,11 @@ function ConfigField({ holds, set }: { holds: Json | undefined; set: (config: Js
   );
 }
 
+export function useGuestServices() {
+  const listed = useKept(() => api.guestService.list({}), [], []);
+  return listed.state === "ready" ? listed.value.guestServices : [];
+}
+
 export function ServicesField({ holds, set }: { holds: UsesService[]; set: (next: UsesService[]) => void }) {
   const listed = useKept(() => api.guestService.list({}), [], []);
   const offered: GuestService[] = listed.state === "ready" ? listed.value.guestServices : [];

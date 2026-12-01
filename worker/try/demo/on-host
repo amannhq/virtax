@@ -139,8 +139,8 @@ run_kept() {
     local unit=$1 log=$2 pidfile=$3
     shift 3
     if [ -n "${supervised:-}" ]; then
-        systemctl stop "$unit" 2>/dev/null
-        systemctl reset-failed "$unit" 2>/dev/null
+        systemctl stop "$unit" 2>/dev/null || :
+        systemctl reset-failed "$unit" 2>/dev/null || :
         systemd-run --quiet --unit="$unit" --collect \
             -p Restart=always -p RestartSec=2 -p KillMode=process -p TimeoutStopSec=15 \
             -p StandardInput=null -p "StandardOutput=append:$log" -p "StandardError=append:$log" \
@@ -156,8 +156,8 @@ units_down() {
     local node=$1 unit
     for unit in "virtax-worker-$node" "virtax-storage-$node"; do
         if systemctl list-units --all --no-legend "$unit.service" 2>/dev/null | grep -q .; then
-            systemctl stop "$unit" 2>/dev/null
-            systemctl reset-failed "$unit" 2>/dev/null
+            systemctl stop "$unit" 2>/dev/null || :
+            systemctl reset-failed "$unit" 2>/dev/null || :
             say "$unit is stopped for good"
         fi
     done

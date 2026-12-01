@@ -19,7 +19,7 @@ export type Event = { at: Position; time: Rfc3339 } & (
   | { what: "node-health"; node: NodeName; to: "alive" | "dead" }
   | { what: "node-placement"; node: NodeName; to: "included" | "excluded" }
   | { what: "leader-elected"; node: NodeName }
-  | { what: "changed"; of: "machine" | "disk" | "point" | "network" | "port" | "gateway" | "host" | "zone" | "certificate" | "store" | "node"; id: string; gone?: true }
+  | { what: "changed"; of: "machine" | "disk" | "point" | "network" | "port" | "gateway" | "host" | "zone" | "certificate" | "store" | "credential" | "node"; id: string; gone?: true }
 );
 
 export const apiPort = 7400;
