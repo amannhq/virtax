@@ -1,8 +1,11 @@
 import { failed, type Client, type Machine, type Phase } from "@virtax/sdk";
 
 async function until(client: Client, machine: Machine, phase: Phase): Promise<Machine> {
-  for await (const now of client.machine.watch(machine)) if (now.phase === phase) return now;
-  return client.machine.get(machine.id);
+  for (;;) {
+    const now = await client.machine.get(machine.id);
+    if (now.phase === phase) return now;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
 }
 
 export async function sleepAndWake(client: Client, machine: Machine): Promise<Machine> {

@@ -190,6 +190,7 @@ function environmentOf(inside: W | undefined): Environment {
 }
 
 const movingEvery = 500;
+const restartEvery = 250;
 
 function pause(ms: number, signal: AbortSignal | undefined): Promise<boolean> {
   return new Promise((resolve) => {
@@ -434,8 +435,8 @@ export class Machines$ implements Machines {
   async restart(machine: Ref<Machine>, options: { force?: boolean; grace?: Seconds } = {}): Promise<Wanted> {
     const id = ref(machine);
     await this.stop(id, options);
-    for await (const now of this.watch(id)) {
-      if (now.phase === "stopped") break;
+    while (phaseOut((await this.wire.unary("Machine", "Get", { machine: inward("machine", id) }))["phase"]) !== "stopped") {
+      await pause(restartEvery, undefined);
     }
     return this.start(id);
   }
