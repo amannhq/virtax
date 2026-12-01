@@ -1,5 +1,6 @@
 pub mod block;
 pub mod net;
+pub mod pmem;
 pub mod tap;
 pub mod vhost_user;
 pub mod vsock;

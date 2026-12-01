@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use virtax_host_module::MemoryName;
 use virtax_machine::{BlockName, By, HostFile, Machine, NetName, NoTap, WrongFittings};
 
+use crate::assets::Assets;
 use crate::proto;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -78,6 +80,7 @@ pub struct Fittings {
     pub memory: Option<MemoryName>,
     pub files: BTreeMap<BlockName, HostFile>,
     pub state: Option<Saved>,
+    pub assets: Option<Assets>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -93,6 +96,8 @@ impl std::fmt::Debug for Saved {
 pub enum Unreadable {
     #[error("the fittings say nothing of what the machine starts from")]
     NoBoot,
+    #[error("the assets name no directory")]
+    NoAssets,
     #[error(transparent)]
     Memory(#[from] virtax_host_module::BadName),
     #[error("a net carries packets of 68 to 65535 bytes, not {0}")]
@@ -136,6 +141,17 @@ impl TryFrom<proto::Fittings> for Fittings {
                 .map(|file| (BlockName::from(file.block), HostFile::from(file.file)))
                 .collect(),
             state: fittings.state.map(|state| Saved(state.bytes)),
+            assets: fittings
+                .assets
+                .map(|assets| {
+                    if assets.from.is_empty() {
+                        return Err(Unreadable::NoAssets);
+                    }
+                    Ok(Assets {
+                        from: assets.from.into_iter().map(PathBuf::from).collect(),
+                    })
+                })
+                .transpose()?,
         })
     }
 }

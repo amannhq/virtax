@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -34,6 +35,7 @@ enum Holding {
 
 struct Shared {
     storage: Storage,
+    assets: PathBuf,
     holding: Mutex<Holding>,
     changes: watch::Sender<proto::HoldingAnswer>,
     out: mpsc::UnboundedSender<Vec<u8>>,
@@ -105,7 +107,7 @@ fn unbuilt(what: &str) -> Status {
 }
 
 impl Orders {
-    pub fn new(storage: Storage) -> Self {
+    pub fn new(storage: Storage, assets: PathBuf) -> Self {
         let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
         let (console, _) = broadcast::channel(CONSOLE_BACKLOG);
         let forwarding = console.clone();
@@ -122,6 +124,7 @@ impl Orders {
         Self {
             shared: Arc::new(Shared {
                 storage,
+                assets,
                 holding: Mutex::new(holding),
                 changes,
                 out,
@@ -178,6 +181,7 @@ impl Shared {
             fittings: &held.fittings,
             memory: &memory,
             storage: &self.storage,
+            assets: &self.assets,
             out: self.out.clone(),
             endings,
         };

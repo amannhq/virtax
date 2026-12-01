@@ -98,6 +98,31 @@ pub fn register(vm: &VmFd, memory: &GuestMemoryMmap) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub struct Shown {
+    _mapping: MmapRegion,
+}
+
+pub fn show_readonly(vm: &VmFd, slot: u32, file: &File, at: u64) -> anyhow::Result<Shown> {
+    let size = file.metadata()?.len();
+    let mapping = MmapRegion::build(
+        Some(FileOffset::new(file.try_clone()?, 0)),
+        usize::try_from(size)?,
+        libc::PROT_READ,
+        libc::MAP_SHARED | libc::MAP_NORESERVE,
+    )
+    .context("cannot map the assets")?;
+    let entry = kvm_userspace_memory_region {
+        slot,
+        flags: kvm_bindings::KVM_MEM_READONLY,
+        guest_phys_addr: at,
+        memory_size: size,
+        userspace_addr: mapping.as_ptr().addr() as u64,
+    };
+    // SAFETY: the mapping is kept in Shown, which the machine holds for as long as the VM exists.
+    unsafe { vm.set_user_memory_region(entry) }?;
+    Ok(Shown { _mapping: mapping })
+}
+
 pub fn shared(memory: &GuestMemoryMmap) -> Vec<VhostUserMemoryRegionInfo> {
     memory
         .iter()

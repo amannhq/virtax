@@ -13,6 +13,8 @@ struct Flags {
     orders: PathBuf,
     #[arg(long, default_value = virtax_storage::BLOCKS)]
     storage: PathBuf,
+    #[arg(long, default_value = virtax_vmm::assets::CACHE)]
+    assets: PathBuf,
 }
 
 #[tokio::main]
@@ -29,7 +31,7 @@ async fn main() -> ExitCode {
 
 async fn run(flags: Flags) -> anyhow::Result<()> {
     let storage = Storage::new(&flags.storage, tokio::runtime::Handle::current());
-    let orders = Orders::new(storage);
+    let orders = Orders::new(storage, flags.assets);
     let stop = virtax_program::stop_on_signals()?;
     let served = virtax_program::serve_unix(
         Server::builder().add_service(VmmServer::new(orders.clone())),

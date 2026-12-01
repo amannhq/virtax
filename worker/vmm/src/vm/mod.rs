@@ -8,13 +8,15 @@ pub mod serial;
 pub mod vcpu;
 pub mod virtio;
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use kvm_ioctls::{Kvm, VmFd};
 use tokio::sync::mpsc::UnboundedSender;
 use virtax_machine::Machine;
+use vm_memory::GuestMemoryBackend;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use crate::fitting::Fittings;
@@ -38,6 +40,7 @@ pub struct Setup<'a> {
     pub fittings: &'a Fittings,
     pub memory: &'a Backing,
     pub storage: &'a Storage,
+    pub assets: &'a Path,
     pub out: UnboundedSender<Vec<u8>>,
     pub endings: UnboundedSender<Ending>,
 }
@@ -55,6 +58,7 @@ pub struct Vm {
     _buses: Arc<Buses>,
     _routes: Arc<Routes>,
     vm: Arc<VmFd>,
+    _assets: Option<memory::Shown>,
     host: arch::Host,
     cpus: u8,
     size: u64,
@@ -94,6 +98,7 @@ impl Vm {
             fittings,
             memory: backing,
             storage,
+            assets: cache,
             out,
             endings,
         } = setup;
@@ -116,6 +121,21 @@ impl Vm {
             Beginning::Carry(_) => comeback::carried(&guest)?,
         }
         let routes = Arc::new(Routes::new(vm.clone())?);
+        let assets = match &fittings.assets {
+            Some(assets) => {
+                let image = assets
+                    .image(cache)
+                    .context("cannot make the machine's assets")?;
+                let file = File::open(&image)
+                    .with_context(|| format!("cannot open the assets {}", image.display()))?;
+                let at = arch::assets(size);
+                let slot = u32::try_from(guest.iter().count())?;
+                let shown = memory::show_readonly(&vm, slot, &file, at)?;
+                let bytes = file.metadata()?.len();
+                Some((shown, virtio::pmem::Pmem::new(file, at, bytes)))
+            }
+            None => None,
+        };
 
         let interrupt = EventFd::new(EFD_NONBLOCK)?;
         vm.register_irqfd(&interrupt, arch::SERIAL_INTERRUPT)?;
@@ -230,6 +250,20 @@ impl Vm {
             Box::new(vsock),
         )?;
 
+        let assets = match assets {
+            Some((shown, device)) => {
+                add(
+                    Label {
+                        kind: saved::Kind::Assets,
+                        name: "assets".to_owned(),
+                    },
+                    Box::new(device),
+                )?;
+                Some(shown)
+            }
+            None => None,
+        };
+
         let clock = Arc::new(Mutex::new(arch::Clock::default()));
         let mut ports = Bus::default();
         let mut mmio = Bus::default();
@@ -301,6 +335,7 @@ impl Vm {
             _buses: buses,
             _routes: routes,
             vm,
+            _assets: assets,
             host,
             cpus,
             size,

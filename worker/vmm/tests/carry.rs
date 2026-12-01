@@ -238,6 +238,7 @@ fn start(
         fittings,
         memory: backing,
         storage,
+        assets: std::path::Path::new(virtax_vmm::assets::CACHE),
         out,
         endings,
     };
@@ -316,6 +317,7 @@ async fn a_machine_saved_while_paused_carries_on_from_its_state() {
         memory: None,
         files: Default::default(),
         state: None,
+        assets: None,
     };
     let module = optional("VIRTAX_TRY_MODULE").map(|_| {
         let control = virtax_host_module::Control::open().expect("the host module is loaded");
