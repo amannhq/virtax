@@ -93,6 +93,10 @@ struct NodeFlags {
     kernel: Option<PathBuf>,
     #[arg(long, default_value = COMMAND_LINE)]
     command_line: String,
+    #[arg(long)]
+    pools: Option<PathBuf>,
+    #[arg(long)]
+    scratch: Option<PathBuf>,
     #[arg(long, default_value = control::AT)]
     control: PathBuf,
     #[arg(long, default_value = HELD)]
@@ -378,6 +382,23 @@ async fn ask(flags: WantFlags) -> anyhow::Result<()> {
     }
 }
 
+fn maker(
+    node: &NodeName,
+    own: &virtax_cluster::Own,
+    pools: Option<&std::path::Path>,
+    scratch: Option<PathBuf>,
+) -> anyhow::Result<Option<Arc<dyn maker::Maker>>> {
+    let Some(pools) = pools else {
+        return Ok(None);
+    };
+    let config = virtax_storage::Config::load(pools)?;
+    Ok(Some(Arc::new(maker::Images {
+        node: node.clone(),
+        pools: virtax_images::open_pools(&config.pools)?,
+        scratch: scratch.unwrap_or_else(|| own.keep.join("worker").join("scratch")),
+    })))
+}
+
 fn vmm_program(given: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     match given {
         Some(program) => Ok(program),
@@ -458,7 +479,7 @@ async fn serve<C: cluster::Cluster>(
         paths,
         spare: usize::try_from(own.worker().spare)?,
         sockets: sockets.clone(),
-        maker: None,
+        maker: maker(cluster.node(), own, flags.pools.as_deref(), flags.scratch)?,
     })?;
     tokio::try_join!(
         async {
