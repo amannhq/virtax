@@ -1,4 +1,5 @@
 import type { CertificateId, IssuerName, IssuerSeen } from "@/api/types/certificates";
+import { proves } from "@/api/types/certificates";
 import type { HostName } from "@/api/types/names";
 import { SelectField } from "@/ui/select-field";
 import { Awaits } from "@/ui/gives-way";
@@ -15,7 +16,7 @@ export function useIssuers() {
 }
 
 function kindOf(issuer: IssuerSeen): string {
-  return issuer.kind === "ca" ? "A certificate authority the cluster holds" : issuer.challenge === "http-01" ? "ACME, proved over HTTP: no wildcards" : "ACME, proved over DNS: only names in the cluster's zones";
+  return issuer.kind === "ca" ? "A certificate authority the cluster holds" : { http: "ACME, proved over HTTP: no wildcards", dns: "ACME, proved over DNS: only names in the cluster's zones", both: "ACME, proved over DNS in the cluster's zones and over HTTP for any other name" }[proves(issuer)];
 }
 
 export function CertificateChoice({ holds, set, hostname, offerDefault }: { holds: CertificateWay; set: (next: CertificateWay) => void; hostname: HostName | undefined; offerDefault: boolean }) {

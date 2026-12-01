@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { AddressBlock, PortNumber, Ports } from "@/api/types/ingress";
 import type { Egress, Rule } from "@/api/types/model";
-import { Button } from "@/ui/button";
+import { AddButton, RemoveButton } from "@/ui/button";
 import { ListField } from "@/ui/list-field";
 import { SelectField } from "@/ui/select-field";
 import { TextField } from "@/ui/text-field";
@@ -99,17 +99,13 @@ export function EgressField({ holds, set }: { holds: Egress | undefined; set: (n
                   <PortsField holds={rule.ports} set={(ports) => change(at, { ...rule, ports })} />
                 </div>
                 <div className="box-content flex h-control items-center pt-5">
-                  <Button emphasis="quiet" size="small" does={() => set(rules.filter((_, here) => here !== at))}>
-                    Remove rule
-                  </Button>
+                  <RemoveButton does={() => set(rules.filter((_, here) => here !== at))} label="Remove rule" />
                 </div>
               </div>
             </div>
           ))}
           <div>
-            <Button size="small" does={() => set([...rules, { action: "deny", to: "0.0.0.0/0" as AddressBlock }])}>
-              Add a rule
-            </Button>
+            <AddButton does={() => set([...rules, { action: "deny", to: "0.0.0.0/0" as AddressBlock }])}>Add a rule</AddButton>
           </div>
         </div>
       )}

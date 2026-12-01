@@ -168,3 +168,11 @@ message NoAssets {}
 message AlreadyThere {
   string at = 1;
 }
+
+message BadPlace {
+  string at = 1;
+}
+
+message AssetsFull {
+  string at = 1;
+}

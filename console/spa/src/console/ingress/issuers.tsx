@@ -1,4 +1,5 @@
 import type { IssuerSeen } from "@/api/types/certificates";
+import { proves } from "@/api/types/certificates";
 import { PageHeading } from "@/ui/page-heading";
 import { StatusMark } from "@/ui/status";
 import { DataTable, type Column } from "@/ui/table";
@@ -10,7 +11,7 @@ import { IssuerSheet } from "./issuer-sheet";
 
 export function issuerKind(issuer: IssuerSeen): string {
   if (issuer.kind === "ca") return "Certificate authority the cluster holds";
-  return issuer.challenge === "http-01" ? "ACME, proved over HTTP" : "ACME, proved over DNS";
+  return { http: "ACME, proved over HTTP", dns: "ACME, proved over DNS", both: "ACME, proved over DNS or HTTP" }[proves(issuer)];
 }
 
 const idOf = (issuer: IssuerSeen) => issuer.name;

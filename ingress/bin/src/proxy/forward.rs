@@ -24,6 +24,12 @@ use crate::state::{DnsName, HostTarget, Learned};
 
 type Body = BoxBody<Bytes, hyper::Error>;
 
+/// How much a caller may send on one stream, and on the whole connection,
+/// before the node says it has taken it: large from the first byte, so that a
+/// connection over a long way does not crawl while windows grow.
+const STREAM_WINDOW: u32 = 8 << 20;
+const CONNECTION_WINDOW: u32 = 16 << 20;
+
 const CONSOLES: &str = "consoles";
 
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
@@ -165,7 +171,12 @@ where
         let forwarding = Arc::clone(&forwarding);
         async move { Ok::<_, Infallible>(forwarding.pass(request).await) }
     });
-    if let Err(error) = auto::Builder::new(TokioExecutor::new())
+    let mut server = auto::Builder::new(TokioExecutor::new());
+    server
+        .http2()
+        .initial_stream_window_size(STREAM_WINDOW)
+        .initial_connection_window_size(CONNECTION_WINDOW);
+    if let Err(error) = server
         .serve_connection_with_upgrades(TokioIo::new(outside), service)
         .await
     {
@@ -225,7 +236,14 @@ async fn join(downstream: hyper::upgrade::OnUpgrade, upstream: hyper::upgrade::O
     };
     let mut outside = TokioIo::new(outside);
     let mut machine = TokioIo::new(machine);
-    if let Err(error) = tokio::io::copy_bidirectional(&mut outside, &mut machine).await {
+    if let Err(error) = tokio::io::copy_bidirectional_with_sizes(
+        &mut outside,
+        &mut machine,
+        super::BUFFER,
+        super::BUFFER,
+    )
+    .await
+    {
         tracing::debug!(%error, "an upgraded connection broke");
     }
 }

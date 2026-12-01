@@ -19,7 +19,7 @@ export function SwitchField({ label, on, set, says, off }: { label: string; on: 
           {label}
         </Label>
         {says && (
-          <p id={`${id}-says`} className="text-small text-muted">
+          <p id={`${id}-says`} className="text-small text-faint">
             {says}
           </p>
         )}
