@@ -11,17 +11,14 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::codegen::http::uri::PathAndQuery;
 use tonic::{Request, Status, Streaming};
+use virtax_client::shape;
 
 use virtax_client::Route;
 use virtax_client::api::proof::Proof;
 
 use crate::failure::{Class, Failure};
-use crate::json;
-
-pub(crate) static DESCRIPTORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/control.bin"));
 
 const CONTROL_PACKAGE: &str = "virtax.control.";
-const DETAIL_PREFIX: &str = "type.googleapis.com/";
 const INPUT_WAITING: usize = 16;
 const START: &str = "start";
 
@@ -224,17 +221,15 @@ pub struct Api {
 
 impl Api {
     pub fn new(route: Route) -> Self {
-        #[expect(
-            clippy::expect_used,
-            reason = "the descriptors are compiled from the control API's own files by the build script"
-        )]
-        let pool = DescriptorPool::decode(DESCRIPTORS).expect("the control API is described");
-        Self { pool, route }
+        Self {
+            pool: shape::pool().clone(),
+            route,
+        }
     }
 
     pub async fn ask(&self, asked: Asked, proof: Option<&Token>) -> Result<Value, Failure> {
         let answer = self.call(asked, proof).await?;
-        json::answer_to_json(&answer).map_err(unreadable)
+        Ok(shape::answer_to_json(&answer))
     }
 
     pub async fn call(
@@ -336,25 +331,12 @@ impl Api {
     }
 
     fn failed(&self, status: &Status) -> Failure {
-        let mut failure = Failure::new(Class::of(status.code()), status.message());
-        let Ok(described) = <RpcStatus as prost::Message>::decode(status.details()) else {
-            return failure;
-        };
-        for detail in described.details {
-            let Some(name) = detail.type_url.strip_prefix(DETAIL_PREFIX) else {
-                continue;
-            };
-            let Some(descriptor) = self.pool.get_message_by_name(name) else {
-                continue;
-            };
-            let Ok(decoded) = DynamicMessage::decode(descriptor, detail.value.as_slice()) else {
-                continue;
-            };
-            if let Ok(Value::Object(fields)) = json::to_json(&decoded) {
-                failure.details.extend(fields);
-            }
+        let failed = shape::failure(status);
+        Failure {
+            class: failed.class,
+            reason: failed.reason,
+            details: failed.details,
         }
-        failure
     }
 }
 
@@ -378,7 +360,7 @@ fn started(input: &MessageDescriptor) -> Option<(FieldDescriptor, Piece)> {
         .oneofs()
         .filter(|oneof| !oneof.is_synthetic())
         .find(|oneof| oneof.fields().any(|case| case.name() == START))
-        .or_else(|| json::lone_oneof(input))?;
+        .or_else(|| shape::lone_oneof(input))?;
     let mut cases: Vec<FieldDescriptor> = oneof.fields().collect();
     let first = cases
         .iter()
@@ -451,7 +433,7 @@ impl Answers {
     pub async fn next(&mut self) -> Option<Result<Value, Failure>> {
         let next = self.answers.next().await?;
         Some(match next {
-            Ok(answer) => json::answer_to_json(&answer).map_err(unreadable),
+            Ok(answer) => Ok(shape::answer_to_json(&answer)),
             Err(status) => Err(self.api.failed(&status)),
         })
     }
@@ -467,7 +449,7 @@ fn shape(method: &MethodDescriptor) -> Shape {
 
 fn message(descriptor: MessageDescriptor, request: Value) -> Result<DynamicMessage, Failure> {
     let name = descriptor.name().to_owned();
-    json::from_json(descriptor, request).map_err(|error| {
+    shape::from_json(descriptor, request).map_err(|error| {
         Failure::new(
             Class::Invalid,
             "the request is not what the operation takes",
@@ -482,7 +464,7 @@ fn case(
     chosen: &FieldDescriptor,
     request: Value,
 ) -> Result<DynamicMessage, Failure> {
-    json::case_from_json(outer.clone(), chosen, request).map_err(|error| {
+    shape::case_from_json(outer.clone(), chosen, request).map_err(|error| {
         Failure::new(
             Class::Invalid,
             "the request is not what the operation takes",
@@ -508,14 +490,6 @@ fn prove<T>(request: &mut Request<T>, proof: Option<&Token>) -> Result<(), Failu
             .carry(request.metadata_mut());
     }
     Ok(())
-}
-
-fn unreadable(error: serde_json::Error) -> Failure {
-    Failure::new(
-        Class::Unavailable,
-        "the control API answered what cannot be written as JSON",
-    )
-    .with("error", error.to_string())
 }
 
 fn pascal(name: &str) -> String {
@@ -565,22 +539,4 @@ impl Decoder for Decoding {
             .map(Some)
             .map_err(|error| Status::internal(error.to_string()))
     }
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct Any {
-    #[prost(string, tag = "1")]
-    type_url: String,
-    #[prost(bytes = "vec", tag = "2")]
-    value: Vec<u8>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct RpcStatus {
-    #[prost(int32, tag = "1")]
-    code: i32,
-    #[prost(string, tag = "2")]
-    message: String,
-    #[prost(message, repeated, tag = "3")]
-    details: Vec<Any>,
 }

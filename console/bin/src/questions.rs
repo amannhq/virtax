@@ -10,9 +10,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::Console;
+use virtax_client::shape;
+
 use crate::api::{Asked, Call, Caller, Own, Token};
 use crate::failure::{Class, Failure};
-use crate::json;
 use crate::sessions::{BrowserId, Session};
 
 #[derive(Deserialize)]
@@ -66,8 +67,8 @@ pub async fn signed_in(
         Ok(kept) => kept,
         Err(failure) => return failure.into_response(),
     };
-    let answer = match json::to_json(&session) {
-        Ok(Value::Object(mut fields)) => {
+    let answer = match shape::to_json(&session) {
+        Value::Object(mut fields) => {
             let mut answer = Map::new();
             for name in ["person", "until"] {
                 if let Some(value) = fields.remove(name) {
@@ -76,7 +77,7 @@ pub async fn signed_in(
             }
             Value::Object(answer)
         }
-        Ok(_) | Err(_) => return unexpected("finish").into_response(),
+        _ => return unexpected("finish").into_response(),
     };
     let cookie = console.sessions.signed_in(&browser, kept);
     (cookie.headers(), Json(answer)).into_response()

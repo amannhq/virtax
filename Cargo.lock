@@ -5025,7 +5025,6 @@ dependencies = [
  "mime_guess",
  "prost",
  "prost-reflect",
- "protox",
  "serde",
  "serde_json",
  "tokio",

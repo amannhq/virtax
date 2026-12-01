@@ -3,57 +3,16 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Class {
-    Invalid,
-    Forbidden,
-    Missing,
-    Conflict,
-    Exhausted,
-    Unavailable,
-}
+pub use virtax_client::shape::Class;
 
-impl Class {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Invalid => "invalid",
-            Self::Forbidden => "forbidden",
-            Self::Missing => "missing",
-            Self::Conflict => "conflict",
-            Self::Exhausted => "exhausted",
-            Self::Unavailable => "unavailable",
-        }
-    }
-
-    pub fn status(self) -> StatusCode {
-        match self {
-            Self::Invalid => StatusCode::BAD_REQUEST,
-            Self::Forbidden => StatusCode::FORBIDDEN,
-            Self::Missing => StatusCode::NOT_FOUND,
-            Self::Conflict => StatusCode::CONFLICT,
-            Self::Exhausted => StatusCode::TOO_MANY_REQUESTS,
-            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-        }
-    }
-
-    pub fn of(code: tonic::Code) -> Self {
-        match code {
-            tonic::Code::InvalidArgument | tonic::Code::OutOfRange => Self::Invalid,
-            tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => Self::Forbidden,
-            tonic::Code::NotFound => Self::Missing,
-            tonic::Code::FailedPrecondition | tonic::Code::AlreadyExists | tonic::Code::Aborted => {
-                Self::Conflict
-            }
-            tonic::Code::ResourceExhausted => Self::Exhausted,
-            tonic::Code::Ok
-            | tonic::Code::Cancelled
-            | tonic::Code::Unknown
-            | tonic::Code::DeadlineExceeded
-            | tonic::Code::Unimplemented
-            | tonic::Code::Internal
-            | tonic::Code::Unavailable
-            | tonic::Code::DataLoss => Self::Unavailable,
-        }
+fn status(class: Class) -> StatusCode {
+    match class {
+        Class::Invalid => StatusCode::BAD_REQUEST,
+        Class::Forbidden => StatusCode::FORBIDDEN,
+        Class::Missing => StatusCode::NOT_FOUND,
+        Class::Conflict => StatusCode::CONFLICT,
+        Class::Exhausted => StatusCode::TOO_MANY_REQUESTS,
+        Class::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
@@ -103,6 +62,6 @@ impl Failure {
 
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
-        (self.class.status(), Json(self.to_json())).into_response()
+        (status(self.class), Json(self.to_json())).into_response()
     }
 }
