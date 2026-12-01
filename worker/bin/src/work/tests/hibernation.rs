@@ -1028,13 +1028,16 @@ async fn a_hibernation_called_off_leaves_the_machine_running_and_a_later_one_goe
     .await
     .expect("the hibernation is called off: after the restart the state cannot be had again");
     assert_eq!(
-        staged.said_called_off("mch-off"),
+        staged
+            .said_called_off("mch-off")
+            .map(|off| cluster::CalledOff { at: None, ..off }),
         Some(cluster::CalledOff {
             doing: cluster::Doing::Hibernation.into(),
             why: String::from(
                 "its state could not be saved: its vmm did not give it: the vmm cannot save the machine now"
             ),
             times: 1,
+            at: None,
         }),
         "the cluster says the hibernation was called off, and why"
     );
@@ -1129,13 +1132,16 @@ async fn a_hibernation_called_off_after_its_state_was_kept_leaves_no_point_and_a
     .await
     .expect("the hibernation is called off: after the restart the state cannot be had again");
     assert_eq!(
-        staged.said_called_off("mch-kept-off"),
+        staged
+            .said_called_off("mch-kept-off")
+            .map(|off| cluster::CalledOff { at: None, ..off }),
         Some(cluster::CalledOff {
             doing: cluster::Doing::Hibernation.into(),
             why: String::from(
                 "its state could not be saved: its vmm did not give it: the vmm cannot save the machine now"
             ),
             times: 1,
+            at: None,
         }),
         "the cluster says the hibernation was called off, and why"
     );

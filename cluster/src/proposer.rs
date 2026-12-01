@@ -161,6 +161,7 @@ impl Proposer {
         change: Change,
         trace: Option<virtax_program::TraceContext>,
     ) -> Result<(Position, Option<Outcome>), NotProposed> {
+        let change = stamped(change);
         let proposal = Proposal {
             from: from.to_owned(),
             change: change.encode_to_vec(),
@@ -311,6 +312,17 @@ impl Nodes {
         held.sort_by(|a, b| (&a.range, &a.address).cmp(&(&b.range, &b.address)));
         held
     }
+}
+
+/// A call-off told without its time is told at the time it is proposed.
+fn stamped(mut change: Change) -> Change {
+    if let Some(crate::proto::change::Change::Reported(reported)) = &mut change.change
+        && let Some(crate::proto::reported::Reported::Stayed(stayed)) = &mut reported.reported
+        && stayed.at.is_none()
+    {
+        stayed.at = Some(prost_types::Timestamp::from(std::time::SystemTime::now()));
+    }
+    change
 }
 
 fn report_kind(change: &Change) -> Option<String> {

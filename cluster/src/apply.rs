@@ -2099,12 +2099,18 @@ fn stayed(state: &mut proto::State, stayed: proto::reported::Stayed) -> Applied 
         .get(&stayed.machine)
         .map_or(0, |called_off| called_off.times)
         .saturating_add(1);
+    state.machines[at].called_off = Some(proto::LastCalledOff {
+        doing: doing.into(),
+        why: stayed.why.clone(),
+        at: stayed.at,
+    });
     state.called_off.insert(
         stayed.machine,
         proto::CalledOff {
             doing: doing.into(),
             why: stayed.why,
             times,
+            at: stayed.at,
         },
     );
     Ok(Answer::of(&state.machines[at]))
@@ -2974,6 +2980,10 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     if arrived {
         machine.moving = None;
     }
+    let through = arrived || matches!(to, Phase::Stopped | Phase::Hibernated);
+    if through {
+        machine.called_off = None;
+    }
     if to == Phase::Running && machine.wanted() == Phase::Running {
         machine.from = None;
     }
@@ -2989,6 +2999,9 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
         if disks.contains(&volume.name) {
             volume.open.clone_from(&open);
         }
+    }
+    if through {
+        state.called_off.remove(&transition.machine);
     }
     if matches!(to, Phase::Stopped | Phase::Hibernated) {
         state
@@ -4116,6 +4129,7 @@ mod tests {
                 machine: String::from("m1"),
                 why: String::from("tried while paused"),
                 doing: proto::Doing::Move.into(),
+                at: None,
             }),
         ));
         done::<proto::Wanted>(apply(
@@ -4139,10 +4153,18 @@ mod tests {
                 machine: String::from("m1"),
                 why: String::from("the other worker is full"),
                 doing: proto::Doing::Move.into(),
+                at: None,
             }),
         ));
         assert_eq!(state.machines[0].moving, None);
         assert_eq!(state.machines[0].on.as_deref(), Some(on.as_str()));
+        assert_eq!(
+            state.machines[0]
+                .called_off
+                .as_ref()
+                .map(|off| (off.doing(), off.why.as_str())),
+            Some((proto::Doing::Move, "the other worker is full"))
+        );
 
         done::<proto::Placed>(apply(&mut state, move_to(other)));
         taken(&mut state, "m1.move.1", "m1.a");
@@ -4183,6 +4205,11 @@ mod tests {
         assert_eq!(running.moving, None);
         assert_eq!(running.from, None);
         assert_eq!(running.on.as_deref(), Some(other));
+        assert_eq!(
+            running.called_off, None,
+            "a move that goes through forgets the last call-off"
+        );
+        assert!(state.called_off.is_empty());
         assert!(state.taken.iter().all(|known| known.point != "m1.move.1"));
     }
 
