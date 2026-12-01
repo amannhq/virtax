@@ -68,6 +68,10 @@ message NoSuchDevice {
   string name = 1;
 }
 
+message NotASignal {
+  string signal = 1;
+}
+
 message OverMost {
   Most most = 1;
 }
