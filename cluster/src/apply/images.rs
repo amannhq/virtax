@@ -92,6 +92,30 @@ pub fn settle(state: &mut proto::State) {
     }
 }
 
+pub fn forget_unmade(state: &mut proto::State) {
+    let named: std::collections::HashSet<&str> = state
+        .volumes
+        .iter()
+        .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.as_str()))
+        .collect();
+    let making: std::collections::HashSet<&str> = state
+        .making
+        .iter()
+        .map(|making| making.digest.as_str())
+        .collect();
+    let keep: Vec<bool> = state
+        .images
+        .iter()
+        .map(|image| {
+            image.made
+                || named.contains(image.layer.as_str())
+                || making.contains(image.digest.as_str())
+        })
+        .collect();
+    let mut keeps = keep.into_iter();
+    state.images.retain(|_| keeps.next().unwrap_or(true));
+}
+
 fn image_at(state: &proto::State, digest: &str) -> Option<usize> {
     state.images.iter().position(|image| image.digest == digest)
 }
