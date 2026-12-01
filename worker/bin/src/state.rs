@@ -254,6 +254,7 @@ pub struct Making {
 pub enum Step {
     Resolve(Image),
     Wait,
+    Fail(String),
     Make {
         source: Source,
         layer: LayerName,
@@ -778,7 +779,7 @@ impl State {
     fn made_into(&self, disk: &VolumeName) -> Result<LayerName, Refused> {
         match self.making.get(disk).map(|making| &making.step) {
             Some(Step::Make { layer, .. }) => Ok(layer.clone()),
-            Some(Step::Resolve(_) | Step::Wait) => Err(Refused::Wrong(format!(
+            Some(Step::Resolve(_) | Step::Wait | Step::Fail(_)) => Err(Refused::Wrong(format!(
                 "volume {disk} has no layer being made yet"
             ))),
             None => Err(Refused::NoSuchVolume(disk.clone())),

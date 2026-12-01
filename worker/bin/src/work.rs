@@ -1376,6 +1376,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             match &making.step {
                 Step::Resolve(image) => self.resolve(disk, image),
                 Step::Wait => {}
+                Step::Fail(why) => {
+                    if self.unmade.first(disk, Stage::Make) {
+                        tracing::warn!(%disk, why, "the disk cannot be made");
+                        self.parts.cluster.register(Change::DiskFailed {
+                            disk: disk.clone(),
+                            why: why.clone(),
+                        });
+                    }
+                }
                 Step::Make {
                     source,
                     layer,
