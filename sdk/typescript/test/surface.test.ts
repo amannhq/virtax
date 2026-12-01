@@ -172,7 +172,7 @@ test("zones, hosts and certificates: records, certify, allow, proxy protocol", a
   expect((await client.host.proxyProtocol(host, true)).proxyProtocol).toBe(true);
   expect(await code(client.host.create({ hostname: "a.apps.example.com", to: { machine, port: 80 } }))).toBe("host-name-taken");
   expect(await code(client.certificate.issue({ hostnames: ["*.b.example"], issuer: "letsencrypt-http" }))).toBe("cannot-prove-wildcard");
-  expect(await client.issuer.get("internal")).toEqual({ name: "internal", kind: "ca", days: 90 });
+  expect(await client.issuer.get("internal")).toEqual({ name: "internal", kind: "ca", days: 90, default: false });
   expect((await client.issuer.list()).issuers[1]).toEqual({ name: "letsencrypt-dns", kind: "acme", directory: "https://acme-v02.api.letsencrypt.org/directory", challenges: ["dns-01"] });
   expect((await client.issuer.list()).issuers[3]).toMatchObject({ name: "letsencrypt", challenges: ["http-01", "dns-01"] });
   expect((await client.range.get("web")).use).toBe("hosts");

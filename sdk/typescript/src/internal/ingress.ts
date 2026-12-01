@@ -375,9 +375,9 @@ function issuerOut(wire: W): Issuer {
 export class Issuers$ implements Issuers {
   constructor(private readonly wire: Wire) {}
 
-  async get(issuer: IssuerName): Promise<Issuer> {
+  async get(issuer: IssuerName): Promise<Issuer & { readonly default: boolean }> {
     const answer = await this.wire.unary("Issuer", "Get", { issuer });
-    return issuerOut(answer["issuer"] ?? answer);
+    return { ...issuerOut(answer["issuer"] ?? answer), default: answer["default"] === true };
   }
 
   async list(): Promise<{ issuers: Issuer[]; default?: IssuerName }> {
