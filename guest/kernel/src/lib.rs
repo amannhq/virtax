@@ -4,7 +4,12 @@ mod tests {
     fn the_module_is_built_from_the_c_and_the_zig() {
         let module = std::fs::read(concat!(env!("OUT_DIR"), "/module/virtax_guest.ko")).unwrap();
         assert!(module.starts_with(b"\x7fELF"));
-        for wanted in [&b"license=GPL"[..], b"vermagic=", b"virtax_guest_ready"] {
+        for wanted in [
+            &b"license=GPL"[..],
+            b"vermagic=",
+            b"virtax_guest_ready",
+            b"virtax_guest_take",
+        ] {
             assert!(module.windows(wanted.len()).any(|window| window == wanted));
         }
     }
