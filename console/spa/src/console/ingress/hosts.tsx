@@ -10,6 +10,7 @@ import { PageHeading } from "@/ui/page-heading";
 import { DataTable, type Column, type Order } from "@/ui/table";
 import { api } from "../console";
 import { Behind, useKept } from "../current";
+import { about } from "../about";
 import { HostMark } from "../marks";
 import { go, replace, type Place } from "../places";
 import { called, seen } from "../words";
@@ -54,10 +55,10 @@ export function Hosts({ place }: { place: Extract<Place, { at: "hosts" }> }) {
   const [selected, select] = useState<Host[]>([]);
   useMachineNames();
 
-  const hosts = useKept(() => api.host.list({ machine, certificate, ...asked }), [{ changed: "host" }], [machine, certificate, ...keys]);
+  const hosts = useKept(() => api.host.list({ machine, certificate, ...asked }), about.host, [machine, certificate, ...keys]);
   const shown = useKept(
     () => (certificate === undefined ? Promise.resolve(undefined) : api.certificate.get({ certificate })),
-    [{ changed: "certificate" }],
+    about.certificate,
     [certificate],
   );
 

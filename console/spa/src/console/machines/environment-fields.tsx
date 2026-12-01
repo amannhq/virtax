@@ -7,6 +7,7 @@ import { SelectField } from "@/ui/select-field";
 import { TextField } from "@/ui/text-field";
 import { api } from "../console";
 import { useKept } from "../current";
+import { about } from "../about";
 import { SecretField } from "../secret-field";
 import { called, counted } from "../words";
 
@@ -77,7 +78,7 @@ function ModeField({ holds, set }: { holds: number | undefined; set: (mode: numb
 }
 
 export function EnvironmentFields({ holds, set }: { holds: Environment; set: (next: Environment) => void }) {
-  const listed = useKept(() => api.secret.listStores({}), [{ changed: "store" }], []);
+  const listed = useKept(() => api.secret.listStores({}), about.store, []);
   const stores: SecretStore[] = listed.state === "ready" ? listed.value.stores : [];
   const files = holds.files ?? [];
   const chosen = holds.envFrom ?? [];

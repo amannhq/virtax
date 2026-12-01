@@ -9,6 +9,7 @@ import { DataTable, type Column } from "@/ui/table";
 import { TextField } from "@/ui/text-field";
 import { api } from "../console";
 import { Behind, useKept } from "../current";
+import { about } from "../about";
 import { CertificateMark } from "../marks";
 import { go, replace, type Place } from "../places";
 import { seen } from "../words";
@@ -59,7 +60,7 @@ export function Certificates({ place }: { place: Extract<Place, { at: "certifica
   const [selected, select] = useState<Certificate[]>([]);
   const certificates = useKept(
     () => api.certificate.list({ issuer, covering: looking === "" ? undefined : looking, ...asked }),
-    [{ changed: "certificate" }],
+    about.certificate,
     [issuer, looking, ...keys],
   );
   const listed = useIssuers();

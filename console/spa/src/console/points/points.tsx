@@ -10,6 +10,7 @@ import { SelectField } from "@/ui/select-field";
 import { DataTable } from "@/ui/table";
 import { api } from "../console";
 import { Behind, useKept } from "../current";
+import { about } from "../about";
 import { listed } from "../disks/listed";
 import { PointMark } from "../marks";
 import { go, type Place } from "../places";
@@ -24,10 +25,10 @@ export function Points({ place }: { place: Extract<Place, { at: "points" }> }) {
 
   const points = useKept(
     () => api.point.list({ of, labels: narrowing.labels, tags: narrowing.tags }),
-    [{ changed: "point" }, "point-captured", "point-ready", "point-removed"],
+    about.point,
     [of, JSON.stringify(narrowing.labels), narrowing.tags.join("\n")],
   );
-  const listing = useKept(() => api.machine.list({}), [{ changed: "machine" }, "machine-created", "machine-removed"], []);
+  const listing = useKept(() => api.machine.list({}), about.machine, []);
   const machines: Placed[] = listing.state === "ready" ? listing.value.machines : [];
   const machine = (id: MachineId): string => {
     const found = machines.find((one) => one.id === id);

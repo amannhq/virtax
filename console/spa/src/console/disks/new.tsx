@@ -12,6 +12,7 @@ import { SwitchField } from "@/ui/switch-field";
 import { TextField } from "@/ui/text-field";
 import { api } from "../console";
 import { settled, useKept } from "../current";
+import { about } from "../about";
 import { Describing } from "../describe";
 import { close, go, here } from "../places";
 import { SecretField } from "../secret-field";
@@ -35,7 +36,7 @@ export function NewDisk({ from }: { from?: { copy: DiskId } }) {
   const [original, setOriginal] = useState<DiskId | undefined>(from?.copy);
   const [described, setDescribed] = useState<Described>({});
   const [failure, setFailure] = useState<Failure | undefined>(undefined);
-  const disks = useKept(() => api.disk.list({}), [{ changed: "disk" }, "disk-created", "disk-ready", "disk-removed"], []);
+  const disks = useKept(() => api.disk.list({}), about.disk, []);
   const copyable: Disk[] = disks.state === "ready" ? disks.value.disks.filter((disk) => disk.ready) : [];
 
   const unsaved =

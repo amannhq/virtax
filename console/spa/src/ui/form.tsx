@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import type { Failure } from "@/kit/failure";
 import { Button } from "@/ui/button";
 import { Problem } from "@/ui/problem";
+import { acted } from "./action";
 
 const Sent = createContext<Failure | undefined>(undefined);
 
@@ -39,6 +40,7 @@ export function Form({
     setSending(true);
     try {
       await does();
+      acted();
     } finally {
       setSending(false);
     }

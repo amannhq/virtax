@@ -11,6 +11,7 @@ import { Sheet } from "@/ui/sheet";
 import { DataTable, type Order } from "@/ui/table";
 import { api } from "../console";
 import { Behind, useKept } from "../current";
+import { about } from "../about";
 import { Describe } from "../describe";
 import { close } from "../places";
 import { called } from "../words";
@@ -25,7 +26,7 @@ export function openWith(id: StoreId, form: StoreForm): void {
 }
 
 export function StoreSheet({ id }: { id: StoreId }) {
-  const store = useKept(() => api.secret.getStore({ store: id }), [{ changed: "store" }], [id]);
+  const store = useKept(() => api.secret.getStore({ store: id }), about.store, [id]);
   const [doing, setDoing] = useState<StoreForm | undefined>(() => (starting?.id === id ? starting.form : undefined));
   const [order, setOrder] = useState<Order>({ by: "Name", going: "up" });
   const [selected, setSelected] = useState<SecretName[]>([]);

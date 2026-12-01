@@ -4,6 +4,7 @@ import { bootBlock, type Described, type Device, type Disk, type DiskId, type Ne
 import { fail, failed, type Failure } from "@/kit/failure";
 import { api } from "../console";
 import { useKept } from "../current";
+import { about } from "../about";
 
 export type Origin = "oci" | "efi" | "point";
 
@@ -201,17 +202,17 @@ export async function make(draft: Draft, told: (steps: Step[]) => void = () => {
 }
 
 export function useFreeDisks(): Disk[] {
-  const disks = useKept(() => api.disk.list({ frozen: false, unused: true }), [{ changed: "disk" }, "disk-ready"], []);
+  const disks = useKept(() => api.disk.list({ frozen: false, unused: true }), about.disk, []);
   return disks.state === "ready" ? disks.value.disks.filter((disk) => disk.ready) : [];
 }
 
 export function useNetworks(): Network[] {
-  const listed = useKept(() => api.network.list({}), [{ changed: "network" }], []);
+  const listed = useKept(() => api.network.list({}), about.network, []);
   return listed.state === "ready" ? listed.value.networks : [];
 }
 
 export function useWorkers(): NodeName[] {
-  const nodes = useKept(() => api.cluster.nodes({}), ["node-joined", "node-left", "node-membership", "node-health", "node-placement"], []);
+  const nodes = useKept(() => api.cluster.nodes({}), about.node, []);
   if (nodes.state !== "ready") return [];
   return nodes.value.members
     .filter((member) => member.kind === "worker" && member.membership === "serving" && member.placement === "included" && member.health === "alive")

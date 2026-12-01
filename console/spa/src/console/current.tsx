@@ -3,12 +3,14 @@ import { failed, type Failure } from "@/kit/failure";
 import { Moment } from "@/ui/moment";
 import type { Loading } from "@/ui/loading";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { whenAnswered } from "@/ui/action";
+import { matches, type About } from "./about";
 import { api } from "./console";
+
+export type { About } from "./about";
 
 export const askAgainEvery = 10;
 
-type Of = Extract<Event, { what: "changed" }>["of"];
-export type About = Exclude<Event["what"], "changed"> | { changed: Of };
 
 type Heard = (event: Event) => void;
 
@@ -17,9 +19,6 @@ const kept: Event[] = [];
 let following = false;
 let last: Event["at"] | undefined;
 
-function matches(event: Event, about: About[]): boolean {
-  return about.some((one) => (typeof one === "string" ? event.what === one : event.what === "changed" && event.of === one.changed));
-}
 
 export function follow(): void {
   if (following) return;
@@ -65,7 +64,7 @@ export function nudge(): void {
 
 export type Kept<T> = Loading<T> & { again: () => void; behind?: Date; lately?: Failure };
 
-export function useKept<Answer>(ask: () => Promise<Answer>, about: About[], keys: readonly unknown[]): Kept<Exclude<Answer, Failure>> {
+export function useKept<Answer>(ask: () => Promise<Answer>, about: readonly About[], keys: readonly unknown[]): Kept<Exclude<Answer, Failure>> {
   type Value = Exclude<Answer, Failure>;
   const [state, setState] = useState<{ loading: Loading<Value>; behind?: Date; last?: Date; lately?: Failure }>({ loading: { state: "waiting" } });
   const asking = useRef(0);
@@ -118,6 +117,17 @@ export function useKept<Answer>(ask: () => Promise<Answer>, about: About[], keys
   useHeard((event) => {
     if (matches(event, aboutRef.current)) soon();
   });
+
+  useEffect(
+    () =>
+      whenAnswered(() => {
+        window.clearTimeout(pending.current);
+        pending.current = undefined;
+        lastAsked.current = Date.now();
+        run(false);
+      }),
+    [run],
+  );
 
   useEffect(() => {
     nudges.add(soon);

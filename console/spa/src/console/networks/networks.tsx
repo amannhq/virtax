@@ -9,6 +9,7 @@ import { PageHeading } from "@/ui/page-heading";
 import { DataTable } from "@/ui/table";
 import { api } from "../console";
 import { Behind, useKept } from "../current";
+import { about } from "../about";
 import { listed } from "../disks/listed";
 import { go, type Place } from "../places";
 import { called, seen } from "../words";
@@ -22,10 +23,10 @@ export function Networks({ place }: { place: Extract<Place, { at: "networks" }> 
 
   const networks = useKept(
     () => api.network.list({ labels: narrowing.labels, tags: narrowing.tags }),
-    [{ changed: "network" }, "network-created", "network-removed"],
+    about.network,
     [JSON.stringify(narrowing.labels), narrowing.tags.join("\n")],
   );
-  const listing = useKept(() => api.machine.list({}), [{ changed: "machine" }, "machine-created", "machine-removed"], []);
+  const listing = useKept(() => api.machine.list({}), about.machine, []);
   const machines: Placed[] = listing.state === "ready" ? listing.value.machines : [];
   const on = (network: Network): number => machines.filter((machine) => machine.shape.devices.some((device) => device.kind === "net" && device.network === network.id)).length;
 
