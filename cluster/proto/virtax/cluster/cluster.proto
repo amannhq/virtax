@@ -336,5 +336,6 @@ message Reported {
     Ended ended = 12;
     Resolved resolved = 13;
     Unreadable unreadable = 14;
+    string empty = 17;
   }
 }
