@@ -530,3 +530,25 @@ fn a_start_goes_to_the_worker_that_still_has_a_disk_of_the_machine_open() {
         "elsewhere when that worker cannot take it"
     );
 }
+
+#[test]
+fn a_member_keeps_its_memory_put_away_and_the_room_for_more() {
+    let mut state = proto::State::default();
+    worker(&mut state, "w", 64, 10 << 30);
+    done::<proto::Member>(apply(
+        &mut state,
+        change(Change::Capacity(proto::Capacity {
+            node: String::from("w"),
+            cpus: 64,
+            memory_total: 10 << 30,
+            memory_put_away: Some(3 << 30),
+            put_away_room: Some(50 << 30),
+            ..Default::default()
+        })),
+    ));
+    let member = &state.members[0];
+    assert_eq!(
+        (member.memory_put_away, member.put_away_room),
+        (Some(3 << 30), Some(50 << 30))
+    );
+}
