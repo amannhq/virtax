@@ -259,11 +259,16 @@ async fn an_answer_that_is_one_of_several_is_that_one() {
         .await
         .expect("the node is there");
 
-    assert_eq!(control, json!({ "name": "ctl-0", "at": "10.0.0.1" }));
+    assert_eq!(
+        control,
+        json!({ "kind": "control", "name": "ctl-0", "at": "10.0.0.1" })
+    );
     assert_eq!(
         member,
         json!({
-            "node": { "kind": "worker", "name": "w-1", "at": "10.0.0.2" },
+            "kind": "worker",
+            "name": "w-1",
+            "at": "10.0.0.2",
             "membership": "serving",
             "health": "alive",
         })

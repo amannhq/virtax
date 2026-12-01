@@ -18,7 +18,7 @@ use virtax_client::api::proof::Proof;
 use crate::failure::{Class, Failure};
 use crate::json;
 
-static DESCRIPTORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/control.bin"));
+pub(crate) static DESCRIPTORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/control.bin"));
 
 const CONTROL_PACKAGE: &str = "virtax.control.";
 const DETAIL_PREFIX: &str = "type.googleapis.com/";
