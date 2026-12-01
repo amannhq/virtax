@@ -543,6 +543,7 @@ impl Transport {
                 config
             },
             plugged: None,
+            next_port: 0,
         };
         self.backend.save_more(&mut device);
         Ok(device)
