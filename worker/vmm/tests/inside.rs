@@ -267,10 +267,16 @@ async fn reaches_inside_a_machine_through_its_vmm() {
             cpus: 2,
             memory,
             most: Some(machine::Most { cpus: 2, memory }),
-            blocks: vec![machine::Block {
-                name: "boot".into(),
-                volume: "boot".into(),
-            }],
+            blocks: vec![
+                machine::Block {
+                    name: "boot".into(),
+                    volume: "boot".into(),
+                },
+                machine::Block {
+                    name: "data".into(),
+                    volume: "data".into(),
+                },
+            ],
             boot: Some(machine::Boot {
                 by: machine::boot::By::Kernel.into(),
                 block: "boot".into(),
@@ -288,10 +294,16 @@ async fn reaches_inside_a_machine_through_its_vmm() {
             taps: Vec::new(),
             memory: None,
             assets: Some(Assets { from: vec![assets] }),
-            files: vec![File {
-                block: "boot".into(),
-                file: boot,
-            }],
+            files: vec![
+                File {
+                    block: "boot".into(),
+                    file: boot,
+                },
+                File {
+                    block: "data".into(),
+                    file: wanted("VIRTAX_TRY_DATA"),
+                },
+            ],
             state: None,
         }),
     })
@@ -321,31 +333,34 @@ async fn reaches_inside_a_machine_through_its_vmm() {
     );
     assert_eq!(first, library);
 
-    let began = one::<init::BeginAnswer>(
-        &mut vmm,
-        "/virtax.init.Init/Begin",
-        &init::BeginRequest {
-            run: Some(init::Run {
-                command: vec!["/bin/sh".into(), "-c".into()],
-                args: vec![TICKING.into()],
-                ..Default::default()
-            }),
-            env: HashMap::from([("GREETING".to_owned(), "hello from virtax".to_owned())]),
-            files: vec![init::File {
-                path: "/etc/virtax-greeting".into(),
-                bytes: b"written by begin\n".to_vec(),
-                mode: Some(0o600),
-                user: None,
-            }],
-            mounts: Vec::new(),
-            services: Vec::new(),
-            machine: "virtax-inside".into(),
-            nets: Vec::new(),
-            name: Some("virtax-inside".into()),
-        },
-    )
-    .await
-    .expect("the machine begins");
+    let begun = |mounts: Vec<init::Mount>| init::BeginRequest {
+        run: Some(init::Run {
+            command: vec!["/bin/sh".into(), "-c".into()],
+            args: vec![TICKING.into()],
+            ..Default::default()
+        }),
+        env: HashMap::from([("GREETING".to_owned(), "hello from virtax".to_owned())]),
+        files: vec![init::File {
+            path: "/etc/virtax-greeting".into(),
+            bytes: b"written by begin\n".to_vec(),
+            mode: Some(0o600),
+            user: None,
+        }],
+        mounts,
+        services: Vec::new(),
+        machine: "virtax-inside".into(),
+        nets: Vec::new(),
+        name: Some("virtax-inside".into()),
+    };
+    let data = || {
+        vec![init::Mount {
+            block: "data".into(),
+            at: "/data".into(),
+        }]
+    };
+    let began = one::<init::BeginAnswer>(&mut vmm, "/virtax.init.Init/Begin", &begun(data()))
+        .await
+        .expect("the machine begins");
     println!("virtax-try: began {}", began.began);
 
     let uname = exec(&mut vmm, command(&["uname", "-a"]), &[]).await;
@@ -484,6 +499,65 @@ async fn reaches_inside_a_machine_through_its_vmm() {
         seen_inside.output.trim()
     );
 
+    let noted = exec(
+        &mut vmm,
+        command(&[
+            "sh",
+            "-c",
+            "echo kept > /data/note && grep -c ' /data ' /proc/mounts",
+        ]),
+        &[],
+    )
+    .await;
+    println!(
+        "virtax-try: begin mounted the data disk: {}",
+        noted.output.trim()
+    );
+    let holder = {
+        let mut vmm = vmm.clone();
+        tokio::spawn(async move {
+            exec(
+                &mut vmm,
+                command(&["sh", "-c", "exec 3>>/data/held; sleep 20"]),
+                &[],
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let busy = one::<init::BeginAnswer>(&mut vmm, "/virtax.init.Init/Begin", &begun(Vec::new()))
+        .await
+        .expect_err("a disk with a file open for writing is busy");
+    println!(
+        "virtax-try: begin without the data disk while it is busy: {:?} {}",
+        busy.code(),
+        busy.message()
+    );
+    assert_eq!(busy.code(), tonic::Code::FailedPrecondition);
+    let detail: init::DiskBusy = virtax_program::failure_detail(&busy, "virtax.init.DiskBusy")
+        .expect("the busy disk is named");
+    assert_eq!(detail.block, "data");
+    exec(
+        &mut vmm,
+        command(&["pkill", "-f", "exec 3>>/data/held"]),
+        &[],
+    )
+    .await;
+    let _ = holder.await;
+    one::<init::BeginAnswer>(&mut vmm, "/virtax.init.Init/Begin", &begun(Vec::new()))
+        .await
+        .expect("the data disk is let go");
+    let left = exec(
+        &mut vmm,
+        command(&["sh", "-c", "grep -c ' /data ' /proc/mounts; true"]),
+        &[],
+    )
+    .await;
+    println!(
+        "virtax-try: after begin without it, /data is mounted {} times",
+        left.output.trim()
+    );
+    assert_eq!(left.output.trim(), "0");
     let before = started_at(&mut vmm).await;
     let ticked = ticks(&mut vmm).await;
     println!(
