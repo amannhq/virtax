@@ -7,9 +7,9 @@ work=/var/tmp/virtax-control
 device=eno2.2063
 
 case "$forget" in
-"" | --console | --forget) ;;
+"" | --console | --wipe | --forget) ;;
 *)
-    echo "down takes a host and, to stop the consoles too, --console, or to stop everything and remove the cluster's state, --forget" >&2
+    echo "down takes a host and, to stop the consoles too, --console; to stop everything and remove the cluster's state but keep its configuration, --wipe; or to remove everything, --forget" >&2
     exit 2
     ;;
 esac
@@ -29,8 +29,18 @@ if [ -n "\${1:-}" ] && [ -e added-addresses ]; then
     while read -r address; do sudo ip addr del "\$address/24" dev $device || true; done <added-addresses
     rm -f added-addresses
 fi
+if [ "\${1:-}" = --wipe ]; then
+    rm -rf ctl-[0-9]* console-*.log virtax-control virtax-console
+    rm -f /var/tmp/virtax-run-key
+fi
 if [ "\${1:-}" = --forget ]; then
     cd /
     rm -rf $work
+    rm -f /var/tmp/virtax-run-key
 fi
 REMOTE
+if [ "$forget" = --wipe ]; then
+    echo "the cluster's state on $host is gone: its machines, disks, networks, hosts, gateways, secrets, API keys (the run key too), sessions and pairings, and the certificates it was issued, so its own names get theirs issued once more when it comes up"
+    echo "kept in $host:$work: kek, node-key, the try CA, common.toml, sign-in.toml, issuers.toml and the settings up was last given; control/try/up $host brings it up from nothing and makes a new run key"
+    echo "workers and ingress nodes keep what they learnt of the old cluster: wipe them too (worker/try/node wipe, ingress/try/node down and its keep) before they join the new one"
+fi
