@@ -1,5 +1,6 @@
 mod cluster;
 mod config;
+mod console;
 mod control;
 mod link;
 mod maker;
@@ -57,6 +58,18 @@ struct Flags {
 enum Started {
     Storage(StorageFlags),
     Want(WantFlags),
+    Type(TypeFlags),
+}
+
+#[derive(Args)]
+struct TypeFlags {
+    #[arg(long, default_value = "127.0.0.1")]
+    at: String,
+    #[arg(long, default_value_t = 60)]
+    seconds: u64,
+    machine: String,
+    #[arg(trailing_var_arg = true, required = true)]
+    command: Vec<String>,
 }
 
 #[derive(Args)]
@@ -298,6 +311,18 @@ async fn main() -> ExitCode {
     let ran = match (flags.started, flags.node) {
         (Some(Started::Storage(storage)), _) => storage_server(storage).await,
         (Some(Started::Want(want)), _) => ask(want).await,
+        (Some(Started::Type(flags)), _) => console::typed(
+            &flags.at,
+            &flags.machine,
+            &flags.command.join(" "),
+            std::time::Duration::from_secs(flags.seconds),
+        )
+        .await
+        .map(|lines| {
+            lines
+                .iter()
+                .for_each(|line| println!("{}: {line}", flags.machine))
+        }),
         (None, node) => run(node).await,
     };
     match ran {

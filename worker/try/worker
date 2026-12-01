@@ -10,6 +10,18 @@ wx() {
     "$bin/virtax-worker" want --at "$(worker_dir "$1")/control.sock" "${@:2}"
 }
 
+typed() {
+    local node=$1 machine=$2 command=$3
+    for _ in $(seq 6); do
+        if "$bin/virtax-worker" type --seconds 20 "$machine" "$command"; then
+            return 0
+        fi
+        sleep 2
+    done
+    echo "$machine never answered on its console through reach" >&2
+    return 1
+}
+
 worker_program_up() {
     local node=$1 directory
     directory=$(worker_dir "$node")
@@ -55,11 +67,11 @@ vmm_pids() {
 vmms_down() {
     local pid
     for pid in $(vmm_pids "$1"); do
-        kill "$pid" 2>/dev/null
+        kill "$pid" 2>/dev/null || true
     done
     sleep 1
     for device in $(ip -o link show | grep -o 'virtax-x[0-9a-f]*' | sort -u); do
-        ip link del "$device" 2>/dev/null
+        ip link del "$device" 2>/dev/null || true
     done
 }
 
@@ -92,23 +104,26 @@ lifecycle() {
     wx "$node" create m1 --disk root=m1.root --net eth0=$address --memory-mib "$memory_mib" \
         --kernel "$bin/vmlinuz" --command-line "$line"
     wx "$node" until phase m1 running
+    typed "$node" m1 'mkdir -p /dev/shm && mount -t tmpfs shm /dev/shm && echo "in memory before the capture" >/dev/shm/mark && echo "on the disk before the capture" >/disk-mark && sync && cat /proc/uptime'
     say "spare vmms and machines: $(vmm_pids "$node" | wc -l) vmm processes"
-    sleep 10
     wx "$node" capture m1 p1
     wx "$node" until ready p1
     wx "$node" carry-on p1 m2
     wx "$node" until phase m2 running
+    typed "$node" m2 'cat /dev/shm/mark /disk-mark /proc/uptime'
     wx "$node" show
     wx "$node" hibernate m1
     wx "$node" until phase m1 hibernated
     wx "$node" show
     wx "$node" wake m1
     wx "$node" until phase m1 running
+    typed "$node" m1 'cat /dev/shm/mark /disk-mark /proc/uptime'
     worker_program_down "$node"
     say "with the worker stopped, $(vmm_pids "$node" | wc -l) vmm processes still run"
     worker_program_up "$node"
     sleep 6
     wx "$node" show
+    typed "$node" m1 'echo "still answering after the worker came back"; cat /proc/uptime'
     wx "$node" remove m2
     wx "$node" until gone m2
     wx "$node" remove m1
@@ -122,7 +137,7 @@ lifecycle() {
     module_down
 }
 
-helpers="worker_dir wx worker_program_up worker_program_down vmm_pids vmms_down worker_gone"
+helpers="worker_dir wx typed worker_program_up worker_program_down vmm_pids vmms_down worker_gone"
 build
 ship "$host"
 on "$host" lifecycle "$host"
