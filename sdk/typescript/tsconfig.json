@@ -11,5 +11,5 @@
     "noUnusedLocals": true,
     "types": ["bun"]
   },
-  "include": ["src/**/*.ts", "examples/**/*.ts", "test/**/*.ts"]
+  "include": ["src/**/*.ts", "examples/**/*.ts", "test/**/*.ts", "try/**/*.ts"]
 }

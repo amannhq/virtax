@@ -53,7 +53,7 @@ export interface Control {
   close(): Promise<void>;
 }
 
-export async function control(): Promise<Control> {
+export async function control(at?: Parameters<typeof fake>[1]): Promise<Control> {
   const state: W = {
     networks: new Map<string, W>(),
     disks: new Map<string, W>(),
@@ -973,7 +973,7 @@ export async function control(): Promise<Control> {
     "HostService.List": () => ({ host_services: [] }),
   };
 
-  const server = await fake(handlers);
+  const server = await fake(handlers, at);
   return {
     server,
     state,

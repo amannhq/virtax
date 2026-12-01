@@ -28,6 +28,24 @@ export function dialWith(next: Dialer | undefined): void {
   dialer = next ?? dns;
 }
 
+export interface Watcher {
+  started(operation: string): void;
+  answered(operation: string, answer: unknown): void;
+  failed(operation: string, error: VirtaxError): void;
+}
+
+let watcher: Watcher | undefined;
+
+export function watchWith(next: Watcher | undefined): void {
+  watcher = next;
+}
+
+let standingProof: string | undefined;
+
+export function proveWith(proof: string | undefined): void {
+  standingProof = proof;
+}
+
 const packageRoot = fileURLToPath(new URL("../../", import.meta.url));
 const repository = join(packageRoot, "..", "..");
 const protoRoots = [
@@ -159,6 +177,7 @@ export class Wire {
   constructor(endpoint: string, proof: string | undefined) {
     this.#endpoint = endpoint;
     this.#metadata = new grpc.Metadata();
+    proof ??= standingProof;
     if (proof !== undefined) this.#metadata.set("authorization", `Bearer ${proof}`);
   }
 
@@ -172,9 +191,9 @@ export class Wire {
 
   async findLeader(): Promise<void> {
     try {
-      const nodes = (await this.unary("Cluster", "Nodes", {})) as { controls?: { name: string; at: string }[]; leader?: string };
+      const nodes = (await this.unary("Cluster", "Nodes", {}, undefined, true)) as { controls?: { name: string; at: string }[]; leader?: string };
       const leader = nodes.controls?.find((control) => control.name === nodes.leader);
-      this.#leader = leader?.at;
+      this.#leader = leader === undefined ? undefined : (await dialer.resolve(leader.at))[0];
     } catch {
       this.#leader = undefined;
     }
@@ -206,14 +225,23 @@ export class Wire {
     return { call: {}, signal: cancel?.signal };
   }
 
-  unary(service: string, name: string, request: object, cancel?: Cancel): Promise<any> {
+  unary(service: string, name: string, request: object, cancel?: Cancel, quiet = false): Promise<any> {
     const found = method(service, name);
     const { call: options, signal } = this.#options(cancel);
+    const operation = `${service}.${name}`;
+    const watching = quiet ? undefined : watcher;
+    watching?.started(operation);
     return new Promise((resolve, reject) => {
       const call = this.#client().makeUnaryRequest(found.path, found.requestSerialize, found.responseDeserialize, request, this.#metadata, options, (error, answer) => {
         signal?.removeEventListener("abort", abort);
-        if (error) reject(this.#failed(error));
-        else resolve(answer);
+        if (error) {
+          const failure = this.#failed(error);
+          watching?.failed(operation, failure);
+          reject(failure);
+        } else {
+          watching?.answered(operation, answer);
+          resolve(answer);
+        }
       });
       const abort = () => call.cancel();
       signal?.addEventListener("abort", abort, { once: true });
@@ -223,11 +251,20 @@ export class Wire {
   upload(service: string, name: string, requests: AsyncIterable<object> | Iterable<object>, cancel?: Cancel): Promise<any> {
     const found = method(service, name);
     const { call: options, signal } = this.#options(cancel);
+    const operation = `${service}.${name}`;
+    const watching = watcher;
+    watching?.started(operation);
     return new Promise((resolve, reject) => {
       const call = this.#client().makeClientStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, this.#metadata, options, (error, answer) => {
         signal?.removeEventListener("abort", abort);
-        if (error) reject(this.#failed(error));
-        else resolve(answer);
+        if (error) {
+          const failure = this.#failed(error);
+          watching?.failed(operation, failure);
+          reject(failure);
+        } else {
+          watching?.answered(operation, answer);
+          resolve(answer);
+        }
       });
       const abort = () => call.cancel();
       signal?.addEventListener("abort", abort, { once: true });
@@ -250,7 +287,7 @@ export class Wire {
     const { call: options, signal } = this.#options(cancel);
     const call = this.#client().makeServerStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, request, this.#metadata, options);
     call.on("error", () => {});
-    return this.#answers(call, signal);
+    return this.#answers(`${service}.${name}`, call, signal);
   }
 
   duplex(service: string, name: string, cancel?: Cancel): Duplex {
@@ -259,7 +296,7 @@ export class Wire {
     const call = this.#client().makeBidiStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, this.#metadata, options);
     call.on("error", () => {});
     return {
-      answers: this.#answers(call, signal),
+      answers: this.#answers(`${service}.${name}`, call, signal),
       send: (request) =>
         new Promise<void>((resolve, reject) => {
           call.write(request, (error: Error | null | undefined) => (error ? reject(error) : resolve()));
@@ -271,15 +308,26 @@ export class Wire {
     };
   }
 
-  async *#answers(call: grpc.ClientReadableStream<unknown> | grpc.ClientDuplexStream<unknown, unknown>, signal: AbortSignal | undefined): AsyncGenerator<any> {
+  async *#answers(
+    operation: string,
+    call: grpc.ClientReadableStream<unknown> | grpc.ClientDuplexStream<unknown, unknown>,
+    signal: AbortSignal | undefined,
+  ): AsyncGenerator<any> {
     const abort = () => call.cancel();
     signal?.addEventListener("abort", abort, { once: true });
+    const watching = watcher;
+    watching?.started(operation);
+    let failed = false;
     try {
       for await (const answer of call) yield answer;
     } catch (error) {
       if (signal?.aborted && (error as grpc.ServiceError).code === grpc.status.CANCELLED) return;
-      throw this.#failed(error as grpc.ServiceError);
+      const failure = this.#failed(error as grpc.ServiceError);
+      failed = true;
+      watching?.failed(operation, failure);
+      throw failure;
     } finally {
+      if (!failed) watching?.answered(operation, undefined);
       signal?.removeEventListener("abort", abort);
       call.cancel();
     }
