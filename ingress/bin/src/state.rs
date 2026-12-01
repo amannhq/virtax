@@ -214,6 +214,42 @@ pub struct Machine {
     pub on: Option<NodeName>,
     #[serde(with = "PhaseName")]
     pub phase: Phase,
+    #[serde(default)]
+    pub nets: Vec<Net>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Net {
+    pub name: String,
+    pub network: String,
+    pub address: Option<IpAddr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Tcp,
+    Udp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortTarget {
+    #[serde(deserialize_with = "machine_id")]
+    pub machine: MachineId,
+    pub net: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicPort {
+    pub address: IpAddr,
+    pub port: u16,
+    pub protocol: Protocol,
+    pub to: Option<PortTarget>,
+    pub from: Option<Vec<AddressBlock>>,
 }
 
 #[derive(Deserialize)]
@@ -399,6 +435,12 @@ pub struct View {
     pub gateways: Vec<Gateway>,
     #[serde(default)]
     pub challenges: Vec<Challenge>,
+    #[serde(default)]
+    pub ports: Vec<PublicPort>,
+    #[serde(default)]
+    pub ingresses: Vec<Worker>,
+    #[serde(default)]
+    pub at: u64,
 }
 
 impl View {

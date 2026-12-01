@@ -12,16 +12,53 @@ use virtax_machine::{MachineId, Phase};
 use crate::addresses::AddressBlock;
 use crate::state::{
     Certificate, CertificateId, Challenge, DnsName, DnsRecord, Gateway, GatewayId, Held, Host,
-    HostId, HostName, HostTarget, Learned, Machine, Mode, Range, RangeName, RangeUse, RecordKind,
-    SshKey, SshKeyId, View, Worker, Zone, ZoneId,
+    HostId, HostName, HostTarget, Learned, Machine, Mode, Net, PortTarget, Protocol, PublicPort,
+    Range, RangeConfig, RangeName, RangeUse, RecordKind, SshKey, SshKeyId, View, Worker, Zone,
+    ZoneId,
 };
+
+fn current(repository: &Repository, kek: Option<&SecretKey>, ranges: &[RangeConfig]) -> View {
+    let (at, _) = repository.agreed();
+    configured(
+        View {
+            at: at.0,
+            ..view(&repository.state(), kek)
+        },
+        ranges,
+    )
+}
+
+pub fn configured(view: View, ranges: &[RangeConfig]) -> View {
+    let ranges = ranges
+        .iter()
+        .map(|configured| Range {
+            name: configured.name.clone(),
+            range_use: configured.range_use,
+            blocks: configured.blocks.clone(),
+            held: view
+                .ranges
+                .iter()
+                .filter(|range| range.name == configured.name)
+                .flat_map(|range| range.held.iter().cloned())
+                .filter(|held| {
+                    configured
+                        .blocks
+                        .iter()
+                        .any(|block| block.contains(held.address))
+                })
+                .collect(),
+        })
+        .collect();
+    View { ranges, ..view }
+}
 
 pub fn learn(
     repository: Arc<Repository>,
     kek: Option<SecretKey>,
+    ranges: Vec<RangeConfig>,
     stop: CancellationToken,
 ) -> Learned {
-    let (send, learned) = watch::channel(Arc::new(view(&repository.state(), kek.as_ref())));
+    let (send, learned) = watch::channel(Arc::new(current(&repository, kek.as_ref(), &ranges)));
     let Some(mut agreed) = repository.subscribe() else {
         return learned;
     };
@@ -35,10 +72,9 @@ pub fn learn(
                 },
             }
             while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) = agreed.try_recv() {}
-            let (at, _) = repository.agreed();
-            let view = view(&repository.state(), kek.as_ref());
+            let view = current(&repository, kek.as_ref(), &ranges);
             tracing::info!(
-                at = at.0,
+                at = view.at,
                 hosts = view.hosts.len(),
                 gateways = view.gateways.len(),
                 zones = view.zones.len(),
@@ -61,7 +97,7 @@ pub fn view(state: &proto::State, kek: Option<&SecretKey>) -> View {
         certificates: state
             .certificates
             .iter()
-            .filter_map(|kept| certificate(kept, kek))
+            .filter_map(|kept| certificate(kept, &state.stores, kek))
             .collect(),
         gateways: state
             .gateways
@@ -76,7 +112,47 @@ pub fn view(state: &proto::State, kek: Option<&SecretKey>) -> View {
                 answer: challenge.answer.clone(),
             })
             .collect(),
+        ports: state.ports.iter().filter_map(port).collect(),
+        ingresses: state.members.iter().filter_map(ingress).collect(),
+        at: 0,
     }
+}
+
+fn ingress(member: &proto::Member) -> Option<Worker> {
+    match member.node.as_ref()?.kind.as_ref()? {
+        learner::Kind::Ingress(ingress) => Some(Worker {
+            name: NodeName::from(ingress.name.clone()),
+            at: NodeAddress::from(ingress.at.clone()),
+        }),
+        learner::Kind::Worker(_) => None,
+    }
+}
+
+fn port(port: &proto::PublicPort) -> Option<PublicPort> {
+    let read = (|| {
+        Ok::<_, String>(PublicPort {
+            address: address(&port.address)?,
+            port: u16::try_from(port.port).map_err(|_| format!("not a port: {}", port.port))?,
+            protocol: match port.protocol() {
+                proto::Protocol::Tcp => Protocol::Tcp,
+                proto::Protocol::Udp => Protocol::Udp,
+            },
+            to: port
+                .to
+                .as_ref()
+                .map(|to| {
+                    Ok::<_, String>(PortTarget {
+                        machine: MachineId::from(to.machine.as_str()),
+                        net: to.net.clone(),
+                        port: u16::try_from(to.port)
+                            .map_err(|_| format!("not a port: {}", to.port))?,
+                    })
+                })
+                .transpose()?,
+            from: from(&port.from).map_err(|error| error.to_string())?,
+        })
+    })();
+    skipped("public port", &port.id, read)
 }
 
 fn skipped<T, E: std::fmt::Display>(what: &str, id: &str, read: Result<T, E>) -> Option<T> {
@@ -136,12 +212,16 @@ fn worker(member: &proto::Member) -> Option<Worker> {
 }
 
 fn machine(placed: &proto::Placed) -> Machine {
-    let first = placed.shape.as_ref().and_then(|shape| {
-        shape.devices.iter().find_map(|device| match &device.kind {
+    let nets: Vec<&virtax_machine::proto::NetDevice> = placed
+        .shape
+        .iter()
+        .flat_map(|shape| &shape.devices)
+        .filter_map(|device| match &device.kind {
             Some(device::Kind::Net(net)) => Some(net),
             _ => None,
         })
-    });
+        .collect();
+    let first = nets.first();
     Machine {
         id: MachineId::from(placed.id.as_str()),
         address: first
@@ -154,6 +234,17 @@ fn machine(placed: &proto::Placed) -> Machine {
             virtax_machine::proto::Phase::Paused => Phase::Paused,
             virtax_machine::proto::Phase::Hibernated => Phase::Hibernated,
         },
+        nets: nets
+            .iter()
+            .map(|net| Net {
+                name: net.name.clone(),
+                network: net.network.clone(),
+                address: net
+                    .address
+                    .as_deref()
+                    .and_then(|written| written.parse().ok()),
+            })
+            .collect(),
     }
 }
 
@@ -237,12 +328,43 @@ fn opened(kek: Option<&SecretKey>, sealed: &[u8]) -> Result<String, String> {
     String::from_utf8(plain).map_err(|_| "the key is not PEM".to_owned())
 }
 
-fn certificate(kept: &proto::KeptCertificate, kek: Option<&SecretKey>) -> Option<Certificate> {
+fn secret(
+    stores: &[proto::KeptStore],
+    kek: Option<&SecretKey>,
+    reference: Option<&virtax_machine::proto::SecretRef>,
+) -> Result<String, String> {
+    let reference = reference.ok_or_else(|| "a secret is not named".to_owned())?;
+    let sealed = stores
+        .iter()
+        .find(|kept| {
+            kept.store
+                .as_ref()
+                .is_some_and(|store| store.id == reference.store)
+        })
+        .and_then(|kept| kept.sealed.get(&reference.name))
+        .ok_or_else(|| format!("no secret {}/{}", reference.store, reference.name))?;
+    opened(kek, sealed)
+}
+
+fn certificate(
+    kept: &proto::KeptCertificate,
+    stores: &[proto::KeptStore],
+    kek: Option<&SecretKey>,
+) -> Option<Certificate> {
     let described = kept.certificate.as_ref()?;
     let read = (|| {
-        if kept.chain.is_empty() || kept.key.is_empty() {
-            return Err("not issued".to_owned());
-        }
+        let (chain, key) = match &described.source {
+            Some(proto::certificate::Source::Secrets(secrets)) => (
+                secret(stores, kek, secrets.certificate.as_ref())?,
+                secret(stores, kek, secrets.key.as_ref())?,
+            ),
+            Some(proto::certificate::Source::Issuer(_)) | None => {
+                if kept.chain.is_empty() || kept.key.is_empty() {
+                    return Err("not issued".to_owned());
+                }
+                (kept.chain.clone(), opened(kek, &kept.key)?)
+            }
+        };
         Ok::<_, String>(Certificate {
             id: CertificateId::from(described.id.as_str()),
             hostnames: described
@@ -250,8 +372,8 @@ fn certificate(kept: &proto::KeptCertificate, kek: Option<&SecretKey>) -> Option
                 .iter()
                 .map(|name| HostName::try_from(name.clone()).map_err(|error| error.to_string()))
                 .collect::<Result<_, _>>()?,
-            chain: kept.chain.clone(),
-            key: opened(kek, &kept.key)?,
+            chain,
+            key,
         })
     })();
     skipped("certificate", &described.id, read)
@@ -430,6 +552,63 @@ mod tests {
         assert_eq!(view.gateways[0].keys[0].users, None);
         assert_eq!(view.zones[0].records.len(), 1);
         assert_eq!(view.challenge("t").unwrap().answer, "t.print");
+    }
+
+    #[test]
+    fn takes_what_a_range_is_from_the_configuration_and_only_who_holds_it_from_the_state() {
+        let mut state = state();
+        state.ranges[0].r#use = proto::RangeUse::Ports.into();
+        state.ranges[0].blocks.clear();
+        state.ranges[0].held.push(proto::range::Held {
+            address: "203.0.113.9".to_owned(),
+            by: "ingress-0".to_owned(),
+        });
+        let ranges = vec![RangeConfig {
+            name: RangeName::from("web"),
+            range_use: RangeUse::Hosts,
+            blocks: vec!["198.51.100.0/28".parse().unwrap()],
+        }];
+        let view = configured(view(&state, Some(&kek())), &ranges);
+        let node = NodeName::from("ingress-0".to_owned());
+        assert_eq!(
+            view.held_by(&node).collect::<Vec<_>>(),
+            vec![("198.51.100.1".parse().unwrap(), RangeUse::Hosts)]
+        );
+    }
+
+    #[test]
+    fn reads_a_certificate_made_elsewhere_from_its_secrets() {
+        let kek = kek();
+        let mut state = state();
+        state.certificates[0].chain.clear();
+        state.certificates[0].key.clear();
+        state.certificates[0].certificate.as_mut().unwrap().source = Some(
+            proto::certificate::Source::Secrets(proto::certificate::FromSecrets {
+                certificate: Some(virtax_machine::proto::SecretRef {
+                    store: "sto_1".to_owned(),
+                    name: "cert".to_owned(),
+                }),
+                key: Some(virtax_machine::proto::SecretRef {
+                    store: "sto_1".to_owned(),
+                    name: "key".to_owned(),
+                }),
+            }),
+        );
+        state.stores.push(proto::KeptStore {
+            store: Some(virtax_machine::proto::SecretStore {
+                id: "sto_1".to_owned(),
+                ..Default::default()
+            }),
+            sealed: [
+                ("cert".to_owned(), kek::seal(&kek, b"SECRET CHAIN").unwrap()),
+                ("key".to_owned(), kek::seal(&kek, b"SECRET KEY").unwrap()),
+            ]
+            .into(),
+        });
+        let view = view(&state, Some(&kek));
+        let certificate = view.certificate(&CertificateId::from("c1")).unwrap();
+        assert_eq!(certificate.chain, "SECRET CHAIN");
+        assert_eq!(certificate.key, "SECRET KEY");
     }
 
     #[test]

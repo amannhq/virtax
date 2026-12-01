@@ -4,6 +4,7 @@ pub mod configuration;
 pub mod dns;
 pub mod gateway;
 pub mod proxy;
+pub mod public;
 pub mod report;
 pub mod state;
 
@@ -22,14 +23,16 @@ pub struct Flags {
     pub config: PathBuf,
     pub state: Option<PathBuf>,
     pub fake_init: Option<PathBuf>,
+    pub edge: Option<String>,
 }
 
 pub async fn run(flags: Flags) -> anyhow::Result<()> {
     let Configuration {
         cluster: virtax_cluster::Configuration { common, own },
         ingress,
-        ..
+        ranges,
     } = Configuration::load(&flags.config)?;
+    let this = own.at.to_string();
     let node = Node::Learner(Learner::Ingress(Ingress {
         name: own.name.clone(),
         at: own.at,
@@ -46,9 +49,19 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         ),
         None => {
             let cluster = Cluster::start(node, common, &own.keep.join("ingress")).await?;
-            let learned = cluster::learn(Arc::clone(cluster.repository()), kek, stop.clone());
+            let learned =
+                cluster::learn(Arc::clone(cluster.repository()), kek, ranges, stop.clone());
             (cluster, learned)
         }
+    };
+    let _carried = match flags.edge {
+        Some(card) => Some(public::serve(
+            public::settings(&this, card.parse()?)?,
+            own.name.clone(),
+            learned.clone(),
+            stop.clone(),
+        )?),
+        None => None,
     };
     let inside = match flags.fake_init {
         Some(root) => gateway::Backend::fake(root),
