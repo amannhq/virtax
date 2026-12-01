@@ -212,6 +212,26 @@ fn place(at: &Path) -> io::Result<CString> {
         .map_err(|_| other(format!("{} is not a path", at.display())))
 }
 
+const LINKS: [(&str, &str); 5] = [
+    ("fd", "/proc/self/fd"),
+    ("stdin", "/proc/self/fd/0"),
+    ("stdout", "/proc/self/fd/1"),
+    ("stderr", "/proc/self/fd/2"),
+    ("ptmx", "pts/ptmx"),
+];
+
+fn links(dev: &Path) {
+    for (name, target) in LINKS {
+        let link = dev.join(name);
+        if link.symlink_metadata().is_ok() {
+            continue;
+        }
+        if let Err(error) = std::os::unix::fs::symlink(target, &link) {
+            tracing::warn!(link = %link.display(), %error, "cannot make a link in /dev");
+        }
+    }
+}
+
 fn system(source: &CStr, at: &str, kind: &CStr, flags: libc::c_ulong, data: &CStr) {
     let attempt = place(Path::new(at)).and_then(|at| classic(source, &at, kind, flags, data));
     if let Err(error) = attempt {
@@ -257,6 +277,8 @@ pub fn drop_into_image(devices: &Devices) -> io::Result<()> {
         libc::MS_NOSUID | libc::MS_NODEV,
         c"mode=1777",
     );
+    system(c"mqueue", "/dev/mqueue", c"mqueue", nosuid, c"");
+    links(Path::new("/dev"));
     system(
         c"tmpfs",
         "/run",
@@ -380,5 +402,36 @@ mod tests {
         assert_eq!(Kind::of(&start), None);
         start[1080..1082].copy_from_slice(&[0x53, 0xef]);
         assert_eq!(Kind::of(&start), Some(Kind::Ext4));
+    }
+}
+
+#[cfg(test)]
+mod dev {
+    use super::*;
+
+    #[test]
+    fn dev_gets_the_links_every_container_runtime_makes() {
+        let dev = tempfile::tempdir().unwrap();
+        std::fs::write(dev.path().join("ptmx"), b"").unwrap();
+        links(dev.path());
+        for (name, target) in [
+            ("fd", "/proc/self/fd"),
+            ("stdin", "/proc/self/fd/0"),
+            ("stdout", "/proc/self/fd/1"),
+            ("stderr", "/proc/self/fd/2"),
+        ] {
+            assert_eq!(
+                std::fs::read_link(dev.path().join(name)).unwrap(),
+                Path::new(target)
+            );
+        }
+        assert!(
+            dev.path()
+                .join("ptmx")
+                .symlink_metadata()
+                .unwrap()
+                .is_file()
+        );
+        links(dev.path());
     }
 }

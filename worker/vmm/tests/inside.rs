@@ -378,6 +378,32 @@ async fn reaches_inside_a_machine_through_its_vmm() {
         logged.output.trim().replace('\n', " | ")
     );
     assert!(logged.output.contains("virtax-init: "), "{}", logged.output);
+    let devices = exec(
+        &mut vmm,
+        command(&[
+            "sh",
+            "-c",
+            "echo through-stdout > /dev/stdout; echo through-fd | cat /dev/fd/0; echo through-stdin | cat /dev/stdin; for link in fd stdin stdout stderr; do readlink /dev/$link; done | tr '\\n' ' '; grep -c mqueue /proc/mounts",
+        ]),
+        &[],
+    )
+    .await;
+    println!(
+        "virtax-try: /dev inside: {}",
+        devices.output.trim().replace('\n', " | ")
+    );
+    for wanted in [
+        "through-stdout",
+        "through-fd",
+        "through-stdin",
+        "/proc/self/fd /proc/self/fd/0 /proc/self/fd/1 /proc/self/fd/2",
+    ] {
+        assert!(
+            devices.output.contains(wanted),
+            "{wanted}: {}",
+            devices.output
+        );
+    }
     let hostname = exec(&mut vmm, command(&["hostname"]), &[]).await;
     println!("virtax-try: hostname: {}", hostname.output.trim());
     assert_eq!(hostname.output.trim(), "virtax-inside");
