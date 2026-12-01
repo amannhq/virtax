@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use virtax_cluster::{Control, raft};
@@ -6,6 +8,7 @@ use super::machine::{self, Preface, Unanswered};
 
 pub const API: u16 = 7400;
 pub const CONSOLE: u16 = 7480;
+const PATIENCE: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct Controls {
@@ -27,16 +30,12 @@ impl Controls {
         first.into_iter().chain(rest).collect()
     }
 
-    pub fn first(&self, port: u16) -> Option<String> {
-        self.in_order()
-            .first()
-            .map(|control| format!("{}:{port}", control.at))
-    }
-
     pub async fn dial(&self, port: u16) -> Result<TcpStream, Unanswered> {
         let mut last = Unanswered::NoControl;
         for control in self.in_order() {
-            match machine::dial(format!("{}:{port}", control.at), Preface::Nothing).await {
+            match machine::dial_within(format!("{}:{port}", control.at), Preface::Nothing, PATIENCE)
+                .await
+            {
                 Ok(stream) => return Ok(stream),
                 Err(unanswered) => {
                     tracing::debug!(control = %control.name, port, error = %unanswered, "a control node did not answer");
@@ -50,6 +49,8 @@ impl Controls {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
 
     fn control(name: &str, at: &str) -> Control {
@@ -78,12 +79,59 @@ mod tests {
         assert_eq!(names(&controls), ["ctl-0", "ctl-1", "ctl-2"]);
         leads.send_replace(Some(raft::id(&"ctl-1".to_owned().into())));
         assert_eq!(names(&controls), ["ctl-1", "ctl-0", "ctl-2"]);
-        assert_eq!(controls.first(CONSOLE).as_deref(), Some("10.0.0.2:7480"));
+        leads.send_replace(None);
+        assert_eq!(names(&controls), ["ctl-0", "ctl-1", "ctl-2"]);
     }
 
-    #[test]
-    fn with_no_control_nodes_nothing_is_dialled() {
+    async fn names_itself(at: &str, name: &'static str) {
+        let listener = tokio::net::TcpListener::bind((at, API)).await.unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut byte = [0u8; 1];
+                    while stream.read_exact(&mut byte).await.is_ok() {
+                        stream.write_all(name.as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+    }
+
+    async fn ask(stream: &mut TcpStream) -> String {
+        stream.write_all(b"?").await.unwrap();
+        let mut name = [0u8; 5];
+        stream.read_exact(&mut name).await.unwrap();
+        String::from_utf8(name.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_new_leader_takes_new_connections_and_cuts_none_that_are_open() {
+        names_itself("127.0.91.1", "ctl-0").await;
+        names_itself("127.0.91.2", "ctl-1").await;
+        let all = vec![
+            control("ctl-0", "127.0.91.1"),
+            control("ctl-1", "127.0.91.2"),
+        ];
+        let (leads, leading) = watch::channel(Some(raft::id(&"ctl-1".to_owned().into())));
+        let controls = Controls::new(all, leading);
+        let mut open = controls.dial(API).await.unwrap();
+        assert_eq!(ask(&mut open).await, "ctl-1");
+        leads.send_replace(Some(raft::id(&"ctl-0".to_owned().into())));
+        let mut new = controls.dial(API).await.unwrap();
+        assert_eq!(ask(&mut new).await, "ctl-0");
+        assert_eq!(ask(&mut open).await, "ctl-1");
+        leads.send_replace(None);
+        assert_eq!(ask(&mut open).await, "ctl-1");
+        assert_eq!(ask(&mut new).await, "ctl-0");
+    }
+
+    #[tokio::test]
+    async fn with_no_control_nodes_nothing_is_dialled() {
         let controls = Controls::new(Vec::new(), watch::channel(None).1);
-        assert_eq!(controls.first(API), None);
+        assert!(matches!(
+            controls.dial(API).await,
+            Err(Unanswered::NoControl)
+        ));
     }
 }

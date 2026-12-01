@@ -9,7 +9,7 @@ use virtax_machine::{MachineId, Phase};
 use super::preface::{Ends, proxy_header};
 use crate::state::{HostTarget, View};
 
-const PATIENCE: Duration = Duration::from_secs(10);
+pub const PATIENCE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Unreachable {
@@ -25,8 +25,8 @@ pub enum Unreachable {
 pub enum Unanswered {
     #[error(transparent)]
     Unreachable(#[from] Unreachable),
-    #[error("the machine did not answer within {PATIENCE:?}")]
-    TimedOut,
+    #[error("no answer within {0:?}")]
+    TimedOut(Duration),
     #[error("the machine does not answer")]
     Refused(#[source] io::Error),
     #[error("the cluster has no control node")]
@@ -69,9 +69,17 @@ pub fn reach(view: &View, to: &HostTarget) -> Result<SocketAddr, Unreachable> {
 }
 
 pub async fn dial(at: impl ToSocketAddrs, preface: Preface) -> Result<TcpStream, Unanswered> {
-    let mut stream = tokio::time::timeout(PATIENCE, TcpStream::connect(at))
+    dial_within(at, preface, PATIENCE).await
+}
+
+pub async fn dial_within(
+    at: impl ToSocketAddrs,
+    preface: Preface,
+    patience: Duration,
+) -> Result<TcpStream, Unanswered> {
+    let mut stream = tokio::time::timeout(patience, TcpStream::connect(at))
         .await
-        .map_err(|_| Unanswered::TimedOut)?
+        .map_err(|_| Unanswered::TimedOut(patience))?
         .map_err(Unanswered::Refused)?;
     stream.set_nodelay(true).map_err(Unanswered::Refused)?;
     if let Preface::Proxy(ends) = preface {

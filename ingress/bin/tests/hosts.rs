@@ -65,6 +65,16 @@ impl Ingress {
     }
 
     async fn with_control(address: Ipv4Addr, control: Ipv4Addr, state: &str) -> Self {
+        Self::with_controls(address, &[control], state).await
+    }
+
+    async fn with_controls(address: Ipv4Addr, controls: &[Ipv4Addr], state: &str) -> Self {
+        let controls = controls
+            .iter()
+            .enumerate()
+            .map(|(index, at)| format!(r#"{{ name = "ctl-{index}", at = "{at}" }}"#))
+            .collect::<Vec<_>>()
+            .join(", ");
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("ingress.toml");
         std::fs::write(
@@ -72,7 +82,7 @@ impl Ingress {
             format!(
                 r#"
                 [common]
-                controls = [{{ name = "ctl-0", at = "{control}" }}]
+                controls = [{controls}]
                 kek = "kek"
                 node_key = "node key"
 
@@ -939,5 +949,38 @@ async fn an_own_name_lets_in_only_whom_it_names_and_says_when_no_console_answers
     let (status, body) = get(&mut send, "console.example.test", "/").await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(body, "the console does not answer\n");
+    ingress.stop().await;
+}
+
+#[tokio::test]
+async fn a_control_node_that_does_not_answer_is_passed_over_for_the_next() {
+    let at = address(25);
+    let silent = address(26);
+    let alive = address(27);
+    let made = certificate(&["api.example.test", "console.example.test"]);
+    control_api(alive).await;
+    console(alive).await;
+    let state = own_names(
+        &["api.example.test", "console.example.test"],
+        &made,
+        &[
+            own_name("api", "api.example.test", ""),
+            own_name("console", "console.example.test", ""),
+        ]
+        .concat(),
+    );
+    let ingress = Ingress::with_controls(at, &[silent, alive], &state).await;
+
+    let mut api = tls(at, "api.example.test", &[b"h2"]).await.unwrap();
+    let mut greeting = [0u8; 12];
+    api.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(&greeting, b"control api\n");
+
+    let mut send = http(tls(at, "console.example.test", &[]).await.unwrap()).await;
+    for path in ["/one", "/two"] {
+        let (status, body) = get(&mut send, "console.example.test", path).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.starts_with(&format!("console\n{path}\n")), "{body}");
+    }
     ingress.stop().await;
 }

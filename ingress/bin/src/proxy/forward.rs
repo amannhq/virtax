@@ -24,6 +24,8 @@ use crate::state::{DnsName, HostTarget, Learned};
 
 type Body = BoxBody<Bytes, hyper::Error>;
 
+const CONSOLES: &str = "consoles";
+
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
@@ -54,6 +56,7 @@ pub struct Forwarding {
 #[derive(Clone)]
 struct Connector {
     preface: Preface,
+    controls: Option<Controls>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,9 +73,13 @@ impl Forwarding {
         caller: IpAddr,
         name: DnsName,
     ) -> Self {
+        let controls = match &to {
+            Upstream::Machine(_) => None,
+            Upstream::Console(controls) => Some(controls.clone()),
+        };
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
-            .build(Connector { preface });
+            .build(Connector { preface, controls });
         Self {
             learned,
             to,
@@ -91,10 +98,7 @@ impl Forwarding {
                     Err(unreachable) => return bad_gateway(Gone::from(&unreachable)),
                 }
             }
-            Upstream::Console(controls) => match controls.first(control::CONSOLE) {
-                Some(at) => at,
-                None => return bad_gateway(Gone::NoConsole),
-            },
+            Upstream::Console(_) => CONSOLES.to_owned(),
         };
         let upgrading = upgrading(&request);
         let downstream = match upgrading {
@@ -274,6 +278,11 @@ impl tower::Service<Uri> for Connector {
 
     fn call(&mut self, uri: Uri) -> Self::Future {
         let preface = self.preface;
+        if let Some(controls) = self.controls.clone() {
+            return Box::pin(
+                async move { controls.dial(control::CONSOLE).await.map(TokioIo::new) },
+            );
+        }
         Box::pin(async move {
             let at = uri
                 .authority()
