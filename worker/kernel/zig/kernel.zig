@@ -63,6 +63,7 @@ pub const store = struct {
     extern fn virtax_store_absent(of: *Store, index: u64) bool;
     extern fn virtax_store_offer(of: *Store, index: u64, offered: *Page, failed: *c_int) ?*Page;
     extern fn virtax_store_mark_absent(of: *Store, index: u64) void;
+    extern fn virtax_store_take(of: *Store, index: u64) ?*Page;
     extern fn virtax_store_next(of: *Store, index: *u64) bool;
     extern fn virtax_store_export(of: *Store, to: *File) c_int;
     pub const new = virtax_store_new;
@@ -71,6 +72,7 @@ pub const store = struct {
     pub const isAbsent = virtax_store_absent;
     pub const offer = virtax_store_offer;
     pub const markAbsent = virtax_store_mark_absent;
+    pub const take = virtax_store_take;
     pub const next = virtax_store_next;
     pub const writeTo = virtax_store_export;
 };

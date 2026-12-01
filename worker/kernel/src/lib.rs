@@ -54,16 +54,17 @@ mod tests {
     #[test]
     fn the_arguments_have_the_sizes_the_module_reads() {
         assert_eq!(size_of::<abi::Layer>(), 72);
-        assert_eq!(size_of::<abi::Region>(), 80 + 16 * 72);
+        assert_eq!(size_of::<abi::Region>(), 80 + abi::MOST_LAYERS * 72);
         assert_eq!(size_of::<abi::Import>(), 64 + 4096 + 8);
         assert_eq!(
             size_of::<abi::Create>(),
-            16 + 16 * 64 + 64 + 64 + size_of::<abi::Region>()
+            16 + abi::MOST_LAYERS * 64 + 64 + 64 + size_of::<abi::Region>()
         );
         assert_eq!(size_of::<abi::Freeze>(), 8 + 64 + size_of::<abi::Region>());
         assert_eq!(size_of::<abi::Map>(), 64 + 64 + 8 + 8);
         assert_eq!(size_of::<abi::Written>(), 64 + 24 + 8);
         assert_eq!(size_of::<abi::Take>(), 64 + 16);
+        assert_eq!(size_of::<abi::Release>(), 24);
         assert_eq!(size_of::<abi::Receive>(), 64 + 16);
         assert_eq!(size_of::<abi::Holds>(), 64 + 24 + 8);
         assert_eq!(size_of::<abi::Remove>(), 64 + 8);

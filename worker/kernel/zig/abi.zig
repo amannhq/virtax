@@ -1,6 +1,6 @@
 pub const name_size = 64;
 pub const path_size = 4096;
-pub const most_layers = 16;
+pub const most_layers = 64;
 
 pub const Name = [name_size]u8;
 pub const Path = [path_size]u8;
