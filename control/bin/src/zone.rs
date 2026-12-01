@@ -21,7 +21,7 @@ impl Service for Api {
             id: new_id(Kind::Zone),
             made: Some(now()),
             domain: request.domain,
-            name_servers: self.cluster.common().name_servers.clone(),
+            name_servers: Vec::new(),
             described: request.described,
         }))
         .await

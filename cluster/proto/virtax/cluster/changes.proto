@@ -584,6 +584,7 @@ message RangeHeld {
 message HoldAddresses {
   string node = 1;
   repeated RangeHeld held = 2;
+  Dns dns = 3;
 }
 
 message CertificateIssued {

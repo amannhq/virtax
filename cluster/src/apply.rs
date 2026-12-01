@@ -691,6 +691,17 @@ fn leave(state: &mut proto::State, change: proto::LeaveNode) -> Applied {
         return Err(proto::NotDrained { node: change.node }.into());
     }
     state.members.remove(at);
+    if state
+        .listeners
+        .iter()
+        .any(|listener| listener.node == change.node)
+    {
+        let before = state.listeners.clone();
+        state
+            .listeners
+            .retain(|listener| listener.node != change.node);
+        public::refresh_name_servers(state, &before);
+    }
     Ok(Answer::of(&proto::Left { left: change.node }))
 }
 
@@ -985,6 +996,17 @@ fn frozen_layers(state: &mut proto::State, disk: &str, live: &str) -> Vec<proto:
 
 fn hold_addresses(state: &mut proto::State, hold: proto::HoldAddresses) -> Applied {
     given(&hold.node, "the node that holds the addresses")?;
+    let before = state.listeners.clone();
+    state
+        .listeners
+        .retain(|listener| listener.node != hold.node);
+    if let Some(dns) = hold.dns {
+        state.listeners.push(proto::Listener {
+            node: hold.node.clone(),
+            dns: Some(dns),
+        });
+    }
+    public::refresh_name_servers(state, &before);
     for range in &mut state.ranges {
         range.held.retain(|held| held.by != hold.node);
     }
@@ -2629,6 +2651,93 @@ mod tests {
             })),
         ));
         assert!(disk_at(&state, "d9").is_err());
+    }
+
+    fn hold(state: &mut proto::State, node: &str, dns: Option<(&str, &str)>) {
+        done::<proto::Noted>(apply(
+            state,
+            change(Change::HoldAddresses(proto::HoldAddresses {
+                node: String::from(node),
+                held: Vec::new(),
+                dns: dns.map(|(address, name)| proto::Dns {
+                    address: String::from(address),
+                    name: String::from(name),
+                }),
+            })),
+        ));
+    }
+
+    fn records_of<'a>(zone: &'a proto::Zone, name: &str) -> Vec<&'a proto::DnsRecord> {
+        zone.records
+            .iter()
+            .filter(|record| record.name == name)
+            .collect()
+    }
+
+    #[test]
+    fn a_zones_name_servers_are_the_ingress_nodes_listeners() {
+        let mut state = proto::State::default();
+        hold(
+            &mut state,
+            "ingress-0",
+            Some(("109.94.97.83", "NS1.staging.virtax.dev.")),
+        );
+        let zone: proto::Zone = done(apply(
+            &mut state,
+            change(Change::CreateZone(proto::CreateZone {
+                id: String::from("z1"),
+                made: None,
+                domain: String::from("staging.virtax.dev"),
+                name_servers: vec![String::from("1.1.1.1")],
+                described: None,
+            })),
+        ));
+        assert_eq!(zone.name_servers, ["ns1.staging.virtax.dev"]);
+        let records = records_of(&zone, "ns1.staging.virtax.dev");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].kind(), proto::RecordKind::A);
+        assert_eq!(records[0].values, ["109.94.97.83"]);
+        assert_eq!(records[0].by(), proto::dns_record::By::Cluster);
+
+        hold(
+            &mut state,
+            "ingress-1",
+            Some(("192.0.2.7", "ns2.example.net")),
+        );
+        assert_eq!(
+            state.zones[0].name_servers,
+            ["ns1.staging.virtax.dev", "ns2.example.net"]
+        );
+        assert!(records_of(&state.zones[0], "ns2.example.net").is_empty());
+
+        hold(
+            &mut state,
+            "ingress-0",
+            Some(("109.94.97.84", "ns1.staging.virtax.dev")),
+        );
+        let records = records_of(&state.zones[0], "ns1.staging.virtax.dev");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].values, ["109.94.97.84"]);
+
+        done::<proto::Member>(apply(
+            &mut state,
+            change(Change::Join(proto::JoinNode {
+                name: String::from("ingress-0"),
+                at: String::from("10.0.0.2"),
+                kind: proto::NodeKind::Ingress as i32,
+            })),
+        ));
+        done::<proto::Left>(apply(
+            &mut state,
+            change(Change::Leave(proto::LeaveNode {
+                node: String::from("ingress-0"),
+            })),
+        ));
+        assert_eq!(state.zones[0].name_servers, ["ns2.example.net"]);
+        assert!(records_of(&state.zones[0], "ns1.staging.virtax.dev").is_empty());
+
+        hold(&mut state, "ingress-1", None);
+        assert!(state.zones[0].name_servers.is_empty());
     }
 
     #[test]

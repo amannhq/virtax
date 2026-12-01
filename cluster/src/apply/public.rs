@@ -574,13 +574,70 @@ pub(super) fn create_zone(state: &mut proto::State, change: proto::CreateZone) -
     let mut zone = proto::Zone {
         id: change.id,
         domain,
-        name_servers: change.name_servers,
         made: change.made,
         ..Default::default()
     };
     described(&mut zone, by);
-    state.zones.push(zone.clone());
-    Ok(Answer::of(&zone))
+    state.zones.push(zone);
+    refresh_name_servers(state, &[]);
+    let zone = state.zones.last().expect("the zone was just added");
+    Ok(Answer::of(zone))
+}
+
+fn listener_names(state: &proto::State) -> Vec<String> {
+    let mut names: Vec<String> = state
+        .listeners
+        .iter()
+        .filter_map(|listener| listener.dns.as_ref())
+        .map(|dns| dns_name(&dns.name))
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn listener_record(record: &proto::DnsRecord, name: &str) -> bool {
+    record.name == name
+        && matches!(
+            record.kind(),
+            proto::RecordKind::A | proto::RecordKind::Aaaa
+        )
+}
+
+pub(super) fn refresh_name_servers(state: &mut proto::State, before: &[proto::Listener]) {
+    let names = listener_names(state);
+    for old in before.iter().filter_map(|listener| listener.dns.as_ref()) {
+        let name = dns_name(&old.name);
+        for zone in &mut state.zones {
+            zone.records
+                .retain(|record| !listener_record(record, &name) || record.by() != By::Cluster);
+        }
+    }
+    for name in &names {
+        let addresses: Vec<IpAddr> = state
+            .listeners
+            .iter()
+            .filter_map(|listener| listener.dns.as_ref())
+            .filter(|dns| dns_name(&dns.name) == *name)
+            .filter_map(|dns| dns.address.parse().ok())
+            .collect();
+        let Some(zone) = state
+            .zones
+            .iter_mut()
+            .find(|zone| under(name, &zone.domain))
+        else {
+            continue;
+        };
+        if addresses.is_empty() {
+            continue;
+        }
+        zone.records.retain(|record| !listener_record(record, name));
+        zone.records.extend(address_records(name, &addresses));
+    }
+    for zone in &mut state.zones {
+        zone.name_servers.clone_from(&names);
+    }
 }
 
 pub(super) fn update_zone(state: &mut proto::State, change: proto::UpdateZone) -> Applied {
