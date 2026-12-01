@@ -835,12 +835,12 @@ fn a_live_log_is_read_back_from_its_newest_checkpoint_after_a_restart() {
         scribble(&mut model, &disk, 42, 50);
         disk.flush().expect("a flush");
         settle(&engine);
+        engine.stop();
         let found = stats(&engine, "v-0");
         assert!(
             found.checkpoint > 4096,
             "no checkpoint was written: {found:?}"
         );
-        engine.stop();
         found.checkpoint
     };
     let engine = place.worker("worker-0");
@@ -898,9 +898,9 @@ fn a_live_layer_opens_on_another_worker_from_its_checkpoint_in_the_pool() {
     disk.flush().expect("a flush");
     settle(&other);
     model.check(&disk);
+    other.stop();
     let later = stats(&other, "v-0");
     assert!(later.checkpoint > found.replayed_from, "{later:?}");
-    other.stop();
     place
         .record
         .put("v", size, &[], Some("v-0"), Some("worker-2"));
