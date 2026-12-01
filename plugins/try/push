@@ -1,0 +1,38 @@
+#!/bin/bash
+# Builds the try guest service and the try host service as static programs and
+# pushes each as a one-layer image to the try registry on ctl-0 (its crane
+# serves 10.20.63.10:5000; it keeps manifests in memory, so push again after it
+# restarts). Prints the images' names.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+host=${HOST:-ctl-0}
+registry=${REGISTRY:-10.20.63.10:5000}
+crane=${CRANE:-/var/tmp/virtax-registry/crane}
+tag=${TAG:-1}
+target=x86_64-unknown-linux-musl
+
+cargo build --release -p virtax-services-try --target "$target"
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+for program in try-guest-service try-host-service; do
+    mkdir -p "$work/$program/bin"
+    cp "target/$target/release/$program" "$work/$program/bin/"
+    tar -C "$work/$program" --owner=0 --group=0 -cf "$work/$program.tar" bin
+done
+ssh "$host" "rm -rf /tmp/virtax-try-images && mkdir /tmp/virtax-try-images"
+scp -q "$work"/*.tar "$host:/tmp/virtax-try-images/"
+ssh "$host" bash -s -- "$crane" "$registry" "$tag" <<'REMOTE'
+set -euo pipefail
+crane=$1 registry=$2 tag=$3
+cd /tmp/virtax-try-images
+$crane append --insecure -f try-guest-service.tar -t "$registry/virtax-try/guest-service:$tag" >/dev/null
+$crane mutate --insecure "$registry/virtax-try/guest-service:$tag" --entrypoint=/bin/try-guest-service >/dev/null
+$crane append --insecure -f try-host-service.tar -t "$registry/virtax-try/host-service:$tag" >/dev/null
+$crane mutate --insecure "$registry/virtax-try/host-service:$tag" --entrypoint=/bin/try-host-service >/dev/null
+for image in guest-service host-service; do
+    echo "$registry/virtax-try/$image:$tag@$($crane digest --insecure "$registry/virtax-try/$image:$tag")"
+done
+rm -rf /tmp/virtax-try-images
+REMOTE
