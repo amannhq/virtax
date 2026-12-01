@@ -32,6 +32,7 @@ use crate::users::{self, User};
 
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const AGAIN: Duration = Duration::from_secs(1);
+const FIT: Duration = Duration::from_secs(2);
 
 struct Running {
     pid: i32,
@@ -322,6 +323,46 @@ impl Machine {
             .command
             .as_ref()
             .and_then(|running| running.pidfd.try_clone().ok())
+    }
+
+    pub async fn fit(self: Arc<Self>) {
+        let mut fitting = match disks::Fitting::open() {
+            Ok(fitting) => fitting,
+            Err(error) => {
+                tracing::warn!(%error, "cannot watch the disks grow");
+                return;
+            }
+        };
+        let mut every = tokio::time::interval(FIT);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            every.tick().await;
+            let _serial = self.serial.lock().await;
+            let disks: Vec<disks::Mounted> = {
+                let state = self.state();
+                state
+                    .dropped
+                    .then(disks::Mounted::boot)
+                    .into_iter()
+                    .chain(state.mounted.iter().map(|mount| disks::Mounted {
+                        block: mount.block.clone(),
+                        at: PathBuf::from(&mount.at),
+                    }))
+                    .collect()
+            };
+            match tokio::task::spawn_blocking(move || {
+                fitting.fit(&disks);
+                fitting
+            })
+            .await
+            {
+                Ok(fitted) => fitting = fitted,
+                Err(error) => {
+                    tracing::warn!(%error, "the disks are no longer watched");
+                    return;
+                }
+            }
+        }
     }
 
     pub fn pid(&self) -> Option<i32> {

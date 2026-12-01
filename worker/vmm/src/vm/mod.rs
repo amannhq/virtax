@@ -31,7 +31,7 @@ pub use memory::Backing;
 use processors::{Presence, Removed};
 use vcpu::{Buses, Gate, Processors, Wanted};
 use virtio::mem::{BLOCK, Mem, Plugged};
-use virtio::{Backend, Label, Transport, Windows};
+use virtio::{Backend, Changes, Label, Transport, Windows};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ending {
@@ -126,7 +126,19 @@ impl Maker {
         u16::from(self.cpus)
     }
 
-    fn place(&self, slot: usize, label: Label, device: Box<dyn Backend>) -> anyhow::Result<()> {
+    fn place(&self, slot: usize, label: Label, mut device: Box<dyn Backend>) -> anyhow::Result<()> {
+        device.watch(Changes::new({
+            let root = Arc::downgrade(&self.root);
+            let label = label.clone();
+            move || {
+                if let Some(root) = root.upgrade() {
+                    let mut root = lock(&root);
+                    if let Some(slot) = root.slot_of(label.kind, &label.name) {
+                        root.config_changed(slot);
+                    }
+                }
+            }
+        }));
         let bar = arch::bars() + (u64::try_from(slot)? - 1) * BAR;
         let transport = Transport::new(
             label,
