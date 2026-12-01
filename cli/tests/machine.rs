@@ -157,9 +157,15 @@ impl m::machine_server::Machine for Fake {
     }
 
     async fn create(&self, request: Request<m::CreateRequest>) -> Result<Response<Placed>, Status> {
+        let request = request.into_inner();
         let mut machine = placed();
         if let Some(shape) = machine.shape.as_mut() {
-            shape.devices = request.into_inner().devices;
+            shape.devices = request.devices;
+        }
+        if let Some(model::start::From::Oci(oci)) = request.start.and_then(|start| start.from)
+            && let (Some(inside), Some(given)) = (machine.inside.as_mut(), oci.inside)
+        {
+            inside.run = given.run;
         }
         Ok(Response::new(machine))
     }
@@ -918,4 +924,47 @@ async fn call_sends_what_it_reads_before_it_waits_for_an_answer() {
         text(&output.stdout),
         "try-echo /virtax.echo.Echo/Say heard said"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_is_made_with_a_stop_signal_and_get_shows_it() {
+    let api = serve(49).await;
+    let output = vx(
+        api,
+        &[
+            "machine",
+            "create",
+            "d-1",
+            "--stop-signal",
+            "RTMIN+3",
+            "--",
+            "/sbin/init",
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("\nStop signal: RTMIN+3\n"),
+        "{}",
+        text(&output.stdout)
+    );
+    let refused = offline(&[
+        "machine",
+        "create",
+        "d-1",
+        "--point",
+        "p-1",
+        "--stop-signal",
+        "TERM",
+    ]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        text(&refused.stderr).contains("--stop-signal"),
+        "{}",
+        text(&refused.stderr)
+    );
+    let usage = text(&offline(&["machine", "create", "--help"]).stdout);
+    assert!(usage.contains("--stop-signal <SIGNAL>"));
+    assert!(usage.contains("root when neither names one"));
 }

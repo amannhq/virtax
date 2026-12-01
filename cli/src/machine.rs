@@ -357,6 +357,10 @@ pub fn machine_item(machine: &Placed) -> View {
                 })
                 .into(),
             ),
+            (
+                "Stop signal",
+                run.and_then(|run| run.stop_signal.clone()).into(),
+            ),
             ("Ended", ended.into()),
             (
                 "Variables",

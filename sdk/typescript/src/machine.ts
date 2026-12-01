@@ -60,8 +60,11 @@ export interface Run {
   command?: readonly string[];
   args?: readonly string[];
   workdir?: string;
+  /** The user the command runs as, by name or number: this one when given, else the one the image names, else root. */
   user?: string;
   whenItEnds?: "stop" | "restart" | "restart-on-failure";
+  /** The signal that asks the command to end when the machine is stopped, by its name, such as `TERM` or `RTMIN+3`, in place of the one the image names; `TERM` when the image names none. An image whose command is a system manager such as systemd and that names no stop signal should be given `RTMIN+3`, the signal that shuts systemd down. */
+  stopSignal?: string;
 }
 
 export interface Environment {
@@ -107,6 +110,7 @@ export interface OciMachine extends MachineCommon {
   readonly args: readonly string[];
   readonly workdir?: string;
   readonly user?: string;
+  readonly stopSignal?: string;
   readonly env: Readonly<Record<string, string | SecretRef>>;
   readonly services: readonly UsesService[];
   readonly ended?: { readonly code: number } | { readonly signal: string };
@@ -147,6 +151,7 @@ export interface CreateResumed<From extends OciResume | EfiResume> extends Creat
   command?: never;
   args?: never;
   workdir?: never;
+  stopSignal?: never;
   user?: never;
   whenItEnds?: never;
   env?: never;
