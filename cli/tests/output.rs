@@ -34,3 +34,35 @@ fn with_json_a_problem_is_its_fields_on_standard_error() {
         serde_json::json!({"failure": "invalid", "reason": "unrecognized subcommand 'nosuch'"})
     );
 }
+
+fn into_closed_pipe(words: &[&str]) -> Output {
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    let home = std::env::temp_dir().join(format!("vx-output-{}", std::process::id()));
+    Command::new(env!("CARGO_BIN_EXE_vx"))
+        .args(words)
+        .env("HOME", &home)
+        .env_remove("VIRTAX_API")
+        .env_remove("VIRTAX_API_KEY")
+        .stdout(writer)
+        .output()
+        .expect("vx runs")
+}
+
+#[test]
+fn vx_ends_quietly_when_its_output_is_closed() {
+    for words in [
+        &["--help"][..],
+        &[],
+        &["machine", "--help"],
+        &["completion", "bash"],
+    ] {
+        let out = into_closed_pipe(words);
+        assert_eq!(out.status.code(), Some(0), "{words:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "{words:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

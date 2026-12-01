@@ -100,23 +100,26 @@ pub fn stderr(bytes: &[u8]) {
     let _ = stderr.flush();
 }
 
+const LINUX_SIGNALS: [&str; 31] = [
+    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2",
+    "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG",
+    "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
+];
+
 pub fn signalled(name: &str) -> u8 {
-    let number = name
-        .parse::<i32>()
-        .ok()
-        .or_else(|| {
-            let upper = name.to_uppercase();
-            let full = if upper.starts_with("SIG") {
-                upper
-            } else {
-                format!("SIG{upper}")
-            };
-            full.parse::<nix::sys::signal::Signal>()
-                .ok()
-                .map(|signal| signal as i32)
-        })
-        .unwrap_or(0);
-    exited(128 + number)
+    let number = name.parse::<i32>().ok().or_else(|| {
+        let upper = name.to_uppercase();
+        let short = match upper.strip_prefix("SIG").unwrap_or(&upper) {
+            "IOT" => "ABRT",
+            "POLL" => "IO",
+            other => other,
+        };
+        LINUX_SIGNALS
+            .iter()
+            .zip(1..)
+            .find_map(|(known, number)| (*known == short).then_some(number))
+    });
+    exited(128 + number.unwrap_or(0))
 }
 
 pub fn exited(code: i32) -> u8 {
@@ -616,5 +619,31 @@ impl GuestServices {
         cx.out
             .answer(json::of(&machine, PLACED), services_text(&machine));
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod signal_tests {
+    use super::signalled;
+
+    #[test]
+    fn a_signal_is_numbered_as_linux_numbers_it_whatever_vx_runs_on() {
+        for (name, code) in [
+            ("TERM", 143),
+            ("SIGKILL", 137),
+            ("int", 130),
+            ("USR1", 138),
+            ("SIGUSR2", 140),
+            ("BUS", 135),
+            ("CHLD", 145),
+            ("STOP", 147),
+            ("PWR", 158),
+            ("SYS", 159),
+            ("IOT", 134),
+            ("9", 137),
+            ("NOSUCH", 128),
+        ] {
+            assert_eq!(signalled(name), code, "{name}");
+        }
     }
 }
