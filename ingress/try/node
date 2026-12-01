@@ -8,7 +8,7 @@ control_api=${CONTROL_API:-10.20.63.10:7400}
 key_file=${KEY_FILE:-/var/tmp/virtax-run-key}
 device=${DEVICE:-eno2.2063}
 ports=${PORTS_ADDRESS:-10.20.63.100}
-hosts=${HOSTS_ADDRESS:-10.20.63.101}
+hosts=${HOSTS_ADDRESS-10.20.63.101}
 place=/var/tmp/virtax-ingress/node
 name=${NAME:-virtax-ingress-0}
 at=${AT:-10.20.63.11}
@@ -38,17 +38,17 @@ up() {
     remote "mv $place/virtax-ingress.new $place/virtax-ingress"
 
     say "the node's own address $at, and the outside addresses $ports and $hosts, on $device"
-    for address in "$at" "$ports" "$hosts"; do
+    for address in "$at" "$ports" $hosts; do
         remote "ip -o addr show dev $device | grep -q ' $address/' || sudo ip addr add $address/32 dev $device"
     done
     remote "ip -o -4 addr show dev $device"
 
     say "the configuration: the control node's common part, and this node's own"
-    remote bash -s -- "$control_dir/ctl-0.toml" "$place" "$name" "$at" "$ports" "$hosts" "$dns_name" "$dns_address" "$more" <<'SCRIPT'
+    remote bash -s -- "$(printf '%q ' "$control_dir/ctl-0.toml" "$place" "$name" "$at" "$ports" "$hosts" "$dns_name" "$dns_address" "$more")" <<'SCRIPT'
 set -euo pipefail
 control=$1 place=$2 name=$3 at=$4 ports=$5 hosts=$6 dns_name=$7 dns_address=$8 more=$9
-addresses="\"$ports\", \"$hosts\""
-for address in $more; do addresses="$addresses, \"$address\""; done
+addresses="\"$ports\""
+for address in $hosts $more; do addresses="$addresses, \"$address\""; done
 {
     awk '/^\[/ { common = ($0 ~ /^\[\[?common[].]/) } common' "$control"
     printf '[own]\nname = "%s"\nat = "%s"\nlisten = "%s"\naddresses = [%s]\ndns = { address = "%s", name = "%s" }\nkeep = "%s/keep"\n' \
@@ -90,7 +90,7 @@ status() {
     say "the node's log"
     remote "sed 's/\x1b\[[0-9;]*m//g' $place/ingress.log | grep -v openraft | tail -15"
     say "what it listens on"
-    remote "sudo ss -ltnup | grep -E '$ports|$hosts|$at|$dns_address${more:+|${more// /|}}' || true"
+    remote "sudo ss -ltnup | grep -E \"\$(echo $ports $hosts $at $dns_address $more | tr ' ' '|')\" || true"
     say "the control node's nodes"
     api Nodes
 }
@@ -100,7 +100,7 @@ down() {
     api Leave "{\"node\": \"$name\"}" || true
     stop_node
     say "removing $at, $ports, $hosts and $place"
-    for address in "$at" "$ports" "$hosts"; do
+    for address in "$at" "$ports" $hosts; do
         remote "sudo ip addr del $address/32 dev $device 2>/dev/null || true"
     done
     remote "sudo rm -rf $place; rmdir --ignore-fail-on-non-empty $(dirname $place) 2>/dev/null || true"
