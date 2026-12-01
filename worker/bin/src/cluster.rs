@@ -16,6 +16,8 @@ pub trait Cluster: Send + Sync + 'static {
 
     fn changes(&self) -> watch::Receiver<u64>;
 
+    fn position(&self) -> u64;
+
     fn register(&self, change: Change);
 
     fn grant(&self, layer: &AnyLayer) -> impl Future<Output = Result<Placed, Refused>> + Send;
@@ -110,6 +112,10 @@ impl Cluster for Local {
 
     fn changes(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
+    }
+
+    fn position(&self) -> u64 {
+        *self.changed.borrow()
     }
 
     fn register(&self, change: Change) {
