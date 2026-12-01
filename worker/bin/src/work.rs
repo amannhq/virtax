@@ -638,8 +638,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     self.report(id, Phase::Running);
                 }
             }
-            (Some(Phase::Running), Phase::Running)
-                if wanted.moving.as_ref().is_some_and(|to| *to != self.node()) =>
+            (Some(phase @ (Phase::Running | Phase::Paused)), wanted_phase)
+                if phase == wanted_phase
+                    && wanted.moving.as_ref().is_some_and(|to| *to != self.node()) =>
             {
                 let to = wanted.moving.clone().expect("the machine is moving");
                 self.move_out(id, wanted, &to).await?;
@@ -1421,7 +1422,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 |_| false,
                 |state, _| {
                     state.machines.get(id).is_some_and(|machine| {
-                        machine.on.as_ref() == Some(to) && machine.phase == Phase::Running
+                        machine.on.as_ref() == Some(to) && machine.phase == wanted.wanted
                     })
                 },
             )
@@ -1602,7 +1603,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         if let Err(error) = self.warm(&wanted.disks).await {
             tracing::error!(%id, "the volumes of a machine whose move was called off do not warm again: {error:#}");
         }
-        if let Err(error) = self.order(id, Steer::Resume).await {
+        if wanted.wanted == Phase::Running
+            && let Err(error) = self.order(id, Steer::Resume).await
+        {
             tracing::error!(%id, "a machine whose move was called off does not resume: {error:#}");
         }
         self.parts.cluster.register(Change::Stayed {
