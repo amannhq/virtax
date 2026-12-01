@@ -70,8 +70,8 @@ export function SignIn() {
               <h1 className="text-title font-strong">Sign in</h1>
               <p className="text-muted">
                 {known
-                  ? `Use the account your organisation signs in with, at ${(provider as { issuer: string }).issuer}. You will be sent to its sign-in page and then brought back here.`
-                  : "Use the account your organisation signs in with. You will be sent to its sign-in page and then brought back here."}
+                  ? `Use your organisation's account, at ${(provider as { issuer: string }).issuer}. You will be sent there to sign in, then brought back.`
+                  : "Use your organisation's account. You will be sent to its sign-in page, then brought back."}
               </p>
               <div>
                 <Button emphasis="primary" does={begin} busy={face.face === "leaving" || provider === undefined}>
@@ -86,10 +86,7 @@ export function SignIn() {
             </>
           ) : face.face === "no-provider" ? (
             <Callout tone="warning" title="Nobody can sign in yet">
-              <p>
-                This cluster's configuration does not name an OpenID Connect provider. Until it does, nobody can sign in, here or with vx, no API key can be made, and the cluster refuses every call.
-              </p>
-              <p className="mt-s">To fix this, whoever runs the cluster adds the provider to the shared part of every node's configuration, together with the cluster's client id at the provider and the address of this console.</p>
+              <p>No sign-in provider is configured, so nobody can sign in. Whoever runs the cluster adds one to its configuration.</p>
             </Callout>
           ) : (
             <>

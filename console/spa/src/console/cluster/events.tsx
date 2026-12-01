@@ -118,7 +118,7 @@ export function Events({ place }: { place: Here }) {
     <div className="flex h-full flex-col">
       <PageHeading
         title="Events"
-        says="Everything that happens in the cluster, as it happens: machines made, started, stopped and moved; disks and points becoming ready; nodes joining, leaving, dying and coming back; and leaders being elected."
+        says="Everything that happens in the cluster, as it happens."
       />
       <div className="mb-l flex flex-wrap items-end gap-m">
         <SelectField<About>
@@ -169,7 +169,7 @@ export function Events({ place }: { place: Here }) {
           noun="events"
           empty={{
             title: "Nothing has happened yet",
-            says: "Events appear here as they happen, such as a machine starting or stopping, a disk becoming ready, or a node found dead. Keep this page open to watch the cluster.",
+            says: "Events appear here as they happen, such as a machine starting or a node found dead.",
           }}
           again={followed.again}
         />

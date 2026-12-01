@@ -25,7 +25,7 @@ export function diskActions(disk: Disk, open: (form: DiskForm) => void): (Action
       does: () => api.disk.remove({ disk: disk.id }),
       asks: {
         title: `Remove the disk ${name}?`,
-        says: "Everything written to this disk is gone for good. What it shares with other disks, such as the image it was made from or a disk it was copied from, stays for them. A disk that a machine has as a block, or that a point holds, cannot be removed.",
+        says: "Everything written to this disk is gone for good. A disk that a machine has or a point holds cannot be removed.",
         confirm: "Remove disk",
         typed: name,
       },
@@ -41,7 +41,7 @@ export const forEachDisk: ForEach<Disk>[] = [
     each: (disk) => api.disk.remove({ disk: disk.id }),
     asks: (count) => ({
       title: `Remove ${counted(count, "disk", "disks")}?`,
-      says: "Everything written to these disks is gone for good. What they share with other disks stays for them. A disk that a machine has as a block, or that a point holds, is not removed, and the notice says which.",
+      says: "Everything written to these disks is gone for good. Disks that a machine has or a point holds are not removed.",
       confirm: `Remove ${counted(count, "disk", "disks")}`,
       typed: `${count}`,
     }),

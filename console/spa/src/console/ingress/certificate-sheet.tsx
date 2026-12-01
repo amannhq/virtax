@@ -111,7 +111,7 @@ export function CertificateSheet({ id }: { id: CertificateId }) {
                         {`Made elsewhere: the secrets ${source.certificate.name} and ${source.key.name}`}
                       </Button>
                     </div>
-                    <span className="text-small text-muted">The cluster never changes it. To renew it, set the two secrets again; hosts use the new certificate from then on.</span>
+                    <span className="text-small text-muted">The cluster never changes it. To renew it, set the two secrets again.</span>
                   </div>
                 );
               },

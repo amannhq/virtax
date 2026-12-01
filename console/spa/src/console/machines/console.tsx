@@ -57,8 +57,8 @@ export function SerialConsole({ machine }: { machine: Placed }) {
     <div className="flex flex-col gap-m">
       <p className="text-body text-muted">
         {machine.shape.kind === "efi"
-          ? "The machine's serial port: it shows what the system writes there and lets you type into it. For an efi machine, it is the only way in apart from its nets."
-          : "The machine's serial port: it shows what the kernel and init write there and lets you type into it. It works regardless of what runs inside."}
+          ? "The machine's serial port. For an efi machine it is the only way in besides its nets."
+          : "The machine's serial port: what the kernel and init write, and a place to type. It always works."}
       </p>
       <div>
         <Terminal session={session} type={type} again={() => setRound((now) => now + 1)} againLabel="Connect again" />

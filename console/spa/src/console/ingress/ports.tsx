@@ -135,7 +135,7 @@ export function Ports({ place }: { place: Extract<Place, { at: "ports" }> }) {
         }
         empty={{
           title: "No public ports yet",
-          says: "A public port is a single TCP or UDP port on an outside address, given to you by the cluster. Traffic that arrives at it goes to a port on one of your machines, which sees the caller's own address. Many people share one address, each with ports of their own.",
+          says: "One TCP or UDP port on a shared outside address. Its traffic goes to a port on your machine.",
           first: { label: "New public port", does: first },
         }}
         again={ports.again}

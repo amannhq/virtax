@@ -84,7 +84,7 @@ export function Reach({ machine }: { machine: Placed }) {
           select={setSelectedPorts}
           empty={{
             title: "No public ports",
-            says: "Nothing from the outside can reach this machine through a port of its own. A public port gives it one, on an outside address shared with others.",
+            says: "Nothing outside can reach this machine yet. A public port gives it one on a shared outside address.",
             first: { label: "Give it a public port", does: newPort },
           }}
           again={ports.again}
@@ -92,7 +92,7 @@ export function Reach({ machine }: { machine: Placed }) {
       </Section>
       <Section
         title="SSH gateways"
-        says="Ports where the cluster answers SSH for this machine: shell, commands, sftp, scp and port forwarding. The machine needs no SSH server inside and no net."
+        says="Ports where the cluster answers SSH for this machine. It needs no SSH server inside and no net."
         actions={
           <Button size="small" does={newGateway} off={efi && "Not available for an efi machine: no part of virtax runs inside it"}>
             Give it an SSH gateway
@@ -114,10 +114,10 @@ export function Reach({ machine }: { machine: Placed }) {
           actions={(gateway) => gatewayActions(gateway, () => go({ at: "gateways", open: gateway.id }))}
           empty={
             efi
-              ? { title: "No SSH gateways", says: "An efi machine cannot have an SSH gateway, because no part of virtax runs inside it. It can be reached through its serial console and its nets." }
+              ? { title: "No SSH gateways", says: "An efi machine cannot have an SSH gateway. Reach it through its serial console or its nets." }
               : {
                   title: "No SSH gateways",
-                  says: "Nobody can reach this machine over SSH yet. A gateway lets anyone with one of its keys sign in with any SSH client, without an SSH server inside the machine.",
+                  says: "Nobody can reach this machine over SSH yet. A gateway lets anyone with one of its keys sign in.",
                   first: { label: "Give it an SSH gateway", does: newGateway },
                 }
           }

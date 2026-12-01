@@ -10,7 +10,7 @@ import { Sheet } from "@/ui/sheet";
 import { api } from "../console";
 import { called } from "../words";
 
-export const namesHint = "The full name other machines will look up, such as db or db.backend.internal. Several machines can share a name; a lookup returns all of them.";
+export const namesHint = "The full name other machines look up, such as db or db.backend.internal. Machines can share a name.";
 
 export function Names({ machine, net, back }: { machine: Placed; net: NetName; back: () => void }) {
   const name = called(machine, machine.id);

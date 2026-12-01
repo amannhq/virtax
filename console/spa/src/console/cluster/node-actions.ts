@@ -28,7 +28,7 @@ export function nodeActions(member: Member): (Action | "line")[] {
       does: () => api.cluster.drain({ node }),
       asks: {
         title: `Drain ${node}?`,
-        says: "The worker takes no new machines and moves every machine it has to other workers, without stopping them. Once none are left it is drained and can leave the cluster. It can be put back to serving with Undrain; the machines that moved off it stay where they are.",
+        says: "The worker takes no new machines and moves its machines to other workers without stopping them. Undrain does not bring them back.",
         confirm: "Drain worker",
       },
       done: `${node} is draining`,
@@ -48,7 +48,7 @@ export function nodeActions(member: Member): (Action | "line")[] {
         title: `Take ${node} out of the cluster?`,
         says:
           member.kind === "ingress"
-            ? "The ingress node stops being a member at once. Every connection through it is cut, and the outside addresses it held are held by no node until another node's configuration names them."
+            ? "The ingress node leaves at once. Its connections are cut, and its outside addresses are held by no node until another names them."
             : "The worker stops being a member. It has no machines left, so nothing stops; to come back it has to join again.",
         confirm: "Take out of the cluster",
         typed: `${node}`,
@@ -79,7 +79,7 @@ export const forEachNode: ForEach<Member>[] = [
     takes: (member) => member.kind === "worker" && member.membership === "serving",
     asks: (count) => ({
       title: `Drain ${counted(count, "worker", "workers")}?`,
-      says: "Each worker takes no new machines and moves the machines it has to the other workers, without stopping them. Make sure the workers that stay have room for them.",
+      says: "Each worker moves its machines to the other workers without stopping them. Make sure those have room.",
       confirm: `Drain ${counted(count, "worker", "workers")}`,
     }),
     done: (count) => `${counted(count, "worker is", "workers are")} draining`,

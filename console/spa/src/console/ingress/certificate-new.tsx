@@ -74,7 +74,7 @@ export function NewCertificate() {
             shape="cards"
             options={[
               { value: "issuer", label: "Get one from an issuer", says: "The cluster obtains it for the names you give and renews it before it expires." },
-              { value: "secrets", label: "Use one made elsewhere", says: "From two secrets you have already set: the certificate and its private key, in PEM format. The cluster reads the names from the certificate." },
+              { value: "secrets", label: "Use one made elsewhere", says: "From two secrets you have set: the certificate and its key, in PEM. Names are read from the certificate." },
             ]}
             chosen={source}
             choose={(next) => touch(setSource)(next ?? "issuer")}

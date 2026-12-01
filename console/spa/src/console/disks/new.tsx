@@ -95,9 +95,9 @@ export function NewDisk({ from, made, close: leave = close }: { from?: { copy: D
             shape="cards"
             options={[
               { value: "empty", label: "Empty", says: "An empty ext4 file system of the size you choose." },
-              { value: "image", label: "An OCI image", says: "The files of a container image, for an oci machine to boot from. The disk also keeps the command the image specifies." },
+              { value: "image", label: "An OCI image", says: "A container image's files, for an oci machine to boot from. The disk keeps the image's command." },
               { value: "url", label: "A disk image at an address", says: "A raw disk image, copied byte for byte, such as a system that boots through firmware." },
-              { value: "copy", label: "A copy of a disk", says: "Everything another disk holds at this moment. No data is copied: both disks share it until one of them is written to." },
+              { value: "copy", label: "A copy of a disk", says: "Everything another disk holds right now. Nothing is copied: the two share it until one is written to." },
             ]}
             chosen={origin}
             choose={(next) => next !== undefined && setOrigin(next)}
@@ -109,7 +109,7 @@ export function NewDisk({ from, made, close: leave = close }: { from?: { copy: D
           </Section>
         )}
         {origin === "image" && (
-          <Section title="Image" says="The image is downloaded and converted once, however many disks are made from it. The disk is ready when that has finished.">
+          <Section title="Image" says="The image is downloaded once, however many disks use it. The disk is ready when that is done.">
             <div className="flex flex-col gap-l">
               <TextField label="Image" holds={image} set={setImage} example="docker.io/library/nginx:1.27" mono hint="In the usual registry format." />
               <CredentialField image={image} shown={signIn} show={setSignIn} chosen={credential} choose={setCredential} />
@@ -124,7 +124,7 @@ export function NewDisk({ from, made, close: leave = close }: { from?: { copy: D
         {origin === "copy" && (
           <Section
             title="Disk to copy"
-            says="The copy holds what the disk holds at this moment, even while a machine is writing to it, as after a power cut. To record a machine's disks and memory at the same moment, capture a point instead."
+            says="The copy holds what the disk holds right now, as after a power cut. To include memory, capture a point."
           >
             <SelectField<DiskId>
               label="Disk"

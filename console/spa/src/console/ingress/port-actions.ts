@@ -22,7 +22,7 @@ export function portActions(port: PublicPort, open: (form: PortForm) => void): (
       does: () => api.port.release({ port: port.id }),
       asks: {
         title: `Release ${name}?`,
-        says: `The port goes back to its range and every connection through it is cut. Another caller may be given ${port.address}:${port.port} afterwards, so you may not get it back.`,
+        says: `The port goes back to its range and its connections are cut. You may not get ${port.address}:${port.port} back.`,
         confirm: "Release port",
         typed: `${port.port}`,
       },

@@ -15,7 +15,7 @@ export function Stop({ machine, back }: { machine: Placed; back: () => void }) {
   const [grace, setGrace] = useState<Seconds | undefined>(10);
   const [force, setForce] = useState(false);
   const [failure, setFailure] = useState<Failure | undefined>();
-  const how = machine.shape.kind === "oci" ? "init asks its command to end" : "its system is asked to shut down, as if its power button were pressed";
+  const how = machine.shape.kind === "oci" ? "Init asks its command to end" : "Its system is asked to shut down";
   return (
     <Sheet title={`Stop ${name}`} breadth="narrow" close={back}>
       <Form
@@ -30,9 +30,9 @@ export function Stop({ machine, back }: { machine: Placed; back: () => void }) {
         failure={failure}
       >
         <Section title="What happens">
-          <p className="text-body text-text">{`Unless you end it at once, ${how}. If it has not stopped once the time below has passed, it is ended. Whatever is in its memory is lost, including a hibernated machine's. Its disks keep what was written to them, and it can be started again from its boot disk.`}</p>
+          <p className="text-body text-text">{`${how}, and it is ended when the time below runs out. Memory is lost; disks are kept.`}</p>
         </Section>
-        <SwitchField label="End it at once" on={force} set={setForce} says="Like pulling the plug: nothing inside gets a chance to shut down, and anything not yet written to its disks is lost." />
+        <SwitchField label="End it at once" on={force} set={setForce} says="Like pulling the plug: nothing inside can shut down, and unwritten data is lost." />
         {!force && <NumberField label="Time to shut down" unit="seconds" holds={grace} set={setGrace} least={0} hint="Defaults to 10 seconds." />}
       </Form>
     </Sheet>

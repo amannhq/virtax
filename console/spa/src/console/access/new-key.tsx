@@ -44,10 +44,10 @@ export function NewKey() {
       <Sheet title="Your new key" breadth="narrow" close={close}>
         <div className="flex flex-col gap-l">
           <Callout tone="warning" title="Copy the secret now">
-            This is the only time the secret is shown. The cluster does not store it, so it cannot be shown again, here or anywhere else. If you lose it, revoke this key and make a new one.
+            This is the only time the secret is shown. If you lose it, revoke this key and make a new one.
           </Callout>
           <CopyText value={made.secret} showing="secret" />
-          <p className="text-muted">Give it to the program as its API key. Anyone with the secret can do everything you can, so store it as you would a password.</p>
+          <p className="text-muted">Give it to the program as its API key. Anyone who has it can do everything you can.</p>
           <div>
             <Button emphasis="primary" does={close}>
               Done
@@ -76,7 +76,7 @@ export function NewKey() {
           nudge();
         }}
       >
-        <Section title="How long it works" says="A key with an expiry date stops working automatically on that day. You can revoke it at any time before then.">
+        <Section title="How long it works" says="The key stops working on that day. You can revoke it any time before.">
           <div className="flex flex-col gap-l">
             <SelectField<Lasting>
               label="Expires"

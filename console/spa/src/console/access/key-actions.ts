@@ -19,7 +19,7 @@ export function keyActions(key: ApiKey): (Action | "line")[] {
       does: () => revoked(key),
       asks: {
         title: `Revoke the key ${name}?`,
-        says: "Every program that calls with it is refused from this moment on. A revoked key never works again; make a new one if a program still needs one.",
+        says: "Every program that calls with it is refused from now on. A revoked key never works again.",
         confirm: "Revoke key",
       },
       done: `Revoked ${name}`,

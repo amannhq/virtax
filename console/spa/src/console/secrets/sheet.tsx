@@ -81,7 +81,7 @@ export function StoreSheet({ id }: { id: StoreId }) {
           select={setSelected}
           empty={{
             title: "No secrets in this store yet",
-            says: "A secret has a name and a value. Once set, the value is stored encrypted and is only given to what refers to the secret by its store and name.",
+            says: "A secret has a name and a value. The value is stored encrypted and never shown again.",
             first: { label: "Add a secret", does: () => open("set") },
           }}
           again={store.again}
