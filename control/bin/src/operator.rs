@@ -116,6 +116,20 @@ pub async fn empty(config: &Path, layer: String) -> anyhow::Result<()> {
     }
 }
 
+pub async fn compact(config: &Path) -> anyhow::Result<()> {
+    let mut nodes = nodes(config)?;
+    let answer = nodes
+        .compact(virtax_cluster::proto::CompactRequest {})
+        .await
+        .context("the control node did not compact its log")?
+        .into_inner();
+    println!(
+        "the state is kept as a snapshot at {} and the log is purged up to {}",
+        answer.snapshot, answer.purged
+    );
+    Ok(())
+}
+
 pub async fn revoke(config: &Path, key: String) -> anyhow::Result<()> {
     let outcome = propose(
         config,

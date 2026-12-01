@@ -1,3 +1,4 @@
+use openraft::async_runtime::watch::WatchReceiver;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -252,6 +253,51 @@ impl nodes_server::Nodes for Nodes {
             );
         }
         Ok(Response::new(UsageAnswer {}))
+    }
+
+    async fn compact(
+        &self,
+        _request: Request<crate::proto::CompactRequest>,
+    ) -> Result<Response<crate::proto::CompactAnswer>, Status> {
+        let raft = self.proposer.raft.as_ref().ok_or_else(|| {
+            Status::unimplemented("this node keeps no copy of the cluster's state")
+        })?;
+        let applied = raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .map(|log| log.index)
+            .ok_or_else(|| Status::failed_precondition("nothing is applied yet"))?;
+        let fatal = |error: openraft::errors::Fatal<crate::raft::Types>| {
+            Status::internal(error.to_string())
+        };
+        raft.trigger().snapshot().await.map_err(fatal)?;
+        let patience = Some(std::time::Duration::from_secs(60));
+        raft.wait(patience)
+            .metrics(
+                |metrics| {
+                    metrics
+                        .snapshot
+                        .is_some_and(|snapshot| snapshot.index >= applied)
+                },
+                "the snapshot reaches what is applied",
+            )
+            .await
+            .map_err(|error| Status::deadline_exceeded(error.to_string()))?;
+        raft.trigger().purge_log(applied).await.map_err(fatal)?;
+        let purged = raft
+            .wait(patience)
+            .metrics(
+                |metrics| metrics.purged.is_some_and(|purged| purged.index >= applied),
+                "the log is purged up to the snapshot",
+            )
+            .await
+            .map_err(|error| Status::deadline_exceeded(error.to_string()))?;
+        tracing::info!(applied, "the log is purged up to a snapshot of the state");
+        Ok(Response::new(crate::proto::CompactAnswer {
+            snapshot: purged.snapshot.map_or(0, |log| log.index),
+            purged: purged.purged.map_or(0, |log| log.index),
+        }))
     }
 
     async fn keys(

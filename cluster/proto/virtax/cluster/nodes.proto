@@ -11,6 +11,7 @@ service Nodes {
   rpc Usage(UsageRequest) returns (UsageAnswer);
   rpc Here(HereRequest) returns (HereAnswer);
   rpc Keys(KeysRequest) returns (KeysAnswer);
+  rpc Compact(CompactRequest) returns (CompactAnswer);
 }
 
 message ProposeRequest {
@@ -49,6 +50,13 @@ message KeysRequest {
 
 message KeysAnswer {
   repeated ApiKey keys = 1;
+}
+
+message CompactRequest {}
+
+message CompactAnswer {
+  uint64 snapshot = 1;
+  uint64 purged = 2;
 }
 
 message NoLeader {}
