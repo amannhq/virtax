@@ -1,7 +1,17 @@
+import { existsSync, writeFileSync } from "node:fs";
 import { api, describeFailure, reach, watchCalls } from "./reach.js";
 
 let target = api();
-const createKey = process.argv.includes("--create-key");
+const flag = process.argv.indexOf("--create-key");
+const keyFile = flag < 0 ? undefined : process.argv[flag + 1];
+if (flag >= 0 && (keyFile === undefined || keyFile.startsWith("-"))) {
+  console.error("error: --create-key needs the file to keep the new key's secret in, such as --create-key ~/wt/sdk-key");
+  process.exit(2);
+}
+if (keyFile !== undefined && existsSync(keyFile)) {
+  console.error(`error: ${keyFile} already exists; a key's secret is never written over`);
+  process.exit(2);
+}
 const calls = watchCalls();
 console.log(`smoke: ${target.host}:${target.port}, ${target.key === undefined ? "no API key" : "with an API key"}`);
 
@@ -12,11 +22,11 @@ let client = await reach(target).catch((error: unknown) => {
 });
 console.log("ok    connect");
 
-if (createKey) {
+if (keyFile !== undefined) {
   try {
     const { key, secret } = await client.access.createKey({ name: "try/smoke" });
-    console.log(`ok    access.createKey: ${key.id}`);
-    console.log(`        VIRTAX_API_KEY=${secret}`);
+    writeFileSync(keyFile, `${secret}\n`, { mode: 0o600, flag: "wx" });
+    console.log(`ok    access.createKey: ${key.id}, its secret is in ${keyFile}`);
     target = { ...target, key: secret };
     await client.close();
     client = await reach(target);

@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { control, type Control } from "./control.js";
 
@@ -30,14 +33,19 @@ test("try/smoke connects and lists machines, networks and disks", async () => {
   expect(code).toBe(0);
 });
 
-test("try/smoke --create-key makes the first key and goes on with it", async () => {
-  const child = Bun.spawn(["bun", "try/smoke", "--create-key"], {
+test("try/smoke --create-key makes a key, keeps its secret in a file of its own and goes on with it", async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "sdk-key-")), "key");
+  const child = Bun.spawn(["bun", "try/smoke", "--create-key", file], {
     cwd: `${import.meta.dir}/..`,
     env: { ...process.env, VIRTAX_API: `127.0.0.1:${cluster.server.port}`, VIRTAX_API_KEY: "" },
     stdout: "pipe",
   });
   const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-  expect(output).toMatch(/ok    access\.createKey: key_\S+\n        VIRTAX_API_KEY=vx_\S+\n/);
+  const secret = readFileSync(file, "utf8");
+  expect(secret).toMatch(/^vx_\S+\n$/);
+  expect(statSync(file).mode & 0o777).toBe(0o600);
+  expect(output).not.toContain(secret.trim());
+  expect(output).toContain(`its secret is in ${file}`);
   expect(output).toContain("ok    connect with the new key");
   expect(output).toContain("ok    disk.list: ");
   expect(code).toBe(0);
