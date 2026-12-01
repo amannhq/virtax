@@ -1,0 +1,120 @@
+#!/bin/bash
+. "$(dirname "$0")/demo/common"
+. "$(dirname "$0")/joined"
+remote=/var/tmp/virtax-worker
+keeps=/var/tmp/virtax-worker-keep
+action=${1:-}
+host=${2:-worker-1}
+
+case "$action" in
+up | status | down) ;;
+*)
+    echo "usage: $(basename "$0") up|status|down [HOST]" >&2
+    exit 2
+    ;;
+esac
+
+node_up() {
+    local node=$1 at=$2
+    . "$bin/node.env"
+    keep_dir=$keeps/$node
+    module_up
+    identity "$node"
+    storage_up "$node"
+    worker_joined_up "$node" "$at"
+    say "$node stays up until 'node down'; its logs are under $remote/run/$node"
+}
+
+node_status() {
+    local node=$1 directory
+    directory=$(worker_dir "$node")
+    if [ ! -f "$bin/node.env" ]; then
+        rmdir "$remote/run" "$remote" 2>/dev/null
+        say "nothing of virtax-worker is on this host"
+        return 0
+    fi
+    . "$bin/node.env"
+    local file
+    for file in "$remote/run/$node/storage.pid" "$directory/worker.pid"; do
+        if [ -f "$file" ] && kill -0 "$(cat "$file")" 2>/dev/null; then
+            say "$(basename "$file" .pid) runs (pid $(cat "$file"))"
+        else
+            say "$(basename "$file" .pid) does not run"
+        fi
+    done
+    say "vmm processes: $(ls "$directory"/vmm/*.sock 2>/dev/null | wc -l), taps: $(ip -o link show | grep -c 'virtax-x'), module: $(grep -c '^virtax_host ' /proc/modules)"
+    say "$node as the cluster has it: $(api cluster Node "{\"node\": \"$node\"}" 2>&1 | jq -c . 2>/dev/null)"
+    api machine List "{\"on\": \"$node\"}" 2>/dev/null | jq -r '.machines[]? | "virtax-demo: machine \(.id) \(.name // "") \(.phase // "PHASE_STOPPED") wanted \(.wanted // "PHASE_STOPPED")"'
+    tail -n 5 "$directory/worker.log" 2>/dev/null
+}
+
+node_down() {
+    local node=$1 directory pid exe
+    directory=$(worker_dir "$node")
+    set +e
+    if [ -f "$bin/node.env" ]; then
+        . "$bin/node.env"
+        if api cluster Leave "{\"node\": \"$node\"}" >/dev/null 2>&1; then
+            say "$node left the cluster"
+            rm -rf "$keeps/$node"
+            rmdir "$keeps" 2>/dev/null
+        else
+            say "$node is still a member of the cluster (it has machines placed on it): its copy of the cluster's state stays in $keeps/$node for the next 'node up'"
+        fi
+    fi
+    ended "$directory/worker.pid"
+    vmms_down "$node"
+    for pid in $(ls /proc | grep -E '^[0-9]+$'); do
+        exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue
+        case "$exe" in
+        "$bin"/*) kill "$pid" 2>/dev/null ;;
+        esac
+    done
+    sleep 2
+    for pid in $(ls /proc | grep -E '^[0-9]+$'); do
+        exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue
+        case "$exe" in
+        "$bin"/*) kill -9 "$pid" 2>/dev/null ;;
+        esac
+    done
+    for device in $(ip -o link show | grep -oE 'virtax-x[0-9a-f]+' | sort -u); do
+        ip link del "$device" 2>/dev/null
+    done
+    if grep -q '^virtax_host ' /proc/modules; then
+        rmmod virtax_host && say "the host module is unloaded"
+    fi
+    rm -rf "$remote"
+    say "down: $(ls -d $remote 2>/dev/null | wc -l) directories, $(ip -o link show | grep -c 'virtax-x') taps, module $(grep -c '^virtax_host ' /proc/modules) loaded, $(for p in /proc/[0-9]*; do readlink "$p/exe"; done 2>/dev/null | grep -c "^$bin/") processes of ours"
+}
+
+there() {
+    local steps=$1
+    shift
+    {
+        echo "over_the_limit= memory_mib=$memory_mib touch_mib=0"
+        sed "s|/var/tmp/virtax-stand-in|$remote|g" "$demo/on-host"
+        echo "trap - EXIT"
+        echo "keeps=$keeps"
+        declare -f $joined_helpers node_up node_status node_down
+        printf '%q ' "$steps" "$@"
+        echo
+    } | ssh "$host" "sudo bash -s"
+}
+
+case "$action" in
+up)
+    build
+    guest
+    from_the_control_node
+    ship "$host"
+    ship_control "$host"
+    echo "control_at=$control_at library=$library" | ssh "$host" "cat >$remote/bin/node.env"
+    there node_up "$host" "${addresses[$host]}"
+    ;;
+status)
+    there node_status "$host"
+    ;;
+down)
+    there node_down "$host"
+    ;;
+esac
