@@ -91,7 +91,7 @@ worker_gone() {
 
 lifecycle() {
     local node=$1 address=192.168.79.2
-    trap 'worker_gone; cleanup' EXIT
+    trap 'set +e; worker_gone; cleanup' EXIT
     module_up
     worker_up "$node"
     base_image
