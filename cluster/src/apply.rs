@@ -123,6 +123,7 @@ named! {
     model::Disk => "virtax.machine.Disk",
     model::Point => "virtax.machine.Point",
     model::SecretStore => "virtax.machine.SecretStore",
+    model::RegistryCredential => "virtax.machine.RegistryCredential",
     proto::Placed => "virtax.cluster.Placed",
     proto::Wanted => "virtax.cluster.Wanted",
     proto::Member => "virtax.cluster.Member",
@@ -163,6 +164,8 @@ failures! {
     model::NoInit => "virtax.machine.NoInit", Conflict, "nothing of virtax runs inside an efi machine";
     model::NoSuchStore => "virtax.machine.NoSuchStore", Missing, "no such secret store";
     model::NoSuchSecret => "virtax.machine.NoSuchSecret", Missing, "no such secret";
+    model::NoSuchCredential => "virtax.machine.NoSuchCredential", Missing, "no such registry credential";
+    model::OtherRegistry => "virtax.machine.OtherRegistry", Invalid, "the credential is for another registry than the image's";
     model::SecretInUse => "virtax.machine.SecretInUse", Conflict, "something still refers to the secret";
     model::StoreInUse => "virtax.machine.StoreInUse", Conflict, "something still refers to a secret in the store";
     model::OverLimit => "virtax.machine.OverLimit", Invalid, "a name, a label or a tag is longer than it may be, or there are too many";
@@ -258,6 +261,7 @@ described_things!(
     model::Disk,
     model::Point,
     model::SecretStore,
+    model::RegistryCredential,
     proto::Placed,
     proto::ApiKey,
     proto::PublicPort,
@@ -377,9 +381,9 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::HoldAddresses(hold) => hold_addresses(state, hold),
         Change::Built(built) => self::built(state, built),
         Change::Capacity(change) => place::capacity(state, change),
-        Change::CreateCredential(_) | Change::UpdateCredential(_) | Change::RemoveCredential(_) => {
-            Err(malformed("a change this build does not apply yet"))
-        }
+        Change::CreateCredential(change) => registries::create(state, change),
+        Change::UpdateCredential(change) => registries::change(state, change),
+        Change::RemoveCredential(change) => registries::remove(state, change),
         Change::CertificateIssued(issued) => public::certificate_issued(state, issued),
         Change::CertificateFailed(failed) => public::certificate_failed(state, failed),
         Change::AcmeAccount(account) => public::acme_account(state, account),
@@ -770,6 +774,10 @@ fn settle_drains(state: &mut proto::State) {
 fn fresh_id(state: &proto::State, id: &str) -> Result<(), Refusal> {
     given(id, "a new id")?;
     let taken = state.networks.iter().any(|thing| thing.id == id)
+        || state
+            .credentials
+            .iter()
+            .any(|kept| kept.credential.as_ref().is_some_and(|thing| thing.id == id))
         || state.disks.iter().any(|thing| thing.id == id)
         || state.machines.iter().any(|thing| thing.id == id)
         || state.points.iter().any(|thing| thing.id == id)
@@ -953,10 +961,19 @@ fn disk_from_image(state: &mut proto::State, change: proto::DiskFromImage) -> Ap
     {
         secret_exists(state, secret)?;
     }
+    let credentials = match change.credential.as_str() {
+        "" => change.credentials,
+        _ if change.credentials.is_some() => {
+            return Err(malformed(
+                "a credential or a user name and a password, not both",
+            ));
+        }
+        credential => Some(registries::signs_in(state, credential, &change.image)?),
+    };
     state.making.push(proto::Making {
         disk: change.id.clone(),
         from: Some(proto::making::From::Image(change.image)),
-        credentials: change.credentials,
+        credentials,
         digest: String::new(),
     });
     let disk = model::Disk {
@@ -2237,7 +2254,7 @@ fn refers_to_secret(state: &proto::State, secret: &model::SecretRef) -> bool {
         environment.env.values().any(|value| {
             matches!(&value.env_value, Some(model::env_value::EnvValue::Secret(named)) if named == secret)
         }) || environment.files.iter().any(|file| file.secret.as_ref() == Some(secret))
-    })
+    }) || registries::refers_to(state, secret)
 }
 
 fn refers_to_store(state: &proto::State, store: &model::SecretStore) -> bool {
@@ -2802,6 +2819,10 @@ mod order;
 #[cfg(test)]
 mod order_tests;
 mod place;
+mod registries;
+pub use registries::{registry, registry_of};
+#[cfg(test)]
+mod registries_tests;
 
 pub fn memory_given(state: &proto::State, worker: &str) -> u64 {
     place::given_to(state, worker)

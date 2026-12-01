@@ -37,6 +37,7 @@ mod point;
 mod port;
 mod range;
 mod reach;
+mod registry;
 mod secret;
 mod services;
 mod signing;
@@ -59,6 +60,7 @@ use virtax_control_api::network::network_server::NetworkServer;
 use virtax_control_api::point::point_server::PointServer;
 use virtax_control_api::port::port_server::PortServer;
 use virtax_control_api::range::range_server::RangeServer;
+use virtax_control_api::registry::registry_credential_server::RegistryCredentialServer;
 use virtax_control_api::secret::secret_server::SecretServer;
 use virtax_control_api::zone::zone_server::ZoneServer;
 
@@ -152,6 +154,7 @@ async fn run(config: PathBuf) -> anyhow::Result<()> {
                 .add_service(gate.layer(IssuerServer::new(api.clone())))
                 .add_service(gate.layer(CertificateServer::new(api.clone())))
                 .add_service(gate.layer(SecretServer::new(api.clone())))
+                .add_service(gate.layer(RegistryCredentialServer::new(api.clone())))
                 .add_service(gate.layer(AccessServer::new(api.clone())))
                 .add_service(gate.layer(HostServiceServer::new(api.clone())))
                 .add_service(gate.layer(GuestServiceServer::new(api.clone())))

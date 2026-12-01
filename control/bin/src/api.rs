@@ -78,6 +78,7 @@ pub enum Kind {
     Attempt,
     Nonce,
     Pairing,
+    Credential,
 }
 
 impl Kind {
@@ -95,6 +96,7 @@ impl Kind {
             Self::Zone => "zon",
             Self::Store => "sto",
             Self::Key => "key",
+            Self::Credential => "rgc",
             Self::Layer => "lyr",
             Self::Attempt => "att",
             Self::Nonce => "non",

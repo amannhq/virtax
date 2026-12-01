@@ -545,6 +545,17 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
     );
     changes(
         &mut events,
+        changed::Of::Credential,
+        &before.credentials,
+        &after.credentials,
+        |kept| {
+            kept.credential
+                .as_ref()
+                .map_or("", |credential| credential.id.as_str())
+        },
+    );
+    changes(
+        &mut events,
         changed::Of::Port,
         &before.ports,
         &after.ports,

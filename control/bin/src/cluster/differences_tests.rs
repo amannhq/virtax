@@ -332,3 +332,45 @@ fn everything_removed_says_gone() {
         );
     }
 }
+
+#[test]
+fn a_credential_says_when_it_is_made_changed_or_gone_and_never_its_password() {
+    let kept = |username: &str, sealed: Vec<u8>| virtax_cluster::proto::KeptCredential {
+        credential: Some(virtax_machine::proto::RegistryCredential {
+            id: String::from("rgc_1"),
+            username: String::from(username),
+            ..Default::default()
+        }),
+        sealed,
+    };
+    let none = State::default();
+    let one = State {
+        credentials: vec![kept("laur", vec![1, 2, 3])],
+        ..Default::default()
+    };
+    let other = State {
+        credentials: vec![kept("laur", vec![4, 5, 6])],
+        ..Default::default()
+    };
+    let renamed = State {
+        credentials: vec![kept("bot", vec![1, 2, 3])],
+        ..Default::default()
+    };
+    for (before, after, gone) in [
+        (&none, &one, false),
+        (&one, &other, false),
+        (&one, &renamed, false),
+        (&one, &none, true),
+    ] {
+        let events = differences(before, after);
+        assert_eq!(
+            changed(&events),
+            [(Of::Credential, String::from("rgc_1"), gone)]
+        );
+        let said = format!("{events:?}");
+        assert!(
+            !said.contains("[1, 2, 3]") && !said.contains("[4, 5, 6]"),
+            "{said}"
+        );
+    }
+}
