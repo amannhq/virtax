@@ -107,13 +107,14 @@ export class Disks$ implements Disks {
 
 function ociImage(raw: W): OciImage {
   const says: W = raw["says"] ?? {};
-  const defaults: { command: string[]; args: string[]; env: Record<string, string>; workdir?: string; user?: string } = {
+  const defaults: { command: string[]; args: string[]; env: Record<string, string>; workdir?: string; user?: string; stopSignal?: string } = {
     command: says["command"] ?? [],
     args: says["args"] ?? [],
     env: { ...(says["env"] ?? {}) },
   };
   if (present(says, "workdir")) defaults.workdir = says["workdir"];
   if (present(says, "user")) defaults.user = says["user"];
+  if (present(says, "stop_signal") && says["stop_signal"]) defaults.stopSignal = says["stop_signal"];
   const image: { kind: "oci"; disk: DiskId; reference?: string; digest?: string; defaults: typeof defaults } = { kind: "oci", disk: outward("disk", raw["id"]), defaults };
   if (present(says, "image") && says["image"] !== "") image.reference = says["image"];
   if (present(says, "digest") && says["digest"] !== "") image.digest = says["digest"];
