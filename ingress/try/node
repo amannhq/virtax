@@ -5,6 +5,7 @@ cd "$(dirname "$0")/../.."
 host=ctl-0
 control_dir=${CONTROL_DIR:-/var/tmp/virtax-control}
 control_api=${CONTROL_API:-10.20.63.10:7400}
+key_file=${KEY_FILE:-/var/tmp/virtax-run-key}
 device=${DEVICE:-eno2.2063}
 ports=${PORTS_ADDRESS:-10.20.63.100}
 hosts=${HOSTS_ADDRESS:-10.20.63.101}
@@ -22,7 +23,7 @@ remote() {
 }
 
 api() {
-    remote "cd $control_dir && ./grpcurl -plaintext -import-path proto -proto virtax/control/cluster.proto $([ -n "${2:-}" ] && printf -- "-d '%s'" "$2") $control_api virtax.control.cluster.Cluster/$1"
+    remote "cd $control_dir && ./grpcurl -plaintext -H \"authorization: Bearer \$(cat $key_file)\" -import-path proto -proto virtax/control/cluster.proto $([ -n "${2:-}" ] && printf -- "-d '%s'" "$2") $control_api virtax.control.cluster.Cluster/$1"
 }
 
 up() {
