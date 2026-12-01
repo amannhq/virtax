@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
@@ -17,7 +18,7 @@ use virtax_control_api::cluster::{
     NodeRequest, NodesAnswer, NodesRequest, UndrainRequest, event, node_answer,
 };
 
-use crate::api::{Api, now};
+use crate::api::Api;
 use crate::failure;
 
 fn no_such_node(node: &str) -> Status {
@@ -196,31 +197,15 @@ impl Service for Api {
     ) -> Result<Response<Stream_<Event>>, Status> {
         let request = request.into_inner();
         let follow = request.follow.unwrap_or(true);
-        let repository = std::sync::Arc::clone(self.cluster.repository());
+        let log = Arc::clone(&self.events);
+        let mut seen = request.after.unwrap_or_else(|| log.upto());
+        let mut latest = log.watch();
         let (send, receive) = mpsc::channel(64);
         tokio::spawn(async move {
-            let (_, mut before) = repository.agreed();
-            if !follow {
-                return;
-            }
-            let mut position = virtax_cluster::Position::default();
             loop {
-                let Some((at, after)) = repository
-                    .until(|_| {
-                        let (at, state) = repository.agreed();
-                        (at > position).then_some((at, state))
-                    })
-                    .await
-                else {
-                    break;
-                };
-                position = at;
-                for what in differences(&before, &after) {
-                    let event = Event {
-                        at: at.0,
-                        time: Some(now()),
-                        what: Some(what),
-                    };
+                latest.borrow_and_update();
+                let (events, upto) = log.since(seen);
+                for event in events {
                     if !about(&event, request.machine.as_deref(), request.node.as_deref()) {
                         continue;
                     }
@@ -228,7 +213,10 @@ impl Service for Api {
                         return;
                     }
                 }
-                before = after;
+                seen = upto;
+                if !follow || latest.changed().await.is_err() {
+                    return;
+                }
             }
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(receive))))
@@ -261,7 +249,7 @@ fn by_id<T>(things: &[T], id: impl Fn(&T) -> &str) -> BTreeMap<&str, &T> {
     things.iter().map(|thing| (id(thing), thing)).collect()
 }
 
-fn differences(before: &State, after: &State) -> Vec<event::What> {
+pub fn differences(before: &State, after: &State) -> Vec<event::What> {
     use event::What;
     use virtax_control_api::cluster::{
         Changed, DiskCreated, DiskReady, DiskRemoved, MachineCreated, MachineMoved, MachinePhase,

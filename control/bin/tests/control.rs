@@ -373,9 +373,11 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
             .unwrap();
 
         let mut seen = Vec::new();
+        let mut first = None;
         tokio::time::timeout(PATIENCE, async {
             while let Some(event) = events.next().await {
                 let event = event.unwrap();
+                first.get_or_insert(event.at);
                 seen.push(event.what.clone());
                 if matches!(event.what, Some(cluster::event::What::MachineRemoved(_))) {
                     break;
@@ -396,6 +398,26 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
             what,
             Some(cluster::event::What::MachinePhase(phase)) if phase.to == Phase::Running as i32
         )));
+
+        let mut again = cluster
+            .events(cluster::EventsRequest {
+                after: first.map(|at| at - 1),
+                follow: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut replayed = Vec::new();
+        tokio::time::timeout(PATIENCE, async {
+            while let Some(event) = again.next().await {
+                replayed.push(event.unwrap().what);
+            }
+        })
+        .await
+        .expect("what happened is told again, and the stream ends");
+        assert!(replayed.len() >= seen.len());
+        assert_eq!(replayed[..seen.len()], seen[..]);
 
         drop((networks, disks, machines, cluster, events, up, secrets));
         assert!(running.stop().await.success());
