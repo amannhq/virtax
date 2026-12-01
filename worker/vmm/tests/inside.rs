@@ -352,6 +352,17 @@ async fn reaches_inside_a_machine_through_its_vmm() {
     println!("virtax-try: uname -a: {}", uname.output.trim());
     assert_eq!(uname.exited, Some(init::exited::Exited::Code(0)));
     assert!(uname.output.starts_with("Linux "), "{}", uname.output);
+    let logged = exec(
+        &mut vmm,
+        command(&["sh", "-c", "dmesg | grep virtax-init | tail -3"]),
+        &[],
+    )
+    .await;
+    println!(
+        "virtax-try: the kernel's log has init's lines: {}",
+        logged.output.trim().replace('\n', " | ")
+    );
+    assert!(logged.output.contains("virtax-init: "), "{}", logged.output);
     let hostname = exec(&mut vmm, command(&["hostname"]), &[]).await;
     println!("virtax-try: hostname: {}", hostname.output.trim());
     assert_eq!(hostname.output.trim(), "virtax-inside");
