@@ -31,8 +31,8 @@ async fn main() -> ExitCode {
 
 async fn run(flags: Flags) -> anyhow::Result<()> {
     let storage = Storage::new(&flags.storage, tokio::runtime::Handle::current());
-    let orders = Orders::new(storage, flags.assets);
     let stop = virtax_program::stop_on_signals()?;
+    let orders = Orders::new(storage, flags.assets, stop.clone());
     let served = virtax_program::serve_unix(
         Server::builder().add_service(VmmServer::new(orders.clone())),
         &flags.orders,

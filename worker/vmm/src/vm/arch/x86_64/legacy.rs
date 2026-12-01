@@ -39,7 +39,7 @@ impl Device for Power {
             2 if value == RESET_VALUE => Ending::Reset,
             _ => return,
         };
-        tracing::debug!(?ending, "the machine asks to end");
+        tracing::info!(?ending, "the machine asks to end");
         let _ = self.endings.send(ending);
     }
 }
