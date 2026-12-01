@@ -511,18 +511,28 @@ fn apply_brings_every_map_the_routes_and_the_addresses_to_the_routes_given() {
         assert_eq!((nets[0].1.place, nets[0].1.at), (underlay(INGRESS), 6));
 
         let missing = Routes {
-            nets: vec![NetRoute {
-                place: Place::Here {
-                    tap: tap("vx-none"),
+            nets: vec![
+                NetRoute {
+                    address: Ipv4Addr::new(10, 1, 2, 9),
+                    place: Place::Here {
+                        tap: tap("vx-none"),
+                    },
+                    ..given.nets[0].clone()
                 },
-                ..given.nets[0].clone()
-            }],
+                older.nets[0].clone(),
+            ],
             ..given.clone()
         };
         assert!(matches!(
             network.apply(&missing),
             Err(crate::Error::NoTap(_))
         ));
+        let nets: Vec<(Address, maps::Net)> = ordered(&mut network, names::NETS);
+        assert_eq!(
+            nets.iter().map(|(address, _)| *address).collect::<Vec<_>>(),
+            [older.nets[0].address.octets()],
+            "a net whose tap is missing leaves the others routed"
+        );
     });
 }
 

@@ -79,8 +79,12 @@ impl Memory for FakeMemory {
     }
 
     fn receive(&self, layer: &MemoryLayerName, _: u64) -> anyhow::Result<()> {
-        self.0.lock().unwrap().layers.insert(layer.clone());
-        Ok(())
+        match self.0.lock().unwrap().layers.insert(layer.clone()) {
+            true => Ok(()),
+            false => bail!(
+                "memory layer {layer} cannot be received: a layer of memory has this name already"
+            ),
+        }
     }
 
     fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome> {
