@@ -1183,12 +1183,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                             silence.as_secs()
                         );
                     }
+                    let again: Vec<Order> = unanswered
+                        .into_iter()
+                        .filter(Order::is_repeatable)
+                        .collect();
                     tracing::warn!(
                         what,
-                        orders = unanswered.len(),
-                        "the storage server said nothing for {silence:?}; what it did not answer is ordered again"
+                        orders = again.len(),
+                        "the storage server said nothing for {silence:?}; what it did not answer and may be given again is ordered again"
                     );
-                    for order in unanswered {
+                    for order in again {
                         self.parts.link.order(order);
                     }
                     ordered_again = Instant::now();
