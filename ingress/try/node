@@ -1,0 +1,111 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+host=ctl-0
+control_dir=${CONTROL_DIR:-/var/tmp/virtax-control}
+control_api=${CONTROL_API:-10.20.63.10:7400}
+device=${DEVICE:-eno2.2063}
+ports=${PORTS_ADDRESS:-10.20.63.100}
+hosts=${HOSTS_ADDRESS:-10.20.63.101}
+place=/var/tmp/virtax-ingress/node
+name=${NAME:-virtax-ingress-0}
+at=${AT:-10.20.63.11}
+dns_name=${DNS_NAME:-ns1.ingress.virtax.test}
+
+say() {
+    printf '\n== %s\n' "$*"
+}
+
+remote() {
+    ssh "$host" "$@"
+}
+
+api() {
+    remote "cd $control_dir && ./grpcurl -plaintext -import-path proto -proto virtax/control/cluster.proto $([ -n "${2:-}" ] && printf -- "-d '%s'" "$2") $control_api virtax.control.cluster.Cluster/$1"
+}
+
+up() {
+    if [ -z "${BINARY:-}" ]; then
+        say "building virtax-ingress"
+        cargo build --release -p virtax-ingress
+    fi
+    remote "mkdir -p $place"
+    scp -q "${BINARY:-target/release/virtax-ingress}" "$host:$place/virtax-ingress.new"
+    remote "mv $place/virtax-ingress.new $place/virtax-ingress"
+
+    say "the node's own address $at, and the outside addresses $ports and $hosts, on $device"
+    for address in "$at" "$ports" "$hosts"; do
+        remote "ip -o addr show dev $device | grep -q ' $address/' || sudo ip addr add $address/32 dev $device"
+    done
+    remote "ip -o -4 addr show dev $device"
+
+    say "the configuration: the control node's common part, and this node's own"
+    remote bash -s -- "$control_dir/ctl-0.toml" "$place" "$name" "$at" "$ports" "$hosts" "$dns_name" <<'SCRIPT'
+set -euo pipefail
+control=$1 place=$2 name=$3 at=$4 ports=$5 hosts=$6 dns_name=$7
+{
+    sed -n '/^\[common\]/,/^\[/{/^\[own\]/d;p}' "$control"
+    printf '[own]\nname = "%s"\nat = "%s"\nlisten = "%s"\naddresses = ["%s", "%s"]\ndns = { address = "%s", name = "%s" }\nkeep = "%s/keep"\n' \
+        "$name" "$at" "$at" "$ports" "$hosts" "$hosts" "$dns_name" "$place"
+} > "$place/ingress.toml"
+chmod 600 "$place/ingress.toml"
+grep -v -E '^(kek|node_key) *=' "$place/ingress.toml"
+SCRIPT
+
+    say "joining the cluster as an ingress node"
+    api Join "{\"node\": {\"ingress\": {\"name\": \"$name\", \"at\": \"$at\"}}}" || true
+
+    say "starting the ingress node"
+    stop_node
+    remote "cd $place && sudo setsid -f env VIRTAX_LOG=info ./virtax-ingress --config ingress.toml < /dev/null > ingress.log 2>&1; sleep 0.5; pgrep -f '^./virtax-ingress --config ingress.toml' | head -1 > $place/ingress.pid"
+    sleep 3
+    status
+}
+
+stop_node() {
+    remote bash -s -- "$place" <<'SCRIPT' || true
+place=$1
+if [ -s "$place/ingress.pid" ]; then
+    pid=$(cat "$place/ingress.pid")
+    sudo kill "$pid" 2>/dev/null
+    for _ in $(seq 100); do
+        sudo kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    sudo kill -9 "$pid" 2>/dev/null
+    rm -f "$place/ingress.pid"
+fi
+true
+SCRIPT
+}
+
+status() {
+    say "the node's log"
+    remote "sed 's/\x1b\[[0-9;]*m//g' $place/ingress.log | grep -v openraft | tail -15"
+    say "what it listens on"
+    remote "sudo ss -ltnup | grep -E '$ports|$hosts|$at' || true"
+    say "the control node's nodes"
+    api Nodes
+}
+
+down() {
+    say "leaving the cluster"
+    api Leave "{\"node\": \"$name\"}" || true
+    stop_node
+    say "removing $at, $ports, $hosts and $place"
+    for address in "$at" "$ports" "$hosts"; do
+        remote "sudo ip addr del $address/32 dev $device 2>/dev/null || true"
+    done
+    remote "sudo rm -rf $place; rmdir --ignore-fail-on-non-empty $(dirname $place) 2>/dev/null || true"
+}
+
+case "${1:-}" in
+    up) up ;;
+    status) status ;;
+    down) down ;;
+    *)
+        echo "usage: $0 up|status|down" >&2
+        exit 2
+        ;;
+esac
