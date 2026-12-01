@@ -88,6 +88,7 @@ async fn report(
         change: Some(Change {
             change: Some(change::Change::Reported(Reported {
                 reported: Some(what),
+                ..Default::default()
             })),
         }),
     })

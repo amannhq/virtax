@@ -19,6 +19,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
+            ..Default::default()
         })),
     )
 }

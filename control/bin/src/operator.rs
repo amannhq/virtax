@@ -104,6 +104,7 @@ pub async fn empty(config: &Path, layer: String) -> anyhow::Result<()> {
         config,
         change::Change::Reported(Reported {
             reported: Some(reported::Reported::Empty(layer.clone())),
+            ..Default::default()
         }),
     )
     .await?;
