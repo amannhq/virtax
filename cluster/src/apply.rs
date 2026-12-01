@@ -355,6 +355,7 @@ pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
     match applied {
         Ok(answer) => {
             public::settle_hosts(state);
+            pool::collect(state);
             Outcome::Done(answer)
         }
         Err(refusal) => Outcome::Refused(refusal),
@@ -1512,6 +1513,7 @@ fn remove_machine(state: &mut proto::State, change: proto::RemoveMachine) -> App
     state
         .regions
         .retain(|region| region.machine != change.machine);
+    state.taken.retain(|known| known.machine != change.machine);
     public::forget_machine(state, &change.machine);
     settle_drains(state);
     Ok(removed(change.machine))
@@ -2135,6 +2137,7 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
                     point: taken.point.clone(),
                     taken: Some(of),
                     kept: false,
+                    machine: String::new(),
                 }),
             }
             let hidden = !state.points.iter().any(|point| point.id == taken.point);
@@ -2144,7 +2147,18 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
                     .iter_mut()
                     .find(|machine| machine.wanted() == Phase::Hibernated && machine.from.is_none())
             {
-                machine.from = Some(taken.point);
+                machine.from = Some(taken.point.clone());
+                let owner = machine.id.clone();
+                state
+                    .taken
+                    .retain(|known| known.machine != owner || known.point == taken.point);
+                if let Some(known) = state
+                    .taken
+                    .iter_mut()
+                    .find(|known| known.point == taken.point)
+                {
+                    known.machine = owner;
+                }
             }
             settle_points(state);
             noted()
@@ -2270,6 +2284,11 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
         state
             .regions
             .retain(|region| region.machine != transition.machine);
+    }
+    if to == Phase::Stopped {
+        state
+            .taken
+            .retain(|known| known.machine != transition.machine);
     }
     settle_drains(state);
     Ok(answer)
@@ -2757,7 +2776,7 @@ mod tests {
             Reported::Granted(proto::reported::Granted {
                 granted: Some(segment(at)),
                 to: Some(to.clone()),
-                by: String::from("worker-0"),
+                by: String::from("w1"),
             }),
         ));
     }
@@ -2956,6 +2975,193 @@ mod tests {
 
         hold(&mut state, "ingress-1", None);
         assert!(state.zones[0].name_servers.is_empty());
+    }
+
+    fn written(state: &mut proto::State, at: &mut u64, layer: &proto::StoredLayerName) {
+        grant(state, *at, layer);
+        *at += 1;
+        done::<proto::Noted>(report(state, Reported::Whole(layer.clone())));
+    }
+
+    fn taken(state: &mut proto::State, point: &str, memory: &str) {
+        done::<proto::Noted>(report(
+            state,
+            Reported::Taken(proto::TakenHere {
+                point: String::from(point),
+                of: Some(proto::Taken {
+                    memory: vec![proto::MemoryRegion {
+                        at: 0,
+                        size: 1 << 20,
+                        layers: vec![String::from(memory)],
+                    }],
+                    disks: Vec::new(),
+                }),
+            }),
+        ));
+    }
+
+    fn state_of(point: &str) -> proto::StoredLayerName {
+        proto::StoredLayerName {
+            name: Some(proto::stored_layer_name::Name::State(String::from(point))),
+        }
+    }
+
+    fn captured(state: &mut proto::State, machine: &str, point: &str, disk: &str, live: &str) {
+        done::<model::Point>(apply(
+            state,
+            change(Change::CaptureMachine(proto::CaptureMachine {
+                machine: String::from(machine),
+                point: String::from(point),
+                made: None,
+                described: None,
+                disks: vec![proto::CapturedDisk {
+                    name: String::from(BOOT_BLOCK),
+                    disk: String::from(disk),
+                    live: String::from(live),
+                }],
+            })),
+        ));
+    }
+
+    fn held(state: &proto::State) -> Vec<String> {
+        state
+            .segments
+            .iter()
+            .filter(|segment| !matches!(segment.r#use, Some(proto::segment::Use::Free(_))))
+            .map(|segment| format!("{}:{:?}", segment.at, segment.r#use))
+            .collect()
+    }
+
+    #[test]
+    fn whatever_nothing_refers_to_any_more_is_freed_and_the_pool_ends_empty() {
+        let mut state = cluster();
+        let mut at = 0;
+        written(&mut state, &mut at, &disk_layer("base"));
+        grant(&mut state, at, &disk_layer("l1"));
+        at += 1;
+        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        transition(&mut state, "m1", Phase::Running);
+
+        captured(&mut state, "m1", "p1", "d9", "l2");
+        taken(&mut state, "p1", "m1.a");
+        written(&mut state, &mut at, &state_of("p1"));
+        written(&mut state, &mut at, &memory_layer("m1.a"));
+        done::<proto::Noted>(report(&mut state, Reported::Whole(disk_layer("l1"))));
+        grant(&mut state, at, &disk_layer("l2"));
+        at += 1;
+
+        captured(&mut state, "m1", "p2", "d10", "l3");
+        taken(&mut state, "p2", "m1.b");
+        grant(&mut state, at, &state_of("p2"));
+        grant(&mut state, at + 1, &memory_layer("m1.b"));
+        at += 2;
+        done::<proto::Removed>(apply(
+            &mut state,
+            change(Change::RemovePoint(proto::RemovePoint {
+                point: String::from("p2"),
+            })),
+        ));
+        assert!(
+            !is_free(&state, at - 1),
+            "a capture cut short is still being written"
+        );
+        done::<proto::Noted>(report(&mut state, Reported::Whole(memory_layer("m1.b"))));
+        done::<proto::Noted>(report(&mut state, Reported::Whole(state_of("p2"))));
+        assert!(is_free(&state, at - 1) && is_free(&state, at - 2));
+
+        from_image(&mut state, "d5");
+        done::<model::Disk>(resolve(&mut state, "d5", ALPINE));
+        written(&mut state, &mut at, &disk_layer(ALPINE_LAYER));
+        made(&mut state, "d5", &alpine_says());
+        from_image(&mut state, "d6");
+        assert!(done::<model::Disk>(resolve(&mut state, "d6", ALPINE)).ready);
+        grant(&mut state, at, &disk_layer("d6-live"));
+        at += 1;
+
+        done::<model::Disk>(apply(
+            &mut state,
+            change(Change::CreateDisk(proto::CreateDisk {
+                id: String::from("d2"),
+                made: None,
+                size: 1 << 30,
+                described: None,
+                live: String::from("l4"),
+                base: String::from("base2"),
+            })),
+        ));
+        done::<model::Disk>(report(
+            &mut state,
+            Reported::Ready(proto::ReadyDisk {
+                disk: String::from("d2"),
+                size: 0,
+                says: None,
+            }),
+        ));
+        written(&mut state, &mut at, &disk_layer("base2"));
+        done::<proto::Placed>(apply(&mut state, efi_machine("m2", "d2", "10.1.0.3")));
+        transition(&mut state, "m2", Phase::Running);
+        done::<proto::Wanted>(apply(
+            &mut state,
+            change(Change::HibernateMachine(proto::HibernateMachine {
+                machine: String::from("m2"),
+            })),
+        ));
+        taken(&mut state, "m2.hibernate.1", "m2.a");
+        written(&mut state, &mut at, &state_of("m2.hibernate.1"));
+        written(&mut state, &mut at, &memory_layer("m2.a"));
+        transition(&mut state, "m2", Phase::Hibernated);
+        assert_eq!(
+            state
+                .taken
+                .iter()
+                .filter(|known| known.machine == "m2")
+                .count(),
+            1
+        );
+
+        let stop = Change::StopMachine(proto::StopMachine {
+            machine: String::from("m1"),
+            force: false,
+            grace: 0,
+        });
+        done::<proto::Wanted>(apply(&mut state, change(stop)));
+        transition(&mut state, "m1", Phase::Stopped);
+        for machine in ["m1", "m2"] {
+            done::<proto::Removed>(apply(
+                &mut state,
+                change(Change::RemoveMachine(proto::RemoveMachine {
+                    machine: String::from(machine),
+                })),
+            ));
+        }
+        assert!(state.taken.iter().all(|known| known.point == "p1"));
+        assert!(
+            !held(&state).is_empty(),
+            "the point p1 still holds what it was taken with"
+        );
+
+        done::<proto::Removed>(apply(
+            &mut state,
+            change(Change::RemovePoint(proto::RemovePoint {
+                point: String::from("p1"),
+            })),
+        ));
+        for disk in ["d5", "d1", "d6", "d2"] {
+            done::<proto::Removed>(apply(
+                &mut state,
+                change(Change::RemoveDisk(proto::RemoveDisk {
+                    disk: String::from(disk),
+                })),
+            ));
+        }
+        assert_eq!(held(&state), Vec::<String>::new());
+        assert!(state.images.is_empty());
+        assert!(state.taken.is_empty());
+        assert!(state.layers.iter().all(|layer| !layer.here.is_empty()));
+        from_image(&mut state, "d7");
+        done::<model::Disk>(resolve(&mut state, "d7", ALPINE));
+        assert_eq!(state.images[0].layer, ALPINE_LAYER);
+        assert!(!state.images[0].made);
     }
 
     #[test]

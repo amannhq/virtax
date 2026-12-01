@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::proto;
 use proto::segment::Use;
 use proto::stored_layer_name::Name;
@@ -87,4 +89,132 @@ pub fn free(state: &mut proto::State, layer: &proto::StoredLayerName, release: R
             segment.r#use = Some(Use::Free(proto::segment::Free {}));
         }
     }
+}
+
+struct Referenced {
+    disks: HashSet<String>,
+    memory: HashSet<String>,
+    states: HashSet<String>,
+}
+
+impl Referenced {
+    fn of(state: &proto::State) -> Self {
+        let disks = state
+            .volumes
+            .iter()
+            .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.clone()))
+            .chain(state.images.iter().map(|image| image.layer.clone()))
+            .collect();
+        let memory = state
+            .taken
+            .iter()
+            .filter_map(|taken| taken.taken.as_ref())
+            .flat_map(|made| made.memory.iter())
+            .flat_map(|region| region.layers.iter().cloned())
+            .chain(
+                state
+                    .regions
+                    .iter()
+                    .flat_map(|region| region.layers.iter().cloned()),
+            )
+            .collect();
+        let states = state
+            .points
+            .iter()
+            .map(|point| point.id.clone())
+            .chain(state.taken.iter().map(|taken| taken.point.clone()))
+            .collect();
+        Self {
+            disks,
+            memory,
+            states,
+        }
+    }
+
+    fn holds(&self, layer: &proto::StoredLayerName) -> bool {
+        match layer.name.as_ref() {
+            Some(Name::Disk(name)) => self.disks.contains(name),
+            Some(Name::Memory(name)) => self.memory.contains(name),
+            Some(Name::State(point)) => self.states.contains(point),
+            None => true,
+        }
+    }
+}
+
+fn members(state: &proto::State) -> HashSet<&str> {
+    state
+        .members
+        .iter()
+        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+            proto::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
+            proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
+        })
+        .collect()
+}
+
+pub fn collect(state: &mut proto::State) {
+    let points: HashSet<String> = state.points.iter().map(|point| point.id.clone()).collect();
+    let machines: HashSet<String> = state
+        .machines
+        .iter()
+        .map(|machine| machine.id.clone())
+        .collect();
+    state.taken.retain(|taken| {
+        points.contains(&taken.point)
+            || (!taken.machine.is_empty() && machines.contains(&taken.machine))
+            || state
+                .machines
+                .iter()
+                .any(|machine| machine.from.as_deref() == Some(taken.point.as_str()))
+    });
+    let chains: Vec<String> = state
+        .volumes
+        .iter()
+        .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.clone()))
+        .collect();
+    state.images.retain(|image| {
+        let generations = image
+            .layer
+            .rsplit_once('-')
+            .map_or(image.layer.as_str(), |(stem, _)| stem);
+        let prefix = format!("{generations}-");
+        chains.iter().any(|layer| layer.starts_with(&prefix))
+    });
+    let referenced = Referenced::of(state);
+    let members: HashSet<String> = members(state).into_iter().map(String::from).collect();
+    for segment in &mut state.segments {
+        let free = match &segment.r#use {
+            Some(Use::Sealed(sealed)) => sealed
+                .layer
+                .as_ref()
+                .is_some_and(|layer| !referenced.holds(layer)),
+            Some(Use::Held(held)) => {
+                !members.contains(&held.by)
+                    && held
+                        .layer
+                        .as_ref()
+                        .is_some_and(|layer| !referenced.holds(layer))
+            }
+            Some(Use::Free(_)) | None => false,
+        };
+        if free {
+            segment.r#use = Some(Use::Free(proto::segment::Free {}));
+        }
+    }
+    let used: HashSet<proto::StoredLayerName> = state
+        .segments
+        .iter()
+        .filter_map(layer_of)
+        .cloned()
+        .collect();
+    state.layers.retain_mut(|known| {
+        let Some(layer) = known.layer.as_ref() else {
+            return false;
+        };
+        if referenced.holds(layer) || used.contains(layer) {
+            return true;
+        }
+        known.whole = false;
+        !known.here.is_empty()
+    });
 }
