@@ -83,6 +83,7 @@ const protoRoots = [
   join(repository, "control", "api", "proto"),
   join(repository, "machine", "proto"),
   join(repository, "cluster", "proto"),
+  join(repository, "guest", "init", "proto"),
   join(packageRoot, "proto"),
 ].filter((root) => existsSync(root));
 
@@ -107,6 +108,17 @@ function load(): { root: protobuf.Root; definition: loader.PackageDefinition } {
   root.loadSync(protoFiles(), { keepCase: true });
   root.resolveAll();
   return { root, definition: loader.fromJSON(root.toJSON(), { keepCase: true, ...conversion }) };
+}
+
+export function serviceIn(file: string, name: string): Record<string, Method> {
+  const root = new protobuf.Root();
+  root.resolvePath = (_origin, target) => resolve(target);
+  root.loadSync([file], { keepCase: true });
+  root.resolveAll();
+  const definition = loader.fromJSON(root.toJSON(), { keepCase: true, ...conversion });
+  const found = definition[name];
+  if (found === undefined || "format" in found) throw notInApi(name);
+  return found as unknown as Record<string, Method>;
 }
 
 let loaded: ReturnType<typeof load> | undefined;
@@ -160,7 +172,7 @@ const statusType = protobuf.Root.fromJSON({
   },
 }).lookupType("google.rpc.Status");
 
-function failureOf(error: grpc.ServiceError): VirtaxError {
+export function failureOf(error: grpc.ServiceError): VirtaxError {
   const cls = classes[error.code];
   const detail = detailOf(error.metadata?.get("grpc-status-details-bin")[0]);
   if (cls === undefined) {

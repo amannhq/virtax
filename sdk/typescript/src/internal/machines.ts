@@ -3,6 +3,7 @@ import type { Egress, Rule } from "../network.js";
 import type { Point } from "../point.js";
 import type { SecretRef } from "../secret.js";
 import type { GuestChannel } from "../services.js";
+import { channelOver } from "./channel.js";
 import type { MachineFs } from "../fs.js";
 import type {
   BlockState,
@@ -731,31 +732,6 @@ export function queue<T>() {
 }
 
 export function guestChannel(wire: Wire, machine: MachineId, service: ServiceName): GuestChannel {
-  const channel: GuestChannel = {
-    machine,
-    service,
-    async unary(method, request, options = {}) {
-      const call = wire.duplex("Inside", "Call", options);
-      await call.send({ start: { machine: inward("machine", machine), service, method } });
-      await call.send({ chunk: { bytes: request } });
-      await call.end();
-      const answers: Uint8Array[] = [];
-      for await (const answer of call.answers) answers.push(new Uint8Array(answer["bytes"] ?? []));
-      return concat(answers);
-    },
-    async stream(method, options = {}) {
-      const call = wire.duplex("Inside", "Call", options);
-      await call.send({ start: { machine: inward("machine", machine), service, method } });
-      return {
-        answers: (async function* () {
-          for await (const answer of call.answers) yield new Uint8Array(answer["bytes"] ?? []);
-        })(),
-        send: (request: Uint8Array) => call.send({ chunk: { bytes: request } }),
-        end: () => call.end(),
-      };
-    },
-    as: (make) => make(channel),
-  };
-  return channel;
+  return channelOver(machine, service, (options) => wire.duplex("Inside", "Call", options), (id) => inward("machine", id));
 }
 
