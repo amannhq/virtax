@@ -228,6 +228,24 @@ mod tests {
         }
     }
 
+    fn passes_inside_a_namespace_of_its_own(test: &str) -> bool {
+        let mut child = std::process::Command::new("unshare")
+            .args(["--map-root-user", "--net"])
+            .arg(std::env::current_exe().expect("the test's own program"))
+            .args(["--exact", test, "--ignored"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("unshare runs");
+        let mut said = String::new();
+        std::io::Read::read_to_string(
+            child.stdout.as_mut().expect("the child's output"),
+            &mut said,
+        )
+        .expect("the child's output is read");
+        let _ = child.wait();
+        said.contains("test result: ok. 1 passed")
+    }
+
     #[test]
     #[ignore = "run inside a net namespace of its own by the_loopback_comes_up_in_a_namespace_of_its_own"]
     fn inside_the_loopback_is_up() {
@@ -241,18 +259,10 @@ mod tests {
 
     #[test]
     fn the_loopback_comes_up_in_a_namespace_of_its_own() {
-        let status = std::process::Command::new("unshare")
-            .args(["--map-root-user", "--net"])
-            .arg(std::env::current_exe().expect("the test's own program"))
-            .args([
-                "--exact",
-                "nets::tests::inside_the_loopback_is_up",
-                "--ignored",
-                "--quiet",
-            ])
-            .status()
-            .expect("unshare runs");
-        assert!(status.success(), "inside a namespace of its own: {status}");
+        assert!(
+            passes_inside_a_namespace_of_its_own("nets::tests::inside_the_loopback_is_up"),
+            "the test failed inside a namespace of its own"
+        );
     }
 
     #[test]
@@ -404,17 +414,11 @@ mod tests {
 
     #[test]
     fn a_net_is_set_and_changed_in_place_in_a_namespace_of_its_own() {
-        let status = std::process::Command::new("unshare")
-            .args(["--map-root-user", "--net"])
-            .arg(std::env::current_exe().expect("the test's own program"))
-            .args([
-                "--exact",
-                "nets::tests::inside_a_net_is_set_and_changed_in_place",
-                "--ignored",
-                "--quiet",
-            ])
-            .status()
-            .expect("unshare runs");
-        assert!(status.success(), "inside a namespace of its own: {status}");
+        assert!(
+            passes_inside_a_namespace_of_its_own(
+                "nets::tests::inside_a_net_is_set_and_changed_in_place"
+            ),
+            "the test failed inside a namespace of its own"
+        );
     }
 }
