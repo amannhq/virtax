@@ -515,6 +515,11 @@ message CreateZone {
   virtax.machine.Described described = 5;
 }
 
+message HostResolved {
+  string host = 1;
+  bool resolves = 2;
+}
+
 message ZoneDelegated {
   string zone = 1;
   bool delegated = 2;

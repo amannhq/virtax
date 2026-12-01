@@ -15,7 +15,6 @@ mod acme;
 mod api;
 mod certificate;
 mod cluster;
-mod delegation;
 mod disk;
 mod failure;
 mod fs;
@@ -39,6 +38,7 @@ mod secret;
 mod services;
 mod signing;
 mod things;
+mod world;
 mod zone;
 use virtax_control_api::access::access_server::AccessServer;
 use virtax_control_api::certificate::certificate_server::CertificateServer;
@@ -112,7 +112,7 @@ async fn run(config: PathBuf) -> anyhow::Result<()> {
     let stop = virtax_program::stop_on_signals()?;
     tokio::spawn(health::check(api.clone(), stop.clone()));
     tokio::spawn(issue::obtain(api.clone(), stop.clone()));
-    tokio::spawn(delegation::watch(api.clone(), stop.clone()));
+    tokio::spawn(world::watch(api.clone(), stop.clone()));
     tokio::spawn(own::keep(api.clone(), stop.clone()));
     tokio::try_join!(
         virtax_program::serve_tcp(

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -5,7 +6,9 @@ use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
-use virtax_cluster::proto::{Zone, ZoneDelegated, change::Change};
+use virtax_cluster::proto::{
+    Host, HostResolved, RangeUse, State, Zone, ZoneDelegated, change::Change,
+};
 
 use crate::api::Api;
 
@@ -42,10 +45,10 @@ async fn asked(resolver: SocketAddr, question: &[u8]) -> Option<Message> {
     Message::from_vec(&buffer[..length]).ok()
 }
 
-async fn name_servers(domain: &str) -> Option<Vec<String>> {
+async fn ask(name: &str, kind: RecordType) -> Option<Vec<RData>> {
     let mut query = Message::query();
     query.metadata.recursion_desired = true;
-    query.add_query(Query::query(Name::from_ascii(domain).ok()?, RecordType::NS));
+    query.add_query(Query::query(Name::from_ascii(name).ok()?, kind));
     let question = query.to_vec().ok()?;
     for resolver in resolvers() {
         let Some(answer) = asked(resolver, &question).await else {
@@ -58,15 +61,61 @@ async fn name_servers(domain: &str) -> Option<Vec<String>> {
         return Some(
             answer
                 .answers
-                .iter()
-                .filter_map(|record| match &record.data {
-                    RData::NS(server) => Some(dns_name(&server.0.to_string())),
-                    _ => None,
-                })
+                .into_iter()
+                .map(|record| record.data)
                 .collect(),
         );
     }
     None
+}
+
+async fn name_servers(domain: &str) -> Option<Vec<String>> {
+    let found = ask(domain, RecordType::NS).await?;
+    Some(
+        found
+            .iter()
+            .filter_map(|data| match data {
+                RData::NS(server) => Some(dns_name(&server.0.to_string())),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+fn asked_name(hostname: &str) -> String {
+    match hostname.strip_prefix("*.") {
+        Some(below) => format!("virtax-probe.{below}"),
+        None => hostname.to_owned(),
+    }
+}
+
+async fn addresses(hostname: &str) -> Option<BTreeSet<IpAddr>> {
+    let name = asked_name(hostname);
+    let mut found = BTreeSet::new();
+    for kind in [RecordType::A, RecordType::AAAA] {
+        for data in ask(&name, kind).await? {
+            match data {
+                RData::A(address) => found.insert(IpAddr::V4(address.0)),
+                RData::AAAA(address) => found.insert(IpAddr::V6(address.0)),
+                _ => false,
+            };
+        }
+    }
+    Some(found)
+}
+
+fn held_for_hosts(state: &State) -> BTreeSet<IpAddr> {
+    state
+        .ranges
+        .iter()
+        .filter(|range| range.r#use() == RangeUse::Hosts)
+        .flat_map(|range| &range.held)
+        .filter_map(|held| held.address.parse().ok())
+        .collect()
+}
+
+fn resolving(found: &BTreeSet<IpAddr>, held: &BTreeSet<IpAddr>) -> bool {
+    !found.is_empty() && found.is_subset(held)
 }
 
 fn handed(zone: &Zone, found: &[String]) -> bool {
@@ -84,7 +133,32 @@ pub async fn watch(api: Api, stop: CancellationToken) {
         if !api.cluster.is_leader() {
             continue;
         }
-        for zone in api.state().zones {
+        let state = api.state();
+        let held = held_for_hosts(&state);
+        for host in &state.hosts {
+            let Some(found) = addresses(&host.hostname).await else {
+                continue;
+            };
+            let resolves = resolving(&found, &held);
+            if resolves == host.resolves {
+                continue;
+            }
+            tracing::info!(
+                host = host.hostname,
+                resolves,
+                "a host's name changed what it resolves to"
+            );
+            if let Err(status) = api
+                .propose::<Host>(Change::HostResolved(HostResolved {
+                    host: host.id.clone(),
+                    resolves,
+                }))
+                .await
+            {
+                tracing::warn!(%status, host = host.hostname, "whether the host resolves is not recorded");
+            }
+        }
+        for zone in state.zones {
             let Some(found) = name_servers(&zone.domain).await else {
                 continue;
             };
@@ -113,6 +187,25 @@ pub async fn watch(api: Api, stop: CancellationToken) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_resolves_when_every_answer_is_an_address_an_ingress_node_holds() {
+        let held: BTreeSet<IpAddr> = ["109.94.97.83".parse().unwrap()].into();
+        let only: BTreeSet<IpAddr> = ["109.94.97.83".parse().unwrap()].into();
+        let more: BTreeSet<IpAddr> = [
+            "109.94.97.83".parse().unwrap(),
+            "10.20.63.101".parse().unwrap(),
+        ]
+        .into();
+        assert!(resolving(&only, &held));
+        assert!(!resolving(&more, &held));
+        assert!(!resolving(&BTreeSet::new(), &held));
+        assert_eq!(
+            asked_name("*.apps.example.com"),
+            "virtax-probe.apps.example.com"
+        );
+        assert_eq!(asked_name("app.example.com"), "app.example.com");
+    }
 
     #[test]
     fn a_zone_is_delegated_when_the_world_names_one_of_its_name_servers() {
