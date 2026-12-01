@@ -34,10 +34,28 @@ const WARMING: Duration = Duration::from_secs(120);
 const DROPPING: Duration = Duration::from_secs(60);
 const FETCHING: Duration = Duration::from_secs(120);
 const KNOWING: Duration = Duration::from_secs(30);
+const STATE_AGAIN: Duration = Duration::from_secs(30);
 const LOCAL_EVERY: Duration = Duration::from_secs(60);
 const STILL_AFTER: Duration = Duration::from_secs(10);
 const MOVING_ON: Duration = Duration::from_secs(120);
 const LEFT_BEHIND: Duration = Duration::from_secs(3600);
+/// How long a machine whose work failed waits before it is tried again,
+/// after its first, second and later failures in a row. A machine with no
+/// vmm here, which failed to start or wake, is left as it is after
+/// [`TRIES`] failures, until what is wanted of it changes.
+#[cfg(not(test))]
+const AGAIN_AFTER: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+];
+#[cfg(test)]
+const AGAIN_AFTER: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+];
+const TRIES: u32 = 4;
 const ROUNDS: usize = 3;
 const SMALL: u64 = 64 << 20;
 
@@ -169,6 +187,7 @@ struct Shared<C, P> {
     expecting: Mutex<BTreeMap<MachineId, Expected>>,
     using: Mutex<BTreeMap<MemoryLayerName, usize>>,
     routed: Mutex<Option<virtax_network::Routes>>,
+    called_off: Mutex<BTreeSet<MachineId>>,
     guests: crate::services::Guests,
     library: Option<crate::services::library::Library>,
     wake: tokio::sync::mpsc::UnboundedSender<()>,
@@ -196,6 +215,33 @@ struct Slot {
     seen: Option<Seen>,
     busy: Option<tokio::task::JoinHandle<Back>>,
     quiet: Option<u64>,
+    trying: Option<Box<Machine>>,
+    failing: Option<Failing>,
+    stopping: CancellationToken,
+}
+
+/// The work for a machine failed, `tries` times in a row, for what was
+/// `asked` of it; it is not tried again before `next`.
+struct Failing {
+    asked: Box<Machine>,
+    tries: u32,
+    next: Instant,
+}
+
+impl Failing {
+    fn holds(&self, wanted: &Machine, now: Instant, has_vmm: bool) -> bool {
+        asked(wanted) == *self.asked && (now < self.next || (!has_vmm && self.tries >= TRIES))
+    }
+}
+
+/// What is asked of a machine, without what its work reports of it.
+fn asked(wanted: &Machine) -> Machine {
+    Machine {
+        on: None,
+        phase: Phase::Stopped,
+        regions: Vec::new(),
+        ..wanted.clone()
+    }
 }
 
 struct Seen {
@@ -208,6 +254,7 @@ struct Back {
     running: Option<Running>,
     captured: Vec<PointId>,
     quiet: Option<u64>,
+    failed: bool,
 }
 
 enum Job {
@@ -224,6 +271,7 @@ struct Hand<C, P> {
     shared: Arc<Shared<C, P>>,
     running: Option<Running>,
     using: Vec<MemoryLayerName>,
+    stopping: CancellationToken,
 }
 
 impl<C, P> Deref for Hand<C, P> {
@@ -380,6 +428,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 expecting: Mutex::default(),
                 using: Mutex::default(),
                 routed: Mutex::default(),
+                called_off: Mutex::default(),
                 guests: crate::services::Guests::default(),
                 library: None,
                 wake,
@@ -513,6 +562,24 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     slot.running = back.running;
                     slot.quiet = back.quiet;
                     self.captured.extend(back.captured);
+                    if let Some(asked) = slot.trying.take() {
+                        slot.failing = match back.failed {
+                            false => None,
+                            true => Some(failed_again(
+                                id,
+                                slot.failing.take(),
+                                asked,
+                                slot.running.is_some(),
+                            )),
+                        };
+                        if let Some(failing) = &slot.failing {
+                            let (wake, next) = (self.shared.wake.clone(), failing.next);
+                            tokio::spawn(async move {
+                                tokio::time::sleep_until(next.into()).await;
+                                let _ = wake.send(());
+                            });
+                        }
+                    }
                 }
                 Err(error) => {
                     tracing::error!(%id, "the work for the machine ended without handing its vmm back: {error}");
@@ -533,10 +600,16 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// reconcile that changed nothing is quiet until the state moves on.
     fn hand_out(&mut self, id: &MachineId, job: Job, state: &Arc<State>, at: u64) {
         let slot = self.slots.entry(id.clone()).or_default();
+        slot.trying = match &job {
+            Job::Reconcile { wanted, .. } => Some(Box::new(asked(wanted))),
+            Job::Ask(_) | Job::Leave => None,
+        };
+        slot.stopping = CancellationToken::new();
         let hand = Hand {
             shared: Arc::clone(&self.shared),
             running: slot.running.take(),
             using: Vec::new(),
+            stopping: slot.stopping.clone(),
         };
         let (id, state) = (id.clone(), Arc::clone(state));
         slot.busy = Some(tokio::spawn(async move {
@@ -546,6 +619,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             let mut back = hand.run(&id, job, &state).await;
             let now = back.running.as_ref().map(|running| running.phase);
             let quiet = plain
+                && !back.failed
                 && was == now
                 && back.captured.is_empty()
                 && shared.parts.cluster.position() == at;
@@ -600,6 +674,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let ids: BTreeSet<MachineId> = here.iter().chain(&gone).chain(&asked).cloned().collect();
         for id in ids {
             if let Some(slot) = self.slots.get(&id)
+                && slot.busy.is_some()
+                && state
+                    .machines
+                    .get(&id)
+                    .is_none_or(|machine| machine.wanted == Phase::Stopped)
+            {
+                slot.stopping.cancel();
+            }
+            if let Some(slot) = self.slots.get(&id)
                 && (slot.busy.is_some()
                     || (!ticked
                         && slot.quiet == Some(position)
@@ -618,6 +701,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     let Some(wanted) = state.machines.get(&id) else {
                         continue;
                     };
+                    if let Some(slot) = self.slots.get(&id)
+                        && slot.failing.as_ref().is_some_and(|failing| {
+                            failing.holds(wanted, Instant::now(), slot.running.is_some())
+                        })
+                    {
+                        continue;
+                    }
                     let captures: Vec<(PointId, Point)> = state
                         .points
                         .iter()
@@ -1055,8 +1145,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 if self.parts.link.heard.read(|heard| done(&state, heard)) {
                     return Ok(());
                 }
-                if let Some((order, why)) = self.parts.link.heard.failure(&of) {
-                    bail!("the storage server says {order:?} failed: {why}");
+                if let Some((_, why)) = self.parts.link.heard.failure(&of) {
+                    bail!("the storage server refused what was waited for ({what}): {why}");
                 }
                 tokio::select! {
                     _ = changes.changed() => {}
@@ -1208,6 +1298,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 impl<C: Cluster, P: Processes> Hand<C, P> {
     async fn run(mut self, id: &MachineId, job: Job, state: &State) -> Back {
         let mut captured = Vec::new();
+        let mut failed = false;
         match job {
             Job::Ask(asking) => {
                 let answer = self.answer(asking.asked).await;
@@ -1236,6 +1327,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     Err(error) => {
                         tracing::error!(%id, "{error:#}");
                         waiting::says(id, waiting::Source::Worker, format!("{error:#}"));
+                        failed = true;
                     }
                 }
                 for (point, found) in captures {
@@ -1256,6 +1348,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             running: self.running.take(),
             captured,
             quiet: None,
+            failed,
         }
     }
 
@@ -1397,7 +1490,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             return;
         };
         if let Some(socket) = &expected.vmm
-            && let Err(error) = self.parts.processes.end(socket).await
+            && let Err(error) = self.parts.processes.end(socket, crate::vmm::ENDING).await
         {
             tracing::warn!(socket = %socket.display(), "the vmm held for a machine that is not coming does not end: {error:#}");
         }
@@ -1431,6 +1524,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         wanted: &Machine,
     ) -> anyhow::Result<()> {
         let local = self.running.as_ref().map(|running| running.phase);
+        if wanted.wanted != Phase::Hibernated {
+            lock(&self.called_off).remove(id);
+        }
         match (local, wanted.wanted) {
             (None, Phase::Running | Phase::Paused) => {
                 self.start(state, id, wanted).await?;
@@ -1482,6 +1578,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 self.order(id, Steer::Stop { power_button }).await?;
                 self.give_up_machine(id, Leaving::Stays).await?;
                 self.report(id, Phase::Stopped);
+            }
+            (Some(phase @ (Phase::Running | Phase::Paused)), Phase::Hibernated)
+                if lock(&self.called_off).contains(id) =>
+            {
+                if phase == Phase::Running {
+                    self.alter(state, id, wanted).await;
+                    self.tell(id, wanted);
+                }
             }
             (Some(_), Phase::Hibernated) => {
                 self.hibernate(state, id).await?;
@@ -1915,7 +2019,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 library_checked: Arc::default(),
             }),
             Err(error) => {
-                self.parts.processes.end(&socket).await?;
+                self.parts
+                    .processes
+                    .end(&socket, crate::vmm::ENDING)
+                    .await?;
                 Err(error)
             }
         }
@@ -2094,19 +2201,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 on: node.clone(),
             });
         }
-        let known = self
-            .until(
-                KNOWING,
-                "this worker's copy of the state to know the point",
-                |_| false,
-                |state, _| state.points.contains_key(point),
-            )
-            .await;
-        if let Err(error) = known {
-            tracing::warn!(%id, %point, "the point's state is not kept yet: {error:#}");
-        } else {
-            self.keep(point, &taken);
-        }
+        self.keep(point, &taken).await;
         let regions = lock(&self.held)
             .0
             .get(id)
@@ -2125,9 +2220,34 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.held_still(&found.of, point, &found.kept).await
     }
 
-    /// Orders the storage server to keep `point`'s state, once this worker's
-    /// copy of the state knows the point, so that it can answer for it.
-    fn keep(&self, point: &PointId, taken: &Taken) {
+    /// Orders the storage server to keep `point`'s state, once the cluster
+    /// has agreed that the point was taken, so that the worker can answer
+    /// for it when the storage server asks: this worker's own report of the
+    /// taking, still on its way, is not enough.
+    async fn keep(&self, point: &PointId, taken: &Taken) {
+        if taken.state.0.is_empty() {
+            tracing::error!(%point, "a point's state is not kept without its bytes");
+            return;
+        }
+        let cluster = Arc::clone(&self.parts.cluster);
+        let agreed = self
+            .until(
+                KNOWING,
+                "the cluster to have agreed on the point's taking",
+                |_| false,
+                |_, _| {
+                    cluster
+                        .agreed()
+                        .points
+                        .get(point)
+                        .is_some_and(|found| found.taken.is_some())
+                },
+            )
+            .await;
+        if let Err(error) = agreed {
+            tracing::warn!(%point, "the point's state is not kept yet: {error:#}");
+            return;
+        }
         self.parts.link.order(Order::Keep {
             point: point.clone(),
             state: taken.state.clone(),
@@ -2145,7 +2265,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .map(|(point, found)| (point.clone(), found.taken.clone()))
             .unwrap_or_else(|| (PointId::from(fresh(&id.0)), None));
         let taken = match taken {
-            Some(taken) => {
+            Some(mut taken) => {
                 let kept = state
                     .points
                     .get(&point)
@@ -2156,8 +2276,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         .heard
                         .read(|heard| heard.kept.contains(&point));
                 if !kept {
-                    tracing::info!(%id, %point, "the hibernation's state is not kept yet; the storage server is ordered to keep it again");
-                    self.keep(&point, &taken);
+                    let stopping = self.stopping.clone();
+                    match unless_stopped(&stopping, self.state_again()).await {
+                        Ok(again) => {
+                            tracing::info!(%id, %point, "the hibernation's state is not kept yet; it is taken again from the vmm and the storage server is ordered to keep it");
+                            taken.state = again;
+                            self.keep(&point, &taken).await;
+                        }
+                        Err(error) if stopping.is_cancelled() => return Err(error),
+                        Err(error) => return self.call_off(state, id, &error).await,
+                    }
                 }
                 taken
             }
@@ -2171,31 +2299,123 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .iter()
             .flat_map(|region| region.layers.iter().cloned())
             .collect();
-        self.until(
-            SAVING,
-            "the machine's memory and state to be in the pool",
-            |order| {
-                matches!(order, Order::Save(layer) if layers.contains(layer))
-                    || matches!(order, Order::Keep { point: kept, .. } if *kept == point)
-            },
-            |state, heard| {
-                layers
-                    .iter()
-                    .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
-                    && (heard.kept.contains(&point)
-                        || state
-                            .points
-                            .get(&point)
-                            .is_some_and(|found| found.kept_in_pool))
-            },
+        unless_stopped(
+            &self.stopping,
+            self.until(
+                SAVING,
+                "the machine's memory and state to be in the pool",
+                |order| {
+                    matches!(order, Order::Save(layer) if layers.contains(layer))
+                        || matches!(order, Order::Keep { point: kept, .. } if *kept == point)
+                },
+                |state, heard| {
+                    layers
+                        .iter()
+                        .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
+                        && (heard.kept.contains(&point)
+                            || state
+                                .points
+                                .get(&point)
+                                .is_some_and(|found| found.kept_in_pool))
+                },
+            ),
         )
         .await
         .context(
             "the machine stays held here, paused, until its hibernation is safe in the pool",
         )?;
+        if let Err(error) =
+            unless_stopped(&self.stopping, self.read_back(&point, &taken.state)).await
+        {
+            if self.stopping.is_cancelled() {
+                return Err(error);
+            }
+            return self.call_off(state, id, &error).await;
+        }
         self.give_up_machine(id, Leaving::Leaves).await?;
         self.report(id, Phase::Hibernated);
         Ok(())
+    }
+
+    /// Reads back the state the storage server says it keeps for `point`:
+    /// a machine is given up only once its hibernation's state comes back
+    /// from the pool as the bytes its vmm gave.
+    async fn read_back(&self, point: &PointId, sent: &Saved) -> anyhow::Result<()> {
+        if sent.0.is_empty() {
+            bail!("no state was taken for it");
+        }
+        let kept = self.fetch(point).await?;
+        if kept != *sent {
+            bail!(
+                "what the pool keeps for its point {point} is {} bytes, not the {} bytes saved",
+                kept.0.len(),
+                sent.0.len()
+            );
+        }
+        Ok(())
+    }
+
+    /// The state of the machine, taken again from its vmm, which still holds
+    /// it paused as its hibernation left it. The bytes are never in the
+    /// cluster's state, so a hibernation that is carried on has to take them
+    /// again; the vmm is given [`STATE_AGAIN`] to give them.
+    async fn state_again(&mut self) -> anyhow::Result<Saved> {
+        let running = self
+            .running
+            .as_mut()
+            .ok_or_else(|| anyhow!("it has no vmm on this worker any more"))?;
+        if running.phase != Phase::Paused {
+            bail!("it has run on since its state was taken");
+        }
+        let since = Instant::now();
+        loop {
+            let left = STATE_AGAIN.saturating_sub(since.elapsed());
+            let why =
+                match tokio::time::timeout(left, running.orders.save(vmm::SaveRequest {})).await {
+                    Ok(Ok(saved)) if !saved.get_ref().bytes.is_empty() => {
+                        return Ok(Saved(saved.into_inner().bytes));
+                    }
+                    Ok(Ok(_)) => "its vmm gave it empty".to_owned(),
+                    Ok(Err(status)) => format!("its vmm did not give it: {}", status.message()),
+                    Err(_) => format!(
+                        "its vmm did not give it within {} seconds",
+                        STATE_AGAIN.as_secs()
+                    ),
+                };
+            if since.elapsed() + ASKING >= STATE_AGAIN {
+                bail!(why);
+            }
+            tracing::warn!("the machine's state is asked of its vmm again: {why}");
+            tokio::time::sleep(ASKING).await;
+        }
+    }
+
+    /// Calls off the hibernation of `id`, whose state could not be taken
+    /// again: the machine goes on as the cluster last knew it, running or
+    /// paused, and says why it is not hibernated. The wish that stands is
+    /// not tried again on this worker; once the machine is wanted otherwise,
+    /// a later wish to hibernate it is.
+    async fn call_off(
+        &mut self,
+        state: &State,
+        id: &MachineId,
+        why: &anyhow::Error,
+    ) -> anyhow::Result<()> {
+        let before = state
+            .machines
+            .get(id)
+            .map_or(Phase::Running, |machine| machine.phase);
+        self.look(id).await;
+        let paused = self
+            .running
+            .as_ref()
+            .is_some_and(|running| running.phase == Phase::Paused);
+        if before == Phase::Running && paused {
+            self.order(id, Steer::Resume).await?;
+        }
+        lock(&self.called_off).insert(id.clone());
+        tracing::warn!(%id, "the hibernation is called off: {why:#}");
+        bail!("its hibernation was called off: its state could not be saved: {why}")
     }
 
     async fn move_out(
@@ -2591,7 +2811,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         if let Some(running) = self.running.take() {
             self.sockets_remove(id);
-            self.parts.processes.end(&running.socket).await?;
+            let within = match running.phase {
+                Phase::Stopped => crate::vmm::STOPPED,
+                Phase::Running | Phase::Paused | Phase::Hibernated => crate::vmm::ENDING,
+            };
+            self.parts.processes.end(&running.socket, within).await?;
         }
         let found = lock(&self.held).0.get(id).cloned();
         let Some(held) = found else {
@@ -2689,6 +2913,48 @@ enum Steer {
     Stop {
         power_button: Option<Duration>,
     },
+}
+
+/// What `work` comes to, unless the machine is wanted stopped meanwhile
+/// (`stopping`): a stop, forced or not, waits for nothing the machine's work
+/// waits for.
+async fn unless_stopped<T>(
+    stopping: &CancellationToken,
+    work: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::select! {
+        done = work => done,
+        () = stopping.cancelled() => bail!("it is wanted stopped"),
+    }
+}
+
+/// What follows the failure of the work for `id` asked `asked`: tried again
+/// after a while that grows with each failure in a row for the same thing
+/// asked, and, with no vmm here, left as it is after [`TRIES`] of them.
+fn failed_again(
+    id: &MachineId,
+    before: Option<Failing>,
+    asked: Box<Machine>,
+    has_vmm: bool,
+) -> Failing {
+    let tries = before
+        .filter(|before| before.asked == asked)
+        .map_or(0, |before| before.tries)
+        + 1;
+    let wait = AGAIN_AFTER[(tries as usize - 1).min(AGAIN_AFTER.len() - 1)];
+    match (has_vmm, tries >= TRIES) {
+        (false, true) => {
+            tracing::warn!(%id, tries, "the machine is left as it is after failing this many times in a row, until what is wanted of it changes")
+        }
+        _ => {
+            tracing::info!(%id, tries, wait_s = wait.as_secs(), "the machine's work failed; it is tried again later")
+        }
+    }
+    Failing {
+        asked,
+        tries,
+        next: Instant::now() + wait,
+    }
 }
 
 fn runs_elsewhere_by_mistake(state: &State, id: &MachineId, phase: Phase) -> bool {

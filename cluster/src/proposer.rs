@@ -287,6 +287,40 @@ impl Nodes {
     }
 }
 
+fn report_kind(change: &Change) -> Option<String> {
+    let Some(crate::proto::change::Change::Reported(reported)) = &change.change else {
+        return None;
+    };
+    let shown = format!("{:?}", reported.reported);
+    let kind = shown
+        .trim_start_matches("Some(")
+        .split('(')
+        .next()
+        .unwrap_or("unknown");
+    Some(kind.to_owned())
+}
+
+fn not_newer(state: &crate::proto::State, change: &Change) -> bool {
+    let Some(crate::proto::change::Change::Reported(reported)) = &change.change else {
+        return false;
+    };
+    !reported.by.is_empty()
+        && state.reported.iter().any(|known| {
+            known.node == reported.by
+                && (known.incarnation, known.sequence) >= (reported.incarnation, reported.sequence)
+        })
+}
+
+pub(crate) fn changes_nothing(state: &crate::proto::State, change: &Change) -> Option<Outcome> {
+    let mut after = state.clone();
+    let outcome = crate::apply::apply(&mut after, change.clone());
+    after.reported.clone_from(&state.reported);
+    (after == *state).then_some(outcome)
+}
+
+#[cfg(test)]
+mod unchanged_tests;
+
 const IN_USE_STEP: u64 = 1 << 30;
 
 fn in_use_moved(recorded: Option<u64>, told: u64, total: u64) -> bool {
@@ -323,6 +357,10 @@ pub(crate) fn capacity_told(
         memory_in_use: in_use,
         overcommit,
         memory_reclaimable: reclaimable,
+        memory_put_away: None,
+        put_away_room: None,
+        pool: Vec::new(),
+        segment: 0,
     })
 }
 
@@ -409,11 +447,41 @@ impl nodes_server::Nodes for Nodes {
         if !raft.is_leader() {
             return Err(NotProposed::NoLeader.status());
         }
-        let (at, outcome) = self
-            .proposer
-            .propose_from(&request.from, change)
-            .await
-            .map_err(|error| error.status())?;
+        let idle = {
+            let metrics = raft.metrics().borrow_watched().clone();
+            metrics.last_log_index == metrics.last_applied.map(|applied| applied.index)
+        };
+        let (agreed, state) = self.repository.agreed();
+        let kind = report_kind(&change);
+        if let Some(kind) = &kind
+            && not_newer(&state, &change)
+        {
+            tracing::info!(
+                kind,
+                from = request.from,
+                "a report not newer than the last applied of its node is ignored"
+            );
+        }
+        let unchanged = (idle && kind.is_some())
+            .then(|| changes_nothing(&state, &change))
+            .flatten();
+        let (at, outcome) = match unchanged {
+            Some(outcome) => (agreed, Some(outcome)),
+            None => self
+                .proposer
+                .propose_from(&request.from, change)
+                .await
+                .map_err(|error| error.status())?,
+        };
+        if let (Some(kind), Some(Outcome::Refused(refusal))) = (&kind, &outcome) {
+            tracing::info!(
+                kind,
+                from = request.from,
+                reason = refusal.reason,
+                failure = refusal.detail_type,
+                "a report is refused"
+            );
+        }
         let outcome = outcome
             .map(|outcome| serde_json::to_vec(&outcome))
             .transpose()

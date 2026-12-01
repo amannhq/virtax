@@ -121,6 +121,10 @@ fn usage_request(
             memory_in_use: usage.memory_in_use,
             memory_reclaimable: usage.memory_reclaimable,
             overcommit: Some(overcommit.proto()),
+            memory_put_away: None,
+            put_away_room: None,
+            pool: Vec::new(),
+            segment: 0,
         }),
         build: virtax_cluster::BUILD.to_owned(),
     }
@@ -196,6 +200,32 @@ impl Real {
 
     pub fn cluster(&self) -> &virtax_cluster::Cluster {
         &self.cluster
+    }
+
+    /// The worker's view of `agreed`, a state of the cluster.
+    fn view(&self, agreed: &cluster::State) -> State {
+        let mut state = from_cluster(agreed, &self.fitted);
+        state.pools.clone_from(&self.stretches);
+        let maker = agreed
+            .members
+            .iter()
+            .filter(|member| {
+                member.health() == cluster::Health::Alive
+                    && member.membership() == cluster::Membership::Serving
+            })
+            .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+                cluster::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
+                cluster::learner::Kind::Ingress(_) => None,
+            })
+            .min();
+        match maker == Some(self.node.0.as_str()) {
+            true => state
+                .making
+                .values_mut()
+                .for_each(|making| making.on = self.node.clone()),
+            false => state.making.clear(),
+        }
+        state
     }
 
     fn propose(&self, reported: cluster::Reported) {
@@ -350,29 +380,11 @@ impl Cluster for Real {
     }
 
     fn state(&self) -> State {
-        let mut state = from_cluster(&self.cluster.repository().state(), &self.fitted);
-        state.pools.clone_from(&self.stretches);
-        let agreed = self.cluster.repository().state();
-        let maker = agreed
-            .members
-            .iter()
-            .filter(|member| {
-                member.health() == cluster::Health::Alive
-                    && member.membership() == cluster::Membership::Serving
-            })
-            .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-                cluster::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
-                cluster::learner::Kind::Ingress(_) => None,
-            })
-            .min();
-        match maker == Some(self.node.0.as_str()) {
-            true => state
-                .making
-                .values_mut()
-                .for_each(|making| making.on = self.node.clone()),
-            false => state.making.clear(),
-        }
-        state
+        self.view(&self.cluster.repository().state())
+    }
+
+    fn agreed(&self) -> State {
+        self.view(&self.cluster.repository().agreed().1)
     }
 
     fn changes(&self) -> watch::Receiver<u64> {

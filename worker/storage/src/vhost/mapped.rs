@@ -1,0 +1,86 @@
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use vm_memory::{GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion, MemoryRegionAddress};
+
+#[derive(Default)]
+struct Held {
+    memory: Option<Arc<GuestMemoryMmap>>,
+    gone: bool,
+}
+
+/// The machine's memory as the storage server maps it from its vmm: let go at
+/// once when the vmm is gone, whatever is still in flight.
+#[derive(Default)]
+pub struct Mapped(Mutex<Held>);
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Mapped {
+    /// Keeps the memory the vmm gave, to let go of later; says false when the
+    /// vmm is gone already, and the memory is let go of at once.
+    pub(super) fn hold(&self, memory: Arc<GuestMemoryMmap>) -> bool {
+        let mut held = locked(&self.0);
+        if held.gone {
+            drop(held);
+            replace(&memory);
+            return false;
+        }
+        held.memory = Some(memory);
+        true
+    }
+
+    /// Lets go of the machine's memory: what the storage server mapped of it
+    /// becomes memory of its own, and the file it was mapped from is closed.
+    /// A request still in flight reads and writes that memory of its own.
+    pub fn let_go(&self) {
+        let memory = {
+            let mut held = locked(&self.0);
+            held.gone = true;
+            held.memory.clone()
+        };
+        if let Some(memory) = memory {
+            replace(&memory);
+        }
+    }
+}
+
+fn replace(memory: &GuestMemoryMmap) {
+    let null = File::open("/dev/null");
+    let mut regions = 0;
+    for region in memory.iter() {
+        let Ok(start) = region.get_host_address(MemoryRegionAddress(0)) else {
+            continue;
+        };
+        let Ok(len) = usize::try_from(region.len()) else {
+            continue;
+        };
+        // SAFETY: the range is one region of a mapping that `memory` keeps mapped until it is
+        // dropped, so nothing else lives there; MAP_FIXED puts private anonymous memory over it at
+        // the same address, and the region's own munmap later removes that.
+        let mapped = unsafe {
+            libc::mmap(
+                start.cast(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            tracing::error!(error = %std::io::Error::last_os_error(), "cannot let go of the machine's memory");
+            continue;
+        }
+        if let (Some(file), Ok(null)) = (region.file_offset(), null.as_ref()) {
+            // SAFETY: both descriptors are open; dup2 makes the region's descriptor refer to
+            // /dev/null, and the region still owns and closes it.
+            unsafe { libc::dup2(null.as_raw_fd(), file.file().as_raw_fd()) };
+        }
+        regions += 1;
+    }
+    tracing::info!(regions, "the machine's memory is let go");
+}

@@ -21,6 +21,7 @@ use crate::memory::Made;
 use crate::state::{Boot, Net, Shape, Source, Step, Stretch, Wanted};
 
 mod alter;
+mod machines;
 mod services;
 
 const MIB: u64 = 1 << 20;
@@ -157,7 +158,18 @@ struct FakeVmm(
     Stops,
     StopTakes,
     PowerButtons,
+    Starts,
 );
+
+/// Whether the stand-in vmms refuse to start their machine, and how many
+/// starts they were asked for.
+#[derive(Default)]
+struct StartsOf {
+    refusing: std::sync::atomic::AtomicBool,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+type Starts = Arc<StartsOf>;
 
 type Stops = Arc<Mutex<Vec<f64>>>;
 
@@ -240,6 +252,14 @@ impl Vmm for FakeVmm {
         &self,
         request: Request<vmm::StartRequest>,
     ) -> Result<Response<vmm::Busy>, Status> {
+        self.6
+            .asked
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.6.refusing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Status::failed_precondition(
+                "the state cannot be read: it is not a state a vmm saved",
+            ));
+        }
         match request.into_inner().paused {
             Some(true) => self.to(machine::Phase::Paused),
             Some(false) | None => {
@@ -434,6 +454,8 @@ struct FakeProcesses {
     stops: Stops,
     stop_takes: StopTakes,
     power_buttons: PowerButtons,
+    starts: Starts,
+    ended_within: Arc<Mutex<Vec<Duration>>>,
     taps: Arc<Mutex<BTreeSet<String>>>,
 }
 
@@ -480,6 +502,7 @@ impl Processes for FakeProcesses {
             self.stops.clone(),
             self.stop_takes.clone(),
             self.power_buttons.clone(),
+            self.starts.clone(),
         );
         self.running
             .lock()
@@ -497,7 +520,8 @@ impl Processes for FakeProcesses {
         Ok(())
     }
 
-    async fn end(&self, socket: &Path) -> anyhow::Result<()> {
+    async fn end(&self, socket: &Path, within: Duration) -> anyhow::Result<()> {
+        self.ended_within.lock().unwrap().push(within);
         let ended = self.running.lock().unwrap().remove(socket);
         if let Some((stop, _)) = ended {
             stop.cancel();
@@ -526,6 +550,8 @@ struct Here {
     warming_slowly: BTreeSet<String>,
     saving_slowly: bool,
     keeping_fails: bool,
+    keeping_nothing: bool,
+    refused_keeps: usize,
 }
 
 type Told = Result<wire::TalkAnswer, Status>;
@@ -590,11 +616,28 @@ impl FakeStorage {
                     why: format!("no such point {}", keep.point),
                 }))]
             }
+            O::Keep(keep)
+                if !self
+                    .cluster
+                    .state()
+                    .points
+                    .get(&PointId::from(keep.point.as_str()))
+                    .is_some_and(|point| point.taken.is_some()) =>
+            {
+                self.here.lock().unwrap().refused_keeps += 1;
+                vec![told(wire::told::Told::Failed(wire::TellFailed {
+                    order: Some(wire::Ordered {
+                        order: Some(O::Keep(keep.clone())),
+                    }),
+                    why: format!("no such point {}", keep.point),
+                }))]
+            }
             O::Keep(keep) => {
-                self.kept
-                    .lock()
-                    .unwrap()
-                    .insert(keep.point.clone(), keep.state);
+                let state = match self.here.lock().unwrap().keeping_nothing {
+                    true => Vec::new(),
+                    false => keep.state,
+                };
+                self.kept.lock().unwrap().insert(keep.point.clone(), state);
                 vec![told(wire::told::Told::Kept(wire::TellKept {
                     point: keep.point,
                 }))]
@@ -3386,6 +3429,7 @@ struct Bench {
     processes: Arc<FakeProcesses>,
     memory: FakeMemory,
     here: Arc<Mutex<Here>>,
+    kept: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     stop: CancellationToken,
     working: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -3404,9 +3448,10 @@ impl Bench {
         let stop = CancellationToken::new();
         let link_at = directory.path().join("link.sock");
         let here: Arc<Mutex<Here>> = Arc::default();
+        let kept: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
         let storage = FakeStorage {
             cluster: local.clone(),
-            kept: Arc::default(),
+            kept: kept.clone(),
             here: here.clone(),
             lives: Arc::default(),
         };
@@ -3447,6 +3492,7 @@ impl Bench {
             processes,
             memory,
             here,
+            kept,
             stop,
             working,
         }
@@ -3674,6 +3720,7 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         shared: Arc::clone(&worker.shared),
         running: None,
         using: Vec::new(),
+        stopping: CancellationToken::new(),
     };
     hand.bring(&local.state(), std::slice::from_ref(&layer))
         .await

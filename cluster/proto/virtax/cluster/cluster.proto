@@ -69,6 +69,15 @@ message Member {
   optional uint64 memory_given = 9;
   Overcommit overcommit = 10;
   optional uint64 memory_reclaimable = 11;
+  optional uint64 memory_put_away = 12;
+  optional uint64 put_away_room = 13;
+  optional uint64 pool = 14;
+  optional uint64 pool_free = 15;
+}
+
+message WorkerPool {
+  repeated PoolStretch stretches = 1;
+  uint64 segment = 2;
 }
 
 message Change {
@@ -251,6 +260,7 @@ message State {
   map<string, string> point_on = 32;
   reserved 33;
   repeated KeptCredential credentials = 34;
+  map<string, WorkerPool> pools = 35;
 }
 
 message Listener {
@@ -359,6 +369,10 @@ message Reported {
     string machine = 1;
     string why = 2;
   }
+  message DiskWaiting {
+    string disk = 1;
+    optional string why = 2;
+  }
   message Waiting {
     string machine = 1;
     optional string why = 2;
@@ -382,6 +396,7 @@ message Reported {
     Stayed stayed = 16;
     string empty = 17;
     Waiting waiting = 18;
+    DiskWaiting disk_waiting = 19;
   }
   string by = 100;
   uint64 incarnation = 101;

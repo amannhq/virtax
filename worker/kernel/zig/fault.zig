@@ -44,11 +44,13 @@ export fn virtax_fault(memory: *Memory, offset: u64, fault: *kernel.VmFault, wri
     const region = memory.locate(offset, &index) orelse return -E.FAULT;
     const bucket = Region.bucketOf(index);
     kernel.lock.holdBucket(region.table, bucket);
-    const need = needed(region, index, write);
-    if (need != 0) {
-        kernel.lock.releaseBucket(region.table, bucket);
-        if (Away.room(need) != 0) return -E.INTR;
-        kernel.lock.holdBucket(region.table, bucket);
+    if (Away.limited()) {
+        const need = needed(region, index, write);
+        if (need != 0) {
+            kernel.lock.releaseBucket(region.table, bucket);
+            if (Away.room(need) != 0) return -E.INTR;
+            kernel.lock.holdBucket(region.table, bucket);
+        }
     }
     defer kernel.lock.releaseBucket(region.table, bucket);
     const answer = served(region, index, fault, write, current) catch |failure| return switch (failure) {
