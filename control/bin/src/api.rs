@@ -14,6 +14,7 @@ pub struct Api {
     pub cluster: Arc<Cluster>,
     pub pairings: crate::access::Pairings,
     pub signing: crate::signing::Signing,
+    pub events: Arc<crate::events::Log>,
 }
 
 impl Api {
@@ -22,6 +23,7 @@ impl Api {
             cluster,
             pairings: crate::access::Pairings::default(),
             signing: crate::signing::Signing::default(),
+            events: Arc::default(),
         }
     }
 
