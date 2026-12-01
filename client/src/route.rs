@@ -259,7 +259,11 @@ impl State {
     }
 
     fn unlead(&mut self, at: SocketAddr) {
-        if self.leading.as_ref().is_some_and(|leading| leading.at == at) {
+        if self
+            .leading
+            .as_ref()
+            .is_some_and(|leading| leading.at == at)
+        {
             self.leading = None;
         }
     }

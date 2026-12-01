@@ -62,42 +62,32 @@ impl Failure {
     pub fn unreadable_line(error: &clap::Error, root: clap::Command, words: &[String]) -> Self {
         use clap::error::{ContextKind, ContextValue, ErrorKind};
 
-        let suggested = |kind| match error.get(kind) {
-            Some(ContextValue::String(one)) => Some(one.clone()),
-            Some(ContextValue::Strings(many)) => many.last().cloned(),
-            _ => None,
-        };
-        let (path, group) = group_of(root, words);
-        let commands: Vec<Value> = group
-            .get_subcommands()
-            .filter(|command| !command.is_hide_set())
-            .map(|command| command.get_name().into())
-            .collect();
+        let path = group_path(root.clone(), words);
+        let group = group_at(root, &path);
         match error.kind() {
-            ErrorKind::InvalidSubcommand if !commands.is_empty() => {
+            ErrorKind::InvalidSubcommand if group.has_subcommands() => {
                 let word = match error.get(ContextKind::InvalidSubcommand) {
                     Some(ContextValue::String(word)) => word.clone(),
                     _ => String::new(),
                 };
-                let reason = match suggested(ContextKind::SuggestedSubcommand) {
-                    Some(meant) => {
-                        format!(
-                            "'{word}' is not one of the commands of {path}; did you mean {meant}?"
-                        )
-                    }
-                    None => format!("'{word}' is not one of the commands of {path}"),
-                };
-                Self::invalid(reason).detail("commands", commands)
-            }
-            ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                if !commands.is_empty() =>
-            {
-                Self::invalid(format!("{path} needs one of its commands"))
-                    .detail("commands", commands)
+                let nearest: Vec<Value> = nearest(&word, &group)
+                    .into_iter()
+                    .map(Value::from)
+                    .collect();
+                Self::invalid(format!(
+                    "'{word}' is not one of the commands of {}",
+                    path.join(" ")
+                ))
+                .detail("nearest", nearest)
             }
             _ => {
                 let read = Self::unreadable(error);
-                match suggested(ContextKind::SuggestedArg) {
+                let meant = match error.get(ContextKind::SuggestedArg) {
+                    Some(ContextValue::String(one)) => Some(one.clone()),
+                    Some(ContextValue::Strings(many)) => many.last().cloned(),
+                    _ => None,
+                };
+                match meant {
                     Some(meant) => Self::invalid(format!("{}; did you mean {meant}?", read.reason)),
                     None => read,
                 }
@@ -121,7 +111,7 @@ impl Failure {
     }
 }
 
-fn group_of(root: clap::Command, words: &[String]) -> (String, clap::Command) {
+pub fn group_path(root: clap::Command, words: &[String]) -> Vec<String> {
     let mut path = vec![root.get_name().to_owned()];
     let mut group = root;
     for word in words.iter().skip(1) {
@@ -137,7 +127,53 @@ fn group_of(root: clap::Command, words: &[String]) -> (String, clap::Command) {
         path.push(inner.get_name().to_owned());
         group = inner;
     }
-    (path.join(" "), group)
+    path
+}
+
+fn group_at(root: clap::Command, path: &[String]) -> clap::Command {
+    path.iter().skip(1).fold(root, |group, name| {
+        group.find_subcommand(name).cloned().unwrap_or(group)
+    })
+}
+
+pub fn is_group(root: clap::Command, words: &[String]) -> bool {
+    let path = group_path(root.clone(), words);
+    group_at(root, &path).has_subcommands()
+}
+
+fn distance(from: &str, to: &str) -> usize {
+    let to: Vec<char> = to.chars().collect();
+    let mut row: Vec<usize> = (0..=to.len()).collect();
+    for (i, a) in from.chars().enumerate() {
+        let mut previous = row[0];
+        row[0] = i + 1;
+        for (j, b) in to.iter().enumerate() {
+            let here = row[j + 1];
+            row[j + 1] = (previous + usize::from(a != *b))
+                .min(row[j] + 1)
+                .min(here + 1);
+            previous = here;
+        }
+    }
+    row[to.len()]
+}
+
+fn nearest(word: &str, group: &clap::Command) -> Vec<String> {
+    let mut known: Vec<(usize, String)> = group
+        .get_subcommands()
+        .filter(|command| !command.is_hide_set())
+        .map(|command| {
+            (
+                distance(word, command.get_name()),
+                command.get_name().to_owned(),
+            )
+        })
+        .collect();
+    let Some(least) = known.iter().map(|(far, _)| *far).min() else {
+        return Vec::new();
+    };
+    known.retain(|(far, _)| *far == least);
+    known.into_iter().take(3).map(|(_, name)| name).collect()
 }
 
 impl From<tonic::Status> for Failure {
