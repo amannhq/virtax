@@ -49,7 +49,7 @@ export function NewCredential({ registry, made, close }: { registry?: RegistryNa
         cancel={close}
         failure={failure}
       >
-        <Section title="Sign-in" says="Save them once, then pick them wherever a disk is made from a private image in this registry. They are only sent to this registry.">
+        <Section title="Sign-in" says="Save them once, then pick them wherever a private image from this registry is used.">
           <div className="flex flex-col gap-l">
             <TextField label="Registry" holds={host} set={setHost} example="ghcr.io" mono hint="As the names of its images begin. Docker Hub is docker.io." />
             <TextField label="User name" holds={username} set={setUsername} mono />
@@ -70,7 +70,7 @@ export function NewCredential({ registry, made, close }: { registry?: RegistryNa
                 set={setTyped}
                 hidden
                 mono
-                hint="Stored encrypted and never shown again, here or anywhere else. You can use an access token if the registry issues them."
+                hint="Stored encrypted and never shown again. An access token works too, if the registry issues them."
               />
             ) : (
               <SecretField label="Password" holds={secret} set={setSecret} hint="The secret's value is used as the password each time an image is fetched, and is never shown." />

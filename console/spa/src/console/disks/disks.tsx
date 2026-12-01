@@ -100,7 +100,7 @@ export function Disks({ place }: { place: Extract<Place, { at: "disks" }> }) {
         narrowed={frozen !== undefined || unused !== undefined}
         empty={{
           title: "No disks yet",
-          says: "A disk holds a file system or the image of a complete system. It can start empty, be made from an OCI image or from a disk image at an address, or be a copy of another disk. Copies share their contents and use no extra space until one of them is written to.",
+          says: "A disk holds a file system or a whole system. Start it empty, from an image, or as a copy.",
           first: { label: "New disk", does: () => go({ ...place, open: "new" }) },
         }}
         again={disks.again}

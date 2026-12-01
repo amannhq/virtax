@@ -90,7 +90,7 @@ export function NodeSheet({ name }: { name: NodeName }) {
     return (
       <Sheet title={name} id={<CopyText value={nodes.value.at} />} mark={<StatusMark tone="good" label="control node" />} close={close}>
         <p className="text-body text-text">
-          A control node votes on every change, and only control nodes record them. The leader is always a control node. Control nodes are named in the cluster's configuration, so there is nothing to change about them here.
+          A control node votes on every change and can lead. Control nodes are named in the cluster's configuration.
         </p>
       </Sheet>
     );

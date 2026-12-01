@@ -27,7 +27,7 @@ export function Move({ machine, back }: { machine: Placed; back: () => void }) {
         cancel={back}
         failure={failure}
       >
-        <p className="text-body text-text">{`The machine moves to another worker without stopping. What runs inside keeps running and its addresses stay the same. Its connections to the outside keep going through ${machine.on ?? "the worker it was on"} for a while, and are then closed.`}</p>
+        <p className="text-body text-text">{`It moves without stopping and keeps its addresses. Connections to the outside stay on ${machine.on ?? "the worker it was on"} for a while, then close.`}</p>
         <SelectField<NodeName>
           label="To"
           shape="menu"
