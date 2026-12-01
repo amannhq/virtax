@@ -122,6 +122,7 @@ pub fn reporting(change: &Change) -> Reporting {
             machine: machine.0.clone(),
             why: why.clone(),
             doing: cluster::Doing::Move.into(),
+            at: None,
         }),
         Change::Waiting { machine, why } => R::Waiting(cluster::reported::Waiting {
             machine: machine.0.clone(),

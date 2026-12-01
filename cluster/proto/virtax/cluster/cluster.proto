@@ -214,6 +214,15 @@ message Placed {
   optional string waiting = 17;
   optional string moving = 15;
   optional uint64 gently = 16;
+  optional LastCalledOff called_off = 18;
+}
+
+// The last move or hibernation of a machine that was called off, why and
+// when, as the machine shows it.
+message LastCalledOff {
+  Doing doing = 1;
+  string why = 2;
+  google.protobuf.Timestamp at = 3;
 }
 
 // What a worker was doing for a machine when it called it off.
@@ -228,6 +237,7 @@ message CalledOff {
   Doing doing = 1;
   string why = 2;
   uint64 times = 3;
+  google.protobuf.Timestamp at = 4;
 }
 
 message Wanted {
@@ -390,6 +400,8 @@ message Reported {
     string machine = 1;
     string why = 2;
     Doing doing = 3;
+    // When it was called off, by the clock of the node that told it.
+    google.protobuf.Timestamp at = 4;
   }
   message GivenBack {
     StoredLayerName layer = 1;

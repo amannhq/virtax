@@ -35,6 +35,7 @@ fn placed() -> Placed {
         id: "m-1".to_owned(),
         name: "web".to_owned(),
         waiting: None,
+        called_off: None,
         from: None,
         moving: None,
         gently: None,
