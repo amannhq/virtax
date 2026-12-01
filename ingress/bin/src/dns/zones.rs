@@ -85,18 +85,23 @@ impl Served {
     fn new(zone: &Zone, listener: &DnsName) -> Result<Self, Unservable> {
         let domain = fqdn(&zone.domain)?;
         let apex = LowerName::new(&domain);
+        let servers = if zone.name_servers.is_empty() {
+            std::slice::from_ref(listener)
+        } else {
+            zone.name_servers.as_slice()
+        };
         let soa = Record::from_rdata(
             domain.clone(),
             SOA_TTL,
             RData::SOA(SOA::new(
-                fqdn(zone.name_servers.first().unwrap_or(listener))?,
+                fqdn(&servers[0])?,
                 Name::from_ascii(HOSTMASTER)
                     .and_then(|label| label.append_domain(&domain))
                     .map_err(|source| Unservable::Name {
                         name: zone.domain.to_string(),
                         source,
                     })?,
-                serial(zone),
+                serial(zone, servers),
                 REFRESH,
                 RETRY,
                 EXPIRE,
@@ -105,7 +110,7 @@ impl Served {
         );
         let mut found: HashMap<Owner, Vec<Record>> = HashMap::new();
         let mut at_apex = vec![soa.clone()];
-        for server in &zone.name_servers {
+        for server in servers {
             at_apex.push(Record::from_rdata(
                 domain.clone(),
                 NS_TTL,
@@ -327,7 +332,7 @@ pub fn record_type(kind: RecordKind) -> RecordType {
     }
 }
 
-fn serial(zone: &Zone) -> u32 {
+fn serial(zone: &Zone, servers: &[DnsName]) -> u32 {
     let mut records: Vec<(String, &DnsRecord)> = zone
         .records
         .iter()
@@ -350,7 +355,7 @@ fn serial(zone: &Zone) -> u32 {
     let mut hash = Sha256::new();
     hash.update(zone.domain.as_str());
     hash.update([0]);
-    for server in &zone.name_servers {
+    for server in servers {
         hash.update(server.as_str());
         hash.update([0]);
     }

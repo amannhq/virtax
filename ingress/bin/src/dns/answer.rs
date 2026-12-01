@@ -234,6 +234,18 @@ mod tests {
     }
 
     #[test]
+    fn a_zone_without_name_servers_names_the_listener() {
+        let ns = found(ask("other.test.", RecordType::NS));
+        assert_eq!(ns.code, ResponseCode::NoError);
+        let named: Vec<String> = ns
+            .answers
+            .iter()
+            .map(|record| record.data.to_string())
+            .collect();
+        assert_eq!(named, vec!["ns.cluster.test."]);
+    }
+
+    #[test]
     fn the_serial_follows_the_records() {
         let serial = |view: &str| {
             let view: View = toml::from_str(view).unwrap();
