@@ -19,11 +19,12 @@ firmware() {
 }
 
 guest() {
-    local work=${VIRTAX_GUEST_LINUX:-$HOME/work/guestlinux} assets=$cache/assets
-    [ -f "$work/bzImage" ] || "$repository/guest/linux/build" "$work" >&2
+    local work=${VIRTAX_GUEST_LINUX:-$HOME/work/guestlinux} assets=$cache/assets version
+    version=$(sed -n 's/^version=//p' "$repository/guest/linux/build")
+    [ -f "$work/bzImage" ] && [ -d "$work/linux-$version" ] || "$repository/guest/linux/build" "$work" >&2
     cp "$work/bzImage" "$cache/guest-bzImage"
     rm -rf "$assets"
-    library=$("$repository/guest/init/try/assets" "$assets" | tail -n 1)
+    library=$("$repository/guest/init/try/assets" "$assets" "$work/linux-$version" | tail -n 1)
 }
 
 from_the_control_node() {
