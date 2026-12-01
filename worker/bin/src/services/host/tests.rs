@@ -6,6 +6,8 @@ const SERVE: &str = r#"#!/bin/sh
 printf '%s\n' "$@" > "$OUT/args.$$"
 env > "$OUT/env.$$"
 pwd > "$OUT/pwd.$$"
+id -u > "$OUT/uid.$$"
+id -G > "$OUT/groups.$$"
 if [ -n "$END" ]; then exit 3; fi
 exec sleep 600
 "#;
@@ -49,12 +51,16 @@ impl Trial {
     }
 
     fn hosts(&self) -> Arc<Hosts> {
+        self.hosts_as(Arc::new(Unchanged))
+    }
+
+    fn hosts_as(&self, users: Arc<dyn Users>) -> Arc<Hosts> {
         let secrets = Arc::clone(&self.secrets);
         Arc::new(Hosts {
             root: self.place.path().join("host"),
             pids: self.place.path().join("pids"),
             fetch: Arc::new(Fake),
-            users: Arc::new(Unchanged),
+            users,
             secret: Arc::new(move |store, name| {
                 secrets
                     .lock()
@@ -216,4 +222,45 @@ fn a_program_is_always_taken_inside_the_services_files() {
     assert_eq!(inside(files, "/bin/serve"), files.join("bin/serve"));
     assert_eq!(inside(files, "bin/serve"), files.join("bin/serve"));
     assert_eq!(inside(files, "../../etc/evil"), files.join("etc/evil"));
+}
+
+const NOBODY: u32 = 65534;
+
+struct Nobody;
+
+impl Users for Nobody {
+    fn user(&self, _: &str) -> anyhow::Result<Option<(u32, u32)>> {
+        Ok(Some((NOBODY, NOBODY)))
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_host_service_runs_as_its_own_user_and_in_no_other_group() {
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::uid(&fs::metadata("/proc/self").unwrap()),
+        0,
+        "the test starts a process as another user, so it runs as root"
+    );
+    let trial = Trial::new();
+    fs::set_permissions(trial.place.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&trial.out, fs::Permissions::from_mode(0o777)).unwrap();
+    trial
+        .secrets
+        .lock()
+        .unwrap()
+        .insert(("st".to_owned(), "tok".to_owned()), b"s".to_vec());
+    let stop = CancellationToken::new();
+    trial
+        .hosts_as(Arc::new(Nobody))
+        .keep(&[trial.service("")], &stop);
+    trial.until_started(1).await;
+    assert_eq!(trial.started("uid")[0].trim(), NOBODY.to_string());
+    assert_eq!(trial.started("groups")[0].trim(), NOBODY.to_string());
+    let directory = trial.place.path().join("host/echo");
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::uid(&fs::metadata(directory.join("files")).unwrap()),
+        NOBODY
+    );
+    stop.cancel();
 }
