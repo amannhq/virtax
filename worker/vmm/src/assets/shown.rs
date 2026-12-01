@@ -7,8 +7,8 @@ use std::sync::Arc;
 use vm_memory::mmap::MmapRegion;
 use vm_memory::{FileOffset, VolatileMemory};
 
-use super::erofs::{Image, Refused, Store, Unwritable};
-use super::tree::Meta;
+use super::erofs::{Addition, BLOCK, Image, Refused, Store, Unwritable};
+use super::tree::{Content, Node, Special, Unreadable, io as unread};
 
 const NAME_MAX: usize = 255;
 
@@ -86,14 +86,54 @@ pub enum Ungained {
     AlreadyThere,
     #[error("the machine's assets have no room left for {0}")]
     Full(PathBuf),
-    #[error("cannot read {file}")]
-    Unreadable {
-        file: PathBuf,
-        #[source]
-        error: io::Error,
-    },
+    #[error(transparent)]
+    Unreadable(#[from] Unreadable),
+    #[error("{file} is {kind}, which the assets cannot hold")]
+    Special { file: PathBuf, kind: Special },
     #[error(transparent)]
     Unwritable(Unwritable),
+}
+
+fn needs(node: &Node, path: &Path) -> Result<u64, Ungained> {
+    match &node.content {
+        Content::Regular { size, .. } => Ok(size.div_ceil(BLOCK) * BLOCK),
+        Content::Symlink(target) => Ok((target.len() as u64).div_ceil(BLOCK) * BLOCK),
+        Content::Directory(children) => children.iter().try_fold(0, |sum, (name, child)| {
+            Ok(sum + needs(child, &path.join(name))?)
+        }),
+        Content::Special(kind, _) => Err(Ungained::Special {
+            file: path.to_path_buf(),
+            kind: *kind,
+        }),
+    }
+}
+
+fn addition(node: Node, path: &Path) -> Result<Addition, Ungained> {
+    let Node { meta, content } = node;
+    match content {
+        Content::Regular { source, .. } => {
+            let mut contents = Vec::new();
+            File::open(&source)
+                .and_then(|mut file| file.read_to_end(&mut contents))
+                .map_err(unread(&source))?;
+            Ok(Addition::Regular { meta, contents })
+        }
+        Content::Symlink(target) => Ok(Addition::Symlink { meta, target }),
+        Content::Directory(children) => Ok(Addition::Directory {
+            meta,
+            children: children
+                .into_iter()
+                .map(|(name, child)| {
+                    let child = addition(child, &path.join(&name))?;
+                    Ok((name, child))
+                })
+                .collect::<Result<_, Ungained>>()?,
+        }),
+        Content::Special(kind, _) => Err(Ungained::Special {
+            file: path.to_path_buf(),
+            kind,
+        }),
+    }
 }
 
 pub struct Shown {
@@ -123,27 +163,20 @@ impl Shown {
     }
 
     pub fn gain(&mut self, file: &Path, at: &Within) -> Result<(), Ungained> {
-        let unreadable = |error| Ungained::Unreadable {
-            file: file.to_path_buf(),
-            error,
-        };
-        let mut opened = File::open(file).map_err(unreadable)?;
-        let metadata = opened.metadata().map_err(unreadable)?;
-        if !metadata.is_file() {
-            return Err(unreadable(io::Error::other("it is not a regular file")));
+        let node = Node::at(file)?;
+        let bytes = needs(&node, file)?;
+        if bytes > self.image.left() {
+            return Err(Ungained::Full(at.0.clone()));
         }
-        let mut contents = Vec::new();
-        opened.read_to_end(&mut contents).map_err(unreadable)?;
-        let added = self
-            .image
-            .add(&*self.mapping, at.as_path(), &contents, Meta::of(&metadata));
+        let addition = addition(node, file)?;
+        let added = self.image.add(&*self.mapping, at.as_path(), &addition);
         match added {
             Ok(()) => {
-                tracing::info!(at = %at.0.display(), bytes = contents.len(), "the machine's assets gained a file");
+                tracing::info!(at = %at.0.display(), bytes, "the machine's assets gained a file");
                 Ok(())
             }
             Err(Refused::Exists(_) | Refused::NotADirectory(_)) => Err(Ungained::AlreadyThere),
-            Err(Refused::Full(path)) => Err(Ungained::Full(path)),
+            Err(Refused::Full(_)) => Err(Ungained::Full(at.0.clone())),
             Err(Refused::Path(path)) => Err(Ungained::Unwritable(Unwritable::Name(path.into()))),
             Err(Refused::Unwritable(error)) => Err(Ungained::Unwritable(error)),
         }
