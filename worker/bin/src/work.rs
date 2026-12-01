@@ -956,7 +956,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .await
                 .map_err(refused("take the machine"))?;
             let busy = orders
-                .start(vmm::StartRequest {})
+                .start(vmm::StartRequest { paused: None })
                 .await
                 .map_err(refused("start the machine"))?
                 .into_inner();
