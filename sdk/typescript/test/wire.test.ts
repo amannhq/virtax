@@ -83,7 +83,7 @@ test("an operation the server does not answer yet is unavailable", async () => {
 test("what the sketch has and the API does not fails with not-in-api", async () => {
   await serve({});
   const c = await client();
-  const error = await c.cluster.totals().catch((caught: unknown) => caught);
+  const error = await c.plugin.list().catch((caught: unknown) => caught);
   expect(failed(error, "invalid")).toBe(true);
   expect((error as VirtaxError).failure.code as string).toBe("not-in-api");
 });
@@ -153,4 +153,18 @@ test("a command runs inside with its input, and its output and exit come back", 
   expect(new TextDecoder().decode(result.errors)).toBe("hello");
   expect(result.code).toBe(3);
   expect(server.calls.find((call) => call.method === "Inside.Exec")).toBeDefined();
+});
+
+test("a machine says what it is waiting for, when it is", async () => {
+  const placed = (waiting?: string) => ({
+    id: "mch_m1",
+    shape: { cpus: 1, memory: 1 << 30, kind: "KIND_OCI", devices: [] },
+    phase: "PHASE_STOPPED",
+    wanted: "PHASE_RUNNING",
+    ...(waiting ? { waiting } : {}),
+  });
+  await serve({ "Machine.Get": ({ request }) => placed(request.machine === "mch_m1" ? "no worker has room for it" : undefined), "Port.List": () => ({ ports: [] }), "Host.List": () => ({ hosts: [] }) });
+  const c = await client();
+  expect((await c.machine.get("mch_m1")).waiting).toBe("no worker has room for it");
+  expect((await c.machine.get("mch_m2")).waiting).toBeUndefined();
 });

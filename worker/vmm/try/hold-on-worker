@@ -1,0 +1,43 @@
+#!/bin/bash
+set -euo pipefail
+export PATH="$PATH:/usr/sbin:/sbin"
+
+host=${1:-worker-0}
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+work=/var/tmp/virtax-inside/hold
+
+cd "$repository"
+cargo build --release --package virtax-vmm
+built=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/release
+test=$(cargo test --release --package virtax-vmm --test hold --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/hold-[^"]*"' | cut -d'"' -f4)
+
+ssh "$host" "test ! -e $work && mkdir -p $work"
+scp -q "$built/virtax-vmm" "$test" "$host:$work/"
+ssh "$host" sudo bash -s -- "$(basename "$test")" <<REMOTE
+set -euo pipefail
+cleanup() {
+    ip link del virtax-inside0 2>/dev/null || true
+    ip link del virtax-inside1 2>/dev/null || true
+    cd /
+    rm -rf $work
+    rmdir /var/tmp/virtax-inside 2>/dev/null || true
+}
+trap cleanup EXIT
+for tap in virtax-inside0 virtax-inside1; do
+    ip tuntap add dev "\$tap" mode tap multi_queue vnet_hdr
+done
+ip addr add 192.168.197.1/24 dev virtax-inside0
+ip addr add 192.168.198.1/24 dev virtax-inside1
+ip link set virtax-inside0 up
+ip link set virtax-inside1 up
+cd $work
+VIRTAX_LOG=\${VIRTAX_LOG:-info} \
+VIRTAX_TRY_VMM=$work/virtax-vmm \
+VIRTAX_TRY_HELD=virtax-inside0 \
+VIRTAX_TRY_HELD_PEER=192.168.197.2 \
+VIRTAX_TRY_LOOSE=virtax-inside1 \
+VIRTAX_TRY_LOOSE_PEER=192.168.198.2 \
+    ./"\$1" --ignored --nocapture
+REMOTE

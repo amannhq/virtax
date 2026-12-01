@@ -1,4 +1,4 @@
-import type { CertificateId, Described, HostId, MachineId, Matching, NodeName, PortId, Ref, Update, ZoneId } from "./common.js";
+import type { Cancel, CertificateId, Described, HostId, MachineId, Matching, NodeName, PortId, Ref, Update, ZoneId } from "./common.js";
 import type { Machine } from "./machine.js";
 import type { Certificate, IssuerName } from "./tls.js";
 
@@ -63,7 +63,6 @@ export interface Host extends Described {
   readonly proxyProtocol?: boolean;
   readonly dns: { readonly by: "cluster"; readonly zone: ZoneId } | { readonly by: "owner"; readonly addresses: readonly string[] };
   readonly ready: boolean;
-  readonly wakes?: boolean;
 }
 
 export interface Hosts {
@@ -75,7 +74,6 @@ export interface Hosts {
       certificate?: Ref<Certificate> | { issuer: IssuerName };
       from?: readonly string[];
       proxyProtocol?: boolean;
-      wakes?: boolean;
     } & Described,
   ): Promise<Host>;
   get(host: HostId): Promise<Host>;
@@ -85,6 +83,6 @@ export interface Hosts {
   certify(host: Ref<Host>, certificate: Ref<Certificate> | { issuer: IssuerName }): Promise<Host>;
   allow(host: Ref<Host>, from: readonly string[] | undefined): Promise<Host>;
   proxyProtocol(host: Ref<Host>, on: boolean): Promise<Host>;
-  ready(host: Ref<Host>): Promise<Host>;
+  ready(host: Ref<Host>, options?: Cancel): Promise<Host>;
   remove(host: Ref<Host>): Promise<void>;
 }

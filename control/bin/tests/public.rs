@@ -153,6 +153,7 @@ async fn machine(
                     size: 0,
                     says: None,
                 })),
+                ..Default::default()
             })),
         }),
     })

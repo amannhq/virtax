@@ -1,18 +1,25 @@
+use std::net::Shutdown;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use vhost::vhost_user::message::VhostUserConfigFlags;
 use vhost::vhost_user::{
-    Frontend, VhostUserFrontend, VhostUserProtocolFeatures, VhostUserVirtioFeatures,
+    Error as Broken, Frontend, FrontendReqHandler, HandlerResult, VhostUserFrontend,
+    VhostUserFrontendReqHandler, VhostUserProtocolFeatures, VhostUserVirtioFeatures,
 };
 use vhost::{VhostBackend, VringConfigData};
+use virtax_machine::VolumeName;
 use virtio_queue::{Queue, QueueT};
 use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 use super::{
-    Activation, Backend, Position, Positions, RING_EVENT_IDX, RING_INDIRECT_DESC, VERSION_1,
+    Activation, Backend, Changes, Position, Positions, RING_EVENT_IDX, RING_INDIRECT_DESC,
+    VERSION_1,
 };
 use crate::storage::Lease;
 use crate::vm::memory;
@@ -23,6 +30,8 @@ const NUM_QUEUES: usize = 34;
 const PATIENCE: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_millis(50);
 const PROTOCOL_FEATURES: u64 = VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
+
+const SECTOR: u64 = 512;
 
 const BLOCK_FEATURES: u64 = (1 << 1)
     | (1 << 2)
@@ -35,15 +44,6 @@ const BLOCK_FEATURES: u64 = (1 << 1)
     | (1 << 12)
     | (1 << 13)
     | (1 << 14);
-
-pub struct VhostUserBlock {
-    frontend: Frontend,
-    features: u64,
-    queues: u16,
-    config: [u8; CONFIG_SIZE],
-    started: Vec<usize>,
-    lease: Lease,
-}
 
 fn connect(socket: &Path) -> anyhow::Result<UnixStream> {
     let started = Instant::now();
@@ -85,10 +85,141 @@ fn ring(memory: &GuestMemoryMmap, queue: &Queue) -> anyhow::Result<VringConfigDa
     })
 }
 
-impl VhostUserBlock {
-    pub fn new(lease: Lease, cpus: u16) -> anyhow::Result<Self> {
-        let volume = lease.volume().clone();
-        let stream = connect(lease.socket())?;
+struct Shown {
+    bytes: Mutex<[u8; CONFIG_SIZE]>,
+    queues: u16,
+}
+
+impl Shown {
+    fn new(payload: &[u8], queues: u16) -> Self {
+        let shown = Self {
+            bytes: Mutex::new([0; CONFIG_SIZE]),
+            queues,
+        };
+        shown.take(payload);
+        shown
+    }
+
+    fn bytes(&self) -> std::sync::MutexGuard<'_, [u8; CONFIG_SIZE]> {
+        self.bytes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take(&self, payload: &[u8]) -> u64 {
+        let mut config = [0; CONFIG_SIZE];
+        let length = payload.len().min(CONFIG_SIZE);
+        config[..length].copy_from_slice(&payload[..length]);
+        config[NUM_QUEUES..NUM_QUEUES + 2].copy_from_slice(&self.queues.to_le_bytes());
+        let mut bytes = self.bytes();
+        let before = capacity(&bytes);
+        *bytes = config;
+        before
+    }
+
+    fn capacity(&self) -> u64 {
+        capacity(&self.bytes())
+    }
+
+    fn read(&self, offset: u64, data: &mut [u8]) {
+        let bytes = self.bytes();
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = usize::try_from(offset)
+                .ok()
+                .and_then(|offset| bytes.get(offset + index))
+                .copied()
+                .unwrap_or(0);
+        }
+    }
+}
+
+fn capacity(config: &[u8; CONFIG_SIZE]) -> u64 {
+    config
+        .first_chunk::<8>()
+        .map_or(0, |sectors| u64::from_le_bytes(*sectors))
+}
+
+fn config(frontend: &mut Frontend) -> anyhow::Result<Vec<u8>> {
+    let (_, payload) = frontend.get_config(
+        0,
+        CONFIG_SIZE as u32,
+        VhostUserConfigFlags::empty(),
+        &[0; CONFIG_SIZE],
+    )?;
+    Ok(payload)
+}
+
+#[derive(Default)]
+struct Told(AtomicBool);
+
+impl VhostUserFrontendReqHandler for Told {
+    fn handle_config_change(&self) -> HandlerResult<u64> {
+        self.0.store(true, Ordering::Release);
+        Ok(0)
+    }
+}
+
+type Requests = FrontendReqHandler<Told>;
+
+enum Channel {
+    Refused,
+    Given(Requests),
+    Heard(UnixStream),
+}
+
+struct Listening {
+    volume: VolumeName,
+    frontend: Frontend,
+    shown: Arc<Shown>,
+    told: Arc<Told>,
+    requests: Requests,
+    changes: Changes,
+}
+
+impl Listening {
+    fn run(mut self) {
+        loop {
+            match self.requests.handle_request() {
+                Ok(_) => {}
+                Err(Broken::InvalidMessage | Broken::ReqHandlerError(_)) => {
+                    tracing::debug!(volume = %self.volume, "the storage server sent a request the vmm does not take");
+                }
+                Err(error) => {
+                    tracing::debug!(volume = %self.volume, %error, "the storage server's channel is closed");
+                    return;
+                }
+            }
+            if self.told.0.swap(false, Ordering::AcqRel) {
+                self.changed();
+            }
+        }
+    }
+
+    fn changed(&mut self) {
+        match config(&mut self.frontend) {
+            Ok(payload) => {
+                let before = self.shown.take(&payload);
+                let after = self.shown.capacity();
+                tracing::info!(volume = %self.volume, from = before * SECTOR, to = after * SECTOR, "the block's configuration changed");
+                self.changes.raise();
+            }
+            Err(error) => {
+                tracing::warn!(volume = %self.volume, error = format!("{error:#}"), "cannot read the block's new configuration");
+            }
+        }
+    }
+}
+
+struct Link {
+    volume: VolumeName,
+    frontend: Frontend,
+    features: u64,
+    queues: u16,
+    shown: Arc<Shown>,
+    told: Arc<Told>,
+    channel: Channel,
+}
+
+impl Link {
+    fn open(stream: UnixStream, volume: VolumeName, cpus: u16) -> anyhow::Result<Self> {
         let mut frontend = Frontend::from_stream(stream, 1);
         frontend.set_owner()?;
         let offered = frontend.get_features()?;
@@ -104,7 +235,8 @@ impl VhostUserBlock {
         let wanted = protocol
             & (VhostUserProtocolFeatures::MQ
                 | VhostUserProtocolFeatures::CONFIG
-                | VhostUserProtocolFeatures::REPLY_ACK);
+                | VhostUserProtocolFeatures::REPLY_ACK
+                | VhostUserProtocolFeatures::BACKEND_REQ);
         frontend.set_protocol_features(wanted)?;
         let most = if wanted.contains(VhostUserProtocolFeatures::MQ) {
             frontend.get_queue_num()?
@@ -112,32 +244,84 @@ impl VhostUserBlock {
             1
         };
         let queues = u16::try_from(most.min(u64::from(cpus)).max(1))?;
-        let (_, payload) = frontend.get_config(
-            0,
-            CONFIG_SIZE as u32,
-            VhostUserConfigFlags::empty(),
-            &[0; CONFIG_SIZE],
-        )?;
-        let mut config = [0; CONFIG_SIZE];
-        let length = payload.len().min(CONFIG_SIZE);
-        config[..length].copy_from_slice(&payload[..length]);
-        config[NUM_QUEUES..NUM_QUEUES + 2].copy_from_slice(&queues.to_le_bytes());
+        let told = Arc::new(Told::default());
+        let channel = if wanted.contains(VhostUserProtocolFeatures::BACKEND_REQ) {
+            let mut requests = FrontendReqHandler::new(told.clone())?;
+            requests.set_reply_ack_flag(true);
+            frontend.set_backend_request_fd(&requests.get_tx_raw_fd())?;
+            Channel::Given(requests)
+        } else {
+            tracing::debug!(%volume, "the storage server cannot tell when the block changes");
+            Channel::Refused
+        };
+        let shown = Arc::new(Shown::new(&config(&mut frontend)?, queues));
         let features = offered & (VERSION_1 | RING_EVENT_IDX | RING_INDIRECT_DESC | BLOCK_FEATURES);
         tracing::debug!(%volume, queues, features = format_args!("{features:#x}"), "the storage server serves a block");
         Ok(Self {
+            volume,
             frontend,
             features,
             queues,
-            config,
+            shown,
+            told,
+            channel,
+        })
+    }
+
+    fn watch(&mut self, changes: Changes) -> anyhow::Result<()> {
+        let requests = match std::mem::replace(&mut self.channel, Channel::Refused) {
+            Channel::Given(requests) => requests,
+            kept @ (Channel::Refused | Channel::Heard(_)) => {
+                self.channel = kept;
+                return Ok(());
+            }
+        };
+        // SAFETY: the descriptor is the requests' own socket, open while `requests` lives here.
+        let stop = unsafe { BorrowedFd::borrow_raw(requests.as_raw_fd()) }.try_clone_to_owned()?;
+        let listening = Listening {
+            volume: self.volume.clone(),
+            frontend: self.frontend.clone(),
+            shown: self.shown.clone(),
+            told: self.told.clone(),
+            requests,
+            changes,
+        };
+        std::thread::Builder::new()
+            .name(format!("changes-{}", self.volume))
+            .spawn(move || listening.run())?;
+        self.channel = Channel::Heard(UnixStream::from(stop));
+        Ok(())
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        if let Channel::Heard(stop) = &self.channel {
+            let _ = stop.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+pub struct VhostUserBlock {
+    link: Link,
+    started: Vec<usize>,
+    lease: Lease,
+}
+
+impl VhostUserBlock {
+    pub fn new(lease: Lease, cpus: u16) -> anyhow::Result<Self> {
+        let stream = connect(lease.socket())?;
+        Ok(Self {
+            link: Link::open(stream, lease.volume().clone(), cpus)?,
             started: Vec::new(),
             lease,
         })
     }
 
     fn stop(&mut self) -> anyhow::Result<Positions> {
-        let mut positions = vec![None; usize::from(self.queues)];
+        let mut positions = vec![None; usize::from(self.link.queues)];
         for index in std::mem::take(&mut self.started) {
-            let next = self.frontend.get_vring_base(index)?;
+            let next = self.link.frontend.get_vring_base(index)?;
             if let Some(position) = positions.get_mut(index) {
                 *position = Some(Position::settled(u16::try_from(next)?));
             }
@@ -156,11 +340,11 @@ impl Backend for VhostUserBlock {
     }
 
     fn features(&self) -> u64 {
-        self.features
+        self.link.features
     }
 
     fn queues(&self) -> u16 {
-        self.queues
+        self.link.queues
     }
 
     fn queue_size(&self) -> u16 {
@@ -168,34 +352,33 @@ impl Backend for VhostUserBlock {
     }
 
     fn read_config(&self, offset: u64, data: &mut [u8]) {
-        for (index, byte) in data.iter_mut().enumerate() {
-            *byte = usize::try_from(offset)
-                .ok()
-                .and_then(|offset| self.config.get(offset + index))
-                .copied()
-                .unwrap_or(0);
-        }
+        self.link.shown.read(offset, data);
     }
 
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
         self.stop()?;
         let memory = &activation.memory;
-        self.frontend
+        self.link
+            .frontend
             .set_features(activation.features | PROTOCOL_FEATURES)?;
-        self.frontend.set_mem_table(&memory::shared(memory))?;
+        self.link.frontend.set_mem_table(&memory::shared(memory))?;
         for (index, active) in activation.queues.iter().enumerate() {
             let Some(active) = active else {
                 continue;
             };
             let queue = &active.queue;
-            self.frontend.set_vring_num(index, queue.size())?;
-            self.frontend.set_vring_addr(index, &ring(memory, queue)?)?;
-            self.frontend.set_vring_base(index, queue.next_avail())?;
+            self.link.frontend.set_vring_num(index, queue.size())?;
+            self.link
+                .frontend
+                .set_vring_addr(index, &ring(memory, queue)?)?;
+            self.link
+                .frontend
+                .set_vring_base(index, queue.next_avail())?;
             if let Some(event) = active.interrupt.event() {
-                self.frontend.set_vring_call(index, event)?;
+                self.link.frontend.set_vring_call(index, event)?;
             }
-            self.frontend.set_vring_kick(index, &active.kick)?;
-            self.frontend.set_vring_enable(index, true)?;
+            self.link.frontend.set_vring_kick(index, &active.kick)?;
+            self.link.frontend.set_vring_enable(index, true)?;
             self.started.push(index);
             active.kick.write(1)?;
         }
@@ -206,9 +389,144 @@ impl Backend for VhostUserBlock {
         self.stop()
     }
 
+    fn watch(&mut self, changes: Changes) {
+        if let Err(error) = self.link.watch(changes) {
+            tracing::warn!(volume = %self.lease.volume(), error = format!("{error:#}"), "cannot listen for the block's changes");
+        }
+    }
+
     fn reset(&mut self) {
         if let Err(error) = self.stop() {
             tracing::warn!(volume = %self.lease.volume(), error = format!("{error:#}"), "cannot stop a block's queues");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::sync::atomic::AtomicU64;
+    use std::sync::mpsc;
+
+    use vmm_sys_util::sock_ctrl_msg::ScmSocket;
+
+    use super::*;
+
+    const GET_FEATURES: u32 = 1;
+    const GET_PROTOCOL_FEATURES: u32 = 15;
+    const SET_BACKEND_REQ_FD: u32 = 21;
+    const GET_CONFIG: u32 = 24;
+    const CONFIG_CHANGE: u32 = 2;
+    const VERSION: u32 = 0x1;
+    const REPLY: u32 = 0x4;
+    const NEED_REPLY: u32 = 0x8;
+    const PATIENT: Duration = Duration::from_secs(10);
+
+    fn header(request: u32, flags: u32, size: usize) -> Vec<u8> {
+        [request, flags, u32::try_from(size).unwrap()]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect()
+    }
+
+    fn word(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+
+    fn reply(stream: &mut UnixStream, request: u32, body: &[u8]) {
+        let mut message = header(request, VERSION | REPLY, body.len());
+        message.extend_from_slice(body);
+        stream.write_all(&message).unwrap();
+    }
+
+    fn serve(mut stream: UnixStream, sectors: Arc<AtomicU64>, channel: mpsc::Sender<UnixStream>) {
+        let offered = PROTOCOL_FEATURES | VERSION_1;
+        let protocol = (VhostUserProtocolFeatures::CONFIG
+            | VhostUserProtocolFeatures::REPLY_ACK
+            | VhostUserProtocolFeatures::BACKEND_REQ)
+            .bits();
+        loop {
+            let mut head = [0u8; 12];
+            let Ok((12, file)) = stream.recv_with_fd(&mut head) else {
+                return;
+            };
+            let (request, flags) = (word(&head, 0), word(&head, 4));
+            let mut body = vec![0u8; usize::try_from(word(&head, 8)).unwrap()];
+            stream.read_exact(&mut body).unwrap();
+            match request {
+                GET_FEATURES => reply(&mut stream, request, &offered.to_le_bytes()),
+                GET_PROTOCOL_FEATURES => reply(&mut stream, request, &protocol.to_le_bytes()),
+                GET_CONFIG => {
+                    let mut config = body[..12].to_vec();
+                    let mut space = [0u8; CONFIG_SIZE];
+                    space[..8].copy_from_slice(&sectors.load(Ordering::Acquire).to_le_bytes());
+                    config.extend_from_slice(&space[..usize::try_from(word(&body, 4)).unwrap()]);
+                    reply(&mut stream, request, &config);
+                }
+                SET_BACKEND_REQ_FD => {
+                    let file = file.expect("the frontend gives its end of the channel");
+                    channel
+                        .send(UnixStream::from(std::os::fd::OwnedFd::from(file)))
+                        .unwrap();
+                }
+                _ => {}
+            }
+            if flags & NEED_REPLY != 0 && request != GET_CONFIG {
+                reply(&mut stream, request, &0u64.to_le_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_the_storage_server_says_has_changed_reads_its_new_size_and_raises_the_change() {
+        let sectors = Arc::new(AtomicU64::new(2048));
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (giving, given) = mpsc::channel();
+        let serving = std::thread::spawn({
+            let sectors = sectors.clone();
+            move || serve(theirs, sectors, giving)
+        });
+        let mut link = Link::open(ours, VolumeName::from("growing"), 4).unwrap();
+        assert_eq!(link.shown.capacity(), 2048);
+        let (raising, raised) = mpsc::channel();
+        link.watch(Changes::new(move || raising.send(()).unwrap()))
+            .unwrap();
+        let mut channel = given.recv_timeout(PATIENT).unwrap();
+
+        sectors.store(8192, Ordering::Release);
+        channel
+            .write_all(&header(CONFIG_CHANGE, VERSION | NEED_REPLY, 0))
+            .unwrap();
+
+        let mut answer = [0u8; 20];
+        channel.read_exact(&mut answer).unwrap();
+        assert_eq!(word(&answer, 0), CONFIG_CHANGE);
+        assert_ne!(word(&answer, 4) & REPLY, 0);
+        assert_eq!(&answer[12..], &0u64.to_le_bytes());
+        raised.recv_timeout(PATIENT).unwrap();
+        let mut read = [0u8; 8];
+        link.shown.read(0, &mut read);
+        assert_eq!(u64::from_le_bytes(read), 8192);
+        let mut queues = [0u8; 2];
+        link.shown.read(NUM_QUEUES as u64, &mut queues);
+        assert_eq!(u16::from_le_bytes(queues), 1);
+
+        drop(link);
+        serving.join().unwrap();
+    }
+
+    #[test]
+    fn a_block_shows_the_storage_server_s_configuration_with_its_own_count_of_queues() {
+        let mut payload = [0u8; CONFIG_SIZE];
+        payload[..8].copy_from_slice(&4096u64.to_le_bytes());
+        payload[NUM_QUEUES..NUM_QUEUES + 2].copy_from_slice(&8u16.to_le_bytes());
+        let shown = Shown::new(&payload, 2);
+        assert_eq!(shown.capacity(), 4096);
+        payload[..8].copy_from_slice(&6144u64.to_le_bytes());
+        assert_eq!(shown.take(&payload), 4096);
+        let mut read = [0u8; 10];
+        shown.read(NUM_QUEUES as u64 - 8, &mut read);
+        assert_eq!(&read[8..], &2u16.to_le_bytes());
+        assert_eq!(shown.capacity(), 6144);
     }
 }

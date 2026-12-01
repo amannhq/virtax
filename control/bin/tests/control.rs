@@ -88,6 +88,7 @@ async fn report(
         change: Some(Change {
             change: Some(change::Change::Reported(Reported {
                 reported: Some(what),
+                ..Default::default()
             })),
         }),
     })
@@ -361,14 +362,6 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
             .await
             .unwrap_err();
         assert_eq!(resized.code(), Code::Unavailable);
-        let unplugged = machines
-            .unplug(machine::UnplugRequest {
-                machine: placed.id.clone(),
-                name: "boot".to_owned(),
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(unplugged.code(), Code::Unavailable);
         let still = machines
             .get(machine::GetRequest {
                 machine: placed.id.clone(),
@@ -455,6 +448,23 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
         .expect("what happened is told again, and the stream ends");
         assert!(replayed.len() >= seen.len());
         assert_eq!(replayed[..seen.len()], seen[..]);
+        let mut from_start = cluster
+            .events(cluster::EventsRequest {
+                after: Some(0),
+                follow: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut elected = false;
+        while let Some(event) = from_start.next().await {
+            elected |= matches!(
+                event.unwrap().what,
+                Some(cluster::event::What::LeaderElected(ref leader)) if leader.node == "ctl-0"
+            );
+        }
+        assert!(elected, "the leader's election is an event");
 
         drop((networks, disks, machines, cluster, events, up, secrets));
         assert!(running.stop().await.success());

@@ -42,6 +42,14 @@ pub fn unreachable(machine: &str) -> Status {
     )
 }
 
+fn lost(status: &Status) -> bool {
+    failure::detail_name(status).is_none()
+        && matches!(
+            status.code(),
+            Code::Unavailable | Code::Unknown | Code::Cancelled
+        )
+}
+
 fn translated(status: Status, machine: &str) -> Status {
     match failure::detail_name(&status) {
         Some(name) => match name.strip_prefix("virtax.files.") {
@@ -64,7 +72,7 @@ impl Api {
         &self,
         machine: &str,
         init: bool,
-    ) -> Result<ReachClient<InterceptedService<Channel, Carry>>, Status> {
+    ) -> Result<(ReachClient<InterceptedService<Channel, Carry>>, String), Status> {
         let state = self.state();
         let placed = state
             .machines
@@ -109,14 +117,16 @@ impl Api {
                 })
             })
             .ok_or_else(|| unreachable(machine))?;
-        let channel = virtax_program::tcp_channel(&at, virtax_cluster::ports::WORKERS)
+        let channel = self
+            .workers
+            .to(&at, virtax_cluster::ports::WORKERS)
             .map_err(|_| unreachable(machine))?;
         let proof = NodeProof::new(self.cluster.common().node_key.as_ref());
-        Ok(ReachClient::with_interceptor(channel, proof.carry()))
+        Ok((ReachClient::with_interceptor(channel, proof.carry()), at))
     }
 
     pub async fn call(&self, machine: &str, method: &str, said: Pieces) -> Result<Pieces, Status> {
-        let mut reach = self.reach(machine, true)?;
+        let (mut reach, at) = self.reach(machine, true)?;
         let start = CallRequest {
             request: Some(call_request::Request::Start(CallStart {
                 machine: machine.to_owned(),
@@ -141,7 +151,12 @@ impl Api {
         let answered = reach
             .call(ReceiverStream::new(receive))
             .await
-            .map_err(|status| translated(status, machine))?
+            .map_err(|status| {
+                if lost(&status) {
+                    self.workers.forget(&at);
+                }
+                translated(status, machine)
+            })?
             .into_inner();
         let machine = machine.to_owned();
         Ok(Box::pin(answered.map(move |piece| {
@@ -168,7 +183,7 @@ impl Api {
     }
 
     pub async fn serial(&self, machine: &str, typed: Pieces) -> Result<Pieces, Status> {
-        let mut reach = self.reach(machine, false)?;
+        let (mut reach, at) = self.reach(machine, false)?;
         let (send, receive) = mpsc::channel(16);
         let start = ConsoleRequest {
             request: Some(console_request::Request::Start(ConsoleStart {
@@ -192,7 +207,12 @@ impl Api {
         let written = reach
             .console(ReceiverStream::new(receive))
             .await
-            .map_err(|status| translated(status, machine))?
+            .map_err(|status| {
+                if lost(&status) {
+                    self.workers.forget(&at);
+                }
+                translated(status, machine)
+            })?
             .into_inner();
         let machine = machine.to_owned();
         Ok(Box::pin(written.map(move |piece| {

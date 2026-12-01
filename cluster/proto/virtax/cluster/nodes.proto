@@ -62,3 +62,7 @@ message CompactAnswer {
 }
 
 message NoLeader {}
+
+message OutcomeUnknown {
+  string why = 1;
+}

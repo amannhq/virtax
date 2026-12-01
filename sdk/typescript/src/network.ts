@@ -2,7 +2,6 @@ import type { Described, MachineId, Matching, NetworkId, Ref, Update } from "./c
 
 export interface Network extends Described {
   readonly id: NetworkId;
-  readonly range?: string;
 }
 
 export interface Rule {
@@ -15,7 +14,7 @@ export interface Rule {
 export type Egress = boolean | readonly Rule[];
 
 export interface Networks {
-  create(options?: { range?: string } & Described): Promise<Network>;
+  create(options?: Described): Promise<Network>;
   get(network: NetworkId): Promise<Network>;
   list(options?: Matching): Promise<Network[]>;
   update: Update<Network>;
