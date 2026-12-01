@@ -1,4 +1,4 @@
-import type { Client, GuestServiceContract, OciMachine } from "@virtax/sdk";
+import { serveGuestService, type Client, type GuestServiceContract, type OciMachine } from "@virtax/sdk";
 
 export async function withMetrics(client: Client, machine: OciMachine): Promise<void> {
   console.log(await client.guestService.get("metrics"));
@@ -19,3 +19,10 @@ export const agent: GuestServiceContract = {
     if (moment === "after-start-from-point") console.log("we are a new machine now: drop what was cached");
   },
 };
+
+export const snapshot = async (): Promise<Uint8Array> => new TextEncoder().encode(JSON.stringify({ at: new Date().toISOString(), uptime: process.uptime() }));
+
+if (import.meta.main) {
+  const served = await serveGuestService(agent, { methods: { "/metrics.v1.Metrics/Snapshot": snapshot } });
+  console.log(`metrics serves on ${served.socket}`);
+}

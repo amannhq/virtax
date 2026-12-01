@@ -3,6 +3,7 @@ import type { Egress, Rule } from "../network.js";
 import type { Point } from "../point.js";
 import type { SecretRef } from "../secret.js";
 import type { GuestChannel } from "../services.js";
+import { channelOver } from "./channel.js";
 import type { MachineFs } from "../fs.js";
 import type {
   BlockState,
@@ -12,7 +13,6 @@ import type {
   DeviceState,
   Environment,
   ExecOptions,
-  Idle,
   Kind,
   Machine,
   Machines,
@@ -189,22 +189,6 @@ function environmentOf(inside: W | undefined): Environment {
   };
 }
 
-function idleOut(wire: W): Idle {
-  const idle: { pauseAfter?: Seconds; hibernateAfter?: Seconds; wakeOnConnection?: boolean } = {};
-  if (present(wire, "pause_after")) idle.pauseAfter = wire["pause_after"];
-  if (present(wire, "hibernate_after")) idle.hibernateAfter = wire["hibernate_after"];
-  if (present(wire, "wake_on_connection")) idle.wakeOnConnection = wire["wake_on_connection"];
-  return idle;
-}
-
-function idleIn(idle: Idle): W {
-  return {
-    ...(idle.pauseAfter !== undefined ? { pause_after: idle.pauseAfter } : {}),
-    ...(idle.hibernateAfter !== undefined ? { hibernate_after: idle.hibernateAfter } : {}),
-    ...(idle.wakeOnConnection !== undefined ? { wake_on_connection: idle.wakeOnConnection } : {}),
-  };
-}
-
 export interface Around {
   disks: Map<string, number>;
   public: Map<string, ({ port: PortId } | { host: HostId })[]>;
@@ -246,7 +230,6 @@ export function machineOut(wire: W, around: Around): Machine {
     on: wire["on"] ?? "",
     phase: phaseOut(wire["phase"]),
     wanted: phaseOut(wire["wanted"]),
-    ...(present(wire, "idle") ? { idle: idleOut(wire["idle"]) } : {}),
   };
   if (shape.kind === "efi") return { ...common, kind: "efi" };
   const inside: W = wire["inside"] ?? {};
@@ -353,7 +336,6 @@ export class Machines$ implements Machines {
       devices: (options.devices ?? []).map((device, index) => deviceIn(named(device, index, options.devices ?? []))),
     };
     if (given["on"] !== undefined) request["on"] = given["on"];
-    if (given["idle"] !== undefined) request["idle"] = idleIn(given["idle"]);
     if ("point" in from) {
       for (const field of ["cpus", "memory", "most", "command", "args", "env", "envFrom", "files", "services"]) {
         if (given[field] !== undefined) throw new VirtaxError({ class: "invalid", code: "not-from-a-point", proposed: true, message: `a machine from a point takes no ${field}` });
@@ -457,10 +439,6 @@ export class Machines$ implements Machines {
 
   wake(machine: Ref<Machine>): Promise<Machine> {
     return this.#wanted("Wake", machine);
-  }
-
-  async setIdle(machine: Ref<Machine>, idle: Idle): Promise<Machine> {
-    return this.out(await this.wire.unary("Machine", "Idle", { machine: inward("machine", ref(machine)), idle: idleIn(idle) }));
   }
 
   capture(machine: any, options?: Described): Promise<any>;
@@ -731,31 +709,6 @@ export function queue<T>() {
 }
 
 export function guestChannel(wire: Wire, machine: MachineId, service: ServiceName): GuestChannel {
-  const channel: GuestChannel = {
-    machine,
-    service,
-    async unary(method, request, options = {}) {
-      const call = wire.duplex("Inside", "Call", options);
-      await call.send({ start: { machine: inward("machine", machine), service, method } });
-      await call.send({ chunk: { bytes: request } });
-      await call.end();
-      const answers: Uint8Array[] = [];
-      for await (const answer of call.answers) answers.push(new Uint8Array(answer["bytes"] ?? []));
-      return concat(answers);
-    },
-    async stream(method, options = {}) {
-      const call = wire.duplex("Inside", "Call", options);
-      await call.send({ start: { machine: inward("machine", machine), service, method } });
-      return {
-        answers: (async function* () {
-          for await (const answer of call.answers) yield new Uint8Array(answer["bytes"] ?? []);
-        })(),
-        send: (request: Uint8Array) => call.send({ chunk: { bytes: request } }),
-        end: () => call.end(),
-      };
-    },
-    as: (make) => make(channel),
-  };
-  return channel;
+  return channelOver(machine, service, (options) => wire.duplex("Inside", "Call", options), (id) => inward("machine", id));
 }
 
