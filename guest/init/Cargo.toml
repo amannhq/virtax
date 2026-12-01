@@ -19,6 +19,7 @@ guest = []
 [dependencies]
 bytes.workspace = true
 http-body.workspace = true
+hyper-util.workspace = true
 libc.workspace = true
 thiserror.workspace = true
 libloading.workspace = true
@@ -31,6 +32,7 @@ signal-hook.workspace = true
 tokio = { workspace = true, features = ["sync", "io-util", "signal"] }
 tokio-stream.workspace = true
 tonic.workspace = true
+tower.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 virtax-init-proto.workspace = true

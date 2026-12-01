@@ -261,11 +261,15 @@ impl Services {
                     .filter_map(|request| request.said),
             )
             .map(|chunk| Bytes::from(chunk.bytes));
-        let mut client = tonic::client::Grpc::new(virtax_program::unix_channel(socket))
+        let channel = listening(&first.service, socket).await?;
+        let mut client = tonic::client::Grpc::new(channel)
             .max_decoding_message_size(usize::MAX)
             .max_encoding_message_size(usize::MAX);
         client.ready().await.map_err(|error| {
-            Status::unavailable(format!("the guest service cannot be reached: {error}"))
+            Status::unavailable(format!(
+                "the guest service {} cannot be reached: {error}",
+                first.service
+            ))
         })?;
         let (metadata, answers, _) = client
             .streaming(tonic::Request::new(messages), path, Raw)
@@ -601,6 +605,42 @@ fn within(directory: &Path, program: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+const LISTENING: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn listening(service: &str, socket: PathBuf) -> Result<tonic::transport::Channel, Status> {
+    let deadline = tokio::time::Instant::now() + LISTENING;
+    let mut last;
+    loop {
+        let at = socket.clone();
+        let connector = tower::service_fn(move |_: tonic::transport::Uri| {
+            let at = at.clone();
+            async move {
+                tokio::net::UnixStream::connect(at)
+                    .await
+                    .map(hyper_util::rt::TokioIo::new)
+            }
+        });
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(
+            left,
+            tonic::transport::Endpoint::from_static("http://localhost")
+                .connect_with_connector(connector),
+        )
+        .await
+        {
+            Ok(Ok(channel)) => return Ok(channel),
+            Ok(Err(error)) => last = error.to_string(),
+            Err(_) => last = String::from("it did not answer"),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Status::unavailable(format!(
+                "the guest service {service} is not listening: {last}"
+            )));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -767,6 +807,12 @@ mod tests {
         let sockets = place.path().join("sockets");
         give(&files, "fake", &["before-capture"]);
         give(&files, "quiet", &[]);
+        std::fs::create_dir_all(files.join("mute")).unwrap();
+        std::fs::write(
+            files.join("mute.json"),
+            serde_json::json!({ "command": ["/bin/missing"] }).to_string(),
+        )
+        .unwrap();
         let services = Services::new(&files, &sockets, Children::start());
 
         services.keep(
@@ -777,7 +823,11 @@ mod tests {
         until(&services, "quiet", "mac-1 WHY_STARTED null").await;
 
         services.keep(
-            &[uses("fake", Some(r#"{"a":2}"#)), uses("quiet", None)],
+            &[
+                uses("fake", Some(r#"{"a":2}"#)),
+                uses("quiet", None),
+                uses("mute", None),
+            ],
             "mac-1",
         );
         until(
@@ -797,6 +847,16 @@ mod tests {
         let detail: NoSuchService =
             virtax_program::failure_detail(&missing, "virtax.init.NoSuchService").unwrap();
         assert_eq!(detail.service, "missing");
+
+        let asked = Instant::now();
+        let refused = call(&services, "mute").await.unwrap_err();
+        assert_eq!(refused.code(), Code::Unavailable);
+        assert!(refused.message().contains("mute"), "{}", refused.message());
+        assert!(
+            asked.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            asked.elapsed()
+        );
 
         let wrong = services
             .call(tokio_stream::iter([Ok(CallRequest {
