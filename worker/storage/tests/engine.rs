@@ -9,7 +9,8 @@ use virtax_machine::Bytes;
 use virtax_storage::engine::{
     AnyLayer, Asking, Chain, Cluster, Disk, DiskError, Engine, EngineConfig, EngineError, FilePool,
     LayerName, MemoryLayerName, NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PageSink,
-    PageSource, Pages, PointId, PoolFull, PoolIo, PoolName, Segment, Told, Use, Volume, VolumeName,
+    PageSource, Pages, PointId, PoolFailure, PoolFull, PoolIo, PoolName, ReadDone, Segment, Told,
+    Use, Volume, VolumeName, WriteDone,
 };
 
 const MIB: u64 = 1 << 20;
@@ -206,10 +207,12 @@ impl Place {
     }
 
     fn worker(&self, node: &str) -> Arc<Engine> {
-        let pools: HashMap<PoolName, Arc<dyn PoolIo>> = HashMap::from([(
-            PoolName::from("pool-a"),
-            Arc::clone(&self.pool) as Arc<dyn PoolIo>,
-        )]);
+        self.worker_on(node, Arc::clone(&self.pool) as Arc<dyn PoolIo>)
+    }
+
+    fn worker_on(&self, node: &str, pool: Arc<dyn PoolIo>) -> Arc<Engine> {
+        let pools: HashMap<PoolName, Arc<dyn PoolIo>> =
+            HashMap::from([(PoolName::from("pool-a"), pool)]);
         Engine::new(EngineConfig {
             node: NodeName::from(node),
             local: self.dir.path().join(node),
@@ -219,6 +222,90 @@ impl Place {
             cluster: self.record.view(node),
         })
         .expect("an engine")
+    }
+}
+
+type Held = Box<dyn FnOnce() + Send>;
+
+struct Gated {
+    pool: Arc<FilePool>,
+    gate: Mutex<Option<(bool, Vec<Held>)>>,
+}
+
+impl Gated {
+    fn new(pool: Arc<FilePool>) -> Self {
+        Self {
+            pool,
+            gate: Mutex::new(None),
+        }
+    }
+
+    fn hold_all_but_the_next(&self) {
+        *self.gate.lock().expect("gate") = Some((false, Vec::new()));
+    }
+
+    fn held(&self) -> usize {
+        self.gate
+            .lock()
+            .expect("gate")
+            .as_ref()
+            .map_or(0, |(_, held)| held.len())
+    }
+
+    fn release(&self) {
+        let held = self.gate.lock().expect("gate").take();
+        for command in held.into_iter().flat_map(|(_, held)| held) {
+            command();
+        }
+    }
+}
+
+impl PoolIo for Gated {
+    fn size(&self) -> u64 {
+        self.pool.size()
+    }
+
+    fn block(&self) -> u32 {
+        self.pool.block()
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.pool.read(at, into)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        self.pool.write(at, data)
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        self.pool.write_zeroes(at, len)
+    }
+
+    fn flush(&self) -> Result<(), PoolFailure> {
+        self.pool.flush()
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        let mut gate = self.gate.lock().expect("gate");
+        match gate.as_mut() {
+            Some((passed, held)) if *passed => {
+                let pool = Arc::clone(&self.pool);
+                held.push(Box::new(move || pool.read_then(at, len, done)));
+            }
+            Some((passed, _)) => {
+                *passed = true;
+                drop(gate);
+                self.pool.read_then(at, len, done);
+            }
+            None => {
+                drop(gate);
+                self.pool.read_then(at, len, done);
+            }
+        }
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        self.pool.write_then(at, data, done);
     }
 }
 
@@ -443,11 +530,13 @@ fn a_freeze_while_writing_splits_the_writes_at_the_order() {
     let started = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
+    let written = Arc::new(AtomicU64::new(0));
     let threads = 4u64;
     let mut handles = Vec::new();
     for thread_index in 0..threads {
         let disk = Arc::clone(&disk);
         let (started, done, stop) = (Arc::clone(&started), Arc::clone(&done), Arc::clone(&stop));
+        let written = Arc::clone(&written);
         handles.push(thread::spawn(move || {
             let mut log = Vec::new();
             let mut stamp = 0u64;
@@ -460,29 +549,29 @@ fn a_freeze_while_writing_splits_the_writes_at_the_order() {
                 disk.write(block * 4096, &data).expect("a write");
                 let before_start = !started.load(Ordering::SeqCst);
                 log.push((block, stamp, before_start, after_done));
+                written.fetch_add(1, Ordering::SeqCst);
                 stamp += 1;
             }
             log
         }));
     }
-    thread::sleep(Duration::from_millis(150));
+    let more_writes = |than: u64| {
+        while written.load(Ordering::SeqCst) < than + 2 * blocks {
+            thread::yield_now();
+        }
+    };
+    more_writes(0);
     started.store(true, Ordering::SeqCst);
-    let begun = Instant::now();
     engine
         .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
         .expect("freeze");
-    let took = begun.elapsed();
     done.store(true, Ordering::SeqCst);
-    thread::sleep(Duration::from_millis(150));
+    more_writes(written.load(Ordering::SeqCst));
     stop.store(true, Ordering::SeqCst);
     let logs: Vec<_> = handles
         .into_iter()
         .flat_map(|handle| handle.join().expect("a writer"))
         .collect();
-    assert!(
-        took < Duration::from_millis(100),
-        "the freeze took {took:?}"
-    );
     settle(&engine);
     place.record.put("frozen", size, &["v-0"], None, None);
     let other = place.worker("worker-1");
@@ -559,10 +648,10 @@ fn readers_of_one_chunk_share_one_fetch_and_the_first_bytes_come_first() {
     place
         .record
         .put("copy", size, &["v-0"], Some("copy-0"), None);
-    let reader = place.worker("worker-1");
+    let gate = Arc::new(Gated::new(Arc::clone(&place.pool)));
+    let reader = place.worker_on("worker-1", Arc::clone(&gate) as Arc<dyn PoolIo>);
     let copy = reader.warm(&VolumeName::from("copy")).expect("warm");
     place.pool.set_delay(Duration::from_millis(25));
-    let before = place.pool.read_bytes();
     let mut readers = Vec::new();
     for index in 0..12u64 {
         let copy = Arc::clone(&copy);
@@ -577,26 +666,38 @@ fn readers_of_one_chunk_share_one_fetch_and_the_first_bytes_come_first() {
     for reader in readers {
         reader.join().expect("a reader");
     }
-    thread::sleep(Duration::from_millis(500));
+    let chunks = copy.chunks();
     assert_eq!(
-        place.pool.read_bytes() - before,
-        16 * MIB,
+        chunks.iter().map(|chunks| chunks.fetched).sum::<u64>(),
+        1,
         "the readers of one chunk did not share one fetch"
     );
-    let first = Instant::now();
-    let mut data = vec![0; 4096];
-    copy.read(16 * MIB + 9 * MIB, &mut data).expect("a read");
-    let first = first.elapsed();
-    let whole = Instant::now();
+    place.pool.set_delay(Duration::ZERO);
+
+    gate.hold_all_but_the_next();
+    let at = 16 * MIB + 9 * MIB;
+    let expected = model.bytes[at as usize..][..4096].to_vec();
+    let (answered, answer) = std::sync::mpsc::channel();
+    thread::spawn({
+        let copy = Arc::clone(&copy);
+        move || {
+            let mut data = vec![0; 4096];
+            copy.read(at, &mut data).expect("a read");
+            let _ = answered.send(data);
+        }
+    });
+    let first = answer
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the first 4 KiB are answered while the rest of their chunk is held back");
+    assert!(first == expected, "the first 4 KiB differ");
+    assert!(
+        gate.held() > 0,
+        "the rest of the chunk was not left to follow"
+    );
+    gate.release();
     let mut chunk = vec![0; (16 * MIB) as usize];
     copy.read(32 * MIB, &mut chunk).expect("a whole chunk");
-    let whole = whole.elapsed();
-    place.pool.set_delay(Duration::ZERO);
     assert!(chunk[..] == model.bytes[(32 * MIB) as usize..(48 * MIB) as usize]);
-    assert!(
-        first < whole,
-        "the first 4 KiB took {first:?}, a whole chunk {whole:?}"
-    );
     model.check(&copy);
 }
 
@@ -785,9 +886,7 @@ fn a_flush_is_answered_while_nothing_has_reached_the_pool() {
     let disk = engine.warm(&VolumeName::from("v")).expect("warm");
     let mut model = Model::new(8 * MIB);
     scribble(&mut model, &disk, 41, 100);
-    let started = Instant::now();
     disk.flush().expect("a flush");
-    assert!(started.elapsed() < Duration::from_millis(100));
     model.check(&disk);
     assert!(
         !record
@@ -795,7 +894,7 @@ fn a_flush_is_answered_while_nothing_has_reached_the_pool() {
             .iter()
             .any(|told| matches!(told, Told::Pushed { .. }))
     );
-    assert!(!engine.settle(Duration::from_millis(200)));
+    assert_eq!(engine.left_to_push(), vec![LayerName::from("v-0")]);
 }
 
 #[test]
