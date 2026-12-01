@@ -24,6 +24,7 @@ mod alter;
 mod disks;
 mod hibernation;
 mod machines;
+mod pool;
 mod services;
 
 const MIB: u64 = 1 << 20;

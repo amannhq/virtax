@@ -16,6 +16,8 @@ use crate::state::{
     Phase, Placed, Point, Refused, Region, Shape, Source, State, Step, Stretch, Taken, Volume,
 };
 
+/// How often a report proposed at once is tried before it is given up.
+const NOW_TRIES: u32 = 20;
 const AGAIN: Duration = Duration::from_secs(1);
 const BOOT: &str = "boot";
 
@@ -394,6 +396,39 @@ fn after_refusal(
 }
 
 impl Real {
+    /// Proposes `reported` at once, outside this worker's reports in order, and
+    /// waits until the cluster has taken or refused it: an ask for room must not
+    /// wait behind the grants it is asked for.
+    async fn report_now(&self, reported: cluster::Reported) -> Result<(), String> {
+        let change = cluster::Change {
+            change: Some(cluster::change::Change::Reported(cluster::Reported {
+                by: String::new(),
+                ..reported
+            })),
+        };
+        let proposer = Arc::clone(self.cluster.proposer());
+        let mut tries = 0;
+        let outcome = loop {
+            match proposer.propose(change.clone()).await {
+                Ok((at, outcome)) => {
+                    self.cluster.repository().reached(at).await;
+                    break outcome;
+                }
+                Err(error) if tries < NOW_TRIES => {
+                    tries += 1;
+                    tracing::debug!(%error, "proposing again");
+                    tokio::time::sleep(AGAIN).await;
+                }
+                Err(error) => return Err(format!("the cluster did not take it: {error}")),
+            }
+        };
+        self.changed.send_modify(|generation| *generation += 1);
+        match outcome {
+            Some(virtax_cluster::apply::Outcome::Refused(refusal)) => Err(refusal.reason),
+            Some(virtax_cluster::apply::Outcome::Done(_)) | None => Ok(()),
+        }
+    }
+
     /// Proposes `reported` and waits until the cluster has taken or refused it.
     async fn report_and_wait(&self, reported: cluster::Reported) -> Result<(), String> {
         let (done, decided) = tokio::sync::oneshot::channel();
@@ -420,7 +455,7 @@ impl Cluster for Real {
     }
 
     async fn room(&self) -> Result<(), String> {
-        self.report_and_wait(cluster::Reported {
+        self.report_now(cluster::Reported {
             reported: Some(cluster::reported::Reported::RoomWanted(
                 cluster::reported::RoomWanted {
                     node: self.node.0.clone(),
@@ -432,7 +467,7 @@ impl Cluster for Real {
     }
 
     async fn give_back(&self, piece: Stretch) -> Result<(), String> {
-        self.report_and_wait(cluster::Reported {
+        self.report_now(cluster::Reported {
             reported: Some(cluster::reported::Reported::RoomGiven(
                 cluster::reported::RoomGiven {
                     node: self.node.0.clone(),
