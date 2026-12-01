@@ -11,7 +11,7 @@ use super::{
     tap, tcp_answer, tcp_frame, udp_frame,
 };
 use crate::netlink::{Change, Netlink};
-use crate::network::{EDGES, table};
+use crate::network::{EDGES, edge_pin, table};
 use crate::{
     Block, CardName, Edge, Error, Network, PublicRoute, Routes, Settings, TUNNEL, Target,
     Transport, system,
@@ -442,7 +442,7 @@ fn the_edge_on_two_cards_carries_a_public_port_from_either_and_leaves_every_othe
         system::make_tap(&first).expect("the first card");
         let first_card = system::queue(&first).expect("a queue of the first card");
         let first_index = system::index(first.as_str()).expect("the first card");
-        let name = tap("vx-card-s");
+        let name = tap("vx-card.2063");
         system::make_tap(&name).expect("a card");
         let card = system::queue(&name).expect("a queue of the card");
         let index = system::index(name.as_str()).expect("the card");
@@ -567,5 +567,45 @@ fn the_edge_on_two_cards_carries_a_public_port_from_either_and_leaves_every_othe
             .is_none(),
             "nothing but the given-out port reaches the machine"
         );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_edge_runs_on_vlan_cards_whose_names_have_a_dot() {
+    isolated("edge-vlan", |settings| {
+        let pins = settings.pins.clone();
+        let first = card("vx-edge.2063");
+        let second = card("vx-bond.2063");
+        let mut both = with_edge(settings.clone(), first.clone());
+        both.edges.push(Edge {
+            card: second.clone(),
+        });
+        let network = Network::open(both).expect("the network opens on VLAN cards");
+        let a = system::index("vx-edge.2063").expect("a card");
+        let b = system::index("vx-bond.2063").expect("a card");
+        for index in [a, b] {
+            assert_eq!(
+                attached(index, TcAttachType::Ingress),
+                [kernel_name("at_the_edge")]
+            );
+        }
+        for card in [&first, &second] {
+            assert!(
+                pins.join(EDGES).join(edge_pin(card)).exists(),
+                "{card} is pinned"
+            );
+        }
+        drop(network);
+
+        let network =
+            Network::open(with_edge(settings, second)).expect("the network opens again on one");
+        assert!(attached(a, TcAttachType::Ingress).is_empty());
+        assert_eq!(
+            attached(b, TcAttachType::Ingress),
+            [kernel_name("at_the_edge")]
+        );
+        assert!(!pins.join(EDGES).join(edge_pin(&first)).exists());
+        drop(network);
     });
 }

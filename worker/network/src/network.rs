@@ -17,8 +17,8 @@ use crate::netlink::{Change, Kind, Netlink};
 use crate::outside;
 use crate::system;
 use crate::{
-    Connections, Edge, Error, HostKind, OutsideFlow, Place, Position, PublicFlow, Routes, Settings,
-    TapName,
+    CardName, Connections, Edge, Error, HostKind, OutsideFlow, Place, Position, PublicFlow, Routes,
+    Settings, TapName,
 };
 
 pub const TUNNEL: &str = "virtax-net-tun";
@@ -617,7 +617,7 @@ fn open_edge(pins: &Path, edges: &[Edge], tunnel: u32) -> Result<Ebpf, Error> {
             &mut edge,
             Program::AtTheEdge,
             Hook::new(*index, TcAttachType::Ingress, Order::Last),
-            &directory.join(card.as_str()),
+            &directory.join(edge_pin(card)),
         )?;
         info!(%card, index, tunnel, "the edge carries the public ports that arrive on the card");
     }
@@ -626,13 +626,17 @@ fn open_edge(pins: &Path, edges: &[Edge], tunnel: u32) -> Result<Ebpf, Error> {
         let kept = pin
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| cards.iter().any(|(card, _)| card.as_str() == name));
+            .is_some_and(|name| cards.iter().any(|(card, _)| edge_pin(card) == name));
         if !kept {
             system::detach(&pin)?;
             info!(pin = %pin.display(), "the edge left a card no longer given");
         }
     }
     Ok(edge)
+}
+
+pub(crate) fn edge_pin(card: &CardName) -> String {
+    card.as_str().replace('.', ":")
 }
 
 fn pinned_in(directory: &Path) -> Result<Vec<PathBuf>, Error> {
