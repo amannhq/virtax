@@ -374,3 +374,66 @@ fn a_credential_says_when_it_is_made_changed_or_gone_and_never_its_password() {
         );
     }
 }
+
+#[test]
+fn each_move_or_hibernation_called_off_is_told_once_with_why() {
+    use virtax_cluster::proto::{CalledOff, Doing};
+    use virtax_control_api::cluster::machine_called_off;
+    let off = |doing: Doing, why: &str, times: u64| CalledOff {
+        doing: doing.into(),
+        why: String::from(why),
+        times,
+    };
+    let before = State {
+        machines: vec![Placed {
+            id: String::from("mch_1"),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut after = before.clone();
+    after.called_off.insert(
+        String::from("mch_1"),
+        off(Doing::Hibernation, "its state could not be saved", 1),
+    );
+    let told: Vec<_> = differences(&before, &after)
+        .into_iter()
+        .filter_map(|what| match what {
+            What::MachineCalledOff(off) => Some((off.machine.clone(), off.doing(), off.why)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [(
+            String::from("mch_1"),
+            machine_called_off::Doing::Hibernation,
+            String::from("its state could not be saved")
+        )]
+    );
+    assert!(
+        !differences(&after, &after)
+            .iter()
+            .any(|what| matches!(what, What::MachineCalledOff(_))),
+        "nothing new is not told again"
+    );
+    let mut again = after.clone();
+    again.called_off.insert(
+        String::from("mch_1"),
+        off(Doing::Move, "the other worker is full", 2),
+    );
+    let told: Vec<_> = differences(&after, &again)
+        .into_iter()
+        .filter_map(|what| match what {
+            What::MachineCalledOff(off) => Some((off.doing(), off.why)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [(
+            machine_called_off::Doing::Move,
+            String::from("the other worker is full")
+        )]
+    );
+}

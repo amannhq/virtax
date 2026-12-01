@@ -273,3 +273,88 @@ fn a_paused_machine_whose_hibernation_is_called_off_stays_paused_and_is_wanted_p
     hibernate(&mut state, "m1");
     assert_eq!(state.machines[0].wanted(), Phase::Hibernated);
 }
+
+fn stayed(state: &mut proto::State, machine: &str, doing: proto::Doing, why: &str) {
+    done::<proto::Placed>(report(
+        state,
+        Reported::Stayed(proto::reported::Stayed {
+            machine: String::from(machine),
+            why: String::from(why),
+            doing: doing.into(),
+        }),
+    ));
+}
+
+#[test]
+fn a_worker_that_says_why_it_calls_a_hibernation_off_calls_it_off_and_the_why_is_kept_in_either_order()
+ {
+    let mut state = cluster();
+    disk(&mut state, "d1");
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    transition(&mut state, "m1", Phase::Running);
+    hibernate(&mut state, "m1");
+    taken(&mut state, "m1.hibernate.1", "m1", "m1.a");
+    grant(&mut state, 0, Name::State(String::from("m1.hibernate.1")));
+    done::<proto::Noted>(report(
+        &mut state,
+        Reported::Kept(String::from("m1.hibernate.1")),
+    ));
+    stayed(
+        &mut state,
+        "m1",
+        proto::Doing::Hibernation,
+        "its state could not be saved",
+    );
+    assert_eq!(state.machines[0].wanted(), Phase::Running);
+    assert!(state.taken.is_empty());
+    assert!(matches!(
+        segment_of(&state, 0),
+        Some(proto::segment::Use::Free(_))
+    ));
+    let off = &state.called_off["m1"];
+    assert_eq!(off.doing(), proto::Doing::Hibernation);
+    assert_eq!(off.why, "its state could not be saved");
+    assert_eq!(off.times, 1);
+    transition(&mut state, "m1", Phase::Running);
+    assert_eq!(state.machines[0].wanted(), Phase::Running);
+    assert_eq!(
+        state.called_off["m1"].times, 1,
+        "the phase told after it adds nothing"
+    );
+
+    hibernate(&mut state, "m1");
+    taken(&mut state, "m1.hibernate.2", "m1", "m1.b");
+    transition(&mut state, "m1", Phase::Running);
+    assert_eq!(state.machines[0].wanted(), Phase::Running);
+    stayed(&mut state, "m1", proto::Doing::Hibernation, "it ran on");
+    assert_eq!(state.machines[0].wanted(), Phase::Running);
+    assert_eq!(state.called_off["m1"].times, 2, "each call-off is told");
+    assert_eq!(state.called_off["m1"].why, "it ran on");
+
+    hibernate(&mut state, "m1");
+    taken(&mut state, "m1.hibernate.3", "m1", "m1.c");
+    grant(&mut state, 1, Name::State(String::from("m1.hibernate.3")));
+    done::<proto::Noted>(report(
+        &mut state,
+        Reported::Kept(String::from("m1.hibernate.3")),
+    ));
+    transition(&mut state, "m1", Phase::Hibernated);
+    stayed(&mut state, "m1", proto::Doing::Hibernation, "late");
+    assert_eq!(state.machines[0].phase(), Phase::Hibernated);
+    assert_eq!(
+        state.called_off["m1"].times, 2,
+        "a call-off told after the machine was hibernated is not one"
+    );
+    assert_eq!(state.machines[0].from.as_deref(), Some("m1.hibernate.3"));
+
+    done::<proto::Removed>(apply(
+        &mut state,
+        change(Change::RemoveMachine(proto::RemoveMachine {
+            machine: String::from("m1"),
+        })),
+    ));
+    assert!(
+        state.called_off.is_empty(),
+        "a machine that is gone leaves no record"
+    );
+}
