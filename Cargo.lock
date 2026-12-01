@@ -5397,6 +5397,7 @@ dependencies = [
 name = "virtax-storage"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "crc32c",
  "libc",
  "nix 0.32.0",

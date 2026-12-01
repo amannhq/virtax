@@ -5,6 +5,8 @@ use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+
 use crate::Target;
 use crate::command::{Command, Job, Op, Session, Work, completions, lock};
 use crate::controller::Controller;
@@ -127,7 +129,7 @@ pub(crate) struct Shared {
     pub timeout: Duration,
     pub namespace: Namespace,
     pub limits: Limits,
-    pub zeroes: Arc<[u8]>,
+    pub zeroes: Bytes,
     pub completions: mpsc::Sender<Job>,
     lanes: Vec<Lane>,
     next: AtomicUsize,
@@ -171,8 +173,8 @@ impl Shared {
         controllers: usize,
     ) -> std::io::Result<Arc<Self>> {
         let zeroes = match limits.zeroes {
-            Zeroes::Written => Arc::from(vec![0u8; limits.transfer as usize]),
-            Zeroes::Command { .. } => Arc::from(Vec::new()),
+            Zeroes::Written => Bytes::from(vec![0u8; limits.transfer as usize]),
+            Zeroes::Command { .. } => Bytes::new(),
         };
         Ok(Arc::new(Self {
             target,

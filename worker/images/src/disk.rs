@@ -124,6 +124,7 @@ pub fn make(
             node: making.node.clone(),
             hooks: Arc::clone(&hooks),
         }),
+        pieces: engine::PIECES,
     })?;
     let imported = engine.import(layer, &path);
     engine.stop();

@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 
 use crate::error::PoolError;
 use crate::pdu::{Sgl, Sqe};
@@ -163,7 +163,7 @@ pub(crate) enum Work {
     Write {
         lba: u64,
         blocks: u32,
-        data: Arc<[u8]>,
+        data: Bytes,
         start: usize,
         len: usize,
     },

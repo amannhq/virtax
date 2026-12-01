@@ -7,6 +7,7 @@ mod format;
 mod import;
 mod layer;
 mod memory;
+mod pieces;
 mod place;
 mod pool;
 mod shared;
@@ -32,6 +33,9 @@ pub use virtax_host_module::Pages;
 
 pub const CHUNK: u64 = 16 << 20;
 pub const SEGMENT: u64 = 64 << 20;
+/// The pieces a storage server holds to bring memory in and save it out: at
+/// most this many of [`format::PIECE`] bytes, whatever runs.
+pub const PIECES: usize = 256;
 pub const SECTOR: u64 = 512;
 
 pub struct EngineConfig {
@@ -41,6 +45,9 @@ pub struct EngineConfig {
     pub chunk: u64,
     pub segment: u64,
     pub cluster: Arc<dyn Cluster>,
+    /// How many pieces of memory the engine may hold to move memory in and
+    /// out at once; [`PIECES`] on a worker.
+    pub pieces: usize,
 }
 
 #[derive(Debug, thiserror::Error)]
