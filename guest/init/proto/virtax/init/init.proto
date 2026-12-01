@@ -51,6 +51,14 @@ message UsesService {
   optional string config = 2;
 }
 
+message NetSettings {
+  string net = 1;
+  string address = 2;
+  string gateway = 3;
+  uint32 largest = 4;
+  repeated string name_servers = 5;
+}
+
 message BeginRequest {
   Run run = 1;
   map<string, string> env = 2;
@@ -58,6 +66,7 @@ message BeginRequest {
   repeated Mount mounts = 4;
   repeated UsesService services = 5;
   string machine = 6;
+  repeated NetSettings nets = 7;
 }
 
 message BeginAnswer {
