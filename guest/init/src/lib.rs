@@ -7,6 +7,7 @@ mod disks;
 mod exec;
 pub mod files;
 mod handoff;
+mod hostname;
 mod library;
 mod log;
 mod machine;

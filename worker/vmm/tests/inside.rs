@@ -352,6 +352,9 @@ async fn reaches_inside_a_machine_through_its_vmm() {
     println!("virtax-try: uname -a: {}", uname.output.trim());
     assert_eq!(uname.exited, Some(init::exited::Exited::Code(0)));
     assert!(uname.output.starts_with("Linux "), "{}", uname.output);
+    let hostname = exec(&mut vmm, command(&["hostname"]), &[]).await;
+    println!("virtax-try: hostname: {}", hostname.output.trim());
+    assert_eq!(hostname.output.trim(), "virtax-inside");
 
     let inside = exec(
         &mut vmm,

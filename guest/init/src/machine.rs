@@ -65,7 +65,9 @@ impl Changed {
         gone: Vec<Mount>,
         files: &[virtax_init_proto::init::File],
         nets: &[virtax_init_proto::init::NetSettings],
+        host: &str,
     ) -> io::Result<()> {
+        crate::hostname::set(host)?;
         self.known.set(nets).map_err(io::Error::other)?;
         let devices = Devices::open()?;
         if !self.dropped {
@@ -393,6 +395,7 @@ impl Machine {
             .collect();
         let files = request.files.clone();
         let nets = request.nets.clone();
+        let host = crate::hostname::chosen(request.name.as_deref(), &request.machine).to_owned();
         let changed = tokio::task::spawn_blocking(move || {
             let mut changed = Changed {
                 known,
@@ -400,7 +403,7 @@ impl Machine {
                 mounted: Vec::new(),
                 unmounted: Vec::new(),
             };
-            let done = changed.make(wanted, gone, &files, &nets);
+            let done = changed.make(wanted, gone, &files, &nets, &host);
             (changed, done)
         })
         .await
