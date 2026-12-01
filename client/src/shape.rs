@@ -218,9 +218,13 @@ pub fn failure(status: &tonic::Status) -> Failed {
             }
         }
     }
+    let reason = match (status.code(), status.message()) {
+        (tonic::Code::Unimplemented, "") => "the API does not do this yet".to_owned(),
+        (_, message) => message.to_owned(),
+    };
     Failed {
         class: Class::of(status.code()),
-        reason: status.message().to_owned(),
+        reason,
         details,
     }
 }
@@ -1815,5 +1819,16 @@ mod tests {
             assert_eq!(failed.class, class);
             assert!(failed.details.is_empty());
         }
+    }
+
+    #[test]
+    fn an_operation_the_api_does_not_do_yet_says_so() {
+        let unsaid = failure(&tonic::Status::unimplemented(""));
+        assert_eq!(unsaid.class, Class::Unavailable);
+        assert_eq!(unsaid.reason, "the API does not do this yet");
+        let said = failure(&tonic::Status::unimplemented(
+            "moving a running machine is not built yet",
+        ));
+        assert_eq!(said.reason, "moving a running machine is not built yet");
     }
 }

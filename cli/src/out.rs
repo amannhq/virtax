@@ -270,26 +270,54 @@ pub fn problem(failure: &Failure, stream: Stream) -> String {
         failure.reason
     );
     for (name, value) in &failure.details {
-        if let Some(value) = detail(value) {
+        if let Some(value) = detail(name, value) {
             text.push_str(&format!("  {name}: {value}\n"));
         }
     }
     text
 }
 
-fn detail(value: &Value) -> Option<String> {
+fn whole(value: &Value) -> Option<u64> {
     match value {
-        Value::Null => None,
-        Value::String(value) => Some(value.clone()),
-        Value::Bool(value) => Some(if *value { "yes" } else { "no" }.to_owned()),
-        Value::Array(entries) => Some(
+        Value::Number(number) => number.as_u64(),
+        Value::String(digits) => digits.parse().ok(),
+        _ => None,
+    }
+}
+
+fn detail(name: &str, value: &Value) -> Option<String> {
+    match (name, value) {
+        (_, Value::Null) => None,
+        ("size" | "memory", value) if whole(value).is_some() => whole(value).map(shown::bytes),
+        ("cpus", value) if whole(value).is_some() => whole(value).map(shown::processors),
+        (_, Value::String(value)) => Some(value.clone()),
+        (_, Value::Bool(value)) => Some(if *value { "yes" } else { "no" }.to_owned()),
+        (_, Value::Array(entries)) => Some(
             entries
                 .iter()
-                .filter_map(detail)
+                .filter_map(|entry| detail(name, entry))
                 .collect::<Vec<_>>()
                 .join(", "),
         ),
-        other => Some(other.to_string()),
+        (_, Value::Object(fields)) => match (fields.get("store"), fields.get("name")) {
+            (Some(Value::String(store)), Some(Value::String(secret))) if fields.len() == 2 => {
+                Some(format!("{store}/{secret}"))
+            }
+            _ => Some(
+                fields
+                    .iter()
+                    .filter_map(|(inner, value)| {
+                        let shown = detail(inner, value)?;
+                        Some(match inner.as_str() {
+                            "cpus" | "memory" | "size" => shown,
+                            _ => format!("{inner} {shown}"),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+        },
+        (_, other) => Some(other.to_string()),
     }
 }
 
@@ -675,5 +703,37 @@ mod tests {
             "│ 1.5 GiB of 4 GiB"
         );
         assert_eq!(progress_line(512, None, Stream::plain()), "│ 512 B");
+    }
+
+    #[test]
+    fn a_failure_shows_its_fields_as_words() {
+        let failure = Failure::invalid("the machine cannot grow past its most")
+            .detail(
+                "most",
+                serde_json::json!({"cpus": 1, "memory": 1_073_741_824_u64}),
+            )
+            .detail("size", serde_json::json!(42_949_672_960_u64))
+            .detail(
+                "secret",
+                serde_json::json!({"store": "sto_s1", "name": "password"}),
+            )
+            .detail("port", serde_json::json!(8080))
+            .detail("phase", "hibernated");
+        assert_eq!(
+            problem(&failure, Stream::plain()),
+            "error: the machine cannot grow past its most\n  most: 1 processor, 1 GiB\n  size: 40 GiB\n  secret: sto_s1/password\n  port: 8080\n  phase: hibernated\n"
+        );
+        let more = Failure::invalid("over").detail(
+            "most",
+            serde_json::json!({"cpus": 4, "memory": "2147483648"}),
+        );
+        assert_eq!(
+            problem(&more, Stream::plain()),
+            "error: over\n  most: 4 processors, 2 GiB\n"
+        );
+        assert_eq!(
+            failure.json()["most"],
+            serde_json::json!({"cpus": 1, "memory": 1_073_741_824_u64})
+        );
     }
 }

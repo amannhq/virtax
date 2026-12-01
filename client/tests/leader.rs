@@ -11,7 +11,7 @@ use tonic::transport::Server;
 use tonic::{Code, Request, Response, Status};
 use virtax_client::api::cluster::cluster_server::{Cluster, ClusterServer};
 use virtax_client::api::cluster::{LeadershipAnswer, LeadershipRequest, NodesAnswer, NodesRequest};
-use virtax_client::{ApiName, LEADER_WAIT, Services, reach, reach_addresses};
+use virtax_client::{ApiName, LEADER_WAIT, Services, Waiting, reach, reach_addresses};
 
 #[derive(Clone, PartialEq, Message)]
 struct Any {
@@ -100,11 +100,11 @@ async fn fake(refusals: usize, refusal: fn() -> Status) -> (Services, Arc<Atomic
 
 fn watched(services: &Services) -> Arc<AtomicBool> {
     let seen = Arc::new(AtomicBool::new(false));
-    let mut waiting = services.waiting_for_leader();
+    let mut waiting = services.waiting();
     let into = Arc::clone(&seen);
     tokio::spawn(async move {
         while waiting.changed().await.is_ok() {
-            if *waiting.borrow() {
+            if waiting.borrow().leader {
                 into.store(true, Ordering::SeqCst);
             }
         }
@@ -126,7 +126,7 @@ async fn a_call_refused_for_want_of_a_leader_is_made_again_until_it_is_answered(
     assert_eq!(asked.load(Ordering::SeqCst), 4);
     tokio::task::yield_now().await;
     assert!(waited.load(Ordering::SeqCst));
-    assert!(!*services.waiting_for_leader().borrow());
+    assert_eq!(*services.waiting().borrow(), Waiting::default());
 }
 
 #[tokio::test(start_paused = true)]
@@ -144,7 +144,7 @@ async fn after_ten_seconds_without_a_leader_the_caller_is_given_the_refusal() {
     assert!(waited >= LEADER_WAIT - Duration::from_secs(1), "{waited:?}");
     assert!(waited <= LEADER_WAIT, "{waited:?}");
     assert!(asked.load(Ordering::SeqCst) > 3);
-    assert!(!*services.waiting_for_leader().borrow());
+    assert_eq!(*services.waiting().borrow(), Waiting::default());
 }
 
 #[tokio::test]
@@ -176,7 +176,7 @@ async fn any_other_failure_is_given_at_once() {
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn one_silent_address_says_that_it_is_one_node() {
     let api: ApiName = "127.77.9.1".parse().expect("an API name");
     let mut services = reach(&api, None).await.expect("the API to be found");
