@@ -5119,6 +5119,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-network-try"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "aya",
+ "clap",
+ "serde",
+ "serde_json",
+ "tracing-subscriber",
+ "virtax-network",
+]
+
+[[package]]
 name = "virtax-pool"
 version = "0.0.0"
 dependencies = [

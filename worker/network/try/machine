@@ -1,0 +1,63 @@
+#!/bin/bash
+set -euo pipefail
+
+work=/var/tmp/virtax-net
+usage="usage: machine start NAME TAP ADDRESS | type NAME COMMAND... | console NAME | stop NAME"
+
+case "${1:-}" in
+start)
+    name=${2:?$usage} tap=${3:?$usage} address=${4:?$usage}
+    place=$work/machines/$name
+    mkdir -p "$place"
+    cp --reflink=auto "$work/root.ext4" "$place/root.ext4"
+    rm -f "$place/console.in" "$place/vmm.sock"
+    mkfifo "$place/console.in"
+    cd "$place"
+    VIRTAX_LOG=warn setsid nohup "$work/virtax-vmm" --orders "$place/vmm.sock" >"$place/vmm.log" 2>&1 </dev/null &
+    echo $! >"$place/vmm.pid"
+    for _ in $(seq 100); do [ -S "$place/vmm.sock" ] && break; sleep 0.1; done
+    VIRTAX_TRY_ORDERS=$place/vmm.sock \
+    VIRTAX_TRY_KERNEL=$work/vmlinuz \
+    VIRTAX_TRY_ROOT=$place/root.ext4 \
+    VIRTAX_TRY_TAP=$tap \
+    VIRTAX_TRY_ADDRESS=$address \
+    VIRTAX_TRY_TYPED=$place/console.in \
+    VIRTAX_TRY_CPUS=1 \
+    VIRTAX_TRY_MEMORY_MIB=256 \
+        setsid nohup "$work/follower" --ignored --nocapture --test-threads 1 >"$place/console.log" 2>&1 </dev/null &
+    echo $! >"$place/console.pid"
+    for _ in $(seq 300); do grep -q "virtax-net-guest: eth0" "$place/console.log" && break; sleep 0.1; done
+    grep "virtax-net-guest:" "$place/console.log" | sed "s/^/$name: /"
+    ;;
+type)
+    name=${2:?$usage}
+    shift 2
+    place=$work/machines/$name
+    before=$(wc -c <"$place/console.log")
+    echo "$* ; echo virtax-net-done-\$?" >"$place/console.in"
+    for _ in $(seq 600); do tail -c +$((before + 1)) "$place/console.log" | grep -q "^virtax-net-done-" && break; sleep 0.1; done
+    tail -c +$((before + 1)) "$place/console.log" | tr -d '\r' | { grep -v 'virtax-net-done-\|^~ # ' || true; } | sed "s/^/$name: /"
+    tail -c +$((before + 1)) "$place/console.log" | tr -d '\r' | grep -o "^virtax-net-done-[0-9]*" | tail -1 | grep -q "^virtax-net-done-0$"
+    ;;
+console)
+    cat "$work/machines/${2:?$usage}/console.log"
+    ;;
+stop)
+    place=$work/machines/${2:?$usage}
+    for process in console vmm; do
+        if [ -f "$place/$process.pid" ]; then
+            pid=$(cat "$place/$process.pid")
+            if [ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" = "$place" ] || grep -q "$place" "/proc/$pid/environ" 2>/dev/null; then
+                kill -TERM "$pid" 2>/dev/null || true
+                for _ in $(seq 50); do [ -d "/proc/$pid" ] || break; sleep 0.1; done
+                [ -d "/proc/$pid" ] && kill -KILL "$pid" 2>/dev/null || true
+            fi
+        fi
+    done
+    rm -rf "$place"
+    ;;
+*)
+    echo "$usage" >&2
+    exit 2
+    ;;
+esac

@@ -1,0 +1,67 @@
+#!/bin/bash
+set -euo pipefail
+
+host=${VIRTAX_TRY_HOST:-ctl-0}
+card=${VIRTAX_TRY_CARD:-eno1}
+here=$(cd "$(dirname "$0")" && pwd)
+work=/var/tmp/virtax-net
+
+"$here/bundle" "$host"
+
+on() { ssh "$host" "sudo $(printf '%q ' "$@")"; }
+say() { printf '\n== %s\n' "$*"; }
+
+hostjson() {
+    cat <<JSON
+{
+  "gateway": "10.240.0.1", "this": "10.20.63.10", "underlay": "10.20.63.10", "mtu": 1450,
+  "name_servers": ["1.1.1.1", "8.8.8.8"], "outside": "$card",
+  "nets": [
+    {"address": "10.240.1.1", "network": "blue", "here": "virtax-net-a", "at": 1, "egress": $1},
+    {"address": "10.240.1.2", "network": "blue", "here": "virtax-net-b", "at": 1},
+    {"address": "10.240.2.1", "network": "red", "here": "virtax-net-c", "at": 1}
+  ]
+}
+JSON
+}
+write() { hostjson "$1" | ssh "$host" "cat >$work/host.json"; }
+apply() { write "$1"; on "$work/virtax-network-try" --host "$work/host.json" apply; }
+try() { on "$work/virtax-network-try" --host "$work/host.json" "$@"; }
+
+on sh -c "sysctl -n net.ipv4.conf.all.rp_filter >$work/rp_filter && sysctl -qw net.ipv4.conf.all.rp_filter=0"
+write true
+for tap in a:10.240.1.1 b:10.240.1.2 c:10.240.2.1; do try tap "virtax-net-${tap%%:*}" "${tap#*:}"; done
+apply true
+
+say "each machine takes its settings by DHCP"
+for machine in a:10.240.1.1 b:10.240.1.2 c:10.240.2.1; do
+    on "$work/machine" start "${machine%%:*}" "virtax-net-${machine%%:*}" "${machine#*:}"
+done
+
+say "a and b, on one network, reach each other, with packets as large as the net carries"
+on "$work/machine" type a ping -c 2 -W 2 10.240.1.2
+on "$work/machine" type b ping -c 2 -W 2 -s 1422 10.240.1.1
+
+say "c, on another network, reaches neither"
+on "$work/machine" type c '! ping -c 2 -W 2 10.240.1.1'
+on "$work/machine" type a '! ping -c 2 -W 2 10.240.2.1'
+
+say "the host reaches a machine, and a machine the gateway"
+on ping -c 2 -W 2 10.240.1.1 | sed 's/^/host: /'
+on "$work/machine" type b ping -c 2 -W 2 10.240.0.1
+
+say "a reaches the internet, under the host's own address"
+on "$work/machine" type a ping -c 2 -W 2 1.1.1.1
+on "$work/machine" type a 'wget -q -O - http://1.1.1.1/cdn-cgi/trace | grep "^ip="'
+
+say "an egress rule stops a from reaching 1.1.1.1, and only that"
+apply '[{"action": "deny", "to": "1.1.1.1/32"}]'
+on "$work/machine" type a '! ping -c 2 -W 2 1.1.1.1'
+on "$work/machine" type a ping -c 2 -W 2 8.8.8.8
+on "$work/machine" type b ping -c 2 -W 2 1.1.1.1
+
+say "when each machine last sent or was sent a packet"
+try seen
+
+say "nothing is left"
+"$here/down" "$host"
