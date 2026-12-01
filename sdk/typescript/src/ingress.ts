@@ -8,6 +8,8 @@ export interface PublicRange {
   readonly name: RangeName;
   readonly use: "ports" | "hosts";
   readonly blocks: readonly string[];
+  /** In a range for ports: the spans of ports given out on its addresses, and no others; every port when absent. */
+  readonly only?: readonly { readonly from: number; readonly to: number }[];
   readonly held: readonly { readonly address: string; readonly by: NodeName }[];
 }
 

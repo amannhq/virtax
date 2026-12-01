@@ -25,6 +25,15 @@ export interface Node {
   readonly health?: Health;
   readonly placement?: "included" | "excluded";
   readonly addresses?: readonly string[];
+  /** The build of virtax the node runs, once it has said. */
+  readonly build?: string;
+}
+
+export interface Version {
+  /** The build the control node that answered runs. */
+  readonly build: string;
+  /** The nodes that run another build, if any. */
+  readonly differing: readonly NodeName[];
 }
 
 export interface Nodes {
@@ -43,4 +52,6 @@ export interface Nodes {
 export interface Cluster {
   leadership(options?: Cancel): AsyncIterable<Node>;
   leader(): Promise<Node>;
+  /** The build the cluster runs, and the nodes that run another one. */
+  version(): Promise<Version>;
 }

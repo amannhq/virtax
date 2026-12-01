@@ -331,6 +331,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
 
   const handlers: Handlers = {
     "Cluster.Nodes": () => ({ controls: state.controls, members: state.members, leader: "control-1" }),
+    "Cluster.Version": () => ({ build: "fake", differing: [] }),
     "Cluster.Node": ({ request }) => {
       const control = state.controls.find((c: W) => c["name"] === request["node"]);
       if (control) return { control };

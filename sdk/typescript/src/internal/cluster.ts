@@ -1,6 +1,6 @@
 import type { Cancel, Described, KeyId, MachineId, Matching, NodeName, Ref, ServiceName } from "../common.js";
 import type { Machine } from "../machine.js";
-import type { Cluster, Health, Membership, Node, NodeKind, Nodes } from "../node.js";
+import type { Cluster, Health, Membership, Node, NodeKind, Nodes, Version } from "../node.js";
 import type { ClusterEvent, Events } from "../events.js";
 import type { Access, ApiKey, Person } from "../access.js";
 import type { GuestService, GuestServices, Hook, HostService, HostServices } from "../services.js";
@@ -14,14 +14,14 @@ import { notInApi, type Wire } from "./wire.js";
 type W = Record<string, any>;
 
 function controlOut(wire: W, leader: string | undefined): Node {
-  return { kind: "control", name: wire["name"], at: wire["at"], leading: wire["name"] === leader };
+  return { kind: "control", name: wire["name"], at: wire["at"], leading: wire["name"] === leader, ...(wire["build"] ? { build: wire["build"] } : {}) };
 }
 
 function memberOut(wire: W): Node {
   const learner: W = wire["node"] ?? {};
   const kind = (learner["kind"] ?? (learner["worker"] ? "worker" : "ingress")) as "worker" | "ingress";
   const inner: W = learner[kind] ?? {};
-  const node: { kind: NodeKind; name: NodeName; at: string; membership?: Membership; health?: Health; placement?: "included" | "excluded" } = {
+  const node: { kind: NodeKind; name: NodeName; at: string; membership?: Membership; health?: Health; placement?: "included" | "excluded"; build?: string } = {
     kind,
     name: inner["name"],
     at: inner["at"],
@@ -29,6 +29,7 @@ function memberOut(wire: W): Node {
     health: word(wire["health"], "health") as Health,
   };
   if (kind === "worker" && present(wire, "placement")) node.placement = word(wire["placement"], "placement") as "included" | "excluded";
+  if (wire["build"]) node.build = wire["build"];
   return node;
 }
 
@@ -114,6 +115,11 @@ export class Cluster$ implements Cluster {
     return controlOut(leader, answer["leader"]);
   }
 
+
+  async version(): Promise<Version> {
+    const answer = await this.wire.unary("Cluster", "Version", {});
+    return { build: answer["build"] ?? "", differing: answer["differing"] ?? [] };
+  }
 }
 
 export function eventOut(wire: W): ClusterEvent | undefined {
