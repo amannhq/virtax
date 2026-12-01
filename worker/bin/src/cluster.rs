@@ -29,6 +29,11 @@ pub trait Cluster: Send + Sync + 'static {
     fn routes(&self, _tap: &dyn Fn(&str, &str) -> String) -> Option<virtax_network::Routes> {
         None
     }
+
+    /// The value of the secret `name` of the store `store`, when it exists.
+    fn secret(&self, _store: &str, _name: &str) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 pub struct Local {

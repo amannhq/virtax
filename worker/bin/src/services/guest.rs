@@ -24,7 +24,14 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(300);
 pub trait Fetch: Send + Sync + 'static {
     fn resolve(&self, image: &str) -> anyhow::Result<String>;
 
-    fn unpack(&self, image: &str, digest: &str, into: &Path) -> anyhow::Result<()>;
+    fn unpack(&self, image: &str, digest: &str, into: &Path) -> anyhow::Result<Says>;
+}
+
+/// What an image says to run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct Says {
+    pub command: Vec<String>,
+    pub args: Vec<String>,
 }
 
 pub struct Registry;
@@ -35,14 +42,17 @@ impl Fetch for Registry {
         Ok(digest.as_str().to_owned())
     }
 
-    fn unpack(&self, image: &str, digest: &str, into: &Path) -> anyhow::Result<()> {
-        virtax_images::unpack(
+    fn unpack(&self, image: &str, digest: &str, into: &Path) -> anyhow::Result<Says> {
+        let unpacked = virtax_images::unpack(
             &virtax_images::ImageName::new(image),
             &virtax_images::ImageDigest::new(digest),
             None,
             into,
         )?;
-        Ok(())
+        Ok(Says {
+            command: unpacked.says.command,
+            args: unpacked.says.args,
+        })
     }
 }
 
@@ -149,10 +159,26 @@ impl Guests {
 /// The services `begin` gives a machine whose files are kept here and are not
 /// yet among the ones `given` says its assets have.
 pub fn missing(
+    machine: &MachineId,
     guests: &Guests,
     begin: &[u8],
     given: &Mutex<BTreeSet<String>>,
 ) -> Vec<(String, PathBuf)> {
+    let unkept: Vec<String> = services_of(Some(begin))
+        .into_iter()
+        .filter(|service| guests.kept(service).is_none())
+        .collect();
+    if unkept.is_empty() {
+        super::said::machine_goes_on(machine);
+    } else {
+        super::said::machine_waits(
+            machine,
+            &format!(
+                "the files of {} are not on this worker yet",
+                unkept.join(", ")
+            ),
+        );
+    }
     let Ok(given) = given.lock() else {
         return Vec::new();
     };
@@ -183,7 +209,12 @@ pub fn gaining(
                     tracing::info!(%machine, service, files, "the machine's assets gained a guest service's files");
                 }
                 Err(error) => {
-                    tracing::warn!(%machine, service, "a guest service's files could not be added: {error:#}");
+                    super::said::machine_waits(
+                        &machine,
+                        &format!(
+                            "the files of {service} could not be added to its assets: {error:#}"
+                        ),
+                    );
                     if let Ok(mut given) = given.lock() {
                         given.remove(&service);
                     }
@@ -289,11 +320,11 @@ mod tests {
             Ok(self.digest.lock().unwrap().clone())
         }
 
-        fn unpack(&self, image: &str, digest: &str, into: &Path) -> anyhow::Result<()> {
+        fn unpack(&self, image: &str, digest: &str, into: &Path) -> anyhow::Result<Says> {
             fs::create_dir_all(into.join("bin"))?;
             fs::write(into.join("bin/service"), format!("{image}@{digest}"))?;
             self.unpacked.lock().unwrap().push(digest.to_owned());
-            Ok(())
+            Ok(Says::default())
         }
     }
 
