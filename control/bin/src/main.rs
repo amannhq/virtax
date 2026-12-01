@@ -12,35 +12,43 @@ use crate::api::Api;
 
 mod access;
 mod api;
+mod certificate;
 mod cluster;
 mod disk;
 mod failure;
 mod gate;
+mod gateway;
 mod health;
+mod host;
+mod issuer;
 mod machine;
 mod network;
 mod point;
+mod port;
+mod range;
 mod secret;
+mod services;
 mod signing;
 mod things;
+mod zone;
 use virtax_control_api::access::access_server::AccessServer;
-use virtax_control_api::certificate::certificate_server::{self, CertificateServer};
+use virtax_control_api::certificate::certificate_server::CertificateServer;
 use virtax_control_api::cluster::cluster_server::ClusterServer;
 use virtax_control_api::disk::disk_server::DiskServer;
 use virtax_control_api::fs::fs_server::{self, FsServer};
-use virtax_control_api::gateway::gateway_server::{self, GatewayServer};
-use virtax_control_api::guest_service::guest_service_server::{self, GuestServiceServer};
-use virtax_control_api::host::host_server::{self, HostServer};
-use virtax_control_api::host_service::host_service_server::{self, HostServiceServer};
+use virtax_control_api::gateway::gateway_server::GatewayServer;
+use virtax_control_api::guest_service::guest_service_server::GuestServiceServer;
+use virtax_control_api::host::host_server::HostServer;
+use virtax_control_api::host_service::host_service_server::HostServiceServer;
 use virtax_control_api::inside::inside_server::{self, InsideServer};
-use virtax_control_api::issuer::issuer_server::{self, IssuerServer};
+use virtax_control_api::issuer::issuer_server::IssuerServer;
 use virtax_control_api::machine::machine_server::MachineServer;
 use virtax_control_api::network::network_server::NetworkServer;
 use virtax_control_api::point::point_server::PointServer;
-use virtax_control_api::port::port_server::{self, PortServer};
-use virtax_control_api::range::range_server::{self, RangeServer};
+use virtax_control_api::port::port_server::PortServer;
+use virtax_control_api::range::range_server::RangeServer;
 use virtax_control_api::secret::secret_server::SecretServer;
-use virtax_control_api::zone::zone_server::{self, ZoneServer};
+use virtax_control_api::zone::zone_server::ZoneServer;
 
 #[derive(Parser)]
 struct Flags {
@@ -50,15 +58,6 @@ struct Flags {
     open: bool,
 }
 
-impl range_server::Range for Api {}
-impl port_server::Port for Api {}
-impl gateway_server::Gateway for Api {}
-impl host_server::Host for Api {}
-impl zone_server::Zone for Api {}
-impl issuer_server::Issuer for Api {}
-impl certificate_server::Certificate for Api {}
-impl host_service_server::HostService for Api {}
-impl guest_service_server::GuestService for Api {}
 impl inside_server::Inside for Api {}
 impl fs_server::Fs for Api {}
 
