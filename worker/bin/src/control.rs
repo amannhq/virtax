@@ -179,7 +179,11 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                 match (found.phase, phase) {
                     (Phase::Hibernated, Phase::Hibernated) => {}
                     (Phase::Hibernated, _) => {}
-                    (_, Phase::Hibernated) => {
+                    (_, Phase::Hibernated)
+                        if !state.points.values().any(|point| {
+                            point.of == machine && point.kept == Kept::ForTheMachineAlone
+                        }) =>
+                    {
                         let id = fresh_point(state, &machine, "hibernated");
                         state.points.insert(
                             id.clone(),

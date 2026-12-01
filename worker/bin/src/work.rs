@@ -905,17 +905,19 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     }
 
     async fn hibernate(&mut self, state: &State, id: &MachineId) -> anyhow::Result<()> {
-        let point = state
+        let (point, taken) = state
             .points
             .iter()
-            .find(|(_, point)| {
-                point.of == *id && point.kept == Kept::ForTheMachineAlone && point.taken.is_none()
-            })
-            .map(|(point, _)| point.clone())
+            .find(|(_, point)| point.of == *id && point.kept == Kept::ForTheMachineAlone)
+            .map(|(point, found)| (point.clone(), found.taken.clone()))
             .ok_or_else(|| anyhow!("{id} is wanted hibernated, with no point to keep it in"))?;
-        let taken = self
-            .held_still(id, &point, &Kept::ForTheMachineAlone)
-            .await?;
+        let taken = match taken {
+            Some(taken) => taken,
+            None => {
+                self.held_still(id, &point, &Kept::ForTheMachineAlone)
+                    .await?
+            }
+        };
         let layers: Vec<MemoryLayerName> = taken
             .memory
             .iter()
