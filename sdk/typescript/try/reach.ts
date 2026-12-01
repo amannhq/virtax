@@ -43,10 +43,11 @@ export interface Calls {
   readonly pending: Map<string, number>;
   readonly failedAt: WeakMap<VirtaxError, string>;
   readonly made: { operation: string; answer: Record<string, any> }[];
+  answered: string | undefined;
 }
 
 export function watchCalls(): Calls {
-  const calls: Calls = { pending: new Map(), failedAt: new WeakMap(), made: [] };
+  const calls: Calls = { pending: new Map(), failedAt: new WeakMap(), made: [], answered: undefined };
   const done = (operation: string) => {
     const count = (calls.pending.get(operation) ?? 1) - 1;
     if (count <= 0) calls.pending.delete(operation);
@@ -56,6 +57,7 @@ export function watchCalls(): Calls {
     started: (operation) => calls.pending.set(operation, (calls.pending.get(operation) ?? 0) + 1),
     answered: (operation, answer) => {
       done(operation);
+      calls.answered = operation;
       if (answer && typeof answer === "object") calls.made.push({ operation, answer: answer as Record<string, any> });
     },
     failed: (operation, error) => {
