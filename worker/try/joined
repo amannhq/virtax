@@ -27,14 +27,21 @@ guest() {
     library=$("$repository/guest/init/try/assets" "$assets" "$work/linux-$version" | tail -n 1)
 }
 
+control_common() {
+    ssh "$control_host" "awk '/^\[/ { inside = (\$0 ~ /^\[\[?common[].]/) } inside' $control_files/$control_host.toml"
+}
+
 from_the_control_node() {
     mkdir -p "$cache/control"
     chmod 700 "$cache/control"
-    ssh "$control_host" "awk '/^\[/ { inside = (\$0 ~ /^\[\[?common[].]/) } inside' $control_files/$control_host.toml" >"$cache/control/common.toml"
-    chmod 600 "$cache/control/common.toml"
-    grep -q '^\[common\]' "$cache/control/common.toml" || { echo "no [common] in $control_host:$control_files/$control_host.toml" >&2; exit 1; }
-    ssh "$control_host" "cat ${VIRTAX_API_KEY_FILE:-/var/tmp/virtax-run-key}" >"$cache/control/api-key" 2>/dev/null || : >"$cache/control/api-key"
-    chmod 600 "$cache/control/api-key"
+    local cached
+    for cached in "$cache/control/api-key" "$cache/control/common.toml"; do
+        if [ -e "$cached" ]; then
+            rm -f "$cached"
+            echo "removed $cached: a secret is read from $control_host each time it is needed, never kept here" >&2
+        fi
+    done
+    control_common | grep -q '^\[common\]' || { echo "no [common] in $control_host:$control_files/$control_host.toml" >&2; exit 1; }
     scp -q "$control_host:$control_files/grpcurl" "$cache/control/"
     rm -rf "$cache/control/proto"
     scp -q -r "$control_host:$control_files/proto" "$cache/control/"
@@ -42,7 +49,10 @@ from_the_control_node() {
 
 ship_control() {
     local host=$1
-    tar -C "$cache/control" -czf - common.toml api-key grpcurl proto | ssh "$host" "tar -C $remote/bin -xzf - && chmod 600 $remote/bin/common.toml $remote/bin/api-key"
+    control_common | ssh "$host" "umask 077 && cat >$remote/bin/common.toml"
+    { ssh "$control_host" "cat ${VIRTAX_API_KEY_FILE:-/var/tmp/virtax-run-key}" 2>/dev/null || :; } |
+        ssh "$host" "umask 077 && cat >$remote/bin/api-key"
+    tar -C "$cache/control" -czf - grpcurl proto | ssh "$host" "tar -C $remote/bin -xzf -"
     scp -q "$cache/guest-bzImage" "$host:$remote/bin/guest-bzImage"
     if [ -n "$firmware_url" ]; then
         scp -q "$cache/firmware.fd" "$host:$remote/bin/firmware.fd"
