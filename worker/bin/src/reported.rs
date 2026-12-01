@@ -118,7 +118,11 @@ pub fn reporting(change: &Change) -> Reporting {
             to: to.0.clone(),
             from: from.0.clone(),
         }),
-        Change::Stayed { machine, why, doing } => R::Stayed(cluster::reported::Stayed {
+        Change::Stayed {
+            machine,
+            why,
+            doing,
+        } => R::Stayed(cluster::reported::Stayed {
             machine: machine.0.clone(),
             why: why.clone(),
             doing: match doing {
