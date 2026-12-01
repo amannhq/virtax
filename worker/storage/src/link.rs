@@ -66,6 +66,7 @@ impl Said {
             Told::Here(layer) => {
                 self.here.insert(layer.clone());
             }
+            Told::Local(_) => {}
         }
     }
 
@@ -335,6 +336,7 @@ impl crate::storage_link_server::StorageLink for LinkService {
         let (out, said) = unbounded_channel();
         let id = self.link.open(out);
         tracing::info!("the worker opened the link");
+        self.orders.order(wire::Order::Local);
         let link = self.link.clone();
         let orders = self.orders.clone();
         tokio::spawn(async move {

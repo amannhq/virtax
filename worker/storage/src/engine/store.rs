@@ -129,6 +129,27 @@ pub fn escaped(name: &str) -> String {
     out
 }
 
+pub fn unescaped(file: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(file.len());
+    let mut rest = file.as_bytes();
+    while let [first, after @ ..] = rest {
+        match (first, after) {
+            (b'%', [high, low, after @ ..]) => {
+                let hex = [*high, *low];
+                bytes.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+                rest = after;
+            }
+            (b'%', _) => return None,
+            (byte, after) => {
+                bytes.push(*byte);
+                rest = after;
+            }
+        }
+    }
+    let name = String::from_utf8(bytes).ok()?;
+    (!name.is_empty() && escaped(&name) == file).then_some(name)
+}
+
 impl LayerStore {
     pub fn open(
         root: &Path,
@@ -535,6 +556,16 @@ impl LayerStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_comes_back_from_its_escaped_file_name_and_nothing_else_does() {
+        for name in ["v-0", "point_1", "disk.2026/a b", "é"] {
+            assert_eq!(unescaped(&escaped(name)).as_deref(), Some(name));
+        }
+        for file in ["", "v.new", "%2", "%zz", "%2E", "%61"] {
+            assert_eq!(unescaped(file), None, "{file}");
+        }
+    }
 
     #[test]
     fn a_chunk_is_fetched_once_with_the_asked_bytes_first_in_commands_of_at_most_one_mib() {

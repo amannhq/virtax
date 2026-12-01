@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::mem::DropGuard;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::Instant;
@@ -7,7 +8,7 @@ use std::time::Instant;
 use virtax_host_module::Pages;
 
 use super::cluster::{AnyLayer, MemoryLayerName, PoolName, Segment, Told};
-use super::engine::Engine;
+use super::engine::{Engine, InUse};
 use super::format::{
     BLOCK, BLOCK_U64, MemoryIndex, PIECE, Saving, SavingPlace, SegmentKind, data_crc, tag,
 };
@@ -104,6 +105,48 @@ impl Engine {
         self.shared.memory_root.join(escaped(layer.as_str()))
     }
 
+    fn working_on<'a>(
+        &'a self,
+        layer: &'a MemoryLayerName,
+        work: InUse,
+    ) -> Result<DropGuard<&'a MemoryLayerName, impl FnOnce(&'a MemoryLayerName) + 'a>, EngineError>
+    {
+        self.memory_work
+            .lock()
+            .map_err(|_| EngineError::Stopped)?
+            .insert(layer.clone(), work);
+        Ok(DropGuard::new(layer, |layer| {
+            self.memory_work
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(layer);
+        }))
+    }
+
+    pub(super) fn forget_memory(
+        &self,
+        layer: &MemoryLayerName,
+    ) -> Result<Option<InUse>, EngineError> {
+        let work = self.memory_work.lock().map_err(|_| EngineError::Stopped)?;
+        if let Some(by) = work.get(layer) {
+            return Ok(Some(*by));
+        }
+        let saving = self.saving_path(layer);
+        for path in [saving.with_extension("new"), saving] {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(EngineError::Io {
+                        what: format!("removing {}", path.display()),
+                        source,
+                    });
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn saving(&self, layer: &MemoryLayerName, sum: u32) -> Option<(u64, BTreeMap<u32, PoolPlace>)> {
         let record = fs::read(self.saving_path(layer)).ok()?;
         let saving = Saving::decode(&record).ok()?;
@@ -159,6 +202,7 @@ impl Engine {
         layer: &MemoryLayerName,
         source: &dyn PageSource,
     ) -> Result<(), EngineError> {
+        let _saving = self.working_on(layer, InUse::Saved)?;
         let mut tries = 0;
         loop {
             match self.save_memory_once(layer, source) {
@@ -293,6 +337,7 @@ impl Engine {
         layer: &MemoryLayerName,
         sink: &dyn PageSink,
     ) -> Result<(), EngineError> {
+        let _bringing = self.working_on(layer, InUse::Brought)?;
         let started = Instant::now();
         let segments = self.shared.cluster.layer(layer)?;
         let any = AnyLayer::Memory(layer.clone());
