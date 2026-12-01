@@ -48,9 +48,19 @@ pub async fn typed(
         }
         bail!("the console ended before the command was done")
     };
-    tokio::time::timeout(patience, reading)
-        .await
-        .with_context(|| format!("{machine} did not finish {command:?} in {patience:?}"))??;
+    let read = tokio::time::timeout(patience, reading).await;
+    if !matches!(read, Ok(Ok(()))) {
+        let tail: String = seen
+            .chars()
+            .rev()
+            .take(600)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        tracing::warn!(%machine, seen = %tail.escape_debug(), "what the console wrote");
+    }
+    read.with_context(|| format!("{machine} did not finish {command:?} in {patience:?}"))??;
     let lines: Vec<String> = seen
         .lines()
         .map(|line| line.trim_end_matches('\r'))
