@@ -206,6 +206,18 @@ impl m::machine_server::Machine for Fake {
         }))
     }
 
+    async fn resize(&self, _: Request<m::ResizeRequest>) -> Result<Response<Placed>, Status> {
+        let what = "changing a running machine's processors and memory is not built yet";
+        Err(virtax_program::failure(
+            Code::Unavailable,
+            what,
+            "virtax.control.machine.NotBuilt",
+            &m::NotBuilt {
+                what: what.to_owned(),
+            },
+        ))
+    }
+
     async fn start(&self, request: Request<m::StartRequest>) -> Result<Response<Wanted>, Status> {
         Ok(Response::new(Wanted {
             machine: request.into_inner().machine,
@@ -837,4 +849,26 @@ async fn get_says_what_a_machine_is_waiting_for() {
     );
     let output = vx(api, &["machine", "get", "m-1"], b"").await;
     assert!(!text(&output.stdout).contains("Waiting for"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_whose_field_says_its_reason_is_said_once() {
+    let api = serve(46).await;
+    let output = vx(api, &["machine", "resize", "m-1", "--memory", "2G"], b"").await;
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(
+        text(&output.stderr),
+        "error: changing a running machine's processors and memory is not built yet\n"
+    );
+    let output = vx(
+        api,
+        &["--json", "machine", "resize", "m-1", "--memory", "2G"],
+        b"",
+    )
+    .await;
+    let json: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(
+        json["what"],
+        "changing a running machine's processors and memory is not built yet"
+    );
 }
