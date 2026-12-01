@@ -41,6 +41,6 @@ fi
 REMOTE
 if [ "$forget" = --wipe ]; then
     echo "the cluster's state on $host is gone: its machines, disks, networks, hosts, gateways, secrets, API keys (the run key too), sessions and pairings, and the certificates it was issued, so its own names get theirs issued once more when it comes up"
-    echo "kept in $host:$work: kek, node-key, the try CA, common.toml, sign-in.toml, issuers.toml and the settings up was last given; control/try/up $host brings it up from nothing and makes a new run key"
+    echo "kept in $host:$work: kek, node-key, the try CA, common.toml, sign-in.toml, issuers.toml, services.toml and the settings up was last given; control/try/up $host brings it up from nothing and makes a new run key"
     echo "workers and ingress nodes keep what they learnt of the old cluster: wipe them too (worker/try/node wipe, ingress/try/node down and its keep) before they join the new one"
 fi
