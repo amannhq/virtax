@@ -1885,6 +1885,7 @@ mod tests {
             "virtax.machine.WrongPhase",
             prost::Message::encode_to_vec(&machine::WrongPhase {
                 phase: machine::Phase::Paused.into(),
+                toward: None,
             }),
         );
         let failed = failure(&phase);

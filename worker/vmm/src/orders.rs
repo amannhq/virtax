@@ -90,6 +90,7 @@ fn wrong_phase(phase: Phase) -> Status {
         "virtax.machine.WrongPhase",
         &virtax_machine::proto::WrongPhase {
             phase: virtax_machine::proto::Phase::from(phase).into(),
+            toward: None,
         },
     )
 }

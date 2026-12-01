@@ -100,6 +100,7 @@ impl Api {
                 "virtax.machine.WrongPhase",
                 &WrongPhase {
                     phase: placed.phase,
+                    toward: None,
                 },
             ));
         }
