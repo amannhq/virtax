@@ -202,6 +202,7 @@ message State {
   repeated KeptStore stores = 12;
   repeated KeptKey keys = 13;
   repeated Http01 challenges = 14;
+  repeated AcmeAccount accounts = 24;
   repeated Volume volumes = 15;
   repeated Segment segments = 16;
   repeated StoredLayer layers = 17;
@@ -210,7 +211,6 @@ message State {
   repeated KeptSession sessions = 20;
   repeated Making making = 21;
   repeated ImageLayer images = 22;
-  repeated AcmeAccount accounts = 24;
 }
 
 message ImageLayer {
