@@ -4,18 +4,95 @@ use anyhow::{Context, bail};
 use virtax_cluster::apply::Outcome;
 use virtax_cluster::proof::NodeProof;
 use virtax_cluster::proto::nodes_client::NodesClient;
-use virtax_cluster::proto::{ApiKey, Change, CreateKey, ProposeRequest, change};
+use virtax_cluster::proto::{
+    ApiKey, Change, CreateKey, KeysRequest, ProposeRequest, RevokeKey, change,
+};
 use virtax_cluster::{Configuration, ports};
 use virtax_machine::proto::Described;
 
 use crate::api::{Kind, new_id, now, random_hex};
 use crate::gate::{self, OPERATOR};
 
-pub async fn key(config: &Path, name: Option<String>) -> anyhow::Result<()> {
+type Nodes = NodesClient<
+    tonic::service::interceptor::InterceptedService<
+        tonic::transport::Channel,
+        virtax_cluster::proof::Carry,
+    >,
+>;
+
+fn nodes(config: &Path) -> anyhow::Result<(Nodes, String)> {
     let Configuration { common, own } = Configuration::load(config)?;
     let proof = NodeProof::new(common.node_key.as_ref());
     let channel = virtax_program::tcp_channel(own.at.as_str(), ports::NODES)?;
-    let mut nodes = NodesClient::with_interceptor(channel, proof.carry());
+    Ok((
+        NodesClient::with_interceptor(channel, proof.carry()),
+        own.name.to_string(),
+    ))
+}
+
+pub async fn keys(config: &Path) -> anyhow::Result<()> {
+    let (mut nodes, _) = nodes(config)?;
+    let keys = nodes
+        .keys(KeysRequest {
+            of: OPERATOR.to_owned(),
+        })
+        .await
+        .context("the control node did not list the keys")?
+        .into_inner()
+        .keys;
+    println!("ID\tNAME\tMADE\tUSED");
+    let time = |at: Option<&prost_types::Timestamp>| {
+        at.map_or_else(
+            || String::from("-"),
+            |at| {
+                prost_types::Timestamp {
+                    seconds: at.seconds,
+                    nanos: 0,
+                }
+                .to_string()
+            },
+        )
+    };
+    for key in keys {
+        println!(
+            "{}\t{}\t{}\t{}",
+            key.id,
+            if key.name.is_empty() { "-" } else { &key.name },
+            time(key.made.as_ref()),
+            time(key.used.as_ref())
+        );
+    }
+    Ok(())
+}
+
+pub async fn revoke(config: &Path, key: String) -> anyhow::Result<()> {
+    let (mut nodes, from) = nodes(config)?;
+    let answer = nodes
+        .propose(ProposeRequest {
+            from,
+            change: Some(Change {
+                change: Some(change::Change::RevokeKey(RevokeKey {
+                    key: key.clone(),
+                    of: OPERATOR.to_owned(),
+                })),
+            }),
+        })
+        .await
+        .context("the control node did not take the revocation")?
+        .into_inner();
+    let outcome: Outcome = serde_json::from_slice(&answer.outcome)
+        .context("the control node's answer cannot be read")?;
+    match outcome {
+        Outcome::Done(_) => {
+            eprintln!("revoked the API key {key} of {OPERATOR}");
+            Ok(())
+        }
+        Outcome::Refused(refusal) => bail!("the cluster refused: {}", refusal.reason),
+    }
+}
+
+pub async fn key(config: &Path, name: Option<String>) -> anyhow::Result<()> {
+    let (mut nodes, from) = nodes(config)?;
     let secret = format!("vxk_{}", random_hex(32));
     let change = Change {
         change: Some(change::Change::CreateKey(CreateKey {
@@ -33,7 +110,7 @@ pub async fn key(config: &Path, name: Option<String>) -> anyhow::Result<()> {
     };
     let answer = nodes
         .propose(ProposeRequest {
-            from: own.name.to_string(),
+            from,
             change: Some(change),
         })
         .await

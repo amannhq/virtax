@@ -63,7 +63,47 @@ async fn the_operator_makes_a_key_with_the_configuration_alone() {
             .unwrap()
             .into_inner();
         assert_eq!(me.person.unwrap().id, "operator");
-        assert!(matches!(me.with, Some(me_answer::With::Key(_))));
+        let Some(me_answer::With::Key(kept)) = me.with else {
+            panic!("the caller is a key");
+        };
+
+        let run = |arguments: &[&str]| {
+            let mut all = arguments.to_vec();
+            all.extend(["--config", config.to_str().unwrap()]);
+            let ran = Command::new(program).args(&all).output().unwrap();
+            assert!(
+                ran.status.success(),
+                "{arguments:?}: {}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            String::from_utf8(ran.stdout).unwrap()
+        };
+        let other = run(&["key", "--name", "smoke"]);
+        let listed = run(&["keys"]);
+        assert!(listed.contains(&kept), "{listed}");
+        assert!(listed.contains("smoke"), "{listed}");
+        assert_eq!(listed.lines().count(), 3);
+        let smoke = listed
+            .lines()
+            .find(|line| line.contains("smoke"))
+            .and_then(|line| line.split('\t').next())
+            .unwrap()
+            .to_owned();
+        run(&["revoke", &smoke]);
+        let listed = run(&["keys"]);
+        assert!(!listed.contains("smoke"), "{listed}");
+        assert_eq!(listed.lines().count(), 2);
+        let revoked =
+            AccessClient::with_interceptor(api.clone(), Proof::new(other.trim_end()).unwrap())
+                .me(access::MeRequest {})
+                .await
+                .unwrap_err();
+        assert_eq!(revoked.code(), Code::PermissionDenied);
+        let again = Command::new(program)
+            .args(["revoke", &smoke, "--config", config.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(!again.status.success());
 
         drop(api);
         assert!(running.stop().await.success());
