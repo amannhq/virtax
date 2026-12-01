@@ -34,6 +34,7 @@ virtax-program = { workspace = true, features = ["testing"] }
 
 [build-dependencies]
 protox.workspace = true
+sha2.workspace = true
 tonic-prost-build.workspace = true
 
 [lints]

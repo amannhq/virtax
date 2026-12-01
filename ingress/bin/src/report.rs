@@ -20,6 +20,7 @@ pub fn here(from: &NodeName, config: &IngressConfig) -> HereRequest {
                 name: dns.name.to_string(),
             }),
         }),
+        build: virtax_cluster::BUILD.to_owned(),
     }
 }
 

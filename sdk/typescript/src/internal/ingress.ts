@@ -1,4 +1,4 @@
-import type { CertificateId, Described, GatewayId, HostId, MachineId, Matching, PortId, Ref, SshKeyId, ZoneId } from "../common.js";
+import type { Cancel, CertificateId, Described, GatewayId, HostId, MachineId, Matching, PortId, Ref, SshKeyId, ZoneId } from "../common.js";
 import type { SshGateway, SshKey, Gateways } from "../gateway.js";
 import type { Host, HostMode, Hosts, Ports, PublicPort, PublicRange, RangeName, Ranges, Target } from "../ingress.js";
 import type { Machine, OciMachine } from "../machine.js";
@@ -9,7 +9,7 @@ import { VirtaxError } from "../errors.js";
 import { describing, described, enumValue, matching, present, ref, time, word } from "./convert.js";
 import { inward, outward } from "./ids.js";
 import { portOrRangeIn, secretRefIn, secretRefOut } from "./machines.js";
-import { notInApi, type Wire } from "./wire.js";
+import type { Wire } from "./wire.js";
 
 type W = Record<string, any>;
 
@@ -246,10 +246,8 @@ export class Hosts$ implements Hosts {
       certificate?: Ref<Certificate> | { issuer: IssuerName };
       from?: readonly string[];
       proxyProtocol?: boolean;
-      wakes?: boolean;
     } & Described,
   ): Promise<Host> {
-    if (options.wakes !== undefined) throw notInApi("wakes of host.create");
     return hostOut(
       await this.wire.unary("Host", "Create", {
         ...describing(options),
@@ -293,8 +291,8 @@ export class Hosts$ implements Hosts {
     return hostOut(await this.wire.unary("Host", "ProxyProtocol", { host: inward("host", ref(host)), on }));
   }
 
-  async ready(host: Ref<Host>): Promise<Host> {
-    return hostOut(await this.wire.unary("Host", "Ready", { host: inward("host", ref(host)) }));
+  async ready(host: Ref<Host>, options: Cancel = {}): Promise<Host> {
+    return hostOut(await this.wire.unary("Host", "Ready", { host: inward("host", ref(host)) }, options));
   }
 
   async remove(host: Ref<Host>): Promise<void> {

@@ -94,6 +94,7 @@ pub struct Vm {
     _assets: Option<memory::Shown>,
     host: arch::Host,
     size: u64,
+    room: Room,
     connector: virtio::vsock::Connector,
     maker: Arc<Maker>,
     hotplug: Arc<Hotplug>,
@@ -276,6 +277,24 @@ fn fits(state: &saved::State, most: u8, memory: &Backing) -> anyhow::Result<()> 
     Ok(())
 }
 
+fn reached(state: &saved::State) -> anyhow::Result<Room> {
+    let possible = match state.possible {
+        0 => present(state)
+            .into_iter()
+            .max()
+            .map_or(state.processors.len(), |last| last + 1),
+        possible => usize::try_from(possible)?,
+    };
+    let cpus = u8::try_from(possible)
+        .ok()
+        .filter(|cpus| *cpus > 0)
+        .context("the state's machine has 1 to 255 processors")?;
+    Ok(Room {
+        cpus,
+        memory: state.growth,
+    })
+}
+
 fn room(machine: &Machine, size: u64) -> anyhow::Result<Room> {
     let most = machine.most.cpus.max(machine.cpus);
     let cpus = u8::try_from(most)
@@ -317,7 +336,10 @@ impl Vm {
                 .context("the state's devices have 1 to 255 queues")?,
             ),
         };
-        let mut room = room(machine, size)?;
+        let mut room = match beginning {
+            Beginning::Boot => room(machine, size)?,
+            Beginning::Carry(state) => reached(state)?,
+        };
         let present: Vec<bool> = match beginning {
             Beginning::Boot => (0..room.cpus).map(|id| id < queues).collect(),
             Beginning::Carry(state) => {
@@ -568,6 +590,7 @@ impl Vm {
             _assets: assets,
             host,
             size,
+            room,
             connector,
             maker,
             hotplug,
@@ -585,6 +608,13 @@ impl Vm {
                     .memory
                     .as_ref()
                     .map_or(0, |(_, plugged)| plugged.plugged()),
+        }
+    }
+
+    pub fn reach(&self) -> Size {
+        Size {
+            cpus: u32::from(self.room.cpus),
+            memory: self.size + self.room.memory,
         }
     }
 
@@ -699,6 +729,8 @@ impl Vm {
                 .map(|(id, _)| u32::try_from(id))
                 .collect::<Result<_, _>>()?,
             queues: u32::from(self.maker.cpus),
+            possible: u32::from(self.room.cpus),
+            growth: self.room.memory,
             processors,
             chips: Some(arch::save_chips(&self.vm)?),
             legacy: Some(saved::Legacy {
@@ -716,5 +748,43 @@ impl Vm {
 
     pub fn type_in(&self, bytes: &[u8]) -> usize {
         lock(&self.serial).type_in(bytes)
+    }
+}
+
+#[cfg(test)]
+mod reached {
+    use super::*;
+
+    fn state(processors: usize, present: &[u32], possible: u32, growth: u64) -> saved::State {
+        saved::State {
+            processors: vec![saved::Processor::default(); processors],
+            present: present.to_vec(),
+            possible,
+            growth,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_old_state_reaches_only_what_it_had() {
+        assert_eq!(
+            reached(&state(1, &[], 0, 0)).unwrap(),
+            Room { cpus: 1, memory: 0 }
+        );
+        assert_eq!(
+            reached(&state(2, &[0, 3], 0, 0)).unwrap(),
+            Room { cpus: 4, memory: 0 }
+        );
+    }
+
+    #[test]
+    fn a_new_state_reaches_what_its_machine_could() {
+        assert_eq!(
+            reached(&state(1, &[0], 4, 3 << 30)).unwrap(),
+            Room {
+                cpus: 4,
+                memory: 3 << 30
+            }
+        );
     }
 }
