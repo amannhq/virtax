@@ -34,7 +34,7 @@ export async function customDomain(client: Client, machine: Machine): Promise<vo
 }
 
 export async function website(client: Client, machine: Machine, hostname: string, certificate: Certificate | { issuer: IssuerName }): Promise<void> {
-  const host = await client.host.create({ hostname, mode: "http", to: { machine, port: 8080 }, certificate, wakes: true });
+  const host = await client.host.create({ hostname, mode: "http", to: { machine, port: 8080 }, certificate });
 
   if (host.dns.by === "owner") console.log(`point ${hostname} at ${host.dns.addresses.join(", ")}`);
 

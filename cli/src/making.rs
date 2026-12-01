@@ -102,6 +102,13 @@ pub struct Making {
     )]
     pub net: Vec<NetDevice>,
     #[arg(
+        long = "known-as",
+        value_parser = words::pair,
+        value_name = "NET=NAME",
+        help = "a name other machines on the same network find one of its nets by, NET=NAME, such as eth0=db; give it once for each"
+    )]
+    pub known_as: Vec<(String, String)>,
+    #[arg(
         long,
         add = completion::thing(Thing::Node),
         help = "the worker it goes on; the one the cluster picks, unless given"
@@ -340,12 +347,30 @@ impl Making {
         Ok(proto::Start { from: Some(from) })
     }
 
-    pub fn devices(&self) -> Vec<proto::Device> {
-        self.block
+    pub fn devices(&self) -> Result<Vec<proto::Device>, Failure> {
+        if let Some((unknown, _)) = self
+            .known_as
             .iter()
-            .map(block)
-            .chain(self.net.iter().map(net))
-            .collect()
+            .find(|(of, _)| !self.net.iter().any(|device| device.name == *of))
+        {
+            return Err(
+                Failure::invalid("--known-as names a net that no --net gives")
+                    .detail("net", unknown.as_str()),
+            );
+        }
+        let nets = self.net.iter().map(|device| {
+            let mut made = net(device);
+            if let Some(proto::device::Kind::Net(net)) = made.kind.as_mut() {
+                net.names = self
+                    .known_as
+                    .iter()
+                    .filter(|(of, _)| *of == device.name)
+                    .map(|(_, name)| name.clone())
+                    .collect();
+            }
+            made
+        });
+        Ok(self.block.iter().map(block).chain(nets).collect())
     }
 }
 

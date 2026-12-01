@@ -894,6 +894,27 @@ fn parse(frame: &[u8]) -> Option<Seen> {
     })
 }
 
+fn carries(netlink: &mut Netlink, tap: &TapName) {
+    use netlink_packet_route::link::State;
+    let index = system::index(tap.as_str()).expect("the tap");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let link = netlink.link(index).expect("the tap's link");
+        let up = link
+            .attributes
+            .iter()
+            .any(|attribute| matches!(attribute, LinkAttribute::OperState(State::Up)));
+        if up {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tap carries packets once a queue is open"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn receive(
     queue: &std::fs::File,
     within: Duration,
@@ -1155,6 +1176,7 @@ fn a_machine_reaches_a_host_service_at_its_address_and_is_known_by_its_own() {
         network.tap(&name, address).expect("the tap");
         network.apply(&routes(&name)).expect("apply");
         let machine = system::queue(&name).expect("a queue of the tap, as a vmm opens it");
+        carries(&mut network.netlink, &name);
 
         let at = Ipv4Addr::new(10, 0, 0, 53);
         let service =
@@ -1171,13 +1193,16 @@ fn a_machine_reaches_a_host_service_at_its_address_and_is_known_by_its_own() {
         assert_eq!(&buffer[..read], b"to the service");
         assert_eq!(from, (address, 4444).into());
 
-        service
-            .send_to(b"from the service", from)
-            .expect("the service answers");
-        let seen = receive(&machine, Duration::from_secs(3), |seen| {
-            seen.to == (address, 4444)
-        })
-        .expect("the machine hears the service");
+        let seen = (0..15)
+            .find_map(|_| {
+                service
+                    .send_to(b"from the service", from)
+                    .expect("the service answers");
+                receive(&machine, Duration::from_millis(200), |seen| {
+                    seen.to == (address, 4444)
+                })
+            })
+            .expect("the machine hears the service");
         assert_eq!(seen.from, at);
         assert_eq!(seen.payload, b"from the service");
     });

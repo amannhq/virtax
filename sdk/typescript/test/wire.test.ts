@@ -83,7 +83,7 @@ test("an operation the server does not answer yet is unavailable", async () => {
 test("what the sketch has and the API does not fails with not-in-api", async () => {
   await serve({});
   const c = await client();
-  const error = await c.cluster.totals().catch((caught: unknown) => caught);
+  const error = await c.plugin.list().catch((caught: unknown) => caught);
   expect(failed(error, "invalid")).toBe(true);
   expect((error as VirtaxError).failure.code as string).toBe("not-in-api");
 });

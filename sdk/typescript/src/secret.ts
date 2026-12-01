@@ -5,13 +5,6 @@ export interface SecretStore extends Described {
   readonly secrets: readonly SecretName[];
 }
 
-export interface Secret {
-  readonly store: StoreId;
-  readonly name: SecretName;
-  readonly set: Date;
-  readonly usedBy: readonly string[];
-}
-
 export interface SecretRef {
   readonly store: StoreId;
   readonly name: SecretName;
@@ -24,10 +17,8 @@ export interface Secrets {
   updateStore: Update<SecretStore>;
   removeStore(store: Ref<SecretStore>): Promise<void>;
 
-  set(store: Ref<SecretStore>, name: SecretName, value: string | Uint8Array): Promise<Secret>;
+  set(store: Ref<SecretStore>, name: SecretName, value: string | Uint8Array): Promise<SecretStore>;
   setAll(store: Ref<SecretStore>, secrets: Readonly<Record<SecretName, string>>): Promise<SecretStore>;
-  get(secret: SecretRef): Promise<Secret>;
-  list(store: Ref<SecretStore>): Promise<Secret[]>;
   remove(secret: SecretRef): Promise<void>;
 
   ref(store: Ref<SecretStore>, name: SecretName): SecretRef;

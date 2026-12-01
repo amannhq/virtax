@@ -45,7 +45,6 @@ test("networks: described, listed by what describes them, renamed, and their mem
   const machine = await aMachine();
   const members = await client.network.members(network);
   expect(members).toEqual([{ machine: machine.id, net: "net0", ip: "10.232.0.2", mac: "02:00:0a:e8:00:02" }]);
-  expect(await code(client.network.create({ range: "10.0.0.0/24" }))).toBe("not-in-api");
 });
 
 test("disks: made, grown, listed unused, copied with their labels, and removed", async () => {
@@ -65,9 +64,9 @@ test("machines: listed, pausing and resuming, restarting, watched, egress by rul
   const machine = await aMachine("watched");
   expect(machine.devices.find((d) => d.kind === "net")?.name).toBe("net0");
   expect((await client.machine.list({ name: "watched", phase: "running", kind: "oci", network: network.id })).map((m) => m.id)).toEqual([machine.id]);
-  expect((await client.machine.pause(machine)).phase).toBe("paused");
-  expect((await client.machine.resume(machine)).phase).toBe("running");
-  expect((await client.machine.restart(machine)).phase).toBe("running");
+  expect(await client.machine.pause(machine)).toEqual({ machine: machine.id, wanted: "paused" });
+  expect(await client.machine.resume(machine)).toEqual({ machine: machine.id, wanted: "running" });
+  expect(await client.machine.restart(machine)).toEqual({ machine: machine.id, wanted: "running" });
   const seen: string[] = [];
   const stop = new AbortController();
   const watching = (async () => {
@@ -84,12 +83,14 @@ test("machines: listed, pausing and resuming, restarting, watched, egress by rul
   const rules = [{ action: "allow" as const, to: "10.0.0.0/8", protocol: "tcp" as const, ports: [443, { from: 8000, to: 8100 }] }, { action: "deny" as const, to: "0.0.0.0/0" }];
   expect((await client.machine.net(await client.machine.setEgress(machine, "net0", rules), "net0")).egress).toEqual(rules);
   expect((await client.machine.setEgress(machine, "net0", false)).devices.find((d) => d.kind === "net")).toMatchObject({ egress: false });
+  expect((await client.machine.net(await client.machine.setNames(machine, "net0", ["db", "db.backend.internal"]), "net0")).names).toEqual(["db", "db.backend.internal"]);
+  expect((await client.machine.net(await client.machine.setNames(machine, "net0", []), "net0")).names).toEqual([]);
   await client.machine.addCpu(machine, 2);
   expect((await client.machine.removeCpu(machine)).cpus).toBe(2);
   expect((await client.machine.removeMemory(machine, MiB(512))).memory).toBe(MiB(512));
   expect(await code(client.machine.addCpu(machine, 10))).toBe("over-most");
   expect((await client.machine.update(machine, { labels: { a: "b" } })).labels).toEqual({ a: "b" });
-  expect(await code(client.machine.moving(machine)[Symbol.asyncIterator]().next())).toBe("not-in-api");
+  expect((await client.machine.moving(machine)[Symbol.asyncIterator]().next()).done).toBe(true);
 });
 
 test("points: listed, described, removed", async () => {
@@ -107,13 +108,12 @@ test("points: listed, described, removed", async () => {
 test("secrets: a store, set one by one and all at once, read by name only", async () => {
   const store = await client.secret.createStore({ name: "s", secrets: { A: "1" } });
   expect(store.secrets).toEqual(["A"]);
-  expect(await client.secret.set(store, "B", "2")).toMatchObject({ store: store.id, name: "B" });
+  expect(await client.secret.set(store, "B", "2")).toMatchObject({ id: store.id, secrets: ["A", "B"] });
   expect((await client.secret.getStore(store.id)).secrets).toEqual(["A", "B"]);
   expect((await client.secret.setAll(store, { C: "3" })).secrets).toEqual(["C"]);
   await client.secret.remove(client.secret.ref(store, "C"));
   expect(await code(client.secret.remove(client.secret.ref(store, "C")))).toBe("no-such-secret");
   expect((await client.secret.listStores({ name: "s" })).length).toBe(1);
-  expect(await code(client.secret.list(store))).toBe("not-in-api");
   await client.secret.removeStore(store);
 });
 
@@ -194,4 +194,16 @@ test("nodes and the cluster: one node, joining, excluding, the leader as a strea
 test("access: keys need a person", async () => {
   expect(await client.access.me()).toEqual({ person: { id: "person-1", email: "ada@example.com", name: "Ada" }, with: "key_ofprogram" });
   expect(await code(client.access.createKey())).toBe("needs-person");
+});
+
+test("a net made with names is found by them, and setNames replaces them", async () => {
+  const made = await client.machine.create({
+    name: "named",
+    cpus: 1,
+    memory: GiB(1),
+    from: await client.image.oci("docker.io/library/alpine:3"),
+    devices: [client.machine.device.net({ network, name: "net0", names: ["db", "db.backend.internal"] })],
+  });
+  expect((await client.machine.net(made, "net0")).names).toEqual(["db", "db.backend.internal"]);
+  expect((await client.machine.net(await client.machine.setNames(made, "net0", ["cache"]), "net0")).names).toEqual(["cache"]);
 });

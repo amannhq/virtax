@@ -408,12 +408,21 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::StartMachine(change) => {
             want(state, &change.machine, &[Phase::Stopped], Phase::Running)
         }
-        Change::StopMachine(change) => want(
-            state,
-            &change.machine,
-            &[Phase::Running, Phase::Paused, Phase::Hibernated],
-            Phase::Stopped,
-        ),
+        Change::StopMachine(change) => {
+            let answer = want(
+                state,
+                &change.machine,
+                &[Phase::Running, Phase::Paused, Phase::Hibernated],
+                Phase::Stopped,
+            )?;
+            let at = machine_at(state, &change.machine)?;
+            let machine = &mut state.machines[at];
+            machine.gently = (!change.force).then_some(change.grace);
+            match machine.gently {
+                Some(_) => Ok(wanted(machine)),
+                None => Ok(answer),
+            }
+        }
         Change::PauseMachine(change) => {
             want(state, &change.machine, &[Phase::Running], Phase::Paused)
         }
@@ -1591,6 +1600,7 @@ fn wanted(machine: &proto::Placed) -> Answer {
     Answer::of(&proto::Wanted {
         machine: machine.id.clone(),
         wanted: machine.wanted,
+        gently: machine.gently,
     })
 }
 
@@ -1601,8 +1611,12 @@ fn want(state: &mut proto::State, id: &str, from: &[Phase], to: Phase) -> Applie
         return Err(wrong_phase(machine.wanted()));
     }
     machine.set_wanted(to);
+    machine.gently = None;
     Ok(wanted(machine))
 }
+
+#[cfg(test)]
+mod stop_tests;
 
 fn wake(state: &mut proto::State, change: proto::WakeMachine) -> Applied {
     let at = machine_at(state, &change.machine)?;
@@ -2421,6 +2435,9 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     }
     if to == Phase::Hibernated {
         machine.on = None;
+    }
+    if to == Phase::Stopped {
+        machine.gently = None;
     }
     if matches!(to, Phase::Running | Phase::Paused) && !transition.on.is_empty() {
         machine.on = Some(transition.on.clone());
