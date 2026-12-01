@@ -161,6 +161,11 @@ impl Nodes {
                 Some(crate::proto::RangeHeld {
                     range: range.name.to_string(),
                     address: std::net::Ipv4Addr::from(address).to_string(),
+                    r#use: match range.r#use {
+                        crate::configuration::RangeUse::Ports => crate::proto::RangeUse::Ports,
+                        crate::configuration::RangeUse::Hosts => crate::proto::RangeUse::Hosts,
+                    } as i32,
+                    blocks: range.blocks.iter().map(ToString::to_string).collect(),
                 })
             })
             .collect();
@@ -183,6 +188,8 @@ impl Nodes {
                     .map(|held| crate::proto::RangeHeld {
                         range: range.name.clone(),
                         address: held.address.clone(),
+                        r#use: range.r#use,
+                        blocks: range.blocks.clone(),
                     })
             })
             .collect();

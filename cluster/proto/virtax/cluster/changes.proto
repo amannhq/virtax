@@ -576,9 +576,23 @@ message SegmentTaken {
 message RangeHeld {
   string range = 1;
   string address = 2;
+  RangeUse use = 3;
+  repeated string blocks = 4;
 }
 
 message HoldAddresses {
   string node = 1;
   repeated RangeHeld held = 2;
+}
+
+message CertificateIssued {
+  string certificate = 1;
+  string chain = 2;
+  bytes key = 3;
+  google.protobuf.Timestamp expires = 4;
+}
+
+message CertificateFailed {
+  string certificate = 1;
+  string why = 2;
 }

@@ -145,6 +145,8 @@ message Change {
     RenewCertificate renew_certificate = 87;
     RemoveCertificate remove_certificate = 88;
     HoldAddresses hold_addresses = 90;
+    CertificateIssued certificate_issued = 91;
+    CertificateFailed certificate_failed = 92;
   }
 }
 

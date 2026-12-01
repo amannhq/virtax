@@ -687,6 +687,40 @@ fn certificates(state: &proto::State) -> impl Iterator<Item = &proto::Certificat
         .filter_map(|kept| kept.certificate.as_ref())
 }
 
+pub(super) fn certificate_issued(
+    state: &mut proto::State,
+    issued: proto::CertificateIssued,
+) -> Applied {
+    let at = certificate_at(state, &issued.certificate)?;
+    if issued.chain.is_empty() || issued.key.is_empty() {
+        return Err(malformed("the issued chain and its sealed key"));
+    }
+    let kept = &mut state.certificates[at];
+    kept.chain = issued.chain;
+    kept.key = issued.key;
+    kept.renewing = false;
+    let certificate = kept.certificate.get_or_insert_with(Default::default);
+    certificate.set_state(proto::certificate::State::Issued);
+    certificate.why = None;
+    certificate.expires = issued.expires;
+    Ok(Answer::of(&*certificate))
+}
+
+pub(super) fn certificate_failed(
+    state: &mut proto::State,
+    failed: proto::CertificateFailed,
+) -> Applied {
+    let at = certificate_at(state, &failed.certificate)?;
+    let kept = &mut state.certificates[at];
+    kept.renewing = false;
+    let certificate = kept.certificate.get_or_insert_with(Default::default);
+    if certificate.state() != proto::certificate::State::Issued {
+        certificate.set_state(proto::certificate::State::Failed);
+    }
+    certificate.why = Some(failed.why);
+    Ok(Answer::of(&*certificate))
+}
+
 fn certificate_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
     state
         .certificates
@@ -872,6 +906,44 @@ fn address_records(name: &str, addresses: &[IpAddr]) -> Vec<proto::DnsRecord> {
         .filter(|(_, addresses)| !addresses.is_empty())
         .map(|(kind, addresses)| record(kind, addresses.iter().map(ToString::to_string).collect()))
         .collect()
+}
+
+pub(super) fn refresh_hosts(state: &mut proto::State) {
+    let addresses = host_addresses(state);
+    let hosts: Vec<(String, Option<String>)> = state
+        .hosts
+        .iter()
+        .map(|host| {
+            let zone = match &host.dns {
+                Some(Dns::Cluster(by)) => Some(by.zone.clone()),
+                _ => None,
+            };
+            (host.hostname.clone(), zone)
+        })
+        .collect();
+    for (hostname, zone) in hosts {
+        match zone {
+            Some(zone) => {
+                let Some(zone) = state.zones.iter_mut().find(|known| known.id == zone) else {
+                    continue;
+                };
+                zone.records
+                    .retain(|record| record.name != hostname || record.by() != By::Cluster);
+                zone.records.extend(address_records(&hostname, &addresses));
+            }
+            None => {
+                if let Some(host) = state
+                    .hosts
+                    .iter_mut()
+                    .find(|host| host.hostname == hostname)
+                {
+                    host.dns = Some(Dns::Owner(proto::host::ByOwner {
+                        addresses: addresses.iter().map(ToString::to_string).collect(),
+                    }));
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn create_host(state: &mut proto::State, change: proto::CreateHost) -> Applied {

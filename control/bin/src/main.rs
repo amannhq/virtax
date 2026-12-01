@@ -22,6 +22,7 @@ mod gateway;
 mod health;
 mod host;
 mod inside;
+mod issue;
 mod issuer;
 mod limits;
 mod machine;
@@ -59,8 +60,6 @@ use virtax_control_api::zone::zone_server::ZoneServer;
 struct Flags {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
-    #[arg(long)]
-    open: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -83,7 +82,7 @@ async fn main() -> ExitCode {
     };
     let ran = match flags.command {
         Some(Command::Key { name }) => operator::key(&config, name).await,
-        None => run(config, flags.open).await,
+        None => run(config).await,
     };
     match ran {
         Ok(()) => ExitCode::SUCCESS,
@@ -94,7 +93,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(config: PathBuf, open: bool) -> anyhow::Result<()> {
+async fn run(config: PathBuf) -> anyhow::Result<()> {
     let Configuration { common, own } = Configuration::load(&config)?;
     let node = Node::Control(Control {
         name: own.name,
@@ -104,11 +103,12 @@ async fn run(config: PathBuf, open: bool) -> anyhow::Result<()> {
     let replica = cluster.replica();
     let nodes = cluster.nodes();
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let api = Api::new(Arc::new(cluster), open);
+    let api = Api::new(Arc::new(cluster));
 
-    let gate = gate::Gate::new(api.clone(), open);
+    let gate = gate::Gate::new(api.clone());
     let stop = virtax_program::stop_on_signals()?;
     tokio::spawn(health::check(api.clone(), stop.clone()));
+    tokio::spawn(issue::obtain(api.clone(), stop.clone()));
     tokio::try_join!(
         virtax_program::serve_tcp(
             Server::builder()
