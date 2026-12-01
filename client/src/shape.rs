@@ -1030,6 +1030,7 @@ mod tests {
             waiting: None,
             from: None,
             moving: None,
+            gently: None,
             shape: Some(machine::Shape {
                 cpus: 2,
                 memory: 2 << 30,
