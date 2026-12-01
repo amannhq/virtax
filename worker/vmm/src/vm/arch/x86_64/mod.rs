@@ -53,6 +53,10 @@ pub fn windows(size: u64) -> Vec<(u64, u64)> {
     ]
 }
 
+pub fn assets(size: u64) -> u64 {
+    layout::assets(size)
+}
+
 pub fn bars() -> u64 {
     layout::MMIO32
 }

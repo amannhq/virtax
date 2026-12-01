@@ -1,0 +1,38 @@
+#!/bin/bash
+set -euo pipefail
+
+host=${1:-worker-1}
+kernel=${2:-/var/tmp/virtax-inside/linux/bzImage}
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
+work=/var/tmp/virtax-inside/assets
+busybox_url=http://archive.ubuntu.com/ubuntu/pool/main/b/busybox/busybox-static_1.36.1-6ubuntu3.1_amd64.deb
+busybox_sha256=944b2728f53ceb3916cec2c962873c9951e612408099601751db2a0a5d81e0ed
+
+"$here/guest" "$cache" >/dev/null
+if ! echo "$busybox_sha256  $cache/busybox-static.deb" | sha256sum --check --status 2>/dev/null; then
+    curl -fsSL --retry 3 -o "$cache/busybox-static.deb" "$busybox_url"
+    echo "$busybox_sha256  $cache/busybox-static.deb" | sha256sum --check --quiet
+fi
+rm -rf "$cache/busybox-static"
+dpkg-deb -x "$cache/busybox-static.deb" "$cache/busybox-static"
+cd "$repository"
+test=$(cargo test --release --package virtax-vmm --test assets --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/assets-[^"]*"' | cut -d'"' -f4)
+
+ssh "$host" "test -f '$kernel' && rm -rf $work && mkdir -p $work"
+scp -q "$test" "$host:$work/virtax-inside-assets"
+scp -q "$cache/root.ext4" "$host:$work/root.ext4"
+scp -q "$cache/busybox-static/usr/bin/busybox" "$host:$work/busybox"
+ssh "$host" sudo bash -s <<REMOTE
+set -euo pipefail
+trap 'rm -rf $work' EXIT
+cd $work
+VIRTAX_LOG=info \
+VIRTAX_TRY_KERNEL=$kernel \
+VIRTAX_TRY_ROOT=$work/root.ext4 \
+VIRTAX_TRY_BUSYBOX=$work/busybox \
+TMPDIR=$work \
+    ./virtax-inside-assets --ignored --nocapture --test-threads 1
+REMOTE

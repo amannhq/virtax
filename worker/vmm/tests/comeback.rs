@@ -112,6 +112,7 @@ fn start(
         fittings,
         memory: backing,
         storage,
+        assets: std::path::Path::new("/nowhere"),
         out,
         endings,
     };
@@ -163,6 +164,7 @@ async fn a_machine_carried_on_is_told_and_puts_its_clock_and_randomness_right() 
         memory: None,
         files: [(boot, disk.display().to_string().into())].into(),
         state: None,
+        assets: None,
     };
     let storage = Storage::new(
         &directory.path().join("no-storage.sock"),

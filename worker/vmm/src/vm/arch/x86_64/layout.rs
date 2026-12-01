@@ -63,6 +63,10 @@ pub fn mmio64(size: u64) -> u64 {
     end.next_multiple_of(1 << 30)
 }
 
+pub fn assets(size: u64) -> u64 {
+    mmio64(size) + MMIO64_SIZE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

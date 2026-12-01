@@ -1,0 +1,541 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use prost::Message;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::Channel;
+use virtax_init_proto::files;
+use virtax_init_proto::init;
+use virtax_machine::proto as machine;
+use virtax_program::testing::{Running, unix};
+use virtax_vmm::vmm_client::VmmClient;
+use virtax_vmm::*;
+
+const PATIENCE: Duration = Duration::from_secs(60);
+const TICKING: &str = "i=0; while true; do i=$((i + 1)); echo tick $i; sleep 1; done";
+
+fn wanted(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
+}
+
+fn optional(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+type Answers = tonic::Streaming<Characters>;
+
+struct Talk {
+    saying: Option<mpsc::Sender<CallRequest>>,
+    calling: Option<tokio::task::JoinHandle<Result<Answers, tonic::Status>>>,
+    answers: Option<Answers>,
+}
+
+impl Talk {
+    async fn open(
+        vmm: &mut VmmClient<Channel>,
+        method: &str,
+        first: &impl Message,
+    ) -> Result<Self, tonic::Status> {
+        let (saying, said) = mpsc::channel(16);
+        saying
+            .send(CallRequest {
+                method: method.to_owned(),
+                said: Some(Characters {
+                    bytes: first.encode_to_vec(),
+                }),
+            })
+            .await
+            .expect("the call takes its first message");
+        let mut vmm = vmm.clone();
+        let calling = tokio::spawn(async move {
+            vmm.call(ReceiverStream::new(said))
+                .await
+                .map(tonic::Response::into_inner)
+        });
+        Ok(Self {
+            saying: Some(saying),
+            calling: Some(calling),
+            answers: None,
+        })
+    }
+
+    async fn say(&self, message: &impl Message) {
+        self.saying
+            .as_ref()
+            .expect("the call is still being said")
+            .send(CallRequest {
+                method: String::new(),
+                said: Some(Characters {
+                    bytes: message.encode_to_vec(),
+                }),
+            })
+            .await
+            .expect("the call takes what is said");
+    }
+
+    fn done_saying(mut self) -> Self {
+        self.saying = None;
+        self
+    }
+
+    async fn next<A: Message + Default>(&mut self) -> Result<Option<A>, tonic::Status> {
+        if let Some(calling) = self.calling.take() {
+            self.answers = Some(calling.await.expect("the call runs")?);
+        }
+        let answers = self.answers.as_mut().expect("the call was made");
+        Ok(answers
+            .message()
+            .await?
+            .map(|characters| A::decode(characters.bytes.as_slice()).expect("an answer decodes")))
+    }
+}
+
+async fn call<A: Message + Default>(
+    vmm: &mut VmmClient<Channel>,
+    method: &str,
+    request: &impl Message,
+) -> Result<Vec<A>, tonic::Status> {
+    let mut talk = Talk::open(vmm, method, request).await?.done_saying();
+    let mut all = Vec::new();
+    while let Some(answer) = talk.next::<A>().await? {
+        all.push(answer);
+    }
+    Ok(all)
+}
+
+async fn one<A: Message + Default>(
+    vmm: &mut VmmClient<Channel>,
+    method: &str,
+    request: &impl Message,
+) -> Result<A, tonic::Status> {
+    let mut answers = call::<A>(vmm, method, request).await?;
+    assert_eq!(answers.len(), 1, "{method} answers once");
+    Ok(answers.remove(0))
+}
+
+struct Ran {
+    output: String,
+    errors: String,
+    exited: Option<init::exited::Exited>,
+}
+
+async fn exec(
+    vmm: &mut VmmClient<Channel>,
+    request: init::ExecRequest,
+    typed: &[init::Typed],
+) -> Ran {
+    let mut talk = Talk::open(vmm, "/virtax.init.Init/Exec", &request)
+        .await
+        .expect("exec starts");
+    for typed in typed {
+        talk.say(&init::ExecRequest {
+            typed: Some(typed.clone()),
+            ..Default::default()
+        })
+        .await;
+    }
+    let mut ran = Ran {
+        output: String::new(),
+        errors: String::new(),
+        exited: None,
+    };
+    while let Some(written) = talk.next::<init::Written>().await.expect("exec runs") {
+        match written.written {
+            Some(init::written::Written::Output(bytes)) => {
+                ran.output.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            Some(init::written::Written::Errors(bytes)) => {
+                ran.errors.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            Some(init::written::Written::Exited(exited)) => {
+                ran.exited = exited.exited;
+                break;
+            }
+            None => {}
+        }
+    }
+    ran
+}
+
+fn command(words: &[&str]) -> init::ExecRequest {
+    init::ExecRequest {
+        command: words.iter().map(|word| (*word).to_owned()).collect(),
+        ..Default::default()
+    }
+}
+
+fn typed(typed: init::typed::Typed) -> init::Typed {
+    init::Typed { typed: Some(typed) }
+}
+
+async fn which(vmm: &mut VmmClient<Channel>) -> Result<String, tonic::Status> {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        one::<init::WhichAnswer>(vmm, "/virtax.init.Root/Which", &init::WhichRequest {}),
+    )
+    .await
+    .map_err(|_| tonic::Status::deadline_exceeded("which took longer than 5s"))?
+    .map(|answer| answer.library)
+}
+
+async fn ticks(vmm: &mut VmmClient<Channel>) -> Vec<u64> {
+    call::<init::Line>(
+        vmm,
+        "/virtax.init.Init/Logs",
+        &init::LogsRequest {
+            follow: Some(false),
+            tail: None,
+        },
+    )
+    .await
+    .expect("the logs are read")
+    .into_iter()
+    .filter_map(|line| line.line.strip_prefix("tick ")?.trim().parse().ok())
+    .collect()
+}
+
+async fn started_at(vmm: &mut VmmClient<Channel>) -> String {
+    let ran = exec(vmm, command(&["cat", "/proc/1/stat"]), &[]).await;
+    assert_eq!(
+        ran.exited,
+        Some(init::exited::Exited::Code(0)),
+        "{}",
+        ran.errors
+    );
+    let fields: Vec<&str> = ran
+        .output
+        .rsplit_once(')')
+        .expect("a stat line")
+        .1
+        .split_whitespace()
+        .collect();
+    format!("pid 1 started at tick {}", fields[19])
+}
+
+fn console(written: tonic::Streaming<Characters>) -> Arc<Mutex<String>> {
+    let seen = Arc::new(Mutex::new(String::new()));
+    let filling = seen.clone();
+    let mut written = written;
+    tokio::spawn(async move {
+        while let Ok(Some(characters)) = written.message().await {
+            let text = String::from_utf8_lossy(&characters.bytes).into_owned();
+            print!("{text}");
+            filling.lock().expect("not poisoned").push_str(&text);
+        }
+    });
+    seen
+}
+
+#[tokio::test]
+#[ignore = "boots a machine with init from its assets: needs KVM and the files that VIRTAX_TRY_* name"]
+async fn reaches_inside_a_machine_through_its_vmm() {
+    let program =
+        optional("VIRTAX_TRY_VMM").unwrap_or_else(|| env!("CARGO_BIN_EXE_virtax-vmm").into());
+    let kernel = wanted("VIRTAX_TRY_KERNEL");
+    let boot = wanted("VIRTAX_TRY_BOOT");
+    let assets = wanted("VIRTAX_TRY_ASSETS");
+    let library = wanted("VIRTAX_TRY_LIBRARY");
+    let next = wanted("VIRTAX_TRY_NEXT_LIBRARY");
+    let work = wanted("VIRTAX_TRY_WORK");
+    let guest_log = optional("VIRTAX_TRY_GUEST_LOG")
+        .map(|log| format!(" VIRTAX_LOG={log}"))
+        .unwrap_or_default();
+
+    let orders = std::path::Path::new(&work).join("virtax-inside-vmm.sock");
+    let mut extra = Vec::new();
+    if let Some(cache) = optional("VIRTAX_TRY_ASSETS_CACHE") {
+        extra = vec!["--assets".to_owned(), cache];
+    }
+    let mut arguments = vec!["--orders", orders.to_str().expect("a path in UTF-8")];
+    arguments.extend(extra.iter().map(String::as_str));
+    let mut running = Running::start(&program, &arguments);
+    let mut vmm = VmmClient::new(unix(&mut running, &orders).await);
+    let (_typing, typed_in) = mpsc::channel(1);
+    let seen = console(
+        vmm.console(ReceiverStream::new(typed_in))
+            .await
+            .expect("the console opens")
+            .into_inner(),
+    );
+
+    let memory = 1u64 << 30;
+    vmm.take(TakeRequest {
+        machine: Some(machine::Machine {
+            id: "virtax-inside".into(),
+            cpus: 2,
+            memory,
+            most: Some(machine::Most { cpus: 2, memory }),
+            blocks: vec![machine::Block {
+                name: "boot".into(),
+                volume: "boot".into(),
+            }],
+            boot: Some(machine::Boot {
+                by: machine::boot::By::Kernel.into(),
+                block: "boot".into(),
+            }),
+            nets: Vec::new(),
+        }),
+        fittings: Some(Fittings {
+            boot: Some(fittings::Boot::Kernel(KernelBoot {
+                kernel,
+                command_line: format!(
+                    "console=ttyS0 panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root{guest_log} -- --library {library}"
+                ),
+                initramfs: None,
+            })),
+            taps: Vec::new(),
+            memory: None,
+            assets: Some(Assets { from: vec![assets] }),
+            files: vec![File {
+                block: "boot".into(),
+                file: boot,
+            }],
+            state: None,
+        }),
+    })
+    .await
+    .expect("the vmm takes the machine");
+    vmm.start(StartRequest {})
+        .await
+        .expect("the machine starts");
+
+    let started = Instant::now();
+    let first = loop {
+        match which(&mut vmm).await {
+            Ok(library) => break library,
+            Err(status) => {
+                assert!(
+                    started.elapsed() < PATIENCE,
+                    "init never answered: {status:?}\n{}",
+                    seen.lock().expect("not poisoned")
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    };
+    println!(
+        "virtax-try: init's root answers after {:?}, with the library {first}",
+        started.elapsed()
+    );
+    assert_eq!(first, library);
+
+    let began = one::<init::BeginAnswer>(
+        &mut vmm,
+        "/virtax.init.Init/Begin",
+        &init::BeginRequest {
+            run: Some(init::Run {
+                command: vec!["/bin/sh".into(), "-c".into()],
+                args: vec![TICKING.into()],
+                ..Default::default()
+            }),
+            env: HashMap::from([("GREETING".to_owned(), "hello from virtax".to_owned())]),
+            files: vec![init::File {
+                path: "/etc/virtax-greeting".into(),
+                bytes: b"written by begin\n".to_vec(),
+                mode: Some(0o600),
+                user: None,
+            }],
+            mounts: Vec::new(),
+            services: Vec::new(),
+            machine: "virtax-inside".into(),
+        },
+    )
+    .await
+    .expect("the machine begins");
+    println!("virtax-try: began {}", began.began);
+
+    let uname = exec(&mut vmm, command(&["uname", "-a"]), &[]).await;
+    println!("virtax-try: uname -a: {}", uname.output.trim());
+    assert_eq!(uname.exited, Some(init::exited::Exited::Code(0)));
+    assert!(uname.output.starts_with("Linux "), "{}", uname.output);
+
+    let inside = exec(
+        &mut vmm,
+        command(&[
+            "sh",
+            "-c",
+            "echo $GREETING; cat /etc/virtax-greeting; ls /virtax/init",
+        ]),
+        &[],
+    )
+    .await;
+    println!("virtax-try: inside: {}", inside.output.replace('\n', " | "));
+    assert!(
+        inside.output.contains("hello from virtax"),
+        "{}",
+        inside.output
+    );
+    assert!(
+        inside.output.contains("written by begin"),
+        "{}",
+        inside.output
+    );
+
+    let shell = exec(
+        &mut vmm,
+        init::ExecRequest {
+            terminal: Some(init::Terminal {
+                columns: 100,
+                rows: 30,
+            }),
+            ..command(&["/bin/sh"])
+        },
+        &[typed(init::typed::Typed::Chunk(init::Chunk {
+            bytes: b"echo answer-$((6 * 7)); tty; stty size; exit 3\n".to_vec(),
+        }))],
+    )
+    .await;
+    println!(
+        "virtax-try: a shell with a terminal wrote: {:?}",
+        shell.output
+    );
+    assert!(shell.output.contains("answer-42"), "{}", shell.output);
+    assert!(shell.output.contains("/dev/pts/"), "{}", shell.output);
+    assert!(shell.output.contains("30 100"), "{}", shell.output);
+    assert_eq!(shell.exited, Some(init::exited::Exited::Code(3)));
+
+    let contents = b"written through files, read back through files\n".repeat(1000);
+    let writing = Talk::open(
+        &mut vmm,
+        "/virtax.files.Files/Write",
+        &files::WriteRequest {
+            path: b"/root/virtax-inside.txt".to_vec(),
+            mode: None,
+            size: Some(contents.len() as u64),
+            bytes: None,
+        },
+    )
+    .await
+    .expect("the write starts");
+    for piece in contents.chunks(16 << 10) {
+        writing
+            .say(&files::WriteRequest {
+                bytes: Some(files::Chunk {
+                    bytes: piece.to_vec(),
+                }),
+                ..Default::default()
+            })
+            .await;
+    }
+    let written = writing
+        .done_saying()
+        .next::<files::Entry>()
+        .await
+        .expect("the write is answered")
+        .expect("the written file's entry");
+    println!(
+        "virtax-try: files wrote {} ({} bytes, mode {:o})",
+        String::from_utf8_lossy(&written.path),
+        written.size,
+        written.mode
+    );
+    assert_eq!(written.size, contents.len() as u64);
+    let read = call::<files::Read>(
+        &mut vmm,
+        "/virtax.files.Files/Read",
+        &files::ReadRequest {
+            path: b"/root/virtax-inside.txt".to_vec(),
+            offset: None,
+            length: None,
+        },
+    )
+    .await
+    .expect("the file is read");
+    let mut back = Vec::new();
+    let mut sent = None;
+    for part in read {
+        match part.read {
+            Some(files::read::Read::Chunk(chunk)) => back.extend_from_slice(&chunk.bytes),
+            Some(files::read::Read::End(end)) => sent = Some(end.sent),
+            _ => {}
+        }
+    }
+    assert_eq!(back, contents);
+    assert_eq!(sent, Some(contents.len() as u64));
+    println!("virtax-try: files read the same {} bytes back", back.len());
+    let seen_inside = exec(
+        &mut vmm,
+        command(&["wc", "-c", "/root/virtax-inside.txt"]),
+        &[],
+    )
+    .await;
+    println!(
+        "virtax-try: the command's world sees {}",
+        seen_inside.output.trim()
+    );
+
+    let before = started_at(&mut vmm).await;
+    let ticked = ticks(&mut vmm).await;
+    println!(
+        "virtax-try: before the swap the command has ticked {} times; {before}",
+        ticked.last().copied().unwrap_or(0)
+    );
+    let replaced = one::<init::ReplaceAnswer>(
+        &mut vmm,
+        "/virtax.init.Root/Replace",
+        &init::ReplaceRequest {
+            library: next.clone(),
+        },
+    )
+    .await
+    .expect("the library is replaced");
+    assert_eq!(replaced.library, next);
+    let swapped = Instant::now();
+    let now = loop {
+        match which(&mut vmm).await {
+            Ok(library) => break library,
+            Err(status) => {
+                assert!(
+                    swapped.elapsed() < PATIENCE,
+                    "init never came back: {status:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    };
+    println!("virtax-try: the library in use is now {now}");
+    assert_eq!(now, next);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let after = started_at(&mut vmm).await;
+    let ticked_after = ticks(&mut vmm).await;
+    println!(
+        "virtax-try: after the swap the command has ticked {} times; {after}",
+        ticked_after.last().copied().unwrap_or(0)
+    );
+    assert_eq!(before, after, "the command was started again");
+    assert!(
+        ticked_after.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "the ticks were broken: {ticked_after:?}"
+    );
+    assert!(ticked_after.last() > ticked.last());
+
+    let missing = one::<init::ReplaceAnswer>(
+        &mut vmm,
+        "/virtax.init.Root/Replace",
+        &init::ReplaceRequest {
+            library: "0".repeat(64),
+        },
+    )
+    .await
+    .expect_err("there is no such library");
+    println!(
+        "virtax-try: replacing with a library that is not there: {:?}",
+        missing.code()
+    );
+    assert_eq!(missing.code(), tonic::Code::NotFound);
+
+    let stopped = one::<init::StopAnswer>(
+        &mut vmm,
+        "/virtax.init.Init/Stop",
+        &init::StopRequest { grace: 5.0 },
+    )
+    .await
+    .expect("init stops");
+    assert!(stopped.stopped);
+    println!("virtax-try: init stopped the command and let go of the disks");
+    vmm.stop(StopRequest {}).await.expect("the machine stops");
+    running.stop().await;
+    println!("virtax-try: the machine is stopped");
+}
