@@ -39,7 +39,7 @@ use proto::workers_server::{self, WorkersServer};
 use crate::cluster::Local;
 use crate::control::{Answer, Awaited, Request};
 use crate::names::*;
-use crate::state::{Boot, Disk, Net, Phase, Shape, Source, State, Stretch};
+use crate::state::{Boot, Disk, Image, Net, Phase, Shape, State, Stretch, Wanted};
 
 const VMMS: &str = "/run/virtax/vmm";
 const COMMAND_LINE: &str = "console=ttyS0 root=/dev/vda rw panic=-1";
@@ -276,7 +276,7 @@ impl From<Want> for Request {
             },
             Want::MakeEmpty { volume, size_mib } => Request::Make {
                 volume,
-                source: Source::Empty {
+                wanted: Wanted::Empty {
                     size: size_mib * MIB,
                 },
             },
@@ -286,15 +286,15 @@ impl From<Want> for Request {
                 size_mib,
             } => Request::Make {
                 volume,
-                source: Source::Image {
+                wanted: Wanted::Image(Image {
                     image,
                     size: size_mib * MIB,
                     credentials: None,
-                },
+                }),
             },
             Want::MakeUrl { volume, url } => Request::Make {
                 volume,
-                source: Source::Url { url },
+                wanted: Wanted::Url { url },
             },
             Want::Create {
                 machine,

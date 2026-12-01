@@ -7,8 +7,8 @@ use virtax_storage::engine;
 use tokio::runtime::Handle;
 
 use crate::cluster::Cluster;
-use crate::names::{LayerName, NodeName};
-use crate::state::{AnyLayer, Change, Placed, Refused, Source};
+use crate::names::{ImageDigest, LayerName, NodeName};
+use crate::state::{AnyLayer, Change, Image, Placed, Refused, Source};
 
 pub trait Hooks: Send + Sync {
     fn grant(&self, layer: &LayerName) -> Result<Placed, Refused>;
@@ -21,13 +21,19 @@ pub struct Made {
     pub says: Option<virtax_machine::proto::ImageSays>,
 }
 
+pub use engine::Readability;
+
 pub trait Maker: Send + Sync + 'static {
+    fn resolve(&self, image: &Image) -> anyhow::Result<ImageDigest>;
+
     fn make(
         &self,
         source: &Source,
         layer: &LayerName,
         hooks: Arc<dyn Hooks>,
     ) -> anyhow::Result<Made>;
+
+    fn readability(&self, layer: &LayerName, segments: &[Placed]) -> anyhow::Result<Readability>;
 }
 
 pub struct ClusterHooks<C> {
@@ -89,7 +95,25 @@ fn says(says: virtax_images::ImageSays) -> virtax_machine::proto::ImageSays {
     }
 }
 
+fn credentials(image: &Image) -> Option<virtax_images::Credentials> {
+    image
+        .credentials
+        .as_ref()
+        .map(|credentials| virtax_images::Credentials {
+            username: credentials.username.clone(),
+            password: credentials.password.clone(),
+        })
+}
+
 impl Maker for Images {
+    fn resolve(&self, image: &Image) -> anyhow::Result<ImageDigest> {
+        let digest = virtax_images::resolve(
+            &virtax_images::ImageName::new(image.image.as_str()),
+            credentials(image).as_ref(),
+        )?;
+        Ok(ImageDigest::from(digest.as_str()))
+    }
+
     fn make(
         &self,
         source: &Source,
@@ -98,19 +122,11 @@ impl Maker for Images {
     ) -> anyhow::Result<Made> {
         let source = match source {
             Source::Empty { size } => virtax_images::Source::Empty { size: *size },
-            Source::Image {
-                image,
-                size,
-                credentials,
-            } => virtax_images::Source::Image {
-                image: virtax_images::ImageName::new(image.as_str()),
-                credentials: credentials
-                    .as_ref()
-                    .map(|credentials| virtax_images::Credentials {
-                        username: credentials.username.clone(),
-                        password: credentials.password.clone(),
-                    }),
-                size: *size,
+            Source::Image { image, digest } => virtax_images::Source::Image {
+                image: virtax_images::ImageName::new(image.image.as_str()),
+                digest: virtax_images::ImageDigest::new(digest.0.as_str()),
+                credentials: credentials(image),
+                size: image.size,
             },
             Source::Url { url } => virtax_images::Source::Url { url: url.clone() },
         };
@@ -130,10 +146,12 @@ impl Maker for Images {
                     let source = match source {
                         virtax_images::Source::Image {
                             image,
+                            digest,
                             credentials,
                             size: _,
                         } => virtax_images::Source::Image {
                             image,
+                            digest,
                             credentials,
                             size: (needs + ROOM).max(LEAST).next_multiple_of(MIB),
                         },
@@ -147,5 +165,24 @@ impl Maker for Images {
             size: made.size,
             says: made.says.map(says),
         })
+    }
+
+    fn readability(&self, layer: &LayerName, segments: &[Placed]) -> anyhow::Result<Readability> {
+        let any = engine::AnyLayer::Disk(engine::LayerName::from(layer.0.as_str()));
+        let segments: Vec<engine::Segment> = segments
+            .iter()
+            .map(|placed| engine::Segment {
+                on: engine::PoolName::from(placed.on.0.as_str()),
+                at: placed.at,
+                usage: engine::Use::Sealed { layer: any.clone() },
+            })
+            .collect();
+        Ok(engine::readability(
+            engine::NodeName::from(self.node.0.as_str()),
+            engine::SEGMENT,
+            self.pools.clone(),
+            &any,
+            &segments,
+        )?)
     }
 }

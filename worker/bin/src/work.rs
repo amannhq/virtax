@@ -12,11 +12,12 @@ use virtax_vmm as vmm;
 use crate::cluster::Cluster;
 use crate::config::Paths;
 use crate::link::{Heard, Link, Order};
-use crate::maker::{ClusterHooks, Maker};
+use crate::maker::{ClusterHooks, Maker, Readability};
 use crate::memory::{Memory, Outcome};
 use crate::names::*;
 use crate::state::{
-    Before, Change, Disk, Kept, Machine, Phase, Point, Region, Saved, State, Taken,
+    Before, Change, Disk, Image, Kept, Machine, Phase, Point, Region, Saved, Source, State, Step,
+    Taken,
 };
 use crate::vmm::{Orders, Processes};
 
@@ -112,7 +113,6 @@ pub struct Worker<C, P> {
     saving: BTreeSet<MemoryLayerName>,
     making: Arc<Mutex<BTreeSet<VolumeName>>>,
     unmade: Started,
-    layers: Arc<Mutex<Layers>>,
     routed: Option<virtax_network::Routes>,
     captured: BTreeSet<PointId>,
 }
@@ -122,10 +122,6 @@ fn fresh(of: &str) -> String {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
     format!("{of}.{nanos:x}")
-}
-
-fn layers_path(paths: &Paths) -> PathBuf {
-    paths.held.with_file_name("layers.json")
 }
 
 pub fn memory_name(id: &MachineId) -> String {
@@ -176,7 +172,6 @@ async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
 impl<C: Cluster, P: Processes> Worker<C, P> {
     pub fn new(parts: Parts<C, P>) -> anyhow::Result<Self> {
         let held = Held::load(&parts.paths.held)?;
-        let layers = Arc::new(Mutex::new(Layers::load(&layers_path(&parts.paths))));
         Ok(Self {
             parts,
             running: BTreeMap::new(),
@@ -185,7 +180,6 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             saving: BTreeSet::new(),
             making: Arc::default(),
             unmade: Started::default(),
-            layers,
             routed: None,
             captured: BTreeSet::new(),
         })
@@ -482,13 +476,18 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         for volume in &volumes {
             self.parts.link.order(Order::Warm(volume.clone()));
         }
-        self.until(
-            WARMING,
-            "the storage server to say each volume is warm",
-            |order| matches!(order, Order::Warm(volume) if volumes.contains(volume)),
-            |_, heard| volumes.iter().all(|volume| heard.warm.contains(volume)),
-        )
-        .await
+        let warmed = self
+            .until(
+                WARMING,
+                "the storage server to say each volume is warm",
+                |order| matches!(order, Order::Warm(volume) if volumes.contains(volume)),
+                |_, heard| volumes.iter().all(|volume| heard.warm.contains(volume)),
+            )
+            .await;
+        if warmed.is_err() {
+            self.find_unreadable(&volumes).await;
+        }
+        warmed
     }
 
     async fn drop_volumes(&self, volumes: &[VolumeName]) {
@@ -1087,124 +1086,172 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.unmade.keep_only(state.making.keys());
         let node = self.node();
         for (disk, making) in state.making.iter().filter(|(_, making)| making.on == node) {
-            if state
-                .volumes
-                .get(disk)
-                .is_some_and(|volume| volume.live.as_ref() == Some(&making.layer))
-            {
-                if self.unmade.first(disk) {
-                    self.parts.cluster.register(Change::DiskFailed {
-                        disk: disk.clone(),
-                        why: "the disk has no frozen layer to be made into".into(),
-                    });
-                }
-                continue;
+            match &making.step {
+                Step::Resolve(image) => self.resolve(disk, image),
+                Step::Wait => {}
+                Step::Make {
+                    source,
+                    layer,
+                    before,
+                } => self.make_disk(state, disk, source, layer, before),
             }
-            let known = match &making.before {
-                Before::Nothing => None,
-                Before::Whole { size, says } => Some(Change::DiskReady {
-                    disk: disk.clone(),
-                    size: *size,
-                    says: says.as_deref().and_then(|says| {
-                        <virtax_machine::proto::ImageSays as prost::Message>::decode(says).ok()
-                    }),
-                }),
-                Before::Unknown
-                    if let Some(known) = self
-                        .layers
-                        .lock()
-                        .expect("the layers made are not poisoned")
-                        .0
-                        .get(&making.layer) =>
-                {
-                    Some(Change::DiskReady {
-                        disk: disk.clone(),
-                        size: known.size,
-                        says: known.says.as_deref().and_then(|says| {
-                            <virtax_machine::proto::ImageSays as prost::Message>::decode(says).ok()
-                        }),
-                    })
-                }
-                Before::Unknown => Some(Change::DiskFailed {
-                    disk: disk.clone(),
-                    why: format!(
-                        "the layer {} is whole in the pool already, and no ready disk says how large it is",
-                        making.layer
-                    ),
-                }),
-                Before::Half => Some(Change::DiskFailed {
-                    disk: disk.clone(),
-                    why: format!(
-                        "the layer {} was left half made in the pool by an earlier try",
-                        making.layer
-                    ),
-                }),
-            };
-            if let Some(known) = known {
-                if self.unmade.first(disk) {
-                    tracing::info!(%disk, layer = %making.layer, "the disk's layer was made before");
-                    self.parts.cluster.register(known);
-                }
-                continue;
+        }
+    }
+
+    fn maker(&mut self, disk: &VolumeName, stage: Stage) -> Option<Arc<dyn Maker>> {
+        let Some(maker) = self.parts.maker.clone() else {
+            if self.unmade.first(disk, stage) {
+                tracing::error!(%disk, "this worker cannot make disks");
             }
-            let Some(maker) = self.parts.maker.clone() else {
-                if self.unmade.first(disk) {
-                    tracing::error!(%disk, "this worker cannot make disks");
+            return None;
+        };
+        self.unmade.first(disk, stage).then_some(maker)
+    }
+
+    fn resolve(&mut self, disk: &VolumeName, image: &Image) {
+        let Some(maker) = self.maker(disk, Stage::Resolve) else {
+            return;
+        };
+        let (cluster, disk, image) = (self.parts.cluster.clone(), disk.clone(), image.clone());
+        tokio::spawn(async move {
+            tracing::info!(%disk, image = image.image, "resolving the disk's image");
+            let resolved = tokio::task::spawn_blocking(move || maker.resolve(&image))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|resolved| resolved);
+            cluster.register(match resolved {
+                Ok(digest) => {
+                    tracing::info!(%disk, %digest, "the disk's image is resolved");
+                    Change::Resolved { disk, digest }
                 }
-                continue;
-            };
-            if !self.unmade.first(disk) {
-                continue;
+                Err(error) => Change::DiskFailed {
+                    disk,
+                    why: format!("{error:#}"),
+                },
+            });
+        });
+    }
+
+    fn make_disk(
+        &mut self,
+        state: &State,
+        disk: &VolumeName,
+        source: &Source,
+        layer: &LayerName,
+        before: &Before,
+    ) {
+        let unfrozen = state
+            .volumes
+            .get(disk)
+            .is_some_and(|volume| volume.live.as_ref() == Some(layer));
+        let known = match before {
+            _ if unfrozen => Some(Change::DiskFailed {
+                disk: disk.clone(),
+                why: "the disk has no frozen layer to be made into".into(),
+            }),
+            Before::Nothing => None,
+            Before::Whole { size, says } => Some(Change::DiskReady {
+                disk: disk.clone(),
+                size: *size,
+                says: says.as_deref().and_then(|says| {
+                    <virtax_machine::proto::ImageSays as prost::Message>::decode(says).ok()
+                }),
+            }),
+            Before::Unsized => Some(Change::DiskFailed {
+                disk: disk.clone(),
+                why: format!(
+                    "the layer {layer} is whole in the pool, and the cluster does not know how large it is"
+                ),
+            }),
+            Before::Half => Some(Change::DiskFailed {
+                disk: disk.clone(),
+                why: format!("the layer {layer} was left half made in the pool by an earlier try"),
+            }),
+        };
+        if let Some(known) = known {
+            if self.unmade.first(disk, Stage::Make) {
+                tracing::info!(%disk, %layer, ?known, "the disk's layer was there before");
+                self.parts.cluster.register(known);
             }
-            if !self
-                .making
+            return;
+        }
+        let Some(maker) = self.maker(disk, Stage::Make) else {
+            return;
+        };
+        if !self
+            .making
+            .lock()
+            .expect("the disks being made are not poisoned")
+            .insert(disk.clone())
+        {
+            return;
+        }
+        let (cluster, making_now) = (self.parts.cluster.clone(), self.making.clone());
+        let (disk, source, layer) = (disk.clone(), source.clone(), layer.clone());
+        tokio::spawn(async move {
+            tracing::info!(%disk, ?source, %layer, "making a disk");
+            let hooks = Arc::new(ClusterHooks {
+                cluster: cluster.clone(),
+                runtime: tokio::runtime::Handle::current(),
+            });
+            let made = tokio::task::spawn_blocking(move || maker.make(&source, &layer, hooks))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|made| made);
+            cluster.register(match made {
+                Ok(made) => Change::DiskReady {
+                    disk: disk.clone(),
+                    size: made.size,
+                    says: made.says,
+                },
+                Err(error) => Change::DiskFailed {
+                    disk: disk.clone(),
+                    why: format!("{error:#}"),
+                },
+            });
+            making_now
                 .lock()
                 .expect("the disks being made are not poisoned")
-                .insert(disk.clone())
-            {
+                .remove(&disk);
+        });
+    }
+
+    async fn find_unreadable(&self, volumes: &[VolumeName]) {
+        let Some(maker) = self.parts.maker.clone() else {
+            return;
+        };
+        let state = self.parts.cluster.state();
+        let layers: BTreeSet<&LayerName> = volumes
+            .iter()
+            .filter_map(|volume| state.volumes.get(volume))
+            .flat_map(|volume| &volume.frozen)
+            .filter(|layer| state.images.contains(*layer))
+            .collect();
+        for layer in layers {
+            let Some(found) = state.layers.get(layer).filter(|found| found.is_whole()) else {
                 continue;
-            }
-            let (cluster, making_now) = (self.parts.cluster.clone(), self.making.clone());
-            let (layers, kept) = (self.layers.clone(), layers_path(&self.parts.paths));
-            let (disk, making) = (disk.clone(), making.clone());
-            tokio::spawn(async move {
-                tracing::info!(%disk, source = ?making.source, layer = %making.layer, "making a disk");
-                let hooks = Arc::new(ClusterHooks {
-                    cluster: cluster.clone(),
-                    runtime: tokio::runtime::Handle::current(),
-                });
-                let (source, layer) = (making.source.clone(), making.layer.clone());
-                let made = tokio::task::spawn_blocking(move || maker.make(&source, &layer, hooks))
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|made| made);
-                if let Ok(made) = &made {
-                    let mut known = layers.lock().expect("the layers made are not poisoned");
-                    known.0.insert(
-                        making.layer.clone(),
-                        Known {
-                            size: made.size,
-                            says: made.says.as_ref().map(prost::Message::encode_to_vec),
-                        },
-                    );
-                    known.keep(&kept);
+            };
+            let (checking, layer, segments) =
+                (maker.clone(), layer.clone(), found.segments.clone());
+            let checked = tokio::task::spawn_blocking({
+                let layer = layer.clone();
+                move || checking.readability(&layer, &segments)
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|checked| checked);
+            match checked {
+                Ok(Readability::Readable) => {}
+                Ok(Readability::Unreadable { why }) => {
+                    tracing::warn!(%layer, why, "an image's layer cannot be read");
+                    self.parts
+                        .cluster
+                        .register(Change::Unreadable { layer, why });
                 }
-                cluster.register(match made {
-                    Ok(made) => Change::DiskReady {
-                        disk: disk.clone(),
-                        size: made.size,
-                        says: made.says,
-                    },
-                    Err(error) => Change::DiskFailed {
-                        disk: disk.clone(),
-                        why: format!("{error:#}"),
-                    },
-                });
-                making_now
-                    .lock()
-                    .expect("the disks being made are not poisoned")
-                    .remove(&disk);
-            });
+                Err(error) => {
+                    tracing::warn!(%layer, "cannot tell whether an image's layer can be read: {error:#}")
+                }
+            }
         }
     }
 
@@ -1255,44 +1302,23 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Known {
-    size: u64,
-    says: Option<Vec<u8>>,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Layers(BTreeMap<LayerName, Known>);
-
-impl Layers {
-    fn load(path: &Path) -> Self {
-        std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
-    }
-
-    fn keep(&self, path: &Path) {
-        let kept = serde_json::to_vec_pretty(self)
-            .map_err(anyhow::Error::from)
-            .and_then(|bytes| std::fs::write(path, bytes).map_err(anyhow::Error::from));
-        if let Err(error) = kept {
-            tracing::warn!("cannot keep what the worker made: {error:#}");
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+    Resolve,
+    Make,
 }
 
 #[derive(Debug, Default)]
-struct Started(BTreeSet<VolumeName>);
+struct Started(BTreeSet<(VolumeName, Stage)>);
 
 impl Started {
     fn keep_only<'a>(&mut self, listed: impl Iterator<Item = &'a VolumeName>) {
         let listed: BTreeSet<&VolumeName> = listed.collect();
-        self.0.retain(|disk| listed.contains(disk));
+        self.0.retain(|(disk, _)| listed.contains(disk));
     }
 
-    fn first(&mut self, disk: &VolumeName) -> bool {
-        self.0.insert(disk.clone())
+    fn first(&mut self, disk: &VolumeName, stage: Stage) -> bool {
+        self.0.insert((disk.clone(), stage))
     }
 }
 
@@ -1316,13 +1342,16 @@ mod started {
     use super::*;
 
     #[test]
-    fn a_disk_is_started_once_until_the_state_no_longer_lists_it() {
+    fn a_disk_is_started_once_at_each_stage_until_the_state_no_longer_lists_it() {
         let mut started = Started::default();
         let disk = VolumeName::from("dsk_a");
-        assert!(started.first(&disk));
+        assert!(started.first(&disk, Stage::Resolve));
         started.keep_only([&disk].into_iter());
-        assert!(!started.first(&disk));
+        assert!(!started.first(&disk, Stage::Resolve));
+        assert!(started.first(&disk, Stage::Make));
+        assert!(!started.first(&disk, Stage::Make));
         started.keep_only(std::iter::empty());
-        assert!(started.first(&disk));
+        assert!(started.first(&disk, Stage::Resolve));
+        assert!(started.first(&disk, Stage::Make));
     }
 }

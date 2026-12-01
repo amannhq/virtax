@@ -44,5 +44,6 @@ names!(
     PointId,
     MachineId,
     BlockName,
-    NetName
+    NetName,
+    ImageDigest
 );
