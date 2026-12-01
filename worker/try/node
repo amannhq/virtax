@@ -171,7 +171,7 @@ there() {
 
 on_a_disk_of_its_own() {
     [ -z "$place" ] && return 0
-    ssh "$host" "at=$place; while [ ! -e \"\$at\" ]; do at=\$(dirname \"\$at\"); done; [ \"\$(stat -c %d \"\$at\")\" != \"\$(stat -c %d /)\" ]" && return 0
+    ssh "$host" "at=$place; while [ ! -e \"\$at\" ]; do at=\$(dirname \"\$at\"); done; [ \"\$(stat -c %d \"\$at\")\" != \"\$(stat -c %d /)\" ] && sudo mkdir -p $place && sudo chown \"\$(id -un):\" $place" && return 0
     echo "$place on $host is on the root file system (is the data disk mounted?): node up does not put a worker's data there" >&2
     exit 1
 }
