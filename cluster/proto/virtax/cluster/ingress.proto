@@ -343,6 +343,7 @@ message Certificate {
 message KeptCertificate {
   Certificate certificate = 1;
   bytes key = 2;
+  string chain = 3;
 }
 
 message Http01 {

@@ -1,0 +1,329 @@
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::time::Duration;
+
+use tokio_stream::StreamExt;
+use tonic::Code;
+use tonic::transport::Channel;
+use virtax_cluster::proto::nodes_client::NodesClient;
+use virtax_cluster::proto::{
+    Change, Learner, ProposeRequest, ReadyDisk, Reported, Transition, Worker, change, learner,
+    reported,
+};
+use virtax_cluster::{configuration::NodeKey, ports, proof::NodeProof};
+use virtax_control_api::cluster::cluster_client::ClusterClient;
+use virtax_control_api::disk::disk_client::DiskClient;
+use virtax_control_api::machine::machine_client::MachineClient;
+use virtax_control_api::network::network_client::NetworkClient;
+use virtax_control_api::{PORT, cluster, disk, machine, network};
+use virtax_machine::proto::{
+    BlockDevice, Described, Device, DiskInUse, FromOci, Inside, Matching, NetDevice, Phase, Run,
+    Size, Start, device, start,
+};
+use virtax_program::testing::{Running, loopback, tcp};
+
+const PATIENCE: Duration = Duration::from_secs(20);
+
+fn start(config: &Path) -> Running {
+    Running::start(
+        env!("CARGO_BIN_EXE_virtax-control"),
+        &["--config", config.to_str().expect("the path is UTF-8")],
+    )
+}
+
+fn configure(directory: &Path, address: Ipv4Addr) -> std::path::PathBuf {
+    let config = directory.join("control.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+            [common]
+            controls = [{{ name = "ctl-0", at = "{address}" }}]
+            kek = "kek"
+            node_key = "node-key"
+
+            [own]
+            name = "ctl-0"
+            at = "{address}"
+            listen = "{address}"
+            keep = "{keep}"
+            "#,
+            keep = directory.join("keep").display()
+        ),
+    )
+    .expect("the configuration is written");
+    config
+}
+
+async fn led(api: &Channel) {
+    let mut cluster = ClusterClient::new(api.clone());
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let Ok(nodes) = cluster.nodes(cluster::NodesRequest {}).await
+                && nodes.into_inner().leader.is_some()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("a leader is elected in time");
+}
+
+async fn report(
+    up: &mut NodesClient<
+        tonic::service::interceptor::InterceptedService<Channel, virtax_cluster::proof::Carry>,
+    >,
+    what: reported::Reported,
+) {
+    up.propose(ProposeRequest {
+        from: "worker-0".to_owned(),
+        change: Some(Change {
+            change: Some(change::Change::Reported(Reported {
+                reported: Some(what),
+            })),
+        }),
+    })
+    .await
+    .expect("the control node takes the report");
+}
+
+fn named(name: &str) -> Option<Described> {
+    Some(Described {
+        name: Some(name.to_owned()),
+        labels: None,
+        tags: None,
+    })
+}
+
+#[tokio::test]
+async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_spec_says() {
+    let directory = tempfile::tempdir().unwrap();
+    let address = loopback();
+    let config = configure(directory.path(), address);
+    let mut running = start(&config);
+    let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+    led(&api).await;
+
+    let key: NodeKey = toml::Value::String("node-key".to_owned())
+        .try_into()
+        .unwrap();
+    let nodes_at = tcp(&mut running, SocketAddr::new(address.into(), ports::NODES)).await;
+    let mut up =
+        NodesClient::with_interceptor(nodes_at.clone(), NodeProof::new(Some(&key)).carry());
+    let refused = NodesClient::new(nodes_at)
+        .usage(virtax_cluster::proto::UsageRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied);
+
+    let mut networks = NetworkClient::new(api.clone());
+    let network = networks
+        .create(network::CreateRequest {
+            described: named("front"),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(network.name, "front");
+    let listed = networks
+        .list(network::ListRequest {
+            matching: Some(Matching {
+                name: Some("front".to_owned()),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.networks, vec![network.clone()]);
+    let missing = networks
+        .get(network::GetRequest {
+            network: "net-none".to_owned(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), Code::NotFound);
+
+    let mut cluster = ClusterClient::new(api.clone());
+    let mut events = cluster
+        .events(cluster::EventsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    cluster
+        .join(cluster::JoinRequest {
+            node: Some(Learner {
+                kind: Some(learner::Kind::Worker(Worker {
+                    name: "worker-0".to_owned(),
+                    at: "127.0.0.1".to_owned(),
+                })),
+            }),
+        })
+        .await
+        .unwrap();
+
+    let mut disks = DiskClient::new(api.clone());
+    let made = disks
+        .create(disk::CreateRequest {
+            size: 1 << 30,
+            described: named("root"),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!made.ready);
+    report(
+        &mut up,
+        reported::Reported::Ready(ReadyDisk {
+            disk: made.id.clone(),
+            size: 0,
+            says: None,
+        }),
+    )
+    .await;
+    let ready = disks
+        .ready(disk::ReadyRequest {
+            disk: made.id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(ready.ready);
+
+    let creating = |disk: &str| machine::CreateRequest {
+        start: Some(Start {
+            from: Some(start::From::Oci(Box::new(FromOci {
+                disk: disk.to_owned(),
+                size: Some(Size {
+                    cpus: 1,
+                    memory: 1 << 30,
+                    most: None,
+                }),
+                inside: Some(Inside {
+                    run: Some(Run {
+                        command: vec!["sleep".to_owned(), "infinity".to_owned()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            }))),
+        }),
+        described: named("one"),
+        devices: vec![Device {
+            kind: Some(device::Kind::Net(NetDevice {
+                name: "eth0".to_owned(),
+                network: network.id.clone(),
+                address: None,
+                egress: None,
+            })),
+        }],
+        on: None,
+        idle: None,
+    };
+    let mut machines = MachineClient::new(api.clone());
+    let placed = machines
+        .create(creating(&made.id))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(placed.on.as_deref(), Some("worker-0"));
+    assert_eq!(placed.wanted, Phase::Running as i32);
+    let shape = placed.shape.clone().unwrap();
+    assert!(shape.devices.iter().any(|device| matches!(
+        &device.kind,
+        Some(device::Kind::Net(net)) if net.address.as_deref() == Some("10.64.0.2")
+    )));
+    assert!(shape.devices.iter().any(|device| matches!(
+        &device.kind,
+        Some(device::Kind::Block(BlockDevice { name, disk, .. })) if name == "boot" && disk == &made.id
+    )));
+
+    let twice = machines.create(creating(&made.id)).await.unwrap_err();
+    assert_eq!(twice.code(), Code::FailedPrecondition);
+    let detail: DiskInUse =
+        virtax_program::failure_detail(&twice, "virtax.machine.DiskInUse").unwrap();
+    assert_eq!(detail.machine, placed.id);
+
+    report(
+        &mut up,
+        reported::Reported::Transition(Transition {
+            machine: placed.id.clone(),
+            to: Phase::Running as i32,
+        }),
+    )
+    .await;
+    let wanted = machines
+        .stop(machine::StopRequest {
+            machine: placed.id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(wanted.wanted, Phase::Stopped as i32);
+    let early = machines
+        .remove(machine::RemoveRequest {
+            machine: placed.id.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(early.code(), Code::FailedPrecondition);
+    report(
+        &mut up,
+        reported::Reported::Transition(Transition {
+            machine: placed.id.clone(),
+            to: Phase::Stopped as i32,
+        }),
+    )
+    .await;
+    machines
+        .remove(machine::RemoveRequest {
+            machine: placed.id.clone(),
+        })
+        .await
+        .unwrap();
+
+    let mut seen = Vec::new();
+    tokio::time::timeout(PATIENCE, async {
+        while let Some(event) = events.next().await {
+            let event = event.unwrap();
+            seen.push(event.what.clone());
+            if matches!(event.what, Some(cluster::event::What::MachineRemoved(_))) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the events arrive in time");
+    assert!(
+        seen.iter()
+            .any(|what| matches!(what, Some(cluster::event::What::NodeJoined(_))))
+    );
+    assert!(
+        seen.iter()
+            .any(|what| matches!(what, Some(cluster::event::What::MachineCreated(_))))
+    );
+    assert!(seen.iter().any(|what| matches!(
+        what,
+        Some(cluster::event::What::MachinePhase(phase)) if phase.to == Phase::Running as i32
+    )));
+
+    drop((networks, disks, machines, cluster, events, up));
+    assert!(running.stop().await.success());
+
+    let mut running = start(&config);
+    let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+    led(&api).await;
+    let kept = NetworkClient::new(api.clone())
+        .get(network::GetRequest {
+            network: network.id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(kept, network);
+    drop(api);
+    assert!(running.stop().await.success());
+}
