@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-pub use configuration::{Common, Configuration, IngressConfig, Own, WorkerConfig};
+pub use configuration::{Common, Configuration, IngressConfig, Overcommit, Own, WorkerConfig};
 pub use node::{Control, Ingress, Learner, Member, Node, NodeAddress, NodeName, Worker};
 use openraft::BasicNode;
 use openraft::async_runtime::watch::WatchReceiver;

@@ -457,6 +457,10 @@ pub struct Own {
     pub spare: Option<u32>,
     #[serde(default = "kept_in")]
     pub keep: PathBuf,
+    /// How far placement may promise this worker's memory past what it has:
+    /// a number no less than 1, or "disabled"; 2 unless given.
+    #[serde(default)]
+    pub overcommit: Overcommit,
 }
 
 fn machine_addresses() -> AddressBlock {

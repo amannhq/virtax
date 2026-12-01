@@ -148,7 +148,15 @@ up)
         exit 2
         ;;
     esac
-    echo "control_at=$control_at library=$library outside=$outside firmware=${firmware_url:+1}" | ssh "$host" "cat >$remote/bin/node.env"
+    overcommit=${VIRTAX_TRY_OVERCOMMIT:-}
+    case "$overcommit" in
+    "" | disabled) ;;
+    *[!0-9.]* | *.*.* | .* | *.)
+        echo "VIRTAX_TRY_OVERCOMMIT is a number no less than 1 or disabled, not '$overcommit'" >&2
+        exit 2
+        ;;
+    esac
+    echo "control_at=$control_at library=$library outside=$outside firmware=${firmware_url:+1} overcommit=$overcommit" | ssh "$host" "cat >$remote/bin/node.env"
     there node_up "$host" "${addresses[$host]}"
     ;;
 status)

@@ -510,6 +510,7 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
                 },
             )
             .await?;
+            real.overcommits(own.overcommit);
             let network = match flags.network {
                 true => Some(Arc::new(std::sync::Mutex::new(network(
                     &flags,
