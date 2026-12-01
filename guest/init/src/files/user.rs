@@ -3,12 +3,20 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use tokio::sync::oneshot;
 use tonic::Status;
 
+use super::passwd;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
     pub uid: u32,
     pub gid: u32,
     pub groups: Vec<u32>,
     pub home: Vec<u8>,
+}
+
+impl User {
+    pub fn named(root: BorrowedFd<'_>, name: &str) -> Result<Self, Status> {
+        passwd::named(root, name).map_err(Status::from)
+    }
 }
 
 #[derive(Debug)]
@@ -29,17 +37,31 @@ impl Place {
     pub(crate) fn home(&self) -> &[u8] {
         &self.user.home
     }
+
+    fn by(self, name: Option<&str>) -> Result<Self, Status> {
+        match name {
+            None => Ok(self),
+            Some(name) => {
+                let user = User::named(self.root(), name)?;
+                Ok(Self { user, ..self })
+            }
+        }
+    }
 }
 
 pub(crate) fn as_user<T: Send + 'static>(
     place: Place,
+    named: Option<String>,
     work: impl FnOnce(&Place) -> Result<T, Status> + Send + 'static,
 ) -> oneshot::Receiver<Result<T, Status>> {
     let (answer, answered) = oneshot::channel();
     let spawned = std::thread::Builder::new()
         .name("virtax-files".to_owned())
         .spawn(move || {
-            let done = take_on(&place.user).and_then(|()| work(&place));
+            let done = place.by(named.as_deref()).and_then(|place| {
+                take_on(&place.user)?;
+                work(&place)
+            });
             if answer.send(done).is_err() {
                 tracing::debug!("a file operation ended after its caller left");
             }

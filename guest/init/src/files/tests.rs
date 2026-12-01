@@ -1,6 +1,6 @@
 use std::ffi::OsStr;
 use std::fs;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -29,6 +29,7 @@ struct Machine {
     root: PathBuf,
     client: FilesClient<Channel>,
     stop: CancellationToken,
+    user: Option<String>,
 }
 
 impl Drop for Machine {
@@ -67,7 +68,12 @@ impl Machine {
             root,
             client,
             stop,
+            user: None,
         }
+    }
+
+    fn by(&mut self, user: Option<&str>) {
+        self.user = user.map(str::to_owned);
     }
 
     fn at(&self, inside: &str) -> PathBuf {
@@ -98,6 +104,7 @@ impl Machine {
             mode,
             size,
             bytes: None,
+            user: self.user.clone(),
         }];
         for chunk in bytes.chunks(1000) {
             messages.push(WriteRequest {
@@ -119,6 +126,7 @@ impl Machine {
             .clone()
             .stat(StatRequest {
                 path: path.to_vec(),
+                user: self.user.clone(),
             })
             .await
             .map(tonic::Response::into_inner)
@@ -137,6 +145,7 @@ impl Machine {
                 path: path.to_vec(),
                 offset,
                 length,
+                user: self.user.clone(),
             })
             .await?
             .into_inner();
@@ -169,6 +178,7 @@ impl Machine {
             .clone()
             .list(ListRequest {
                 path: path.to_vec(),
+                user: self.user.clone(),
             })
             .await?
             .into_inner();
@@ -185,6 +195,7 @@ impl Machine {
             .mkdir(MkdirRequest {
                 path: path.to_vec(),
                 mode,
+                user: self.user.clone(),
             })
             .await
             .map(tonic::Response::into_inner)
@@ -196,6 +207,7 @@ impl Machine {
             .remove(RemoveRequest {
                 path: path.to_vec(),
                 recursive,
+                user: self.user.clone(),
             })
             .await
             .map(|answer| answer.into_inner().removed)
@@ -213,6 +225,7 @@ impl Machine {
                 from: from.to_vec(),
                 to: to.to_vec(),
                 overwrite,
+                user: self.user.clone(),
             })
             .await
             .map(tonic::Response::into_inner)
@@ -223,6 +236,7 @@ impl Machine {
             .clone()
             .realpath(RealpathRequest {
                 path: path.to_vec(),
+                user: self.user.clone(),
             })
             .await
             .map(|answer| answer.into_inner().path)
@@ -928,4 +942,147 @@ async fn a_rewritten_file_keeps_its_owner() {
     assert_eq!((written.uid, written.gid), (65534, 65533));
     let made = machine.write(b"/mine", b"new").await.unwrap();
     assert_eq!((made.uid, made.gid), (0, 0));
+}
+
+fn users(machine: &Machine, passwd: &str, group: &str) {
+    fs::create_dir_all(machine.at("etc")).unwrap();
+    fs::write(machine.at("etc/passwd"), passwd).unwrap();
+    fs::write(machine.at("etc/group"), group).unwrap();
+}
+
+fn no_such_user(status: &tonic::Status) -> String {
+    failure_detail::<proto::NoSuchUser>(status, "virtax.files.NoSuchUser")
+        .unwrap_or_else(|| panic!("{status:?} has no NoSuchUser"))
+        .user
+}
+
+#[tokio::test]
+async fn a_named_user_is_looked_up_in_the_machines_own_files() {
+    let mut me = me();
+    let gid = me.gid;
+    if !me.groups.contains(&gid) {
+        return;
+    }
+    me.groups.retain(|group| *group != gid);
+    let mut machine = Machine::start().await;
+    let listed: String = me
+        .groups
+        .iter()
+        .map(|group| format!("g{group}:x:{group}:root,someone,other\n"))
+        .collect();
+    users(
+        &machine,
+        &format!(
+            "# not a user\nroot:x:0:0:root:/root:/bin/sh\nbroken:x:nope:0::/:/bin/sh\nsomeone:x:{}:{gid}:Some One:/home/someone:/bin/sh\n",
+            me.uid
+        ),
+        &format!("{listed}apart:x:4242:other\n"),
+    );
+    fs::create_dir_all(machine.at("home/someone")).unwrap();
+    machine.by(Some("someone"));
+    let written = machine.write(b"theirs", b"x").await.unwrap();
+    assert_eq!(written.path, b"theirs");
+    assert_eq!(fs::read(machine.at("home/someone/theirs")).unwrap(), b"x");
+    assert_eq!(machine.realpath(b".").await.unwrap(), b"/home/someone");
+    machine.by(None);
+    assert_eq!(machine.realpath(b".").await.unwrap(), HOME);
+    let found = User::named(fs::File::open(&machine.root).unwrap().as_fd(), "someone").unwrap();
+    let mut groups = me.groups.clone();
+    groups.push(gid);
+    groups.sort_unstable();
+    groups.dedup();
+    assert_eq!(
+        found,
+        User {
+            uid: me.uid,
+            gid,
+            groups,
+            home: b"/home/someone".to_vec(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_user_the_machine_does_not_have_is_refused_by_every_operation() {
+    let mut machine = Machine::start().await;
+    users(&machine, "root:x:0:0:root:/root:/bin/sh\n", "root:x:0:\n");
+    fs::write(machine.at("there"), b"x").unwrap();
+    for name in ["stranger", "0", "", "root:x"] {
+        machine.by(Some(name));
+        let refusals = [
+            machine.stat(b"/there").await.err(),
+            machine.read(b"/there", None, None).await.err(),
+            machine.list(b"/").await.err(),
+            machine.write(b"/new", b"x").await.err(),
+            machine.mkdir(b"/made", None).await.err(),
+            machine.remove(b"/there", None).await.err(),
+            machine.rename(b"/there", b"/moved", None).await.err(),
+            machine.realpath(b"/there").await.err(),
+        ];
+        for refusal in refusals {
+            let status = refusal.expect("an operation by a stranger was done");
+            assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+            assert_eq!(no_such_user(&status), name);
+        }
+    }
+    assert!(machine.at("there").exists());
+    assert!(!machine.at("new").exists() && !machine.at("made").exists());
+    fs::remove_dir_all(machine.at("etc")).unwrap();
+    machine.by(Some("root"));
+    let status = refused(machine.stat(b"/there").await, Code::InvalidArgument);
+    assert_eq!(no_such_user(&status), "root");
+}
+
+#[tokio::test]
+async fn the_named_user_is_who_the_operation_is_done_as() {
+    if !nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let nobody = User {
+        uid: 65534,
+        gid: 65534,
+        groups: vec![65534],
+        home: HOME.to_vec(),
+    };
+    let mut machine = Machine::as_user(nobody).await;
+    fs::set_permissions(&machine.root, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(
+        machine.root.parent().unwrap(),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    users(
+        &machine,
+        "root:x:0:0:root:/root:/bin/sh\nguest:x:4000:4000::/home/guest:/bin/sh\n",
+        "root:x:0:\nguest:x:4000:\nreaders:x:4242:someone,guest\n",
+    );
+    fs::create_dir_all(machine.at("home/guest")).unwrap();
+    std::os::unix::fs::chown(machine.at("home/guest"), Some(4000), Some(4000)).unwrap();
+    fs::write(machine.at("shared"), b"for readers").unwrap();
+    std::os::unix::fs::chown(machine.at("shared"), Some(0), Some(4242)).unwrap();
+    fs::set_permissions(machine.at("shared"), fs::Permissions::from_mode(0o640)).unwrap();
+
+    refused(
+        machine.write(b"/by-root", b"x").await,
+        Code::PermissionDenied,
+    );
+    refused(
+        machine.read(b"/shared", None, None).await,
+        Code::PermissionDenied,
+    );
+
+    machine.by(Some("guest"));
+    let (_, read, _, _) = machine.read(b"/shared", None, None).await.unwrap();
+    assert_eq!(read, b"for readers");
+    let written = machine.write(b"mine", b"x").await.unwrap();
+    assert_eq!((written.uid, written.gid), (4000, 4000));
+    assert!(machine.at("home/guest/mine").exists());
+    refused(
+        machine.write(b"/by-root", b"x").await,
+        Code::PermissionDenied,
+    );
+
+    machine.by(Some("root"));
+    let written = machine.write(b"/by-root", b"x").await.unwrap();
+    assert_eq!((written.uid, written.gid), (0, 0));
 }

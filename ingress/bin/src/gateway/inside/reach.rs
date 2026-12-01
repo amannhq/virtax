@@ -356,6 +356,7 @@ impl Reach {
             path: path.clone(),
             offset,
             length,
+            user: user.map(str::to_owned),
         };
         let _ = send.send(Bytes::from(request.encode_to_vec())).await;
         drop(send);
@@ -404,6 +405,7 @@ impl Reach {
             mode,
             size,
             bytes: None,
+            user: user.map(str::to_owned),
         };
         let _ = send.send(Bytes::from(first.encode_to_vec())).await;
         tokio::spawn(async move {
@@ -436,7 +438,10 @@ impl Reach {
     }
 
     pub async fn stat(&self, user: Option<&str>, path: FilePath) -> Result<Entry, FileFailed> {
-        let request = wire_files::StatRequest { path: path.clone() };
+        let request = wire_files::StatRequest {
+            path: path.clone(),
+            user: user.map(str::to_owned),
+        };
         self.once::<wire_files::Entry>(Method::Stat, request)
             .await
             .map(from_wire)
@@ -445,7 +450,10 @@ impl Reach {
 
     pub async fn list(&self, user: Option<&str>, path: FilePath) -> Result<Vec<Entry>, FileFailed> {
         let (send, said) = mpsc::channel(1);
-        let request = wire_files::ListRequest { path: path.clone() };
+        let request = wire_files::ListRequest {
+            path: path.clone(),
+            user: user.map(str::to_owned),
+        };
         let _ = send.send(Bytes::from(request.encode_to_vec())).await;
         drop(send);
         let failed = |status: Status| file_failure(&path, user, &status);
@@ -468,6 +476,7 @@ impl Reach {
         let request = wire_files::MkdirRequest {
             path: path.clone(),
             mode,
+            user: user.map(str::to_owned),
         };
         self.once::<wire_files::Entry>(Method::Mkdir, request)
             .await
@@ -484,6 +493,7 @@ impl Reach {
         let request = wire_files::RemoveRequest {
             path: path.clone(),
             recursive: Some(recursive),
+            user: user.map(str::to_owned),
         };
         self.once::<wire_files::RemoveAnswer>(Method::Remove, request)
             .await
@@ -502,6 +512,7 @@ impl Reach {
             from: from.clone(),
             to,
             overwrite: Some(overwrite),
+            user: user.map(str::to_owned),
         };
         self.once::<wire_files::Entry>(Method::Rename, request)
             .await
@@ -514,7 +525,10 @@ impl Reach {
         user: Option<&str>,
         path: FilePath,
     ) -> Result<FilePath, FileFailed> {
-        let request = wire_files::RealpathRequest { path: path.clone() };
+        let request = wire_files::RealpathRequest {
+            path: path.clone(),
+            user: user.map(str::to_owned),
+        };
         self.once::<wire_files::RealpathAnswer>(Method::Realpath, request)
             .await
             .map(|answer| answer.path)
