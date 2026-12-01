@@ -2436,7 +2436,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 
     /// Calls off the hibernation of `id`, whose state could not be taken
     /// again: the machine goes on as the cluster last knew it, running or
-    /// paused, and says why it is not hibernated. The wish that stands is
+    /// paused, says why it is not hibernated, and reports that phase again,
+    /// by which the cluster drops the hibernation's point. The wish that stands is
     /// not tried again on this worker; once the machine is wanted otherwise,
     /// a later wish to hibernate it is.
     async fn call_off(
@@ -2456,6 +2457,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .is_some_and(|running| running.phase == Phase::Paused);
         if before == Phase::Running && paused {
             self.order(Steer::Resume).await?;
+        }
+        if matches!(before, Phase::Running | Phase::Paused) {
+            self.report(id, before);
         }
         lock(&self.called_off).insert(id.clone());
         tracing::warn!(%id, "the hibernation is called off: {why:#}");
