@@ -198,13 +198,14 @@ async fn without_a_leader_calls_reach_a_node_that_answers() {
     assert_eq!(services.leading(), None);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn when_no_node_answers_calls_are_unavailable() {
     let mut services = reach_addresses(vec![address("127.77.6.1"), address("127.77.6.2")], None);
 
     let status = answering(&mut services).await.expect_err("no answer");
 
     assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(status.message(), "no control node of the API answers");
 }
 
 #[tokio::test]

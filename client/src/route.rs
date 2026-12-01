@@ -19,7 +19,7 @@ use crate::api;
 use crate::api::cluster::cluster_client::ClusterClient;
 use crate::api::cluster::{LeadershipAnswer, LeadershipRequest};
 use crate::proof::Carry;
-use crate::wait::{self, Waits};
+use crate::wait::{self, Waiting, Waits, Words};
 
 pub(crate) const CONNECT_WITHIN: Duration = Duration::from_secs(5);
 const FIRST_PAUSE: Duration = Duration::from_millis(250);
@@ -29,6 +29,7 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 pub struct Route {
     reaching: Reaching,
     waits: Arc<Waits>,
+    words: Arc<Words>,
 }
 
 #[derive(Clone)]
@@ -79,21 +80,38 @@ struct Followers(Vec<AbortHandle>);
 
 impl Route {
     pub(crate) fn follow(known: Vec<SocketAddr>, silent: String, carry: &Carry) -> Self {
-        Self::over(Reaching::Following(Following::new(known, silent, carry)))
+        let words = Words {
+            unanswered: silent.clone(),
+            broken: "the connection to a control node broke before it answered".to_owned(),
+            untrusted: silent.clone(),
+            misnamed: silent.clone(),
+        };
+        Self::over(
+            Reaching::Following(Following::new(known, silent, carry)),
+            words,
+        )
     }
 
     pub(crate) fn outside(api: OutsideApi, channel: Channel) -> Self {
-        Self::over(Reaching::Outside(api, channel))
+        let host = api.host().to_owned();
+        let words = Words {
+            unanswered: format!("the API at {host} does not answer"),
+            broken: format!("the connection to the API at {host} broke before it answered"),
+            untrusted: format!("the API at {host} shows a certificate that is not trusted here"),
+            misnamed: format!("the API at {host} shows a certificate for another name"),
+        };
+        Self::over(Reaching::Outside(api, channel), words)
     }
 
-    fn over(reaching: Reaching) -> Self {
+    fn over(reaching: Reaching, words: Words) -> Self {
         Self {
             reaching,
             waits: Arc::default(),
+            words: Arc::new(words),
         }
     }
 
-    pub(crate) fn waiting_for_leader(&self) -> watch::Receiver<bool> {
+    pub(crate) fn waiting(&self) -> watch::Receiver<Waiting> {
         self.waits.watch()
     }
 
@@ -157,9 +175,10 @@ impl Service<Request<Body>> for Route {
     fn call(&mut self, request: Request<Body>) -> Self::Future {
         let reaching = self.reaching.clone();
         let waits = Arc::clone(&self.waits);
-        Box::pin(
-            async move { wait::through(&waits, request, |request| reaching.once(request)).await },
-        )
+        let words = Arc::clone(&self.words);
+        Box::pin(async move {
+            wait::through(&waits, &words, request, |request| reaching.once(request)).await
+        })
     }
 }
 
@@ -239,6 +258,12 @@ impl State {
         }
     }
 
+    fn unlead(&mut self, at: SocketAddr) {
+        if self.leading.as_ref().is_some_and(|leading| leading.at == at) {
+            self.leading = None;
+        }
+    }
+
     fn lead(&mut self, leader: Control, at: SocketAddr) {
         if self
             .leading
@@ -303,7 +328,7 @@ async fn follow(shared: Arc<Shared>, at: SocketAddr, carry: Carry) {
             Ok(channel) => {
                 shared.change(|state| state.node(at, Node::Answering(channel.clone())));
                 listen(&shared, channel, carry.clone(), &mut pause).await;
-                shared.change(|state| state.node(at, Node::Trying));
+                shared.change(|state| state.unlead(at));
             }
             Err(error) => {
                 tracing::debug!(%at, %error, "control node does not answer");

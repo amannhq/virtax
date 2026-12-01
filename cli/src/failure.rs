@@ -59,6 +59,52 @@ impl Failure {
         })
     }
 
+    pub fn unreadable_line(error: &clap::Error, root: clap::Command, words: &[String]) -> Self {
+        use clap::error::{ContextKind, ContextValue, ErrorKind};
+
+        let suggested = |kind| match error.get(kind) {
+            Some(ContextValue::String(one)) => Some(one.clone()),
+            Some(ContextValue::Strings(many)) => many.last().cloned(),
+            _ => None,
+        };
+        let (path, group) = group_of(root, words);
+        let commands: Vec<Value> = group
+            .get_subcommands()
+            .filter(|command| !command.is_hide_set())
+            .map(|command| command.get_name().into())
+            .collect();
+        match error.kind() {
+            ErrorKind::InvalidSubcommand if !commands.is_empty() => {
+                let word = match error.get(ContextKind::InvalidSubcommand) {
+                    Some(ContextValue::String(word)) => word.clone(),
+                    _ => String::new(),
+                };
+                let reason = match suggested(ContextKind::SuggestedSubcommand) {
+                    Some(meant) => {
+                        format!(
+                            "'{word}' is not one of the commands of {path}; did you mean {meant}?"
+                        )
+                    }
+                    None => format!("'{word}' is not one of the commands of {path}"),
+                };
+                Self::invalid(reason).detail("commands", commands)
+            }
+            ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                if !commands.is_empty() =>
+            {
+                Self::invalid(format!("{path} needs one of its commands"))
+                    .detail("commands", commands)
+            }
+            _ => {
+                let read = Self::unreadable(error);
+                match suggested(ContextKind::SuggestedArg) {
+                    Some(meant) => Self::invalid(format!("{}; did you mean {meant}?", read.reason)),
+                    None => read,
+                }
+            }
+        }
+    }
+
     pub fn detail(mut self, name: impl Into<String>, value: impl Into<Value>) -> Self {
         self.details.push((name.into(), value.into()));
         self
@@ -73,6 +119,25 @@ impl Failure {
         }
         Value::Object(fields)
     }
+}
+
+fn group_of(root: clap::Command, words: &[String]) -> (String, clap::Command) {
+    let mut path = vec![root.get_name().to_owned()];
+    let mut group = root;
+    for word in words.iter().skip(1) {
+        if word == "--" {
+            break;
+        }
+        if word.starts_with('-') {
+            continue;
+        }
+        let Some(inner) = group.find_subcommand(word).cloned() else {
+            break;
+        };
+        path.push(inner.get_name().to_owned());
+        group = inner;
+    }
+    (path.join(" "), group)
 }
 
 impl From<tonic::Status> for Failure {

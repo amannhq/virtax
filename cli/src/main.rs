@@ -148,7 +148,8 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(error) => {
-            Out::new(json).problem(&Failure::unreadable(&error));
+            let words: Vec<String> = std::env::args().collect();
+            Out::new(json).problem(&Failure::unreadable_line(&error, Vx::command(), &words));
             return ExitCode::from(failure::Class::Invalid.exit());
         }
     };

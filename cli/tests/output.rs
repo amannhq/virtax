@@ -29,10 +29,12 @@ fn with_json_a_problem_is_its_fields_on_standard_error() {
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
     let fields: serde_json::Value = serde_json::from_slice(&out.stderr).expect("json");
+    assert_eq!(fields["failure"], "invalid");
     assert_eq!(
-        fields,
-        serde_json::json!({"failure": "invalid", "reason": "unrecognized subcommand 'nosuch'"})
+        fields["reason"],
+        "'nosuch' is not one of the commands of vx"
     );
+    assert_eq!(fields["commands"][0], "login");
 }
 
 fn into_closed_pipe(words: &[&str]) -> Output {
@@ -65,4 +67,38 @@ fn vx_ends_quietly_when_its_output_is_closed() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn a_group_given_no_command_or_another_word_names_its_commands() {
+    for (words, reason) in [
+        (
+            &["machine", "mch_123"][..],
+            "'mch_123' is not one of the commands of vx machine",
+        ),
+        (&["machine"][..], "vx machine needs one of its commands"),
+        (
+            &["machine", "creat"][..],
+            "'creat' is not one of the commands of vx machine; did you mean create?",
+        ),
+    ] {
+        let out = vx(words);
+        assert_eq!(out.status.code(), Some(2), "{words:?}");
+        assert!(out.stdout.is_empty());
+        let problem = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            problem.starts_with(&format!("error: {reason}\n  commands: create, get, list,")),
+            "{problem}"
+        );
+    }
+}
+
+#[test]
+fn a_flag_one_letter_off_is_suggested() {
+    let out = vx(&["machine", "create", "dsk_1", "--cpu", "2"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "error: unexpected argument '--cpu' found; did you mean --cpus?\n"
+    );
 }
