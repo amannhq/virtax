@@ -1,0 +1,139 @@
+use virtax_cluster::proto as cluster;
+use virtax_machine::proto::Phase as Wire;
+
+use crate::state::{AnyLayer, Change, Phase, Placed};
+
+pub enum Reporting {
+    Reported(cluster::Reported),
+    Lacking(&'static str),
+    Unreported,
+}
+
+fn phase(phase: Phase) -> Wire {
+    match phase {
+        Phase::Stopped => Wire::Stopped,
+        Phase::Running => Wire::Running,
+        Phase::Paused => Wire::Paused,
+        Phase::Hibernated => Wire::Hibernated,
+    }
+}
+
+fn layer(layer: &AnyLayer) -> Option<cluster::StoredLayerName> {
+    use cluster::stored_layer_name::Name;
+    Some(cluster::StoredLayerName {
+        name: Some(match layer {
+            AnyLayer::Disk(name) => Name::Disk(name.0.clone()),
+            AnyLayer::Memory(name) => Name::Memory(name.0.clone()),
+            AnyLayer::State(_) => return None,
+        }),
+    })
+}
+
+pub fn granted(segment: &Placed, to: &AnyLayer) -> Reporting {
+    let Some(to) = layer(to) else {
+        return Reporting::Lacking("a segment of a point's state");
+    };
+    Reporting::Reported(cluster::Reported {
+        reported: Some(cluster::reported::Reported::Granted(
+            cluster::reported::Granted {
+                granted: Some(cluster::Segment {
+                    on: segment.on.0.clone(),
+                    at: segment.at,
+                    r#use: Some(cluster::segment::Use::Held(cluster::segment::Held {
+                        by: segment.by.0.clone(),
+                        layer: Some(to.clone()),
+                    })),
+                }),
+                to: Some(to),
+                by: segment.by.0.clone(),
+            },
+        )),
+    })
+}
+
+pub fn reporting(change: &Change) -> Reporting {
+    use cluster::reported::Reported as R;
+    let reported = match change {
+        Change::Transition { machine, to, .. } => R::Transition(cluster::Transition {
+            machine: machine.0.clone(),
+            to: phase(*to).into(),
+        }),
+        Change::Whole(whole) => match layer(whole) {
+            Some(name) => R::Whole(name),
+            None => R::Kept(match whole {
+                AnyLayer::State(point) => point.0.clone(),
+                AnyLayer::Disk(_) | AnyLayer::Memory(_) => return Reporting::Unreported,
+            }),
+        },
+        Change::Frozen { volume, live } => R::Frozen(cluster::reported::Frozen {
+            frozen: volume.0.clone(),
+            live: live.0.clone(),
+        }),
+        Change::Here { layer, on } => R::Here(cluster::reported::Here {
+            here: layer.0.clone(),
+            on: on.0.clone(),
+        }),
+        Change::Gone { layer, on } => R::Gone(cluster::reported::Gone {
+            gone: layer.0.clone(),
+            on: on.0.clone(),
+        }),
+        Change::Kept(point) => R::Kept(point.0.clone()),
+        Change::Taken { .. } => return Reporting::Lacking("what a point is made of"),
+        Change::Regions { .. } => return Reporting::Lacking("a machine's regions"),
+        Change::Pushed { .. } => return Reporting::Unreported,
+    };
+    Reporting::Reported(cluster::Reported {
+        reported: Some(reported),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_worker_saw_is_reported_as_the_cluster_names_it() {
+        let Reporting::Reported(reported) = reporting(&Change::Transition {
+            machine: "m".into(),
+            to: Phase::Hibernated,
+            on: "worker-0".into(),
+        }) else {
+            panic!("a transition is reported");
+        };
+        assert_eq!(
+            reported.reported,
+            Some(cluster::reported::Reported::Transition(
+                cluster::Transition {
+                    machine: "m".into(),
+                    to: Wire::Hibernated.into(),
+                }
+            ))
+        );
+        assert!(matches!(
+            reporting(&Change::Whole(AnyLayer::State("p".into()))),
+            Reporting::Reported(cluster::Reported {
+                reported: Some(cluster::reported::Reported::Kept(point))
+            }) if point == "p"
+        ));
+        assert!(matches!(
+            reporting(&Change::Regions {
+                machine: "m".into(),
+                regions: Vec::new()
+            }),
+            Reporting::Lacking(_)
+        ));
+        let segment = Placed {
+            on: "pool".into(),
+            at: 64,
+            by: "worker-0".into(),
+        };
+        assert!(matches!(
+            granted(&segment, &AnyLayer::Memory("own".into())),
+            Reporting::Reported(_)
+        ));
+        assert!(matches!(
+            granted(&segment, &AnyLayer::State("p".into())),
+            Reporting::Lacking(_)
+        ));
+    }
+}

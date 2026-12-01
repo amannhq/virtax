@@ -7,6 +7,7 @@ mod memory;
 mod names;
 mod packets;
 mod reach;
+mod reported;
 mod state;
 mod vmm;
 mod work;

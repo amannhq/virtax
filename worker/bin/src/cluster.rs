@@ -6,6 +6,7 @@ use tokio::sync::watch;
 use virtax_cluster::Usage;
 
 use crate::names::NodeName;
+use crate::reported::{self, Reporting};
 use crate::state::{AnyLayer, Change, Placed, Refused, State};
 
 pub trait Cluster: Send + Sync + 'static {
@@ -68,6 +69,19 @@ impl Local {
     }
 }
 
+fn proposing(reporting: &Reporting) {
+    match reporting {
+        Reporting::Reported(reported) => tracing::debug!(?reported, "proposed"),
+        Reporting::Lacking(what) => {
+            tracing::debug!(
+                what,
+                "the cluster has no change for this; kept by the stand-in alone"
+            )
+        }
+        Reporting::Unreported => {}
+    }
+}
+
 fn store(state: &State, path: &Path) -> anyhow::Result<()> {
     if let Some(directory) = path.parent() {
         std::fs::create_dir_all(directory)?;
@@ -95,6 +109,7 @@ impl Cluster for Local {
     }
 
     fn register(&self, change: Change) {
+        proposing(&reported::reporting(&change));
         match self.change(|state| state.apply(&change)) {
             Ok(Ok(())) => tracing::info!(?change, "registered"),
             Ok(Err(refused)) => {
@@ -106,8 +121,11 @@ impl Cluster for Local {
 
     async fn grant(&self, layer: &AnyLayer) -> Result<Placed, Refused> {
         let node = self.node.clone();
-        self.change(|state| state.grant(layer, &node))
-            .map_err(|error| Refused::Wrong(format!("cannot keep the state: {error:#}")))?
+        let placed = self
+            .change(|state| state.grant(layer, &node))
+            .map_err(|error| Refused::Wrong(format!("cannot keep the state: {error:#}")))??;
+        proposing(&reported::granted(&placed, layer));
+        Ok(placed)
     }
 
     async fn usage(&self, usage: Usage) {
