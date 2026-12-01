@@ -13,23 +13,52 @@ use crate::addresses::AddressBlock;
 use crate::state::{
     Certificate, CertificateId, Challenge, DnsName, DnsRecord, Gateway, GatewayId, Held, Host,
     HostId, HostName, HostTarget, Learned, Machine, Mode, Net, PortTarget, Protocol, PublicPort,
-    Range, RangeName, RangeUse, RecordKind, SshKey, SshKeyId, View, Worker, Zone, ZoneId,
+    Range, RangeConfig, RangeName, RangeUse, RecordKind, SshKey, SshKeyId, View, Worker, Zone,
+    ZoneId,
 };
 
-fn current(repository: &Repository, kek: Option<&SecretKey>) -> View {
+fn current(repository: &Repository, kek: Option<&SecretKey>, ranges: &[RangeConfig]) -> View {
     let (at, _) = repository.agreed();
-    View {
-        at: at.0,
-        ..view(&repository.state(), kek)
-    }
+    configured(
+        View {
+            at: at.0,
+            ..view(&repository.state(), kek)
+        },
+        ranges,
+    )
+}
+
+pub fn configured(view: View, ranges: &[RangeConfig]) -> View {
+    let ranges = ranges
+        .iter()
+        .map(|configured| Range {
+            name: configured.name.clone(),
+            range_use: configured.range_use,
+            blocks: configured.blocks.clone(),
+            held: view
+                .ranges
+                .iter()
+                .filter(|range| range.name == configured.name)
+                .flat_map(|range| range.held.iter().cloned())
+                .filter(|held| {
+                    configured
+                        .blocks
+                        .iter()
+                        .any(|block| block.contains(held.address))
+                })
+                .collect(),
+        })
+        .collect();
+    View { ranges, ..view }
 }
 
 pub fn learn(
     repository: Arc<Repository>,
     kek: Option<SecretKey>,
+    ranges: Vec<RangeConfig>,
     stop: CancellationToken,
 ) -> Learned {
-    let (send, learned) = watch::channel(Arc::new(current(&repository, kek.as_ref())));
+    let (send, learned) = watch::channel(Arc::new(current(&repository, kek.as_ref(), &ranges)));
     let Some(mut agreed) = repository.subscribe() else {
         return learned;
     };
@@ -43,7 +72,7 @@ pub fn learn(
                 },
             }
             while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) = agreed.try_recv() {}
-            let view = current(&repository, kek.as_ref());
+            let view = current(&repository, kek.as_ref(), &ranges);
             tracing::info!(
                 at = view.at,
                 hosts = view.hosts.len(),
@@ -492,6 +521,28 @@ mod tests {
         assert_eq!(view.gateways[0].keys[0].users, None);
         assert_eq!(view.zones[0].records.len(), 1);
         assert_eq!(view.challenge("t").unwrap().answer, "t.print");
+    }
+
+    #[test]
+    fn takes_what_a_range_is_from_the_configuration_and_only_who_holds_it_from_the_state() {
+        let mut state = state();
+        state.ranges[0].r#use = proto::RangeUse::Ports.into();
+        state.ranges[0].blocks.clear();
+        state.ranges[0].held.push(proto::range::Held {
+            address: "203.0.113.9".to_owned(),
+            by: "ingress-0".to_owned(),
+        });
+        let ranges = vec![RangeConfig {
+            name: RangeName::from("web"),
+            range_use: RangeUse::Hosts,
+            blocks: vec!["198.51.100.0/28".parse().unwrap()],
+        }];
+        let view = configured(view(&state, Some(&kek())), &ranges);
+        let node = NodeName::from("ingress-0".to_owned());
+        assert_eq!(
+            view.held_by(&node).collect::<Vec<_>>(),
+            vec![("198.51.100.1".parse().unwrap(), RangeUse::Hosts)]
+        );
     }
 
     #[test]

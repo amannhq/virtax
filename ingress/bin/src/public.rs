@@ -10,7 +10,7 @@ use virtax_network::{
 
 use crate::state::{Learned, Protocol, View, Worker};
 
-const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 240, 0, 1);
+const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 64, 0, 1);
 const MTU: u16 = 1450;
 
 #[derive(Debug, thiserror::Error)]
