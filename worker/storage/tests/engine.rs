@@ -2875,3 +2875,6 @@ fn a_live_layer_whose_local_copies_are_dropped_while_reads_go_on_reads_back_whol
     let disk = engine.warm(&volume).expect("warm after a restart");
     model.check(&disk);
 }
+
+#[path = "engine/stress.rs"]
+mod stress;
