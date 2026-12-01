@@ -1,7 +1,7 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { connect, VirtaxError, type Client } from "@virtax/sdk";
-import { apiPort, dialWith, proveWith, watchWith } from "../src/internal/wire.js";
+import { apiPort, dialWith, outsidePort, proveWith, watchWith } from "../src/internal/wire.js";
 
 export const examplesEndpoint = "api.virtax.example";
 
@@ -15,14 +15,23 @@ export interface Api {
 export function api(): Api {
   const name = process.env["VIRTAX_API"];
   if (!name) {
-    console.error("error: set VIRTAX_API to the control API's name, such as api.virtax.example.com or 10.20.63.10 (host:port also works)");
+    console.error("error: set VIRTAX_API to the control API's name, such as api.virtax.example.com, 10.20.63.10 or https://api.virtax.example.com (host:port also works)");
     process.exit(2);
   }
+  if (outside(name)) return { name, host: name, port: outsidePort, key: process.env["VIRTAX_API_KEY"] || undefined };
   const at = name.lastIndexOf(":");
   const hasPort = at > 0 && !name.includes("]") && name.indexOf(":") === at;
   const host = hasPort ? name.slice(0, at) : name.replace(/^\[|\]$/g, "");
   const port = hasPort ? Number(name.slice(at + 1)) : apiPort;
   return { name, host, port, key: process.env["VIRTAX_API_KEY"] || undefined };
+}
+
+function outside(name: string): boolean {
+  return name.startsWith("https://");
+}
+
+export function shown(target: Api): string {
+  return outside(target.host) ? target.host : `${target.host}:${target.port}`;
 }
 
 async function addresses(name: string): Promise<string[]> {
@@ -31,7 +40,7 @@ async function addresses(name: string): Promise<string[]> {
 }
 
 export async function reach(target: Api): Promise<Client> {
-  dialWith({
+  if (!outside(target.host)) dialWith({
     resolve: (name) => addresses(name === examplesEndpoint ? target.host : name),
     port: target.port,
   });

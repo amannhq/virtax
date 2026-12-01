@@ -24,8 +24,31 @@ fn login_names_its_api() {
     let usage = usage(&["login", "--help"]);
     assert!(usage.contains("--api"));
     assert!(
-        usage.contains("the API's name in DNS; else VIRTAX_API, else the API signed in to last")
+        usage.contains("the API's name in DNS, or https:// and the name it has outside the cluster; else VIRTAX_API, else the API signed in to last")
     );
+}
+
+#[test]
+fn login_without_an_api_says_to_name_one() {
+    let output = vx(&["login"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(output.stderr).expect("text"),
+        "error: vx login does not know which API to sign in to: name it with vx login --api NAME, such as vx login --api https://api.virtax.example.com\n"
+    );
+}
+
+#[test]
+fn an_api_with_a_port_or_a_path_is_invalid() {
+    for wrong in [
+        "api.example.com:7400",
+        "https://api.example.com:8443",
+        "https://api.example.com/v1",
+    ] {
+        let output = vx(&["login", "--api", wrong]);
+        assert_eq!(output.status.code(), Some(2), "{wrong}");
+        assert!(String::from_utf8(output.stderr).expect("text").contains(&format!("'{wrong}' is not an API's name in DNS or an IP address, written without a port, nor https:// and a name in DNS")), "{wrong}");
+    }
 }
 
 #[test]

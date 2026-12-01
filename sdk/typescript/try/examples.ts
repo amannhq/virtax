@@ -1,6 +1,6 @@
 import { GiB, VirtaxError, type Machine, type Network, type OciMachine, type OciPoint, type PublicPort, type PublicRange } from "@virtax/sdk";
 import { Made, onInterrupt } from "./made.js";
-import { api, describeFailure, reach, watchCalls } from "./reach.js";
+import { api, describeFailure, reach, shown, watchCalls } from "./reach.js";
 
 function say(line: string): void {
   process.stdout.write(`${line}\n`);
@@ -14,7 +14,7 @@ const image = process.env["VIRTAX_TRY_IMAGE"] ?? "docker.io/library/nginx:1.29";
 const worker = process.env["VIRTAX_TRY_OPERATE"];
 const keep = process.env["VIRTAX_TRY_KEEP"] === "1";
 
-say(`examples: ${target.host}:${target.port}, ${target.key === undefined ? "no API key" : "with an API key"}, ${seconds}s for each`);
+say(`examples: ${shown(target)}, ${target.key === undefined ? "no API key" : "with an API key"}, ${seconds}s for each`);
 
 const sdkCall = new WeakMap<object, string>();
 

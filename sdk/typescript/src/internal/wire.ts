@@ -28,6 +28,35 @@ export function dialWith(next: Dialer | undefined): void {
   dialer = next ?? dns;
 }
 
+export const outsidePort = 443;
+
+export interface Outside {
+  port: number;
+  roots?: Buffer;
+}
+
+const theWeb: Outside = { port: outsidePort };
+
+let outside = theWeb;
+
+export function outsideWith(next: Outside | undefined): void {
+  outside = next ?? theWeb;
+}
+
+const https = "https://";
+
+export function outsideHost(endpoint: string): string | undefined {
+  if (!endpoint.startsWith(https)) return undefined;
+  const host = endpoint.slice(https.length).replace(/\/$/, "");
+  const label = /^(?!-)[A-Za-z0-9-]{1,63}(?<!-)$/;
+  const labels = host.replace(/\.$/, "").split(".");
+  const name = host.length > 0 && host.length <= 253 && labels.every((part) => label.test(part)) && !labels.every((part) => /^[0-9]+$/.test(part));
+  if (!name) {
+    throw new VirtaxError({ class: "invalid", code: "not-an-api", proposed: true, message: `${endpoint} is not https:// and a name in DNS, written without a port or a path` });
+  }
+  return host;
+}
+
 export interface Watcher {
   sending?(operation: string, request: object): object;
   started(operation: string): void;
@@ -185,6 +214,7 @@ export interface Cancel {
 
 export class Wire {
   readonly #endpoint: string;
+  readonly #outside: string | undefined;
   readonly #metadata: grpc.Metadata;
   readonly #clients = new Map<string, grpc.Client>();
   #known: string[] = [];
@@ -194,12 +224,20 @@ export class Wire {
 
   constructor(endpoint: string, proof: string | undefined) {
     this.#endpoint = endpoint;
+    this.#outside = outsideHost(endpoint);
     this.#metadata = new grpc.Metadata();
     proof ??= standingProof;
     if (proof !== undefined) this.#metadata.set("authorization", `Bearer ${proof}`);
   }
 
   async open(): Promise<void> {
+    if (this.#outside !== undefined) {
+      const found = await lookup(this.#outside, { all: true }).catch(() => []);
+      if (found.length === 0) {
+        throw new VirtaxError({ class: "unavailable", code: "no-address", proposed: true, message: `${this.#endpoint} has no address` });
+      }
+      return;
+    }
     this.#known = await dialer.resolve(this.#endpoint);
     if (this.#known.length === 0) {
       throw new VirtaxError({ class: "unavailable", code: "no-address", proposed: true, message: `${this.#endpoint} has no address` });
@@ -208,6 +246,7 @@ export class Wire {
   }
 
   async findLeader(): Promise<void> {
+    if (this.#outside !== undefined) return;
     try {
       const nodes = (await this.unary("Cluster", "Nodes", {}, undefined, true)) as { controls?: { name: string; at: string }[]; leader?: string };
       const leader = nodes.controls?.find((control) => control.name === nodes.leader);
@@ -218,6 +257,7 @@ export class Wire {
   }
 
   #client(): grpc.Client {
+    if (this.#outside !== undefined) return this.#outsideClient(this.#outside);
     const address = this.#leader ?? this.#known[this.#next % this.#known.length];
     if (address === undefined) throw new VirtaxError({ class: "unavailable", code: "not-connected", proposed: true, message: "the client is not connected" });
     const target = hostPort(address, dialer.port);
@@ -229,8 +269,18 @@ export class Wire {
     return client;
   }
 
+  #outsideClient(host: string): grpc.Client {
+    const target = outside.port === outsidePort ? host : `${host}:${outside.port}`;
+    let client = this.#clients.get(target);
+    if (client === undefined) {
+      client = new grpc.Client(target, grpc.credentials.createSsl(outside.roots ?? null));
+      this.#clients.set(target, client);
+    }
+    return client;
+  }
+
   #failed(error: grpc.ServiceError): VirtaxError {
-    if (error.code === grpc.status.UNAVAILABLE && !error.metadata?.get("grpc-status-details-bin").length) {
+    if (this.#outside === undefined && error.code === grpc.status.UNAVAILABLE && !error.metadata?.get("grpc-status-details-bin").length) {
       if (this.#leader !== undefined) this.#leader = undefined;
       else this.#next += 1;
       if (!this.#closed) void this.findLeader();
