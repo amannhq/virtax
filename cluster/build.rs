@@ -6,6 +6,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "virtax/cluster/cluster.proto",
             "virtax/cluster/ingress.proto",
             "virtax/cluster/services.proto",
+            "virtax/cluster/hosted.proto",
             "virtax/cluster/access.proto",
             "virtax/cluster/storage.proto",
             "virtax/cluster/replica.proto",
