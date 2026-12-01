@@ -72,6 +72,7 @@ worker_joined_up() {
         --link "$remote/run/$node/storage/link.sock" --blocks "$remote/run/$node/storage/blocks.sock" \
         --vmm "$bin/virtax-vmm" --vmms "$directory/vmm" --kernel "$bin/guest-bzImage" \
         --assets "$bin/assets" --library "$library" --taps virtax-x \
+        ${outside:+--network --outside "$outside"} \
         </dev/null >>"$directory/worker.log" 2>&1 &
     echo $! >"$directory/worker.pid"
     started+=("$directory/worker.pid")
