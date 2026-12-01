@@ -28,9 +28,20 @@ impl Running {
     }
 
     pub fn start_with(program: &str, arguments: &[&str], environment: &[(&str, &str)]) -> Self {
-        let child = Command::new(program)
+        Self::spawn(
+            Command::new(program).envs(environment.iter().copied()),
+            program,
+            arguments,
+        )
+    }
+
+    pub fn start_alone(program: &str, arguments: &[&str]) -> Self {
+        Self::spawn(Command::new(program).env_clear(), program, arguments)
+    }
+
+    fn spawn(command: &mut Command, program: &str, arguments: &[&str]) -> Self {
+        let child = command
             .args(arguments)
-            .envs(environment.iter().copied())
             .spawn()
             .unwrap_or_else(|error| panic!("cannot start {program}: {error}"));
         Self { child: Some(child) }
