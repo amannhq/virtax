@@ -1,6 +1,6 @@
 import type { Cancel, Described, KeyId, MachineId, Matching, NodeName, Ref, ServiceName } from "../common.js";
 import type { Machine } from "../machine.js";
-import type { Cluster, Health, Membership, Node, NodeKind, Nodes, Version } from "../node.js";
+import type { Cluster, Health, Membership, Node, NodeKind, Nodes, Pool, Version } from "../node.js";
 import type { ClusterEvent, Events } from "../events.js";
 import type { Access, ApiKey, Person } from "../access.js";
 import type { GuestService, GuestServices, Hook, HostService, HostServices } from "../services.js";
@@ -30,6 +30,7 @@ function memberOut(wire: W): Node {
   };
   if (kind === "worker" && present(wire, "placement")) node.placement = word(wire["placement"], "placement") as "included" | "excluded";
   if (wire["build"]) node.build = wire["build"];
+  if (wire["held"]) node.held = wire["held"];
   if (kind === "worker") {
     for (const [field, from] of workerNumbers) if (present(wire, from)) node[field] = Number(wire[from]);
     const overcommit: W | null | undefined = wire["overcommit"];
@@ -47,6 +48,10 @@ const workerNumbers = [
   ["memoryGiven", "memory_given"],
   ["pool", "pool"],
   ["poolFree", "pool_free"],
+  ["disk", "disk"],
+  ["diskUsed", "disk_used"],
+  ["diskUnpushed", "disk_unpushed"],
+  ["diskCached", "disk_cached"],
   ["memoryPutAway", "memory_put_away"],
   ["putAwayRoom", "put_away_room"],
 ] as const;
@@ -137,6 +142,20 @@ export class Cluster$ implements Cluster {
   async version(): Promise<Version> {
     const answer = await this.wire.unary("Cluster", "Version", {});
     return { build: answer["build"] ?? "", differing: answer["differing"] ?? [] };
+  }
+
+  async pool(): Promise<Pool> {
+    const answer = await this.wire.unary("Cluster", "Pool", {});
+    return {
+      volumes: (answer["volumes"] ?? []).map((volume: W) => ({
+        volume: volume["volume"],
+        size: Number(volume["size"] ?? 0),
+        used: Number(volume["used"] ?? 0),
+        handed: Number(volume["handed"] ?? 0),
+        by: (volume["by"] ?? []).map((one: W) => ({ node: one["node"], handed: Number(one["handed"] ?? 0), used: Number(one["used"] ?? 0) })),
+      })),
+      reserve: Number(answer["reserve"] ?? 0),
+    };
   }
 }
 

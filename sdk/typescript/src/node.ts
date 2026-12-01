@@ -27,6 +27,8 @@ export interface Node {
   readonly addresses?: readonly string[];
   /** The build of virtax the node runs, once it has said. */
   readonly build?: string;
+  /** What holds the node up while it is alive, in plain words, as it says itself; absent when nothing does. */
+  readonly held?: string;
   /** A worker's processors, once it has said them. */
   readonly cpus?: number;
   /** A worker's memory, once it has said it. */
@@ -41,6 +43,14 @@ export interface Node {
   readonly pool?: Bytes;
   /** How much of a worker's part of the pool no layer holds. */
   readonly poolFree?: Bytes;
+  /** How large a worker's own disk for local data is. */
+  readonly disk?: Bytes;
+  /** How much of that disk is in use, by anything at all, as the worker last said. */
+  readonly diskUsed?: Bytes;
+  /** How much of what is on that disk is not in the pool yet, and would be lost with the disk. */
+  readonly diskUnpushed?: Bytes;
+  /** How much of what is on that disk is in the pool as well and kept only to be read fast; the worker drops it whenever it needs the room. */
+  readonly diskCached?: Bytes;
   /** How much of its machines' memory a worker has put away on its own disk, as it last said. */
   readonly memoryPutAway?: Bytes;
   /** How much room a worker has left to put memory away, as it last said. */
@@ -69,9 +79,29 @@ export interface Nodes {
   leave(node: NodeName): Promise<void>;
 }
 
+/** One volume of the storage pool, as the cluster's state has it. */
+export interface PoolVolume {
+  readonly volume: string;
+  readonly size: Bytes;
+  /** How much of it layers hold: the disks' and the memory kept in it. */
+  readonly used: Bytes;
+  /** How much of it is handed to workers to write in, used or not. */
+  readonly handed: Bytes;
+  /** The same, for each worker that has been handed some of it. */
+  readonly by: readonly { readonly node: NodeName; readonly handed: Bytes; readonly used: Bytes }[];
+}
+
+export interface Pool {
+  readonly volumes: readonly PoolVolume[];
+  /** How much of the pool is kept for what is new: disks, points and memory. */
+  readonly reserve: Bytes;
+}
+
 export interface Cluster {
   leadership(options?: Cancel): AsyncIterable<Node>;
   leader(): Promise<Node>;
   /** The build the cluster runs, and the nodes that run another one. */
   version(): Promise<Version>;
+  /** Every volume of the storage pool, how much of it is used and handed to which worker, and how much is kept for what is new. A worker's own disk is told with the worker (`node.get`). */
+  pool(): Promise<Pool>;
 }

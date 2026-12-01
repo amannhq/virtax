@@ -195,7 +195,27 @@ test("nodes and the cluster: one node, joining, excluding, the leader as a strea
     poolFree: GiB(48),
     memoryPutAway: GiB(2),
     putAwayRoom: GiB(30),
+    disk: GiB(1024),
+    diskUsed: GiB(200),
+    diskUnpushed: GiB(12),
+    diskCached: GiB(150),
     overcommit: 1.5,
+  });
+  expect((await client.node.get("worker-1")).held).toBeUndefined();
+  expect(await client.cluster.pool()).toEqual({
+    volumes: [
+      {
+        volume: "pool-0",
+        size: GiB(4096),
+        used: GiB(100),
+        handed: GiB(128),
+        by: [
+          { node: "worker-1", handed: GiB(64), used: GiB(60) },
+          { node: "worker-2", handed: GiB(64), used: GiB(40) },
+        ],
+      },
+    ],
+    reserve: GiB(256),
   });
   expect((await client.node.get("worker-2")).pool).toBeUndefined();
   expect(await client.node.join({ kind: "worker", name: "worker-3", at: "10.0.0.13" })).toMatchObject({ name: "worker-3", membership: "serving" });
