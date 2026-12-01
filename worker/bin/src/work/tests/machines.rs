@@ -37,8 +37,9 @@ fn run_on(processes: &FakeProcesses, machine: &str) {
 async fn reason_once(id: &MachineId, has: impl Fn(&str) -> bool) -> String {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if let Some(why) = crate::waiting::reason(id, crate::waiting::Source::Worker)
-                && has(&why)
+            if let Some(why) = crate::waiting::ever_said(id, crate::waiting::Source::Worker)
+                .into_iter()
+                .find(|why| has(why))
             {
                 return why;
             }

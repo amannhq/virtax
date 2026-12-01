@@ -748,6 +748,20 @@ impl Staged {
         }
     }
 
+    /// Whether the cluster has the hibernation of `machine` called off: the
+    /// machine is wanted running again, and no point of the hibernation is
+    /// left.
+    fn called_off(&self, machine: &str) -> bool {
+        let (_, agreed) = self.control.repository().agreed();
+        let wanted = agreed
+            .machines
+            .iter()
+            .find(|placed| placed.id == machine)
+            .map(cluster::Placed::wanted);
+        wanted == Some(model::Phase::Running)
+            && !agreed.taken.iter().any(|taken| taken.machine == machine)
+    }
+
     async fn disk(&self, id: &str, size: u64) {
         self.propose(cluster::change::Change::CreateDisk(cluster::CreateDisk {
             id: id.into(),
@@ -976,7 +990,7 @@ async fn a_hibernation_called_off_leaves_the_machine_running_and_a_later_one_goe
     staged.states.saves_left("mch-off", 0);
     staged.restart_worker().await;
     tokio::time::timeout(PATIENCE, async {
-        while !worker_says("mch-off").is_some_and(|why| why.contains("called off")) {
+        while !staged.called_off("mch-off") {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -1066,7 +1080,7 @@ async fn a_hibernation_called_off_after_its_state_was_kept_leaves_no_point_and_a
     staged.restart_worker().await;
     staged.memories.holding_saves.store(false, Ordering::SeqCst);
     tokio::time::timeout(PATIENCE, async {
-        while !worker_says("mch-kept-off").is_some_and(|why| why.contains("called off")) {
+        while !staged.called_off("mch-kept-off") {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
