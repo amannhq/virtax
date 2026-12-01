@@ -504,6 +504,14 @@ impl Call {
         let (sender, receiver) = mpsc::channel(16);
         sender.send(start).await.map_err(|_| lost())?;
         let mut interrupt = listen_for(SignalKind::interrupt())?;
+        let mut keys = stdin();
+        tokio::spawn(async move {
+            while let Some(bytes) = keys.recv().await {
+                if sender.send(said(bytes)).await.is_err() {
+                    return;
+                }
+            }
+        });
         let mut answers = cx
             .control()
             .await?
@@ -511,16 +519,8 @@ impl Call {
             .call(ReceiverStream::new(receiver))
             .await?
             .into_inner();
-        let mut sender = Some(sender);
-        let mut keys = stdin();
         loop {
             tokio::select! {
-                key = keys.recv(), if sender.is_some() => match (key, &sender) {
-                    (Some(bytes), Some(open)) => {
-                        let _ = open.send(said(bytes)).await;
-                    }
-                    _ => sender = None,
-                },
                 answer = answers.message() => match answer? {
                     Some(chunk) if cx.out.json => cx.out.item(json::of(&chunk, "virtax.control.inside.Chunk"), View::Nothing),
                     Some(chunk) => cx.out.bytes(&chunk.bytes),
