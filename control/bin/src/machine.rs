@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::pin::Pin;
 
-use tokio_stream::Stream;
+use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming};
 use virtax_cluster::proto::{
     CaptureMachine, CapturedDisk, CreateMachine, HibernateMachine, IdleMachine, Member, Membership,
@@ -15,7 +15,7 @@ use virtax_control_api::machine::{
     CaptureRequest, Chunk, ConsoleRequest, CreateRequest, EgressRequest, GetRequest,
     HibernateRequest, IdleRequest, ListAnswer, ListRequest, MoveRequest, PauseRequest, PlugRequest,
     RemoveAnswer, RemoveRequest, ResizeRequest, ResumeRequest, StartRequest, StopRequest,
-    UnplugRequest, UpdateRequest, WakeRequest,
+    UnplugRequest, UpdateRequest, WakeRequest, console_request,
 };
 use virtax_machine::proto::{Device, NoRoom, NoSuchMachine, Point, device, start};
 
@@ -403,10 +403,26 @@ impl Service for Api {
 
     async fn console(
         &self,
-        _request: Request<Streaming<ConsoleRequest>>,
+        request: Request<Streaming<ConsoleRequest>>,
     ) -> Result<Response<Typed>, Status> {
-        Err(Status::unimplemented(
-            "the console is passed to the worker in a later change",
-        ))
+        let mut incoming = request.into_inner();
+        let Some(console_request::Request::Machine(machine)) =
+            incoming.message().await?.and_then(|first| first.request)
+        else {
+            return Err(Status::invalid_argument(
+                "a console starts with the machine it is of",
+            ));
+        };
+        let typed: crate::reach::Pieces = Box::pin(incoming.filter_map(|piece| match piece {
+            Ok(ConsoleRequest {
+                request: Some(console_request::Request::Typed(chunk)),
+            }) => Some(Ok(chunk.bytes)),
+            Ok(_) => None,
+            Err(status) => Some(Err(status)),
+        }));
+        let written = self.serial(&machine, typed).await?;
+        Ok(Response::new(Box::pin(
+            written.map(|piece| piece.map(|bytes| Chunk { bytes })),
+        )))
     }
 }

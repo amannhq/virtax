@@ -20,6 +20,7 @@ sha2.workspace = true
 ssh-key.workspace = true
 tokio.workspace = true
 tonic.workspace = true
+tonic-prost.workspace = true
 tokio-stream.workspace = true
 tokio-util.workspace = true
 tower.workspace = true
@@ -27,6 +28,7 @@ url.workspace = true
 tracing.workspace = true
 virtax-cluster.workspace = true
 virtax-control-api.workspace = true
+virtax-init-proto.workspace = true
 virtax-machine.workspace = true
 virtax-program.workspace = true
 x509-parser.workspace = true
@@ -38,6 +40,10 @@ toml.workspace = true
 tokio-stream.workspace = true
 tokio-util.workspace = true
 virtax-program = { workspace = true, features = ["testing"] }
+
+[build-dependencies]
+protox.workspace = true
+tonic-prost-build.workspace = true
 
 [lints]
 workspace = true
