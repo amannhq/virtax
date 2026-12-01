@@ -91,7 +91,13 @@ impl Places {
     }
 
     fn read(&self, service: &str) -> io::Result<Manifest> {
-        let text = std::fs::read(self.manifest(service))?;
+        let text = match std::fs::read(self.manifest(service)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                crate::afresh::look_again(&self.files, || self.manifest(service).exists());
+                std::fs::read(self.manifest(service))?
+            }
+            read => read?,
+        };
         serde_json::from_slice(&text).map_err(io::Error::other)
     }
 }
