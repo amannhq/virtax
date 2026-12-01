@@ -174,6 +174,7 @@ impl Network {
             Change::Hardware(maps::hardware(self.settings.gateway.octets())),
         )?;
         self.netlink.set(index, Change::Mtu(self.settings.mtu))?;
+        quiet(&mut self.netlink, index);
         self.netlink.set(index, Change::Up)?;
         system::set(Sysctl::ReversePath {
             device: name.as_str(),
@@ -623,9 +624,16 @@ fn attach(ebpf: &mut Ebpf, program: Program, hook: Hook, pin: &Path) -> Result<(
     Ok(())
 }
 
+fn quiet(netlink: &mut Netlink, index: u32) {
+    if let Err(error) = netlink.set(index, Change::NoIpv6) {
+        warn!(index, error = %error, "the device keeps making IPv6 addresses of its own");
+    }
+}
+
 fn device(netlink: &mut Netlink, name: &str, kind: Kind) -> Result<u32, Error> {
     let made = netlink.make(name, kind)?;
     let index = system::index(name).ok_or_else(|| Error::NoDevice(name.to_owned()))?;
+    quiet(netlink, index);
     netlink.set(index, Change::Up)?;
     match made {
         true => info!(device = name, index, "made"),
