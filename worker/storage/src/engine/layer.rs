@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write as _;
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -7,8 +9,8 @@ use super::EngineError;
 use super::cluster::{AnyLayer, LayerName, Told};
 use super::extents::{ExtentMap, Piece, Place};
 use super::format::{
-    BLOCK, BLOCK_U64, Descriptor, Entry, EntryKind, MAX_ENTRIES, Pushed, SegmentKind, data_crc,
-    encode_map, tag,
+    BLOCK, BLOCK_U64, Descriptor, EXTENT_BYTES, Entry, EntryKind, Extent, MAX_ENTRIES, MapHeader,
+    Pushed, SegmentKind, data_crc, decode_extents, encode_map, tag,
 };
 use super::place::{PoolPlace, Stream, flush_all};
 use super::shared::Shared;
@@ -45,6 +47,44 @@ pub struct Layer {
     log: Mutex<Log>,
     changed: Condvar,
     map_places: Mutex<BTreeMap<u32, PoolPlace>>,
+    checkpoints: Mutex<Checkpoints>,
+}
+
+/// A map of a live layer's log as far as `at`, from which the log is read
+/// back instead of from its start.
+#[derive(Debug, Clone)]
+pub struct Checkpoint {
+    pub extents: Vec<Extent>,
+    pub at: u64,
+    pub seq: u64,
+    pub slot: u8,
+}
+
+#[derive(Debug, Default)]
+struct Checkpoints {
+    next_slot: u8,
+    at: u64,
+    replayed_from: u64,
+    pending: Option<Snapshot>,
+    places: [BTreeMap<u32, PoolPlace>; 2],
+}
+
+#[derive(Debug)]
+struct Snapshot {
+    extents: Vec<Extent>,
+    end: u64,
+    seq: u64,
+}
+
+/// What a layer's log holds, and how much of each of its segments a read can
+/// still reach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogStats {
+    pub end: u64,
+    pub pushed: u64,
+    pub live: BTreeMap<u32, u64>,
+    pub checkpoint: u64,
+    pub replayed_from: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -88,10 +128,12 @@ pub struct Replayed {
     pub end: u64,
     pub seq: u64,
     pub ends: BTreeMap<u32, u64>,
+    pub from: u64,
 }
 
 impl Layer {
-    pub fn new(name: LayerName, store: Arc<LayerStore>, map: ExtentMap, log: Log) -> Arc<Self> {
+    pub fn new(name: LayerName, store: Arc<LayerStore>, mut map: ExtentMap, log: Log) -> Arc<Self> {
+        map.count_in(store.segment_size());
         Arc::new(Self {
             tag: tag(name.as_str()),
             name,
@@ -100,7 +142,49 @@ impl Layer {
             log: Mutex::new(log),
             changed: Condvar::new(),
             map_places: Mutex::new(BTreeMap::new()),
+            checkpoints: Mutex::new(Checkpoints::default()),
         })
+    }
+
+    fn checkpoints(&self) -> MutexGuard<'_, Checkpoints> {
+        self.checkpoints
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Takes up the checkpoints found for the layer: their segments in the
+    /// pool are written again in turn, and the next one goes into the slot
+    /// the newest is not in.
+    pub fn set_checkpoints(
+        &self,
+        pooled: &BTreeMap<u32, PoolPlace>,
+        newest: Option<&Checkpoint>,
+        replayed_from: u64,
+    ) {
+        let mut held = self.checkpoints();
+        held.places = slots(pooled);
+        held.next_slot = newest.map_or(0, |checkpoint| 1 - checkpoint.slot);
+        held.at = newest.map_or(0, |checkpoint| checkpoint.at);
+        held.replayed_from = replayed_from;
+    }
+
+    pub fn stats(&self) -> LogStats {
+        let (end, pushed) = {
+            let log = self.log();
+            (log.end, log.pushed)
+        };
+        let live = match self.map.read() {
+            Ok(map) => map.live().clone(),
+            Err(poisoned) => poisoned.into_inner().live().clone(),
+        };
+        let held = self.checkpoints();
+        LogStats {
+            end,
+            pushed,
+            live,
+            checkpoint: held.at,
+            replayed_from: held.replayed_from,
+        }
     }
 
     pub fn set_map_places(&self, places: BTreeMap<u32, PoolPlace>) {
@@ -331,12 +415,22 @@ impl Layer {
     }
 }
 
-pub fn replay(store: &Arc<LayerStore>, layer_tag: u64) -> Result<Replayed, StoreError> {
+pub fn replay(
+    store: &Arc<LayerStore>,
+    layer_tag: u64,
+    from: Option<&Checkpoint>,
+) -> Result<Replayed, StoreError> {
     let segment = store.segment_size();
-    let mut map = ExtentMap::default();
+    let (mut map, mut at, mut seq) = match from {
+        Some(checkpoint) => (
+            ExtentMap::from_extents(&checkpoint.extents),
+            checkpoint.at,
+            checkpoint.seq,
+        ),
+        None => (ExtentMap::default(), BLOCK_U64, 0),
+    };
+    let started = at;
     let mut ends = BTreeMap::new();
-    let mut at = BLOCK_U64;
-    let mut seq = 0;
     let mut turned = false;
     let mut block = vec![0; BLOCK];
     loop {
@@ -408,7 +502,180 @@ pub fn replay(store: &Arc<LayerStore>, layer_tag: u64) -> Result<Replayed, Store
         end: at,
         seq,
         ends,
+        from: started,
     })
+}
+
+fn slots(pooled: &BTreeMap<u32, PoolPlace>) -> [BTreeMap<u32, PoolPlace>; 2] {
+    let mut slots = [BTreeMap::new(), BTreeMap::new()];
+    for (ordinal, place) in pooled {
+        slots[(ordinal % 2) as usize].insert(ordinal / 2, place.clone());
+    }
+    slots
+}
+
+fn local_slot(dir: &Path, slot: u8) -> std::path::PathBuf {
+    dir.join(format!("checkpoint-{slot}"))
+}
+
+fn decoded(
+    layer_tag: u64,
+    slot: u8,
+    read: impl Fn(u64, &mut [u8]) -> Option<()>,
+) -> Option<Checkpoint> {
+    let mut head = vec![0; BLOCK];
+    read(0, &mut head)?;
+    let header = MapHeader::decode(&head).ok()?;
+    if header.tag != layer_tag || header.log_end < BLOCK_U64 {
+        return None;
+    }
+    let mut body = vec![0; usize::try_from(header.stream_bytes() - BLOCK_U64).ok()?];
+    read(BLOCK_U64, &mut body)?;
+    let extents = decode_extents(&header, &body).ok()?;
+    Some(Checkpoint {
+        extents,
+        at: header.log_end,
+        seq: header.next_seq,
+        slot,
+    })
+}
+
+/// The newest of the layer's checkpoints that reads back whole, on this
+/// worker's disk (`dir`) or in the pool; none for a log written before
+/// checkpoints were, which is read back from its start.
+pub fn newest_checkpoint(
+    dir: Option<&Path>,
+    pooled: &BTreeMap<u32, PoolPlace>,
+    segment: u64,
+    layer_tag: u64,
+) -> Option<Checkpoint> {
+    let mut found = Vec::new();
+    if let Some(dir) = dir {
+        for slot in 0..2u8 {
+            let Ok(stream) = fs::read(local_slot(dir, slot)) else {
+                continue;
+            };
+            found.extend(decoded(layer_tag, slot, |from, into| {
+                let from = usize::try_from(from).ok()?;
+                into.copy_from_slice(stream.get(from..from + into.len())?);
+                Some(())
+            }));
+        }
+    }
+    let layout = Stream { segment };
+    for (slot, places) in slots(pooled).iter().enumerate() {
+        if places.is_empty() {
+            continue;
+        }
+        found.extend(decoded(layer_tag, slot as u8, |from, into| {
+            layout.read(places, from, into).ok()
+        }));
+    }
+    found.into_iter().max_by_key(|checkpoint| checkpoint.seq)
+}
+
+/// Takes a snapshot of the map once the log has grown enough since the last
+/// checkpoint, and writes it as the next checkpoint once the push has passed
+/// its end: with the log on this worker's disk synced through that end
+/// first, then into the pool, then onto this worker's disk.
+fn checkpoint(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
+    let due = {
+        let log = layer.log();
+        if log.phase != Phase::Live || log.dropped {
+            return;
+        }
+        let mut held = layer.checkpoints();
+        if held.pending.is_none() {
+            let map = layer
+                .map
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let stream = BLOCK_U64 + map.len() as u64 * EXTENT_BYTES as u64;
+            let gap = (4 * shared.segment).max(4 * stream);
+            if log.end.saturating_sub(held.at) >= gap {
+                held.pending = Some(Snapshot {
+                    extents: map.extents(),
+                    end: log.end,
+                    seq: log.seq,
+                });
+            }
+        }
+        match &held.pending {
+            Some(snapshot) if snapshot.end <= pushed => held.pending.take(),
+            Some(_) | None => None,
+        }
+    };
+    let Some(snapshot) = due else {
+        return;
+    };
+    match write_checkpoint(shared, layer, &snapshot) {
+        Ok(slot) => {
+            tracing::debug!(layer = %layer.name, at = snapshot.end, extents = snapshot.extents.len(), slot, "a checkpoint of the layer's log is written");
+            let mut held = layer.checkpoints();
+            held.at = snapshot.end;
+            held.next_slot = 1 - slot;
+        }
+        Err(error) => {
+            tracing::warn!(layer = %layer.name, %error, "a checkpoint of the layer's log was not written; trying again later");
+            layer.checkpoints().pending = Some(snapshot);
+        }
+    }
+}
+
+fn write_checkpoint(
+    shared: &Arc<Shared>,
+    layer: &Arc<Layer>,
+    snapshot: &Snapshot,
+) -> Result<u8, EngineError> {
+    let since = layer.checkpoints().at.max(layer.store.local_from());
+    let first = layer.store.ordinal(since);
+    let last = layer.store.ordinal(snapshot.end.saturating_sub(1));
+    for ordinal in first..=last {
+        if u64::from(ordinal + 1) * shared.segment > layer.store.local_from()
+            && layer.store.has_ordinal(ordinal)
+        {
+            layer
+                .store
+                .sync(ordinal)
+                .map_err(|error| EngineError::Invalid(error.to_string()))?;
+        }
+    }
+    let mark = shared.pools.mark();
+    let stream = encode_map(layer.tag, snapshot.end, snapshot.seq, &snapshot.extents);
+    let layout = Stream {
+        segment: shared.segment,
+    };
+    let any = AnyLayer::Disk(layer.name.clone());
+    let slot = layer.checkpoints().next_slot;
+    for index in 0..layout.segments_for(stream.len() as u64) {
+        if layer.checkpoints().places[usize::from(slot)].contains_key(&index) {
+            continue;
+        }
+        let segment = shared.segment_waiting(&any)?;
+        let place = shared.pools.take(
+            segment,
+            SegmentKind::Checkpoint,
+            index * 2 + u32::from(slot),
+            &any,
+        )?;
+        layer.checkpoints().places[usize::from(slot)].insert(index, place);
+    }
+    let places = layer.checkpoints().places[usize::from(slot)].clone();
+    layout.write(&places, 0, &stream)?;
+    let all: Vec<&PoolPlace> = places.values().collect();
+    flush_all(&all, mark)?;
+    let path = local_slot(layer.store.dir(), slot);
+    let temporary = layer.store.dir().join(format!("checkpoint-{slot}.new"));
+    let local = fs::File::create(&temporary)
+        .and_then(|mut file| {
+            file.write_all(&stream)?;
+            file.sync_data()
+        })
+        .and_then(|()| fs::rename(&temporary, &path));
+    if let Err(error) = local {
+        tracing::warn!(layer = %layer.name, %error, "a checkpoint was not kept on this worker's disk; the pool has it");
+    }
+    Ok(slot)
 }
 
 pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
@@ -477,6 +744,7 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     log.failure = None;
                 }
                 layer.changed.notify_all();
+                checkpoint(shared, layer, to);
             }
             Ok(None) => return,
             Err(EngineError::Stopped) => return,
@@ -580,4 +848,44 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     layer.log().phase = Phase::Whole;
     layer.changed.notify_all();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extents(count: u64) -> Vec<Extent> {
+        (0..count)
+            .map(|index| Extent {
+                sector: index * 16,
+                sectors: 8,
+                place: (index % 3 != 0).then_some(8192 + index * 4096),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_newest_checkpoint_that_reads_back_whole_is_taken_and_a_torn_one_is_not() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let layer_tag = tag("v-0");
+        let older = encode_map(layer_tag, 5 * 4096, 5, &extents(10));
+        let newer = encode_map(layer_tag, 9 * 4096, 9, &extents(20));
+        fs::write(local_slot(dir.path(), 0), &older).expect("slot 0");
+        fs::write(local_slot(dir.path(), 1), &newer).expect("slot 1");
+        let none = BTreeMap::new();
+        let found =
+            newest_checkpoint(Some(dir.path()), &none, 1 << 26, layer_tag).expect("a checkpoint");
+        assert_eq!((found.slot, found.at, found.seq), (1, 9 * 4096, 9));
+        assert_eq!(found.extents, extents(20));
+        let mut torn = newer.clone();
+        torn[BLOCK + 30] ^= 0xff;
+        fs::write(local_slot(dir.path(), 1), &torn).expect("a torn slot 1");
+        let found = newest_checkpoint(Some(dir.path()), &none, 1 << 26, layer_tag)
+            .expect("the other checkpoint");
+        assert_eq!((found.slot, found.at, found.seq), (0, 5 * 4096, 5));
+        fs::write(local_slot(dir.path(), 1), &newer[..BLOCK]).expect("a short slot 1");
+        let found = newest_checkpoint(Some(dir.path()), &none, 1 << 26, layer_tag);
+        assert_eq!(found.map(|found| found.slot), Some(0));
+        assert!(newest_checkpoint(Some(dir.path()), &none, 1 << 26, tag("other")).is_none());
+    }
 }

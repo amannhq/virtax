@@ -40,6 +40,51 @@ pub enum Piece {
 #[derive(Debug, Default, Clone)]
 pub struct ExtentMap {
     runs: BTreeMap<u64, Run>,
+    live: Live,
+}
+
+/// How many bytes of the map's data lie in each segment of the log: what a
+/// segment still holds that a read can reach. Kept only once a segment size
+/// is given.
+#[derive(Debug, Default, Clone)]
+struct Live {
+    segment: u64,
+    bytes: BTreeMap<u32, u64>,
+}
+
+impl Live {
+    fn add(&mut self, place: Place, sectors: u64) {
+        self.change(place, sectors, true);
+    }
+
+    fn remove(&mut self, place: Place, sectors: u64) {
+        self.change(place, sectors, false);
+    }
+
+    fn change(&mut self, place: Place, sectors: u64, adding: bool) {
+        let Place::Data(mut at) = place else {
+            return;
+        };
+        if self.segment == 0 {
+            return;
+        }
+        let mut left = sectors * 512;
+        while left > 0 {
+            let ordinal = u32::try_from(at / self.segment).unwrap_or(u32::MAX);
+            let step = (self.segment - at % self.segment).min(left);
+            let entry = self.bytes.entry(ordinal).or_insert(0);
+            if adding {
+                *entry += step;
+            } else {
+                *entry = entry.saturating_sub(step);
+                if *entry == 0 {
+                    self.bytes.remove(&ordinal);
+                }
+            }
+            at += step;
+            left -= step;
+        }
+    }
 }
 
 impl ExtentMap {
@@ -57,7 +102,28 @@ impl ExtentMap {
                 )
             })
             .collect();
-        Self { runs }
+        Self {
+            runs,
+            live: Live::default(),
+        }
+    }
+
+    /// Counts from now on how many bytes of the map's data lie in each
+    /// segment of `segment` bytes of the log.
+    pub fn count_in(&mut self, segment: u64) {
+        let mut live = Live {
+            segment,
+            bytes: BTreeMap::new(),
+        };
+        for run in self.runs.values() {
+            live.add(run.place, run.sectors);
+        }
+        self.live = live;
+    }
+
+    /// The bytes of the map's data in each segment of the log that holds any.
+    pub fn live(&self) -> &BTreeMap<u32, u64> {
+        &self.live.bytes
     }
 
     pub fn extents(&self) -> Vec<Extent> {
@@ -86,6 +152,9 @@ impl ExtentMap {
         if let Some((&start, &run)) = self.runs.range(..sector).next_back()
             && start + run.sectors > sector
         {
+            let covered = (start + run.sectors).min(end) - sector;
+            self.live
+                .remove(run.place.advanced(sector - start), covered);
             self.runs.insert(
                 start,
                 Run {
@@ -109,9 +178,12 @@ impl ExtentMap {
             .map(|(&start, _)| start)
             .collect();
         for start in inside {
-            if let Some(run) = self.runs.remove(&start)
-                && start + run.sectors > end
-            {
+            let Some(run) = self.runs.remove(&start) else {
+                continue;
+            };
+            self.live
+                .remove(run.place, (start + run.sectors).min(end) - start);
+            if start + run.sectors > end {
                 self.runs.insert(
                     end,
                     Run {
@@ -121,6 +193,7 @@ impl ExtentMap {
                 );
             }
         }
+        self.live.add(place, sectors);
         if let Some((&before, run)) = self.runs.range_mut(..sector).next_back()
             && before + run.sectors == sector
             && joins(run.place, before, sector, place)
@@ -224,6 +297,53 @@ mod tests {
         }
         let again = ExtentMap::from_extents(&map.extents());
         assert_eq!(model(&again, 300), expected);
+    }
+
+    fn recounted(map: &ExtentMap, segment: u64) -> BTreeMap<u32, u64> {
+        let mut again = ExtentMap::from_extents(&map.extents());
+        again.count_in(segment);
+        again.live.bytes
+    }
+
+    #[test]
+    fn the_live_bytes_of_each_segment_follow_every_overwrite() {
+        let segment = 64 * 512;
+        let mut map = ExtentMap::default();
+        map.count_in(segment);
+        let mut seed = 11u64;
+        let mut log = 512u64;
+        for round in 0..5000u64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let sector = (seed >> 33) % 900;
+            let sectors = 1 + (seed >> 20) % 40;
+            let place = if round % 7 == 0 {
+                Place::Zero
+            } else {
+                if log % segment + sectors * 512 > segment {
+                    log = (log / segment + 1) * segment + 512;
+                }
+                let at = log;
+                log += sectors * 512;
+                Place::Data(at)
+            };
+            map.set(sector, sectors, place);
+            assert_eq!(
+                map.live.bytes,
+                recounted(&map, segment),
+                "after round {round}"
+            );
+        }
+        let total: u64 = map.live().values().sum();
+        let mapped: u64 = map
+            .extents()
+            .iter()
+            .filter(|extent| extent.place.is_some())
+            .map(|extent| extent.sectors * 512)
+            .sum();
+        assert_eq!(total, mapped);
+        assert!(map.live().len() > 10, "{:?}", map.live());
     }
 
     #[test]
