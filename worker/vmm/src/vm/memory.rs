@@ -46,7 +46,55 @@ pub fn plain(size: u64) -> anyhow::Result<File> {
     Ok(file)
 }
 
-fn module(name: &MemoryName, size: u64) -> anyhow::Result<(File, u64)> {
+const PAGE: u64 = 4096;
+
+pub enum Giver {
+    Punch(Arc<File>),
+    Release(Arc<Memory>),
+}
+
+impl Giver {
+    pub fn give_back(&self, offset: u64, length: u64) -> u64 {
+        match self {
+            Self::Punch(file) => {
+                let (Ok(start), Ok(size)) = (i64::try_from(offset), i64::try_from(length)) else {
+                    return 0;
+                };
+                // SAFETY: fallocate takes an open descriptor and plain numbers.
+                let done = unsafe {
+                    libc::fallocate(
+                        file.as_raw_fd(),
+                        libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                        start,
+                        size,
+                    )
+                };
+                if done == 0 {
+                    length
+                } else {
+                    tracing::warn!(error = %std::io::Error::last_os_error(), "cannot give memory back to the host");
+                    0
+                }
+            }
+            Self::Release(memory) => {
+                let first = offset.div_ceil(PAGE);
+                let end = (offset + length) / PAGE;
+                if end <= first {
+                    return 0;
+                }
+                match memory.release(first, end - first) {
+                    Ok(pages) => pages * PAGE,
+                    Err(error) => {
+                        tracing::warn!(%error, "the host module cannot take memory back");
+                        0
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn module(name: &MemoryName, size: u64) -> anyhow::Result<(File, u64, Memory)> {
     let memory = Memory::take(name)
         .with_context(|| format!("cannot reach the host module for the memory {name}"))?
         .map_err(|missing| anyhow::anyhow!("the host module has no memory {}", missing.memory))?;
@@ -55,23 +103,27 @@ fn module(name: &MemoryName, size: u64) -> anyhow::Result<(File, u64)> {
         "the memory {name} holds {} bytes, less than the machine's {size}",
         memory.size().0
     );
-    Ok((memory.file().try_clone()?, memory.size().0))
+    Ok((memory.file().try_clone()?, memory.size().0, memory))
 }
 
 pub struct Made {
     pub guest: GuestMemoryMmap,
     pub growth: Option<Region>,
+    pub giver: Arc<Giver>,
 }
 
 pub fn make(backing: &Backing, size: u64, more: u64) -> anyhow::Result<Made> {
     let mut more = more;
     let whole = size + more;
-    let file = match backing {
-        Backing::Plain => Arc::new(plain(whole)?),
+    let (file, giver) = match backing {
+        Backing::Plain => {
+            let file = Arc::new(plain(whole)?);
+            (file.clone(), Giver::Punch(file))
+        }
         Backing::Module(name) => {
-            let (file, held) = module(name, size)?;
+            let (file, held, memory) = module(name, size)?;
             more = more.min((held - size) / BLOCK * BLOCK);
-            Arc::new(file)
+            (Arc::new(file), Giver::Release(Arc::new(memory)))
         }
         Backing::File(file) => {
             let length = file.metadata()?.len();
@@ -79,14 +131,16 @@ pub fn make(backing: &Backing, size: u64, more: u64) -> anyhow::Result<Made> {
                 length >= whole,
                 "the memory's file holds {length} bytes, less than the machine's {whole}"
             );
-            file.clone()
+            (file.clone(), Giver::Punch(file.clone()))
         }
     };
+    let giver = Arc::new(giver);
     let growth = (more > 0).then(|| Region {
         at: arch::growth(size),
         size: more,
         file: file.clone(),
         offset: size,
+        giver: giver.clone(),
     });
     let stretches = arch::ram(size)
         .into_iter()
@@ -108,6 +162,7 @@ pub fn make(backing: &Backing, size: u64, more: u64) -> anyhow::Result<Made> {
     Ok(Made {
         guest: GuestMemoryMmap::from_regions(regions)?,
         growth,
+        giver,
     })
 }
 

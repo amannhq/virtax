@@ -81,13 +81,14 @@ pub struct Region {
     pub size: u64,
     pub file: Arc<File>,
     pub offset: u64,
+    pub giver: Arc<crate::vm::memory::Giver>,
 }
 
 struct Blocks {
     at: u64,
     plugged: Vec<bool>,
     requested: u64,
-    file: Arc<File>,
+    giver: Arc<crate::vm::memory::Giver>,
     offset: u64,
 }
 
@@ -113,21 +114,7 @@ impl Blocks {
     fn give_back(&self, range: std::ops::Range<usize>) {
         let start = self.offset + range.start as u64 * BLOCK;
         let length = range.len() as u64 * BLOCK;
-        let (Ok(start), Ok(length)) = (i64::try_from(start), i64::try_from(length)) else {
-            return;
-        };
-        // SAFETY: fallocate takes an open descriptor and plain numbers.
-        let done = unsafe {
-            libc::fallocate(
-                self.file.as_raw_fd(),
-                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                start,
-                length,
-            )
-        };
-        if done != 0 {
-            tracing::warn!(error = %std::io::Error::last_os_error(), "cannot give unplugged memory back to the host");
-        }
+        self.giver.give_back(start, length);
     }
 
     fn answer(&mut self, request: Request) -> Response {
@@ -208,7 +195,7 @@ impl Plugged {
                 at: region.at,
                 plugged: vec![false; count],
                 requested: 0,
-                file: region.file,
+                giver: region.giver,
                 offset: region.offset,
             }),
             changed: Condvar::new(),
@@ -496,7 +483,9 @@ mod tests {
             at: 4 << 30,
             plugged: vec![false; count],
             requested,
-            file: Arc::new(crate::vm::memory::plain(count as u64 * BLOCK).unwrap()),
+            giver: Arc::new(crate::vm::memory::Giver::Punch(Arc::new(
+                crate::vm::memory::plain(count as u64 * BLOCK).unwrap(),
+            ))),
             offset: 0,
         }
     }

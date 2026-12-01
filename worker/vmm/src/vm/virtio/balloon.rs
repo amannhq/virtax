@@ -7,6 +7,8 @@ use virtio_queue::{Queue, QueueT};
 use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
+use crate::vm::memory::Giver;
+
 use super::{Activation, Active, Backend, Position, Positions, RING_EVENT_IDX, VERSION_1};
 
 const QUEUE_SIZE: u16 = 128;
@@ -33,13 +35,15 @@ struct Worker {
 
 pub struct Balloon {
     given: Arc<Given>,
+    giver: Arc<Giver>,
     worker: Option<Worker>,
 }
 
 impl Balloon {
-    pub fn new(given: Arc<Given>) -> Self {
+    pub fn new(given: Arc<Given>, giver: Arc<Giver>) -> Self {
         Self {
             given,
+            giver,
             worker: None,
         }
     }
@@ -82,6 +86,7 @@ impl Backend for Balloon {
         let serving = Serving {
             memory: activation.memory,
             given: self.given.clone(),
+            giver: self.giver.clone(),
             stop: stop.try_clone()?,
             queues: activation.queues,
         };
@@ -124,6 +129,7 @@ impl Drop for Balloon {
 struct Serving {
     memory: GuestMemoryMmap,
     given: Arc<Given>,
+    giver: Arc<Giver>,
     stop: EventFd,
     queues: Vec<Option<Active>>,
 }
@@ -178,6 +184,7 @@ impl Serving {
     fn serve(&mut self, index: usize) {
         let memory = &self.memory;
         let given = &self.given;
+        let giver = &self.giver;
         let Some(Some(active)) = self.queues.get_mut(index) else {
             return;
         };
@@ -189,8 +196,12 @@ impl Serving {
                     let head = chain.head_index();
                     if index == REPORT {
                         for descriptor in chain {
-                            let bytes =
-                                give_back(memory, descriptor.addr(), u64::from(descriptor.len()));
+                            let bytes = give_back(
+                                memory,
+                                giver,
+                                descriptor.addr(),
+                                u64::from(descriptor.len()),
+                            );
                             given.0.fetch_add(bytes, Ordering::Relaxed);
                         }
                     }
@@ -211,7 +222,7 @@ impl Serving {
     }
 }
 
-fn give_back(memory: &GuestMemoryMmap, at: GuestAddress, length: u64) -> u64 {
+fn give_back(memory: &GuestMemoryMmap, giver: &Giver, at: GuestAddress, length: u64) -> u64 {
     let Some(region) = memory.find_region(at) else {
         return 0;
     };
@@ -220,22 +231,5 @@ fn give_back(memory: &GuestMemoryMmap, at: GuestAddress, length: u64) -> u64 {
     };
     let within = at.0 - region.start_addr().0;
     let length = length.min(region.len() - within);
-    let start = file.start() + within;
-    let (Ok(start), Ok(size)) = (i64::try_from(start), i64::try_from(length)) else {
-        return 0;
-    };
-    // SAFETY: fallocate takes an open descriptor and plain numbers.
-    let done = unsafe {
-        libc::fallocate(
-            file.file().as_raw_fd(),
-            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-            start,
-            size,
-        )
-    };
-    if done != 0 {
-        tracing::warn!(error = %std::io::Error::last_os_error(), "cannot give reported memory back to the host");
-        return 0;
-    }
-    length
+    giver.give_back(file.start() + within, length)
 }
