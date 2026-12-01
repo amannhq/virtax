@@ -1,0 +1,83 @@
+use std::io;
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+
+use virtax_network_maps::{MOST_NAME_SERVERS, MOST_RULES};
+
+use crate::TapName;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0:?} is not a device name: 1 to 15 visible characters, none of them / : \" or \\")]
+    DeviceName(String),
+    #[error("a block's prefix length is at most 32, not {0}")]
+    Prefix(u8),
+    #[error(
+        "a span of ports goes from a port to the same or a later one, from 1, not {from} to {to}"
+    )]
+    Ports { from: u16, to: u16 },
+    #[error("at most {MOST_NAME_SERVERS} name servers, not {0}")]
+    NameServers(usize),
+    #[error("the egress rules of {address} make {entries} entries, at most {MOST_RULES}")]
+    Rules { address: Ipv4Addr, entries: usize },
+    #[error("there is no tap {0}")]
+    NoTap(TapName),
+    #[error("there is no net {0} to move")]
+    NoNet(Ipv4Addr),
+    #[error("there is no device {0}")]
+    NoDevice(String),
+    #[error("{0} is not on the kernel's file system for packet programs (bpf)")]
+    NotBpf(PathBuf),
+    #[error("the packet programs have no map {0}")]
+    NoMap(&'static str),
+    #[error("the packet programs have no program {0}")]
+    NoProgram(&'static str),
+    #[error("loading the packet programs")]
+    Load(#[source] aya::EbpfError),
+    #[error("program {name}")]
+    Program {
+        name: &'static str,
+        #[source]
+        source: aya::programs::ProgramError,
+    },
+    #[error("map {name}")]
+    Map {
+        name: &'static str,
+        #[source]
+        source: aya::maps::MapError,
+    },
+    #[error("the link at {path}")]
+    Link {
+        path: PathBuf,
+        #[source]
+        source: aya::programs::links::LinkError,
+    },
+    #[error("pinning the link at {path}")]
+    Pin {
+        path: PathBuf,
+        #[source]
+        source: aya::pin::PinError,
+    },
+    #[error("netlink: {action}")]
+    Netlink {
+        action: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{action} {path}")]
+    File {
+        action: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("nftables: {0}")]
+    Nft(String),
+    #[error("{action} the tap {tap}")]
+    Tap {
+        action: &'static str,
+        tap: TapName,
+        #[source]
+        source: io::Error,
+    },
+}

@@ -1,0 +1,350 @@
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::net::Ipv4Addr;
+
+use virtax_network_maps::{self as maps, MOST_RULES};
+
+use crate::{Action, Egress, Error, NetworkId, Position, Protocol, Rule};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Located {
+    Here { tap: u32 },
+    There { worker: Ipv4Addr },
+}
+
+pub(crate) fn number(network: &NetworkId) -> u64 {
+    // FNV-1a over 64 bits: its offset basis and its prime.
+    const BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    network
+        .as_str()
+        .bytes()
+        .fold(BASIS, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(PRIME)
+        })
+        .max(1)
+}
+
+pub(crate) fn net(network: u64, located: Located, at: Position, moved: bool) -> maps::Net {
+    let (kind, place) = match located {
+        Located::Here { tap } => (maps::place::HERE, tap),
+        Located::There { worker } => (maps::place::THERE, u32::from_ne_bytes(worker.octets())),
+    };
+    maps::Net {
+        network,
+        at: at.0,
+        place,
+        kind,
+        moved: u8::from(moved),
+        _pad: [0; 2],
+    }
+}
+
+pub(crate) fn replaces(new: &maps::Net, old: &maps::Net) -> bool {
+    let caught_up = new.kind == old.kind && new.place == old.place;
+    new.at >= old.at && (old.moved == 0 || caught_up)
+}
+
+const NO_RULE: maps::Rule = maps::Rule {
+    block: maps::Block {
+        address: [0; 4],
+        mask: [0; 4],
+    },
+    first: 0,
+    last: 0,
+    protocol: maps::protocol::ANY,
+    allow: 0,
+    _pad: [0; 2],
+};
+
+pub(crate) fn egress(address: Ipv4Addr, egress: &Egress) -> Result<maps::Egress, Error> {
+    let mut entry = maps::Egress {
+        verdict: maps::verdict::EVERYTHING,
+        count: 0,
+        _pad: [0; 2],
+        rules: [NO_RULE; MOST_RULES],
+    };
+    match egress {
+        Egress::Everything => {}
+        Egress::Nothing => entry.verdict = maps::verdict::NOTHING,
+        Egress::Rules(rules) => {
+            let flat: Vec<maps::Rule> = rules.iter().flat_map(flatten).collect();
+            let count = u8::try_from(flat.len())
+                .ok()
+                .filter(|_| flat.len() <= MOST_RULES)
+                .ok_or(Error::Rules {
+                    address,
+                    entries: flat.len(),
+                })?;
+            entry.verdict = maps::verdict::RULES;
+            entry.count = count;
+            entry.rules[..flat.len()].copy_from_slice(&flat);
+        }
+    }
+    Ok(entry)
+}
+
+fn flatten(rule: &Rule) -> Vec<maps::Rule> {
+    let mask = rule.to.mask();
+    let block = maps::Block {
+        address: (rule.to.address() & mask).octets(),
+        mask: mask.octets(),
+    };
+    let protocol = match rule.protocol {
+        None => maps::protocol::ANY,
+        Some(Protocol::Icmp) => maps::protocol::ICMP,
+        Some(Protocol::Tcp) => maps::protocol::TCP,
+        Some(Protocol::Udp) => maps::protocol::UDP,
+    };
+    let allow = match rule.action {
+        Action::Allow => 1,
+        Action::Deny => 0,
+    };
+    let entry = |first, last| maps::Rule {
+        block,
+        first,
+        last,
+        protocol,
+        allow,
+        _pad: [0; 2],
+    };
+    match rule.ports.as_slice() {
+        [] => vec![entry(0, u16::MAX)],
+        ports => ports
+            .iter()
+            .map(|ports| entry(ports.from(), ports.to()))
+            .collect(),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Changes<K, V> {
+    pub(crate) put: Vec<(K, V)>,
+    pub(crate) remove: Vec<K>,
+}
+
+pub(crate) fn changes<K, V>(
+    current: &HashMap<K, V>,
+    wanted: &HashMap<K, V>,
+    replaces: impl Fn(&V, &V) -> bool,
+) -> Changes<K, V>
+where
+    K: Copy + Eq + Hash,
+    V: Copy + PartialEq,
+{
+    let put = wanted
+        .iter()
+        .filter(|(key, new)| {
+            current
+                .get(*key)
+                .is_none_or(|old| old != *new && replaces(new, old))
+        })
+        .map(|(key, new)| (*key, *new))
+        .collect();
+    let remove = current
+        .keys()
+        .filter(|key| !wanted.contains_key(*key))
+        .copied()
+        .collect();
+    Changes { put, remove }
+}
+
+pub(crate) fn always<V>(_: &V, _: &V) -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::net::Ipv4Addr;
+
+    use virtax_network_maps::{self as maps, MOST_RULES};
+
+    use super::{Changes, Located, always, changes, egress, net, number, replaces};
+    use crate::{Action, Block, Egress, Error, NetworkId, Ports, Position, Protocol, Rule};
+
+    fn rule(
+        action: Action,
+        block: (Ipv4Addr, u8),
+        protocol: Option<Protocol>,
+        ports: &[(u16, u16)],
+    ) -> Rule {
+        Rule {
+            action,
+            to: Block::new(block.0, block.1).expect("a prefix length of at most 32"),
+            protocol,
+            ports: ports
+                .iter()
+                .map(|(from, to)| Ports::new(*from, *to).expect("an ordered span"))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_network_numbers_the_same_way_every_time_and_never_zero() {
+        let one = NetworkId::new("net-6f1c");
+        assert_eq!(number(&one), number(&NetworkId::new("net-6f1c")));
+        assert_ne!(number(&one), number(&NetworkId::new("net-6f1d")));
+        assert_eq!(number(&NetworkId::new("")), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(number(&NetworkId::new("a")), 0xaf63_dc4c_8601_ec8c);
+        assert_ne!(number(&one), 0);
+    }
+
+    #[test]
+    fn everything_and_nothing_carry_no_rules() {
+        let everything = egress(Ipv4Addr::new(10, 0, 0, 2), &Egress::Everything).expect("fits");
+        assert_eq!(
+            (everything.verdict, everything.count),
+            (maps::verdict::EVERYTHING, 0)
+        );
+        let nothing = egress(Ipv4Addr::new(10, 0, 0, 2), &Egress::Nothing).expect("fits");
+        assert_eq!(
+            (nothing.verdict, nothing.count),
+            (maps::verdict::NOTHING, 0)
+        );
+    }
+
+    #[test]
+    fn a_rule_with_spans_of_ports_becomes_one_entry_for_each_in_order() {
+        let rules = Egress::Rules(vec![
+            rule(
+                Action::Deny,
+                (Ipv4Addr::new(192, 168, 7, 99), 24),
+                Some(Protocol::Tcp),
+                &[(22, 22), (8000, 8080)],
+            ),
+            rule(Action::Allow, (Ipv4Addr::new(0, 0, 0, 0), 0), None, &[]),
+            rule(
+                Action::Deny,
+                (Ipv4Addr::new(1, 1, 1, 1), 32),
+                Some(Protocol::Icmp),
+                &[],
+            ),
+        ]);
+        let entry = egress(Ipv4Addr::new(10, 0, 0, 2), &rules).expect("fits");
+        assert_eq!((entry.verdict, entry.count), (maps::verdict::RULES, 4));
+        let seen: Vec<_> = entry.rules[..4]
+            .iter()
+            .map(|rule| {
+                (
+                    rule.block.address,
+                    rule.block.mask,
+                    rule.protocol,
+                    rule.first,
+                    rule.last,
+                    rule.allow,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    [192, 168, 7, 0],
+                    [255, 255, 255, 0],
+                    maps::protocol::TCP,
+                    22,
+                    22,
+                    0
+                ),
+                (
+                    [192, 168, 7, 0],
+                    [255, 255, 255, 0],
+                    maps::protocol::TCP,
+                    8000,
+                    8080,
+                    0
+                ),
+                ([0, 0, 0, 0], [0, 0, 0, 0], maps::protocol::ANY, 0, 65535, 1),
+                (
+                    [1, 1, 1, 1],
+                    [255, 255, 255, 255],
+                    maps::protocol::ICMP,
+                    0,
+                    65535,
+                    0
+                ),
+            ]
+        );
+        assert!(
+            entry.rules[4..]
+                .iter()
+                .all(|rule| rule.allow == 0 && rule.last == 0)
+        );
+    }
+
+    #[test]
+    fn more_entries_than_the_map_holds_is_an_error() {
+        let ports: Vec<(u16, u16)> = (1..=17).map(|port| (port, port)).collect();
+        let address = Ipv4Addr::new(10, 0, 0, 2);
+        let fits = Egress::Rules(vec![
+            rule(Action::Allow, (address, 32), None, &ports[..16]),
+            rule(Action::Deny, (address, 32), None, &ports[..16]),
+        ]);
+        assert_eq!(egress(address, &fits).expect("fits").count, 32);
+        let over = Egress::Rules(vec![
+            rule(Action::Allow, (address, 32), None, &ports[..16]),
+            rule(Action::Deny, (address, 32), None, &ports),
+        ]);
+        let Err(Error::Rules { entries, .. }) = egress(address, &over) else {
+            panic!("33 entries cannot fit in {MOST_RULES}");
+        };
+        assert_eq!(entries, 33);
+    }
+
+    #[test]
+    fn blocks_and_ports_refuse_what_cannot_be() {
+        assert!(matches!(
+            Block::new(Ipv4Addr::LOCALHOST, 33),
+            Err(Error::Prefix(33))
+        ));
+        assert!(matches!(
+            Ports::new(9, 8),
+            Err(Error::Ports { from: 9, to: 8 })
+        ));
+        assert!(matches!(Ports::new(0, 8), Err(Error::Ports { .. })));
+        assert_eq!(
+            Block::new(Ipv4Addr::LOCALHOST, 0).expect("a prefix").mask(),
+            Ipv4Addr::UNSPECIFIED
+        );
+        assert_eq!(
+            Block::new(Ipv4Addr::LOCALHOST, 20)
+                .expect("a prefix")
+                .mask(),
+            Ipv4Addr::new(255, 255, 240, 0)
+        );
+    }
+
+    const HERE: Located = Located::Here { tap: 7 };
+    const THERE: Located = Located::There {
+        worker: Ipv4Addr::new(10, 50, 0, 2),
+    };
+
+    #[test]
+    fn an_entry_from_an_older_state_never_replaces_a_newer_one() {
+        let old = net(5, HERE, Position(10), false);
+        assert!(!replaces(&net(5, THERE, Position(9), false), &old));
+        assert!(replaces(&net(5, THERE, Position(10), false), &old));
+        assert!(replaces(&net(5, THERE, Position(11), false), &old));
+    }
+
+    #[test]
+    fn a_move_stays_until_the_cluster_has_the_net_in_the_same_place() {
+        let moved = net(5, THERE, Position(10), true);
+        assert!(!replaces(&net(5, HERE, Position(12), false), &moved));
+        assert!(replaces(&net(5, THERE, Position(12), false), &moved));
+        assert!(!replaces(&net(5, THERE, Position(9), false), &moved));
+    }
+
+    #[test]
+    fn changes_add_change_and_remove_but_keep_what_must_stay() {
+        let current = HashMap::from([(1, 10), (2, 20), (3, 30)]);
+        let wanted = HashMap::from([(2, 21), (3, 29), (4, 40)]);
+        let Changes { mut put, remove } = changes(&current, &wanted, |new, old| new > old);
+        put.sort_unstable();
+        assert_eq!(put, [(2, 21), (4, 40)]);
+        assert_eq!(remove, [1]);
+        let same = changes(&current, &current, always);
+        assert!(same.put.is_empty() && same.remove.is_empty());
+    }
+}

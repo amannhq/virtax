@@ -1,0 +1,241 @@
+use std::fmt;
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use crate::Error;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub gateway: Ipv4Addr,
+    pub this: Ipv4Addr,
+    pub mtu: u16,
+    pub name_servers: Vec<Ipv4Addr>,
+    pub underlay: Ipv4Addr,
+    pub pins: PathBuf,
+    pub outside: Option<Outside>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outside {
+    pub card: CardName,
+}
+
+fn is_device_name(name: &str) -> bool {
+    const MOST: usize = 15;
+    !name.is_empty()
+        && name.len() <= MOST
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'/' | b':' | b'"' | b'\\'))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CardName(String);
+
+impl CardName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for CardName {
+    type Err = Error;
+
+    fn from_str(name: &str) -> Result<Self, Error> {
+        is_device_name(name)
+            .then(|| Self(name.to_owned()))
+            .ok_or_else(|| Error::DeviceName(name.to_owned()))
+    }
+}
+
+impl fmt::Display for CardName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TapName(String);
+
+impl TapName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for TapName {
+    type Err = Error;
+
+    fn from_str(name: &str) -> Result<Self, Error> {
+        is_device_name(name)
+            .then(|| Self(name.to_owned()))
+            .ok_or_else(|| Error::DeviceName(name.to_owned()))
+    }
+}
+
+impl fmt::Display for TapName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NetworkId(String);
+
+impl NetworkId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for NetworkId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Position(pub u64);
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Routes {
+    pub nets: Vec<NetRoute>,
+    pub hosts: Vec<HostRoute>,
+    pub services: Vec<Ipv4Addr>,
+    pub replies: Vec<ReplyRoute>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetRoute {
+    pub address: Ipv4Addr,
+    pub network: NetworkId,
+    pub place: Place,
+    pub egress: Egress,
+    pub at: Position,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    Here { tap: TapName },
+    On { worker: Ipv4Addr },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Egress {
+    Everything,
+    Nothing,
+    Rules(Vec<Rule>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rule {
+    pub action: Action,
+    pub to: Block,
+    pub protocol: Option<Protocol>,
+    pub ports: Vec<Ports>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Allow,
+    Deny,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Block {
+    address: Ipv4Addr,
+    prefix: u8,
+}
+
+impl Block {
+    const MOST: u8 = 32;
+
+    pub fn new(address: Ipv4Addr, prefix: u8) -> Result<Self, Error> {
+        (prefix <= Self::MOST)
+            .then_some(Self { address, prefix })
+            .ok_or(Error::Prefix(prefix))
+    }
+
+    pub fn address(self) -> Ipv4Addr {
+        self.address
+    }
+
+    pub fn prefix(self) -> u8 {
+        self.prefix
+    }
+
+    pub fn mask(self) -> Ipv4Addr {
+        Ipv4Addr::from_bits(
+            u32::MAX
+                .checked_shl(u32::from(Self::MOST - self.prefix))
+                .unwrap_or(0),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    Tcp,
+    Udp,
+    Icmp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ports {
+    from: u16,
+    to: u16,
+}
+
+impl Ports {
+    pub fn new(from: u16, to: u16) -> Result<Self, Error> {
+        (from != 0 && from <= to)
+            .then_some(Self { from, to })
+            .ok_or(Error::Ports { from, to })
+    }
+
+    pub fn one(port: u16) -> Result<Self, Error> {
+        Self::new(port, port)
+    }
+
+    pub fn from(self) -> u16 {
+        self.from
+    }
+
+    pub fn to(self) -> u16 {
+        self.to
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostRoute {
+    pub address: Ipv4Addr,
+    pub underlay: Ipv4Addr,
+    pub kind: HostKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostKind {
+    Worker,
+    Ingress,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplyRoute {
+    pub address: Ipv4Addr,
+    pub protocol: Transport,
+    pub port: u16,
+    pub ingress: Ipv4Addr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    Tcp,
+    Udp,
+}
