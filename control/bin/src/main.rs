@@ -16,6 +16,7 @@ mod api;
 mod certificate;
 mod cluster;
 mod disk;
+mod drain;
 mod events;
 mod failure;
 mod fs;
@@ -120,6 +121,7 @@ async fn run(config: PathBuf) -> anyhow::Result<()> {
     let stop = virtax_program::stop_on_signals()?;
     tokio::spawn(health::check(api.clone(), stop.clone()));
     tokio::spawn(issue::obtain(api.clone(), stop.clone()));
+    tokio::spawn(drain::drain(api.clone(), stop.clone()));
     tokio::spawn(
         Arc::clone(&api.events).record(Arc::clone(api.cluster.repository()), stop.clone()),
     );

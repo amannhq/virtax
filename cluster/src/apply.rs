@@ -1587,7 +1587,10 @@ fn running(machine: &proto::Placed) -> Result<(), Refusal> {
 
 fn move_machine(state: &mut proto::State, change: proto::MoveMachine) -> Applied {
     let at = machine_at(state, &change.machine)?;
-    running(&state.machines[at])?;
+    let wanted = state.machines[at].wanted();
+    if !matches!(wanted, Phase::Running | Phase::Paused) {
+        return Err(wrong_phase(wanted));
+    }
     let worker = worker_at(state, &change.to)?;
     let member = &state.members[worker];
     let takes = member.membership() == proto::Membership::Serving
@@ -3333,6 +3336,31 @@ mod tests {
             refused(apply(&mut state, move_to(&on))).detail_type,
             "virtax.machine.NoRoom"
         );
+        done::<proto::Wanted>(apply(
+            &mut state,
+            change(Change::PauseMachine(proto::PauseMachine {
+                machine: String::from("m1"),
+            })),
+        ));
+        let paused: proto::Placed = done(apply(&mut state, move_to(other)));
+        assert_eq!(
+            paused.moving.as_deref(),
+            Some(other),
+            "a paused machine is moved too"
+        );
+        done::<proto::Placed>(report(
+            &mut state,
+            Reported::Stayed(proto::reported::Stayed {
+                machine: String::from("m1"),
+                why: String::from("tried while paused"),
+            }),
+        ));
+        done::<proto::Wanted>(apply(
+            &mut state,
+            change(Change::ResumeMachine(proto::ResumeMachine {
+                machine: String::from("m1"),
+            })),
+        ));
         let asked: proto::Placed = done(apply(&mut state, move_to(other)));
         assert_eq!(asked.moving.as_deref(), Some(other));
         assert_eq!(
