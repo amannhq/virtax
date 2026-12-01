@@ -1,6 +1,5 @@
 use std::net::SocketAddr;
 
-use virtax_control_api::access::access_client::AccessClient;
 use virtax_control_api::certificate::certificate_client::CertificateClient;
 use virtax_control_api::fs::fs_client::FsClient;
 use virtax_control_api::gateway::gateway_client::GatewayClient;
@@ -12,11 +11,10 @@ use virtax_control_api::issuer::issuer_client::IssuerClient;
 use virtax_control_api::machine::machine_client::MachineClient;
 use virtax_control_api::port::port_client::PortClient;
 use virtax_control_api::range::range_client::RangeClient;
-use virtax_control_api::secret::secret_client::SecretClient;
 use virtax_control_api::zone::zone_client::ZoneClient;
 use virtax_control_api::{
-    PORT, access, certificate, fs, gateway, guest_service, host, host_service, inside, issuer,
-    machine, port, range, secret, zone,
+    PORT, certificate, fs, gateway, guest_service, host, host_service, inside, issuer, machine,
+    port, range, zone,
 };
 use virtax_program::testing::{Running, loopback, tcp, unimplemented};
 
@@ -46,7 +44,7 @@ async fn answers_what_is_not_built_yet_unimplemented_and_stops() {
     .unwrap();
     let mut running = Running::start(
         env!("CARGO_BIN_EXE_virtax-control"),
-        &["--config", config.to_str().unwrap()],
+        &["--config", config.to_str().unwrap(), "--open"],
     );
 
     let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
@@ -150,72 +148,6 @@ async fn answers_what_is_not_built_yet_unimplemented_and_stops() {
             .await,
     );
 
-    let mut secret_api = SecretClient::new(api.clone());
-    unimplemented(
-        secret_api
-            .create_store(secret::CreateStoreRequest::default())
-            .await,
-    );
-    unimplemented(
-        secret_api
-            .get_store(secret::GetStoreRequest::default())
-            .await,
-    );
-    unimplemented(
-        secret_api
-            .list_stores(secret::ListStoresRequest::default())
-            .await,
-    );
-    unimplemented(
-        secret_api
-            .update_store(secret::UpdateStoreRequest::default())
-            .await,
-    );
-    unimplemented(secret_api.set(secret::SetRequest::default()).await);
-    unimplemented(secret_api.set_all(secret::SetAllRequest::default()).await);
-    unimplemented(secret_api.remove(secret::RemoveRequest::default()).await);
-    unimplemented(
-        secret_api
-            .remove_store(secret::RemoveStoreRequest::default())
-            .await,
-    );
-
-    let mut access_api = AccessClient::new(api.clone());
-    unimplemented(
-        access_api
-            .provider(access::ProviderRequest::default())
-            .await,
-    );
-    unimplemented(access_api.begin(access::BeginRequest::default()).await);
-    unimplemented(access_api.finish(access::FinishRequest::default()).await);
-    unimplemented(access_api.pair(access::PairRequest::default()).await);
-    unimplemented(access_api.pairing(access::PairingRequest::default()).await);
-    unimplemented(access_api.approve(access::ApproveRequest::default()).await);
-    unimplemented(access_api.paired(access::PairedRequest::default()).await);
-    unimplemented(access_api.me(access::MeRequest::default()).await);
-    unimplemented(access_api.sign_out(access::SignOutRequest::default()).await);
-    unimplemented(
-        access_api
-            .create_key(access::CreateKeyRequest::default())
-            .await,
-    );
-    unimplemented(access_api.get_key(access::GetKeyRequest::default()).await);
-    unimplemented(
-        access_api
-            .list_keys(access::ListKeysRequest::default())
-            .await,
-    );
-    unimplemented(
-        access_api
-            .update_key(access::UpdateKeyRequest::default())
-            .await,
-    );
-    unimplemented(
-        access_api
-            .revoke_key(access::RevokeKeyRequest::default())
-            .await,
-    );
-
     let mut host_service_api = HostServiceClient::new(api.clone());
     unimplemented(
         host_service_api
@@ -297,8 +229,6 @@ async fn answers_what_is_not_built_yet_unimplemented_and_stops() {
         zone_api,
         issuer_api,
         certificate_api,
-        secret_api,
-        access_api,
         host_service_api,
         guest_service_api,
         inside_api,

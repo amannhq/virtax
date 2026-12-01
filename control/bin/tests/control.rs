@@ -7,18 +7,19 @@ use tonic::Code;
 use tonic::transport::Channel;
 use virtax_cluster::proto::nodes_client::NodesClient;
 use virtax_cluster::proto::{
-    Change, Learner, ProposeRequest, ReadyDisk, Reported, Transition, Worker, change, learner,
-    reported,
+    Change, Health, Learner, ProposeRequest, ReadyDisk, Reported, Transition, UsageRequest, Worker,
+    change, learner, reported,
 };
 use virtax_cluster::{configuration::NodeKey, ports, proof::NodeProof};
 use virtax_control_api::cluster::cluster_client::ClusterClient;
 use virtax_control_api::disk::disk_client::DiskClient;
 use virtax_control_api::machine::machine_client::MachineClient;
 use virtax_control_api::network::network_client::NetworkClient;
-use virtax_control_api::{PORT, cluster, disk, machine, network};
+use virtax_control_api::secret::secret_client::SecretClient;
+use virtax_control_api::{PORT, cluster, disk, machine, network, secret};
 use virtax_machine::proto::{
     BlockDevice, Described, Device, DiskInUse, FromOci, Inside, Matching, NetDevice, Phase, Run,
-    Size, Start, device, start,
+    SecretRef, Size, Start, device, start,
 };
 use virtax_program::testing::{Running, loopback, tcp};
 
@@ -27,7 +28,11 @@ const PATIENCE: Duration = Duration::from_secs(20);
 fn start(config: &Path) -> Running {
     Running::start(
         env!("CARGO_BIN_EXE_virtax-control"),
-        &["--config", config.to_str().expect("the path is UTF-8")],
+        &[
+            "--config",
+            config.to_str().expect("the path is UTF-8"),
+            "--open",
+        ],
     )
 }
 
@@ -41,6 +46,7 @@ fn configure(directory: &Path, address: Ipv4Addr) -> std::path::PathBuf {
             controls = [{{ name = "ctl-0", at = "{address}" }}]
             kek = "kek"
             node_key = "node-key"
+            dead_after = 2
 
             [own]
             name = "ctl-0"
@@ -163,6 +169,60 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
         })
         .await
         .unwrap();
+
+    let node = |health: Health| {
+        let mut cluster = cluster.clone();
+        async move {
+            tokio::time::timeout(PATIENCE, async {
+                loop {
+                    let answer = cluster
+                        .node(cluster::NodeRequest {
+                            node: "worker-0".to_owned(),
+                        })
+                        .await
+                        .expect("the worker is a member")
+                        .into_inner();
+                    if let Some(cluster::node_answer::Node::Member(member)) = answer.node
+                        && member.health() == health
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            })
+            .await
+            .expect("the health check finds it in time");
+        }
+    };
+    node(Health::Dead).await;
+    up.usage(UsageRequest {
+        from: "worker-0".to_owned(),
+        usage: None,
+    })
+    .await
+    .unwrap();
+    node(Health::Alive).await;
+
+    let mut secrets = SecretClient::new(api.clone());
+    let store = secrets
+        .create_store(secret::CreateStoreRequest {
+            secrets: [("TOKEN".to_owned(), b"t0ken".to_vec())].into(),
+            described: named("app"),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(store.secrets, vec!["TOKEN".to_owned()]);
+    let gone = secrets
+        .remove(secret::RemoveRequest {
+            secret: Some(SecretRef {
+                store: store.id.clone(),
+                name: "NONE".to_owned(),
+            }),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(gone.code(), Code::NotFound);
 
     let mut disks = DiskClient::new(api.clone());
     let made = disks
@@ -310,7 +370,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
         Some(cluster::event::What::MachinePhase(phase)) if phase.to == Phase::Running as i32
     )));
 
-    drop((networks, disks, machines, cluster, events, up));
+    drop((networks, disks, machines, cluster, events, up, secrets));
     assert!(running.stop().await.success());
 
     let mut running = start(&config);

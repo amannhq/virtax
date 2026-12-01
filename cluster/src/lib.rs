@@ -16,7 +16,7 @@ pub use configuration::{Common, Configuration, IngressConfig, Own, WorkerConfig}
 pub use node::{Control, Ingress, Learner, Member, Node, NodeAddress, NodeName, Worker};
 use openraft::BasicNode;
 use openraft::async_runtime::watch::WatchReceiver;
-pub use proposer::{NoLeader, Proposer, Usage, Usages};
+pub use proposer::{NoLeader, Proposer, Seen, Usage, Usages};
 pub use repository::Repository;
 
 use crate::proof::NodeProof;
@@ -57,6 +57,7 @@ pub struct Cluster {
     repository: Arc<Repository>,
     proposer: Arc<Proposer>,
     usage: Usages,
+    seen: Seen,
 }
 
 impl Cluster {
@@ -71,6 +72,7 @@ impl Cluster {
             repository: Arc::new(Repository::new(None)),
             proposer: Arc::new(proposer),
             usage: Usages::default(),
+            seen: Seen::default(),
         })
     }
 
@@ -97,6 +99,7 @@ impl Cluster {
             repository: Arc::new(Repository::new(Some(shared))),
             proposer: Arc::new(proposer),
             usage: Usages::default(),
+            seen: Seen::default(),
         })
     }
 
@@ -122,6 +125,10 @@ impl Cluster {
 
     pub fn usage(&self) -> &Usages {
         &self.usage
+    }
+
+    pub fn seen(&self) -> &Seen {
+        &self.seen
     }
 
     pub fn leader(&self) -> Option<&Control> {
@@ -220,7 +227,11 @@ impl Cluster {
         proof::Check,
     > {
         proto::nodes_server::NodesServer::with_interceptor(
-            proposer::nodes(Arc::clone(&self.proposer), Arc::clone(&self.usage)),
+            proposer::nodes(
+                Arc::clone(&self.proposer),
+                Arc::clone(&self.usage),
+                Arc::clone(&self.seen),
+            ),
             self.proof.check(),
         )
     }

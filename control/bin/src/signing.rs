@@ -1,0 +1,202 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::Deserialize;
+use tonic::{Code, Status};
+use virtax_cluster::configuration::Provider;
+use virtax_cluster::proto::Person;
+use virtax_control_api::access::{NoSuchAttempt, Refused};
+
+use crate::api::new_id;
+use crate::failure;
+
+const ATTEMPT_LASTS: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Deserialize)]
+struct Discovered {
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Tokens {
+    id_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Audience {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Audience {
+    fn has(&self, client: &str) -> bool {
+        match self {
+            Self::One(one) => one == client,
+            Self::Many(many) => many.iter().any(|one| one == client),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct Claims {
+    iss: String,
+    sub: String,
+    aud: Audience,
+    exp: u64,
+    nonce: Option<String>,
+    email: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct Attempt {
+    nonce: String,
+    since: SystemTime,
+}
+
+#[derive(Clone, Default)]
+pub struct Signing {
+    attempts: Arc<Mutex<BTreeMap<String, Attempt>>>,
+    http: reqwest::Client,
+}
+
+fn refused(why: impl std::fmt::Display) -> Status {
+    tracing::info!(%why, "a sign-in was refused");
+    failure::failure(
+        Code::InvalidArgument,
+        "the provider's answer does not vouch for anyone",
+        "virtax.control.access.Refused",
+        &Refused {},
+    )
+}
+
+fn no_such_attempt() -> Status {
+    failure::failure(
+        Code::NotFound,
+        "no such sign-in is under way; it may have taken too long",
+        "virtax.control.access.NoSuchAttempt",
+        &NoSuchAttempt {},
+    )
+}
+
+fn unreachable(why: impl std::fmt::Display) -> Status {
+    Status::unavailable(format!("the provider does not answer: {why}"))
+}
+
+impl Signing {
+    async fn discover(&self, provider: &Provider) -> Result<Discovered, Status> {
+        let at = format!(
+            "{}/.well-known/openid-configuration",
+            provider.issuer.trim_end_matches('/')
+        );
+        self.http
+            .get(at)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(unreachable)?
+            .json()
+            .await
+            .map_err(unreachable)
+    }
+
+    pub async fn begin(&self, provider: &Provider) -> Result<(String, String), Status> {
+        let discovered = self.discover(provider).await?;
+        let attempt = new_id("attempt");
+        let nonce = new_id("nonce");
+        let mut at = url::Url::parse(&discovered.authorization_endpoint).map_err(unreachable)?;
+        at.query_pairs_mut()
+            .append_pair("response_type", "code")
+            .append_pair("client_id", &provider.client)
+            .append_pair("redirect_uri", &provider.console)
+            .append_pair("scope", "openid email profile")
+            .append_pair("state", &attempt)
+            .append_pair("nonce", &nonce);
+        if let Ok(mut attempts) = self.attempts.lock() {
+            attempts
+                .retain(|_, attempt| attempt.since.elapsed().is_ok_and(|age| age < ATTEMPT_LASTS));
+            attempts.insert(
+                attempt.clone(),
+                Attempt {
+                    nonce,
+                    since: SystemTime::now(),
+                },
+            );
+        }
+        Ok((attempt, at.to_string()))
+    }
+
+    pub async fn finish(
+        &self,
+        provider: &Provider,
+        attempt: &str,
+        answer: &str,
+    ) -> Result<Person, Status> {
+        let started = self
+            .attempts
+            .lock()
+            .ok()
+            .and_then(|mut attempts| attempts.remove(attempt))
+            .filter(|attempt| attempt.since.elapsed().is_ok_and(|age| age < ATTEMPT_LASTS))
+            .ok_or_else(no_such_attempt)?;
+        let answer = url::Url::parse(answer).map_err(refused)?;
+        let query: BTreeMap<String, String> = answer.query_pairs().into_owned().collect();
+        if query.get("state").map(String::as_str) != Some(attempt) {
+            return Err(refused("the answer is for another sign-in"));
+        }
+        let code = query
+            .get("code")
+            .ok_or_else(|| refused("the answer has no code"))?;
+        let discovered = self.discover(provider).await?;
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", provider.console.as_str()),
+            ("client_id", provider.client.as_str()),
+        ];
+        if let Some(secret) = &provider.secret {
+            form.push(("client_secret", secret.expose()));
+        }
+        let tokens: Tokens = self
+            .http
+            .post(&discovered.token_endpoint)
+            .form(&form)
+            .send()
+            .await
+            .map_err(unreachable)?
+            .error_for_status()
+            .map_err(refused)?
+            .json()
+            .await
+            .map_err(refused)?;
+        let payload = tokens
+            .id_token
+            .split('.')
+            .nth(1)
+            .ok_or_else(|| refused("the id token is not a JWT"))?;
+        let claims: Claims =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).map_err(refused)?)
+                .map_err(refused)?;
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        if claims.iss != discovered.issuer
+            || !claims.aud.has(&provider.client)
+            || claims.exp <= now
+            || claims.nonce.as_deref() != Some(started.nonce.as_str())
+        {
+            return Err(refused("the id token is not for this sign-in"));
+        }
+        Ok(Person {
+            id: claims.sub,
+            email: claims.email.unwrap_or_default(),
+            name: claims.name,
+        })
+    }
+}

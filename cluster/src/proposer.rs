@@ -122,10 +122,20 @@ impl Proposer {
 }
 
 pub type Usages = Arc<Mutex<BTreeMap<String, Usage>>>;
+pub type Seen = Arc<Mutex<BTreeMap<String, std::time::Instant>>>;
 
 pub struct Nodes {
     proposer: Arc<Proposer>,
     usage: Usages,
+    seen: Seen,
+}
+
+impl Nodes {
+    fn saw(&self, from: &str) {
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.insert(from.to_owned(), std::time::Instant::now());
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -161,6 +171,7 @@ impl nodes_server::Nodes for Nodes {
 
     async fn usage(&self, request: Request<UsageRequest>) -> Result<Response<UsageAnswer>, Status> {
         let request = request.into_inner();
+        self.saw(&request.from);
         let usage = request.usage.unwrap_or_default();
         if let Ok(mut known) = self.usage.lock() {
             known.insert(
@@ -175,11 +186,16 @@ impl nodes_server::Nodes for Nodes {
         Ok(Response::new(UsageAnswer {}))
     }
 
-    async fn here(&self, _request: Request<HereRequest>) -> Result<Response<HereAnswer>, Status> {
+    async fn here(&self, request: Request<HereRequest>) -> Result<Response<HereAnswer>, Status> {
+        self.saw(&request.into_inner().from);
         Ok(Response::new(HereAnswer {}))
     }
 }
 
-pub(crate) fn nodes(proposer: Arc<Proposer>, usage: Usages) -> Nodes {
-    Nodes { proposer, usage }
+pub(crate) fn nodes(proposer: Arc<Proposer>, usage: Usages, seen: Seen) -> Nodes {
+    Nodes {
+        proposer,
+        usage,
+        seen,
+    }
 }
