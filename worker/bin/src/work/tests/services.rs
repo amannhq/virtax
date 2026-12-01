@@ -169,6 +169,30 @@ impl ServicesProcesses {
                 .map(|_| (seen.assets.clone(), seen.gained.clone()))
         })
     }
+
+    fn heard(&self, machine: &str) -> Vec<init::Hook> {
+        self.heard
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(by, _)| by == machine)
+            .map(|(_, moment)| *moment)
+            .collect()
+    }
+
+    async fn until_heard(&self, machine: &str, times: usize) -> Vec<init::Hook> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let heard = self.heard(machine);
+                if heard.len() >= times {
+                    return heard;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the guest services of {machine} are told {times} times"))
+    }
 }
 
 impl Processes for ServicesProcesses {
@@ -393,5 +417,82 @@ async fn a_machine_gets_its_guest_services_files_when_it_starts_and_gains_the_on
         ["services/later.json", "services/later/bin/service"]
     );
 
+    trial.end(working).await;
+}
+
+#[tokio::test]
+async fn guest_services_are_told_before_a_capture_and_after_a_start_from_a_point_or_a_wake() {
+    let trial = Trial::new(vec![Stretch {
+        on: "pool".into(),
+        from: 0,
+        to: 1 << 30,
+    }]);
+    let processes = Arc::new(ServicesProcesses::default());
+    want(
+        &trial.local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    trial.create("m", "m.root", None).await;
+    begin(&trial.local, "m", &[]);
+    let worker = trial.worker(
+        &processes,
+        FakeMemory::default(),
+        Some(Arc::new(FakeMaker)),
+        crate::services::Guests::default(),
+    );
+    let working = tokio::spawn(worker.work(trial.stop.clone()));
+    want(&trial.local, phase_of("m", Phase::Running)).await;
+    assert!(processes.heard("m").is_empty());
+
+    want(
+        &trial.local,
+        Want::Capture {
+            machine: "m".into(),
+            point: "p".into(),
+        },
+    )
+    .await;
+    want(&trial.local, until(Awaited::Ready { point: "p".into() })).await;
+    assert_eq!(processes.heard("m"), [init::Hook::BeforeCapture]);
+
+    want(
+        &trial.local,
+        Want::CarryOn {
+            point: "p".into(),
+            machine: "n".into(),
+        },
+    )
+    .await;
+    begin(&trial.local, "n", &[]);
+    want(&trial.local, phase_of("n", Phase::Running)).await;
+    assert_eq!(
+        processes.until_heard("n", 1).await,
+        [init::Hook::AfterStartFromPoint]
+    );
+
+    for phase in [Phase::Hibernated, Phase::Running] {
+        want(
+            &trial.local,
+            Want::Want {
+                machine: "m".into(),
+                phase,
+            },
+        )
+        .await;
+        want(&trial.local, phase_of("m", phase)).await;
+    }
+    assert_eq!(
+        processes.until_heard("m", 3).await,
+        [
+            init::Hook::BeforeCapture,
+            init::Hook::BeforeCapture,
+            init::Hook::AfterWake
+        ]
+    );
     trial.end(working).await;
 }
