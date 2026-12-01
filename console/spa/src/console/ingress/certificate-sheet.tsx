@@ -14,6 +14,7 @@ import { Awaits } from "@/ui/gives-way";
 import { Skeleton } from "@/ui/skeleton";
 import { api } from "../console";
 import { settled, useKept } from "../current";
+import { about } from "../about";
 import { Describe } from "../describe";
 import { CertificateMark, HostMark } from "../marks";
 import { close, go, type Place } from "../places";
@@ -35,8 +36,8 @@ function taken(id: CertificateId): boolean {
 }
 
 export function CertificateSheet({ id }: { id: CertificateId }) {
-  const certificate = useKept(() => api.certificate.get({ certificate: id }), [{ changed: "certificate" }], [id]);
-  const hosts = useKept(() => api.host.list({ certificate: id }), [{ changed: "host" }], [id]);
+  const certificate = useKept(() => api.certificate.get({ certificate: id }), about.certificate, [id]);
+  const hosts = useKept(() => api.host.list({ certificate: id }), about.host, [id]);
   const [describing, setDescribing] = useState(() => taken(id));
   const it = certificate.state === "ready" ? certificate.value : undefined;
 

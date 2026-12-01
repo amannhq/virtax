@@ -9,6 +9,7 @@ import { Section } from "@/ui/section";
 import { DataTable, type Column } from "@/ui/table";
 import { api } from "../console";
 import { Behind, useKept } from "../current";
+import { about } from "../about";
 import { forEachGateway, gatewayActions } from "../ingress/gateway-actions";
 import { forEachHost } from "../ingress/host-actions";
 import { forEachPort } from "../ingress/port-actions";
@@ -47,9 +48,9 @@ function byAddress<Row extends { address: string; port: number }>(rows: Row[]): 
 }
 
 export function Reach({ machine }: { machine: Placed }) {
-  const ports = useKept(() => api.port.list({ machine: machine.id }), [{ changed: "port" }], [machine.id]);
-  const gateways = useKept(() => api.gateway.list({ machine: machine.id }), [{ changed: "gateway" }], [machine.id]);
-  const hosts = useKept(() => api.host.list({ machine: machine.id }), [{ changed: "host" }], [machine.id]);
+  const ports = useKept(() => api.port.list({ machine: machine.id }), about.port, [machine.id]);
+  const gateways = useKept(() => api.gateway.list({ machine: machine.id }), about.gateway, [machine.id]);
+  const hosts = useKept(() => api.host.list({ machine: machine.id }), about.host, [machine.id]);
   const [selectedPorts, setSelectedPorts] = useState<PublicPort[]>([]);
   const [selectedGateways, setSelectedGateways] = useState<Gateway[]>([]);
   const [selectedHosts, setSelectedHosts] = useState<Host[]>([]);

@@ -16,12 +16,12 @@ import { Tabs } from "@/ui/tabs";
 import { useState } from "react";
 import { api } from "../console";
 import { Behind, useKept } from "../current";
+import { about } from "../about";
 import { HealthMark, MembershipMark, PlacementMark } from "../marks";
 import { close, go } from "../places";
 import { EventWords, stress } from "./event";
 import { useEvents } from "./events";
 import { nodeActions } from "./node-actions";
-import { aboutNodes } from "./nodes";
 
 type Held = { address: OutsideAddress; range: RangeName };
 
@@ -74,7 +74,7 @@ function NodeEvents({ name }: { name: NodeName }) {
 }
 
 export function NodeSheet({ name }: { name: NodeName }) {
-  const nodes = useKept(() => api.cluster.node({ node: name }), aboutNodes, [name]);
+  const nodes = useKept(() => api.cluster.node({ node: name }), about.node, [name]);
   const member: Member | undefined = nodes.state === "ready" && nodes.value.kind !== "control" ? nodes.value : undefined;
   const [tab, setTab] = useState<"overview" | "events">("overview");
 

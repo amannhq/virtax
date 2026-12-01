@@ -9,6 +9,7 @@ import { SelectField } from "@/ui/select-field";
 import { DataTable } from "@/ui/table";
 import { api } from "../console";
 import { Behind, useKept } from "../current";
+import { about } from "../about";
 import { go, replace, type Place } from "../places";
 import { counted, seen } from "../words";
 import { from } from "./blocks-field";
@@ -29,7 +30,7 @@ export function Gateways({ place }: { place: Extract<Place, { at: "gateways" }> 
 
   const gateways = useKept(
     () => api.gateway.list({ range, machine, labels: narrowing.labels, tags: narrowing.tags }),
-    [{ changed: "gateway" }, "machine-removed"],
+    [...about.gateway, "machine-removed"],
     [range, machine, JSON.stringify(narrowing.labels), narrowing.tags.join(",")],
   );
   const rangesAnswer = useRanges();

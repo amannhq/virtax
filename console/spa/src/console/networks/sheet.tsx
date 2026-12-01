@@ -12,6 +12,7 @@ import { Sheet } from "@/ui/sheet";
 import { DataTable, type Order } from "@/ui/table";
 import { api } from "../console";
 import { Behind, useKept } from "../current";
+import { about } from "../about";
 import { Describe } from "../describe";
 import { PhaseMark } from "../marks";
 import { close, go } from "../places";
@@ -33,11 +34,11 @@ function taken(id: NetworkId): boolean {
 }
 
 export function NetworkSheet({ id }: { id: NetworkId }) {
-  const network = useKept(() => api.network.get({ network: id }), [{ changed: "network" }, "network-removed"], [id]);
+  const network = useKept(() => api.network.get({ network: id }), about.network, [id]);
   const [describing, setDescribing] = useState<boolean>(() => taken(id));
   const machines = useKept(
     () => api.machine.list({ network: id }),
-    [{ changed: "machine" }, "machine-created", "machine-removed", "machine-phase", "machine-moved"],
+    about.machine,
     [id],
   );
   const joined: Joined[] =

@@ -248,6 +248,7 @@ message Point {
   map<string, string> labels = 7;
   repeated string tags = 8;
   google.protobuf.Timestamp made = 9;
+  Inside inside = 10;
 }
 
 message NoSuchNetwork {

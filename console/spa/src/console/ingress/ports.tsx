@@ -11,6 +11,7 @@ import { SelectField } from "@/ui/select-field";
 import { DataTable, type Order } from "@/ui/table";
 import { api } from "../console";
 import { Behind, useKept } from "../current";
+import { about } from "../about";
 import { go, replace, type Narrowed, type Place } from "../places";
 import { seen } from "../words";
 import { from } from "./blocks-field";
@@ -58,7 +59,7 @@ export function Ports({ place }: { place: Extract<Place, { at: "ports" }> }) {
 
   const ports = useKept(
     () => api.port.list({ range, machine, labels: narrowing.labels, tags: narrowing.tags }),
-    [{ changed: "port" }],
+    about.port,
     [range, machine, JSON.stringify(narrowing.labels), narrowing.tags.join(",")],
   );
   const rangesAnswer = useRanges();

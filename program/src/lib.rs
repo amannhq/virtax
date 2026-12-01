@@ -9,7 +9,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio_stream::wrappers::{TcpListenerStream, UnixListenerStream};
 use tokio_util::sync::CancellationToken;
 use tonic::transport::server::Router;
-use tonic::transport::{Channel, Endpoint, Uri};
+use tonic::transport::{Channel, Endpoint, Server, Uri};
 use tracing_subscriber::EnvFilter;
 
 const GRACE: Duration = Duration::from_secs(10);
@@ -134,10 +134,14 @@ fn bind_unix(at: &Path) -> io::Result<UnixListener> {
     }
 }
 
+pub fn server() -> Server {
+    Server::builder().http2_adaptive_window(Some(true))
+}
+
 pub fn tcp_channel(host: &str, port: u16) -> Result<Channel, Error> {
     let uri = format!("http://{}:{port}", bracketed(host));
     Endpoint::from_shared(uri.clone())
-        .map(|endpoint| endpoint.connect_lazy())
+        .map(|endpoint| endpoint.http2_adaptive_window(true).connect_lazy())
         .map_err(|_| Error::Address(uri))
 }
 

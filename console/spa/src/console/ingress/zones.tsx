@@ -8,6 +8,7 @@ import { PageHeading } from "@/ui/page-heading";
 import { DataTable, type Column } from "@/ui/table";
 import { api } from "../console";
 import { Behind, useKept } from "../current";
+import { about } from "../about";
 import { ZoneMark } from "../marks";
 import { go, type Place } from "../places";
 import { seen } from "../words";
@@ -30,7 +31,7 @@ const idOf = (zone: Zone) => zone.id;
 export function Zones({ place }: { place: Extract<Place, { at: "zones" }> }) {
   const { narrowing, narrow, order, sort, asked, keys } = useListed(place, "Domain");
   const [selected, select] = useState<Zone[]>([]);
-  const zones = useKept(() => api.zone.list({ ...asked }), [{ changed: "zone" }], keys);
+  const zones = useKept(() => api.zone.list({ ...asked }), about.zone, keys);
 
   return (
     <div className="flex flex-col">
