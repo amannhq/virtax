@@ -167,3 +167,61 @@ async fn trace_http(
     );
     response
 }
+
+#[cfg(test)]
+mod route_tests {
+    use axum::http::Method;
+
+    use super::ConsoleRoute;
+
+    #[test]
+    fn a_route_label_is_the_matched_pattern_or_spa() {
+        for (method, path, label) in [
+            (Method::POST, "/console/signIn", "/console/signIn"),
+            (Method::POST, "/console/signedIn", "/console/signedIn"),
+            (Method::POST, "/console/signOut", "/console/signOut"),
+            (Method::POST, "/console/ask", "/console/ask"),
+            (Method::POST, "/console/proving", "/console/proving"),
+            (Method::GET, "/live/follow", "/live/follow"),
+            (Method::GET, "/console/ask", "spa"),
+            (Method::GET, "/machines/mch_123?x=1", "spa"),
+            (Method::POST, "/anything/else", "spa"),
+            (Method::GET, "/", "spa"),
+        ] {
+            assert_eq!(
+                ConsoleRoute::of(&method, path).label(),
+                label,
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_question_routes_open_a_span() {
+        assert!(matches!(
+            ConsoleRoute::of(&Method::POST, "/console/ask"),
+            ConsoleRoute::Question(_)
+        ));
+        assert!(!matches!(
+            ConsoleRoute::of(&Method::GET, "/live/follow"),
+            ConsoleRoute::Question(_)
+        ));
+        assert!(!matches!(
+            ConsoleRoute::of(&Method::GET, "/"),
+            ConsoleRoute::Question(_)
+        ));
+    }
+
+    #[test]
+    fn an_unknown_method_is_one_label() {
+        let minted = Method::from_bytes(b"MINTED123").unwrap();
+        assert_eq!(
+            virtax_program::telemetry::http::method_name(&minted),
+            virtax_program::telemetry::grpc::OTHER
+        );
+        assert_eq!(
+            virtax_program::telemetry::http::method_name(&Method::POST),
+            "POST"
+        );
+    }
+}

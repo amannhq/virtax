@@ -101,12 +101,23 @@ pub(crate) fn generate_instance_id() -> String {
     )
 }
 
-fn virtax_log_filter() -> EnvFilter {
-    EnvFilter::try_from_env("VIRTAX_LOG").unwrap_or_else(|_| EnvFilter::new("info"))
+fn virtax_log() -> String {
+    std::env::var("VIRTAX_LOG").unwrap_or_default()
 }
 
-fn otlp_log_filter() -> EnvFilter {
-    let mut filter = virtax_log_filter();
+fn log_filter(directives: &str) -> EnvFilter {
+    EnvFilter::try_new(directives)
+        .ok()
+        .filter(|_| !directives.trim().is_empty())
+        .unwrap_or_else(|| EnvFilter::new("info"))
+}
+
+fn virtax_log_filter() -> EnvFilter {
+    log_filter(&virtax_log())
+}
+
+fn otlp_log_filter(directives: &str) -> EnvFilter {
+    let mut filter = log_filter(directives);
     for directive in EXPORTER_SILENCE_DIRECTIVES {
         if let Ok(parsed) = directive.parse() {
             filter = filter.add_directive(parsed);
@@ -145,8 +156,8 @@ pub fn init_vmm() -> VmmTelemetry {
     let trace_layer = tracing_opentelemetry::layer()
         .with_tracer(tracer)
         .with_filter(trace_span_filter());
-    let log_layer =
-        OpenTelemetryTracingBridge::new(&logger_provider).with_filter(otlp_log_filter());
+    let log_layer = OpenTelemetryTracingBridge::new(&logger_provider)
+        .with_filter(otlp_log_filter(&virtax_log()));
 
     tracing_subscriber::registry()
         .with(fmt_layer)
@@ -254,20 +265,45 @@ fn to_sdk_sampler(choice: SamplerChoice) -> Sampler {
 }
 
 #[cfg(feature = "otel")]
+pub(crate) fn layered<W>(
+    writer: W,
+    directives: &str,
+    service: Service,
+    tracer_provider: Option<&SdkTracerProvider>,
+    logger_provider: Option<&SdkLoggerProvider>,
+) -> impl tracing::Subscriber + Send + Sync + 'static
+where
+    W: for<'writer> tracing_subscriber::fmt::MakeWriter<'writer> + Send + Sync + 'static,
+{
+    use tracing_subscriber::Layer;
+
+    let fmt_layer = tracing_subscriber::fmt::layer()
+        .with_writer(writer)
+        .with_filter(log_filter(directives));
+    let trace_layer = tracer_provider.map(|provider| {
+        tracing_opentelemetry::layer()
+            .with_tracer(provider.tracer(service.as_str()))
+            .with_filter(trace_span_filter())
+    });
+    let log_layer = logger_provider.map(|provider| {
+        OpenTelemetryTracingBridge::new(provider).with_filter(otlp_log_filter(directives))
+    });
+    tracing_subscriber::registry()
+        .with(fmt_layer)
+        .with(trace_layer)
+        .with(log_layer)
+}
+
+#[cfg(feature = "otel")]
 pub fn init(
     service: Service,
     node: Option<&str>,
     config: Option<&TelemetryConfig>,
 ) -> Result<Telemetry, InitError> {
-    use tracing_subscriber::Layer;
-
     let resolved = config::resolve(config)?;
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_writer(io::stderr)
-        .with_filter(virtax_log_filter());
 
     let Resolved::Enabled(settings) = resolved else {
-        tracing_subscriber::registry().with(fmt_layer).init();
+        layered(io::stderr, &virtax_log(), service, None, None).init();
         return Ok(Telemetry {
             tracer_provider: None,
             meter_provider: None,
@@ -339,22 +375,14 @@ pub fn init(
         None
     };
 
-    let trace_layer = tracer_provider.as_ref().map(|provider| {
-        let tracer = provider.tracer(service.as_str());
-        tracing_opentelemetry::layer()
-            .with_tracer(tracer)
-            .with_filter(trace_span_filter())
-    });
-
-    let log_layer = logger_provider
-        .as_ref()
-        .map(|provider| OpenTelemetryTracingBridge::new(provider).with_filter(otlp_log_filter()));
-
-    tracing_subscriber::registry()
-        .with(fmt_layer)
-        .with(trace_layer)
-        .with(log_layer)
-        .init();
+    layered(
+        io::stderr,
+        &virtax_log(),
+        service,
+        tracer_provider.as_ref(),
+        logger_provider.as_ref(),
+    )
+    .init();
 
     Ok(Telemetry {
         tracer_provider,

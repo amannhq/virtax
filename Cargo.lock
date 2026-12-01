@@ -5167,6 +5167,7 @@ dependencies = [
  "libc",
  "openraft",
  "opentelemetry",
+ "opentelemetry_sdk",
  "prost",
  "prost-types",
  "protox",

@@ -916,3 +916,106 @@ async fn grpc_server_layer_enforces_trust_boundary_and_failure_span_status() {
 
     stop.cancel();
 }
+
+#[derive(Clone, Default)]
+struct Written(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Written {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("written").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for Written {
+    type Writer = Self;
+
+    fn make_writer(&'writer self) -> Self {
+        self.clone()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn init_filters_stderr_and_otlp_logs_by_virtax_log_but_never_spans() {
+    let (addr, captured, stop) = start_grpc_collector().await;
+    let settings = settings_for(format!("http://{addr}"), Protocol::Grpc);
+    let gate = WarnGate::default();
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_span_processor(
+            BatchSpanProcessor::builder(
+                build_span_exporter(&settings, gate.clone()).expect("span exporter"),
+                Tokio,
+            )
+            .build(),
+        )
+        .build();
+    let logger_provider = SdkLoggerProvider::builder()
+        .with_log_processor(
+            BatchLogProcessor::builder(
+                build_log_exporter(&settings, gate).expect("log exporter"),
+                Tokio,
+            )
+            .build(),
+        )
+        .build();
+    let written = Written::default();
+    let subscriber = crate::telemetry::setup::layered(
+        written.clone(),
+        "warn",
+        Service::Worker,
+        Some(&tracer_provider),
+        Some(&logger_provider),
+    );
+    tracing::subscriber::with_default(subscriber, || {
+        let span =
+            tracing::info_span!(parent: None, "virtax.test.info", otel.name = "virtax.test.info");
+        let _entered = span.enter();
+        tracing::info!("left out below warn");
+        tracing::warn!("kept at warn");
+    });
+    tracer_provider.force_flush().expect("flush traces");
+    logger_provider.force_flush().expect("flush logs");
+
+    let stderr = String::from_utf8(written.0.lock().expect("written").clone()).expect("text");
+    assert!(stderr.contains("kept at warn"), "{stderr}");
+    assert!(!stderr.contains("left out below warn"), "{stderr}");
+
+    let spans: Vec<String> = captured
+        .traces
+        .lock()
+        .expect("traces")
+        .iter()
+        .flat_map(|(_, request)| &request.resource_spans)
+        .flat_map(|rs| &rs.scope_spans)
+        .flat_map(|ss| &ss.spans)
+        .map(|span| span.name.clone())
+        .collect();
+    assert_eq!(
+        spans,
+        ["virtax.test.info"],
+        "an info span is exported under VIRTAX_LOG=warn"
+    );
+
+    let bodies: Vec<String> = captured
+        .logs
+        .lock()
+        .expect("logs")
+        .iter()
+        .flat_map(|(_, request)| &request.resource_logs)
+        .flat_map(|rl| &rl.scope_logs)
+        .flat_map(|sl| &sl.log_records)
+        .filter_map(|record| match record.body.as_ref()?.value.as_ref()? {
+            ProtoVal::StringValue(body) => Some(body.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bodies, ["kept at warn"]);
+
+    let _ = tracer_provider.shutdown();
+    let _ = logger_provider.shutdown();
+    stop.cancel();
+}
