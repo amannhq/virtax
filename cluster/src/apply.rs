@@ -407,9 +407,7 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
             update(&mut state.machines[at], change.described)
         }
         Change::RemoveMachine(change) => remove_machine(state, change),
-        Change::StartMachine(change) => {
-            want(state, &change.machine, &[Phase::Stopped], Phase::Running)
-        }
+        Change::StartMachine(change) => start(state, change),
         Change::StopMachine(change) => {
             let answer = want(
                 state,
@@ -1694,6 +1692,22 @@ fn want(state: &mut proto::State, id: &str, from: &[Phase], to: Phase) -> Applie
     Ok(wanted(machine))
 }
 
+fn start(state: &mut proto::State, change: proto::StartMachine) -> Applied {
+    if !change.on.is_empty() {
+        worker_at(state, &change.on)?;
+    }
+    want(state, &change.machine, &[Phase::Stopped], Phase::Running)?;
+    let at = machine_at(state, &change.machine)?;
+    let machine = &mut state.machines[at];
+    if !change.on.is_empty() {
+        machine.on = Some(change.on);
+    }
+    Ok(wanted(machine))
+}
+
+#[cfg(test)]
+mod start_tests;
+
 #[cfg(test)]
 mod stop_tests;
 
@@ -2513,7 +2527,7 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     if short && machine.phase == machine.wanted {
         machine.waiting = None;
     }
-    if to == Phase::Hibernated {
+    if matches!(to, Phase::Hibernated | Phase::Stopped) {
         machine.on = None;
     }
     if to == Phase::Stopped {
