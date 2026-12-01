@@ -604,6 +604,7 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
             at: segment.at,
             by: by.into(),
         };
+        state.occupied.insert((placed.on.clone(), placed.at));
         match layer_name(layer) {
             Some(AnyLayer::Disk(name)) => {
                 state
@@ -988,6 +989,57 @@ mod tests {
             .unwrap();
         assert_ne!(placed.at, 0);
         assert_eq!(state.state_segments(&point).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_segment_the_cluster_holds_for_something_gone_is_never_granted_again() {
+        let held = |at: u64, point: &str| cluster::Segment {
+            on: "storage-1".into(),
+            at,
+            r#use: Some(segment::Use::Held(segment::Held {
+                by: "worker-1".into(),
+                layer: Some(cluster::StoredLayerName {
+                    name: Some(stored_layer_name::Name::State(point.into())),
+                }),
+            })),
+        };
+        let agreed = cluster::State {
+            machines: vec![cluster::Placed {
+                id: "mch_a".into(),
+                from: Some("pnt_a".into()),
+                ..Default::default()
+            }],
+            taken: vec![cluster::PointTaken {
+                point: "pnt_a".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let segment = from_cluster(&agreed, &fitted()).segment;
+        let agreed = cluster::State {
+            segments: vec![held(0, "pnt_gone"), held(segment, "pnt_a")],
+            ..agreed
+        };
+        let mut state = from_cluster(&agreed, &fitted());
+        state.pools = vec![Stretch {
+            on: "storage-1".into(),
+            from: 0,
+            to: 3 * segment,
+        }];
+        let placed = state
+            .grant(
+                &AnyLayer::State("pnt_a".into()),
+                &NodeName::from("worker-1"),
+            )
+            .unwrap();
+        assert_eq!(placed.at, 2 * segment);
+        assert!(matches!(
+            state.grant(
+                &AnyLayer::State("pnt_a".into()),
+                &NodeName::from("worker-1")
+            ),
+            Err(Refused::PoolFull)
+        ));
     }
 
     #[test]

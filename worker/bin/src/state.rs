@@ -193,6 +193,8 @@ pub struct State {
     pub failed: BTreeMap<VolumeName, String>,
     #[serde(default)]
     pub images: BTreeSet<LayerName>,
+    #[serde(default)]
+    pub occupied: BTreeSet<(PoolVolumeName, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,6 +365,7 @@ impl State {
             making: BTreeMap::new(),
             failed: BTreeMap::new(),
             images: BTreeSet::new(),
+            occupied: BTreeSet::new(),
         }
     }
 
@@ -474,6 +477,7 @@ impl State {
             .chain(self.memory.values().flat_map(|layer| &layer.segments))
             .chain(self.points.values().flat_map(|point| &point.segments))
             .map(|placed| (&placed.on, placed.at))
+            .chain(self.occupied.iter().map(|(on, at)| (on, *at)))
             .collect()
     }
 
