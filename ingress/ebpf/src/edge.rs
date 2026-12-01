@@ -57,7 +57,7 @@ fn decide(ctx: &TcContext, config: &Config) -> Outcome {
     maps::entered(&entered, back(flow.destination));
     match place {
         Place::Here { ifindex } => {
-            maps::through(&entered, config.this);
+            maps::through(&entered, config.underlay);
             maps::seen(machine.address);
             Outcome::redirect(ifindex, machine.address)
         }

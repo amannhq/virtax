@@ -90,8 +90,8 @@ fn isolated<T: Send>(name: &str, test: impl FnOnce(Settings) -> T + Send) -> T {
                 // SAFETY: unshare touches no memory; CLONE_NEWNET moves only this thread to a network namespace of its own.
                 let unshared = unsafe { libc::unshare(libc::CLONE_NEWNET) };
                 assert_eq!(unshared, 0, "unshare: {}", io::Error::last_os_error());
-                std::fs::write("/proc/sys/net/ipv4/conf/all/rp_filter", "0")
-                    .expect("the namespace's own check of the way back is off");
+                std::fs::write("/proc/sys/net/ipv4/conf/all/rp_filter", "1")
+                    .expect("the namespace checks every packet's way back strictly");
                 let mut netlink = Netlink::open().expect("a netlink socket");
                 let lo = system::index("lo").expect("lo");
                 netlink.set(lo, Change::Up).expect("lo up");
@@ -216,10 +216,6 @@ fn open_makes_the_devices_pins_the_maps_and_links_and_writes_the_configuration()
         ] {
             assert!(pins.join(name).exists(), "{name} is pinned");
         }
-        let rp_filter =
-            std::fs::read_to_string(format!("/proc/sys/net/ipv4/conf/{TUNNEL}/rp_filter"))
-                .expect("rp_filter");
-        assert_eq!(rp_filter.trim(), "0");
         let map = network
             .ebpf
             .map_mut(names::CONFIG)
@@ -234,7 +230,9 @@ fn open_makes_the_devices_pins_the_maps_and_links_and_writes_the_configuration()
                 gateway: GATEWAY.octets(),
                 mask: [255, 255, 0, 0],
                 this: THIS.octets(),
+                underlay: THIS.octets(),
                 tunnel,
+                device,
                 mtu: 1450,
                 servers: 2,
                 flags: 0,
@@ -296,9 +294,6 @@ fn a_tap_carries_its_net_and_untap_takes_it_all_away() {
             !ipv6.lines().any(|line| line.ends_with(" vx-tap-1")),
             "the tap makes no IPv6 address of its own: {ipv6}"
         );
-        let rp_filter = std::fs::read_to_string("/proc/sys/net/ipv4/conf/vx-tap-1/rp_filter")
-            .expect("rp_filter");
-        assert_eq!(rp_filter.trim(), "0");
         assert_eq!(
             attached(index, TcAttachType::Ingress),
             [kernel_name("at_the_machine")]
@@ -973,5 +968,102 @@ fn the_host_and_a_machine_reach_each_other_through_its_tap() {
         let seen = network.seen().expect("seen");
         assert_eq!(seen.len(), 1);
         assert!(seen[0].1 < Duration::from_secs(3));
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_host_hears_a_machine_on_another_worker_through_the_tunnel_under_a_strict_check() {
+    isolated("tunnel-host", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let name = tap("vx-tunhost");
+        network
+            .tap(&name, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        network.apply(&routes(&name)).expect("apply");
+        let lo = system::index("lo").expect("lo");
+        network
+            .netlink
+            .add_address(lo, OTHER)
+            .expect("the other worker's address, to wrap from");
+
+        let service = std::net::UdpSocket::bind((THIS, 9997)).expect("a service on the host");
+        service
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .expect("a timeout");
+        let remote = Ipv4Addr::new(10, 1, 2, 4);
+        let mut inner = udp_frame((remote, 4444), (THIS, 9997), b"through the tunnel")
+            [VIRTIO_NET_HEADER..]
+            .to_vec();
+        inner[..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x99]);
+        let vni = maps::wrapped::NORMAL.to_be_bytes();
+        let mut wrapped = vec![0, 0, 0x65, 0x58, vni[1], vni[2], vni[3], 0];
+        wrapped.extend(inner);
+        let other = std::net::UdpSocket::bind((OTHER, 0)).expect("a socket on the other worker");
+        let mut buffer = [0; 64];
+        let heard = (0..10).find_map(|_| {
+            other
+                .send_to(&wrapped, (THIS, maps::GENEVE_PORT))
+                .expect("sent wrapped");
+            service.recv_from(&mut buffer).ok()
+        });
+        let (read, from) = heard.expect("the host hears the machine on the other worker");
+        assert_eq!(&buffer[..read], b"through the tunnel");
+        assert_eq!(from, (remote, 4444).into());
+    });
+}
+
+fn forwarded() -> u64 {
+    let snmp = std::fs::read_to_string("/proc/thread-self/net/snmp").expect("the snmp counters");
+    let mut lines = snmp.lines().filter(|line| line.starts_with("Ip:"));
+    let names = lines.next().expect("the names");
+    let values = lines.next().expect("the values");
+    names
+        .split_whitespace()
+        .zip(values.split_whitespace())
+        .find(|(name, _)| *name == "ForwDatagrams")
+        .and_then(|(_, value)| value.parse().ok())
+        .expect("ForwDatagrams")
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn what_a_machine_sends_to_the_outside_is_forwarded_under_a_strict_check() {
+    isolated("outside-strict", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let name = tap("vx-strict");
+        let address = Ipv4Addr::new(10, 1, 2, 3);
+        network.tap(&name, address).expect("the tap");
+        network.apply(&routes(&name)).expect("apply");
+        std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").expect("forwarding on");
+        let far = Ipv4Addr::new(198, 51, 100, 9);
+        network
+            .netlink
+            .make_pair("vx-out", "vx-outp")
+            .expect("a card to the outside");
+        for card in ["vx-out", "vx-outp"] {
+            let index = system::index(card).expect("the card");
+            network.netlink.set(index, Change::Up).expect("up");
+        }
+        let card = system::index("vx-out").expect("the card");
+        let near = Ipv4Addr::new(198, 51, 100, 1);
+        network.netlink.add_address(card, near).expect("an address");
+        network
+            .netlink
+            .add_route(card, far, near)
+            .expect("a route to the outside");
+        let machine = system::queue(&name).expect("a queue of the tap, as a vmm opens it");
+
+        let before = forwarded();
+        let frame = udp_frame((address, 4444), (far, 9999), b"to the outside");
+        let sent = (0..10).any(|_| {
+            std::io::Write::write_all(&mut &machine, &frame).expect("the machine sends");
+            std::thread::sleep(Duration::from_millis(100));
+            forwarded() > before
+        });
+        assert!(
+            sent,
+            "the host forwards what the machine sends to the outside"
+        );
     });
 }

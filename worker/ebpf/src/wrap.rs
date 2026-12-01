@@ -21,7 +21,7 @@ pub fn wrap(ctx: &TcContext, config: &Config, remote: Address, wrapped: u32) -> 
     key.tunnel_id = wrapped;
     key.__bindgen_anon_1.remote_ipv4 = u32::from_be_bytes(remote);
     key.tunnel_ttl = TTL;
-    key.__bindgen_anon_3.local_ipv4 = u32::from_be_bytes(config.this);
+    key.__bindgen_anon_3.local_ipv4 = u32::from_be_bytes(config.underlay);
     // SAFETY: the context is the program's own skb, and the key is a live stack value of the size given.
     let set = unsafe {
         bpf_skb_set_tunnel_key(

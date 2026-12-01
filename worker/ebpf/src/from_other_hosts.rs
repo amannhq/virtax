@@ -33,7 +33,7 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 2]) -> Decision {
     let destination = packet.ip.destination;
     let Some(net) = maps::net(destination) else {
         return if maps::is_this_host(destination) {
-            Decision::Host
+            deliver::to_the_host(frame, config)
         } else {
             Decision::Drop(Reason::NoRoute)
         };

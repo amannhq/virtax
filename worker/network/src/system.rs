@@ -2,7 +2,7 @@ use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use crate::{Error, TapName};
@@ -14,16 +14,6 @@ pub(crate) fn index(name: &str) -> Option<u32> {
     (index != 0).then_some(index)
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Sysctl<'a> {
-    ReversePath { device: &'a str },
-}
-
-fn checks_no_way_back() -> bool {
-    std::fs::read_to_string("/proc/sys/net/ipv4/conf/all/rp_filter")
-        .is_ok_and(|value| value.trim() == "0")
-}
-
 pub(crate) fn look_at_the_host() {
     let read = |path: &str| {
         std::fs::read_to_string(path)
@@ -32,11 +22,6 @@ pub(crate) fn look_at_the_host() {
     };
     if read("/proc/sys/net/ipv4/ip_forward").as_deref() != Some("1") {
         tracing::warn!("ip forwarding is off: machines cannot reach the outside through this host");
-    }
-    if read("/proc/sys/net/ipv4/conf/all/rp_filter").as_deref() != Some("0") {
-        tracing::warn!(
-            "the host checks every packet's way back (conf.all.rp_filter is not 0): what a machine sends to the host or the outside is dropped"
-        );
     }
 }
 
@@ -49,23 +34,6 @@ pub(crate) fn look_at_the_tunnel(device: &str) {
             "forwarding is off on the tunnel: what machines send back cannot go out of the edge"
         );
     }
-}
-
-pub(crate) fn set(setting: Sysctl<'_>) -> Result<(), Error> {
-    if !checks_no_way_back() {
-        return Ok(());
-    }
-    let (path, value) = match setting {
-        Sysctl::ReversePath { device } => (
-            PathBuf::from(format!("/proc/sys/net/ipv4/conf/{device}/rp_filter")),
-            "0",
-        ),
-    };
-    std::fs::write(&path, value).map_err(|source| Error::File {
-        action: "writing",
-        path,
-        source,
-    })
 }
 
 pub(crate) fn make_tap(name: &TapName) -> Result<(), Error> {
