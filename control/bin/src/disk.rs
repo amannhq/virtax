@@ -1,4 +1,3 @@
-use sha2::{Digest, Sha256};
 use tonic::{Request, Response, Status};
 use virtax_cluster::proto::{
     CopyDisk, CreateDisk, DiskFromImage, DiskFromUrl, GrowDisk, ImageCredentials, RemoveDisk,
@@ -24,15 +23,6 @@ pub fn no_such_disk(disk: &str) -> Status {
             disk: disk.to_owned(),
         },
     )
-}
-
-pub fn image_layer(image: &str) -> String {
-    let digest = Sha256::digest(image.as_bytes());
-    let mut name = String::from("image-");
-    for byte in &digest[..12] {
-        name.push_str(&format!("{byte:02x}"));
-    }
-    name
 }
 
 #[tonic::async_trait]
@@ -77,7 +67,6 @@ impl Service for Api {
         self.propose(Change::DiskFromImage(DiskFromImage {
             id: new_id(Kind::Disk),
             made: Some(now()),
-            image_layer: image_layer(&request.image),
             image: request.image,
             credentials,
             described: request.described,

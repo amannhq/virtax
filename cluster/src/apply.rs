@@ -880,6 +880,7 @@ fn create_disk(state: &mut proto::State, change: proto::CreateDisk) -> Applied {
         disk: disk.id.clone(),
         from: Some(proto::making::From::Empty(change.size)),
         credentials: None,
+        digest: String::new(),
     });
     Ok(new_disk(
         state,
@@ -896,7 +897,6 @@ fn disk_from_image(state: &mut proto::State, change: proto::DiskFromImage) -> Ap
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
-    given(&change.image_layer, "the image's layer")?;
     given(&change.live, "the disk's live layer")?;
     if let Some(proto::image_credentials::Password::Secret(secret)) = change
         .credentials
@@ -909,17 +909,19 @@ fn disk_from_image(state: &mut proto::State, change: proto::DiskFromImage) -> Ap
         disk: change.id.clone(),
         from: Some(proto::making::From::Image(change.image)),
         credentials: change.credentials,
+        digest: String::new(),
     });
     let disk = model::Disk {
         id: change.id,
         made: change.made,
         ..Default::default()
     };
-    let chain = vec![
-        chain_layer(&change.image_layer, Is::Frozen),
-        chain_layer(&change.live, Is::Live),
-    ];
-    Ok(new_disk(state, disk, by, chain))
+    Ok(new_disk(
+        state,
+        disk,
+        by,
+        vec![chain_layer(&change.live, Is::Live)],
+    ))
 }
 
 fn disk_from_url(state: &mut proto::State, change: proto::DiskFromUrl) -> Applied {
@@ -932,6 +934,7 @@ fn disk_from_url(state: &mut proto::State, change: proto::DiskFromUrl) -> Applie
         disk: change.id.clone(),
         from: Some(proto::making::From::Url(change.url)),
         credentials: None,
+        digest: String::new(),
     });
     let disk = model::Disk {
         id: change.id,
@@ -1098,6 +1101,7 @@ fn remove_disk(state: &mut proto::State, change: proto::RemoveDisk) -> Applied {
         }
         .into());
     }
+    images::removed_disk(state, &change.disk);
     state.disks.remove(at);
     state.volumes.retain(|volume| volume.name != change.disk);
     state.making.retain(|making| making.disk != change.disk);
@@ -2034,33 +2038,10 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
             noted()
         }
         Some(Reported::Kept(point)) => kept(state, point),
-        Some(Reported::Ready(ready)) => {
-            let at = disk_at(state, &ready.disk)?;
-            state.making.retain(|making| making.disk != ready.disk);
-            if ready.size != 0
-                && let Some(volume) = volume_at(state, &ready.disk)
-            {
-                state.volumes[volume].size = ready.size;
-            }
-            let disk = &mut state.disks[at];
-            disk.ready = true;
-            disk.failed = None;
-            if ready.size != 0 {
-                disk.size = ready.size;
-            }
-            if ready.says.is_some() {
-                disk.says = ready.says;
-            }
-            Ok(Answer::of(disk))
-        }
-        Some(Reported::Failed(failed)) => {
-            let at = disk_at(state, &failed.failed)?;
-            state.making.retain(|making| making.disk != failed.failed);
-            let disk = &mut state.disks[at];
-            disk.ready = false;
-            disk.failed = Some(failed.why);
-            Ok(Answer::of(disk))
-        }
+        Some(Reported::Ready(ready)) => images::disk_ready(state, ready),
+        Some(Reported::Failed(failed)) => images::disk_failed(state, failed),
+        Some(Reported::Resolved(resolved)) => images::resolved(state, resolved),
+        Some(Reported::Unreadable(unreadable)) => images::unreadable(state, unreadable),
         Some(Reported::Taken(taken)) => {
             given(&taken.point, "the point that was taken")?;
             let of = taken
@@ -2211,6 +2192,7 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     Ok(answer)
 }
 
+mod images;
 mod public;
 
 pub use public::{Block, covers, dns_name, under};
@@ -2802,7 +2784,6 @@ mod tests {
                 image: String::from("alpine"),
                 credentials: None,
                 described: None,
-                image_layer: String::from("alpine-layer"),
                 live: String::from("l1"),
             })),
         ));

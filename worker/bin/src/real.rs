@@ -803,6 +803,7 @@ mod tests {
                 disk: "dsk_a".into(),
                 from: Some(cluster::making::From::Image("alpine".into())),
                 credentials: None,
+                digest: String::new(),
             }],
             ..Default::default()
         };
@@ -947,6 +948,7 @@ mod tests {
             disk: disk.into(),
             from: Some(cluster::making::From::Image(from.into())),
             credentials: None,
+            digest: String::new(),
         };
         let agreed = cluster::State {
             volumes: vec![
