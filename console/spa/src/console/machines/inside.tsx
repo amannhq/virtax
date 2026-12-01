@@ -73,6 +73,7 @@ export function Inside({ machine }: { machine: Placed }) {
             "Working directory": (it) => it.workdir,
             User: (it) => it.user,
             "When it ends": (it) => ending(it.whenItEnds),
+            "Stop signal": (it) => it.stopSignal,
           }}
         />
       </Section>

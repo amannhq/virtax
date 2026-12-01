@@ -33,6 +33,7 @@ export type ImageSays = {
   env: Record<string, string>;
   workdir?: string;
   user?: string;
+  stopSignal?: string;
 };
 
 export type Disk = {
@@ -93,6 +94,7 @@ export type Run = {
   args?: string[];
   workdir?: string;
   user?: string;
+  stopSignal?: string;
   whenItEnds?: "stop" | "restart" | "restart-on-failure";
 };
 
