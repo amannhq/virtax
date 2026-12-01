@@ -385,6 +385,10 @@ pub enum Change {
         machine: MachineId,
         why: String,
     },
+    Waiting {
+        machine: MachineId,
+        why: String,
+    },
 }
 
 impl State {
@@ -791,6 +795,11 @@ impl State {
                     .moving = None;
                 Ok(())
             }
+            Change::Waiting { machine, .. } => self
+                .machines
+                .get(machine)
+                .map(|_| ())
+                .ok_or_else(|| Refused::NoSuchMachine(machine.clone())),
         }
     }
 

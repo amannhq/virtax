@@ -19,15 +19,77 @@ use crate::proto::{
 use crate::raft::{Proposal, Raft, id};
 use crate::{Position, ports};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("no control node is leading right now")]
-pub struct NoLeader;
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NotProposed {
+    #[error("no control node is leading right now")]
+    NoLeader,
+    #[error("the change may or may not have been made: {0}")]
+    Unknown(String),
+}
+
+const PROPOSED: &str = "virtax-proposed";
+
+impl NotProposed {
+    pub fn status(&self) -> Status {
+        let mut status = Status::unavailable(self.to_string());
+        let said = match self {
+            Self::NoLeader => "no",
+            Self::Unknown(_) => "unknown",
+        };
+        status
+            .metadata_mut()
+            .insert(PROPOSED, tonic::metadata::MetadataValue::from_static(said));
+        status
+    }
+}
+
+pub fn never_proposed(status: &Status) -> bool {
+    let said_no = status
+        .metadata()
+        .get(PROPOSED)
+        .is_some_and(|said| said.as_bytes() == b"no");
+    said_no || never_sent(status)
+}
+
+fn never_sent(status: &Status) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(status);
+    while let Some(error) = cause {
+        if let Some(io) = error.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::ConnectionRefused
+        {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
+
+fn written(
+    error: &openraft::errors::RaftError<
+        crate::raft::Types,
+        openraft::errors::ClientWriteError<crate::raft::Types>,
+    >,
+) -> NotProposed {
+    use openraft::errors::{ClientWriteError, RaftError};
+    match error {
+        RaftError::APIError(
+            ClientWriteError::ForwardToLeader(_)
+            | ClientWriteError::ChangeMembershipError(_)
+            | ClientWriteError::PreconditionFailed(_),
+        ) => NotProposed::NoLeader,
+        RaftError::APIError(ClientWriteError::LogEntryDiscarded(_)) | RaftError::Fatal(_) => {
+            NotProposed::Unknown(error.to_string())
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Usage {
     pub load: f64,
     pub cpu: f64,
     pub memory: f64,
+    pub cpus: u32,
+    pub memory_total: u64,
 }
 
 type Up = NodesClient<InterceptedService<Channel, Carry>>;
@@ -64,7 +126,10 @@ impl Proposer {
         &self.from
     }
 
-    pub async fn propose(&self, change: Change) -> Result<(Position, Option<Outcome>), NoLeader> {
+    pub async fn propose(
+        &self,
+        change: Change,
+    ) -> Result<(Position, Option<Outcome>), NotProposed> {
         self.propose_from(self.from.as_str(), change).await
     }
 
@@ -72,7 +137,7 @@ impl Proposer {
         &self,
         from: &str,
         change: Change,
-    ) -> Result<(Position, Option<Outcome>), NoLeader> {
+    ) -> Result<(Position, Option<Outcome>), NotProposed> {
         let proposal = Proposal {
             from: from.to_owned(),
             change: change.encode_to_vec(),
@@ -86,7 +151,7 @@ impl Proposer {
                 .map(|written| (Position(written.data.at), written.data.outcome))
                 .map_err(|error| {
                     tracing::warn!(%error, "a change was not agreed");
-                    NoLeader
+                    written(&error)
                 });
         }
         let leader = match &self.raft {
@@ -115,10 +180,16 @@ impl Proposer {
                         .flatten();
                     return Ok((Position(answer.at), outcome));
                 }
-                Err(status) => tracing::debug!(%status, "a control node did not take a change"),
+                Err(status) if never_proposed(&status) => {
+                    tracing::debug!(%status, "a control node did not take a change");
+                }
+                Err(status) => {
+                    tracing::warn!(%status, "a control node may or may not have taken a change");
+                    return Err(NotProposed::Unknown(status.message().to_owned()));
+                }
             }
         }
-        Err(NoLeader)
+        Err(NotProposed::NoLeader)
     }
 }
 
@@ -276,15 +347,15 @@ impl nodes_server::Nodes for Nodes {
             .proposer
             .raft
             .as_ref()
-            .ok_or_else(|| Status::unavailable(NoLeader.to_string()))?;
+            .ok_or_else(|| NotProposed::NoLeader.status())?;
         if !raft.is_leader() {
-            return Err(Status::unavailable(NoLeader.to_string()));
+            return Err(NotProposed::NoLeader.status());
         }
         let (at, outcome) = self
             .proposer
             .propose_from(&request.from, change)
             .await
-            .map_err(|error| Status::unavailable(error.to_string()))?;
+            .map_err(|error| error.status())?;
         let outcome = outcome
             .map(|outcome| serde_json::to_vec(&outcome))
             .transpose()
@@ -301,13 +372,44 @@ impl nodes_server::Nodes for Nodes {
         let usage = request.usage.unwrap_or_default();
         if let Ok(mut known) = self.usage.lock() {
             known.insert(
-                request.from,
+                request.from.clone(),
                 Usage {
                     load: usage.load,
                     cpu: usage.cpu,
                     memory: usage.memory,
+                    cpus: usage.cpus,
+                    memory_total: usage.memory_total,
                 },
             );
+        }
+        let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
+        let told = (usage.cpus, usage.memory_total);
+        let recorded = self
+            .repository
+            .agreed()
+            .1
+            .members
+            .iter()
+            .find(|member| {
+                matches!(
+                    member.node.as_ref().and_then(|node| node.kind.as_ref()),
+                    Some(crate::proto::learner::Kind::Worker(worker)) if worker.name == request.from
+                )
+            })
+            .map(|member| (member.cpus, member.memory_total));
+        if leading && told != (0, 0) && recorded.is_some_and(|recorded| recorded != told) {
+            let change = Change {
+                change: Some(crate::proto::change::Change::Capacity(
+                    crate::proto::Capacity {
+                        node: request.from.clone(),
+                        cpus: usage.cpus,
+                        memory_total: usage.memory_total,
+                    },
+                )),
+            };
+            if let Err(error) = self.proposer.propose(change).await {
+                tracing::warn!(%error, node = request.from, "the worker's size is not recorded");
+            }
         }
         Ok(Response::new(UsageAnswer {}))
     }
@@ -424,3 +526,7 @@ pub(crate) fn nodes(
         builds: Mutex::default(),
     }
 }
+
+#[cfg(test)]
+#[path = "proposer_tests.rs"]
+mod tests;

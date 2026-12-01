@@ -88,11 +88,6 @@ fn placed() -> Placed {
             services: Vec::new(),
         }),
         ended: None,
-        idle: Some(model::Idle {
-            pause_after: Some(600),
-            hibernate_after: None,
-            wake_on_connection: Some(true),
-        }),
         on: Some("worker-1".to_owned()),
         phase: model::Phase::Stopped.into(),
         wanted: model::Phase::Running.into(),
@@ -132,6 +127,12 @@ impl m::machine_server::Machine for Fake {
         let machine = request.into_inner().machine;
         if machine == "m-1" {
             Ok(Response::new(placed()))
+        } else if machine == "m-waiting" {
+            Ok(Response::new(Placed {
+                id: machine,
+                waiting: Some("no worker has room for it".to_owned()),
+                ..placed()
+            }))
         } else if machine == "m-moving" {
             Ok(Response::new(Placed {
                 id: machine,
@@ -816,4 +817,19 @@ async fn get_shows_where_a_machine_is_moving_to() {
     );
     let output = vx(api, &["machine", "get", "m-1"], b"").await;
     assert!(!text(&output.stdout).contains("Moving to"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_says_what_a_machine_is_waiting_for() {
+    let api = serve(45).await;
+    let output = vx(api, &["machine", "get", "m-waiting"], b"").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout)
+            .contains("Phase: stopped → running\n Waiting for: no worker has room for it\n"),
+        "{}",
+        text(&output.stdout)
+    );
+    let output = vx(api, &["machine", "get", "m-1"], b"").await;
+    assert!(!text(&output.stdout).contains("Waiting for"));
 }

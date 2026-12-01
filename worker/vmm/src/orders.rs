@@ -145,7 +145,7 @@ fn ungained(at: &str, error: Ungained) -> Status {
             &proto::AlreadyThere { at: at.to_owned() },
         ),
         Ungained::Full(_) => Status::resource_exhausted(error.to_string()),
-        Ungained::Unreadable { .. } => {
+        Ungained::Unreadable(_) | Ungained::Special { .. } => {
             Status::invalid_argument(format!("{:#}", anyhow::Error::from(error)))
         }
         Ungained::Unwritable(_) => Status::internal(format!("{:#}", anyhow::Error::from(error))),
@@ -231,7 +231,12 @@ impl Shared {
         });
     }
 
-    fn boot(self: &Arc<Self>, held: &mut Held, state: Option<&Saved>) -> anyhow::Result<()> {
+    fn boot(
+        self: &Arc<Self>,
+        held: &mut Held,
+        state: Option<&Saved>,
+        paused: bool,
+    ) -> anyhow::Result<()> {
         let run = self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let named: Vec<&str> = held
             .fittings
@@ -259,12 +264,13 @@ impl Shared {
             out: self.out.clone(),
             endings,
         };
+        let start = if paused { Vm::start_paused } else { Vm::start };
         let vm = match state {
-            None => Vm::start(setup, Beginning::Boot)?,
+            None => start(setup, Beginning::Boot)?,
             Some(saved) => {
                 let state = crate::saved::decode(&saved.0)
                     .map_err(|error| anyhow::anyhow!("the state cannot be read: {error}"))?;
-                Vm::start(setup, Beginning::Carry(&state))?
+                start(setup, Beginning::Carry(&state))?
             }
         };
         let mut told = vm.told();
@@ -318,7 +324,7 @@ impl Shared {
         match ending {
             Ending::Reset => {
                 tracing::info!(machine = %held.machine.id, "the machine restarts itself");
-                if let Err(error) = self.boot(held, None) {
+                if let Err(error) = self.boot(held, None, false) {
                     tracing::error!(
                         error = format!("{error:#}"),
                         "the machine cannot start again"
@@ -453,8 +459,9 @@ impl vmm_server::Vmm for Orders {
 
     async fn start(
         &self,
-        _request: Request<proto::StartRequest>,
+        request: Request<proto::StartRequest>,
     ) -> Result<Response<proto::Busy>, Status> {
+        let paused = request.into_inner().paused.unwrap_or(false);
         let runtime = tokio::runtime::Handle::current();
         self.blocking(move |shared| {
             let _entered = runtime.enter();
@@ -466,11 +473,15 @@ impl vmm_server::Vmm for Orders {
                 return Err(wrong_phase(held.phase));
             }
             let state = held.fittings.state.take();
-            if let Err(error) = shared.boot(held, state.as_ref()) {
+            if let Err(error) = shared.boot(held, state.as_ref(), paused) {
                 held.fittings.state = state;
                 return Err(cannot_start(format!("{error:#}")));
             }
-            held.phase = Phase::Running;
+            held.phase = if paused {
+                Phase::Paused
+            } else {
+                Phase::Running
+            };
             let reply = busy(held);
             shared.publish(&holding);
             Ok(Response::new(reply))

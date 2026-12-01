@@ -253,6 +253,7 @@ export function machineOut(wire: W, around: Around): Machine {
     ...(present(wire, "moving") && wire["moving"] ? { moving: wire["moving"] } : {}),
     phase: phaseOut(wire["phase"]),
     wanted: phaseOut(wire["wanted"]),
+    ...(present(wire, "waiting") && wire["waiting"] ? { waiting: wire["waiting"] } : {}),
   };
   if (shape.kind === "efi") return { ...common, kind: "efi" };
   const inside: W = wire["inside"] ?? {};

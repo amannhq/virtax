@@ -153,6 +153,7 @@ async fn machine(
                     size: 0,
                     says: None,
                 })),
+                ..Default::default()
             })),
         }),
     })
@@ -194,7 +195,6 @@ async fn machine(
                 })),
             }],
             on: None,
-            idle: None,
         })
         .await
         .expect("the machine is made")

@@ -340,6 +340,7 @@ pub fn machine_item(machine: &Placed) -> View {
             ("Name", present(machine.name.clone())),
             ("Kind", kind_word(shape.kind()).into()),
             ("Phase", phase(machine).into()),
+            ("Waiting for", machine.waiting.clone().into()),
             ("Worker", machine.on.clone().into()),
             ("Moving to", machine.moving.clone().into()),
             ("Processors", processors.into()),
@@ -479,7 +480,6 @@ impl Create {
             described: Some(making::described(&self.describe)),
             devices: self.making.devices()?,
             on: self.making.on.clone(),
-            idle: None,
         };
         let made = cx
             .control()

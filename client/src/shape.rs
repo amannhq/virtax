@@ -1059,7 +1059,6 @@ mod tests {
             }),
             inside: None,
             ended: Some(cluster::placed::Ended::Code(3)),
-            idle: None,
             on: Some("worker-1".into()),
             phase: machine::Phase::Running.into(),
             wanted: machine::Phase::Stopped.into(),
@@ -1379,7 +1378,6 @@ mod tests {
                 "egress": [{"action": "deny", "to": "10.0.0.0/8", "protocol": "tcp", "ports": [22, {"from": 8000, "to": 8100}]}],
                 "names": ["db", "db.backend.internal"],
             }],
-            "idle": {"pauseAfter": 600},
         });
         let create: api::machine::CreateRequest =
             wire(&given, "virtax.control.machine.CreateRequest");
@@ -1415,7 +1413,6 @@ mod tests {
             create.described.and_then(|described| described.name),
             Some("web".into())
         );
-        assert_eq!(create.idle.and_then(|idle| idle.pause_after), Some(600));
         let Some(machine::device::Kind::Net(net)) = create.devices[0].kind.clone() else {
             panic!("a net");
         };

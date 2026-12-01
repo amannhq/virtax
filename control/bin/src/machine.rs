@@ -1,23 +1,22 @@
-use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::pin::Pin;
 
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming};
 use virtax_cluster::proto::{
-    CaptureMachine, CapturedDisk, CreateMachine, HibernateMachine, IdleMachine, Member, Membership,
-    MoveMachine, NewDevice, NewNet, PauseMachine, Placed, Placement, PlugDevice, RemoveMachine,
-    Removed, ResumeMachine, SetEgress, SetNames, StartMachine, State, StopMachine, UnplugDevice,
-    UpdateMachine, WakeMachine, Wanted, change::Change, learner, new_device,
+    CaptureMachine, CapturedDisk, CreateMachine, HibernateMachine, MoveMachine, NewDevice, NewNet,
+    PauseMachine, Placed, PlugDevice, RemoveMachine, Removed, ResizeMachine, ResumeMachine,
+    SetEgress, SetNames, StartMachine, State, StopMachine, UnplugDevice, UpdateMachine,
+    WakeMachine, Wanted, change::Change, new_device,
 };
 use virtax_control_api::machine::machine_server::Machine as Service;
 use virtax_control_api::machine::{
     CaptureRequest, Chunk, ConsoleRequest, CreateRequest, EgressRequest, GetRequest,
-    HibernateRequest, IdleRequest, ListAnswer, ListRequest, MoveRequest, NamesRequest, NotBuilt,
-    PauseRequest, PlugRequest, RemoveAnswer, RemoveRequest, ResizeRequest, ResumeRequest,
-    StartRequest, StopRequest, UnplugRequest, UpdateRequest, WakeRequest, console_request,
+    HibernateRequest, ListAnswer, ListRequest, MoveRequest, NamesRequest, PauseRequest,
+    PlugRequest, RemoveAnswer, RemoveRequest, ResizeRequest, ResumeRequest, StartRequest,
+    StopRequest, UnplugRequest, UpdateRequest, WakeRequest, console_request,
 };
-use virtax_machine::proto::{Device, NoRoom, NoSuchMachine, Point, device, start};
+use virtax_machine::proto::{Device, NoSuchMachine, Point, device, start};
 
 use crate::api::{Api, Kind, new_id, now};
 use crate::failure;
@@ -32,30 +31,6 @@ pub fn no_such_machine(machine: &str) -> Status {
             machine: machine.to_owned(),
         },
     )
-}
-
-fn no_room() -> Status {
-    failure::failure(
-        Code::ResourceExhausted,
-        "no worker has room for the machine",
-        "virtax.machine.NoRoom",
-        &NoRoom {},
-    )
-}
-
-fn worker_name(member: &Member) -> Option<&str> {
-    match member.node.as_ref()?.kind.as_ref()? {
-        learner::Kind::Worker(worker) => Some(&worker.name),
-        learner::Kind::Ingress(_) => None,
-    }
-}
-
-fn takes_machines(member: &Member) -> bool {
-    member.membership() == Membership::Serving
-        && member
-            .placement
-            .is_none_or(|placement| placement == Placement::Included as i32)
-        && member.health() == virtax_cluster::proto::Health::Alive
 }
 
 fn addresses(block: &str) -> Result<(Ipv4Addr, u32), Status> {
@@ -75,92 +50,38 @@ fn addresses(block: &str) -> Result<(Ipv4Addr, u32), Status> {
     Ok((Ipv4Addr::from(first + 2), size - 3))
 }
 
-fn taken_addresses(state: &State) -> BTreeSet<String> {
-    state
-        .machines
-        .iter()
-        .filter_map(|machine| machine.shape.as_ref())
-        .flat_map(|shape| &shape.devices)
-        .filter_map(|device| match &device.kind {
-            Some(device::Kind::Net(net)) => net.address.clone(),
-            _ => None,
-        })
-        .collect()
-}
-
 impl Api {
-    fn place(&self, state: &State, point: Option<&Point>) -> Result<String, Status> {
-        if let Some(point) = point.filter(|point| !point.ready)
-            && let Some(on) = state
-                .machines
-                .iter()
-                .find(|machine| machine.id == point.of)
-                .and_then(|machine| machine.on.clone())
-        {
-            return Ok(on);
-        }
-        let usage = self
-            .cluster
-            .usage()
-            .lock()
-            .map(|usage| usage.clone())
-            .unwrap_or_default();
-        state
-            .members
+    fn new_devices(&self, _state: &State, devices: Vec<Device>) -> Result<Vec<NewDevice>, Status> {
+        let common = self.cluster.common();
+        let block = common.addresses.as_str().to_owned();
+        addresses(&block)?;
+        let kept: Vec<String> = common
+            .host_services
             .iter()
-            .filter(|member| takes_machines(member))
-            .filter_map(worker_name)
-            .min_by(|a, b| {
-                let load = |name: &str| usage.get(name).map_or(f64::MAX, |usage| usage.load);
-                load(a).total_cmp(&load(b))
+            .map(|service| {
+                let at = service.at.to_string();
+                at.parse::<Ipv4Addr>().map_or(at, |at| at.to_string())
             })
-            .map(str::to_owned)
-            .ok_or_else(no_room)
-    }
-
-    fn new_devices(&self, state: &State, devices: Vec<Device>) -> Result<Vec<NewDevice>, Status> {
-        let mut taken = taken_addresses(state);
-        let (first, count) = addresses(self.cluster.common().addresses.as_str())?;
-        let mut next = (0..count).map(move |offset| Ipv4Addr::from(u32::from(first) + offset));
+            .collect();
         devices
             .into_iter()
             .map(|device| {
                 let kind = match device.kind {
                     Some(device::Kind::Block(block)) => new_device::Kind::Block(block),
-                    Some(device::Kind::Net(net)) => {
-                        let address = match net.address {
-                            Some(address) => address,
-                            None => next
-                                .by_ref()
-                                .map(|address| address.to_string())
-                                .find(|address| !taken.contains(address))
-                                .ok_or_else(|| Status::resource_exhausted("no address is free"))?,
-                        };
-                        taken.insert(address.clone());
-                        new_device::Kind::Net(NewNet {
-                            name: net.name,
-                            network: net.network,
-                            address,
-                            egress: net.egress,
-                            names: crate::limits::names(&net.names)?,
-                        })
-                    }
+                    Some(device::Kind::Net(net)) => new_device::Kind::Net(NewNet {
+                        name: net.name,
+                        network: net.network,
+                        address: net.address.unwrap_or_default(),
+                        egress: net.egress,
+                        names: crate::limits::names(&net.names)?,
+                        pick_from: block.clone(),
+                        kept: kept.clone(),
+                    }),
                     None => return Err(Status::invalid_argument("a device is a block or a net")),
                 };
                 Ok(NewDevice { kind: Some(kind) })
             })
             .collect()
-    }
-
-    fn live(&self, id: &str) -> Result<bool, Status> {
-        let machine = self.machine(id)?;
-        let live = |phase: i32| {
-            matches!(
-                virtax_machine::proto::Phase::try_from(phase),
-                Ok(virtax_machine::proto::Phase::Running | virtax_machine::proto::Phase::Paused)
-            )
-        };
-        Ok(live(machine.phase) || live(machine.wanted))
     }
 
     fn machine(&self, id: &str) -> Result<Placed, Status> {
@@ -179,18 +100,12 @@ impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
         let state = self.state();
-        let point = match request.start.as_ref().and_then(|start| start.from.as_ref()) {
-            Some(start::From::Point(from)) => {
-                state.points.iter().find(|point| point.id == from.point)
-            }
-            _ => None,
-        };
-        let on = match request.on {
-            Some(on) => on,
-            None => self.place(&state, point)?,
-        };
         crate::limits::devices(&request.devices)?;
-        idle_built(request.idle.as_ref())?;
+        if let Some(start::From::Oci(oci)) =
+            request.start.as_ref().and_then(|start| start.from.as_ref())
+        {
+            self.known_services(oci.inside.iter().flat_map(|inside| &inside.services))?;
+        }
         let devices = self.new_devices(&state, request.devices)?;
         self.propose(Change::CreateMachine(CreateMachine {
             id: new_id(Kind::Machine),
@@ -198,8 +113,7 @@ impl Service for Api {
             start: request.start,
             described: request.described,
             devices,
-            on,
-            idle: request.idle,
+            on: request.on.unwrap_or_default(),
         }))
         .await
         .map(Response::new)
@@ -263,9 +177,12 @@ impl Service for Api {
 
     async fn start(&self, request: Request<StartRequest>) -> Result<Response<Wanted>, Status> {
         let machine = request.into_inner().machine;
-        self.propose(Change::StartMachine(StartMachine { machine }))
-            .await
-            .map(Response::new)
+        self.propose(Change::StartMachine(StartMachine {
+            machine,
+            on: String::new(),
+        }))
+        .await
+        .map(Response::new)
     }
 
     async fn stop(&self, request: Request<StopRequest>) -> Result<Response<Wanted>, Status> {
@@ -305,19 +222,9 @@ impl Service for Api {
 
     async fn wake(&self, request: Request<WakeRequest>) -> Result<Response<Wanted>, Status> {
         let machine = request.into_inner().machine;
-        let state = self.state();
-        let on = self.place(&state, None)?;
-        self.propose(Change::WakeMachine(WakeMachine { machine, on }))
-            .await
-            .map(Response::new)
-    }
-
-    async fn idle(&self, request: Request<IdleRequest>) -> Result<Response<Placed>, Status> {
-        let request = request.into_inner();
-        idle_built(request.idle.as_ref())?;
-        self.propose(Change::IdleMachine(IdleMachine {
-            machine: request.machine,
-            idle: request.idle,
+        self.propose(Change::WakeMachine(WakeMachine {
+            machine,
+            on: String::new(),
         }))
         .await
         .map(Response::new)
@@ -353,40 +260,37 @@ impl Service for Api {
     async fn r#move(&self, request: Request<MoveRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
         let machine = self.machine(&request.machine)?;
-        let state = self.state();
-        let to = match request.to {
-            Some(to) => to,
-            None => state
-                .members
-                .iter()
-                .filter(|member| takes_machines(member))
-                .filter_map(worker_name)
-                .find(|name| machine.on.as_deref() != Some(*name))
-                .map(str::to_owned)
-                .ok_or_else(no_room)?,
-        };
+        if machine.wanted != virtax_machine::proto::Phase::Running as i32 {
+            return Err(failure::failure(
+                Code::FailedPrecondition,
+                "the machine cannot do this in the phase it is in",
+                "virtax.machine.WrongPhase",
+                &virtax_machine::proto::WrongPhase {
+                    phase: machine.wanted,
+                },
+            ));
+        }
         self.propose(Change::MoveMachine(MoveMachine {
             machine: request.machine,
-            to,
+            to: request.to.unwrap_or_default(),
         }))
         .await
         .map(Response::new)
     }
 
     async fn resize(&self, request: Request<ResizeRequest>) -> Result<Response<Placed>, Status> {
-        self.machine(&request.into_inner().machine)?;
-        Err(not_built(
-            "changing a running machine's processors and memory is not built yet",
-        ))
+        let request = request.into_inner();
+        self.propose(Change::ResizeMachine(ResizeMachine {
+            machine: request.machine,
+            cpus: request.cpus,
+            memory: request.memory,
+        }))
+        .await
+        .map(Response::new)
     }
 
     async fn plug(&self, request: Request<PlugRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
-        if self.live(&request.machine)? {
-            return Err(not_built(
-                "giving a running or paused machine a disk or a net is not built yet; stop it first",
-            ));
-        }
         crate::limits::devices(&request.device)?;
         let state = self.state();
         let device = self
@@ -402,11 +306,6 @@ impl Service for Api {
 
     async fn unplug(&self, request: Request<UnplugRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
-        if self.live(&request.machine)? {
-            return Err(not_built(
-                "taking a disk or a net from a running or paused machine is not built yet; stop it first",
-            ));
-        }
         self.propose(Change::UnplugDevice(UnplugDevice {
             machine: request.machine,
             name: request.name,
@@ -462,30 +361,5 @@ impl Service for Api {
         Ok(Response::new(Box::pin(
             written.map(|piece| piece.map(|bytes| Chunk { bytes })),
         )))
-    }
-}
-
-pub fn not_built(what: &str) -> Status {
-    crate::failure::failure(
-        Code::Unavailable,
-        what,
-        "virtax.control.machine.NotBuilt",
-        &NotBuilt {
-            what: what.to_owned(),
-        },
-    )
-}
-
-fn idle_built(idle: Option<&virtax_machine::proto::Idle>) -> Result<(), Status> {
-    let set = idle.is_some_and(|idle| {
-        idle.pause_after.is_some()
-            || idle.hibernate_after.is_some()
-            || idle.wake_on_connection == Some(true)
-    });
-    match set {
-        true => Err(not_built(
-            "acting on a machine's idleness is not built yet: nothing would pause, hibernate or wake it",
-        )),
-        false => Ok(()),
     }
 }

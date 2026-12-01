@@ -18,7 +18,6 @@ service Machine {
   rpc Resume(ResumeRequest) returns (virtax.cluster.Wanted);
   rpc Hibernate(HibernateRequest) returns (virtax.cluster.Wanted);
   rpc Wake(WakeRequest) returns (virtax.cluster.Wanted);
-  rpc Idle(IdleRequest) returns (virtax.cluster.Placed);
   rpc Capture(CaptureRequest) returns (virtax.machine.Point);
   rpc Move(MoveRequest) returns (virtax.cluster.Placed);
   rpc Resize(ResizeRequest) returns (virtax.cluster.Placed);
@@ -38,7 +37,8 @@ message CreateRequest {
   virtax.machine.Described described = 2;
   repeated virtax.machine.Device devices = 3;
   optional string on = 4;
-  virtax.machine.Idle idle = 5;
+  reserved 5;
+  reserved "idle";
 }
 
 message GetRequest {
@@ -99,11 +99,6 @@ message WakeRequest {
 
 message NotBuilt {
   string what = 1;
-}
-
-message IdleRequest {
-  string machine = 1;
-  virtax.machine.Idle idle = 2;
 }
 
 message CaptureRequest {

@@ -133,6 +133,8 @@ message NewNet {
   string address = 3;
   virtax.machine.Egress egress = 4;
   repeated string names = 5;
+  string pick_from = 6;
+  repeated string kept = 7;
 }
 
 message SetNames {
@@ -155,7 +157,8 @@ message CreateMachine {
   virtax.machine.Described described = 4;
   repeated NewDevice devices = 5;
   string on = 6;
-  virtax.machine.Idle idle = 7;
+  reserved 7;
+  reserved "idle";
 }
 
 message UpdateMachine {
@@ -169,6 +172,7 @@ message RemoveMachine {
 
 message StartMachine {
   string machine = 1;
+  string on = 2;
 }
 
 message StopMachine {
@@ -192,11 +196,6 @@ message HibernateMachine {
 message WakeMachine {
   string machine = 1;
   string on = 2;
-}
-
-message IdleMachine {
-  string machine = 1;
-  virtax.machine.Idle idle = 2;
 }
 
 message CapturedDisk {
@@ -637,6 +636,12 @@ message RangeHeld {
 message Built {
   string node = 1;
   string build = 2;
+}
+
+message Capacity {
+  string node = 1;
+  uint32 cpus = 2;
+  uint64 memory_total = 3;
 }
 
 message HoldAddresses {

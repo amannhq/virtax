@@ -50,6 +50,17 @@ fn memory(meminfo: &str) -> Option<f64> {
     Some(1.0 - available / total)
 }
 
+fn memory_total(meminfo: &str) -> Option<u64> {
+    let kib: u64 = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    Some(kib * 1024)
+}
+
 fn busy(before: Ticks, after: Ticks) -> f64 {
     let all = after.all.saturating_sub(before.all);
     match all {
@@ -80,6 +91,8 @@ pub async fn measure<C: Cluster>(cluster: Arc<C>, stop: CancellationToken) {
                 _ => 0.0,
             },
             memory: memory(&read("/proc/meminfo")).unwrap_or(0.0),
+            cpus: u32::try_from(cpus).unwrap_or(u32::MAX),
+            memory_total: memory_total(&read("/proc/meminfo")).unwrap_or(0),
         };
         before = after;
         cluster.usage(usage).await;

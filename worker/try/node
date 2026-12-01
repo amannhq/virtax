@@ -7,9 +7,9 @@ action=${1:-}
 host=${2:-worker-1}
 
 case "$action" in
-up | status | down) ;;
+up | status | down | wipe) ;;
 *)
-    echo "usage: $(basename "$0") up|status|down [HOST]" >&2
+    echo "usage: $(basename "$0") up|status|down|wipe [HOST]" >&2
     exit 2
     ;;
 esac
@@ -94,6 +94,21 @@ node_down() {
     say "down: $(ls -d $remote 2>/dev/null | wc -l) directories, $(ip -o link show | grep -c 'virtax-x') taps, module $(grep -c '^virtax_host ' /proc/modules) loaded, $(for p in /proc/[0-9]*; do readlink "$p/exe"; done 2>/dev/null | grep -c "^$bin/") processes of ours"
 }
 
+node_wipe() {
+    local node=$1 user
+    node_down "$node"
+    rm -rf "$keeps" /var/tmp/virtax-replica-before
+    for device in $(ip -o link show | grep -oE 'virtax-net[a-z0-9-]*' | sort -u); do
+        ip link del "$device" 2>/dev/null
+    done
+    rm -rf /sys/fs/bpf/virtax-net
+    nft delete table ip virtax-net 2>/dev/null
+    for user in $(getent passwd | cut -d: -f1 | grep '^virtax-'); do
+        userdel "$user" 2>/dev/null && say "user $user is removed"
+    done
+    say "wiped: keep $(ls -d $keeps 2>/dev/null | wc -l), pins $(ls -d /sys/fs/bpf/virtax-net 2>/dev/null | wc -l), devices $(ip -o link show | grep -c 'virtax-'), nft table $(nft list tables 2>/dev/null | grep -c 'ip virtax-net'), users $(getent passwd | grep -c '^virtax-'), module $(grep -c '^virtax_host ' /proc/modules)"
+}
+
 there() {
     local steps=$1
     shift
@@ -102,7 +117,7 @@ there() {
         sed "s|/var/tmp/virtax-stand-in|$remote|g" "$demo/on-host"
         echo "trap - EXIT"
         echo "keeps=$keeps"
-        declare -f $joined_helpers node_up node_status node_down
+        declare -f $joined_helpers node_up node_status node_down node_wipe
         printf '%q ' "$steps" "$@"
         echo
     } | ssh "$host" "sudo bash -s"
@@ -124,5 +139,8 @@ status)
     ;;
 down)
     there node_down "$host"
+    ;;
+wipe)
+    there node_wipe "$host"
     ;;
 esac

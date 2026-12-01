@@ -1,3 +1,4 @@
+pub mod balloon;
 pub mod block;
 pub mod mem;
 pub mod net;
@@ -98,6 +99,18 @@ pub struct Activation {
     pub queues: Vec<Option<Active>>,
 }
 
+pub struct Changes(Box<dyn Fn() + Send>);
+
+impl Changes {
+    pub fn new(raise: impl Fn() + Send + 'static) -> Self {
+        Self(Box::new(raise))
+    }
+
+    pub fn raise(&self) {
+        (self.0)();
+    }
+}
+
 pub trait Backend: Send {
     fn id(&self) -> u16;
     fn class(&self) -> u32;
@@ -108,6 +121,7 @@ pub trait Backend: Send {
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()>;
     fn quiesce(&mut self) -> anyhow::Result<Positions>;
     fn reset(&mut self);
+    fn watch(&mut self, _changes: Changes) {}
     fn adopt(&mut self, _saved: &[u8]) -> bool {
         false
     }
@@ -543,6 +557,7 @@ impl Transport {
                 config
             },
             plugged: None,
+            next_port: 0,
         };
         self.backend.save_more(&mut device);
         Ok(device)

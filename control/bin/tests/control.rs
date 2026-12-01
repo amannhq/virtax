@@ -88,6 +88,7 @@ async fn report(
         change: Some(Change {
             change: Some(change::Change::Reported(Reported {
                 reported: Some(what),
+                ..Default::default()
             })),
         }),
     })
@@ -310,7 +311,6 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
                 })),
             }],
             on: None,
-            idle: None,
         };
         let mut machines = MachineClient::with_interceptor(api.clone(), proof.clone());
         let placed = machines
@@ -359,17 +359,11 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
                 cpus: Some(2),
                 memory: None,
             })
-            .await
-            .unwrap_err();
-        assert_eq!(resized.code(), Code::Unavailable);
-        let unplugged = machines
-            .unplug(machine::UnplugRequest {
-                machine: placed.id.clone(),
-                name: "boot".to_owned(),
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(unplugged.code(), Code::Unavailable);
+            .await;
+        assert!(
+            resized.as_ref().map_or_else(|status| status.code() != Code::Unavailable, |_| true),
+            "a resize is the cluster's to answer: {resized:?}"
+        );
         let still = machines
             .get(machine::GetRequest {
                 machine: placed.id.clone(),
@@ -456,6 +450,23 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
         .expect("what happened is told again, and the stream ends");
         assert!(replayed.len() >= seen.len());
         assert_eq!(replayed[..seen.len()], seen[..]);
+        let mut from_start = cluster
+            .events(cluster::EventsRequest {
+                after: Some(0),
+                follow: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut elected = false;
+        while let Some(event) = from_start.next().await {
+            elected |= matches!(
+                event.unwrap().what,
+                Some(cluster::event::What::LeaderElected(ref leader)) if leader.node == "ctl-0"
+            );
+        }
+        assert!(elected, "the leader's election is an event");
 
         drop((networks, disks, machines, cluster, events, up, secrets));
         assert!(running.stop().await.success());

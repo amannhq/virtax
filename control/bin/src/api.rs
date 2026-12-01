@@ -14,6 +14,7 @@ pub struct Api {
     pub cluster: Arc<Cluster>,
     pub signing: crate::signing::Signing,
     pub events: Arc<crate::events::Log>,
+    pub workers: crate::channels::Channels,
 }
 
 impl Api {
@@ -22,6 +23,7 @@ impl Api {
             cluster,
             signing: crate::signing::Signing::default(),
             events: Arc::default(),
+            workers: crate::channels::Channels::default(),
         }
     }
 
@@ -37,7 +39,7 @@ impl Api {
                 change: Some(change),
             })
             .await
-            .map_err(|_| failure::no_leader())?;
+            .map_err(|error| failure::not_proposed(&error))?;
         self.cluster.repository().reached(at).await;
         match outcome {
             Some(Outcome::Done(answer)) => answer

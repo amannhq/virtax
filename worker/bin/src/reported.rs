@@ -3,6 +3,10 @@ use virtax_machine::proto::Phase as Wire;
 
 use crate::state::{AnyLayer, Change, Phase, Placed};
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a report is made and handed on at once, never kept in numbers"
+)]
 pub enum Reporting {
     Reported(cluster::Reported),
     Lacking(&'static str),
@@ -48,6 +52,7 @@ pub fn granted(segment: &Placed, to: &AnyLayer) -> Reporting {
                 by: segment.by.0.clone(),
             },
         )),
+        ..Default::default()
     })
 }
 
@@ -113,6 +118,10 @@ pub fn reporting(change: &Change) -> Reporting {
             machine: machine.0.clone(),
             why: why.clone(),
         }),
+        Change::Waiting { machine, why } => R::Waiting(cluster::reported::Waiting {
+            machine: machine.0.clone(),
+            why: (!why.is_empty()).then(|| why.clone()),
+        }),
         Change::Taken {
             point,
             machine,
@@ -140,6 +149,7 @@ pub fn reporting(change: &Change) -> Reporting {
     };
     Reporting::Reported(cluster::Reported {
         reported: Some(reported),
+        ..Default::default()
     })
 }
 
@@ -194,7 +204,8 @@ mod tests {
             Reporting::Reported(cluster::Reported {
                 reported: Some(cluster::reported::Reported::Whole(cluster::StoredLayerName {
                     name: Some(cluster::stored_layer_name::Name::State(point))
-                }))
+                })),
+                ..
             }) if point == "p"
         ));
         assert!(matches!(
@@ -203,7 +214,8 @@ mod tests {
                 regions: Vec::new()
             }),
             Reporting::Reported(cluster::Reported {
-                reported: Some(cluster::reported::Reported::Regions(_))
+                reported: Some(cluster::reported::Reported::Regions(_)),
+                ..
             })
         ));
         assert!(matches!(
@@ -212,7 +224,8 @@ mod tests {
                 digest: "sha256:ab".into(),
             }),
             Reporting::Reported(cluster::Reported {
-                reported: Some(cluster::reported::Reported::Resolved(cluster::reported::Resolved { disk, digest }))
+                reported: Some(cluster::reported::Reported::Resolved(cluster::reported::Resolved { disk, digest })),
+                ..
             }) if disk == "dsk_a" && digest == "sha256:ab"
         ));
         assert!(matches!(
@@ -221,7 +234,8 @@ mod tests {
                 why: "two segments are its Map segment 0".into(),
             }),
             Reporting::Reported(cluster::Reported {
-                reported: Some(cluster::reported::Reported::Unreadable(cluster::reported::Unreadable { layer, why }))
+                reported: Some(cluster::reported::Reported::Unreadable(cluster::reported::Unreadable { layer, why })),
+                ..
             }) if layer == "image-ab-1" && why == "two segments are its Map segment 0"
         ));
         let segment = Placed {

@@ -28,6 +28,8 @@ message Usage {
   double load = 1;
   double cpu = 2;
   double memory = 3;
+  uint32 cpus = 4;
+  uint64 memory_total = 5;
 }
 
 message UsageRequest {
@@ -62,3 +64,7 @@ message CompactAnswer {
 }
 
 message NoLeader {}
+
+message OutcomeUnknown {
+  string why = 1;
+}

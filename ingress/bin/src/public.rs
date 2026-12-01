@@ -43,7 +43,7 @@ pub fn settings(this: &str, addresses: &str, card: CardName) -> Result<Settings,
         underlay: this,
         pins: PathBuf::from(virtax_network::PIN_DIRECTORY),
         outside: None,
-        edge: Some(Edge { card }),
+        edges: vec![Edge { card }],
     })
 }
 

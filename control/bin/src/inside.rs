@@ -195,6 +195,7 @@ impl Service for Api {
         request: Request<ServicesRequest>,
     ) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
+        self.known_services(&request.services)?;
         self.propose(Change::SetServices(SetServices {
             machine: request.machine,
             services: request.services,

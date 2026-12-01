@@ -102,6 +102,7 @@ struct Running {
     begun: Arc<AtomicBool>,
     given: Given,
     after: After,
+    library_checked: Arc<AtomicBool>,
 }
 
 type Given = Arc<Mutex<BTreeSet<String>>>;
@@ -166,6 +167,7 @@ pub struct Worker<C, P> {
     asked_local: Instant,
     absent: Option<Absent>,
     guests: crate::services::Guests,
+    library: Option<crate::services::library::Library>,
 }
 
 struct Absent {
@@ -246,7 +248,16 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             asked_local: Instant::now(),
             absent: None,
             guests: crate::services::Guests::default(),
+            library: None,
         })
+    }
+
+    /// The version of init's library every running oci machine here is to
+    /// use; none unless given.
+    #[must_use]
+    pub fn with_library(mut self, library: Option<crate::services::library::Library>) -> Self {
+        self.library = library;
+        self
     }
 
     /// The guest services whose files this worker gives the machines that
@@ -448,6 +459,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                             begun: Arc::new(AtomicBool::new(true)),
                             given: Given::default(),
                             after: After::default(),
+                            library_checked: Arc::default(),
                         },
                     );
                 }
@@ -636,8 +648,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     self.report(id, Phase::Running);
                 }
             }
-            (Some(Phase::Running), Phase::Running)
-                if wanted.moving.as_ref().is_some_and(|to| *to != self.node()) =>
+            (Some(phase @ (Phase::Running | Phase::Paused)), wanted_phase)
+                if phase == wanted_phase
+                    && wanted.moving.as_ref().is_some_and(|to| *to != self.node()) =>
             {
                 let to = wanted.moving.clone().expect("the machine is moving");
                 self.move_out(id, wanted, &to).await?;
@@ -734,6 +747,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             running.orders.clone(),
             id.clone(),
         );
+        let library = self
+            .library
+            .clone()
+            .filter(|_| !running.library_checked.load(Ordering::Acquire));
+        let library_checked = Arc::clone(&running.library_checked);
         let begun = Arc::clone(&running.begun);
         let answered = Arc::new(AtomicBool::new(false));
         let answering = Arc::clone(&answered);
@@ -752,6 +770,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             gaining.await;
             telling.await;
             answering.store(true, Ordering::Release);
+            if let Some(library) = library {
+                match crate::services::library::ensure(&machine, &mut told_orders, &library).await {
+                    Ok(_) => library_checked.store(true, Ordering::Release),
+                    Err(error) => {
+                        tracing::warn!(%machine, "the machine's init library could not be checked: {error:#}");
+                    }
+                }
+            }
             let moment = after.lock().ok().and_then(|mut after| after.take());
             if let Some(moment) = moment {
                 crate::services::hooks::tell(&machine, &mut told_orders, moment).await;
@@ -1135,6 +1161,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     services.into_iter().map(|(service, _)| service).collect(),
                 )),
                 after: After::default(),
+                library_checked: Arc::default(),
             }),
             Err(error) => {
                 self.parts.processes.end(&socket).await?;
@@ -1418,7 +1445,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 |_| false,
                 |state, _| {
                     state.machines.get(id).is_some_and(|machine| {
-                        machine.on.as_ref() == Some(to) && machine.phase == Phase::Running
+                        machine.on.as_ref() == Some(to) && machine.phase == wanted.wanted
                     })
                 },
             )
@@ -1599,7 +1626,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         if let Err(error) = self.warm(&wanted.disks).await {
             tracing::error!(%id, "the volumes of a machine whose move was called off do not warm again: {error:#}");
         }
-        if let Err(error) = self.order(id, Steer::Resume).await {
+        if wanted.wanted == Phase::Running
+            && let Err(error) = self.order(id, Steer::Resume).await
+        {
             tracing::error!(%id, "a machine whose move was called off does not resume: {error:#}");
         }
         self.parts.cluster.register(Change::Stayed {

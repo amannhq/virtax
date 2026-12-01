@@ -19,6 +19,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
+            ..Default::default()
         })),
     )
 }
@@ -77,10 +78,11 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
                 address: String::from(address),
                 egress: None,
                 names: Vec::new(),
+                pick_from: String::new(),
+                kept: Vec::new(),
             })),
         }],
         on: String::from("w1"),
-        idle: None,
     }))
 }
 

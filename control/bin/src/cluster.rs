@@ -15,8 +15,8 @@ use virtax_control_api::cluster::cluster_server::Cluster as Service;
 use virtax_control_api::cluster::{
     DrainRequest, Event, EventsRequest, ExcludeRequest, IncludeRequest, JoinRequest,
     LeadershipAnswer, LeadershipRequest, LeaveAnswer, LeaveRequest, NoSuchNode, NodeAnswer,
-    NodeRequest, NodesAnswer, NodesRequest, UndrainRequest, VersionAnswer, VersionRequest, event,
-    node_answer,
+    NodeRequest, NodesAnswer, NodesRequest, UndrainRequest, VersionAnswer, VersionRequest, changed,
+    event, node_answer,
 };
 
 use crate::api::Api;
@@ -231,7 +231,7 @@ impl Service for Api {
         let request = request.into_inner();
         let follow = request.follow.unwrap_or(true);
         let log = Arc::clone(&self.events);
-        let mut seen = request.after.unwrap_or_else(|| log.upto());
+        let mut seen = log.first(request.after);
         let mut latest = log.watch();
         let (send, receive) = mpsc::channel(64);
         tokio::spawn(async move {
@@ -272,6 +272,8 @@ fn about(event: &Event, machine: Option<&str>, node: Option<&str>) -> bool {
         Some(What::NodeHealth(e)) => (None, vec![&e.node]),
         Some(What::NodePlacement(e)) => (None, vec![&e.node]),
         Some(What::LeaderElected(e)) => (None, vec![&e.node]),
+        Some(What::Changed(e)) if e.of == changed::Of::Machine as i32 => (Some(&e.id), vec![]),
+        Some(What::Changed(e)) if e.of == changed::Of::Node as i32 => (None, vec![&e.id]),
         _ => (None, vec![]),
     };
     machine.is_none_or(|machine| of_machine == Some(machine))
