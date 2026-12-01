@@ -172,6 +172,7 @@ failures! {
     model::NoSuchDevice => "virtax.machine.NoSuchDevice", Missing, "the machine has no block or net of this name";
     model::OverMost => "virtax.machine.OverMost", Invalid, "more than the machine can be grown to";
     model::NotAStep => "virtax.machine.NotAStep", Invalid, "a running machine's memory changes in steps of 128 MiB from what it started with";
+    model::NotASignal => "virtax.machine.NotASignal", Invalid, "this is not the name of a signal";
     model::BootBlockStays => "virtax.machine.BootBlockStays", Conflict, "a machine cannot lose the block it starts from";
     proto::NoSuchNode => "virtax.cluster.NoSuchNode", Missing, "no such node";
     proto::NotDrained => "virtax.cluster.NotDrained", Conflict, "the worker still has machines on it";
@@ -1471,6 +1472,32 @@ fn with_image(
     model::Environment { env, ..environment }
 }
 
+const SIGNALS: [&str; 31] = [
+    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "IOT", "BUS", "FPE", "KILL", "USR1", "SEGV",
+    "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU",
+    "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR",
+];
+
+fn a_signal(name: &str) -> bool {
+    let real_time = |rest: &str, sign: char| {
+        rest.is_empty()
+            || rest.strip_prefix(sign).is_some_and(|n| {
+                !n.starts_with('0') && n.parse::<u8>().is_ok_and(|n| (1..=30).contains(&n))
+            })
+    };
+    SIGNALS.contains(&name)
+        || name == "SYS"
+        || name
+            .strip_prefix("RTMIN")
+            .is_some_and(|rest| real_time(rest, '+'))
+        || name
+            .strip_prefix("RTMAX")
+            .is_some_and(|rest| real_time(rest, '-'))
+}
+
+#[cfg(test)]
+mod signal_tests;
+
 fn filled(
     inside: model::Inside,
     says: Option<&model::ImageSays>,
@@ -1554,6 +1581,17 @@ fn started(state: &proto::State, start: Option<model::Start>) -> Result<Started,
             let (cpus, memory, most) = sized(oci.size);
             let says = state.disks[disk_at(state, &oci.disk)?].says.as_ref();
             let inside = oci.inside.unwrap_or_default();
+            if let Some(signal) = inside
+                .run
+                .as_ref()
+                .and_then(|run| run.stop_signal.as_ref())
+                .filter(|signal| !a_signal(signal))
+            {
+                return Err(model::NotASignal {
+                    signal: signal.clone(),
+                }
+                .into());
+            }
             if let Some(environment) = &inside.environment {
                 environment_refers(state, environment)?;
             }
@@ -1682,8 +1720,13 @@ fn create_machine(state: &mut proto::State, change: proto::CreateMachine) -> App
         .from
         .as_ref()
         .filter(|point| !point.ready)
-        .and_then(|point| machine_at(state, &point.of).ok())
-        .and_then(|at| state.machines[at].on.clone());
+        .and_then(|point| {
+            state.point_on.get(&point.id).cloned().or_else(|| {
+                machine_at(state, &point.of)
+                    .ok()
+                    .and_then(|at| state.machines[at].on.clone())
+            })
+        });
     let on = match unready {
         Some(theirs) if change.on.is_empty() => place::on(state, &theirs, need, None)?,
         _ => place::on(state, &change.on, need, None)?,
@@ -2137,6 +2180,9 @@ fn capture(state: &mut proto::State, change: proto::CaptureMachine) -> Applied {
     if let Some(hidden) = kept_hibernation {
         state.carried.insert(change.point, hidden);
     }
+    if let Some(on) = machine.on.clone() {
+        state.point_on.insert(point.id.clone(), on);
+    }
     state.points.push(point.clone());
     Ok(Answer::of(&point))
 }
@@ -2179,6 +2225,7 @@ fn remove_point(state: &mut proto::State, change: proto::RemovePoint) -> Applied
         .retain(|volume| !frozen.contains(volume.name.as_str()));
     state.taken.retain(|taken| taken.point != point.id);
     state.carried.remove(&point.id);
+    state.point_on.remove(&point.id);
     pool::release(state, &layers, pool::Release::Sealed);
     Ok(removed(point.id))
 }

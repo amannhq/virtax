@@ -102,6 +102,17 @@ worker_joined_up() {
         sleep 0.1
     done
     say "virtax-worker runs $node (pid $pid), a learner of the cluster led from $control_at"
+    if [ -n "${outside:-}" ]; then
+        for _ in $(seq 100); do
+            ip -4 addr show virtax-net0 2>/dev/null | grep -q inet && break
+            sleep 0.1
+        done
+        ip -4 addr show virtax-net0 2>/dev/null | grep -q inet ||
+            { say "the worker's network is NOT up: no address on virtax-net0"; tail -n 30 "$directory/worker.log" >&2; return 1; }
+        say "the network is up: virtax-net0 $(ip -4 -o addr show virtax-net0 | awk '{print $4}' | tr '\n' ' ')outside $outside"
+    else
+        say "WARNING: $node runs WITHOUT its network: no routes, no virtax-net0; its machines get no working net"
+    fi
     api cluster Join "{\"node\": {\"worker\": {\"name\": \"$node\", \"at\": \"$at\"}}}" >/dev/null
     say "$node joined the cluster: $(api cluster Node "{\"node\": \"$node\"}" | jq -c .)"
 }

@@ -2,7 +2,7 @@ import { useRef, useState, type ReactNode } from "react";
 import { XIcon } from "lucide-react";
 import { Badge } from "@/ui/shadcn/badge";
 import { Button } from "@/ui/button";
-import { TextField } from "@/ui/text-field";
+import { FieldLabel, TextField } from "@/ui/text-field";
 
 export type Limits = { labels: number; key: number; value: number; tags: number; tag: number };
 
@@ -32,7 +32,7 @@ function Part({ title, count, most, children }: { title: string; count: number; 
   return (
     <div className="flex flex-col gap-s">
       <div className="flex items-baseline justify-between">
-        <span className="text-small text-muted">{title}</span>
+        <FieldLabel label={title} />
         <span className="text-small text-faint">{`${count} of ${most}`}</span>
       </div>
       {children}

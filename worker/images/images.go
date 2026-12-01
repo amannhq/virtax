@@ -158,11 +158,12 @@ func (w *watched) Read(b []byte) (int, error) {
 }
 
 type says struct {
-	Command []string          `json:"command"`
-	Args    []string          `json:"args"`
-	Env     map[string]string `json:"env"`
-	Workdir string            `json:"workdir"`
-	User    string            `json:"user"`
+	Command    []string          `json:"command"`
+	Args       []string          `json:"args"`
+	Env        map[string]string `json:"env"`
+	Workdir    string            `json:"workdir"`
+	User       string            `json:"user"`
+	StopSignal string            `json:"stop_signal"`
 }
 
 func fileSystem(from io.Reader, into *sink) error {
@@ -204,11 +205,12 @@ func said(img v1.Image) ([]byte, error) {
 		env[key] = value
 	}
 	return json.Marshal(says{
-		Command: append([]string{}, config.Entrypoint...),
-		Args:    append([]string{}, config.Cmd...),
-		Env:     env,
-		Workdir: config.WorkingDir,
-		User:    config.User,
+		Command:    append([]string{}, config.Entrypoint...),
+		Args:       append([]string{}, config.Cmd...),
+		Env:        env,
+		Workdir:    config.WorkingDir,
+		User:       config.User,
+		StopSignal: config.StopSignal,
 	})
 }
 
