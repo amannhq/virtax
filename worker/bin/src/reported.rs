@@ -78,6 +78,11 @@ pub fn reporting(change: &Change) -> Reporting {
             on: on.0.clone(),
         }),
         Change::Kept(point) => R::Kept(point.0.clone()),
+        Change::DiskReady { disk, .. } => R::Ready(disk.0.clone()),
+        Change::DiskFailed { disk, why } => R::Failed(cluster::reported::Failed {
+            failed: disk.0.clone(),
+            why: why.clone(),
+        }),
         Change::Taken { .. } => return Reporting::Lacking("what a point is made of"),
         Change::Regions { .. } => return Reporting::Lacking("a machine's regions"),
         Change::Pushed { .. } => return Reporting::Unreported,

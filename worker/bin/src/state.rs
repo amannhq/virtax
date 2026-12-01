@@ -181,6 +181,25 @@ pub struct State {
     pub points: BTreeMap<PointId, Point>,
     #[serde(default)]
     pub machines: BTreeMap<MachineId, Machine>,
+    #[serde(default)]
+    pub making: BTreeMap<VolumeName, Making>,
+    #[serde(default)]
+    pub failed: BTreeMap<VolumeName, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    Empty { size: u64 },
+    Image { image: String, size: u64 },
+    Url { url: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Making {
+    pub source: Source,
+    pub on: NodeName,
+    pub layer: LayerName,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -253,6 +272,14 @@ pub enum Change {
         layer: MemoryLayerName,
         on: NodeName,
     },
+    DiskReady {
+        disk: VolumeName,
+        size: u64,
+    },
+    DiskFailed {
+        disk: VolumeName,
+        why: String,
+    },
 }
 
 impl State {
@@ -266,12 +293,43 @@ impl State {
             memory: BTreeMap::new(),
             points: BTreeMap::new(),
             machines: BTreeMap::new(),
+            making: BTreeMap::new(),
+            failed: BTreeMap::new(),
         }
     }
 
     pub fn fresh_layer(&mut self, of: &str) -> LayerName {
         self.counter += 1;
         LayerName(format!("{of}.{}", self.counter))
+    }
+
+    pub fn make(
+        &mut self,
+        disk: VolumeName,
+        source: Source,
+        on: NodeName,
+    ) -> Result<LayerName, Refused> {
+        if self.volumes.contains_key(&disk) || self.making.contains_key(&disk) {
+            return Err(Refused::Exists(format!("volume {disk}")));
+        }
+        let layer = self.fresh_layer(&disk.0);
+        self.layers.insert(
+            layer.clone(),
+            Layer {
+                is: LayerIs::Frozen { whole: false },
+                segments: Vec::new(),
+            },
+        );
+        self.failed.remove(&disk);
+        self.making.insert(
+            disk,
+            Making {
+                source,
+                on,
+                layer: layer.clone(),
+            },
+        );
+        Ok(layer)
     }
 
     pub fn add_volume(
@@ -551,6 +609,23 @@ impl State {
                 if let Some(found) = self.memory.get_mut(layer) {
                     found.here.remove(on);
                 }
+                Ok(())
+            }
+            Change::DiskReady { disk, size } => {
+                let making = self
+                    .making
+                    .remove(disk)
+                    .ok_or_else(|| Refused::NoSuchVolume(disk.clone()))?;
+                self.add_volume(disk.clone(), *size, &[making.layer])?;
+                Ok(())
+            }
+            Change::DiskFailed { disk, why } => {
+                let making = self
+                    .making
+                    .remove(disk)
+                    .ok_or_else(|| Refused::NoSuchVolume(disk.clone()))?;
+                self.layers.remove(&making.layer);
+                self.failed.insert(disk.clone(), why.clone());
                 Ok(())
             }
         }

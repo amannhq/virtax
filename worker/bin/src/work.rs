@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, anyhow, bail};
@@ -12,6 +12,7 @@ use virtax_vmm as vmm;
 use crate::cluster::Cluster;
 use crate::config::Paths;
 use crate::link::{Heard, Link, Order};
+use crate::maker::{ClusterHooks, Maker};
 use crate::memory::{Memory, Outcome};
 use crate::names::*;
 use crate::state::{Change, Disk, Kept, Machine, Phase, Point, Region, Saved, State, Taken};
@@ -97,6 +98,7 @@ pub struct Parts<C, P> {
     pub paths: Paths,
     pub spare: usize,
     pub sockets: Sockets,
+    pub maker: Option<Arc<dyn Maker>>,
 }
 
 pub struct Worker<C, P> {
@@ -105,6 +107,8 @@ pub struct Worker<C, P> {
     spares: Vec<PathBuf>,
     held: Held,
     saving: BTreeSet<MemoryLayerName>,
+    making: Arc<Mutex<BTreeSet<VolumeName>>>,
+    unmade: BTreeSet<VolumeName>,
 }
 
 fn fresh(of: &str) -> String {
@@ -168,6 +172,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             spares: Vec::new(),
             held,
             saving: BTreeSet::new(),
+            making: Arc::default(),
+            unmade: BTreeSet::new(),
         })
     }
 
@@ -315,6 +321,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 Err(error) => tracing::error!(point = %id, "{error:#}"),
             }
         }
+        self.make_disks(&state);
         if let Err(error) = self.give_up_layers() {
             tracing::error!("{error:#}");
         }
@@ -976,6 +983,54 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         }
         self.keep_held();
         Ok(())
+    }
+
+    fn make_disks(&mut self, state: &State) {
+        let node = self.node();
+        for (disk, making) in state.making.iter().filter(|(_, making)| making.on == node) {
+            let Some(maker) = self.parts.maker.clone() else {
+                if self.unmade.insert(disk.clone()) {
+                    tracing::error!(%disk, "this worker cannot make disks");
+                }
+                continue;
+            };
+            if !self
+                .making
+                .lock()
+                .expect("the disks being made are not poisoned")
+                .insert(disk.clone())
+            {
+                continue;
+            }
+            let (cluster, making_now) = (self.parts.cluster.clone(), self.making.clone());
+            let (disk, making) = (disk.clone(), making.clone());
+            tokio::spawn(async move {
+                tracing::info!(%disk, source = ?making.source, layer = %making.layer, "making a disk");
+                let hooks = Arc::new(ClusterHooks {
+                    cluster: cluster.clone(),
+                    runtime: tokio::runtime::Handle::current(),
+                });
+                let (source, layer) = (making.source.clone(), making.layer.clone());
+                let made = tokio::task::spawn_blocking(move || maker.make(&source, &layer, hooks))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|made| made);
+                cluster.register(match made {
+                    Ok(size) => Change::DiskReady {
+                        disk: disk.clone(),
+                        size,
+                    },
+                    Err(error) => Change::DiskFailed {
+                        disk: disk.clone(),
+                        why: format!("{error:#}"),
+                    },
+                });
+                making_now
+                    .lock()
+                    .expect("the disks being made are not poisoned")
+                    .remove(&disk);
+            });
+        }
     }
 
     fn give_up_layers(&mut self) -> anyhow::Result<()> {

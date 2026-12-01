@@ -14,8 +14,9 @@ use virtax_vmm::vmm_server::{Vmm, VmmServer};
 use super::*;
 use crate::cluster::Local;
 use crate::control::{Awaited, Request as Want};
+use crate::maker::{Hooks, Maker};
 use crate::memory::Made;
-use crate::state::{Boot, Net, Shape, Stretch};
+use crate::state::{Boot, Net, Shape, Source, Stretch};
 
 const MIB: u64 = 1 << 20;
 
@@ -360,6 +361,28 @@ impl StorageLink for FakeStorage {
     }
 }
 
+struct FakeMaker;
+
+impl Maker for FakeMaker {
+    fn make(
+        &self,
+        source: &Source,
+        layer: &LayerName,
+        hooks: Arc<dyn Hooks>,
+    ) -> anyhow::Result<u64> {
+        match source {
+            Source::Empty { size } => {
+                for _ in 0..2 {
+                    hooks.grant(layer)?;
+                }
+                hooks.whole(layer);
+                Ok(*size)
+            }
+            Source::Image { .. } | Source::Url { .. } => bail!("no such image"),
+        }
+    }
+}
+
 async fn want(local: &Local, request: Want) -> Vec<String> {
     crate::control::answer(local, request)
         .await
@@ -431,19 +454,51 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
         },
         spare: 1,
         sockets: sockets.clone(),
+        maker: Some(Arc::new(FakeMaker)),
     })
     .unwrap();
     let working = tokio::spawn(worker.work(stop.clone()));
 
     want(
         &local,
-        Want::Volume {
-            volume: "m.root".into(),
-            size: 64 * MIB,
-            over: Vec::new(),
+        Want::Make {
+            volume: "base".into(),
+            source: Source::Url {
+                url: "https://nowhere".into(),
+            },
         },
     )
     .await;
+    want(
+        &local,
+        until(Awaited::Made {
+            volume: "base".into(),
+        }),
+    )
+    .await;
+    assert!(local.state().failed.contains_key(&VolumeName::from("base")));
+    want(
+        &local,
+        Want::Make {
+            volume: "m.root".into(),
+            source: Source::Empty { size: 64 * MIB },
+        },
+    )
+    .await;
+    want(
+        &local,
+        until(Awaited::Made {
+            volume: "m.root".into(),
+        }),
+    )
+    .await;
+    let state = local.state();
+    let made = &state.volumes[&VolumeName::from("m.root")];
+    assert_eq!(made.frozen.len(), 1);
+    assert!(made.live.is_some());
+    let image = &state.layers[&made.frozen[0]];
+    assert!(image.is_whole());
+    assert_eq!(image.segments.len(), 2);
     want(
         &local,
         Want::Create {
@@ -606,6 +661,7 @@ async fn a_restarted_worker_finds_its_machines_and_spare_vmms_again() {
             },
             spare: 2,
             sockets,
+            maker: None,
         })
         .unwrap()
     };

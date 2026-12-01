@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cluster::{Cluster, Local};
 use crate::names::*;
-use crate::state::{Boot, Disk, Kept, Machine, Phase, Point, Shape, State};
+use crate::state::{Boot, Disk, Kept, Machine, Phase, Point, Shape, Source, State};
 
 pub const AT: &str = "/run/virtax/worker/control.sock";
 
@@ -21,6 +21,10 @@ pub enum Request {
         volume: VolumeName,
         size: u64,
         over: Vec<LayerName>,
+    },
+    Make {
+        volume: VolumeName,
+        source: Source,
     },
     Create {
         machine: MachineId,
@@ -56,6 +60,7 @@ pub enum Awaited {
     Phase { machine: MachineId, phase: Phase },
     Ready { point: PointId },
     Gone { machine: MachineId },
+    Made { volume: VolumeName },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -125,6 +130,12 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
         Request::Volume { volume, size, over } => {
             let live = local.change(|state| state.add_volume(volume.clone(), size, &over))??;
             Ok(vec![format!("volume {volume} with live layer {live}")])
+        }
+        Request::Make { volume, source } => {
+            let layer = local.change(|state| state.make(volume.clone(), source, node))??;
+            Ok(vec![format!(
+                "volume {volume} is being made as layer {layer}"
+            )])
         }
         Request::Create {
             machine,
@@ -370,6 +381,13 @@ fn reached(state: &State, on: &Awaited) -> Option<String> {
         Awaited::Gone { machine } => {
             (!state.machines.contains_key(machine)).then(|| format!("machine {machine} is gone"))
         }
+        Awaited::Made { volume } => {
+            match (state.volumes.contains_key(volume), state.failed.get(volume)) {
+                (true, _) => Some(format!("volume {volume} is made")),
+                (false, Some(why)) => Some(format!("volume {volume} could not be made: {why}")),
+                (false, None) => None,
+            }
+        }
     }
 }
 
@@ -393,6 +411,15 @@ pub fn show(state: &State) -> Vec<String> {
                 .map_or("none".into(), ToString::to_string),
             chain.join(" < ")
         ));
+    }
+    for (name, making) in &state.making {
+        lines.push(format!(
+            "volume {name}: being made on {} from {:?}",
+            making.on, making.source
+        ));
+    }
+    for (name, why) in &state.failed {
+        lines.push(format!("volume {name}: could not be made: {why}"));
     }
     for (name, layer) in &state.memory {
         lines.push(format!(

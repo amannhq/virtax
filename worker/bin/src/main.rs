@@ -2,6 +2,7 @@ mod cluster;
 mod config;
 mod control;
 mod link;
+mod maker;
 mod measure;
 mod memory;
 mod names;
@@ -35,7 +36,7 @@ use proto::workers_server::{self, WorkersServer};
 use crate::cluster::Local;
 use crate::control::{Answer, Awaited, Request};
 use crate::names::*;
-use crate::state::{Boot, Disk, Net, Phase, Shape, State};
+use crate::state::{Boot, Disk, Net, Phase, Shape, Source, State};
 
 const VMMS: &str = "/run/virtax/vmm";
 const RECORD: &str = "/var/lib/virtax/worker/record.json";
@@ -107,6 +108,21 @@ enum Want {
         #[arg(long)]
         over: Vec<LayerName>,
     },
+    MakeEmpty {
+        volume: VolumeName,
+        #[arg(long)]
+        size_mib: u64,
+    },
+    MakeImage {
+        volume: VolumeName,
+        image: String,
+        #[arg(long)]
+        size_mib: u64,
+    },
+    MakeUrl {
+        volume: VolumeName,
+        url: String,
+    },
     Create {
         machine: MachineId,
         #[arg(long, value_parser = disk)]
@@ -167,6 +183,7 @@ enum Until {
     Phase { machine: MachineId, phase: Phase },
     Ready { point: PointId },
     Gone { machine: MachineId },
+    Made { volume: VolumeName },
 }
 
 fn disk(text: &str) -> Result<Disk, String> {
@@ -201,6 +218,27 @@ impl From<Want> for Request {
                 volume,
                 size: size_mib * MIB,
                 over,
+            },
+            Want::MakeEmpty { volume, size_mib } => Request::Make {
+                volume,
+                source: Source::Empty {
+                    size: size_mib * MIB,
+                },
+            },
+            Want::MakeImage {
+                volume,
+                image,
+                size_mib,
+            } => Request::Make {
+                volume,
+                source: Source::Image {
+                    image,
+                    size: size_mib * MIB,
+                },
+            },
+            Want::MakeUrl { volume, url } => Request::Make {
+                volume,
+                source: Source::Url { url },
             },
             Want::Create {
                 machine,
@@ -239,6 +277,7 @@ impl From<Want> for Request {
                     Until::Phase { machine, phase } => Awaited::Phase { machine, phase },
                     Until::Ready { point } => Awaited::Ready { point },
                     Until::Gone { machine } => Awaited::Gone { machine },
+                    Until::Made { volume } => Awaited::Made { volume },
                 },
                 seconds,
             },
@@ -336,6 +375,7 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
         paths,
         spare: usize::try_from(worker.spare)?,
         sockets: sockets.clone(),
+        maker: None,
     })?;
     tokio::try_join!(
         async {
