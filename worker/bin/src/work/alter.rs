@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -15,13 +16,24 @@ use crate::vmm::Processes;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Has {
+    pub cpus: u32,
+    pub memory: u64,
     pub blocks: Vec<Disk>,
     pub nets: Vec<Net>,
+}
+
+#[derive(Debug, Default)]
+pub struct Altered {
+    sizes: BTreeMap<VolumeName, u64>,
+    asked: Option<(u32, u64)>,
+    waiting: Option<String>,
 }
 
 impl From<&machine::Machine> for Has {
     fn from(held: &machine::Machine) -> Self {
         Self {
+            cpus: held.cpus,
+            memory: held.memory,
             blocks: held
                 .blocks
                 .iter()
@@ -83,14 +95,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let Some(running) = self.running.get_mut(id) else {
             return;
         };
-        if running.waiting == why {
+        if running.altered.waiting == why {
             return;
         }
         match &why {
             Some(why) => tracing::warn!(%id, %why, "the machine is not changed yet"),
             None => tracing::info!(%id, "the machine is changed as it is wanted"),
         }
-        running.waiting = why;
+        running.altered.waiting = why;
     }
 
     async fn change(
@@ -183,7 +195,41 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.untap_left(id, wanted, &told);
         self.remember_volumes(id, wanted);
         self.grow(state, id);
+        self.resize(id, wanted).await?;
         Ok(why)
+    }
+
+    async fn resize(&mut self, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
+        let Some(running) = self.running.get_mut(id) else {
+            return Ok(());
+        };
+        let size = (wanted.shape.cpus, wanted.shape.memory);
+        if running.altered.asked == Some(size)
+            || (running.altered.asked.is_none() && (running.has.cpus, running.has.memory) == size)
+        {
+            return Ok(());
+        }
+        let request = vmm::ResizeRequest {
+            cpus: (running.has.cpus != size.0).then_some(size.0),
+            memory: (running.has.memory != size.1).then_some(size.1),
+        };
+        tracing::info!(%id, cpus = size.0, memory = size.1, "the machine is resized");
+        let busy = running
+            .orders
+            .resize(request)
+            .await
+            .map_err(refused("resize the machine"))
+            .with_context(|| {
+                format!(
+                    "its size cannot be changed to {} processors and {} bytes of memory yet",
+                    size.0, size.1
+                )
+            })?
+            .into_inner();
+        running.phase = phase(busy.phase)?;
+        running.has = busy.holding.as_ref().map(Has::from).unwrap_or_default();
+        running.altered.asked = Some(size);
+        Ok(())
     }
 
     fn telling_for(&self, id: &MachineId) -> Duration {
@@ -201,7 +247,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             let Some(volume) = state.volumes.get(&disk.volume) else {
                 continue;
             };
-            if running.sizes.get(&disk.volume) == Some(&volume.size) {
+            if running.altered.sizes.get(&disk.volume) == Some(&volume.size) {
                 continue;
             }
             tracing::info!(%id, volume = %disk.volume, size = volume.size, "the volume is served at its size");
@@ -209,7 +255,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 volume: disk.volume.clone(),
                 size: volume.size,
             });
-            running.sizes.insert(disk.volume.clone(), volume.size);
+            running
+                .altered
+                .sizes
+                .insert(disk.volume.clone(), volume.size);
         }
     }
 

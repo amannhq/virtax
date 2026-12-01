@@ -12,8 +12,8 @@ use crate::cluster::Cluster;
 use crate::names::*;
 use crate::reported::{self, Reporting};
 use crate::state::{
-    self, AnyLayer, Boot, Change, Disk, Kept, Layer, LayerIs, Machine, MemoryLayer, Net, Phase,
-    Placed, Point, Refused, Region, Shape, Source, State, Step, Stretch, Taken, Volume,
+    self, AnyLayer, Boot, Change, Disk, Kept, Layer, LayerIs, Machine, MemoryLayer, Most, Net,
+    Phase, Placed, Point, Refused, Region, Shape, Source, State, Step, Stretch, Taken, Volume,
 };
 
 const AGAIN: Duration = Duration::from_secs(1);
@@ -764,6 +764,14 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
             placed.id.as_str().into(),
             Machine {
                 shape,
+                most: placed
+                    .shape
+                    .as_ref()
+                    .and_then(|shape| shape.most.as_ref())
+                    .map(|most| Most {
+                        cpus: most.cpus,
+                        memory: most.memory,
+                    }),
                 boot: fitted.boot(placed.shape.as_ref().map_or(0, |shape| shape.kind)),
                 disks,
                 on: placed.on.as_deref().map(NodeName::from),
