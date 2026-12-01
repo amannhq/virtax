@@ -16,7 +16,7 @@ use tonic::{Request, Response, Status, Streaming};
 use virtax_ingress::gateway::inside::reach::proto as worker;
 use virtax_ingress::gateway::inside::{
     AcceptFailed, Backend, ConnectionId, Entry, EntryType, Exec, ExecFailed, Exited, FileFailed,
-    Init, ListenFailed, Place, Signal, Size, TunnelFailed, Typed, Written,
+    Files, Init, ListenFailed, Place, Signal, Size, TunnelFailed, Typed, Written,
 };
 use virtax_init_proto::files as wire_files;
 use virtax_init_proto::init as wire;
@@ -36,7 +36,9 @@ pub async fn start(address: IpAddr, root: PathBuf) -> SocketAddr {
     tokio::spawn(
         Server::builder()
             .add_service(wire::init_server::InitServer::new(FakeInit(init.clone())))
-            .add_service(wire_files::files_server::FilesServer::new(FakeFiles(init)))
+            .add_service(wire_files::files_server::FilesServer::new(FakeFiles(
+                init.files(None),
+            )))
             .serve_with_incoming(TcpListenerStream::new(inside)),
     );
     let reach_at = SocketAddr::new(address, virtax_cluster::ports::WORKERS);
@@ -332,7 +334,7 @@ impl wire::init_server::Init for FakeInit {
     }
 }
 
-struct FakeFiles(Init);
+struct FakeFiles(Files);
 
 fn file_status(failed: FileFailed) -> Status {
     let reason = failed.to_string();
@@ -350,7 +352,8 @@ fn file_status(failed: FileFailed) -> Status {
         FileFailed::Loop(_)
         | FileFailed::TooLong(_)
         | FileFailed::BadPath
-        | FileFailed::SizeMismatch { .. } => Status::invalid_argument(reason),
+        | FileFailed::SizeMismatch { .. }
+        | FileFailed::NoSuchUser(_) => Status::invalid_argument(reason),
         FileFailed::NoSpace(_) => Status::resource_exhausted(reason),
         FileFailed::IoError(_) | FileFailed::Unreachable(_) => Status::unavailable(reason),
     }

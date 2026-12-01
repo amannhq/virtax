@@ -6,7 +6,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-use super::inside::{Entry, EntryType, FileFailed, FilePath, Init};
+use super::inside::{Entry, EntryType, FileFailed, FilePath, Files};
 
 const PIECE: u64 = 1 << 20;
 const RECEIVED_AT_ONCE: usize = 64 * 1024;
@@ -215,7 +215,7 @@ impl From<std::io::Error> for Broken {
 }
 
 struct Run<'a, R, W> {
-    init: &'a Init,
+    init: &'a Files,
     from: BufReader<R>,
     to: W,
     failed: u32,
@@ -241,7 +241,7 @@ fn seconds(entry: &Entry) -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-pub async fn serve<R, W>(init: &Init, scp: Scp, from_client: R, to_client: W) -> u32
+pub async fn serve<R, W>(init: &Files, scp: Scp, from_client: R, to_client: W) -> u32
 where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
@@ -606,8 +606,10 @@ mod tests {
     use super::*;
     use crate::gateway::inside::Backend;
 
-    fn init(root: &std::path::Path) -> Init {
-        Backend::fake(root.to_path_buf()).init(&MachineId::from("m"))
+    fn init(root: &std::path::Path) -> Files {
+        Backend::fake(root.to_path_buf())
+            .init(&MachineId::from("m"))
+            .files(None)
     }
 
     #[test]
