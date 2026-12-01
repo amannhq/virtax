@@ -12,7 +12,6 @@ use crate::failure;
 #[derive(Clone)]
 pub struct Api {
     pub cluster: Arc<Cluster>,
-    pub pairings: crate::access::Pairings,
     pub signing: crate::signing::Signing,
     pub events: Arc<crate::events::Log>,
 }
@@ -21,7 +20,6 @@ impl Api {
     pub fn new(cluster: Arc<Cluster>) -> Self {
         Self {
             cluster,
-            pairings: crate::access::Pairings::default(),
             signing: crate::signing::Signing::default(),
             events: Arc::default(),
         }

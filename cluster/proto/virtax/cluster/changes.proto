@@ -302,6 +302,33 @@ message RevokeKey {
   string of = 2;
 }
 
+message BeginSignIn {
+  SignInAttempt attempt = 1;
+  google.protobuf.Timestamp made = 2;
+}
+
+message TakeSignIn {
+  string attempt = 1;
+  google.protobuf.Timestamp made = 2;
+}
+
+message Pair {
+  WaitingPairing pairing = 1;
+  google.protobuf.Timestamp made = 2;
+}
+
+message ApprovePairing {
+  string code = 1;
+  StartSession session = 2;
+  bytes token = 3;
+  google.protobuf.Timestamp made = 4;
+}
+
+message TakePairing {
+  string pairing = 1;
+  google.protobuf.Timestamp made = 2;
+}
+
 message StartSession {
   Person person = 1;
   bytes hash = 2;
