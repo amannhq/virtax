@@ -287,6 +287,30 @@ impl Nodes {
     }
 }
 
+fn report_kind(change: &Change) -> Option<String> {
+    let Some(crate::proto::change::Change::Reported(reported)) = &change.change else {
+        return None;
+    };
+    let shown = format!("{:?}", reported.reported);
+    let kind = shown
+        .trim_start_matches("Some(")
+        .split('(')
+        .next()
+        .unwrap_or("unknown");
+    Some(kind.to_owned())
+}
+
+fn not_newer(state: &crate::proto::State, change: &Change) -> bool {
+    let Some(crate::proto::change::Change::Reported(reported)) = &change.change else {
+        return false;
+    };
+    !reported.by.is_empty()
+        && state.reported.iter().any(|known| {
+            known.node == reported.by
+                && (known.incarnation, known.sequence) >= (reported.incarnation, reported.sequence)
+        })
+}
+
 pub(crate) fn changes_nothing(state: &crate::proto::State, change: &Change) -> Option<Outcome> {
     let mut after = state.clone();
     let outcome = crate::apply::apply(&mut after, change.clone());
@@ -424,13 +448,19 @@ impl nodes_server::Nodes for Nodes {
             metrics.last_log_index == metrics.last_applied.map(|applied| applied.index)
         };
         let (agreed, state) = self.repository.agreed();
-        let unchanged = (idle
-            && matches!(
-                change.change,
-                Some(crate::proto::change::Change::Reported(_))
-            ))
-        .then(|| changes_nothing(&state, &change))
-        .flatten();
+        let kind = report_kind(&change);
+        if let Some(kind) = &kind
+            && not_newer(&state, &change)
+        {
+            tracing::info!(
+                kind,
+                from = request.from,
+                "a report not newer than the last applied of its node is ignored"
+            );
+        }
+        let unchanged = (idle && kind.is_some())
+            .then(|| changes_nothing(&state, &change))
+            .flatten();
         let (at, outcome) = match unchanged {
             Some(outcome) => (agreed, Some(outcome)),
             None => self
@@ -439,6 +469,15 @@ impl nodes_server::Nodes for Nodes {
                 .await
                 .map_err(|error| error.status())?,
         };
+        if let (Some(kind), Some(Outcome::Refused(refusal))) = (&kind, &outcome) {
+            tracing::info!(
+                kind,
+                from = request.from,
+                reason = refusal.reason,
+                failure = refusal.detail_type,
+                "a report is refused"
+            );
+        }
         let outcome = outcome
             .map(|outcome| serde_json::to_vec(&outcome))
             .transpose()
