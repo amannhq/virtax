@@ -167,19 +167,7 @@ pub fn collect(state: &mut proto::State) {
                 .iter()
                 .any(|machine| machine.from.as_deref() == Some(taken.point.as_str()))
     });
-    let chains: Vec<String> = state
-        .volumes
-        .iter()
-        .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.clone()))
-        .collect();
-    state.images.retain(|image| {
-        let generations = image
-            .layer
-            .rsplit_once('-')
-            .map_or(image.layer.as_str(), |(stem, _)| stem);
-        let prefix = format!("{generations}-");
-        chains.iter().any(|layer| layer.starts_with(&prefix))
-    });
+    super::images::settle(state);
     let referenced = Referenced::of(state);
     let members: HashSet<String> = members(state).into_iter().map(String::from).collect();
     for segment in &mut state.segments {
