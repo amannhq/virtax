@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { connect, GiB, MiB, VirtaxError, type Client, type Network, type OciMachine } from "@virtax/sdk";
-import { control, type Control } from "./control.js";
+import { control, type Control } from "../src/testing/control.js";
 
 let cluster: Control;
 let client: Client;

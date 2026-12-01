@@ -1,8 +1,8 @@
 import { isIP } from "node:net";
 import * as grpc from "@grpc/grpc-js";
 import protobuf from "protobufjs";
-import { dialWith, protos } from "../src/internal/wire.js";
-import { byReason, kebab, renamed } from "../src/internal/failures.js";
+import { dialWith, protos } from "../internal/wire.js";
+import { byReason, kebab, renamed } from "../internal/failures.js";
 
 export type Handler = (call: any, callback?: grpc.sendUnaryData<unknown>) => unknown;
 export type Handlers = Record<string, Handler>;

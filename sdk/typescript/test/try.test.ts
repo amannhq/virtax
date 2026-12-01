@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { control, type Control } from "./control.js";
+import { control, type Control } from "../src/testing/control.js";
 
 let cluster: Control;
 

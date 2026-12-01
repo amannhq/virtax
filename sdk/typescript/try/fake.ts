@@ -1,4 +1,4 @@
-import { control } from "../test/control.js";
+import { control } from "../src/testing/control.js";
 
 const at = process.env["VIRTAX_FAKE"] ?? "127.0.0.1:7400";
 const split = at.lastIndexOf(":");

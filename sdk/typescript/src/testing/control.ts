@@ -53,6 +53,7 @@ export interface Control {
   close(): Promise<void>;
 }
 
+/** A fake control plane for tests: it keeps what it is told in memory and answers at the wire as the control API does, so a test exercises the real client. While it runs, every client in the process reaches it whatever endpoint it is given. */
 export async function control(at?: Parameters<typeof fake>[1]): Promise<Control> {
   const state: W = {
     networks: new Map<string, W>(),

@@ -1,12 +1,21 @@
 {
   "name": "@virtax/sdk",
+  "version": "0.1.0",
+  "description": "The TypeScript client of virtax's control API, for Node 22+ and Bun. Build it from a commit of the virtax repository with `npm pack` in sdk/typescript and install the tarball. @virtax/sdk/testing is a fake control plane that answers at the wire, for tests.",
   "private": true,
   "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
+      "types": "./dist/index.d.ts",
       "bun": "./src/index.ts",
-      "types": "./src/index.ts",
       "default": "./dist/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "bun": "./src/testing/index.ts",
+      "default": "./dist/testing/index.js"
     }
   },
   "files": [
@@ -16,7 +25,8 @@
   ],
   "scripts": {
     "check": "tsc",
-    "build": "tsc -p tsconfig.build.json && ./protos"
+    "build": "tsc -p tsconfig.build.json && ./protos",
+    "prepack": "tsc -p tsconfig.build.json && ./protos"
   },
   "dependencies": {
     "@grpc/grpc-js": "^1.14.7",

@@ -9,7 +9,11 @@
     "exactOptionalPropertyTypes": true,
     "noUncheckedIndexedAccess": true,
     "noUnusedLocals": true,
-    "types": ["bun"]
+    "types": ["bun"],
+    "paths": {
+      "@virtax/sdk": ["./src/index.ts"],
+      "@virtax/sdk/testing": ["./src/testing/index.ts"]
+    }
   },
   "include": ["src/**/*.ts", "examples/**/*.ts", "test/**/*.ts", "try/**/*.ts"]
 }
