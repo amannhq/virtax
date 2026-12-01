@@ -19,7 +19,7 @@ pub struct Meta {
 }
 
 impl Meta {
-    fn of(metadata: &Metadata) -> Self {
+    pub fn of(metadata: &Metadata) -> Self {
         Self {
             permissions: (metadata.mode() & 0o7777) as u16,
             uid: metadata.uid(),

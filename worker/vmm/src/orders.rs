@@ -3,6 +3,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Context;
+
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
@@ -10,6 +12,7 @@ use tonic::{Code, Request, Response, Status, Streaming};
 use virtax_machine::{CannotSave, CannotStart, Machine, NoBootBlock, Phase, WrongPhase};
 use virtax_program::failure;
 
+use crate::assets::{Shown, Ungained, Unmade, Within};
 use crate::fitting::{Fittings, Mismatch, Saved};
 use crate::proto::{self, vmm_server};
 use crate::storage::Storage;
@@ -25,6 +28,7 @@ struct Held {
     phase: Phase,
     run: u64,
     vm: Option<Vm>,
+    assets: Option<Shown>,
     channel: Option<(u64, tonic::transport::Channel)>,
 }
 
@@ -102,6 +106,48 @@ fn cannot_save(why: String) -> Status {
     )
 }
 
+fn no_assets() -> Status {
+    failure(
+        Code::FailedPrecondition,
+        "the machine was given no assets",
+        "virtax.vmm.NoAssets",
+        &proto::NoAssets {},
+    )
+}
+
+fn ungained(at: &str, error: Ungained) -> Status {
+    match error {
+        Ungained::AlreadyThere => failure(
+            Code::FailedPrecondition,
+            Ungained::AlreadyThere,
+            "virtax.vmm.AlreadyThere",
+            &proto::AlreadyThere { at: at.to_owned() },
+        ),
+        Ungained::Full(_) => Status::resource_exhausted(error.to_string()),
+        Ungained::Unreadable { .. } => {
+            Status::invalid_argument(format!("{:#}", anyhow::Error::from(error)))
+        }
+        Ungained::Unwritable(_) => Status::internal(format!("{:#}", anyhow::Error::from(error))),
+    }
+}
+
+fn unshown(error: Unmade) -> Status {
+    Status::unavailable(format!("{:#}", anyhow::Error::from(error)))
+}
+
+impl Held {
+    fn shown(&mut self, cache: &std::path::Path) -> Result<Option<&mut Shown>, Unmade> {
+        let Some(assets) = &self.fittings.assets else {
+            return Ok(None);
+        };
+        let shown = match self.assets.take() {
+            Some(shown) => shown,
+            None => assets.shown(cache)?,
+        };
+        Ok(Some(self.assets.insert(shown)))
+    }
+}
+
 fn unbuilt(what: &str) -> Status {
     Status::unimplemented(format!("{what} is not built"))
 }
@@ -171,6 +217,10 @@ impl Shared {
     fn boot(self: &Arc<Self>, held: &mut Held, state: Option<&Saved>) -> anyhow::Result<()> {
         let run = self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let (endings, mut ended) = mpsc::unbounded_channel();
+        let assets = held
+            .shown(&self.assets)
+            .context("cannot make the machine's assets")?
+            .map(|shown| shown.mapping());
         let memory = held
             .fittings
             .memory
@@ -181,7 +231,7 @@ impl Shared {
             fittings: &held.fittings,
             memory: &memory,
             storage: &self.storage,
-            assets: &self.assets,
+            assets,
             out: self.out.clone(),
             endings,
         };
@@ -311,6 +361,7 @@ impl vmm_server::Vmm for Orders {
             phase: Phase::Stopped,
             run: 0,
             vm: None,
+            assets: None,
             channel: None,
         };
         let reply = busy(&held);
@@ -508,5 +559,34 @@ impl vmm_server::Vmm for Orders {
             }
         };
         crate::call::call(channel, request.into_inner()).await
+    }
+
+    async fn gain(
+        &self,
+        request: Request<proto::GainRequest>,
+    ) -> Result<Response<proto::Busy>, Status> {
+        let proto::GainRequest { file, at } = request.into_inner();
+        let within: Within = at
+            .parse()
+            .map_err(|error: crate::assets::Outside| Status::invalid_argument(error.to_string()))?;
+        self.blocking(move |shared| {
+            let mut holding = lock(&shared.holding);
+            let Holding::Busy(held) = &mut *holding else {
+                return Err(unoccupied());
+            };
+            match held.phase {
+                Phase::Stopped | Phase::Running | Phase::Paused => {}
+                Phase::Hibernated => return Err(wrong_phase(held.phase)),
+            }
+            let shown = held
+                .shown(&shared.assets)
+                .map_err(unshown)?
+                .ok_or_else(no_assets)?;
+            shown
+                .gain(std::path::Path::new(&file), &within)
+                .map_err(|error| ungained(&at, error))?;
+            Ok(Response::new(busy(held)))
+        })
+        .await
     }
 }

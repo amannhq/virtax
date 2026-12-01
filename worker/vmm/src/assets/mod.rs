@@ -1,4 +1,5 @@
 pub mod erofs;
+pub mod shown;
 pub mod tree;
 
 use std::fs::OpenOptions;
@@ -6,7 +7,8 @@ use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-pub use erofs::{Image, Refused, Room, Unwritable};
+pub use erofs::{Image, Refused, Room, Store, Unwritable};
+pub use shown::{Mapping, Outside, Shown, Ungained, Within};
 pub use tree::{Meta, Node, Unreadable};
 
 pub const CACHE: &str = "/run/virtax/assets";
@@ -22,6 +24,12 @@ pub enum Unmade {
     Unreadable(#[from] Unreadable),
     #[error(transparent)]
     Unwritable(#[from] Unwritable),
+    #[error("cannot show the assets {path} to the machine")]
+    Unmappable {
+        path: PathBuf,
+        #[source]
+        error: io::Error,
+    },
     #[error("cannot keep the assets in {path}")]
     Cache {
         path: PathBuf,
@@ -36,12 +44,22 @@ fn hex(bytes: &[u8]) -> String {
 
 impl Assets {
     pub fn image(&self, cache: &Path) -> Result<PathBuf, Unmade> {
+        Ok(self.made(cache)?.0)
+    }
+
+    pub fn shown(&self, cache: &Path) -> Result<Shown, Unmade> {
+        let (path, image) = self.made(cache)?;
+        Shown::new(&path, image).map_err(|error| Unmade::Unmappable { path, error })
+    }
+
+    fn made(&self, cache: &Path) -> Result<(PathBuf, Image), Unmade> {
         let tree = Node::merged(&self.from)?;
         let name = hex(&tree.digest()?);
         let path = cache.join(format!("{name}.erofs"));
         if path.exists() {
             tracing::debug!(image = %path.display(), "the assets are already made");
-            return Ok(path);
+            let image = Image::planned(&tree, Room::default(), 0)?;
+            return Ok((path, image));
         }
         let kept = |error| Unmade::Cache {
             path: cache.to_path_buf(),
@@ -69,7 +87,7 @@ impl Assets {
         }
         let image = made?;
         tracing::info!(image = %path.display(), bytes = image.bytes(), "the assets are made");
-        Ok(path)
+        Ok((path, image))
     }
 }
 
