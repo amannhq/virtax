@@ -139,6 +139,7 @@ message Change {
     SetRecord set_record = 81;
     UnsetRecord unset_record = 82;
     RemoveZone remove_zone = 83;
+    ZoneDelegated zone_delegated = 96;
     GivenCertificate given_certificate = 84;
     IssueCertificate issue_certificate = 85;
     UpdateCertificate update_certificate = 86;

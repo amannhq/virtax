@@ -583,6 +583,12 @@ pub(super) fn create_zone(state: &mut proto::State, change: proto::CreateZone) -
     Ok(Answer::of(&zone))
 }
 
+pub(super) fn zone_delegated(state: &mut proto::State, change: proto::ZoneDelegated) -> Applied {
+    let at = zone_at(state, &change.zone)?;
+    state.zones[at].delegated = change.delegated;
+    Ok(Answer::of(&state.zones[at]))
+}
+
 pub(super) fn update_zone(state: &mut proto::State, change: proto::UpdateZone) -> Applied {
     let at = zone_at(state, &change.zone)?;
     update(&mut state.zones[at], change.described)
