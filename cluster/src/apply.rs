@@ -1547,11 +1547,13 @@ fn started(state: &proto::State, start: Option<model::Start>) -> Result<Started,
         Some(model::start::From::Point(from)) => {
             let point = state.points[point_at(state, &from.point)?].clone();
             let shape = point.shape.clone().unwrap_or_default();
-            let inside = state
-                .machines
-                .iter()
-                .find(|machine| machine.id == point.of)
-                .and_then(|machine| machine.inside.clone());
+            let inside = point.inside.clone().or_else(|| {
+                state
+                    .machines
+                    .iter()
+                    .find(|machine| machine.id == point.of)
+                    .and_then(|machine| machine.inside.clone())
+            });
             Ok(Started {
                 kind: shape.kind(),
                 cpus: shape.cpus,
@@ -1565,6 +1567,9 @@ fn started(state: &proto::State, start: Option<model::Start>) -> Result<Started,
         None => Err(malformed("what the machine starts from")),
     }
 }
+
+#[cfg(test)]
+mod point_inside_tests;
 
 fn lines_up(point: &model::Point, ours: &[model::device::Kind]) -> Result<(), Refusal> {
     let theirs: Vec<&model::device::Kind> = devices(point.shape.as_ref())
@@ -2081,6 +2086,7 @@ fn capture(state: &mut proto::State, change: proto::CaptureMachine) -> Applied {
         id: kept_hibernation.clone().unwrap_or(change.point),
         of: machine.id.clone(),
         shape: machine.shape.clone(),
+        inside: machine.inside.clone(),
         disks,
         ready: kept_hibernation.is_some(),
         made: change.made,

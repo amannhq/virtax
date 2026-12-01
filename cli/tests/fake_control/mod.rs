@@ -237,6 +237,7 @@ impl Point for Answers {
             labels: HashMap::new(),
             tags: vec!["nightly".to_owned()],
             made: Some(moment(SECOND)),
+            ..Default::default()
         }))
     }
 }

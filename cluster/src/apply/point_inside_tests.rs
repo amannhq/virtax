@@ -1,0 +1,214 @@
+use super::*;
+use prost::Message;
+
+fn change(change: Change) -> proto::Change {
+    proto::Change {
+        change: Some(change),
+    }
+}
+
+fn done<M: Message + Default>(outcome: Outcome) -> M {
+    match outcome {
+        Outcome::Done(answer) => answer.decode().unwrap(),
+        Outcome::Refused(refusal) => panic!("refused: {refusal:?}"),
+    }
+}
+
+fn report(state: &mut proto::State, reported: Reported) -> Outcome {
+    apply(
+        state,
+        change(Change::Reported(proto::Reported {
+            reported: Some(reported),
+            ..Default::default()
+        })),
+    )
+}
+
+fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+    done::<proto::Placed>(report(
+        state,
+        Reported::Transition(proto::Transition {
+            machine: String::from(machine),
+            to: to as i32,
+            on: String::from("w1"),
+        }),
+    ));
+}
+
+fn cluster() -> proto::State {
+    let mut state = proto::State::default();
+    done::<proto::Member>(apply(
+        &mut state,
+        change(Change::Join(proto::JoinNode {
+            name: String::from("w1"),
+            at: String::from("10.0.0.1"),
+            kind: proto::NodeKind::Worker as i32,
+        })),
+    ));
+    done::<model::Network>(apply(
+        &mut state,
+        change(Change::CreateNetwork(proto::CreateNetwork {
+            id: String::from("n1"),
+            made: None,
+            described: None,
+        })),
+    ));
+    state
+}
+
+fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
+    change(Change::CreateMachine(proto::CreateMachine {
+        id: String::from(id),
+        made: None,
+        start: Some(model::Start {
+            from: Some(model::start::From::Efi(model::FromEfi {
+                disk: String::from(disk),
+                size: Some(model::Size {
+                    cpus: 2,
+                    memory: 1 << 30,
+                    most: None,
+                }),
+            })),
+        }),
+        described: None,
+        devices: vec![proto::NewDevice {
+            kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+                name: String::from("eth0"),
+                network: String::from("n1"),
+                address: String::from(address),
+                egress: None,
+                names: Vec::new(),
+                ..Default::default()
+            })),
+        }],
+        on: String::from("w1"),
+    }))
+}
+
+fn disk(state: &mut proto::State, id: &str) {
+    done::<model::Disk>(apply(
+        state,
+        change(Change::CreateDisk(proto::CreateDisk {
+            id: String::from(id),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: format!("{id}-live"),
+            base: format!("{id}-base"),
+        })),
+    ));
+    done::<model::Disk>(report(
+        state,
+        Reported::Ready(proto::ReadyDisk {
+            disk: String::from(id),
+            size: 0,
+            says: None,
+        }),
+    ));
+}
+
+fn capture(state: &mut proto::State, point: &str) -> model::Point {
+    done(apply(
+        state,
+        change(Change::CaptureMachine(proto::CaptureMachine {
+            machine: String::from("m1"),
+            point: String::from(point),
+            made: None,
+            described: None,
+            disks: vec![proto::CapturedDisk {
+                name: String::from("boot"),
+                disk: format!("{point}-disk"),
+                live: format!("{point}-live"),
+            }],
+        })),
+    ))
+}
+
+fn from_point(id: &str, point: &str, disk: &str, address: &str) -> proto::Change {
+    change(Change::CreateMachine(proto::CreateMachine {
+        id: String::from(id),
+        start: Some(model::Start {
+            from: Some(model::start::From::Point(model::FromPoint {
+                point: String::from(point),
+                disk: String::from(disk),
+            })),
+        }),
+        devices: vec![proto::NewDevice {
+            kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+                name: String::from("eth0"),
+                network: String::from("n1"),
+                address: String::from(address),
+                ..Default::default()
+            })),
+        }],
+        on: String::from("w1"),
+        ..Default::default()
+    }))
+}
+
+fn ran() -> model::Inside {
+    model::Inside {
+        run: Some(model::Run {
+            command: vec![String::from("/usr/bin/setup-done")],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn remove(state: &mut proto::State, machine: &str) {
+    done::<proto::Wanted>(apply(
+        state,
+        change(Change::StopMachine(proto::StopMachine {
+            machine: String::from(machine),
+            force: true,
+            grace: 0,
+        })),
+    ));
+    transition(state, machine, Phase::Stopped);
+    done::<proto::Removed>(apply(
+        state,
+        change(Change::RemoveMachine(proto::RemoveMachine {
+            machine: String::from(machine),
+        })),
+    ));
+}
+
+fn template() -> proto::State {
+    let mut state = cluster();
+    disk(&mut state, "d1");
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    state.machines[0].inside = Some(ran());
+    transition(&mut state, "m1", Phase::Running);
+    let point = capture(&mut state, "p1");
+    assert_eq!(
+        point.inside,
+        Some(ran()),
+        "the point keeps what its machine ran"
+    );
+    disk(&mut state, "d2");
+    disk(&mut state, "d3");
+    state
+}
+
+#[test]
+fn a_machine_from_a_point_whose_machine_is_gone_is_told_what_the_point_kept() {
+    let mut state = template();
+    remove(&mut state, "m1");
+    let made: proto::Placed = done(apply(&mut state, from_point("m2", "p1", "d2", "10.1.0.3")));
+    assert_eq!(made.inside, Some(ran()));
+}
+
+#[test]
+fn a_machine_from_a_point_keeps_what_it_was_told_when_the_point_s_machine_goes_after() {
+    let mut state = template();
+    let made: proto::Placed = done(apply(&mut state, from_point("m2", "p1", "d2", "10.1.0.3")));
+    assert_eq!(made.inside, Some(ran()));
+    remove(&mut state, "m1");
+    let kept = state
+        .machines
+        .iter()
+        .find(|machine| machine.id == "m2")
+        .unwrap();
+    assert_eq!(kept.inside, Some(ran()));
+}
