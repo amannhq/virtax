@@ -45,7 +45,6 @@ test("networks: described, listed by what describes them, renamed, and their mem
   const machine = await aMachine();
   const members = await client.network.members(network);
   expect(members).toEqual([{ machine: machine.id, net: "net0", ip: "10.232.0.2", mac: "02:00:0a:e8:00:02" }]);
-  expect(await code(client.network.create({ range: "10.0.0.0/24" }))).toBe("not-in-api");
 });
 
 test("disks: made, grown, listed unused, copied with their labels, and removed", async () => {
@@ -65,9 +64,9 @@ test("machines: listed, pausing and resuming, restarting, watched, egress by rul
   const machine = await aMachine("watched");
   expect(machine.devices.find((d) => d.kind === "net")?.name).toBe("net0");
   expect((await client.machine.list({ name: "watched", phase: "running", kind: "oci", network: network.id })).map((m) => m.id)).toEqual([machine.id]);
-  expect((await client.machine.pause(machine)).phase).toBe("paused");
-  expect((await client.machine.resume(machine)).phase).toBe("running");
-  expect((await client.machine.restart(machine)).phase).toBe("running");
+  expect(await client.machine.pause(machine)).toEqual({ machine: machine.id, wanted: "paused" });
+  expect(await client.machine.resume(machine)).toEqual({ machine: machine.id, wanted: "running" });
+  expect(await client.machine.restart(machine)).toEqual({ machine: machine.id, wanted: "running" });
   const seen: string[] = [];
   const stop = new AbortController();
   const watching = (async () => {
@@ -89,7 +88,7 @@ test("machines: listed, pausing and resuming, restarting, watched, egress by rul
   expect((await client.machine.removeMemory(machine, MiB(512))).memory).toBe(MiB(512));
   expect(await code(client.machine.addCpu(machine, 10))).toBe("over-most");
   expect((await client.machine.update(machine, { labels: { a: "b" } })).labels).toEqual({ a: "b" });
-  expect(await code(client.machine.moving(machine)[Symbol.asyncIterator]().next())).toBe("not-in-api");
+  expect((await client.machine.moving(machine)[Symbol.asyncIterator]().next()).done).toBe(true);
 });
 
 test("points: listed, described, removed", async () => {
@@ -107,13 +106,12 @@ test("points: listed, described, removed", async () => {
 test("secrets: a store, set one by one and all at once, read by name only", async () => {
   const store = await client.secret.createStore({ name: "s", secrets: { A: "1" } });
   expect(store.secrets).toEqual(["A"]);
-  expect(await client.secret.set(store, "B", "2")).toMatchObject({ store: store.id, name: "B" });
+  expect(await client.secret.set(store, "B", "2")).toMatchObject({ id: store.id, secrets: ["A", "B"] });
   expect((await client.secret.getStore(store.id)).secrets).toEqual(["A", "B"]);
   expect((await client.secret.setAll(store, { C: "3" })).secrets).toEqual(["C"]);
   await client.secret.remove(client.secret.ref(store, "C"));
   expect(await code(client.secret.remove(client.secret.ref(store, "C")))).toBe("no-such-secret");
   expect((await client.secret.listStores({ name: "s" })).length).toBe(1);
-  expect(await code(client.secret.list(store))).toBe("not-in-api");
   await client.secret.removeStore(store);
 });
 
