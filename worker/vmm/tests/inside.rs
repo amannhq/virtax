@@ -678,7 +678,9 @@ async fn reaches_inside_a_machine_through_its_vmm() {
     .expect("init stops");
     assert!(stopped.stopped);
     println!("virtax-try: init stopped the command and let go of the disks");
-    vmm.stop(StopRequest {}).await.expect("the machine stops");
+    vmm.stop(StopRequest { grace: None })
+        .await
+        .expect("the machine stops");
     running.stop().await;
     println!("virtax-try: the machine is stopped");
 }

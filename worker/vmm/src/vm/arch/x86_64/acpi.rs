@@ -26,6 +26,8 @@ const TABLE: [u8; 8] = *b"VIRTAXVM";
 const REVISION: u32 = 1;
 const GENERATION: &str = "\\_SB_.VGEN";
 const GENERATION_CHANGED: u8 = 0x80;
+const POWER_BUTTON: &str = "\\_SB_.PWRB";
+const BUTTON_PRESSED: u8 = 0x80;
 const SLOTS_EVENT: &str = "\\_SB_.PCI0.EVTS";
 const SLOTS_CHANGED: &str = "\\_SB_.PCI0.PCNT";
 const EJECTED: &str = "\\_SB_.PCI0.B0EJ";
@@ -319,6 +321,11 @@ fn dsdt(size: u64, room: Room) -> Vec<u8> {
     let processors_changed = MethodCall::new(PROCESSORS_CHANGED.into(), vec![]);
     let is_processors = And::new(&ZERO, &events, &processors_bit);
     let processors_event = If::new(&is_processors, vec![&processors_changed]);
+    let power_bit = crate::vm::hotplug::Event::Power as u32;
+    let power_path: Path = POWER_BUTTON.into();
+    let pressed = Notify::new(&power_path, &BUTTON_PRESSED);
+    let is_power = And::new(&ZERO, &events, &power_bit);
+    let power_event = If::new(&is_power, vec![&pressed]);
     let event_method = Method::new(
         "_EVT".into(),
         1,
@@ -328,6 +335,7 @@ fn dsdt(size: u64, room: Room) -> Vec<u8> {
             &generation_event,
             &slots_event,
             &processors_event,
+            &power_event,
         ],
     );
     let mut event_children: Vec<&dyn Aml> =
@@ -349,6 +357,16 @@ fn dsdt(size: u64, room: Room) -> Vec<u8> {
     container_children.push(&processor_devices);
     let container = aml::Device::new("_SB_.CPUS".into(), container_children);
 
+    let button_hid = EISAName::new("PNP0C0C");
+    let button_names = [
+        Name::new("_HID".into(), &button_hid),
+        Name::new("_UID".into(), &0u32),
+    ];
+    let button = aml::Device::new(
+        POWER_BUTTON.into(),
+        button_names.iter().map(|name| name as &dyn Aml).collect(),
+    );
+
     let sleep = Package::new(vec![&SLEEP_TYPE_OFF, &0u8, &0u8, &0u8]);
     let off = Name::new("_S5_".into(), &sleep);
     let mut body = Vec::new();
@@ -359,6 +377,7 @@ fn dsdt(size: u64, room: Room) -> Vec<u8> {
         &reserved,
         &generation,
         &container,
+        &button,
         &event_device,
     ] {
         item.to_aml_bytes(&mut body);
