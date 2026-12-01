@@ -119,7 +119,7 @@ pub async fn serve(local: Arc<Local>, at: PathBuf, stop: CancellationToken) -> a
     Ok(())
 }
 
-async fn answer(local: &Local, request: Request) -> anyhow::Result<Vec<String>> {
+pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Vec<String>> {
     let node = local.node().clone();
     match request {
         Request::Volume { volume, size, over } => {

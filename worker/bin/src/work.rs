@@ -15,7 +15,7 @@ use crate::link::{Link, Order};
 use crate::memory::{Memory, Outcome};
 use crate::names::*;
 use crate::state::{Change, Disk, Kept, Machine, Phase, Point, Region, Saved, State, Taken};
-use crate::vmm::{Orders, Spawn};
+use crate::vmm::{Orders, Processes};
 
 const TICK: Duration = Duration::from_secs(5);
 const ASKING: Duration = Duration::from_secs(2);
@@ -84,18 +84,18 @@ struct Running {
     phase: Phase,
 }
 
-pub struct Parts<C> {
+pub struct Parts<C, P> {
     pub cluster: Arc<C>,
     pub link: Link,
     pub memory: Arc<dyn Memory>,
-    pub spawn: Arc<dyn Spawn>,
+    pub processes: Arc<P>,
     pub paths: Paths,
     pub spare: usize,
     pub sockets: Sockets,
 }
 
-pub struct Worker<C> {
-    parts: Parts<C>,
+pub struct Worker<C, P> {
+    parts: Parts<C, P>,
     running: BTreeMap<MachineId, Running>,
     spares: Vec<PathBuf>,
     held: Held,
@@ -154,8 +154,8 @@ async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
     })
 }
 
-impl<C: Cluster> Worker<C> {
-    pub fn new(parts: Parts<C>) -> anyhow::Result<Self> {
+impl<C: Cluster, P: Processes> Worker<C, P> {
+    pub fn new(parts: Parts<C, P>) -> anyhow::Result<Self> {
         let held = Held::load(&parts.paths.held)?;
         Ok(Self {
             parts,
@@ -582,7 +582,7 @@ impl<C: Cluster> Worker<C> {
             }
         }
         let socket = self.parts.paths.vmms.join(format!("{}.sock", fresh("vmm")));
-        self.parts.spawn.spawn(&socket)?;
+        self.parts.processes.spawn(&socket)?;
         let orders = crate::vmm::connect(&socket).await?;
         Ok((socket, orders))
     }
@@ -676,7 +676,7 @@ impl<C: Cluster> Worker<C> {
                 phase,
             }),
             Err(error) => {
-                crate::vmm::end(&socket).await?;
+                self.parts.processes.end(&socket).await?;
                 Err(error)
             }
         }
@@ -876,7 +876,7 @@ impl<C: Cluster> Worker<C> {
     async fn give_up_machine(&mut self, id: &MachineId) -> anyhow::Result<()> {
         if let Some(running) = self.running.remove(id) {
             self.sockets_remove(id);
-            crate::vmm::end(&running.socket).await?;
+            self.parts.processes.end(&running.socket).await?;
         }
         let Some(held) = self.held.0.get(id).cloned() else {
             return Ok(());
@@ -939,7 +939,7 @@ impl<C: Cluster> Worker<C> {
         self.spares.retain(|socket| socket.exists());
         while self.spares.len() < self.parts.spare {
             let socket = self.parts.paths.vmms.join(format!("{}.sock", fresh("vmm")));
-            self.parts.spawn.spawn(&socket)?;
+            self.parts.processes.spawn(&socket)?;
             crate::vmm::connect(&socket).await?;
             tracing::info!(socket = %socket.display(), "a spare vmm is started");
             self.spares.push(socket);
@@ -953,3 +953,6 @@ enum Steer {
     Resume,
     Stop,
 }
+
+#[cfg(test)]
+mod tests;

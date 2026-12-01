@@ -323,7 +323,7 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
         held: flags.held,
         taps: flags.taps,
     };
-    let spawn = Arc::new(vmm::Program {
+    let processes = Arc::new(vmm::Program {
         program: paths.vmm.clone(),
         blocks: paths.blocks.clone(),
     });
@@ -331,7 +331,7 @@ async fn run(flags: NodeFlags) -> anyhow::Result<()> {
         cluster: local.clone(),
         link,
         memory: Arc::new(memory::Module),
-        spawn,
+        processes,
         paths,
         spare: usize::try_from(worker.spare)?,
         sockets: sockets.clone(),

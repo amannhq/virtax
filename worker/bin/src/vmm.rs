@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -12,8 +13,10 @@ const ENDING: Duration = Duration::from_secs(10);
 
 pub type Orders = VmmClient<Channel>;
 
-pub trait Spawn: Send + Sync + 'static {
+pub trait Processes: Send + Sync + 'static {
     fn spawn(&self, socket: &Path) -> anyhow::Result<()>;
+
+    fn end(&self, socket: &Path) -> impl Future<Output = anyhow::Result<()>> + Send;
 }
 
 pub struct Program {
@@ -21,7 +24,7 @@ pub struct Program {
     pub blocks: PathBuf,
 }
 
-impl Spawn for Program {
+impl Processes for Program {
     fn spawn(&self, socket: &Path) -> anyhow::Result<()> {
         let log = std::fs::File::create(socket.with_extension("log"))?;
         let mut command = tokio::process::Command::new(&self.program);
@@ -53,6 +56,10 @@ impl Spawn for Program {
         });
         Ok(())
     }
+
+    async fn end(&self, socket: &Path) -> anyhow::Result<()> {
+        end(socket).await
+    }
 }
 
 pub async fn connect(socket: &Path) -> anyhow::Result<Orders> {
@@ -74,7 +81,7 @@ fn peer(socket: &Path) -> anyhow::Result<nix::unistd::Pid> {
     Ok(nix::unistd::Pid::from_raw(credentials.pid()))
 }
 
-pub async fn end(socket: &Path) -> anyhow::Result<()> {
+async fn end(socket: &Path) -> anyhow::Result<()> {
     let pid = match peer(socket) {
         Ok(pid) => pid,
         Err(error) => {
