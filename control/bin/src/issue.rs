@@ -297,29 +297,29 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
                             "virtax.certificate.id" = %id,
                         );
                         async move {
-                        tracing::info!(
-                            certificate = id,
-                            issuer = acme.name.as_str(),
-                            "asking the ACME authority for a certificate"
-                        );
-                        let change = match acme::obtain(&api, &acme, &id, &hostnames, challenge)
-                            .await
-                        {
-                            Ok(got) => issued_change(&api, &id, got.chain, &got.key),
-                            Err(why) => {
-                                tracing::warn!(certificate = id, %why, "the ACME authority gave no certificate");
-                                Change::CertificateFailed(CertificateFailed {
-                                    certificate: id.clone(),
-                                    why,
-                                })
-                            }
-                        };
-                        record(&api, &id, change).await;
-                        asking
-                            .lock()
-                            .expect("the certificates asked for are not poisoned")
-                            .busy
-                            .remove(&id);
+                            tracing::info!(
+                                certificate = id,
+                                issuer = acme.name.as_str(),
+                                "asking the ACME authority for a certificate"
+                            );
+                            let change = match acme::obtain(&api, &acme, &id, &hostnames, challenge)
+                                .await
+                            {
+                                Ok(got) => issued_change(&api, &id, got.chain, &got.key),
+                                Err(why) => {
+                                    tracing::warn!(certificate = id, %why, "the ACME authority gave no certificate");
+                                    Change::CertificateFailed(CertificateFailed {
+                                        certificate: id.clone(),
+                                        why,
+                                    })
+                                }
+                            };
+                            record(&api, &id, change).await;
+                            asking
+                                .lock()
+                                .expect("the certificates asked for are not poisoned")
+                                .busy
+                                .remove(&id);
                         }
                         .instrument(span)
                         .await;
