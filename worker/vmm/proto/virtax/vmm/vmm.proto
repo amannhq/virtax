@@ -18,6 +18,7 @@ service Vmm {
   rpc Changes(ChangesRequest) returns (stream ChangesAnswer);
   rpc Console(stream ConsoleRequest) returns (stream Characters);
   rpc Call(stream CallRequest) returns (stream Characters);
+  rpc Gain(GainRequest) returns (Busy);
 }
 
 message HoldingRequest {}
@@ -143,6 +144,17 @@ message CallRequest {
   Characters said = 2;
 }
 
+message GainRequest {
+  string file = 1;
+  string at = 2;
+}
+
 message Occupied {}
 
 message Unoccupied {}
+
+message NoAssets {}
+
+message AlreadyThere {
+  string at = 1;
+}

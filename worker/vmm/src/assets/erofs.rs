@@ -188,12 +188,49 @@ fn directory_block(entries: &[(&[u8], u64, FileType)]) -> Vec<u8> {
     block
 }
 
-fn write(image: &File, at: u64, bytes: &[u8]) -> Result<(), Unwritable> {
-    image.write_all_at(bytes, at).map_err(Unwritable::Write)
+pub trait Store {
+    fn write_at(&self, bytes: &[u8], at: u64) -> io::Result<()>;
+}
+
+impl Store for File {
+    fn write_at(&self, bytes: &[u8], at: u64) -> io::Result<()> {
+        self.write_all_at(bytes, at)
+    }
+}
+
+fn write(image: &dyn Store, at: u64, bytes: &[u8]) -> Result<(), Unwritable> {
+    image.write_at(bytes, at).map_err(Unwritable::Write)
 }
 
 impl Image {
     pub fn create(tree: &Node, room: Room, epoch: u64, out: &File) -> Result<Self, Unwritable> {
+        let (image, sources) = Self::plan(tree, room, epoch)?;
+        out.set_len(0).map_err(Unwritable::Write)?;
+        out.set_len(image.blocks * BLOCK)
+            .map_err(Unwritable::Write)?;
+        for (index, source) in sources {
+            let Shape::Regular { start, size } = image.inodes[index].shape else {
+                continue;
+            };
+            copy(&source, size, out, start * BLOCK)?;
+        }
+        for index in 0..image.inodes.len() {
+            image.write_contents(out, index)?;
+            image.write_inode(out, index)?;
+        }
+        image.write_superblock(out)?;
+        Ok(image)
+    }
+
+    pub fn planned(tree: &Node, room: Room, epoch: u64) -> Result<Self, Unwritable> {
+        Ok(Self::plan(tree, room, epoch)?.0)
+    }
+
+    fn plan(
+        tree: &Node,
+        room: Room,
+        epoch: u64,
+    ) -> Result<(Self, Vec<(usize, PathBuf)>), Unwritable> {
         let mut inodes = Vec::new();
         let mut sources = Vec::new();
         let mut queue = std::collections::VecDeque::from([(tree, 0usize)]);
@@ -265,21 +302,7 @@ impl Image {
         if image.blocks > u64::from(u32::MAX) {
             return Err(Unwritable::TooLarge);
         }
-        out.set_len(0).map_err(Unwritable::Write)?;
-        out.set_len(image.blocks * BLOCK)
-            .map_err(Unwritable::Write)?;
-        for (index, source) in sources {
-            let Shape::Regular { start, size } = image.inodes[index].shape else {
-                continue;
-            };
-            copy(&source, size, out, start * BLOCK)?;
-        }
-        for index in 0..image.inodes.len() {
-            image.write_contents(out, index)?;
-            image.write_inode(out, index)?;
-        }
-        image.write_superblock(out)?;
-        Ok(image)
+        Ok((image, sources))
     }
 
     pub fn bytes(&self) -> u64 {
@@ -312,7 +335,7 @@ impl Image {
         pack(&entries)
     }
 
-    fn write_contents(&self, out: &File, index: usize) -> Result<(), Unwritable> {
+    fn write_contents(&self, out: &dyn Store, index: usize) -> Result<(), Unwritable> {
         match &self.inodes[index].shape {
             Shape::Directory(directory) => {
                 for (offset, block) in self.directory_blocks(index).iter().enumerate() {
@@ -325,7 +348,7 @@ impl Image {
         Ok(())
     }
 
-    fn write_inode(&self, out: &File, index: usize) -> Result<(), Unwritable> {
+    fn write_inode(&self, out: &dyn Store, index: usize) -> Result<(), Unwritable> {
         let inode = &self.inodes[index];
         let (size, extent, nlink): (u64, u32, u32) = match &inode.shape {
             Shape::Directory(directory) => (
@@ -355,7 +378,7 @@ impl Image {
         write(out, META * BLOCK + nid(index) * SLOT, &bytes)
     }
 
-    fn write_superblock(&self, out: &File) -> Result<(), Unwritable> {
+    fn write_superblock(&self, out: &dyn Store) -> Result<(), Unwritable> {
         let mut bytes = [0u8; 128];
         bytes[0..4].copy_from_slice(&MAGIC.to_le_bytes());
         bytes[12] = BLOCK_BITS;
@@ -370,7 +393,7 @@ impl Image {
 
     pub fn add(
         &mut self,
-        out: &File,
+        out: &dyn Store,
         path: &Path,
         contents: &[u8],
         meta: Meta,

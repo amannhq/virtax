@@ -116,6 +116,15 @@ async fn answers_orders_by_what_it_holds_and_stops() {
         vmm.save(SaveRequest::default()).await,
         Code::FailedPrecondition,
     );
+    let unoccupied = failed(
+        vmm.gain(GainRequest {
+            file: "/nowhere/library".into(),
+            at: "init/library".into(),
+        })
+        .await,
+        Code::FailedPrecondition,
+    );
+    assert!(failure_detail::<Unoccupied>(&unoccupied, "virtax.vmm.Unoccupied").is_some());
     unimplemented(vmm.resize(ResizeRequest::default()).await);
     unimplemented(vmm.plug(PlugRequest::default()).await);
     unimplemented(vmm.unplug(UnplugRequest::default()).await);
@@ -202,6 +211,15 @@ async fn answers_orders_by_what_it_holds_and_stops() {
         vmm.save(SaveRequest::default()).await,
         Code::FailedPrecondition,
     );
+    let status = failed(
+        vmm.gain(GainRequest {
+            file: "/nowhere/library".into(),
+            at: "init/library".into(),
+        })
+        .await,
+        Code::FailedPrecondition,
+    );
+    assert!(failure_detail::<NoAssets>(&status, "virtax.vmm.NoAssets").is_some());
     let status = failed(vmm.start(StartRequest::default()).await, Code::Unavailable);
     let detail: machine::CannotStart =
         failure_detail(&status, "virtax.machine.CannotStart").unwrap();
@@ -222,4 +240,77 @@ async fn answers_orders_by_what_it_holds_and_stops() {
     drop(vmm);
     assert!(running.stop().await.success());
     assert!(!orders.exists());
+}
+
+#[tokio::test]
+async fn gains_files_into_the_assets_of_a_machine_not_yet_started() {
+    let directory = tempfile::tempdir().unwrap();
+    let orders = directory.path().join("vmm.sock");
+    let blocks = directory.path().join("blocks.sock");
+    let cache = directory.path().join("cache");
+    let from = directory.path().join("assets");
+    std::fs::create_dir_all(from.join("init")).unwrap();
+    std::fs::write(from.join("init/root"), b"the root").unwrap();
+    let library = directory.path().join("library");
+    std::fs::write(&library, b"a library").unwrap();
+    let mut running = Running::start(
+        env!("CARGO_BIN_EXE_virtax-vmm"),
+        &[
+            "--orders",
+            orders.to_str().unwrap(),
+            "--storage",
+            blocks.to_str().unwrap(),
+            "--assets",
+            cache.to_str().unwrap(),
+        ],
+    );
+    let mut vmm = VmmClient::new(unix(&mut running, &orders).await);
+    let mut fittings = its_fittings();
+    fittings.assets = Some(Assets {
+        from: vec![from.to_str().unwrap().into()],
+    });
+    vmm.take(TakeRequest {
+        machine: Some(a_machine()),
+        fittings: Some(fittings),
+    })
+    .await
+    .unwrap();
+    let gain = |file: &std::path::Path, at: &str| GainRequest {
+        file: file.to_str().unwrap().into(),
+        at: at.into(),
+    };
+    for outside in ["", "/init/x", "init/../x", "init//x", "./init/x"] {
+        failed(
+            vmm.gain(gain(&library, outside)).await,
+            Code::InvalidArgument,
+        );
+    }
+    failed(
+        vmm.gain(gain(&directory.path().join("missing"), "init/x"))
+            .await,
+        Code::InvalidArgument,
+    );
+    let busy = vmm
+        .gain(gain(&library, "init/0123abcd"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(busy.phase(), machine::Phase::Stopped);
+    assert_eq!(busy.holding, Some(a_machine()));
+    for taken in ["init/0123abcd", "init/root", "init/root/below"] {
+        let status = failed(
+            vmm.gain(gain(&library, taken)).await,
+            Code::FailedPrecondition,
+        );
+        let detail: AlreadyThere = failure_detail(&status, "virtax.vmm.AlreadyThere").unwrap();
+        assert_eq!(detail.at, taken);
+    }
+    let images: Vec<_> = std::fs::read_dir(&cache)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(images.len(), 1, "{images:?}");
+
+    drop(vmm);
+    assert!(running.stop().await.success());
 }

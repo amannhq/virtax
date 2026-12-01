@@ -1,6 +1,4 @@
-use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use virtio_queue::{Queue, QueueT};
@@ -22,16 +20,14 @@ struct Worker {
 }
 
 pub struct Pmem {
-    file: Arc<File>,
     start: u64,
     size: u64,
     worker: Option<Worker>,
 }
 
 impl Pmem {
-    pub fn new(file: File, start: u64, size: u64) -> Self {
+    pub fn new(start: u64, size: u64) -> Self {
         Self {
-            file: Arc::new(file),
             start,
             size,
             worker: None,
@@ -81,7 +77,6 @@ impl Backend for Pmem {
         let stop = EventFd::new(EFD_NONBLOCK)?;
         let serving = Serving {
             memory: activation.memory,
-            file: self.file.clone(),
             stop: stop.try_clone()?,
             active,
         };
@@ -120,7 +115,6 @@ impl Drop for Pmem {
 
 struct Serving {
     memory: GuestMemoryMmap,
-    file: Arc<File>,
     stop: EventFd,
     active: Active,
 }
@@ -173,7 +167,7 @@ impl Serving {
             while let Some(chain) = queue.pop_descriptor_chain(memory) {
                 let head = chain.head_index();
                 let descriptors: Vec<_> = chain.collect();
-                let written = answer(memory, &self.file, &descriptors);
+                let written = answer(memory, &descriptors);
                 queue.add_used(memory, head, written)?;
             }
             if !queue.enable_notification(memory)? {
@@ -187,11 +181,7 @@ impl Serving {
     }
 }
 
-fn answer(
-    memory: &GuestMemoryMmap,
-    file: &File,
-    descriptors: &[virtio_queue::desc::split::Descriptor],
-) -> u32 {
+fn answer(memory: &GuestMemoryMmap, descriptors: &[virtio_queue::desc::split::Descriptor]) -> u32 {
     let (Some(request), Some(response)) = (descriptors.first(), descriptors.last()) else {
         return 0;
     };
@@ -199,13 +189,7 @@ fn answer(
         return 0;
     }
     let code = match memory.read_obj::<u32>(request.addr()).map(u32::from_le) {
-        Ok(FLUSH) => match file.sync_data() {
-            Ok(()) => DONE,
-            Err(error) => {
-                tracing::warn!(%error, "the assets cannot be flushed");
-                FAILED
-            }
-        },
+        Ok(FLUSH) => DONE,
         Ok(_) | Err(_) => FAILED,
     };
     match memory.write_obj(code.to_le(), response.addr()) {

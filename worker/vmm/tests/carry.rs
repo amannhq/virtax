@@ -238,7 +238,7 @@ fn start(
         fittings,
         memory: backing,
         storage,
-        assets: std::path::Path::new(virtax_vmm::assets::CACHE),
+        assets: None,
         out,
         endings,
     };

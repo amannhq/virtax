@@ -112,7 +112,7 @@ fn start(
         fittings,
         memory: backing,
         storage,
-        assets: std::path::Path::new("/nowhere"),
+        assets: None,
         out,
         endings,
     };

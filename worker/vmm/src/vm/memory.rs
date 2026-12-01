@@ -14,6 +14,7 @@ use vm_memory::{
 };
 
 use super::arch::{self, Stretch};
+use crate::assets::Mapping;
 
 #[derive(Debug, Clone)]
 pub enum Backing {
@@ -99,24 +100,21 @@ pub fn register(vm: &VmFd, memory: &GuestMemoryMmap) -> anyhow::Result<()> {
 }
 
 pub struct Shown {
-    _mapping: MmapRegion,
+    _mapping: Arc<Mapping>,
 }
 
-pub fn show_readonly(vm: &VmFd, slot: u32, file: &File, at: u64) -> anyhow::Result<Shown> {
-    let size = file.metadata()?.len();
-    let mapping = MmapRegion::build(
-        Some(FileOffset::new(file.try_clone()?, 0)),
-        usize::try_from(size)?,
-        libc::PROT_READ,
-        libc::MAP_SHARED | libc::MAP_NORESERVE,
-    )
-    .context("cannot map the assets")?;
+pub fn show_readonly(
+    vm: &VmFd,
+    slot: u32,
+    mapping: Arc<Mapping>,
+    at: u64,
+) -> anyhow::Result<Shown> {
     let entry = kvm_userspace_memory_region {
         slot,
         flags: kvm_bindings::KVM_MEM_READONLY,
         guest_phys_addr: at,
-        memory_size: size,
-        userspace_addr: mapping.as_ptr().addr() as u64,
+        memory_size: mapping.bytes(),
+        userspace_addr: mapping.address().addr() as u64,
     };
     // SAFETY: the mapping is kept in Shown, which the machine holds for as long as the VM exists.
     unsafe { vm.set_user_memory_region(entry) }?;
