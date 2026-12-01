@@ -30,6 +30,11 @@ pub trait Cluster: Send + Sync + 'static {
         None
     }
 
+    /// The machine placed on this node that has `address` on one of its nets.
+    fn placed_at(&self, _address: &str) -> Option<virtax_cluster::proto::Placed> {
+        None
+    }
+
     /// The value of the secret `name` of the store `store`, when it exists.
     fn secret(&self, _store: &str, _name: &str) -> Option<Vec<u8>> {
         None

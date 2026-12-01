@@ -62,6 +62,7 @@ impl Trial {
                     .get(&(store.to_owned(), name.to_owned()))
                     .cloned()
             }),
+            answering: None,
         })
     }
 

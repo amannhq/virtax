@@ -100,6 +100,7 @@ pub struct Hosts {
     pub fetch: Arc<dyn Fetch>,
     pub users: Arc<dyn Users>,
     pub secret: SecretOf,
+    pub answering: Option<super::hosted::Answering>,
 }
 
 struct Place {
@@ -166,6 +167,21 @@ impl Hosts {
         let name = service.name.to_string();
         let place = self.place(&service);
         let mut pause = FIRST_PAUSE;
+        if let Some(answering) = &self.answering {
+            match fs::create_dir_all(&place.directory) {
+                Ok(()) => {
+                    tokio::spawn(super::hosted::serve(
+                        answering.clone(),
+                        place.directory.join(WORKER_SOCKET),
+                        stop.clone(),
+                    ));
+                }
+                Err(error) => said::host_service_waits(
+                    &name,
+                    &format!("its directory cannot be made: {error}"),
+                ),
+            }
+        }
         loop {
             let prepared = {
                 let (hosts, service) = (Arc::clone(&self), service.clone());
@@ -221,6 +237,7 @@ impl Hosts {
         let name = service.name.as_str();
         let place = self.place(service);
         fs::create_dir_all(&place.directory)?;
+        fs::set_permissions(&place.directory, fs::Permissions::from_mode(0o700))?;
         fs::create_dir_all(&self.pids)?;
         if let Some(pid) = found(&place.pid) {
             tracing::info!(service = name, pid, "found the host service running");
