@@ -4,7 +4,7 @@ use virtax_cluster::proto as cluster;
 use virtax_machine::proto as model;
 use virtax_network::{
     Action, Block, Egress, HostKind, HostRoute, NetRoute, NetworkId, Place, Ports, Position,
-    Protocol, Routes, Rule,
+    Protocol, ReplyRoute, Routes, Rule, Transport,
 };
 
 use crate::names::NodeName;
@@ -135,9 +135,54 @@ pub fn routes(
             })
             .collect(),
         services: Vec::new(),
-        replies: Vec::new(),
+        replies: replies(state, &workers),
         public: Vec::new(),
     }
+}
+
+fn net_address(state: &cluster::State, machine: &str, net: &str) -> Option<Ipv4Addr> {
+    state
+        .machines
+        .iter()
+        .find(|placed| placed.id == machine)?
+        .shape
+        .as_ref()?
+        .devices
+        .iter()
+        .find_map(|device| match &device.kind {
+            Some(model::device::Kind::Net(found)) if found.name == net => {
+                address(found.address.as_deref()?)
+            }
+            _ => None,
+        })
+}
+
+fn replies(state: &cluster::State, hosts: &[(&str, Ipv4Addr, HostKind)]) -> Vec<ReplyRoute> {
+    state
+        .ports
+        .iter()
+        .filter_map(|public| {
+            let to = public.to.as_ref()?;
+            let holder = state
+                .ranges
+                .iter()
+                .flat_map(|range| &range.held)
+                .find(|held| held.address == public.address)?;
+            let ingress = hosts
+                .iter()
+                .find(|(name, _, _)| *name == holder.by)
+                .map(|(_, underlay, _)| *underlay)?;
+            Some(ReplyRoute {
+                address: net_address(state, &to.machine, &to.net)?,
+                protocol: match public.protocol() {
+                    cluster::Protocol::Tcp => Transport::Tcp,
+                    cluster::Protocol::Udp => Transport::Udp,
+                },
+                port: u16::try_from(to.port).ok()?,
+                ingress,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -210,5 +255,53 @@ mod tests {
         assert_eq!(routes.nets[1].at, Position(7));
         assert_eq!(routes.hosts.len(), 1);
         assert_eq!(routes.hosts[0].underlay, Ipv4Addr::new(10, 1, 0, 2));
+    }
+
+    #[test]
+    fn what_a_public_port_points_at_answers_back_through_its_ingress_node() {
+        let state = cluster::State {
+            members: vec![
+                worker("worker-0", "10.1.0.1"),
+                cluster::Member {
+                    node: Some(cluster::Learner {
+                        kind: Some(cluster::learner::Kind::Ingress(cluster::Ingress {
+                            name: "ingress-0".into(),
+                            at: "10.1.0.9".into(),
+                        })),
+                    }),
+                    ..Default::default()
+                },
+            ],
+            machines: vec![machine("mch_a", "worker-0", "10.64.0.2")],
+            ranges: vec![cluster::Range {
+                held: vec![cluster::range::Held {
+                    address: "203.0.113.7".into(),
+                    by: "ingress-0".into(),
+                }],
+                ..Default::default()
+            }],
+            ports: vec![cluster::PublicPort {
+                address: "203.0.113.7".into(),
+                port: 443,
+                protocol: cluster::Protocol::Tcp.into(),
+                to: Some(cluster::Target {
+                    machine: "mch_a".into(),
+                    net: "eth0".into(),
+                    port: 8443,
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let routes = routes(&state, 1, &"worker-0".into(), &|_, _| "tap".into());
+        assert_eq!(
+            routes.replies,
+            vec![ReplyRoute {
+                address: Ipv4Addr::new(10, 64, 0, 2),
+                protocol: Transport::Tcp,
+                port: 8443,
+                ingress: Ipv4Addr::new(10, 1, 0, 9),
+            }]
+        );
     }
 }
