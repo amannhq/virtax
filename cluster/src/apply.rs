@@ -405,9 +405,7 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
             update(&mut state.machines[at], change.described)
         }
         Change::RemoveMachine(change) => remove_machine(state, change),
-        Change::StartMachine(change) => {
-            want(state, &change.machine, &[Phase::Stopped], Phase::Running)
-        }
+        Change::StartMachine(change) => start(state, change),
         Change::StopMachine(change) => want(
             state,
             &change.machine,
@@ -1555,6 +1553,19 @@ fn want(state: &mut proto::State, id: &str, from: &[Phase], to: Phase) -> Applie
     Ok(wanted(machine))
 }
 
+fn start(state: &mut proto::State, change: proto::StartMachine) -> Applied {
+    if !change.on.is_empty() {
+        worker_at(state, &change.on)?;
+    }
+    want(state, &change.machine, &[Phase::Stopped], Phase::Running)?;
+    let at = machine_at(state, &change.machine)?;
+    let machine = &mut state.machines[at];
+    if !change.on.is_empty() {
+        machine.on = Some(change.on);
+    }
+    Ok(wanted(machine))
+}
+
 fn wake(state: &mut proto::State, change: proto::WakeMachine) -> Applied {
     let at = machine_at(state, &change.machine)?;
     if state.machines[at].wanted() != Phase::Hibernated {
@@ -2330,7 +2341,7 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
         machine.set_wanted(to);
     }
     machine.set_phase(to);
-    if to == Phase::Hibernated {
+    if matches!(to, Phase::Hibernated | Phase::Stopped) {
         machine.on = None;
     }
     if matches!(to, Phase::Running | Phase::Paused) && !transition.on.is_empty() {
@@ -3380,6 +3391,45 @@ mod tests {
         assert_eq!(running.from, None);
         assert_eq!(running.on.as_deref(), Some(other));
         assert!(state.taken.iter().all(|known| known.point != "m1.move.1"));
+    }
+
+    #[test]
+    fn a_stopped_machine_is_on_no_worker_and_a_start_places_it_anew() {
+        let mut state = cluster();
+        done::<proto::Member>(apply(
+            &mut state,
+            change(Change::Join(proto::JoinNode {
+                name: String::from("w2"),
+                at: String::from("10.0.0.2"),
+                kind: proto::NodeKind::Worker as i32,
+            })),
+        ));
+        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        transition(&mut state, "m1", Phase::Running);
+        assert!(state.machines[0].on.is_some());
+        done::<proto::Wanted>(apply(
+            &mut state,
+            change(Change::StopMachine(proto::StopMachine {
+                machine: String::from("m1"),
+                force: true,
+                grace: 0,
+            })),
+        ));
+        transition(&mut state, "m1", Phase::Stopped);
+        assert_eq!(state.machines[0].on, None);
+        let start = |on: &str| {
+            change(Change::StartMachine(proto::StartMachine {
+                machine: String::from("m1"),
+                on: String::from(on),
+            }))
+        };
+        assert_eq!(
+            refused(apply(&mut state, start("nowhere"))).detail_type,
+            "virtax.cluster.NoSuchNode"
+        );
+        done::<proto::Wanted>(apply(&mut state, start("w2")));
+        assert_eq!(state.machines[0].on.as_deref(), Some("w2"));
+        assert_eq!(state.machines[0].wanted(), Phase::Running);
     }
 
     #[test]

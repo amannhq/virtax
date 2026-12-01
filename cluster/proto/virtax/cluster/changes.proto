@@ -162,6 +162,7 @@ message RemoveMachine {
 
 message StartMachine {
   string machine = 1;
+  string on = 2;
 }
 
 message StopMachine {

@@ -262,7 +262,9 @@ impl Service for Api {
 
     async fn start(&self, request: Request<StartRequest>) -> Result<Response<Wanted>, Status> {
         let machine = request.into_inner().machine;
-        self.propose(Change::StartMachine(StartMachine { machine }))
+        let state = self.state();
+        let on = self.place(&state, None)?;
+        self.propose(Change::StartMachine(StartMachine { machine, on }))
             .await
             .map(Response::new)
     }
