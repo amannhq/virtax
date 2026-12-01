@@ -34,6 +34,7 @@ export type Placed = {
   on?: NodeName;
   phase: Phase;
   wanted: Phase;
+  waiting?: string;
 } & Described & Made;
 
 export type Wanted = { machine: MachineId; wanted: Phase };
