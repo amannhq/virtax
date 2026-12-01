@@ -60,6 +60,14 @@ impl Ending {
     pub fn failed(self) -> bool {
         self != Self::Code(0)
     }
+
+    pub fn asked(self) -> Option<crate::disks::Off> {
+        match self {
+            Self::Signal(libc::SIGHUP) => Some(crate::disks::Off::Restart),
+            Self::Signal(libc::SIGINT) => Some(crate::disks::Off::PowerOff),
+            Self::Signal(_) | Self::Code(_) => None,
+        }
+    }
 }
 
 pub fn signal_name(signal: i32) -> String {
@@ -68,6 +76,8 @@ pub fn signal_name(signal: i32) -> String {
         |known| known.as_str().trim_start_matches("SIG").to_lowercase(),
     )
 }
+
+const OPEN_FILES: libc::rlim_t = 65_535;
 
 struct Prepared {
     program: *const c_char,
@@ -188,6 +198,11 @@ unsafe fn become_it(prepared: &Prepared, failures: RawFd) -> ! {
         libc::sigemptyset(&raw mut none);
         libc::sigprocmask(libc::SIG_SETMASK, &raw const none, std::ptr::null_mut());
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        let files = libc::rlimit {
+            rlim_cur: OPEN_FILES,
+            rlim_max: OPEN_FILES,
+        };
+        libc::setrlimit(libc::RLIMIT_NOFILE, &raw const files);
         libc::setsid();
         for (to, from) in prepared.stdio.iter().enumerate() {
             if *from >= 0 {
@@ -275,7 +290,7 @@ pub fn command(plan: &Plan) -> io::Result<Started> {
                     c"proc".as_ptr(),
                     c"/proc".as_ptr(),
                     c"proc".as_ptr(),
-                    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                    0,
                     std::ptr::null(),
                 );
                 become_it(&prepared, failing.as_raw_fd())
@@ -312,6 +327,33 @@ unsafe fn close_others(keep: &[RawFd]) {
     unsafe { libc::syscall(libc::SYS_close_range, from, libc::c_uint::MAX, 0) };
 }
 
+/// # Safety
+///
+/// Only called in a child just forked from this process: it calls nothing that allocates or locks.
+unsafe fn mounts_of_its_own() {
+    // SAFETY: system calls on C string literals.
+    unsafe {
+        if libc::unshare(libc::CLONE_NEWNS) < 0 {
+            return;
+        }
+        libc::mount(
+            std::ptr::null(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null(),
+        );
+        libc::umount2(c"/proc".as_ptr(), libc::MNT_DETACH);
+        libc::mount(
+            c"proc".as_ptr(),
+            c"/proc".as_ptr(),
+            c"proc".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            std::ptr::null(),
+        );
+    }
+}
+
 pub fn join(plan: &Plan, world: Option<BorrowedFd<'_>>) -> io::Result<Joined> {
     let prepared = prepare(plan, None);
     let (failures, failing) = pipe()?;
@@ -345,6 +387,9 @@ pub fn join(plan: &Plan, world: Option<BorrowedFd<'_>>) -> io::Result<Joined> {
                 }
                 let pid = libc::fork();
                 if pid == 0 {
+                    if world >= 0 {
+                        mounts_of_its_own();
+                    }
                     become_it(&prepared, failing.as_raw_fd());
                 }
                 libc::close(failing.as_raw_fd());
@@ -369,5 +414,20 @@ pub fn join(plan: &Plan, world: Option<BorrowedFd<'_>>) -> io::Result<Joined> {
             Ok(Joined { pid, report })
         }
         _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disks::Off;
+
+    #[test]
+    fn a_process_one_killed_by_hup_asked_to_restart_and_by_int_to_power_off() {
+        assert_eq!(Ending::Signal(libc::SIGHUP).asked(), Some(Off::Restart));
+        assert_eq!(Ending::Signal(libc::SIGINT).asked(), Some(Off::PowerOff));
+        assert_eq!(Ending::Signal(libc::SIGTERM).asked(), None);
+        assert_eq!(Ending::Code(libc::SIGHUP).asked(), None);
+        assert_eq!(Ending::Code(0).asked(), None);
     }
 }

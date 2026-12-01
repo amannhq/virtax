@@ -5,6 +5,7 @@ import { Awaits } from "@/ui/gives-way";
 import { Skeleton } from "@/ui/skeleton";
 import { api } from "../console";
 import { useKept } from "../current";
+import { about } from "../about";
 import { called } from "../words";
 
 export type CertificateWay = { way: "default" } | { way: "issuer"; issuer?: IssuerName } | { way: "certificate"; certificate?: CertificateId };
@@ -20,7 +21,7 @@ function kindOf(issuer: IssuerSeen): string {
 export function CertificateChoice({ holds, set, hostname, offerDefault }: { holds: CertificateWay; set: (next: CertificateWay) => void; hostname: HostName | undefined; offerDefault: boolean }) {
   const listed = useIssuers();
   const issuers: { issuers: IssuerSeen[]; default?: IssuerName } = listed.state === "ready" ? listed.value : { issuers: [] };
-  const covering = useKept(() => api.certificate.list({ covering: hostname }), [{ changed: "certificate" }], [hostname]);
+  const covering = useKept(() => api.certificate.list({ covering: hostname }), about.certificate, [hostname]);
   return (
     <div className="flex flex-col gap-l">
       <SelectField<CertificateWay["way"]>

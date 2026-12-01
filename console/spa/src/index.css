@@ -272,3 +272,32 @@
 @utility z-dialog { z-index: 40; }
 @utility z-notice { z-index: 50; }
 @utility z-menu { z-index: 60; }
+
+@layer components {
+  [data-fill-root]:has(> [data-fills]) {
+    display: flex;
+    flex-direction: column;
+  }
+  [data-fills] {
+    display: flex;
+    flex: 1 1 0%;
+    flex-direction: column;
+    min-height: 0;
+  }
+  [data-fills].grid {
+    display: grid;
+    grid-template-rows: minmax(0, 1fr);
+  }
+  [data-fills] > :not([data-fills]) {
+    flex-shrink: 0;
+  }
+  [data-table-root][data-fills] {
+    min-height: 240px;
+  }
+  [data-table-root][data-fills] > [data-table-box] {
+    flex: 1 1 0%;
+    min-height: 0;
+    overflow: auto;
+    scrollbar-gutter: stable;
+  }
+}

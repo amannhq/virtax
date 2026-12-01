@@ -158,7 +158,7 @@ boot=$(json point get "$point" | jq -r '.disks[] | select(.name == "boot") | .di
 copy=$(json disk copy "$boot" --name services-echo-copy-root | jq -r .id)
 disks=("$copy" "${disks[@]}")
 "$vx" disk wait "$copy" >/dev/null
-copied=$(json machine create "$copy" --point "$point" --name services-echo-copy | jq -r .id)
+copied=$(json machine create "$copy" --point "$point" --name services-echo-copy --net "eth0=$network" | jq -r .id)
 machines=("$copied" "${machines[@]}")
 until_phase "$copied" running
 check "a machine started from the point was told after the start" \

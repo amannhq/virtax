@@ -32,6 +32,7 @@ message Run {
   optional string workdir = 3;
   optional string user = 4;
   WhenItEnds when_it_ends = 5;
+  optional string stop_signal = 6;
 }
 
 message File {

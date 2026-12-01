@@ -10,14 +10,13 @@ import { DataTable, type Order } from "@/ui/table";
 import { TextField } from "@/ui/text-field";
 import { useState } from "react";
 import { api } from "../console";
-import { Behind, useKept, type About } from "../current";
+import { Behind, useKept } from "../current";
+import { about } from "../about";
 import { HealthMark, MembershipMark, PlacementMark } from "../marks";
 import { go, replace, type Narrowed, type Place } from "../places";
 import { JoinNode } from "./join";
 import { forEachNode, nodeActions } from "./node-actions";
 import { NodeSheet } from "./node-sheet";
-
-export const aboutNodes: About[] = [{ changed: "node" }, "node-joined", "node-left", "node-membership", "node-health", "node-placement", "leader-elected"];
 
 type Here = Extract<Place, { at: "nodes" }>;
 
@@ -35,7 +34,7 @@ function narrowedWith(place: Here, change: Omit<Narrowed, "more">, only: Record<
 }
 
 export function Nodes({ place }: { place: Here }) {
-  const nodes = useKept(() => api.cluster.nodes({}), aboutNodes, []);
+  const nodes = useKept(() => api.cluster.nodes({}), about.node, []);
   const leader: Control | undefined = nodes.state === "ready" ? nodes.value.controls.find((control) => control.name === nodes.value.leader) : undefined;
   const more = place.narrowed?.more ?? {};
   const kind = oneOf<Member["kind"]>(more.kind, ["worker", "ingress"]);

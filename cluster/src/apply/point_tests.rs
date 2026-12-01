@@ -164,6 +164,28 @@ fn capture(state: &mut proto::State, point: &str) -> model::Point {
     ))
 }
 
+fn point_machine(id: &str, point: &str, disk: &str) -> proto::Change {
+    change(Change::CreateMachine(proto::CreateMachine {
+        id: String::from(id),
+        start: Some(model::Start {
+            from: Some(model::start::From::Point(model::FromPoint {
+                point: String::from(point),
+                disk: String::from(disk),
+            })),
+        }),
+        devices: vec![proto::NewDevice {
+            kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+                name: String::from("eth0"),
+                network: String::from("n1"),
+                address: String::from("10.1.0.9"),
+                ..Default::default()
+            })),
+        }],
+        on: String::from("w1"),
+        ..Default::default()
+    }))
+}
+
 fn disk_of(state: &proto::State, id: &str) -> model::Disk {
     state
         .disks
@@ -205,7 +227,8 @@ fn a_point_and_its_disks_are_ready_once_all_of_it_is_in_the_pool() {
 }
 
 #[test]
-fn a_point_of_a_hibernated_machine_is_what_the_hibernation_kept_and_ready_at_once() {
+fn a_point_of_a_hibernated_machine_has_its_own_id_carries_what_the_hibernation_kept_and_is_ready_at_once()
+ {
     let mut state = cluster();
     disk(&mut state, "d1");
     done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
@@ -226,10 +249,7 @@ fn a_point_of_a_hibernated_machine_is_what_the_hibernation_kept_and_ready_at_onc
     ));
     transition(&mut state, "m1", Phase::Hibernated);
     let point = capture(&mut state, "p9");
-    assert_eq!(
-        point.id, "m1.hibernate.1",
-        "its point is the one the hibernation kept"
-    );
+    assert_eq!(point.id, "p9", "a caller's point has an id of its own");
     assert!(point.ready, "and is ready at once");
     assert!(disk_of(&state, "p9-disk").ready);
     assert_eq!(
@@ -238,6 +258,34 @@ fn a_point_of_a_hibernated_machine_is_what_the_hibernation_kept_and_ready_at_onc
         "it is not woken for it"
     );
     let again = capture(&mut state, "p10");
-    assert_eq!(again.id, "m1.hibernate.1");
-    assert_eq!(state.points.len(), 1);
+    assert_eq!(again.id, "p10");
+    assert_eq!(state.points.len(), 2);
+    assert!(
+        state
+            .points
+            .iter()
+            .all(|point| point.id != "m1.hibernate.1"),
+        "the machine keeps its own hidden point"
+    );
+
+    disk(&mut state, "d2");
+    let carried = point_machine("m2", "p9", "d2");
+    let placed: proto::Placed = done(apply(&mut state, carried));
+    assert_eq!(
+        placed.from.as_deref(),
+        Some("m1.hibernate.1"),
+        "a machine made from the point starts from what the hibernation kept"
+    );
+    done::<proto::Removed>(apply(
+        &mut state,
+        change(Change::RemovePoint(proto::RemovePoint {
+            point: String::from("p10"),
+        })),
+    ));
+    assert!(
+        state
+            .taken
+            .iter()
+            .any(|taken| taken.point == "m1.hibernate.1")
+    );
 }

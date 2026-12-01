@@ -284,6 +284,36 @@ fn by_id<T>(things: &[T], id: impl Fn(&T) -> &str) -> BTreeMap<&str, &T> {
     things.iter().map(|thing| (id(thing), thing)).collect()
 }
 
+fn changes<T: PartialEq>(
+    events: &mut Vec<event::What>,
+    of: virtax_control_api::cluster::changed::Of,
+    before: &[T],
+    after: &[T],
+    id: impl Fn(&T) -> &str,
+) {
+    use virtax_control_api::cluster::Changed;
+    let (old, new) = (by_id(before, &id), by_id(after, &id));
+    for (id, thing) in &new {
+        if old.get(id).is_none_or(|was| was != thing) {
+            events.push(event::What::Changed(Changed {
+                of: of as i32,
+                id: id.to_string(),
+                gone: false,
+            }));
+        }
+    }
+    for id in old.keys().filter(|id| !new.contains_key(*id)) {
+        events.push(event::What::Changed(Changed {
+            of: of as i32,
+            id: id.to_string(),
+            gone: true,
+        }));
+    }
+}
+
+#[cfg(test)]
+mod differences_tests;
+
 pub fn differences(before: &State, after: &State) -> Vec<event::What> {
     use event::What;
     use virtax_control_api::cluster::{
@@ -449,6 +479,16 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
                         } as i32,
                     }));
                 }
+                let told = was.membership != member.membership
+                    || was.health != member.health
+                    || was.placement != member.placement;
+                if !told && was != member {
+                    events.push(What::Changed(Changed {
+                        of: changed::Of::Node as i32,
+                        id: name.to_string(),
+                        gone: false,
+                    }));
+                }
                 if was.placement != member.placement {
                     events.push(What::NodePlacement(NodePlacement {
                         node: name.to_string(),
@@ -471,33 +511,64 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
         }));
     }
 
-    let stores = |state: &State| {
-        state
-            .stores
-            .iter()
-            .filter_map(|kept| kept.store.clone())
-            .collect::<Vec<_>>()
-    };
-    let (before_stores, after_stores) = (stores(before), stores(after));
-    let (old, new) = (
-        by_id(&before_stores, |s| &s.id),
-        by_id(&after_stores, |s| &s.id),
-    );
-    for (id, store) in &new {
-        if old.get(id).is_none_or(|was| was != store) {
+    for (name, build) in &after.control_builds {
+        if before.control_builds.get(name) != Some(build) {
             events.push(What::Changed(Changed {
-                of: changed::Of::Store as i32,
-                id: id.to_string(),
+                of: changed::Of::Node as i32,
+                id: name.clone(),
                 gone: false,
             }));
         }
     }
-    for id in old.keys().filter(|id| !new.contains_key(*id)) {
-        events.push(What::Changed(Changed {
-            of: changed::Of::Store as i32,
-            id: id.to_string(),
-            gone: true,
-        }));
-    }
+    changes(
+        &mut events,
+        changed::Of::Store,
+        &before.stores,
+        &after.stores,
+        |kept| kept.store.as_ref().map_or("", |store| store.id.as_str()),
+    );
+    changes(
+        &mut events,
+        changed::Of::Port,
+        &before.ports,
+        &after.ports,
+        |port| &port.id,
+    );
+    changes(
+        &mut events,
+        changed::Of::Gateway,
+        &before.gateways,
+        &after.gateways,
+        |kept| {
+            kept.gateway
+                .as_ref()
+                .map_or("", |gateway| gateway.id.as_str())
+        },
+    );
+    changes(
+        &mut events,
+        changed::Of::Host,
+        &before.hosts,
+        &after.hosts,
+        |host| &host.id,
+    );
+    changes(
+        &mut events,
+        changed::Of::Zone,
+        &before.zones,
+        &after.zones,
+        |zone| &zone.id,
+    );
+    changes(
+        &mut events,
+        changed::Of::Certificate,
+        &before.certificates,
+        &after.certificates,
+        |kept| {
+            kept.certificate
+                .as_ref()
+                .map_or("", |certificate| certificate.id.as_str())
+        },
+    );
     events
 }

@@ -1,6 +1,7 @@
 import { GivesWay } from "@/ui/gives-way";
 import type { Phase } from "@/ui/loading";
-import { createContext, useContext, useEffect, useId, useState, useSyncExternalStore, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Fills } from "./fill";
 import { Dialog as SheetPrimitive } from "radix-ui";
 import { Sheet as ShadcnSheet, SheetTitle } from "@/ui/shadcn/sheet";
 import { Button } from "./button";
@@ -78,6 +79,7 @@ export function Sheet({
   };
   const leave = () => (unsaved ? setAsking(true) : shut());
   const depth = useContext(Depth);
+  const body = useRef<HTMLDivElement>(null);
   const topmost = useTopmost(open, depth);
 
   return (
@@ -124,8 +126,9 @@ export function Sheet({
             </div>
             {tabs}
           </header>
-          <div className="min-h-0 flex-1 overflow-y-auto p-xl">
-            <Depth.Provider value={depth + 1}>
+          <div ref={body} data-fill-root className="min-h-0 flex-1 overflow-y-auto p-xl [scrollbar-gutter:stable]">
+            <Fills top={body}>
+              <Depth.Provider value={depth + 1}>
               {waits ? (
                 <GivesWay phase={waits.phase} waiting={waits.waiting}>
                   {children}
@@ -134,6 +137,7 @@ export function Sheet({
                 children
               )}
             </Depth.Provider>
+            </Fills>
           </div>
         </SheetPrimitive.Content>
       </SheetPrimitive.Portal>

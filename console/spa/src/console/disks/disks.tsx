@@ -9,6 +9,7 @@ import { SelectField } from "@/ui/select-field";
 import { DataTable } from "@/ui/table";
 import { api } from "../console";
 import { Behind, useKept } from "../current";
+import { about } from "../about";
 import { DiskMark } from "../marks";
 import { go, type Place } from "../places";
 import { called, seen } from "../words";
@@ -25,7 +26,7 @@ export function Disks({ place }: { place: Extract<Place, { at: "disks" }> }) {
 
   const disks = useKept(
     () => api.disk.list({ frozen, unused, labels: narrowing.labels, tags: narrowing.tags }),
-    [{ changed: "disk" }, "disk-created", "disk-ready", "disk-removed"],
+    about.disk,
     [frozen, unused, JSON.stringify(narrowing.labels), narrowing.tags.join("\n")],
   );
 

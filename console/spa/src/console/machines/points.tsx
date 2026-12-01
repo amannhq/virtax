@@ -7,6 +7,7 @@ import { Moment } from "@/ui/moment";
 import { DataTable, type Column, type Order } from "@/ui/table";
 import { api } from "../console";
 import { Behind, useKept } from "../current";
+import { about } from "../about";
 import { PointMark } from "../marks";
 import { go } from "../places";
 import { forEachPoint } from "../points/actions";
@@ -24,7 +25,7 @@ const columns: Column<Point>[] = [
 ];
 
 export function MachinePoints({ machine }: { machine: Placed }) {
-  const points = useKept(() => api.point.list({ of: machine.id }), [{ changed: "point" }, "point-captured", "point-ready", "point-removed"], [machine.id]);
+  const points = useKept(() => api.point.list({ of: machine.id }), about.point, [machine.id]);
   const [order, setOrder] = useState<Order>({ by: "Made", going: "down" });
   const [selected, setSelected] = useState<Point[]>([]);
   const capture = () => doing(machine.id, "capture", "points");

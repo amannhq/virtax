@@ -63,6 +63,7 @@ message ImageSays {
   map<string, string> env = 4;
   optional string workdir = 5;
   optional string user = 6;
+  optional string stop_signal = 7;
 }
 
 message Disk {
@@ -169,6 +170,7 @@ message Run {
   optional string workdir = 3;
   optional string user = 4;
   optional WhenItEnds when_it_ends = 5;
+  optional string stop_signal = 6;
 }
 
 message SecretRef {

@@ -189,6 +189,7 @@ async fn reach_outside_on(
             source,
         })?
         .connect_timeout(route::CONNECT_WITHIN)
+        .http2_adaptive_window(true)
         .connect_lazy();
     let carry = Carry::new(proof);
     Ok(Services::over(Route::outside(api.clone(), channel), carry))

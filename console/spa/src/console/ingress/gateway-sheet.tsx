@@ -17,6 +17,7 @@ import { DataTable, type Order } from "@/ui/table";
 import { TextField } from "@/ui/text-field";
 import { api } from "../console";
 import { Behind, useKept } from "../current";
+import { about } from "../about";
 import { Describe } from "../describe";
 import { close, go } from "../places";
 import { counted } from "../words";
@@ -29,7 +30,7 @@ import { machineCalled, useMachineNames } from "./machine-name";
 
 export function GatewaySheet({ id, doing: opening }: { id: GatewayId; doing?: GatewayForm }) {
   useMachineNames();
-  const gateway = useKept(() => api.gateway.get({ gateway: id }), [{ changed: "gateway" }], [id]);
+  const gateway = useKept(() => api.gateway.get({ gateway: id }), about.gateway, [id]);
   const [doing, open] = useState<GatewayForm | undefined>(opening);
   const [selected, setSelected] = useState<SshKey[]>([]);
   const [order, setOrder] = useState<Order>({ by: "Made", going: "down" });

@@ -5248,7 +5248,9 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "virtax-init-proto",
+ "virtax-machine",
  "virtax-program",
+ "virtax-vmm",
 ]
 
 [[package]]
@@ -5480,6 +5482,7 @@ dependencies = [
  "anyhow",
  "clap",
  "hickory-proto",
+ "libc",
  "nix 0.32.0",
  "prost",
  "protox",

@@ -68,6 +68,11 @@ message NoSuchDevice {
   string name = 1;
 }
 
+message NotAStep {
+  uint64 below = 1;
+  optional uint64 above = 2;
+}
+
 message OverMost {
   Most most = 1;
 }
