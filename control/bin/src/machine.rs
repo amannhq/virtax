@@ -191,6 +191,11 @@ impl Service for Api {
         };
         crate::limits::devices(&request.devices)?;
         idle_built(request.idle.as_ref())?;
+        if let Some(start::From::Oci(oci)) =
+            request.start.as_ref().and_then(|start| start.from.as_ref())
+        {
+            self.known_services(oci.inside.iter().flat_map(|inside| &inside.services))?;
+        }
         let devices = self.new_devices(&state, request.devices)?;
         self.propose(Change::CreateMachine(CreateMachine {
             id: new_id(Kind::Machine),

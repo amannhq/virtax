@@ -129,3 +129,24 @@ impl Guests for Api {
         }))
     }
 }
+
+impl Api {
+    pub fn known_services<'a>(
+        &self,
+        services: impl IntoIterator<Item = &'a virtax_machine::proto::UsesService>,
+    ) -> Result<(), Status> {
+        let common = self.cluster.common();
+        for wanted in services {
+            if !common
+                .guest_services
+                .iter()
+                .any(|service| service.name.as_str() == wanted.service)
+            {
+                return Err(refused(&NoSuchGuestService {
+                    service: wanted.service.clone(),
+                }));
+            }
+        }
+        Ok(())
+    }
+}
