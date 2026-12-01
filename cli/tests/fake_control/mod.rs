@@ -12,8 +12,8 @@ use tonic::codegen::BoxStream;
 use tonic::transport::Server;
 use tonic::{Code, Request, Response, Status};
 use virtax_cluster::proto::{
-    ApiKey, Control, Health, Ingress, Learner, Member, Membership, Person, Placement, Worker,
-    learner,
+    ApiKey, Control, Health, Ingress, Learner, Member, Membership, Overcommit, Person, Placement,
+    Worker, learner, overcommit,
 };
 use virtax_control_api::access::access_server::{Access, AccessServer};
 use virtax_control_api::access::{
@@ -143,6 +143,14 @@ impl Cluster for Answers {
             found.memory_total = Some(32 << 30);
             found.memory_in_use = Some(10 << 30);
             found.memory_given = Some(40 << 30);
+            found.overcommit = Some(Overcommit {
+                most: Some(overcommit::Most::Times(1.5)),
+            });
+        }
+        if name == "w-3" {
+            found.overcommit = Some(Overcommit {
+                most: Some(overcommit::Most::Disabled(true)),
+            });
         }
         Ok(Response::new(NodeAnswer {
             node: Some(node_answer::Node::Member(found)),

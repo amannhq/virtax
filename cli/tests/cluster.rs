@@ -176,7 +176,7 @@ async fn a_worker_shows_its_processors_and_memory_once_it_has_said_them() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(
         text(&output.stdout),
-        "         Name: w-1\n         Kind: worker\n      Address: w-1.example\n   Membership: serving\n    Placement: included\n       Health: alive\n   Processors: 8\n       Memory: 32 GiB\nMemory in use: 10 GiB\n Memory given: 40 GiB\n\n"
+        "         Name: w-1\n         Kind: worker\n      Address: w-1.example\n   Membership: serving\n    Placement: included\n       Health: alive\n   Processors: 8\n       Memory: 32 GiB\nMemory in use: 10 GiB\n Memory given: 40 GiB\n   Overcommit: 1.5\n\n"
     );
     let output = fake.vx(&["node", "get", "w-2"]).await;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
@@ -184,5 +184,17 @@ async fn a_worker_shows_its_processors_and_memory_once_it_has_said_them() {
     assert!(
         !shown.contains("Processors") && !shown.contains("Memory"),
         "{shown}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_without_a_limit_says_its_overcommit_is_disabled() {
+    let fake = serve("127.42.0.32").await;
+    let output = fake.vx(&["node", "get", "w-3"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("Overcommit: disabled\n"),
+        "{}",
+        text(&output.stdout)
     );
 }
