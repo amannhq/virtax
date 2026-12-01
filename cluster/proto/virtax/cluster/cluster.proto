@@ -63,8 +63,8 @@ message Member {
   optional Placement placement = 3;
   Health health = 4;
   optional string build = 7;
-  uint32 cpus = 5;
-  uint64 memory_total = 6;
+  optional uint32 cpus = 5;
+  optional uint64 memory_total = 6;
 }
 
 message Change {
