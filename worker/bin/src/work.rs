@@ -34,7 +34,10 @@ const WARMING: Duration = Duration::from_secs(120);
 const DROPPING: Duration = Duration::from_secs(60);
 const FETCHING: Duration = Duration::from_secs(120);
 const KNOWING: Duration = Duration::from_secs(30);
+#[cfg(not(test))]
 const STATE_AGAIN: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const STATE_AGAIN: Duration = Duration::from_secs(3);
 const LOCAL_EVERY: Duration = Duration::from_secs(60);
 const STILL_AFTER: Duration = Duration::from_secs(10);
 const MOVING_ON: Duration = Duration::from_secs(120);
@@ -69,6 +72,32 @@ const SILENCE: Duration = Duration::from_millis(300);
 #[cfg(test)]
 const SILENCE_SAVING: Duration = Duration::from_millis(300);
 const SILENCES: u32 = 3;
+
+/// The storage server refused an order that work waited on.
+#[derive(Debug, thiserror::Error)]
+#[error("the storage server refused it while waiting for {what}: {why}")]
+struct Refused {
+    what: String,
+    why: String,
+}
+
+/// How long the storage server may say nothing at all while work waits on
+/// its orders: for a save or a bring of memory, which say nothing until the
+/// layer is whole in the pool or here, and for anything else.
+#[derive(Debug, Clone, Copy)]
+pub struct Silences {
+    pub any: Duration,
+    pub saving: Duration,
+}
+
+impl Default for Silences {
+    fn default() -> Self {
+        Self {
+            any: SILENCE,
+            saving: SILENCE_SAVING,
+        }
+    }
+}
 const ROUNDS: usize = 3;
 const SMALL: u64 = 64 << 20;
 
@@ -201,6 +230,9 @@ struct Shared<C, P> {
     using: Mutex<BTreeMap<MemoryLayerName, usize>>,
     routed: Mutex<Option<virtax_network::Routes>>,
     called_off: Mutex<BTreeSet<MachineId>>,
+    bringing: Mutex<BTreeMap<MemoryLayerName, Instant>>,
+    silences: Silences,
+    sent: Mutex<BTreeMap<PointId, Saved>>,
     guests: crate::services::Guests,
     library: Option<crate::services::library::Library>,
     wake: tokio::sync::mpsc::UnboundedSender<()>,
@@ -436,6 +468,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 using: Mutex::default(),
                 routed: Mutex::default(),
                 called_off: Mutex::default(),
+                bringing: Mutex::default(),
+                silences: Silences::default(),
+                sent: Mutex::default(),
                 guests: crate::services::Guests::default(),
                 library: None,
                 wake,
@@ -469,6 +504,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     #[must_use]
     pub fn with_guests(mut self, guests: crate::services::Guests) -> Self {
         self.shared_mut().guests = guests;
+        self
+    }
+
+    /// How long the storage server may say nothing while work waits on it;
+    /// [`SILENCE`] and [`SILENCE_SAVING`] unless given.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_silences(mut self, silences: Silences) -> Self {
+        self.shared_mut().silences = silences;
         self
     }
 
@@ -1164,15 +1208,18 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     return Ok(());
                 }
                 if let Some((_, why)) = heard.failure(&of) {
-                    bail!("the storage server refused it while waiting for {what}: {why}");
+                    return Err(anyhow::Error::new(Refused {
+                        what: what.to_owned(),
+                        why,
+                    }));
                 }
                 let unanswered = heard.unanswered(&of);
                 let silence = match unanswered
                     .iter()
-                    .any(|order| matches!(order, Order::Save(_)))
+                    .any(|order| matches!(order, Order::Save(_) | Order::Bring(_)))
                 {
-                    true => SILENCE_SAVING,
-                    false => SILENCE,
+                    true => self.silences.saving,
+                    false => self.silences.any,
                 };
                 let quiet = heard.silent_for().min(ordered_again.elapsed());
                 if !unanswered.is_empty() && quiet >= silence {
@@ -1814,7 +1861,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             return Ok(());
         }
         self.uses(lacking.iter().map(|(layer, _)| layer.clone()));
+        let names: Vec<MemoryLayerName> = lacking.iter().map(|(layer, _)| layer.clone()).collect();
+        let mut ordered = Vec::new();
         for (layer, size) in &lacking {
+            let under_way = lock(&self.bringing)
+                .get(layer)
+                .is_some_and(|since| since.elapsed() < BRINGING);
+            if under_way {
+                tracing::info!(%layer, "a layer of memory is being brought already; it is waited for, not ordered again");
+                continue;
+            }
             let received = self
                 .parts
                 .memory
@@ -1823,23 +1879,38 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             if received == Received::HeldAlready {
                 tracing::info!(%layer, "a layer of memory is here already from an earlier try; it is brought again whole");
             }
+            lock(&self.bringing).insert(layer.clone(), Instant::now());
+            ordered.push(layer.clone());
         }
-        let names: Vec<MemoryLayerName> = lacking.into_iter().map(|(layer, _)| layer).collect();
-        self.parts.link.order(Order::Bring(names.clone()));
-        self.until(
-            BRINGING,
-            "its memory to come from the pool",
-            |order| matches!(order, Order::Bring(brought) if brought.iter().any(|layer| names.contains(layer))),
-            |state, _| {
-                names.iter().all(|layer| {
-                    state
-                        .memory
-                        .get(layer)
-                        .is_some_and(|found| found.here.contains(&node))
-                })
-            },
-        )
-        .await
+        if !ordered.is_empty() {
+            self.parts.link.order(Order::Bring(ordered));
+        }
+        let brought = self
+            .until(
+                BRINGING,
+                "its memory to come from the pool",
+                |order| matches!(order, Order::Bring(brought) if brought.iter().any(|layer| names.contains(layer))),
+                |state, _| {
+                    names.iter().all(|layer| {
+                        state
+                            .memory
+                            .get(layer)
+                            .is_some_and(|found| found.here.contains(&node))
+                    })
+                },
+            )
+            .await;
+        if brought.is_ok()
+            || brought
+                .as_ref()
+                .is_err_and(|error| error.downcast_ref::<Refused>().is_some())
+        {
+            let mut bringing = lock(&self.bringing);
+            for layer in &names {
+                bringing.remove(layer);
+            }
+        }
+        brought
     }
 
     async fn start(
@@ -2304,6 +2375,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             tracing::warn!(%point, "the point's state is not kept yet: {error:#}");
             return;
         }
+        lock(&self.sent).insert(point.clone(), taken.state.clone());
         self.parts.link.order(Order::Keep {
             point: point.clone(),
             state: taken.state.clone(),
@@ -2331,17 +2403,29 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         .link
                         .heard
                         .read(|heard| heard.kept.contains(&point));
-                if !kept {
-                    let stopping = self.stopping.clone();
-                    match unless_stopped(&stopping, self.state_again()).await {
-                        Ok(again) => {
-                            tracing::info!(%id, %point, "the hibernation's state is not kept yet; it is taken again from the vmm and the storage server is ordered to keep it");
-                            taken.state = again;
-                            self.keep(&point, &taken).await;
+                if self
+                    .running
+                    .as_ref()
+                    .is_none_or(|running| running.phase != Phase::Paused)
+                {
+                    let error = anyhow!("it has run on since its state was taken");
+                    return self.call_off(state, id, &error).await;
+                }
+                let sent = lock(&self.sent).get(&point).cloned();
+                match sent {
+                    Some(sent) => taken.state = sent,
+                    None => {
+                        let stopping = self.stopping.clone();
+                        match unless_stopped(&stopping, self.state_again()).await {
+                            Ok(again) => taken.state = again,
+                            Err(error) if stopping.is_cancelled() => return Err(error),
+                            Err(error) => return self.call_off(state, id, &error).await,
                         }
-                        Err(error) if stopping.is_cancelled() => return Err(error),
-                        Err(error) => return self.call_off(state, id, &error).await,
                     }
+                }
+                if !kept {
+                    tracing::info!(%id, %point, "the hibernation's state is not kept yet; the storage server is ordered to keep it");
+                    self.keep(&point, &taken).await;
                 }
                 taken
             }
@@ -2389,6 +2473,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             return self.call_off(state, id, &error).await;
         }
         self.give_up_machine(id, Leaving::Leaves).await?;
+        lock(&self.sent).remove(&point);
         self.report(id, Phase::Hibernated);
         Ok(())
     }
@@ -2413,7 +2498,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 
     /// The state of the machine, taken again from its vmm, which still holds
     /// it paused as its hibernation left it. The bytes are never in the
-    /// cluster's state, so a hibernation that is carried on has to take them
+    /// cluster's state, so a hibernation that is carried on and that this
+    /// worker did not send them for itself, as after a restart, takes them
     /// again; the vmm is given [`STATE_AGAIN`] to give them.
     async fn state_again(&mut self) -> anyhow::Result<Saved> {
         let running = self

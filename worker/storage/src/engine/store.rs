@@ -268,6 +268,25 @@ impl LayerStore {
         self.places.read().ok()?.get(&ordinal).cloned()
     }
 
+    /// Lets go of segment `ordinal` of the log: its local file is deleted and
+    /// its place in the pool forgotten, and answered.
+    pub fn give_back(&self, ordinal: u32) -> Result<Option<PoolPlace>, StoreError> {
+        if let Ok(mut files) = self.files.write() {
+            files.remove(&ordinal);
+        }
+        let path = self.dir.join(ordinal.to_string());
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io(format!("removing {}", path.display()))(error)),
+        }
+        Ok(self
+            .places
+            .write()
+            .ok()
+            .and_then(|mut places| places.remove(&ordinal)))
+    }
+
     pub fn has_ordinal(&self, ordinal: u32) -> bool {
         let start = u64::from(ordinal) * self.segment;
         if start >= self.local_from() {

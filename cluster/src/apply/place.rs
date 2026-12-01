@@ -185,7 +185,8 @@ pub fn capacity(state: &mut proto::State, change: proto::Capacity) -> Applied {
         member.put_away_room = change.put_away_room;
     }
     let answer = Answer::of(&*member);
-    if !change.pool.is_empty() {
+    super::room::seen(state, &change.volumes);
+    if !change.pool.is_empty() && !state.pools.contains_key(&change.node) {
         state.pools.insert(
             change.node,
             proto::WorkerPool {

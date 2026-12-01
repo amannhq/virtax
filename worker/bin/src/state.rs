@@ -364,6 +364,11 @@ pub enum Change {
         layer: LayerName,
         through: u64,
     },
+    GivenBack {
+        layer: LayerName,
+        segments: Vec<(PoolVolumeName, u64)>,
+        by: NodeName,
+    },
     Whole(AnyLayer),
     Here {
         layer: MemoryLayerName,
@@ -790,6 +795,21 @@ impl State {
                 });
                 Ok(())
             }
+            Change::GivenBack {
+                layer,
+                segments,
+                by,
+            } => {
+                if let Some(found) = self.layers.get_mut(layer) {
+                    found.segments.retain(|placed| {
+                        placed.by != *by
+                            || !segments
+                                .iter()
+                                .any(|(on, at)| *on == placed.on && *at == placed.at)
+                    });
+                }
+                Ok(())
+            }
             Change::Pushed { layer, through } => {
                 let found = self
                     .layers
@@ -921,6 +941,9 @@ impl State {
         let called_off = matches!(to, Phase::Running | Phase::Paused)
             && was != Phase::Hibernated
             && machine.wanted == Phase::Hibernated;
+        if called_off {
+            machine.wanted = to;
+        }
         let open = match to {
             Phase::Running | Phase::Paused => {
                 forgotten = machine.from.take().filter(|_| was == Phase::Hibernated);
@@ -1311,6 +1334,37 @@ mod tests {
                 Err(Refused::PoolFull),
             ]
         );
+    }
+
+    #[test]
+    fn segments_given_back_are_no_longer_the_layers_and_are_granted_again() {
+        let mut state = state();
+        frozen_base(&mut state);
+        let layer = AnyLayer::Disk("base".into());
+        let first = state.grant(&layer, &node()).unwrap();
+        let second = state.grant(&layer, &node()).unwrap();
+        let given = Change::GivenBack {
+            layer: "base".into(),
+            segments: vec![(first.on.clone(), first.at)],
+            by: node(),
+        };
+        state.apply(&given).unwrap();
+        state.apply(&given).unwrap();
+        state
+            .apply(&Change::GivenBack {
+                layer: "base".into(),
+                segments: vec![(second.on.clone(), second.at)],
+                by: "another-worker".into(),
+            })
+            .unwrap();
+        let held: Vec<_> = state.layers[&LayerName::from("base")]
+            .segments
+            .iter()
+            .map(|placed| (placed.on.clone(), placed.at))
+            .collect();
+        assert_eq!(held, vec![(second.on.clone(), second.at)]);
+        let again = state.grant(&layer, &node()).unwrap();
+        assert_eq!((again.on, again.at), (first.on, first.at));
     }
 
     #[test]

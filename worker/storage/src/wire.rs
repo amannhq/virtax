@@ -254,6 +254,19 @@ pub fn told(told: &Told) -> crate::Told {
                 unpushed: usage.unpushed,
                 cached: usage.cached,
             }),
+            Told::GivenBack { layer, segments } => {
+                crate::told::Told::GivenBack(crate::TellGivenBack {
+                    layer: layer.as_str().to_owned(),
+                    segments: segments
+                        .iter()
+                        .map(|(on, at)| crate::Segment {
+                            on: on.as_str().to_owned(),
+                            at: *at,
+                            r#use: None,
+                        })
+                        .collect(),
+                })
+            }
         }),
     }
 }
