@@ -217,6 +217,7 @@ struct Slot {
     quiet: Option<u64>,
     trying: Option<Box<Machine>>,
     failing: Option<Failing>,
+    stopping: CancellationToken,
 }
 
 /// The work for a machine failed, `tries` times in a row, for what was
@@ -270,6 +271,7 @@ struct Hand<C, P> {
     shared: Arc<Shared<C, P>>,
     running: Option<Running>,
     using: Vec<MemoryLayerName>,
+    stopping: CancellationToken,
 }
 
 impl<C, P> Deref for Hand<C, P> {
@@ -602,10 +604,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             Job::Reconcile { wanted, .. } => Some(Box::new(asked(wanted))),
             Job::Ask(_) | Job::Leave => None,
         };
+        slot.stopping = CancellationToken::new();
         let hand = Hand {
             shared: Arc::clone(&self.shared),
             running: slot.running.take(),
             using: Vec::new(),
+            stopping: slot.stopping.clone(),
         };
         let (id, state) = (id.clone(), Arc::clone(state));
         slot.busy = Some(tokio::spawn(async move {
@@ -669,6 +673,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .collect();
         let ids: BTreeSet<MachineId> = here.iter().chain(&gone).chain(&asked).cloned().collect();
         for id in ids {
+            if let Some(slot) = self.slots.get(&id)
+                && slot.busy.is_some()
+                && state
+                    .machines
+                    .get(&id)
+                    .is_none_or(|machine| machine.wanted == Phase::Stopped)
+            {
+                slot.stopping.cancel();
+            }
             if let Some(slot) = self.slots.get(&id)
                 && (slot.busy.is_some()
                     || (!ticked
@@ -2260,12 +2273,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         .heard
                         .read(|heard| heard.kept.contains(&point));
                 if !kept {
-                    match self.state_again().await {
+                    let stopping = self.stopping.clone();
+                    match unless_stopped(&stopping, self.state_again()).await {
                         Ok(again) => {
                             tracing::info!(%id, %point, "the hibernation's state is not kept yet; it is taken again from the vmm and the storage server is ordered to keep it");
                             taken.state = again;
                             self.keep(&point, &taken).await;
                         }
+                        Err(error) if stopping.is_cancelled() => return Err(error),
                         Err(error) => return self.call_off(state, id, &error).await,
                     }
                 }
@@ -2281,29 +2296,37 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .iter()
             .flat_map(|region| region.layers.iter().cloned())
             .collect();
-        self.until(
-            SAVING,
-            "the machine's memory and state to be in the pool",
-            |order| {
-                matches!(order, Order::Save(layer) if layers.contains(layer))
-                    || matches!(order, Order::Keep { point: kept, .. } if *kept == point)
-            },
-            |state, heard| {
-                layers
-                    .iter()
-                    .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
-                    && (heard.kept.contains(&point)
-                        || state
-                            .points
-                            .get(&point)
-                            .is_some_and(|found| found.kept_in_pool))
-            },
+        unless_stopped(
+            &self.stopping,
+            self.until(
+                SAVING,
+                "the machine's memory and state to be in the pool",
+                |order| {
+                    matches!(order, Order::Save(layer) if layers.contains(layer))
+                        || matches!(order, Order::Keep { point: kept, .. } if *kept == point)
+                },
+                |state, heard| {
+                    layers
+                        .iter()
+                        .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
+                        && (heard.kept.contains(&point)
+                            || state
+                                .points
+                                .get(&point)
+                                .is_some_and(|found| found.kept_in_pool))
+                },
+            ),
         )
         .await
         .context(
             "the machine stays held here, paused, until its hibernation is safe in the pool",
         )?;
-        if let Err(error) = self.read_back(&point, &taken.state).await {
+        if let Err(error) =
+            unless_stopped(&self.stopping, self.read_back(&point, &taken.state)).await
+        {
+            if self.stopping.is_cancelled() {
+                return Err(error);
+            }
             return self.call_off(state, id, &error).await;
         }
         self.give_up_machine(id, Leaving::Leaves).await?;
@@ -2883,6 +2906,19 @@ enum Steer {
     Stop {
         power_button: Option<Duration>,
     },
+}
+
+/// What `work` comes to, unless the machine is wanted stopped meanwhile
+/// (`stopping`): a stop, forced or not, waits for nothing the machine's work
+/// waits for.
+async fn unless_stopped<T>(
+    stopping: &CancellationToken,
+    work: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::select! {
+        done = work => done,
+        () = stopping.cancelled() => bail!("it is wanted stopped"),
+    }
 }
 
 /// What follows the failure of the work for `id` asked `asked`: tried again

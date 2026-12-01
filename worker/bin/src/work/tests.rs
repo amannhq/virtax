@@ -3718,6 +3718,7 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         shared: Arc::clone(&worker.shared),
         running: None,
         using: Vec::new(),
+        stopping: CancellationToken::new(),
     };
     hand.bring(&local.state(), std::slice::from_ref(&layer))
         .await

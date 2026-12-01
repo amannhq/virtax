@@ -412,3 +412,47 @@ async fn a_start_the_vmm_refuses_is_tried_again_after_a_while_and_left_after_a_f
     want(&bench.local, phase_of("m-refused", Phase::Paused)).await;
     bench.end().await;
 }
+
+#[tokio::test]
+async fn a_stop_is_acted_on_at_once_while_a_hibernation_waits_for_its_memory() {
+    let bench = Bench::new().await;
+    bench.create("m-stop", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-stop", Phase::Running)).await;
+    bench.here.lock().unwrap().saving_slowly = true;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-stop".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while vmm_phase(&bench.processes, "m-stop") != Some(machine::Phase::Paused.into()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the hibernation holds the machine still");
+    let asked = std::time::Instant::now();
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-stop".into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    want(&bench.local, phase_of("m-stop", Phase::Stopped)).await;
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "the stop waited {:?} behind the hibernation",
+        asked.elapsed()
+    );
+    assert_eq!(
+        bench.regions(),
+        0,
+        "the stopped machine's memory is given up"
+    );
+    bench.end().await;
+}
