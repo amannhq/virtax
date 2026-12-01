@@ -27,6 +27,8 @@ mkfs.ext4 -q -F -L virtax-data "$cache/data.ext4" 64M
 
 rm -rf "$cache/assets"
 library=$("$repository/guest/init/try/assets" "$cache/assets" ${VIRTAX_TRY_GUEST_TREE:-} | tail -1)
+mkdir -p "$cache/assets/services/mute"
+echo '{"command":["/bin/missing"]}' >"$cache/assets/services/mute.json"
 first="$cache/assets/init/$library"
 test -f "$first"
 second="$tree/second.so"

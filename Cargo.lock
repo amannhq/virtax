@@ -5230,6 +5230,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "http-body",
+ "hyper-util",
  "libc",
  "libloading",
  "nix 0.32.0",
@@ -5245,6 +5246,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tonic",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "virtax-init-proto",

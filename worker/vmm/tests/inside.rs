@@ -351,7 +351,10 @@ async fn reaches_inside_a_machine_through_its_vmm() {
             user: None,
         }],
         mounts,
-        services: Vec::new(),
+        services: vec![init::UsesService {
+            service: "mute".into(),
+            config: None,
+        }],
         machine: "virtax-inside".into(),
         nets: Vec::new(),
         name: Some("virtax-inside".into()),
@@ -373,6 +376,29 @@ async fn reaches_inside_a_machine_through_its_vmm() {
         began.unset,
         vec!["BROKEN: the value has a zero byte".to_owned()]
     );
+    let asked = Instant::now();
+    let mute = tokio::time::timeout(
+        Duration::from_secs(15),
+        call::<init::Chunk>(
+            &mut vmm,
+            "/virtax.init.Init/Call",
+            &init::CallRequest {
+                service: "mute".into(),
+                method: "/virtax.init.Guest/Configure".into(),
+                said: Some(init::Chunk { bytes: Vec::new() }),
+            },
+        ),
+    )
+    .await
+    .expect("a call to a service that does not listen never hangs")
+    .expect_err("a service that does not listen is not reached");
+    println!(
+        "virtax-try: a call to a configured service that does not listen: {:?} {} after {:?}",
+        mute.code(),
+        mute.message(),
+        asked.elapsed()
+    );
+    assert_eq!(mute.code(), tonic::Code::Unavailable);
     let raw = exec(
         &mut vmm,
         command(&["sh", "-c", "printf %s \"$RAW\" | od -An -tx1"]),
