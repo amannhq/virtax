@@ -168,11 +168,16 @@ pub async fn tell(machine: String, socket: PathBuf, told: init::BeginRequest) {
     let started = Instant::now();
     let mut pause = AGAIN;
     let mut warned = false;
+    let mut tries: u32 = 0;
     loop {
+        tries += 1;
         match once(&socket, &begin).await {
             Ok(answer) => {
-                tracing::info!(%machine, began = answer.began, "init began what the machine runs");
+                tracing::info!(%machine, began = answer.began, tries, took_ms = started.elapsed().as_millis(), "init began what the machine runs");
                 return;
+            }
+            Err(error) if tries == 1 => {
+                tracing::warn!(%machine, "init did not answer the first begin; trying again: {error:#}");
             }
             Err(error) if warned || started.elapsed() < PATIENCE => {
                 tracing::debug!(%machine, "init does not answer yet: {error:#}");
