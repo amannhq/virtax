@@ -60,8 +60,35 @@ fn begin_mounting(machine: &str, blocks: &[&str]) -> Vec<u8> {
     begin.encode_to_vec()
 }
 
-#[tokio::test]
-async fn blocks_and_nets_come_and_go_while_the_machine_runs_and_init_lets_go_of_a_block_first() {
+struct Trial {
+    directory: tempfile::TempDir,
+    local: Arc<Local>,
+    stop: CancellationToken,
+    here: Arc<Mutex<Here>>,
+    processes: Arc<FakeProcesses>,
+    serving: tokio::task::JoinHandle<Result<(), virtax_program::Error>>,
+    working: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+fn change_machine(local: &Local, change: &dyn Fn(&mut Machine)) {
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                change(m);
+            }
+        })
+        .unwrap();
+}
+
+impl Trial {
+    async fn end(self) {
+        self.stop.cancel();
+        self.working.await.unwrap().unwrap();
+        let _ = self.serving.await;
+    }
+}
+
+async fn running(most: Option<crate::state::Most>) -> Trial {
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -127,16 +154,10 @@ async fn blocks_and_nets_come_and_go_while_the_machine_runs_and_init_lets_go_of_
         },
     )
     .await;
-    let change = |change: &dyn Fn(&mut Machine)| {
-        local
-            .change(|state| {
-                if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
-                    change(m);
-                }
-            })
-            .unwrap();
-    };
-    change(&|m| m.begin = Some(begin_mounting("m", &[])));
+    change_machine(&local, &|m| {
+        m.begin = Some(begin_mounting("m", &[]));
+        m.most = most;
+    });
     let worker = Worker::new(Parts {
         cluster: local.clone(),
         link: Link::open(link_at, local.clone()),
@@ -158,6 +179,27 @@ async fn blocks_and_nets_come_and_go_while_the_machine_runs_and_init_lets_go_of_
     .unwrap();
     let working = tokio::spawn(worker.work(stop.clone()));
     want(&local, phase_of("m", Phase::Running)).await;
+    Trial {
+        directory,
+        local,
+        stop,
+        here,
+        processes,
+        serving,
+        working,
+    }
+}
+
+#[tokio::test]
+async fn blocks_and_nets_come_and_go_while_the_machine_runs_and_init_lets_go_of_a_block_first() {
+    let trial = running(None).await;
+    let (directory, local, here, processes) = (
+        trial.directory.path().to_owned(),
+        trial.local.clone(),
+        trial.here.clone(),
+        trial.processes.clone(),
+    );
+    let change = |change: &dyn Fn(&mut Machine)| change_machine(&local, change);
     until_did(&processes, "m", |did| did.contains(&began(&["eth0"], &[]))).await;
 
     change(&|m| {
@@ -205,7 +247,7 @@ async fn blocks_and_nets_come_and_go_while_the_machine_runs_and_init_lets_go_of_
     let set = began(&["eth0", "eth1"], &["data"]);
     until_did(&processes, "m", |did| after(did, &plugged, &set)).await;
     let held: HeldMachine = serde_json::from_slice::<BTreeMap<String, HeldMachine>>(
-        &std::fs::read(directory.path().join("held.json")).unwrap(),
+        &std::fs::read(directory.join("held.json")).unwrap(),
     )
     .unwrap()["m"]
         .clone();
@@ -251,7 +293,7 @@ async fn blocks_and_nets_come_and_go_while_the_machine_runs_and_init_lets_go_of_
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let held: BTreeMap<String, HeldMachine> =
-                serde_json::from_slice(&std::fs::read(directory.path().join("held.json")).unwrap())
+                serde_json::from_slice(&std::fs::read(directory.join("held.json")).unwrap())
                     .unwrap();
             if held["m"].taps.len() == 1 {
                 return;
@@ -292,7 +334,52 @@ async fn blocks_and_nets_come_and_go_while_the_machine_runs_and_init_lets_go_of_
     let set = began(&["eth0", "eth2"], &[]);
     until_did(&processes, "m", |did| after(did, &plugged, &set)).await;
 
-    stop.cancel();
-    working.await.unwrap().unwrap();
-    let _ = serving.await;
+    trial.end().await;
+}
+
+#[tokio::test]
+async fn a_running_machine_is_resized_up_and_down_within_its_most_once_for_each_size() {
+    let most = crate::state::Most {
+        cpus: 4,
+        memory: 256 * MIB,
+    };
+    let trial = running(Some(most)).await;
+    let regions = trial.local.state().machines[&MachineId::from("m")]
+        .regions
+        .clone();
+    assert_eq!(
+        regions.iter().map(|region| region.size).sum::<u64>(),
+        256 * MIB
+    );
+
+    change_machine(&trial.local, &|m| {
+        m.shape.cpus = 3;
+        m.shape.memory = 192 * MIB;
+    });
+    let up = Did::Resized {
+        cpus: 3,
+        memory: 192 * MIB,
+    };
+    until_did(&trial.processes, "m", |did| did.contains(&up)).await;
+
+    change_machine(&trial.local, &|m| {
+        m.shape.cpus = 1;
+        m.shape.memory = 128 * MIB;
+    });
+    let down = Did::Resized {
+        cpus: 1,
+        memory: 128 * MIB,
+    };
+    until_did(&trial.processes, "m", |did| did.contains(&down)).await;
+
+    change_machine(&trial.local, &|m| m.shape.cpus = 8);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    change_machine(&trial.local, &|_| {});
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let resized = did_of(&trial.processes, "m")
+        .into_iter()
+        .filter(|did| matches!(did, Did::Resized { .. }))
+        .count();
+    assert_eq!(resized, 2);
+    trial.end().await;
 }

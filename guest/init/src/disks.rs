@@ -1,10 +1,11 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
 
 use crate::mount;
 
@@ -153,7 +154,7 @@ impl Devices {
         if disk.kind != Kind::Ext4 {
             return;
         }
-        match self.grown(disk, at) {
+        match self.grown(&disk.device, at) {
             Ok(Some((from, to))) => {
                 tracing::info!(device = %disk.device, from, to, "the file system grew to its disk");
             }
@@ -164,9 +165,8 @@ impl Devices {
         }
     }
 
-    fn grown(&self, disk: &Disk, at: &Path) -> io::Result<Option<(u64, u64)>> {
-        let name = CString::new(disk.device.as_str())
-            .map_err(|_| other(format!("{} is not a name", disk.device)))?;
+    fn grown(&self, device: &str, at: &Path) -> io::Result<Option<(u64, u64)>> {
+        let name = CString::new(device).map_err(|_| other(format!("{device} is not a name")))?;
         let mut device = File::from(mount::open_at(self.dev.as_fd(), &name, libc::O_RDONLY)?);
         let size = device.seek(SeekFrom::End(0))?;
         let mut superblock = [0u8; SUPERBLOCK];
@@ -175,11 +175,100 @@ impl Devices {
             return Ok(None);
         };
         let root = File::open(at)?;
+        if root.metadata()?.dev() != device.metadata()?.rdev() {
+            return Err(other(format!(
+                "{} does not hold the disk's file system",
+                at.display()
+            )));
+        }
         // SAFETY: EXT4_IOC_RESIZE_FS reads one u64 from a local that lives across the call.
         if unsafe { libc::ioctl(root.as_raw_fd(), EXT4_IOC_RESIZE_FS, &raw const to) } < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(Some((from, to)))
+    }
+}
+
+pub struct Mounted {
+    pub block: String,
+    pub at: PathBuf,
+}
+
+impl Mounted {
+    pub fn boot() -> Self {
+        Self {
+            block: BOOT.to_owned(),
+            at: PathBuf::from("/"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Failing(BTreeSet<String>);
+
+impl Failing {
+    fn first(&mut self, block: &str) -> bool {
+        self.0.insert(block.to_owned())
+    }
+
+    fn over(&mut self, block: &str) {
+        self.0.remove(block);
+    }
+
+    fn keep(&mut self, disks: &[Mounted]) {
+        self.0
+            .retain(|block| disks.iter().any(|disk| disk.block == *block));
+    }
+}
+
+pub struct Fitting {
+    devices: Devices,
+    named: BTreeMap<String, String>,
+    failing: Failing,
+}
+
+impl Fitting {
+    pub fn open() -> io::Result<Self> {
+        Ok(Self {
+            devices: Devices::open()?,
+            named: BTreeMap::new(),
+            failing: Failing::default(),
+        })
+    }
+
+    pub fn fit(&mut self, disks: &[Mounted]) {
+        self.named
+            .retain(|block, _| disks.iter().any(|disk| disk.block == *block));
+        self.failing.keep(disks);
+        for disk in disks {
+            match self.fitted(disk) {
+                Ok(grown) => {
+                    if let Some((from, to)) = grown {
+                        tracing::info!(block = %disk.block, from, to, "the file system grew to its disk");
+                    }
+                    self.failing.over(&disk.block);
+                }
+                Err(error) => {
+                    if self.failing.first(&disk.block) {
+                        tracing::warn!(block = %disk.block, at = %disk.at.display(), %error, "cannot grow the file system");
+                    }
+                }
+            }
+        }
+    }
+
+    fn fitted(&mut self, disk: &Mounted) -> io::Result<Option<(u64, u64)>> {
+        if let Some(device) = self.named.get(&disk.block) {
+            let grown = self.devices.grown(device, &disk.at);
+            if grown.is_ok() {
+                return grown;
+            }
+            self.named.remove(&disk.block);
+        }
+        let device = self.devices.device(&disk.block)?;
+        let grown = self.devices.grown(&device, &disk.at)?;
+        self.named.insert(disk.block.clone(), device);
+        Ok(grown)
     }
 }
 
@@ -210,6 +299,26 @@ fn place(at: &Path) -> io::Result<CString> {
     std::fs::create_dir_all(at)?;
     CString::new(at.as_os_str().as_bytes())
         .map_err(|_| other(format!("{} is not a path", at.display())))
+}
+
+const LINKS: [(&str, &str); 5] = [
+    ("fd", "/proc/self/fd"),
+    ("stdin", "/proc/self/fd/0"),
+    ("stdout", "/proc/self/fd/1"),
+    ("stderr", "/proc/self/fd/2"),
+    ("ptmx", "pts/ptmx"),
+];
+
+fn links(dev: &Path) {
+    for (name, target) in LINKS {
+        let link = dev.join(name);
+        if link.symlink_metadata().is_ok() {
+            continue;
+        }
+        if let Err(error) = std::os::unix::fs::symlink(target, &link) {
+            tracing::warn!(link = %link.display(), %error, "cannot make a link in /dev");
+        }
+    }
 }
 
 fn system(source: &CStr, at: &str, kind: &CStr, flags: libc::c_ulong, data: &CStr) {
@@ -257,6 +366,8 @@ pub fn drop_into_image(devices: &Devices) -> io::Result<()> {
         libc::MS_NOSUID | libc::MS_NODEV,
         c"mode=1777",
     );
+    system(c"mqueue", "/dev/mqueue", c"mqueue", nosuid, c"");
+    links(Path::new("/dev"));
     system(
         c"tmpfs",
         "/run",
@@ -375,10 +486,54 @@ mod tests {
     }
 
     #[test]
+    fn a_disk_that_cannot_grow_is_told_of_once_until_it_grows_again() {
+        let mut failing = Failing::default();
+        assert!(failing.first("data"));
+        assert!(!failing.first("data"));
+        assert!(failing.first("boot"));
+        failing.over("data");
+        assert!(failing.first("data"));
+        failing.keep(&[Mounted::boot()]);
+        assert!(failing.first("data"));
+        assert!(!failing.first("boot"));
+    }
+
+    #[test]
     fn a_disk_is_named_by_what_is_on_it() {
         let mut start = vec![0u8; 65_600 + 64];
         assert_eq!(Kind::of(&start), None);
         start[1080..1082].copy_from_slice(&[0x53, 0xef]);
         assert_eq!(Kind::of(&start), Some(Kind::Ext4));
+    }
+}
+
+#[cfg(test)]
+mod dev {
+    use super::*;
+
+    #[test]
+    fn dev_gets_the_links_every_container_runtime_makes() {
+        let dev = tempfile::tempdir().unwrap();
+        std::fs::write(dev.path().join("ptmx"), b"").unwrap();
+        links(dev.path());
+        for (name, target) in [
+            ("fd", "/proc/self/fd"),
+            ("stdin", "/proc/self/fd/0"),
+            ("stdout", "/proc/self/fd/1"),
+            ("stderr", "/proc/self/fd/2"),
+        ] {
+            assert_eq!(
+                std::fs::read_link(dev.path().join(name)).unwrap(),
+                Path::new(target)
+            );
+        }
+        assert!(
+            dev.path()
+                .join("ptmx")
+                .symlink_metadata()
+                .unwrap()
+                .is_file()
+        );
+        links(dev.path());
     }
 }

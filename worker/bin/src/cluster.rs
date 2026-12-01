@@ -30,6 +30,10 @@ pub trait Cluster: Send + Sync + 'static {
         None
     }
 
+    fn directory(&self) -> crate::dns::Directory {
+        crate::dns::Directory::default()
+    }
+
     /// The machine placed on this node that has `address` on one of its nets.
     fn placed_at(&self, _address: &str) -> Option<virtax_cluster::proto::Placed> {
         None

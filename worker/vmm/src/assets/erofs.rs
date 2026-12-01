@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
@@ -94,6 +94,32 @@ impl Inode {
             FileType::Symlink => 0o120000,
         };
         kind | (self.meta.permissions & 0o7777)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Addition {
+    Regular {
+        meta: Meta,
+        contents: Vec<u8>,
+    },
+    Symlink {
+        meta: Meta,
+        target: OsString,
+    },
+    Directory {
+        meta: Meta,
+        children: BTreeMap<OsString, Addition>,
+    },
+}
+
+impl Addition {
+    pub fn meta(&self) -> Meta {
+        match self {
+            Self::Regular { meta, .. }
+            | Self::Symlink { meta, .. }
+            | Self::Directory { meta, .. } => *meta,
+        }
     }
 }
 
@@ -391,12 +417,15 @@ impl Image {
         write(out, SUPERBLOCK, &bytes)
     }
 
+    pub fn left(&self) -> u64 {
+        (self.blocks - self.next) * BLOCK
+    }
+
     pub fn add(
         &mut self,
         out: &dyn Store,
         path: &Path,
-        contents: &[u8],
-        meta: Meta,
+        addition: &Addition,
     ) -> Result<(), Refused> {
         let mut names = Vec::new();
         for component in path.components() {
@@ -415,80 +444,175 @@ impl Image {
             checked_name(name)?;
         }
         let mut grown = self.clone();
+        let made = grown.inodes.len();
+        let mut touched = BTreeSet::new();
+        let mut contents = Vec::new();
         let mut directory = 0;
-        let mut touched = vec![0];
+        let mut place = PathBuf::new();
         for name in parents {
-            let found = grown
-                .directory(directory)
-                .and_then(|it| it.children.get(*name).copied());
-            directory = match found {
+            place.push(name);
+            directory = match grown.child(directory, name) {
                 Some(child) if grown.directory(child).is_some() => child,
-                Some(_) => return Err(Refused::NotADirectory(path.to_path_buf())),
+                Some(_) => return Err(Refused::NotADirectory(place)),
                 None => {
-                    let child = grown.place(
-                        directory,
-                        name,
-                        Inode {
-                            meta: Meta {
-                                permissions: 0o755,
-                                ..meta
-                            },
-                            shape: Shape::Directory(Directory {
-                                parent: directory,
-                                children: BTreeMap::new(),
-                                start: 0,
-                                reserved: 0,
-                            }),
-                        },
-                        path,
-                    )?;
-                    let blocks = 1 + self.room.directory_blocks;
-                    let start = grown.allocate(blocks, path)?;
-                    if let Shape::Directory(made) = &mut grown.inodes[child].shape {
-                        made.start = start;
-                        made.reserved = blocks;
-                    }
+                    touched.insert(directory);
+                    let meta = Meta {
+                        permissions: 0o755,
+                        ..addition.meta()
+                    };
+                    let child = grown.open_directory(directory, name, meta, &place)?;
+                    grown.reserve(child, &place)?;
                     child
                 }
             };
-            touched.push(directory);
         }
-        if grown
-            .directory(directory)
-            .is_some_and(|it| it.children.contains_key(*last))
-        {
-            return Err(Refused::Exists(path.to_path_buf()));
-        }
-        let size = contents.len() as u64;
-        let start = match blocks_for(size) {
-            0 => 0,
-            blocks => grown.allocate(blocks, path)?,
-        };
-        let file = grown.place(
+        place.push(last);
+        grown.merge(
             directory,
             last,
-            Inode {
-                meta,
-                shape: Shape::Regular { start, size },
-            },
-            path,
+            addition,
+            &place,
+            &mut touched,
+            &mut contents,
         )?;
         for index in &touched {
-            let Some(made) = grown.directory(*index) else {
+            let Some(directory) = grown.directory(*index) else {
                 continue;
             };
-            if grown.directory_blocks(*index).len() as u64 > made.reserved {
+            if grown.directory_blocks(*index).len() as u64 > directory.reserved {
                 return Err(Refused::Full(path.to_path_buf()));
             }
         }
-        write(out, start * BLOCK, contents)?;
-        grown.write_inode(out, file)?;
-        for index in touched.iter().rev() {
+        for (start, bytes) in contents {
+            write(out, start * BLOCK, bytes)?;
+        }
+        for index in made..grown.inodes.len() {
+            grown.write_contents(out, index)?;
+            grown.write_inode(out, index)?;
+        }
+        for index in touched.iter().rev().filter(|index| **index < made) {
             grown.write_contents(out, *index)?;
             grown.write_inode(out, *index)?;
         }
         grown.write_superblock(out)?;
         *self = grown;
+        Ok(())
+    }
+
+    fn child(&self, directory: usize, name: &OsStr) -> Option<usize> {
+        self.directory(directory)?.children.get(name).copied()
+    }
+
+    fn merge<'a>(
+        &mut self,
+        directory: usize,
+        name: &OsStr,
+        addition: &'a Addition,
+        place: &Path,
+        touched: &mut BTreeSet<usize>,
+        contents: &mut Vec<(u64, &'a [u8])>,
+    ) -> Result<(), Refused> {
+        match (self.child(directory, name), addition) {
+            (None, _) => {
+                touched.insert(directory);
+                self.grow(directory, name, addition, place, contents)?;
+            }
+            (Some(child), Addition::Directory { children, .. })
+                if self.directory(child).is_some() =>
+            {
+                for (name, addition) in children {
+                    checked_name(name)?;
+                    self.merge(child, name, addition, &place.join(name), touched, contents)?;
+                }
+            }
+            (Some(_), _) => return Err(Refused::Exists(place.to_path_buf())),
+        }
+        Ok(())
+    }
+
+    fn grow<'a>(
+        &mut self,
+        parent: usize,
+        name: &OsStr,
+        addition: &'a Addition,
+        place: &Path,
+        contents: &mut Vec<(u64, &'a [u8])>,
+    ) -> Result<usize, Refused> {
+        match addition {
+            Addition::Regular {
+                meta,
+                contents: bytes,
+            } => {
+                let size = bytes.len() as u64;
+                let start = self.allocate(blocks_for(size), place)?;
+                contents.push((start, bytes));
+                self.place(
+                    parent,
+                    name,
+                    Inode {
+                        meta: *meta,
+                        shape: Shape::Regular { start, size },
+                    },
+                    place,
+                )
+            }
+            Addition::Symlink { meta, target } => {
+                let start = self.allocate(blocks_for(target.len() as u64), place)?;
+                self.place(
+                    parent,
+                    name,
+                    Inode {
+                        meta: *meta,
+                        shape: Shape::Symlink {
+                            start,
+                            target: target.clone(),
+                        },
+                    },
+                    place,
+                )
+            }
+            Addition::Directory { meta, children } => {
+                let index = self.open_directory(parent, name, *meta, place)?;
+                for (name, child) in children {
+                    checked_name(name)?;
+                    self.grow(index, name, child, &place.join(name), contents)?;
+                }
+                self.reserve(index, place)?;
+                Ok(index)
+            }
+        }
+    }
+
+    fn open_directory(
+        &mut self,
+        parent: usize,
+        name: &OsStr,
+        meta: Meta,
+        place: &Path,
+    ) -> Result<usize, Refused> {
+        self.place(
+            parent,
+            name,
+            Inode {
+                meta,
+                shape: Shape::Directory(Directory {
+                    parent,
+                    children: BTreeMap::new(),
+                    start: 0,
+                    reserved: 0,
+                }),
+            },
+            place,
+        )
+    }
+
+    fn reserve(&mut self, index: usize, place: &Path) -> Result<(), Refused> {
+        let blocks = self.directory_blocks(index).len() as u64 + self.room.directory_blocks;
+        let start = self.allocate(blocks, place)?;
+        if let Shape::Directory(made) = &mut self.inodes[index].shape {
+            made.start = start;
+            made.reserved = blocks;
+        }
         Ok(())
     }
 
@@ -511,6 +635,9 @@ impl Image {
     }
 
     fn allocate(&mut self, blocks: u64, path: &Path) -> Result<u64, Refused> {
+        if blocks == 0 {
+            return Ok(0);
+        }
         let start = self.next;
         if start + blocks > self.blocks {
             return Err(Refused::Full(path.to_path_buf()));

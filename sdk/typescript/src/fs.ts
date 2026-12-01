@@ -28,6 +28,7 @@ export interface FsEntry {
 type Inside = OciMachine | MachineId;
 
 export interface As {
+  /** The user of the machine the operation is done as: the user the machine's command runs as, unless given. */
   readonly user?: string;
 }
 

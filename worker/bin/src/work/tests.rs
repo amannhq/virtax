@@ -131,6 +131,10 @@ enum Did {
     },
     Plugged(String),
     Unplugged(String),
+    Resized {
+        cpus: u32,
+        memory: u64,
+    },
 }
 
 type Begun = Arc<Mutex<Vec<init::BeginRequest>>>;
@@ -253,6 +257,35 @@ impl Vmm for FakeVmm {
                 _ => return Err(Status::invalid_argument("nothing to plug")),
             };
             held.did.push(Did::Plugged(name));
+        }
+        self.busy()
+    }
+
+    async fn resize(
+        &self,
+        request: Request<vmm::ResizeRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        {
+            let mut held = self.0.lock().unwrap();
+            let (machine, phase) = held
+                .holding
+                .as_mut()
+                .ok_or_else(|| Status::failed_precondition("this vmm has no machine"))?;
+            if *phase != i32::from(machine::Phase::Running) {
+                return Err(Status::failed_precondition("the machine does not run"));
+            }
+            let request = request.into_inner();
+            let most = machine.most.unwrap_or_default();
+            let cpus = request.cpus.unwrap_or(machine.cpus);
+            let memory = request.memory.unwrap_or(machine.memory);
+            if cpus > most.cpus || memory > most.memory {
+                return Err(Status::failed_precondition(
+                    "over what the machine can reach",
+                ));
+            }
+            machine.cpus = cpus;
+            machine.memory = memory;
+            held.did.push(Did::Resized { cpus, memory });
         }
         self.busy()
     }
@@ -598,7 +631,6 @@ fn nets() -> crate::inside::Nets {
     crate::inside::Nets {
         gateway: "10.64.0.1".parse().unwrap(),
         largest: 1450,
-        name_servers: vec!["9.9.9.9".parse().unwrap()],
     }
 }
 
@@ -1327,7 +1359,7 @@ fn settings(address: &str) -> Vec<init::NetSettings> {
         address: address.into(),
         gateway: "10.64.0.1".into(),
         largest: 1450,
-        name_servers: vec!["9.9.9.9".into()],
+        name_servers: vec!["10.64.0.1".into()],
     }]
 }
 
@@ -1480,6 +1512,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
             state.machines.insert(
                 "n".into(),
                 Machine {
+                    most: None,
                     shape: Shape {
                         nets: eth0("10.64.0.4"),
                         ..point.shape
@@ -1718,6 +1751,7 @@ fn a_warm_volume_no_machine_here_uses_is_idle() {
 fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
     let mut state = State::new(64 * MIB, Vec::new());
     let machine = |on: Option<&str>, wanted: Phase| Machine {
+        most: None,
         shape: Shape {
             cpus: 1,
             memory: 64 * MIB,
@@ -2265,4 +2299,175 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
 
     stop.cancel();
     working.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_paused_machine_moves_and_is_let_go_once_it_is_paused_there() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || {
+                State::new(
+                    64 * MIB,
+                    vec![Stretch {
+                        on: "pool".into(),
+                        from: 0,
+                        to: 1 << 30,
+                    }],
+                )
+            },
+        )
+        .unwrap(),
+    );
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let serving = {
+        let (at, stop, storage) = (
+            link_at.clone(),
+            stop.clone(),
+            FakeStorage {
+                cluster: local.clone(),
+                kept: Arc::default(),
+                here: Arc::default(),
+            },
+        );
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        })
+    };
+    let processes = Arc::new(FakeProcesses::default());
+    let memory = FakeMemory::default();
+    let sockets = Sockets::default();
+    want(
+        &local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: Vec::new(),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+        },
+    )
+    .await;
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(link_at, local.clone()),
+        memory: Arc::new(memory.clone()),
+        processes: processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: sockets.clone(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let working = tokio::spawn(worker.work(stop.clone()));
+    want(&local, phase_of("m", Phase::Running)).await;
+    want(
+        &local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Paused,
+        },
+    )
+    .await;
+    want(&local, phase_of("m", Phase::Paused)).await;
+
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.moving = Some("worker-1".into());
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while local.state().machines[&MachineId::from("m")].on != Some("worker-1".into()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the machine is handed over to worker-1");
+    let state = local.state();
+    let m = &state.machines[&MachineId::from("m")];
+    assert_eq!(m.moving, None);
+    let point = m
+        .from
+        .clone()
+        .expect("the machine is carried on from its own point");
+    let taken = state.points[&point]
+        .taken
+        .clone()
+        .expect("the point was taken");
+    assert!(
+        state.points[&point].kept_in_pool,
+        "the machine's state is in the pool"
+    );
+    assert!(
+        taken
+            .memory
+            .iter()
+            .flat_map(|region| &region.layers)
+            .all(|layer| state.memory[layer].whole),
+        "all of the machine's memory is in the pool"
+    );
+    assert_eq!(state.volumes[&VolumeName::from("m.root")].frozen.len(), 1);
+    assert!(
+        sockets.read().unwrap().contains_key(&MachineId::from("m")),
+        "it is held, not let go, until it runs there"
+    );
+
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.phase = Phase::Paused;
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while sockets.read().unwrap().contains_key(&MachineId::from("m"))
+            || !memory.0.lock().unwrap().regions.is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker lets the machine go once it runs on the other worker");
+
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let _ = serving.await;
 }

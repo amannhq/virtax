@@ -15,7 +15,7 @@ export type Ports = { from: PortNumber; to: PortNumber };
 
 export type RangeUse = "ports" | "hosts";
 
-export type RangeConfig = { name: RangeName; use: RangeUse; blocks: AddressBlock[] };
+export type RangeConfig = { name: RangeName; use: RangeUse; blocks: AddressBlock[]; only?: Ports[] };
 
 export type IngressConfig = {
   addresses: AddressBlock[];

@@ -233,6 +233,7 @@ message State {
   repeated ImageLayer images = 22;
   uint64 image_names = 28;
   repeated Listener listeners = 23;
+  repeated ReportsUpTo reported = 29;
 }
 
 message Listener {
@@ -365,4 +366,13 @@ message Reported {
     string empty = 17;
     Waiting waiting = 18;
   }
+  string by = 100;
+  uint64 incarnation = 101;
+  uint64 sequence = 102;
+}
+
+message ReportsUpTo {
+  string node = 1;
+  uint64 incarnation = 2;
+  uint64 sequence = 3;
 }
