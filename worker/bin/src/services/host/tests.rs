@@ -1,0 +1,219 @@
+use std::sync::Mutex;
+
+use super::*;
+
+const SERVE: &str = r#"#!/bin/sh
+printf '%s\n' "$@" > "$OUT/args.$$"
+env > "$OUT/env.$$"
+pwd > "$OUT/pwd.$$"
+if [ -n "$END" ]; then exit 3; fi
+exec sleep 600
+"#;
+
+struct Fake;
+
+impl Fetch for Fake {
+    fn resolve(&self, _: &str) -> anyhow::Result<String> {
+        Ok("sha256:abc1".to_owned())
+    }
+
+    fn unpack(&self, _: &str, _: &str, into: &Path) -> anyhow::Result<Says> {
+        fs::create_dir_all(into.join("bin"))?;
+        fs::write(into.join("bin/serve"), SERVE)?;
+        fs::set_permissions(into.join("bin/serve"), fs::Permissions::from_mode(0o755))?;
+        Ok(Says {
+            command: vec!["/bin/serve".to_owned()],
+            args: vec!["--from-the-image".to_owned()],
+        })
+    }
+}
+
+type Secrets = Arc<Mutex<BTreeMap<(String, String), Vec<u8>>>>;
+
+struct Trial {
+    place: tempfile::TempDir,
+    out: PathBuf,
+    secrets: Secrets,
+}
+
+impl Trial {
+    fn new() -> Self {
+        let place = tempfile::tempdir().unwrap();
+        let out = place.path().join("out");
+        fs::create_dir_all(&out).unwrap();
+        Self {
+            place,
+            out,
+            secrets: Secrets::default(),
+        }
+    }
+
+    fn hosts(&self) -> Arc<Hosts> {
+        let secrets = Arc::clone(&self.secrets);
+        Arc::new(Hosts {
+            root: self.place.path().join("host"),
+            pids: self.place.path().join("pids"),
+            fetch: Arc::new(Fake),
+            users: Arc::new(Unchanged),
+            secret: Arc::new(move |store, name| {
+                secrets
+                    .lock()
+                    .unwrap()
+                    .get(&(store.to_owned(), name.to_owned()))
+                    .cloned()
+            }),
+            answering: None,
+        })
+    }
+
+    fn service(&self, more: &str) -> HostService {
+        toml::from_str(&format!(
+            r#"
+            name = "echo"
+            at = "10.70.0.1"
+            image = "registry.test/echo:1"
+            args = ["--own"]
+            config = {{ greeting = "hi" }}
+            variables = {{ OUT = "{}", TOKEN = {{ store = "st", name = "tok" }} {more} }}
+            "#,
+            self.out.display()
+        ))
+        .unwrap()
+    }
+
+    fn started(&self, what: &str) -> Vec<String> {
+        let mut found: Vec<String> = fs::read_dir(&self.out)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(&format!("{what}.")))
+            .collect();
+        found.sort();
+        found
+            .iter()
+            .map(|name| fs::read_to_string(self.out.join(name)).unwrap())
+            .collect()
+    }
+
+    async fn until_started(&self, times: usize) -> Vec<String> {
+        for _ in 0..1000 {
+            let started = self.started("args");
+            if started.len() >= times {
+                return started;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the host service is never started {times} times");
+    }
+
+    fn pid(&self) -> Option<u32> {
+        found(&self.place.path().join("pids/echo"))
+    }
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid() {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap()),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_host_service_starts_with_its_arguments_then_the_workers_and_its_variables() {
+    let trial = Trial::new();
+    trial
+        .secrets
+        .lock()
+        .unwrap()
+        .insert(("st".to_owned(), "tok".to_owned()), b"s3cret".to_vec());
+    let stop = CancellationToken::new();
+    trial.hosts().keep(&[trial.service("")], &stop);
+    let started = trial.until_started(1).await;
+    let directory = trial.place.path().join("host/echo");
+    assert_eq!(
+        started[0].lines().collect::<Vec<_>>(),
+        [
+            "--own".to_owned(),
+            "--listen=10.70.0.1".to_owned(),
+            format!("--config={}", directory.join("config.json").display()),
+            format!("--worker={}", directory.join("worker.sock").display()),
+        ]
+    );
+    let env = &trial.started("env")[0];
+    assert!(env.lines().any(|line| line == "TOKEN=s3cret"), "{env}");
+    assert!(env.lines().any(|line| line.starts_with("PATH=")), "{env}");
+    assert_eq!(
+        trial.started("pwd")[0].trim(),
+        directory.join("files").display().to_string()
+    );
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(directory.join("config.json")).unwrap()).unwrap();
+    assert_eq!(config, serde_json::json!({ "greeting": "hi" }));
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn a_host_service_whose_secret_does_not_exist_starts_once_it_does() {
+    let trial = Trial::new();
+    let stop = CancellationToken::new();
+    trial.hosts().keep(&[trial.service("")], &stop);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(trial.started("args").is_empty());
+    trial
+        .secrets
+        .lock()
+        .unwrap()
+        .insert(("st".to_owned(), "tok".to_owned()), b"late".to_vec());
+    trial.until_started(1).await;
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn a_host_service_that_ends_is_started_again() {
+    let trial = Trial::new();
+    trial
+        .secrets
+        .lock()
+        .unwrap()
+        .insert(("st".to_owned(), "tok".to_owned()), b"s".to_vec());
+    let stop = CancellationToken::new();
+    trial
+        .hosts()
+        .keep(&[trial.service(r#", END = "yes""#)], &stop);
+    trial.until_started(2).await;
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn a_restarted_worker_finds_its_host_service_running_and_starts_no_other() {
+    let trial = Trial::new();
+    trial
+        .secrets
+        .lock()
+        .unwrap()
+        .insert(("st".to_owned(), "tok".to_owned()), b"s".to_vec());
+    let first = CancellationToken::new();
+    trial.hosts().keep(&[trial.service("")], &first);
+    trial.until_started(1).await;
+    let pid = trial.pid().unwrap();
+    first.cancel();
+
+    let again = CancellationToken::new();
+    trial.hosts().keep(&[trial.service("")], &again);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(trial.started("args").len(), 1);
+    assert_eq!(trial.pid(), Some(pid));
+    again.cancel();
+}
+
+#[test]
+fn a_program_is_always_taken_inside_the_services_files() {
+    let files = Path::new("/keep/host/echo/files");
+    assert_eq!(inside(files, "/bin/serve"), files.join("bin/serve"));
+    assert_eq!(inside(files, "bin/serve"), files.join("bin/serve"));
+    assert_eq!(inside(files, "../../etc/evil"), files.join("etc/evil"));
+}

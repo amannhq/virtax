@@ -554,7 +554,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 return;
             }
         };
-        let missing = crate::services::guest::missing(&self.guests, begin, &running.given);
+        let missing = crate::services::guest::missing(id, &self.guests, begin, &running.given);
         if missing.is_empty()
             && running
                 .telling

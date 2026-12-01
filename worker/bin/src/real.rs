@@ -348,7 +348,46 @@ impl Cluster for Real {
         let (at, agreed) = self.cluster.repository().agreed();
         let _ = agreed;
         let state = self.cluster.repository().state();
-        Some(crate::net::routes(&state, at.0, &self.node, tap))
+        let mut routes = crate::net::routes(&state, at.0, &self.node, tap);
+        routes.services = self
+            .cluster
+            .common()
+            .host_services
+            .iter()
+            .filter_map(|service| service.at.as_str().parse().ok())
+            .collect();
+        Some(routes)
+    }
+
+    fn placed_at(&self, address: &str) -> Option<cluster::Placed> {
+        let wanted: std::net::IpAddr = address.parse().ok()?;
+        self.cluster
+            .repository()
+            .state()
+            .machines
+            .into_iter()
+            .find(|placed| {
+                placed.on.as_deref() == Some(self.node.0.as_str())
+                    && placed.shape.iter().flat_map(|shape| &shape.devices).any(|device| {
+                        matches!(&device.kind, Some(device::Kind::Net(net))
+                            if net.address.as_deref().and_then(|at| at.parse().ok()) == Some(wanted))
+                    })
+            })
+    }
+
+    fn secret(&self, store: &str, name: &str) -> Option<Vec<u8>> {
+        let state = self.cluster.repository().state();
+        let stores = Stores {
+            kek: self.fitted.kek.as_ref(),
+            stores: &state.stores,
+        };
+        crate::inside::Secrets::secret(
+            &stores,
+            &model::SecretRef {
+                store: store.to_owned(),
+                name: name.to_owned(),
+            },
+        )
     }
 
     async fn usage(&self, usage: Usage) {

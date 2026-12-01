@@ -468,6 +468,8 @@ fn vmm_program(given: Option<PathBuf>) -> anyhow::Result<PathBuf> {
 }
 
 const GUEST_SERVICES: &str = "services/guest";
+const HOST_SERVICES: &str = "services/host";
+const HOST_SERVICE_PIDS: &str = "services/host-pids";
 
 async fn run(flags: NodeFlags) -> anyhow::Result<()> {
     let stop = virtax_program::stop_on_signals()?;
@@ -540,6 +542,25 @@ async fn serve<C: cluster::Cluster>(
     flags: NodeFlags,
     stop: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
+    let sockets = work::Sockets::default();
+    let hosts = Arc::new(services::host::Hosts {
+        root: own.keep.join(HOST_SERVICES),
+        pids: own.keep.join(HOST_SERVICE_PIDS),
+        fetch: Arc::new(services::Registry),
+        users: Arc::new(services::host::System),
+        secret: {
+            let cluster = cluster.clone();
+            Arc::new(move |store: &str, name: &str| cluster.secret(store, name))
+        },
+        answering: Some(services::hosted::Answering {
+            who: {
+                let cluster = cluster.clone();
+                Arc::new(move |address: &str| cluster.placed_at(address))
+            },
+            sockets: sockets.clone(),
+        }),
+    });
+    hosts.keep(&nodes.common().host_services, &stop);
     let guests = services::Guests::default();
     guests.keep(
         &own.keep.join(GUEST_SERVICES),
@@ -562,7 +583,6 @@ async fn serve<C: cluster::Cluster>(
         tokio::task::spawn_blocking(move || maker(&node, &own, pools.as_deref(), scratch)).await??
     };
     let link = link::Link::open(flags.link, cluster.clone());
-    let sockets = work::Sockets::default();
     let paths = config::Paths {
         vmm: vmm_program(flags.vmm)?,
         vmms: flags.vmms,
