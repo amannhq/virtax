@@ -1644,8 +1644,13 @@ fn create_machine(state: &mut proto::State, change: proto::CreateMachine) -> App
         .from
         .as_ref()
         .filter(|point| !point.ready)
-        .and_then(|point| machine_at(state, &point.of).ok())
-        .and_then(|at| state.machines[at].on.clone());
+        .and_then(|point| {
+            state.point_on.get(&point.id).cloned().or_else(|| {
+                machine_at(state, &point.of)
+                    .ok()
+                    .and_then(|at| state.machines[at].on.clone())
+            })
+        });
     let on = match unready {
         Some(theirs) if change.on.is_empty() => place::on(state, &theirs, need, None)?,
         _ => place::on(state, &change.on, need, None)?,
@@ -2093,6 +2098,9 @@ fn capture(state: &mut proto::State, change: proto::CaptureMachine) -> Applied {
         ..Default::default()
     };
     described(&mut point, inherited(by, &machine.labels, &machine.tags));
+    if let Some(on) = machine.on.clone() {
+        state.point_on.insert(point.id.clone(), on);
+    }
     state.points.push(point.clone());
     Ok(Answer::of(&point))
 }
@@ -2126,6 +2134,7 @@ fn remove_point(state: &mut proto::State, change: proto::RemovePoint) -> Applied
         .volumes
         .retain(|volume| !frozen.contains(volume.name.as_str()));
     state.taken.retain(|taken| taken.point != point.id);
+    state.point_on.remove(&point.id);
     pool::release(state, &layers, pool::Release::Sealed);
     Ok(removed(point.id))
 }

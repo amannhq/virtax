@@ -176,6 +176,13 @@ pub fn collect(state: &mut proto::State) {
                 .iter()
                 .any(|machine| machine.from.as_deref() == Some(taken.point.as_str()))
     });
+    let unready: HashSet<String> = state
+        .points
+        .iter()
+        .filter(|point| !point.ready)
+        .map(|point| point.id.clone())
+        .collect();
+    state.point_on.retain(|point, _| unready.contains(point));
     super::images::settle(state);
     super::images::forget_unmade(state);
     let referenced = Referenced::of(state);
