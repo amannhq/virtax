@@ -1059,7 +1059,6 @@ mod tests {
         cluster::Placed {
             id: "mac-1".into(),
             waiting: None,
-            called_off: None,
             from: None,
             moving: None,
             gently: None,
