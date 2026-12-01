@@ -24,6 +24,7 @@ mod issuer;
 mod limits;
 mod machine;
 mod network;
+mod operator;
 mod point;
 mod port;
 mod range;
@@ -53,10 +54,20 @@ use virtax_control_api::zone::zone_server::ZoneServer;
 
 #[derive(Parser)]
 struct Flags {
-    #[arg(long)]
-    config: PathBuf,
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
     #[arg(long)]
     open: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    Key {
+        #[arg(long)]
+        name: Option<String>,
+    },
 }
 
 impl inside_server::Inside for Api {}
@@ -65,7 +76,16 @@ impl fs_server::Fs for Api {}
 #[tokio::main]
 async fn main() -> ExitCode {
     virtax_program::logs();
-    match run(Flags::parse()).await {
+    let flags = Flags::parse();
+    let Some(config) = flags.config.clone() else {
+        tracing::error!("--config names the node's configuration");
+        return ExitCode::from(2);
+    };
+    let ran = match flags.command {
+        Some(Command::Key { name }) => operator::key(&config, name).await,
+        None => run(config, flags.open).await,
+    };
+    match ran {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!("{error:#}");
@@ -74,8 +94,8 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(flags: Flags) -> anyhow::Result<()> {
-    let Configuration { common, own } = Configuration::load(&flags.config)?;
+async fn run(config: PathBuf, open: bool) -> anyhow::Result<()> {
+    let Configuration { common, own } = Configuration::load(&config)?;
     let node = Node::Control(Control {
         name: own.name,
         at: own.at,
@@ -83,7 +103,6 @@ async fn run(flags: Flags) -> anyhow::Result<()> {
     let cluster = Cluster::start(node, common, &own.keep.join("control")).await?;
     let replica = cluster.replica();
     let nodes = cluster.nodes();
-    let open = flags.open;
     let _ = rustls::crypto::ring::default_provider().install_default();
     let api = Api::new(Arc::new(cluster), open);
 
