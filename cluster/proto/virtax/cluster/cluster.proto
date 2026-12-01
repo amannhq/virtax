@@ -199,6 +199,7 @@ message State {
   repeated Host hosts = 9;
   repeated Zone zones = 10;
   repeated KeptCertificate certificates = 11;
+  repeated OwnName own_names = 25;
   repeated KeptStore stores = 12;
   repeated KeptKey keys = 13;
   repeated Http01 challenges = 14;
