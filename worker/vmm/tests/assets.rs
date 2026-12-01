@@ -1,4 +1,4 @@
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use virtax_machine::{
     Block, BlockName, Blocks, Boot, By, Bytes, Machine, MachineId, Most, VolumeName,
 };
-use virtax_vmm::assets::{Assets, Image, Meta, Node, Room};
+use virtax_vmm::assets::{Assets, Shown, Within};
 use virtax_vmm::fitting::{self, Fittings};
 use virtax_vmm::storage::Storage;
 use virtax_vmm::vm::{Backing, Beginning, Ending, Setup, Vm};
@@ -167,15 +167,27 @@ fn fittings(command_line: &str, disk: &Path, from: &Path) -> Fittings {
     }
 }
 
-async fn start(fittings: Fittings, cache: &Path) -> (Vm, Console, mpsc::UnboundedReceiver<Ending>) {
+fn shown(fittings: &Fittings, cache: &Path) -> Shown {
+    fittings
+        .assets
+        .as_ref()
+        .expect("the machine is given assets")
+        .shown(cache)
+        .expect("the assets are shown")
+}
+
+async fn start(
+    fittings: Fittings,
+    shown: &Shown,
+) -> (Vm, Console, mpsc::UnboundedReceiver<Ending>) {
     let storage = Storage::new(
-        &cache.join("no-storage.sock"),
+        Path::new("/nowhere/no-storage.sock"),
         tokio::runtime::Handle::current(),
     );
     let machine = machine(1 << 30);
     let (console, out) = Console::open();
     let (endings, ended) = mpsc::unbounded_channel();
-    let cache = cache.to_path_buf();
+    let mapping = shown.mapping();
     let vm = tokio::task::spawn_blocking(move || {
         Vm::start(
             Setup {
@@ -183,7 +195,7 @@ async fn start(fittings: Fittings, cache: &Path) -> (Vm, Console, mpsc::Unbounde
                 fittings: &fittings,
                 memory: &Backing::Plain,
                 storage: &storage,
-                assets: &cache,
+                assets: Some(mapping),
                 out,
                 endings,
             },
@@ -213,15 +225,15 @@ async fn a_machine_boots_from_its_assets() {
         .unwrap();
     assert!(made.success());
     let script = "exec >/init/console 2>&1; echo virtax-try: booted from the assets; for f in /* /init/* /services/web/bin/*; do echo virtax-try: has $f; done; read line </services/web/bin/hello; echo virtax-try: read $line; echo virtax-try: done; while :; do read line </init/console; done";
-    let (vm, mut console, _ended) = start(
-        fittings(
-            &format!("console=ttyS0 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/sh panic=-1 -- -c \"{script}\""),
-            &disk,
-            &from,
+    let fittings = fittings(
+        &format!(
+            "console=ttyS0 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/sh panic=-1 -- -c \"{script}\""
         ),
-        &directory.path().join("cache"),
-    )
-    .await;
+        &disk,
+        &from,
+    );
+    let shown = shown(&fittings, &directory.path().join("cache"));
+    let (vm, mut console, _ended) = start(fittings, &shown).await;
     let mounted = console.wait("VFS: Mounted root").await;
     assert!(mounted.contains("erofs"), "{mounted}");
     console.wait("virtax-try: booted from the assets").await;
@@ -267,7 +279,8 @@ async fn a_machine_reads_its_assets_with_direct_access() {
         &disk,
         &from,
     );
-    let (vm, mut console, _ended) = start(fittings, &cache).await;
+    let mut shown = shown(&fittings, &cache);
+    let (vm, mut console, _ended) = start(fittings.clone(), &shown).await;
     console.wait(UP).await;
     console
         .show(
@@ -300,39 +313,21 @@ async fn a_machine_reads_its_assets_with_direct_access() {
         .map(|entry| entry.unwrap().path())
         .find(|path| path.extension().is_some_and(|it| it == "erofs"))
         .expect("the assets are kept in the cache");
-    let shown = OpenOptions::new().write(true).open(&image).unwrap();
-    let again = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(directory.path().join("again"))
-        .unwrap();
-    let tree = Node::merged(&[from]).unwrap();
-    let mut index = Image::create(&tree, Room::default(), 0, &again).unwrap();
-    assert_eq!(
-        fs::read(&image).unwrap(),
-        fs::read(directory.path().join("again")).unwrap()
-    );
-    let meta = Meta {
-        permissions: 0o755,
-        uid: 0,
-        gid: 0,
-        mtime: 1_764_547_200,
-        nsec: 0,
-    };
+    let cached = fs::read(&image).unwrap();
     let library: Vec<u8> = b"a newer library\n".repeat(1000);
     let name = hex(&Sha256::digest(&library));
-    index
-        .add(&shown, Path::new(&format!("init/{name}")), &library, meta)
+    let gained = directory.path().join("gained");
+    fs::create_dir_all(&gained).unwrap();
+    fs::write(gained.join("library"), &library).unwrap();
+    fs::write(gained.join("db"), b"a service given later\n").unwrap();
+    let at = |path: &str| path.parse::<Within>().unwrap();
+    shown
+        .gain(&gained.join("library"), &at(&format!("init/{name}")))
         .unwrap();
-    index
-        .add(
-            &shown,
-            Path::new("services/db/bin/db"),
-            b"a service given later\n",
-            meta,
-        )
+    shown
+        .gain(&gained.join("db"), &at("services/db/bin/db"))
         .unwrap();
+    assert_eq!(fs::read(&image).unwrap(), cached);
     console
         .show(
             &vm,
@@ -365,7 +360,46 @@ async fn a_machine_reads_its_assets_with_direct_access() {
         .await;
     assert_eq!(errors, "0");
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+
+    let (vm, mut console, _ended) = start(fittings.clone(), &shown).await;
+    console.wait(UP).await;
+    let again = console
+        .run(
+            &vm,
+            &format!("mkdir -p /virtax && mount -t erofs -o ro,dax /dev/pmem0 /virtax && sha256sum /virtax/init/{name} | cut -d' ' -f1"),
+            "again",
+        )
+        .await;
+    assert_eq!(again, name);
+    let elsewhere = Assets {
+        from: vec![directory.path().join("assets")],
+    }
+    .shown(&cache)
+    .unwrap();
+    let second = directory.path().join("second.ext4");
+    fs::copy(wanted("VIRTAX_TRY_ROOT"), &second).unwrap();
+    let mut theirs = fittings.clone();
+    theirs.files = [(BlockName::from("root"), second.into())]
+        .into_iter()
+        .collect();
+    let (other, mut console, _ended) = start(theirs, &elsewhere).await;
+    console.wait(UP).await;
+    let seen = console
+        .run(
+            &other,
+            &format!("mkdir -p /virtax && mount -t erofs -o ro,dax /dev/pmem0 /virtax && ls /virtax/init/{name} 2>&1 | grep -c 'No such file'"),
+            "elsewhere",
+        )
+        .await;
+    assert_eq!(seen, "1");
+    assert_eq!(fs::read(&image).unwrap(), cached);
+    tokio::task::spawn_blocking(move || {
+        drop(vm);
+        drop(other);
+    })
+    .await
+    .unwrap();
     println!(
-        "\nvirtax-try: the machine read its assets with direct access, and a file added later"
+        "\nvirtax-try: the machine read its assets with direct access, gained files while it ran and kept them when it started again; another machine shown the same image did not see them"
     );
 }

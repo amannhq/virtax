@@ -8,8 +8,7 @@ pub mod serial;
 pub mod vcpu;
 pub mod virtio;
 
-use std::fs::{File, OpenOptions};
-use std::path::Path;
+use std::fs::OpenOptions;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
@@ -19,6 +18,7 @@ use virtax_machine::Machine;
 use vm_memory::GuestMemoryBackend;
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
+use crate::assets::Mapping;
 use crate::fitting::Fittings;
 use crate::proto::saved;
 use crate::storage::Storage;
@@ -40,7 +40,7 @@ pub struct Setup<'a> {
     pub fittings: &'a Fittings,
     pub memory: &'a Backing,
     pub storage: &'a Storage,
-    pub assets: &'a Path,
+    pub assets: Option<Arc<Mapping>>,
     pub out: UnboundedSender<Vec<u8>>,
     pub endings: UnboundedSender<Ending>,
 }
@@ -98,7 +98,7 @@ impl Vm {
             fittings,
             memory: backing,
             storage,
-            assets: cache,
+            assets,
             out,
             endings,
         } = setup;
@@ -121,18 +121,13 @@ impl Vm {
             Beginning::Carry(_) => comeback::carried(&guest)?,
         }
         let routes = Arc::new(Routes::new(vm.clone())?);
-        let assets = match &fittings.assets {
-            Some(assets) => {
-                let image = assets
-                    .image(cache)
-                    .context("cannot make the machine's assets")?;
-                let file = File::open(&image)
-                    .with_context(|| format!("cannot open the assets {}", image.display()))?;
+        let assets = match assets {
+            Some(mapping) => {
                 let at = arch::assets(size);
                 let slot = u32::try_from(guest.iter().count())?;
-                let shown = memory::show_readonly(&vm, slot, &file, at)?;
-                let bytes = file.metadata()?.len();
-                Some((shown, virtio::pmem::Pmem::new(file, at, bytes)))
+                let bytes = mapping.bytes();
+                let shown = memory::show_readonly(&vm, slot, mapping, at)?;
+                Some((shown, virtio::pmem::Pmem::new(at, bytes)))
             }
             None => None,
         };
