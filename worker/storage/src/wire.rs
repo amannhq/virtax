@@ -248,6 +248,12 @@ pub fn told(told: &Told) -> crate::Told {
             Told::Local(layers) => crate::told::Told::Local(crate::TellLocal {
                 layers: layers.iter().map(local_layer_out).collect(),
             }),
+            Told::Disk(usage) => crate::told::Told::Disk(crate::TellDisk {
+                size: usage.size,
+                used: usage.used,
+                unpushed: usage.unpushed,
+                cached: usage.cached,
+            }),
             Told::GivenBack { layer, segments } => {
                 crate::told::Told::GivenBack(crate::TellGivenBack {
                     layer: layer.as_str().to_owned(),

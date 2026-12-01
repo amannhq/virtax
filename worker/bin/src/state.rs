@@ -1179,11 +1179,11 @@ impl State {
                 volume.open = open.clone();
             }
         }
-        if let Some(point) = forgotten {
-            if let Some(gone) = self.points.remove(&point) {
-                for disk in gone.taken.into_iter().flat_map(|taken| taken.disks) {
-                    self.volumes.remove(&disk.volume);
-                }
+        if let Some(point) = forgotten
+            && let Some(gone) = self.points.remove(&point)
+        {
+            for disk in gone.taken.into_iter().flat_map(|taken| taken.disks) {
+                self.volumes.remove(&disk.volume);
             }
         }
         Ok(())

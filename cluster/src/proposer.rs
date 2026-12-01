@@ -93,6 +93,10 @@ pub struct Usage {
     pub memory_reclaimable: Option<u64>,
     pub memory_put_away: Option<u64>,
     pub put_away_room: Option<u64>,
+    pub disk: Option<u64>,
+    pub disk_used: Option<u64>,
+    pub disk_unpushed: Option<u64>,
+    pub disk_cached: Option<u64>,
 }
 
 type Up = NodesClient<InterceptedService<crate::traced::Up, Carry>>;
@@ -170,7 +174,7 @@ impl Proposer {
         if let Some(raft) = &self.raft
             && raft.is_leader()
         {
-            return raft
+            let res = raft
                 .client_write(proposal)
                 .await
                 .map(|written| (Position(written.data.at), written.data.outcome))
@@ -178,6 +182,12 @@ impl Proposer {
                     tracing::warn!(%error, "a change was not agreed");
                     written(&error)
                 });
+            crate::raft::metrics::proposed(match &res {
+                Ok(_) => "ok",
+                Err(NotProposed::NoLeader) => "no_leader",
+                Err(NotProposed::Unknown(_)) => "unknown",
+            });
+            return res;
         }
         let leader = match &self.raft {
             Some(raft) => raft.current_leader().await,
@@ -576,6 +586,10 @@ impl nodes_server::Nodes for Nodes {
                     memory_reclaimable: usage.memory_reclaimable,
                     memory_put_away: usage.memory_put_away,
                     put_away_room: usage.put_away_room,
+                    disk: usage.disk,
+                    disk_used: usage.disk_used,
+                    disk_unpushed: usage.disk_unpushed,
+                    disk_cached: usage.disk_cached,
                 },
             );
         }

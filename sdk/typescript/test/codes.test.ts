@@ -63,3 +63,15 @@ test("a call whose outcome is unknown says so and is not made again", async () =
   });
   expect(server.calls.filter((call) => call.method === "Network.Create")).toHaveLength(1);
 });
+
+test("an operation the control node does not do yet says so in words", async () => {
+  const server = await fake({
+    "Cluster.Pool": () => {
+      throw Object.assign(new Error("Not yet implemented"), { code: 12, details: "Not yet implemented" });
+    },
+  });
+  open.push(server);
+  const client = await connect({ endpoint: "api.virtax.example" });
+  clients.push(client);
+  expect(await failure(client.cluster.pool())).toEqual({ class: "unavailable", code: "not-in-api", proposed: true, message: "the API does not do this yet" });
+});

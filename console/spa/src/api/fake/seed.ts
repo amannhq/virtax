@@ -224,6 +224,7 @@ function seedWorld(): World {
       phase: plan.phase,
       wanted: plan.wanted ?? plan.phase,
       ...(plan.waiting ? { waiting: plan.waiting } : {}),
+      ...(plan.name === "redis-cache" ? { calledOff: { doing: "hibernation" as const, why: "its worker could not write its memory to the pool in time", at: new Date(Date.now() - 1000 * 60 * 42).toISOString() } } : {}),
       made: ago(plan.age),
     };
     if (plan.labels) machine.labels = { ...plan.labels };

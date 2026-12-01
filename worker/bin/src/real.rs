@@ -139,10 +139,10 @@ fn usage_request(
                 .into_iter()
                 .map(|(pool, size)| cluster::PoolSeen { pool, size })
                 .collect(),
-            disk: None,
-            disk_used: None,
-            disk_unpushed: None,
-            disk_cached: None,
+            disk: usage.disk,
+            disk_used: usage.disk_used,
+            disk_unpushed: usage.disk_unpushed,
+            disk_cached: usage.disk_cached,
         }),
         build: virtax_cluster::BUILD.to_owned(),
         held: None,
@@ -1859,6 +1859,10 @@ mod tests {
                     memory_reclaimable: None,
                     memory_put_away: None,
                     put_away_room: None,
+                    disk: None,
+                    disk_used: None,
+                    disk_unpushed: None,
+                    disk_cached: None,
                 },
                 overcommit,
                 &[],
@@ -1899,6 +1903,10 @@ mod tests {
                 memory_reclaimable: None,
                 memory_put_away: None,
                 put_away_room: None,
+                disk: None,
+                disk_used: None,
+                disk_unpushed: None,
+                disk_cached: None,
             },
             virtax_cluster::Overcommit::default(),
             &[Stretch {
@@ -1981,6 +1989,10 @@ mod tests {
             memory_reclaimable: Some(600 << 30),
             memory_put_away: Some(3 << 30),
             put_away_room: Some(61 << 30),
+            disk: Some(900 << 30),
+            disk_used: Some(300 << 30),
+            disk_unpushed: Some(2 << 30),
+            disk_cached: Some(200 << 30),
         })
         .await;
         let sent = usages.lock().unwrap().get("worker-0").copied();
@@ -1996,6 +2008,10 @@ mod tests {
                 memory_reclaimable: Some(600 << 30),
                 memory_put_away: Some(3 << 30),
                 put_away_room: Some(61 << 30),
+                disk: Some(900 << 30),
+                disk_used: Some(300 << 30),
+                disk_unpushed: Some(2 << 30),
+                disk_cached: Some(200 << 30),
             })
         );
         stop.cancel();

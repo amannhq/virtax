@@ -72,6 +72,17 @@ impl Record {
             .insert(volume.name.clone(), volume);
     }
 
+    fn free(&self, pool: &str, from: u64, to: u64, segment: u64) {
+        let mut state = self.state.lock().expect("record");
+        state
+            .segments
+            .extend((from / segment..to / segment).map(|index| Segment {
+                on: PoolName::from(pool),
+                at: index * segment,
+                usage: Use::Free,
+            }));
+    }
+
     fn told(&self) -> Vec<Told> {
         let state = self.state.lock().expect("record");
         state.told.iter().map(|(_, told)| told.clone()).collect()
@@ -2595,6 +2606,59 @@ fn a_place_past_a_pool_volume_that_did_not_grow_asks_its_size_once_however_often
     model.check(&disk);
 }
 
+#[test]
+fn a_worker_s_disk_counts_what_is_not_in_the_pool_yet_and_what_is_kept_only_to_be_read_fast() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let pool =
+        Arc::new(FilePool::create(&dir.path().join("pool"), 512 * MIB, 512).expect("a pool"));
+    let record = Record::range("pool-a", 0, 0, 4 * MIB);
+    record.put("v", 16 * MIB, &[], Some("v-0"), None);
+    let engine = Engine::new(EngineConfig {
+        node: NodeName::from("worker-0"),
+        local: dir.path().join("worker-0"),
+        pools: HashMap::from([(PoolName::from("pool-a"), pool as Arc<dyn PoolIo>)]),
+        chunk: 2 * MIB,
+        segment: 4 * MIB,
+        cluster: record.view("worker-0"),
+        pieces: virtax_storage::engine::PIECES,
+    })
+    .expect("an engine");
+    let volume = VolumeName::from("v");
+    let disk = engine.warm(&volume).expect("warm");
+    let empty = engine.disk_usage();
+    assert!(
+        empty.size > 0 && empty.used > 0 && empty.used <= empty.size,
+        "{empty:?}"
+    );
+    assert_eq!(empty.unpushed, 0, "{empty:?}");
+
+    let mut model = Model::new(16 * MIB);
+    scribble(&mut model, &disk, 71, 100);
+    disk.flush().expect("a flush");
+    let written = engine.disk_usage();
+    assert!(
+        written.unpushed >= 4 * MIB,
+        "what was written and has nowhere to go in the pool is unpushed: {written:?}"
+    );
+
+    record.free("pool-a", 0, 512 * MIB, 4 * MIB);
+    settle(&engine);
+    let pushed = engine.disk_usage();
+    assert_eq!(pushed.unpushed, 0, "{pushed:?}");
+    assert!(
+        pushed.cached * 4 >= written.unpushed * 3,
+        "once in the pool what was unpushed is kept only to be read fast: {written:?} then {pushed:?}"
+    );
+
+    engine.drop_volume(&volume).expect("drop");
+    let gone = engine.disk_usage();
+    assert_eq!(gone.unpushed, 0, "{gone:?}");
+    assert!(
+        gone.cached + 4 * MIB <= pushed.cached,
+        "a volume given up leaves nothing to keep: {pushed:?} then {gone:?}"
+    );
+}
+
 fn on_disk(path: &std::path::Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
     match std::fs::symlink_metadata(path) {
@@ -2630,6 +2694,8 @@ fn local_copies_of_what_is_in_the_pool_are_dropped_while_reads_go_on_and_read_ba
     settle(&engine);
     let layers = place.dir.path().join("worker-0").join("layers");
     let before = on_disk(&layers);
+    let total = 64 << 30;
+    engine.room_seen(3 << 29, 0, total);
 
     let stop = AtomicBool::new(false);
     let freed = thread::scope(|scope| {
@@ -2652,6 +2718,7 @@ fn local_copies_of_what_is_in_the_pool_are_dropped_while_reads_go_on_and_read_ba
         freed
     });
     let after = on_disk(&layers);
+    engine.room_seen(total, 0, total);
     assert!(freed > 0, "something was dropped");
     assert!(
         after + freed / 2 <= before,
