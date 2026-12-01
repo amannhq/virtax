@@ -45,6 +45,24 @@ pub fn no_leader() -> Status {
     )
 }
 
+pub fn outcome_unknown(why: &str) -> Status {
+    failure(
+        Code::Unavailable,
+        "the change may or may not have been made: ask again before trying again",
+        "virtax.cluster.OutcomeUnknown",
+        &virtax_cluster::proto::OutcomeUnknown {
+            why: why.to_owned(),
+        },
+    )
+}
+
+pub fn not_proposed(error: &virtax_cluster::NotProposed) -> Status {
+    match error {
+        virtax_cluster::NotProposed::NoLeader => no_leader(),
+        virtax_cluster::NotProposed::Unknown(why) => outcome_unknown(why),
+    }
+}
+
 pub fn refused<F: virtax_cluster::apply::Failure>(failure: &F) -> Status {
     self::failure(F::CLASS.code(), F::REASON, F::NAME, failure)
 }
