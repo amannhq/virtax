@@ -1672,7 +1672,7 @@ fn create_machine(state: &mut proto::State, change: proto::CreateMachine) -> App
         phase: Phase::Stopped as i32,
         wanted: Phase::Running as i32,
         made: change.made,
-        from: start.from.as_ref().map(|point| point.id.clone()),
+        from: start.from.as_ref().map(|point| carrier(state, &point.id)),
         ..Default::default()
     };
     described(&mut machine, by);
@@ -1706,7 +1706,10 @@ fn remove_machine(state: &mut proto::State, change: proto::RemoveMachine) -> App
     state
         .regions
         .retain(|region| region.machine != change.machine);
-    state.taken.retain(|known| known.machine != change.machine);
+    let carried: HashSet<String> = state.carried.values().cloned().collect();
+    state
+        .taken
+        .retain(|known| known.machine != change.machine || carried.contains(&known.point));
     public::forget_machine(state, &change.machine);
     settle_drains(state);
     Ok(removed(change.machine))
@@ -2027,11 +2030,6 @@ fn capture(state: &mut proto::State, change: proto::CaptureMachine) -> Applied {
                 .iter()
                 .any(|taken| taken.point == *from && taken.kept)
         });
-    if let Some(from) = &kept_hibernation
-        && let Some(known) = state.points.iter().find(|point| point.id == *from)
-    {
-        return Ok(Answer::of(known));
-    }
     fresh_id(state, &change.point)?;
     let blocks: Vec<model::BlockDevice> = blocks(machine.shape.as_ref()).cloned().collect();
     let mut new = HashSet::new();
@@ -2078,7 +2076,7 @@ fn capture(state: &mut proto::State, change: proto::CaptureMachine) -> Applied {
         });
     }
     let mut point = model::Point {
-        id: kept_hibernation.clone().unwrap_or(change.point),
+        id: change.point.clone(),
         of: machine.id.clone(),
         shape: machine.shape.clone(),
         disks,
@@ -2087,8 +2085,19 @@ fn capture(state: &mut proto::State, change: proto::CaptureMachine) -> Applied {
         ..Default::default()
     };
     described(&mut point, inherited(by, &machine.labels, &machine.tags));
+    if let Some(hidden) = kept_hibernation {
+        state.carried.insert(change.point, hidden);
+    }
     state.points.push(point.clone());
     Ok(Answer::of(&point))
+}
+
+fn carrier(state: &proto::State, point: &str) -> String {
+    state
+        .carried
+        .get(point)
+        .cloned()
+        .unwrap_or_else(|| String::from(point))
 }
 
 fn remove_point(state: &mut proto::State, change: proto::RemovePoint) -> Applied {
@@ -2120,6 +2129,7 @@ fn remove_point(state: &mut proto::State, change: proto::RemovePoint) -> Applied
         .volumes
         .retain(|volume| !frozen.contains(volume.name.as_str()));
     state.taken.retain(|taken| taken.point != point.id);
+    state.carried.remove(&point.id);
     pool::release(state, &layers, pool::Release::Sealed);
     Ok(removed(point.id))
 }
@@ -2658,9 +2668,10 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
             .retain(|region| region.machine != transition.machine);
     }
     if to == Phase::Stopped {
+        let carried: HashSet<String> = state.carried.values().cloned().collect();
         state
             .taken
-            .retain(|known| known.machine != transition.machine);
+            .retain(|known| known.machine != transition.machine || carried.contains(&known.point));
     }
     if arrived && let Some(point) = carried {
         state

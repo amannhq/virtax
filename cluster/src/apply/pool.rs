@@ -157,7 +157,12 @@ fn named_first(layer: &proto::StoredLayerName) -> bool {
 }
 
 pub fn collect(state: &mut proto::State) {
-    let points: HashSet<String> = state.points.iter().map(|point| point.id.clone()).collect();
+    let points: HashSet<String> = state
+        .points
+        .iter()
+        .map(|point| point.id.clone())
+        .chain(state.carried.values().cloned())
+        .collect();
     let machines: HashSet<String> = state
         .machines
         .iter()
