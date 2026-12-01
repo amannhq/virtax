@@ -2212,15 +2212,20 @@ fn segment_taken(segment: &proto::Segment) -> Refusal {
 }
 
 fn kept(state: &mut proto::State, point: String) -> Applied {
-    if !pool::point_known(state, &point) {
-        return Err(model::NoSuchPoint { point }.into());
-    }
     let layer = proto::StoredLayerName {
         name: Some(proto::stored_layer_name::Name::State(point.clone())),
     };
+    if !pool::point_known(state, &point) {
+        if !pool::has_segments(state, &layer) {
+            return Err(model::NoSuchPoint { point }.into());
+        }
+        pool::free(state, &layer, pool::Release::HeldToo);
+        return noted();
+    }
     if !pool::has_segments(state, &layer) {
         return Err(malformed("a point whose state has segments granted to it"));
     }
+    pool::seal(state, &layer);
     if let Some(taken) = state.taken.iter_mut().find(|taken| taken.point == point) {
         taken.kept = true;
     }
@@ -3171,6 +3176,46 @@ mod tests {
         done::<model::Disk>(resolve(&mut state, "d7", ALPINE));
         assert_eq!(state.images[0].layer, ALPINE_LAYER);
         assert!(!state.images[0].made);
+    }
+
+    #[test]
+    fn a_kept_state_is_sealed_and_freed_with_its_point_also_when_kept_after_the_point_is_gone() {
+        let mut state = cluster();
+        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        transition(&mut state, "m1", Phase::Running);
+        captured(&mut state, "m1", "p1", "d9", "l2");
+        taken(&mut state, "p1", "m1.a");
+        grant(&mut state, 0, &state_of("p1"));
+        done::<proto::Noted>(report(&mut state, Reported::Kept(String::from("p1"))));
+        assert!(matches!(
+            use_of(&state, 0),
+            Some(proto::segment::Use::Sealed(_))
+        ));
+        done::<proto::Removed>(apply(
+            &mut state,
+            change(Change::RemovePoint(proto::RemovePoint {
+                point: String::from("p1"),
+            })),
+        ));
+        assert!(is_free(&state, 0));
+
+        captured(&mut state, "m1", "p2", "d10", "l3");
+        taken(&mut state, "p2", "m1.b");
+        grant(&mut state, 1, &state_of("p2"));
+        done::<proto::Removed>(apply(
+            &mut state,
+            change(Change::RemovePoint(proto::RemovePoint {
+                point: String::from("p2"),
+            })),
+        ));
+        assert!(matches!(
+            use_of(&state, 1),
+            Some(proto::segment::Use::Held(_))
+        ));
+        done::<proto::Noted>(report(&mut state, Reported::Kept(String::from("p2"))));
+        assert!(is_free(&state, 1));
+        let refusal = refused(report(&mut state, Reported::Kept(String::from("p2"))));
+        assert_eq!(refusal.detail_type, "virtax.machine.NoSuchPoint");
     }
 
     #[test]
