@@ -1,0 +1,135 @@
+use std::ffi::CString;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::{Error, TapName};
+
+pub(crate) fn index(name: &str) -> Option<u32> {
+    let name = CString::new(name).ok()?;
+    // SAFETY: name is a NUL-terminated string that lives across the call.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    (index != 0).then_some(index)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Sysctl<'a> {
+    ReversePath { device: &'a str },
+}
+
+fn checks_no_way_back() -> bool {
+    std::fs::read_to_string("/proc/sys/net/ipv4/conf/all/rp_filter")
+        .is_ok_and(|value| value.trim() == "0")
+}
+
+pub(crate) fn look_at_the_host() {
+    let read = |path: &str| {
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|value| value.trim().to_owned())
+    };
+    if read("/proc/sys/net/ipv4/ip_forward").as_deref() != Some("1") {
+        tracing::warn!("ip forwarding is off: machines cannot reach the outside through this host");
+    }
+    if read("/proc/sys/net/ipv4/conf/all/rp_filter").as_deref() != Some("0") {
+        tracing::warn!(
+            "the host checks every packet's way back (conf.all.rp_filter is not 0): what a machine sends to the host or the outside is dropped"
+        );
+    }
+}
+
+pub(crate) fn set(setting: Sysctl<'_>) -> Result<(), Error> {
+    if !checks_no_way_back() {
+        return Ok(());
+    }
+    let (path, value) = match setting {
+        Sysctl::ReversePath { device } => (
+            PathBuf::from(format!("/proc/sys/net/ipv4/conf/{device}/rp_filter")),
+            "0",
+        ),
+    };
+    std::fs::write(&path, value).map_err(|source| Error::File {
+        action: "writing",
+        path,
+        source,
+    })
+}
+
+pub(crate) fn make_tap(name: &TapName) -> Result<(), Error> {
+    let tun = queue(name)?;
+    // SAFETY: TUNSETPERSIST takes an integer argument and touches no memory of ours.
+    let persist = unsafe { libc::ioctl(tun.as_raw_fd(), libc::TUNSETPERSIST, 1 as libc::c_ulong) };
+    if persist < 0 {
+        return Err(Error::Tap {
+            action: "keeping",
+            tap: name.clone(),
+            source: io::Error::last_os_error(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn queue(name: &TapName) -> Result<File, Error> {
+    let failed = |action| {
+        move |source| Error::Tap {
+            action,
+            tap: name.clone(),
+            source,
+        }
+    };
+    let tun = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/net/tun")
+        .map_err(failed("opening /dev/net/tun for"))?;
+    // SAFETY: ifreq is plain data for which all zeroes is a valid value.
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (slot, byte) in request.ifr_name.iter_mut().zip(name.as_str().bytes()) {
+        *slot = byte.cast_signed();
+    }
+    let flags = libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR | libc::IFF_MULTI_QUEUE;
+    request.ifr_ifru.ifru_flags = i16::try_from(flags)
+        .map_err(|_| failed("making")(io::Error::from(io::ErrorKind::InvalidInput)))?;
+    // SAFETY: TUNSETIFF reads and writes the ifreq it is given, which lives across the call.
+    let set = unsafe { libc::ioctl(tun.as_raw_fd(), libc::TUNSETIFF, &raw mut request) };
+    if set < 0 {
+        return Err(failed("making")(io::Error::last_os_error()));
+    }
+    Ok(tun)
+}
+
+pub(crate) fn monotonic() -> Duration {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes one timespec, which lives across the call.
+    let read = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) };
+    if read != 0 {
+        return Duration::ZERO;
+    }
+    Duration::new(
+        u64::try_from(now.tv_sec).unwrap_or(0),
+        u32::try_from(now.tv_nsec).unwrap_or(0),
+    )
+}
+
+pub(crate) fn is_bpf(path: &std::path::Path) -> Result<bool, Error> {
+    let failed = |source| Error::File {
+        action: "reading the file system of",
+        path: path.to_owned(),
+        source,
+    };
+    let name = CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| failed(io::Error::from(io::ErrorKind::InvalidInput)))?;
+    // SAFETY: statfs is plain data for which all zeroes is a valid value.
+    let mut found: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: name is NUL-terminated and found is one statfs; both live across the call.
+    let read = unsafe { libc::statfs(name.as_ptr(), &raw mut found) };
+    if read != 0 {
+        return Err(failed(io::Error::last_os_error()));
+    }
+    Ok(found.f_type == libc::BPF_FS_MAGIC)
+}

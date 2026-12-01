@@ -66,6 +66,9 @@ libc = "0.2"
 linux-loader = { version = "0.14", features = ["bzimage", "elf"] }
 libloading = "0.9"
 mime_guess = "2"
+netlink-packet-core = "0.8"
+netlink-packet-route = "0.25"
+netlink-sys = "0.8"
 nix = { version = "0.32", features = ["socket", "fs"] }
 prost = "0.14"
 prost-types = "0.14"
