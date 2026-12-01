@@ -19,12 +19,12 @@ export const prefixes = {
 export type IdKind = keyof typeof prefixes;
 export type IdOf<Kind extends IdKind> = `${(typeof prefixes)[Kind]}${string}`;
 
-export function outward<Kind extends IdKind>(kind: Kind, wire: string): IdOf<Kind> {
-  return `${prefixes[kind]}${wire}` as IdOf<Kind>;
+export function outward<Kind extends IdKind>(_kind: Kind, wire: string): IdOf<Kind> {
+  return wire as IdOf<Kind>;
 }
 
-export function inward(kind: IdKind, value: string): string {
-  return checked(kind, value).slice(prefixes[kind].length);
+export function inward(_kind: IdKind, value: string): string {
+  return value;
 }
 
 export function checked<Kind extends IdKind>(kind: Kind, value: string): IdOf<Kind> {

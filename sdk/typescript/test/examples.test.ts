@@ -121,13 +121,13 @@ test("host-service: read the configuration; the runtime on a worker is not in th
   expect(await code(whoIsCalling("10.232.0.2"))).toBe("not-in-api");
 });
 
-test("ids: literals, a checked string, and a disk's id refused where a machine's is wanted", async () => {
+test("ids: literals and a checked string; a disk's id where a machine's is wanted finds no machine", async () => {
   const machine = await aMachine();
   const disk = await client.disk.create({ size: GiB(1) });
-  cluster.state.machines.set("8f3k2", { ...cluster.state.machines.get(machine.id.slice(4)), id: "8f3k2" });
-  cluster.state.disks.set("a91xz", { ...cluster.state.disks.get(disk.id.slice(4)), id: "a91xz" });
+  cluster.state.machines.set("mch_8f3k2", { ...cluster.state.machines.get(machine.id), id: "mch_8f3k2" });
+  cluster.state.disks.set("dsk_a91xz", { ...cluster.state.disks.get(disk.id), id: "dsk_a91xz" });
   process.env["MACHINE"] = machine.id;
-  expect(await code(byId(client))).toBe("not-an-id");
+  expect(await code(byId(client))).toBe("no-such-machine");
   expect((await client.machine.get(machine.id)).phase).toBe("hibernated");
   expect((await client.node.list({ kind: "worker" })).find((node) => node.name === "worker-1")?.membership).toBe("drained");
 });

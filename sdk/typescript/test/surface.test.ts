@@ -193,6 +193,6 @@ test("nodes and the cluster: one node, joining, excluding, the leader as a strea
 });
 
 test("access: keys need a person", async () => {
-  expect(await client.access.me()).toEqual({ person: { id: "person-1", email: "ada@example.com", name: "Ada" }, with: "key_key-of-program" });
+  expect(await client.access.me()).toEqual({ person: { id: "person-1", email: "ada@example.com", name: "Ada" }, with: "key_ofprogram" });
   expect(await code(client.access.createKey())).toBe("needs-person");
 });

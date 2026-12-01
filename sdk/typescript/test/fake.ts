@@ -2,6 +2,7 @@ import { isIP } from "node:net";
 import * as grpc from "@grpc/grpc-js";
 import protobuf from "protobufjs";
 import { dialWith, protos } from "../src/internal/wire.js";
+import { byReason, kebab, renamed } from "../src/internal/failures.js";
 
 export type Handler = (call: any, callback?: grpc.sendUnaryData<unknown>) => unknown;
 export type Handlers = Record<string, Handler>;
@@ -48,25 +49,40 @@ export class Failed extends Error {
 
   status(): grpc.ServiceError {
     const metadata = new grpc.Metadata();
-    if (this.type === undefined) {
-      metadata.set("grpc-status-details-bin", Buffer.from(JSON.stringify(this.fields)));
-      return Object.assign(new Error(this.reason), { code: codes[this.cls], details: this.reason, metadata });
-    }
+    const type = this.type ?? detailFor(this.reason);
+    if (type === undefined) return Object.assign(new Error(this.reason), { code: codes[this.cls], details: this.reason, metadata });
     const { root } = protos();
-    const detail = root.lookupType(this.type);
+    const detail = root.lookupType(type);
     const status = statusRoot.lookupType("google.rpc.Status");
     const bytes = status
       .encode(
         status.fromObject({
           code: codes[this.cls],
           message: this.reason,
-          details: [{ type_url: `type.googleapis.com/${this.type}`, value: detail.encode(detail.fromObject(this.fields)).finish() }],
+          details: [{ type_url: `type.googleapis.com/${type}`, value: detail.encode(detail.fromObject(this.fields)).finish() }],
         }),
       )
       .finish();
     metadata.set("grpc-status-details-bin", Buffer.from(bytes));
     return Object.assign(new Error(this.reason), { code: codes[this.cls], details: this.reason, metadata });
   }
+}
+
+function detailFor(reason: string): string | undefined {
+  const code = byReason[reason];
+  if (code === undefined) return undefined;
+  const found: string[] = [];
+  const walk = (namespace: protobuf.NamespaceBase) => {
+    for (const nested of namespace.nestedArray) {
+      if (nested instanceof protobuf.Type) {
+        const name = nested.name;
+        if ((renamed[name] ?? (name === "NoSuchSshKey" ? "no-such-ssh-key" : kebab(name))) === code) found.push(nested.fullName.slice(1));
+      }
+      if (nested instanceof protobuf.Namespace) walk(nested);
+    }
+  };
+  walk(protos().root);
+  return found.sort((a, b) => Number(b.startsWith("virtax.control.")) - Number(a.startsWith("virtax.control.")))[0];
 }
 
 function services(): Map<string, grpc.ServiceDefinition> {

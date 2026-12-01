@@ -22,7 +22,7 @@ async function client(options: { apiKey?: string; session?: string } = {}): Prom
   return made;
 }
 
-const network = { id: "n1", name: "office", labels: { team: "a" }, tags: [], made: { seconds: 1, nanos: 0 } };
+const network = { id: "net_n1", name: "office", labels: { team: "a" }, tags: [], made: { seconds: 1, nanos: 0 } };
 
 test("every call carries the API key as a bearer", async () => {
   const server = await serve({ "Network.Get": () => network });
@@ -31,7 +31,7 @@ test("every call carries the API key as a bearer", async () => {
   expect(got).toEqual({ id: "net_n1", name: "office", labels: { team: "a" } });
   const calls = server.calls.filter((call) => call.method === "Network.Get");
   expect(calls.map((call) => call.authorization)).toEqual(["Bearer secret-1"]);
-  expect(calls[0]?.request).toMatchObject({ network: "n1" });
+  expect(calls[0]?.request).toMatchObject({ network: "net_n1" });
 });
 
 test("a session's token is carried the same way, and no proof carries nothing", async () => {
@@ -41,10 +41,10 @@ test("a session's token is carried the same way, and no proof carries nothing", 
   expect(server.calls.filter((call) => call.method === "Network.Get").map((call) => call.authorization)).toEqual(["Bearer token-1", undefined]);
 });
 
-test("a failure with its fields as JSON details has its class, its code and its fields", async () => {
+test("a failure's detail message, found by its reason, gives its class, its code and its fields", async () => {
   await serve({
     "Machine.Get": () => {
-      throw new Failed("missing", "no such machine", { machine: "m9" });
+      throw new Failed("missing", "no such machine", { machine: "mch_m9" });
     },
   });
   const error = await (await client()).machine.get("mch_m9").catch((caught: unknown) => caught);
@@ -52,10 +52,10 @@ test("a failure with its fields as JSON details has its class, its code and its 
   expect((error as VirtaxError).failure).toEqual({ class: "missing", code: "no-such-machine", machine: "mch_m9", message: "no such machine" });
 });
 
-test("a failure with its detail as a google.rpc.Status is read too", async () => {
+test("a failure's detail message named by the server gives its code", async () => {
   await serve({
     "Disk.Remove": () => {
-      throw new Failed("conflict", "a point still has the disk", { disk: "d1", point: "p1" }, "virtax.machine.DiskHeld");
+      throw new Failed("conflict", "a point still has the disk", { disk: "dsk_d1", point: "pnt_p1" }, "virtax.machine.DiskHeld");
     },
   });
   const error = await (await client()).disk.remove("dsk_d1").catch((caught: unknown) => caught);
@@ -88,12 +88,11 @@ test("what the sketch has and the API does not fails with not-in-api", async () 
   expect((error as VirtaxError).failure.code as string).toBe("not-in-api");
 });
 
-test("an id of the wrong kind is refused before anything is called", async () => {
+test("an id goes to the API exactly as it is given", async () => {
   const server = await serve({});
   const c = await client();
-  const error = await c.machine.get("dsk_x" as `mch_${string}`).catch((caught: unknown) => caught);
-  expect((error as VirtaxError).failure.code as string).toBe("not-an-id");
-  expect(server.calls.filter((call) => call.method === "Machine.Get")).toEqual([]);
+  await c.machine.get("dsk_x" as `mch_${string}`).catch(() => undefined);
+  expect(server.calls.filter((call) => call.method === "Machine.Get").map((call) => call.request)).toEqual([{ machine: "dsk_x" }]);
 });
 
 test("calls go to the leader once it is known", async () => {
@@ -120,8 +119,8 @@ test("calls go to the leader once it is known", async () => {
 test("a stream of events arrives as the sketch's events", async () => {
   await serve({
     "Cluster.Events": (call) => {
-      call.write({ at: 1, time: { seconds: 10, nanos: 0 }, machine_phase: { machine: "m1", from: "PHASE_STOPPED", to: "PHASE_RUNNING" } });
-      call.write({ at: 2, time: { seconds: 11, nanos: 0 }, changed: { of: "OF_HOST", id: "h1", gone: false } });
+      call.write({ at: 1, time: { seconds: 10, nanos: 0 }, machine_phase: { machine: "mch_m1", from: "PHASE_STOPPED", to: "PHASE_RUNNING" } });
+      call.write({ at: 2, time: { seconds: 11, nanos: 0 }, changed: { of: "OF_HOST", id: "hst_h1", gone: false } });
       call.write({ at: 3, time: { seconds: 12, nanos: 0 }, node_health: { node: "w1", to: "TO_DEAD" } });
     },
   });

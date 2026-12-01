@@ -139,19 +139,36 @@ function failureOf(error: grpc.ServiceError): VirtaxError {
   return new VirtaxError(failure(cls, error.details, detail));
 }
 
+function words(type: protobuf.Type, value: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [name, field] of Object.entries(type.fields)) {
+    const raw = value[name];
+    const kind = field.resolve().resolvedType;
+    if (kind instanceof protobuf.Enum && typeof raw === "string") {
+      const names = Object.keys(kind.values);
+      const shared = names.reduce((prefix, other) => {
+        while (!other.startsWith(prefix)) prefix = prefix.slice(0, prefix.lastIndexOf("_", prefix.length - 2) + 1);
+        return prefix;
+      }, names[0] ?? "");
+      out[name] = raw.slice(shared.length).toLowerCase().replaceAll("_", "-");
+    } else if (kind instanceof protobuf.Type && raw && typeof raw === "object" && !(raw instanceof Uint8Array)) {
+      out[name] = words(kind, raw as Record<string, unknown>);
+    } else {
+      out[name] = raw;
+    }
+  }
+  return out;
+}
+
 function detailOf(bytes: string | Buffer | undefined): Detail | undefined {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
-    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) return { fields: parsed as Record<string, unknown> };
-  } catch {}
   try {
     const status = statusType.toObject(statusType.decode(bytes)) as { details?: { type_url: string; value: Uint8Array }[] };
     const { root } = protos();
     for (const any of status.details ?? []) {
       const name = any.type_url.slice(any.type_url.lastIndexOf("/") + 1);
       const type = root.lookupType(name);
-      return { type: name, fields: type.toObject(type.decode(any.value), { longs: Number, enums: String, defaults: true, oneofs: false }) };
+      return { type: name, fields: words(type, type.toObject(type.decode(any.value), { longs: Number, enums: String, defaults: true, oneofs: false })) };
     }
   } catch {}
   return undefined;
