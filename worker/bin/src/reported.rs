@@ -24,7 +24,7 @@ fn layer(layer: &AnyLayer) -> Option<cluster::StoredLayerName> {
         name: Some(match layer {
             AnyLayer::Disk(name) => Name::Disk(name.0.clone()),
             AnyLayer::Memory(name) => Name::Memory(name.0.clone()),
-            AnyLayer::State(_) => return None,
+            AnyLayer::State(point) => Name::State(point.0.clone()),
         }),
     })
 }
@@ -145,7 +145,9 @@ mod tests {
         assert!(matches!(
             reporting(&Change::Whole(AnyLayer::State("p".into()))),
             Reporting::Reported(cluster::Reported {
-                reported: Some(cluster::reported::Reported::Kept(point))
+                reported: Some(cluster::reported::Reported::Whole(cluster::StoredLayerName {
+                    name: Some(cluster::stored_layer_name::Name::State(point))
+                }))
             }) if point == "p"
         ));
         assert!(matches!(
@@ -168,7 +170,7 @@ mod tests {
         ));
         assert!(matches!(
             granted(&segment, &AnyLayer::State("p".into())),
-            Reporting::Lacking(_)
+            Reporting::Reported(_)
         ));
     }
 }

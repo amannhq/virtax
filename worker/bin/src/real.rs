@@ -349,6 +349,7 @@ fn layer_name(name: Option<&cluster::StoredLayerName>) -> Option<AnyLayer> {
     match name?.name.as_ref()? {
         stored_layer_name::Name::Disk(name) => Some(AnyLayer::Disk(name.as_str().into())),
         stored_layer_name::Name::Memory(name) => Some(AnyLayer::Memory(name.as_str().into())),
+        stored_layer_name::Name::State(point) => Some(AnyLayer::State(point.as_str().into())),
     }
 }
 
