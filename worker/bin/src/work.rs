@@ -96,9 +96,11 @@ struct Running {
     telling: Option<Telling>,
     begun: Arc<AtomicBool>,
     given: Given,
+    after: After,
 }
 
 type Given = Arc<Mutex<BTreeSet<String>>>;
+type After = Arc<Mutex<Option<virtax_init_proto::init::Hook>>>;
 
 impl Running {
     fn reached(&self, wanted: &Machine) -> bool {
@@ -283,6 +285,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                             telling: None,
                             begun: Arc::new(AtomicBool::new(true)),
                             given: Given::default(),
+                            after: After::default(),
                         },
                     );
                 }
@@ -525,6 +528,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             Arc::clone(&running.given),
         );
         let telling = crate::inside::tell(id.0.clone(), running.socket.clone(), told.clone());
+        let (after, mut told_orders, machine) = (
+            Arc::clone(&running.after),
+            running.orders.clone(),
+            id.clone(),
+        );
         let begun = Arc::clone(&running.begun);
         let report =
             (wanted.wanted == Phase::Running && wanted.phase != Phase::Running).then(|| {
@@ -540,6 +548,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let task = tokio::spawn(async move {
             gaining.await;
             telling.await;
+            let moment = after.lock().ok().and_then(|mut after| after.take());
+            if let Some(moment) = moment {
+                crate::services::hooks::tell(&machine, &mut told_orders, moment).await;
+            }
             begun.store(true, Ordering::Release);
             if let Some((cluster, running)) = report {
                 cluster.register(running);
@@ -745,6 +757,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .await;
         match taken {
             Ok(running) => {
+                if let Ok(mut after) = running.after.lock() {
+                    *after = crate::services::hooks::after_start(state, id, wanted.from.as_ref());
+                }
                 self.sockets_insert(id, &running.socket);
                 self.running.insert(id.clone(), running);
                 self.parts.cluster.register(Change::Regions {
@@ -916,6 +931,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 given: Arc::new(Mutex::new(
                     services.into_iter().map(|(service, _)| service).collect(),
                 )),
+                after: After::default(),
             }),
             Err(error) => {
                 self.parts.processes.end(&socket).await?;
@@ -969,6 +985,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .get_mut(id)
             .ok_or_else(|| anyhow!("{id} has no vmm here"))?;
         let was = running.phase;
+        if was == Phase::Running && found.begin.is_some() {
+            crate::services::hooks::tell(
+                id,
+                &mut running.orders,
+                virtax_init_proto::init::Hook::BeforeCapture,
+            )
+            .await;
+        }
         if was == Phase::Running {
             running
                 .orders

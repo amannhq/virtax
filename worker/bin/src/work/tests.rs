@@ -122,9 +122,10 @@ struct Held {
 }
 
 type Begun = Arc<Mutex<Vec<init::BeginRequest>>>;
+type Hooked = Arc<Mutex<Vec<(String, init::Hook)>>>;
 
 #[derive(Clone, Default)]
-struct FakeVmm(Arc<Mutex<Held>>, Begun, Silent);
+struct FakeVmm(Arc<Mutex<Held>>, Begun, Silent, Hooked);
 
 type Silent = Arc<std::sync::atomic::AtomicBool>;
 
@@ -248,10 +249,26 @@ impl Vmm for FakeVmm {
         if self.2.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Status::unavailable("init does not answer yet"));
         }
-        let said = request
+        let first = request
             .into_inner()
             .message()
             .await?
+            .ok_or_else(|| Status::invalid_argument("init is asked nothing"))?;
+        if first.method == "/virtax.init.Init/Told" {
+            let asked = init::ToldRequest::decode(first.said.unwrap_or_default().bytes.as_slice())
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            let machine = self.0.lock().unwrap().holding.clone().unwrap_or_default().0;
+            self.3.lock().unwrap().push((machine, asked.moment()));
+            let answer = init::ToldAnswer {
+                answered: vec!["try-echo".to_owned()],
+            };
+            return Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
+                vmm::Characters {
+                    bytes: answer.encode_to_vec(),
+                },
+            )]))));
+        }
+        let said = Some(first)
             .filter(|said| said.method == "/virtax.init.Init/Begin")
             .and_then(|said| said.said)
             .ok_or_else(|| Status::invalid_argument("init is asked nothing it knows"))?;
@@ -274,6 +291,7 @@ struct FakeProcesses {
     running: Arc<Mutex<BTreeMap<PathBuf, (CancellationToken, FakeVmm)>>>,
     begun: Begun,
     silent: Silent,
+    told: Hooked,
 }
 
 impl FakeProcesses {
@@ -300,7 +318,12 @@ impl Processes for FakeProcesses {
 
     fn spawn(&self, socket: &Path) -> anyhow::Result<()> {
         let stop = CancellationToken::new();
-        let vmm = FakeVmm(Arc::default(), self.begun.clone(), self.silent.clone());
+        let vmm = FakeVmm(
+            Arc::default(),
+            self.begun.clone(),
+            self.silent.clone(),
+            self.told.clone(),
+        );
         self.running
             .lock()
             .unwrap()
@@ -644,8 +667,10 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
         },
     )
     .await;
+    begin(&local, "m");
     want(&local, phase_of("m", Phase::Running)).await;
     assert!(sockets.read().unwrap().contains_key(&MachineId::from("m")));
+    assert!(told_of(&processes.told, "m").is_empty());
     let first = local.state().machines[&MachineId::from("m")]
         .regions
         .clone();
@@ -668,6 +693,7 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
     let m = &state.machines[&MachineId::from("m")];
     assert_eq!(m.phase, Phase::Running);
     assert_eq!(m.regions[0].layers.len(), 2);
+    assert_eq!(told_of(&processes.told, "m"), [init::Hook::BeforeCapture]);
 
     want(
         &local,
@@ -677,8 +703,13 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
         },
     )
     .await;
+    begin(&local, "n");
     want(&local, phase_of("n", Phase::Running)).await;
     assert_eq!(processes.taken_with_state(), 1);
+    assert_eq!(
+        until_told(&processes.told, "n", 1).await,
+        [init::Hook::AfterStartFromPoint]
+    );
     let n = local.state().machines[&MachineId::from("n")]
         .regions
         .clone();
@@ -706,6 +737,14 @@ async fn the_worker_creates_captures_carries_on_hibernates_wakes_and_removes_mac
     .await;
     want(&local, phase_of("m", Phase::Running)).await;
     assert_eq!(processes.taken_with_state(), 2);
+    assert_eq!(
+        until_told(&processes.told, "m", 3).await,
+        [
+            init::Hook::BeforeCapture,
+            init::Hook::BeforeCapture,
+            init::Hook::AfterWake
+        ]
+    );
     assert!(
         local
             .state()
@@ -1940,4 +1979,37 @@ async fn a_machine_gets_its_guest_services_files_when_it_starts_and_gains_the_on
     stop.cancel();
     working.await.unwrap().unwrap();
     let _ = serving.await;
+}
+
+fn begin(local: &Local, machine: &str) {
+    local
+        .change(|state| {
+            if let Some(found) = state.machines.get_mut(&MachineId::from(machine)) {
+                found.begin = Some(begin_of(machine, &[]));
+            }
+        })
+        .unwrap();
+}
+
+fn told_of(told: &Hooked, machine: &str) -> Vec<init::Hook> {
+    told.lock()
+        .unwrap()
+        .iter()
+        .filter(|(by, _)| by == machine)
+        .map(|(_, moment)| *moment)
+        .collect()
+}
+
+async fn until_told(told: &Hooked, machine: &str, times: usize) -> Vec<init::Hook> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let seen = told_of(told, machine);
+            if seen.len() >= times {
+                return seen;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the guest services of {machine} are told {times} times"))
 }
