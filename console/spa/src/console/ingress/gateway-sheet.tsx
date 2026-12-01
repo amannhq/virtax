@@ -145,7 +145,7 @@ export function GatewaySheet({ id, doing: opening }: { id: GatewayId; doing?: Ga
                 Made: (one) => <Moment at={new Date(one.made)} form="date" />,
               }}
             />
-            <p className="text-small text-muted">A hibernated machine whose idle settings say to wake on a connection is woken by a sign-in, which waits until it runs. A stopped or paused machine refuses the sign-in.</p>
+            <p className="text-small text-muted">A machine that is hibernated, stopped or paused refuses the sign-in.</p>
           </div>
         </Section>
         <Section
