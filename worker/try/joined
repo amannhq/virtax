@@ -4,8 +4,8 @@ control_files=/var/tmp/virtax-control
 
 declare -A addresses=([worker-0]=10.20.63.20 [worker-1]=10.20.63.21)
 
-firmware_url=${VIRTAX_FIRMWARE_URL:-}
-firmware_sha256=${VIRTAX_FIRMWARE_SHA256:-}
+firmware_url=${VIRTAX_FIRMWARE_URL-https://github.com/cloud-hypervisor/edk2/releases/download/ch-97eeb7b09/CLOUDHV.fd}
+firmware_sha256=${VIRTAX_FIRMWARE_SHA256-dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624}
 
 firmware() {
     [ -n "$firmware_url" ] || return 0
