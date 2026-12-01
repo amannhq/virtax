@@ -770,6 +770,10 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    pub fn is_tight(&self) -> bool {
+        self.tight.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn settle(&self, timeout: Duration) -> bool {
         let until = Instant::now() + timeout;
         let pushing = self
