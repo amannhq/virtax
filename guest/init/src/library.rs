@@ -18,6 +18,7 @@ use crate::handoff::Handoff;
 use crate::machine::Machine;
 
 const GRACE: Duration = Duration::from_secs(2);
+const FRAME: u32 = 256 * 1024;
 
 pub struct Root {
     listener: RawFd,
@@ -142,6 +143,7 @@ async fn serve(root: &Root) -> (Ended, Handoff) {
         }
     };
     let server = tonic::transport::Server::builder()
+        .max_frame_size(FRAME)
         .add_service(RootServer::new(swap))
         .add_service(machine.service())
         .add_service({
