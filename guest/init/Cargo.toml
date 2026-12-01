@@ -41,7 +41,9 @@ sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+virtax-machine.workspace = true
 virtax-program = { workspace = true, features = ["testing"] }
+virtax-vmm.workspace = true
 
 [lints]
 workspace = true

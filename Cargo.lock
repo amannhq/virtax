@@ -5248,7 +5248,9 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "virtax-init-proto",
+ "virtax-machine",
  "virtax-program",
+ "virtax-vmm",
 ]
 
 [[package]]
