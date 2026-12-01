@@ -1183,8 +1183,113 @@ pub(super) fn remove_certificate(
         }
         .into());
     }
+    let hostnames = hostnames_of(state, at);
     state.certificates.remove(at);
+    unprove(state, &change.certificate, &hostnames);
     Ok(removed(change.certificate))
+}
+
+const PROOF_TTL: u64 = 60;
+
+fn hostnames_of(state: &proto::State, at: usize) -> Vec<String> {
+    state
+        .certificates
+        .get(at)
+        .and_then(|kept| kept.certificate.as_ref())
+        .map(|certificate| certificate.hostnames.clone())
+        .unwrap_or_default()
+}
+
+pub fn proof_name(hostname: &str) -> String {
+    let name = dns_name(hostname);
+    format!(
+        "_acme-challenge.{}",
+        name.strip_prefix("*.").unwrap_or(&name)
+    )
+}
+
+pub(super) fn acme_account(state: &mut proto::State, account: proto::AcmeAccount) -> Applied {
+    given(&account.issuer, "the issuer the account is made with")?;
+    given(&account.directory, "the directory the account is made with")?;
+    if account.credentials.is_empty() {
+        return Err(malformed("the account's sealed credentials"));
+    }
+    state
+        .accounts
+        .retain(|known| known.issuer != account.issuer);
+    state.accounts.push(account);
+    Ok(Answer::of(&proto::Noted {}))
+}
+
+pub(super) fn prove(state: &mut proto::State, prove: proto::Prove) -> Applied {
+    let at = certificate_at(state, &prove.certificate)?;
+    let mut records: Vec<(usize, String, String)> = Vec::with_capacity(prove.dns.len());
+    for proof in &prove.dns {
+        let name = dns_name(&proof.name);
+        if !name.starts_with("_acme-challenge.") || proof.value.is_empty() {
+            return Err(malformed("a TXT record under _acme-challenge with a value"));
+        }
+        let Some(zone) = state
+            .zones
+            .iter()
+            .position(|zone| under(&name, &zone.domain))
+        else {
+            return Err(proto::OutsideZones { hostname: name }.into());
+        };
+        records.push((zone, name, proof.value.clone()));
+    }
+    for http in &prove.http {
+        if http.token.is_empty() || http.answer.is_empty() {
+            return Err(malformed("an HTTP challenge's token and answer"));
+        }
+    }
+    for (zone, name, value) in records {
+        let zone = &mut state.zones[zone];
+        match zone.records.iter_mut().find(|record| {
+            record.name == name
+                && record.kind() == proto::RecordKind::Txt
+                && record.by() == By::Cluster
+        }) {
+            Some(record) if record.values.contains(&value) => {}
+            Some(record) => record.values.push(value),
+            None => zone.records.push(proto::DnsRecord {
+                name,
+                kind: proto::RecordKind::Txt as i32,
+                values: vec![value],
+                ttl: PROOF_TTL,
+                by: By::Cluster as i32,
+            }),
+        }
+    }
+    for http in prove.http {
+        state.challenges.retain(|known| known.token != http.token);
+        state.challenges.push(proto::Http01 {
+            certificate: prove.certificate.clone(),
+            ..http
+        });
+    }
+    Ok(certificate_answer(state, at))
+}
+
+pub(super) fn proved(state: &mut proto::State, certificate: &str) -> Applied {
+    let at = certificate_at(state, certificate)?;
+    let hostnames = hostnames_of(state, at);
+    unprove(state, certificate, &hostnames);
+    Ok(certificate_answer(state, at))
+}
+
+fn unprove(state: &mut proto::State, certificate: &str, hostnames: &[String]) {
+    state
+        .challenges
+        .retain(|challenge| challenge.certificate != certificate);
+    let names: Vec<String> = hostnames.iter().map(|name| proof_name(name)).collect();
+    for zone in &mut state.zones {
+        zone.records.retain(|record| {
+            !(names.contains(&record.name)
+                && record.kind() == proto::RecordKind::Txt
+                && record.by() == By::Cluster)
+        });
+    }
 }
 
 pub(super) fn forget_machine(state: &mut proto::State, machine: &str) {
@@ -1732,5 +1837,95 @@ mod tests {
         ));
         assert_eq!(renewed.id, "c-wide");
         assert!(state.certificates[0].renewing);
+    }
+
+    #[test]
+    fn an_acme_proof_is_kept_in_the_zone_and_the_challenges_until_the_certificate_is_proved() {
+        let mut state = proto::State::default();
+        done::<proto::Zone>(run(
+            &mut state,
+            Change::CreateZone(proto::CreateZone {
+                id: String::from("z-1"),
+                domain: String::from("example.com"),
+                ..Default::default()
+            }),
+        ));
+        done::<proto::Certificate>(run(
+            &mut state,
+            Change::IssueCertificate(proto::IssueCertificate {
+                id: String::from("c-1"),
+                hostnames: vec![String::from("example.com"), String::from("*.example.com")],
+                issuer: Some(proto::IssuerChosen {
+                    name: String::from("le"),
+                    proof: proto::Proof::Dns01 as i32,
+                }),
+                ..Default::default()
+            }),
+        ));
+        let proof = |value: &str| proto::DnsProof {
+            name: String::from("_acme-challenge.Example.com."),
+            value: String::from(value),
+        };
+        let outside = refused(run(
+            &mut state,
+            Change::Prove(proto::Prove {
+                certificate: String::from("c-1"),
+                dns: vec![proto::DnsProof {
+                    name: String::from("_acme-challenge.example.org"),
+                    value: String::from("v"),
+                }],
+                http: Vec::new(),
+            }),
+        ));
+        assert_eq!(outside.detail_type, "virtax.cluster.OutsideZones");
+        done::<proto::Certificate>(run(
+            &mut state,
+            Change::Prove(proto::Prove {
+                certificate: String::from("c-1"),
+                dns: vec![proof("apex"), proof("wild"), proof("apex")],
+                http: vec![proto::Http01 {
+                    token: String::from("t"),
+                    answer: String::from("t.print"),
+                    hostname: String::from("example.com"),
+                    certificate: String::new(),
+                }],
+            }),
+        ));
+        let txt: Vec<&proto::DnsRecord> = state.zones[0]
+            .records
+            .iter()
+            .filter(|record| record.kind() == proto::RecordKind::Txt)
+            .collect();
+        assert_eq!(txt.len(), 1);
+        assert_eq!(txt[0].name, "_acme-challenge.example.com");
+        assert_eq!(txt[0].values, ["apex", "wild"]);
+        assert_eq!(txt[0].by(), By::Cluster);
+        assert_eq!(state.challenges[0].certificate, "c-1");
+        done::<proto::Certificate>(run(
+            &mut state,
+            Change::Proved(proto::Proved {
+                certificate: String::from("c-1"),
+            }),
+        ));
+        assert!(state.zones[0].records.is_empty());
+        assert!(state.challenges.is_empty());
+        done::<proto::Noted>(run(
+            &mut state,
+            Change::AcmeAccount(proto::AcmeAccount {
+                issuer: String::from("le"),
+                directory: String::from("https://acme.example/dir"),
+                credentials: vec![1, 2, 3],
+            }),
+        ));
+        done::<proto::Noted>(run(
+            &mut state,
+            Change::AcmeAccount(proto::AcmeAccount {
+                issuer: String::from("le"),
+                directory: String::from("https://other.example/dir"),
+                credentials: vec![4],
+            }),
+        ));
+        assert_eq!(state.accounts.len(), 1);
+        assert_eq!(state.accounts[0].credentials, [4]);
     }
 }

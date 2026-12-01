@@ -11,6 +11,8 @@ bun_version=1.4.4
 bun_sha256=bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c
 node_version=24.22.2
 node_sha256=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75
+pebble_version=2.10.3
+pebble_sha256=7e33cf3e426b67e9e647c44e8cc91683caa8ab331f7a99e5e27fcee291c4c7e2
 
 as_root() {
     if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
@@ -101,6 +103,15 @@ if [ "$(bpf-linker --version 2>/dev/null || true)" != "bpf-linker $bpf_linker_ve
         "$scratch/bpf-linker.tar.zst" "$bpf_linker_sha256"
     tar --zstd -xf "$scratch/bpf-linker.tar.zst" -C "$scratch"
     install -m 755 "$scratch/bpf-linker" "$HOME/.cargo/bin/bpf-linker"
+fi
+
+say "pebble $pebble_version"
+if ! pebble -version 2>/dev/null | grep -qF "$pebble_version"; then
+    verified_download \
+        "https://github.com/letsencrypt/pebble/releases/download/v$pebble_version/pebble-linux-amd64.tar.gz" \
+        "$scratch/pebble.tar.gz" "$pebble_sha256"
+    tar -xzf "$scratch/pebble.tar.gz" -C "$scratch"
+    as_root install -m 755 "$scratch/pebble-linux-amd64/linux/amd64/pebble" /usr/local/bin/pebble
 fi
 
 say "the Go modules of worker/images"

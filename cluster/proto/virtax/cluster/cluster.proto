@@ -147,6 +147,9 @@ message Change {
     HoldAddresses hold_addresses = 90;
     CertificateIssued certificate_issued = 91;
     CertificateFailed certificate_failed = 92;
+    AcmeAccount acme_account = 93;
+    Prove prove = 94;
+    Proved proved = 95;
   }
 }
 
@@ -207,6 +210,7 @@ message State {
   repeated KeptSession sessions = 20;
   repeated Making making = 21;
   repeated ImageLayer images = 22;
+  repeated AcmeAccount accounts = 24;
 }
 
 message ImageLayer {

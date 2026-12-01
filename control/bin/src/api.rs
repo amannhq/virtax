@@ -121,6 +121,13 @@ pub fn new_id(kind: Kind) -> String {
 }
 
 impl Api {
+    pub fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, Status> {
+        let key = self.cluster.common().kek.as_ref().ok_or_else(|| {
+            Status::failed_precondition("the configuration has no kek to keep secrets with")
+        })?;
+        virtax_cluster::kek::open(key, sealed).map_err(|error| Status::internal(error.to_string()))
+    }
+
     pub fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, Status> {
         let key = self.cluster.common().kek.as_ref().ok_or_else(|| {
             Status::failed_precondition("the configuration has no kek to keep secrets with")

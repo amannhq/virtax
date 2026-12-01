@@ -363,6 +363,9 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::HoldAddresses(hold) => hold_addresses(state, hold),
         Change::CertificateIssued(issued) => public::certificate_issued(state, issued),
         Change::CertificateFailed(failed) => public::certificate_failed(state, failed),
+        Change::AcmeAccount(account) => public::acme_account(state, account),
+        Change::Prove(prove) => public::prove(state, prove),
+        Change::Proved(proved) => public::proved(state, &proved.certificate),
         Change::Reported(reported) => self::reported(state, reported),
         Change::Join(change) => join(state, change),
         Change::Drain(change) => membership(state, &change.node, proto::Membership::Draining),
@@ -2194,6 +2197,8 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
 
 mod images;
 mod public;
+
+pub use public::proof_name;
 
 pub use public::{Block, covers, dns_name, under};
 

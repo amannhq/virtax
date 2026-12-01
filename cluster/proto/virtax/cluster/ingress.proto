@@ -352,6 +352,18 @@ message Http01 {
   string token = 1;
   string answer = 2;
   string hostname = 3;
+  string certificate = 4;
+}
+
+message AcmeAccount {
+  string issuer = 1;
+  string directory = 2;
+  bytes credentials = 3;
+}
+
+message DnsProof {
+  string name = 1;
+  string value = 2;
 }
 
 message NoSuchIssuer {

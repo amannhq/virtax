@@ -24,8 +24,13 @@ pub struct Running {
 
 impl Running {
     pub fn start(program: &str, arguments: &[&str]) -> Self {
+        Self::start_with(program, arguments, &[])
+    }
+
+    pub fn start_with(program: &str, arguments: &[&str], environment: &[(&str, &str)]) -> Self {
         let child = Command::new(program)
             .args(arguments)
+            .envs(environment.iter().copied())
             .spawn()
             .unwrap_or_else(|error| panic!("cannot start {program}: {error}"));
         Self { child: Some(child) }
