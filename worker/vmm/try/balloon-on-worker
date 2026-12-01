@@ -1,0 +1,50 @@
+#!/bin/bash
+set -euo pipefail
+export PATH="$PATH:/usr/sbin:/sbin"
+
+kernel=${1:?usage: balloon-on-worker GUEST-KERNEL [HOST]}
+host=${2:-worker-0}
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-try}
+work=/var/tmp/virtax-inside/balloon
+
+"$here/guest" "$cache" >/dev/null
+cd "$repository"
+balloon=$(cargo test --release --package virtax-vmm --test balloon --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/balloon-[^"]*"' | cut -d'"' -f4)
+
+root=$(mktemp -d)
+trap 'rm -rf "$root" "$root.ext4"' EXIT
+tar -xzf "$cache/alpine.tar.gz" -C "$root"
+cat >"$root/init" <<'INIT'
+#!/bin/sh
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+hostname virtax-guest
+setsid sh -c 'exec sh -i </dev/ttyS0 >/dev/ttyS0 2>&1' &
+echo "virtax-guest: up with $(nproc) processors"
+while true; do
+    sleep 1 &
+    wait $!
+done
+INIT
+chmod 755 "$root/init"
+mkfs.ext4 -q -F -L virtax-root -d "$root" "$root.ext4" 256M
+
+ssh "$host" "test ! -e $work && mkdir -p $work"
+scp -q "$balloon" "$kernel" "$host:$work/"
+scp -q "$root.ext4" "$host:$work/root.ext4"
+ssh "$host" sudo bash -s -- "$(basename "$balloon")" "$(basename "$kernel")" <<REMOTE
+set -euo pipefail
+cleanup() {
+        rm -rf $work
+}
+trap cleanup EXIT
+cd $work
+TMPDIR=$work \
+VIRTAX_LOG=\${VIRTAX_LOG:-info} \
+VIRTAX_TRY_KERNEL=$work/\$2 \
+VIRTAX_TRY_ROOT=$work/root.ext4 \
+    ./"\$1" --ignored --nocapture
+REMOTE

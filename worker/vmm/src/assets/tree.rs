@@ -38,6 +38,17 @@ pub enum Special {
     Socket,
 }
 
+impl std::fmt::Display for Special {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Character => "a character device",
+            Self::Block => "a block device",
+            Self::Fifo => "a fifo",
+            Self::Socket => "a socket",
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
     Regular { source: PathBuf, size: u64 },
@@ -66,7 +77,7 @@ pub enum Unreadable {
     },
 }
 
-fn io(path: &Path) -> impl FnOnce(io::Error) -> Unreadable + '_ {
+pub fn io(path: &Path) -> impl FnOnce(io::Error) -> Unreadable + '_ {
     move |error| Unreadable::Io {
         path: path.to_path_buf(),
         error,
@@ -88,6 +99,11 @@ impl Node {
             }
         }
         merged.ok_or(Unreadable::Empty)
+    }
+
+    pub fn at(path: &Path) -> Result<Self, Unreadable> {
+        let metadata = std::fs::metadata(path).map_err(io(path))?;
+        Self::read(path, &metadata)
     }
 
     fn read(path: &Path, metadata: &Metadata) -> Result<Self, Unreadable> {

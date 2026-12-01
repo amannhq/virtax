@@ -53,5 +53,6 @@ VIRTAX_LOG=\${VIRTAX_LOG:-info} \
 VIRTAX_TRY_KERNEL=$work/\$2 \
 VIRTAX_TRY_ROOT=$work/root.ext4 \
 VIRTAX_TRY_TAPS=$taps \
+${VIRTAX_TRY_PAUSED:+VIRTAX_TRY_PAUSED=1} \
     ./"\$1" --ignored --nocapture
 REMOTE

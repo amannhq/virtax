@@ -52,6 +52,7 @@ pub enum Order {
     Keep { point: PointId, state: Saved },
     Fetch(PointId),
     Drop(VolumeName),
+    Grow { volume: VolumeName, size: u64 },
     Forget(Vec<LocalLayer>),
     Local,
 }
@@ -76,6 +77,10 @@ impl From<Order> for wire::Ordered {
                 }),
                 Order::Fetch(point) => O::Fetch(wire::OrderFetch { point: point.0 }),
                 Order::Drop(volume) => O::Drop(wire::OrderDrop { volume: volume.0 }),
+                Order::Grow { volume, size } => O::Grow(wire::OrderGrow {
+                    volume: volume.0,
+                    size,
+                }),
                 Order::Forget(layers) => O::Forget(wire::OrderForget {
                     layers: layers.into_iter().map(Into::into).collect(),
                 }),
@@ -112,7 +117,10 @@ impl TryFrom<wire::Ordered> for Order {
                     .collect::<Result<_, _>>()?,
             ),
             O::Local(wire::OrderLocal {}) => Order::Local,
-            O::Grow(_) => return Err(()),
+            O::Grow(grow) => Order::Grow {
+                volume: grow.volume.into(),
+                size: grow.size,
+            },
         })
     }
 }
@@ -190,6 +198,7 @@ impl Link {
             | Order::Save(_)
             | Order::Bring(_)
             | Order::Keep { .. }
+            | Order::Grow { .. }
             | Order::Forget(_)
             | Order::Local => {}
         }

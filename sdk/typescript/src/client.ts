@@ -43,6 +43,7 @@ export interface Client {
   readonly cluster: Cluster;
   readonly events: Events;
 
+  /** Waits until a disk or a point is ready and answers it as it is then. There is no deadline: give `signal` to stop waiting. */
   waitForReady<Thing extends Disk | Point>(thing: Thing, options?: Cancel): Promise<Thing>;
 
   close(): Promise<void>;

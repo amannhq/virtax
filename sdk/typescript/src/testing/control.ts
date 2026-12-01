@@ -74,17 +74,21 @@ export interface ControlOptions {
   readonly address?: string;
   readonly port?: number;
   readonly dial?: boolean;
+  /** Replaces any call of the control API, named by service and method such as `"Fs.Read"` or `"Machine.Start"`, with a function that takes the gRPC call and answers its wire message. */
   readonly handlers?: Handlers;
+  /** Answers every `machine.exec`: it is given the command, its environment, user, directory and all that was sent on its input, and the machine's files, which are the files `machine.fs` reads and writes; it answers output, errors and an exit code or a signal. */
   readonly exec?: (exec: FakeExec, files: Map<string, FakeEntry>) => FakeRan | Promise<FakeRan>;
 }
 
 export interface Control {
   readonly server: Fake;
   readonly state: W;
+  /** A machine's files, to set up before a test or look at after it. */
   files(machine: string): Map<string, FakeEntry>;
   close(): Promise<void>;
 }
 
+/** A fake control plane for tests: it keeps what it is told in memory and answers at the wire as the control API does, so a test exercises the real client. While it runs, every client in the process reaches it whatever endpoint it is given. */
 export async function control(options: ControlOptions = {}): Promise<Control> {
   const { handlers: overrides = {}, exec: scripted, ...at } = options;
   const state: W = {

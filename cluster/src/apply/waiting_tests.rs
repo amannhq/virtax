@@ -19,6 +19,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
+            ..Default::default()
         })),
     )
 }
@@ -77,6 +78,8 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
                 address: String::from(address),
                 egress: None,
                 names: Vec::new(),
+                pick_from: String::new(),
+                kept: Vec::new(),
             })),
         }],
         on: String::from("w1"),
@@ -111,24 +114,36 @@ fn a_worker_says_why_a_machine_is_not_where_it_is_wanted_until_it_is() {
     let mut state = cluster();
     disk(&mut state, "d1");
     done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
-    let why = |why: &str| {
+    let why = |why: Option<&str>| {
         Reported::Waiting(proto::reported::Waiting {
             machine: String::from("m1"),
-            why: String::from(why),
+            why: why.map(String::from),
         })
     };
-    let told: proto::Placed = done(report(&mut state, why("its disk cannot be opened")));
+    let told: proto::Placed = done(report(&mut state, why(Some("its disk cannot be opened"))));
     assert_eq!(told.waiting.as_deref(), Some("its disk cannot be opened"));
-    done::<proto::Placed>(report(&mut state, why("the vmm did not start")));
+    done::<proto::Placed>(report(&mut state, why(Some("the vmm did not start"))));
     assert_eq!(
         state.machines[0].waiting.as_deref(),
         Some("the vmm did not start")
     );
     transition(&mut state, "m1", Phase::Running);
-    assert_eq!(state.machines[0].waiting, None);
-    let there: proto::Placed = done(report(&mut state, why("late")));
+    assert_eq!(state.machines[0].waiting, None, "it is where it was wanted");
+
+    let kept: proto::Placed = done(report(&mut state, why(Some("the disk is in use inside"))));
     assert_eq!(
-        there.waiting, None,
-        "a machine in the phase it is wanted in waits for nothing"
+        kept.waiting.as_deref(),
+        Some("the disk is in use inside"),
+        "a running machine can wait for a change it was given"
+    );
+    transition(&mut state, "m1", Phase::Running);
+    assert_eq!(
+        state.machines[0].waiting.as_deref(),
+        Some("the disk is in use inside")
+    );
+    let over: proto::Placed = done(report(&mut state, why(None)));
+    assert_eq!(
+        over.waiting, None,
+        "a report without a reason ends the last one"
     );
 }

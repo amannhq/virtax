@@ -440,7 +440,7 @@ const DataRow = memo(function DataRow({ name, at, cells, looks, menu, on, workin
       className={cn(
         "group/row h-row border-line transition-colors duration-quick",
         opens && "cursor-pointer",
-        on ? "bg-accent-soft hover:bg-accent-soft data-[state=selected]:bg-accent-soft" : "bg-[var(--behind,var(--surface))] hover:bg-hover",
+        on ? "bg-accent-soft" : "bg-[var(--behind,var(--surface))] hover:bg-hover has-aria-expanded:bg-hover",
         here && !on && "bg-hover",
         here && "shadow-[inset_2px_0_0_var(--accent)]",
         fresh && "animate-in fade-in-0 duration-base ease-settle",

@@ -92,8 +92,12 @@ interface MachineCommon extends Described {
   readonly memory: Bytes;
   readonly devices: readonly DeviceState[];
   readonly on: NodeName;
+  /** The machine's phase, not its command's: an oci machine whose command has ended is still running (see `ended`). */
   readonly phase: Phase;
+  /** The phase the machine is wanted in. A call such as `start` changes this at once; the machine's worker then brings `phase` to it. */
   readonly wanted: Phase;
+  /** Why the machine is not yet as it is wanted, in plain words, when that is known; gone once it is as wanted. */
+  readonly waiting?: string;
   readonly moving?: NodeName;
 }
 
@@ -134,8 +138,21 @@ export interface CreateEfi extends CreateCommon, Size {
   from: EfiImage;
 }
 
+/** A machine made from a point carries on from it: it is of the point's kind and size, and runs what the point's machine ran, with the same environment and secrets. Change those after it is made, with `setEnvironment`, `setEnv`, `addService` or the file operations. */
 export interface CreateResumed<From extends OciResume | EfiResume> extends CreateCommon {
   from: From;
+  cpus?: never;
+  memory?: never;
+  most?: never;
+  command?: never;
+  args?: never;
+  workdir?: never;
+  user?: never;
+  whenItEnds?: never;
+  env?: never;
+  envFrom?: never;
+  files?: never;
+  services?: never;
 }
 
 export type CreateMachine = CreateOci | CreateEfi | CreateResumed<OciResume> | CreateResumed<EfiResume>;
@@ -149,7 +166,9 @@ export interface Process extends Duplex {
 
 export interface ExecOptions extends Cancel {
   cwd?: string;
+  /** Variables over the machine's own. The command always sees the machine's environment, the values of its secrets included. */
   env?: Readonly<Record<string, string>>;
+  /** The user of the machine the command runs as: root unless given, even when the machine's own command runs as another user. File operations instead run as the machine's user unless given. */
   user?: string;
   terminal?: { columns: number; rows: number };
   timeout?: Seconds;
@@ -172,6 +191,7 @@ export interface DeviceBuilders {
 export interface Machines {
   readonly device: DeviceBuilders;
 
+  /** Makes a machine and wants it running. Answers when the cluster has taken it, before the machine runs: its `phase` becomes `running` once its worker has started it; watch it with `get` or `watch`. */
   create(options: CreateResumed<OciResume>): Promise<OciMachine>;
   create(options: CreateResumed<EfiResume>): Promise<EfiMachine>;
   create(options: CreateEfi): Promise<EfiMachine>;
@@ -185,6 +205,7 @@ export interface Machines {
   block(machine: Ref<Machine>, name: string): Promise<BlockState>;
   remove(machine: Ref<Machine>): Promise<void>;
 
+  /** These change what is wanted of the machine and answer with it at once, before the machine is in that phase: watch `phase` with `get` or `watch`. */
   start(machine: Ref<Machine>): Promise<Wanted>;
   stop(machine: Ref<Machine>, options?: { force?: boolean; grace?: Seconds }): Promise<Wanted>;
   restart(machine: Ref<Machine>, options?: { force?: boolean; grace?: Seconds }): Promise<Wanted>;
@@ -223,6 +244,7 @@ export interface Machines {
   removeService(machine: Inside, service: ServiceName): Promise<OciMachine>;
   service(machine: Inside, service: ServiceName): GuestChannel;
 
+  /** Runs a command inside an oci machine and answers when it has ended. It runs as root unless `user` is given, with the machine's environment, secrets' values included. */
   exec(
     machine: Inside,
     command: readonly string[],
