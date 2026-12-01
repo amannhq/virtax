@@ -469,12 +469,15 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
             want(state, &change.machine, &[Phase::Paused], Phase::Running)
         }
         Change::HibernateMachine(change) => settled(state, &change.machine).and_then(|()| {
-            want(
+            let answer = want(
                 state,
                 &change.machine,
                 &[Phase::Running, Phase::Paused],
                 Phase::Hibernated,
-            )
+            )?;
+            let at = machine_at(state, &change.machine)?;
+            state.machines[at].called_off = None;
+            Ok(answer)
         }),
         Change::WakeMachine(change) => wake(state, change),
         Change::CaptureMachine(change) => capture(state, change),
@@ -2032,6 +2035,7 @@ fn move_machine(state: &mut proto::State, change: proto::MoveMachine) -> Applied
     let need = place::Need::of(state.machines[at].shape.as_ref());
     let to = place::on(state, &change.to, need, from.as_deref())?;
     state.machines[at].moving = Some(to);
+    state.machines[at].called_off = None;
     Ok(Answer::of(&state.machines[at]))
 }
 
@@ -2083,7 +2087,11 @@ fn stayed(state: &mut proto::State, stayed: proto::reported::Stayed) -> Applied 
             machine.moving = None;
             true
         }
-        proto::Doing::Hibernation => matches!(machine.phase(), Phase::Running | Phase::Paused),
+        proto::Doing::Hibernation => {
+            matches!(machine.phase(), Phase::Running | Phase::Paused)
+                && !stayed.point.is_empty()
+                && machine.from.as_deref() == Some(stayed.point.as_str())
+        }
     };
     if !told {
         return Ok(Answer::of(&*machine));
@@ -2970,11 +2978,6 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     if matches!(to, Phase::Running | Phase::Paused) && !transition.on.is_empty() {
         machine.on = Some(transition.on.clone());
     }
-    let called_off =
-        matches!(to, Phase::Running | Phase::Paused) && machine.wanted() == Phase::Hibernated;
-    if called_off {
-        machine.set_wanted(to);
-    }
     let arrived = to == Phase::Running && machine.moving.is_some() && machine.moving == machine.on;
     let carried = machine.from.clone();
     if arrived {
@@ -3013,9 +3016,6 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
         state
             .taken
             .retain(|known| known.machine != transition.machine || carried.contains(&known.point));
-    }
-    if called_off {
-        drop_hibernation(state, at);
     }
     if arrived && let Some(point) = carried {
         state
@@ -4168,7 +4168,11 @@ mod tests {
             Some((proto::Doing::Move, "the other worker is full"))
         );
 
-        done::<proto::Placed>(apply(&mut state, move_to(other)));
+        let asked_again: proto::Placed = done(apply(&mut state, move_to(other)));
+        assert_eq!(
+            asked_again.called_off, None,
+            "a new move asked for is never shown beside the old call-off"
+        );
         taken(&mut state, "m1.move.1", "m1.a");
         let moved: proto::Placed = done(report(
             &mut state,
