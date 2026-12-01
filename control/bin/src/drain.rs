@@ -58,11 +58,20 @@ pub async fn drain(api: Api, stop: CancellationToken) {
         }
         let state = api.state();
         for (machine, from) in wanted_moves(&state) {
+            use tracing::Instrument;
+            let span = tracing::info_span!(
+                parent: None,
+                "virtax.node.drain",
+                otel.name = virtax_program::telemetry::metrics::spans::NODE_DRAIN,
+                "virtax.node.name" = %from,
+                "virtax.machine.id" = %machine,
+            );
             match api
                 .propose::<Placed>(Change::MoveMachine(MoveMachine {
                     machine: machine.clone(),
                     to: String::new(),
                 }))
+                .instrument(span)
                 .await
             {
                 Ok(placed) => {

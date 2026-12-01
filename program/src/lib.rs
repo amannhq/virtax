@@ -12,6 +12,14 @@ use tonic::transport::server::Router;
 use tonic::transport::{Channel, Endpoint, Server, Uri};
 use tracing_subscriber::EnvFilter;
 
+pub const BUILD: &str = env!("VIRTAX_PROGRAM_BUILD");
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TraceContext {
+    pub traceparent: String,
+    pub tracestate: Option<String>,
+}
+
 const GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
@@ -221,6 +229,9 @@ pub fn failure_detail<T: prost::Message + Default>(
         .find(|detail| detail.type_url == wanted)
         .and_then(|detail| T::decode(detail.value.as_slice()).ok())
 }
+
+#[cfg(any(feature = "config", feature = "otel-vmm"))]
+pub mod telemetry;
 
 #[cfg(feature = "testing")]
 pub mod testing;

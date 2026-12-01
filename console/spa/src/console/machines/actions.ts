@@ -62,7 +62,7 @@ export function machineActions(machine: Placed): (Action | "line")[] {
       does: () => api.machine.remove({ machine: id }),
       asks: {
         title: `Remove ${name}?`,
-        says: "The machine is gone for good, and the addresses of its nets are free again. Its disks stay, the boot disk too, and so do its points and the public ports and hosts that pointed at it.",
+        says: "The machine is gone for good and its addresses are freed. Its disks, points, public ports and hosts stay.",
         confirm: "Remove machine",
         typed: name,
       },
@@ -96,7 +96,7 @@ export const forEachMachine: ForEach<Placed>[] = [
     takes: (machine) => machine.phase !== "stopped",
     asks: (count) => ({
       title: `Stop ${counted(count, "machine", "machines")}?`,
-      says: "Each machine is asked to shut down and is ended after 10 seconds. What is in their memory is lost; their disks keep what was written to them.",
+      says: "Each machine is asked to shut down and is ended after 10 seconds. Memory is lost; disks are kept.",
       confirm: `Stop ${counted(count, "machine", "machines")}`,
     }),
     done: (count) => `Stopped ${counted(count, "machine", "machines")}`,

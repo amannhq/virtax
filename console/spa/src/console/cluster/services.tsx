@@ -25,7 +25,7 @@ export function Services({ place }: { place: Here }) {
     <div className="flex flex-col">
       <PageHeading
         title="Services"
-        says="Programs added to virtax through the cluster's configuration, and read-only here. A host service runs on every worker alongside the machines; a guest service runs inside each oci machine that is given it."
+        says="Programs added through the cluster's configuration. Host services run on every worker; guest services run inside oci machines."
       />
       <div className="flex flex-col gap-l">
         <Tabs<Kind>
@@ -53,7 +53,7 @@ export function Services({ place }: { place: Here }) {
               open={(service) => go({ at: "services", open: { host: service.name }, narrowed: place.narrowed })}
               empty={{
                 title: "No host services",
-                says: "A host service is a program that every worker runs alongside its machines. Each machine reaches it at the same address, whichever worker it is on. Host services are added in the cluster's configuration, not here.",
+                says: "A program every worker runs beside its machines, reached at the same address everywhere. Added in the cluster's configuration.",
               }}
               again={hosts.again}
             />
@@ -75,7 +75,7 @@ export function Services({ place }: { place: Here }) {
               open={(service) => go({ at: "services", open: { guest: service.name }, narrowed: place.narrowed })}
               empty={{
                 title: "No guest services",
-                says: "A guest service is a program that virtax runs inside an oci machine. Callers reach it through the cluster, without the machine opening a port. Guest services are added in the cluster's configuration, and can then be given to machines.",
+                says: "A program virtax runs inside an oci machine, reached through the cluster without opening a port. Added in the configuration.",
               }}
               again={guests.again}
             />

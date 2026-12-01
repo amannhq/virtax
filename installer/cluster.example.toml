@@ -109,6 +109,20 @@ blocks = ["203.0.113.11/32"]
 # email = "ops@example.com"
 # challenge = ["http-01", "dns-01"]
 
+# Optional: OpenTelemetry OTLP export for traces, metrics, and logs across all
+# cluster daemons (control, console, worker, vmm, storage, and ingress).
+#
+# [cluster.telemetry]
+# endpoint = "https://otel.example.com:4317"
+# protocol = "grpc"                # "grpc" (default) or "http" (OTLP/HTTP protobuf)
+# # headers = { Authorization = "Bearer ..." }
+# # traces = true
+# # metrics = true
+# # logs = true
+# # sample = 1.0                   # trace sampling ratio 0.0..=1.0 (default 1.0)
+# # metrics_every = 30             # metric export interval in seconds (default 30)
+# # resource = { "deployment.environment.name" = "prod" }
+
 # -----------------------------------------------------------------------------
 # Control plane nodes (1 node for dev/small, or 3 nodes for HA Raft quorum)
 # -----------------------------------------------------------------------------

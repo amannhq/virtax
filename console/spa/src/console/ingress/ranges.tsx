@@ -20,7 +20,7 @@ export function Ranges({ place }: { place: Extract<Place, { at: "ranges" }> }) {
       <PageHeading
         title="Ranges"
         count={ranges.state === "ready" ? ranges.value.ranges.length : undefined}
-        says="The outside addresses the cluster uses, as set in its configuration. They are read-only here; whoever runs the cluster changes them in the configuration."
+        says="The outside addresses the cluster uses, set in its configuration. Read-only here."
       />
       <Behind since={ranges.behind} />
       <DataTable<Range>
@@ -39,7 +39,7 @@ export function Ranges({ place }: { place: Extract<Place, { at: "ranges" }> }) {
         open={(range) => go({ ...place, open: range.name })}
         empty={{
           title: "No ranges",
-          says: "A range is a set of outside addresses, used for public ports or for hosts. Ranges are set in the cluster's configuration, which currently names none, so nothing outside can reach a machine yet. Whoever runs the cluster can add ranges there.",
+          says: "A range is a set of outside addresses. None is configured, so nothing outside can reach a machine yet.",
         }}
         again={ranges.again}
       />

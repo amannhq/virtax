@@ -855,7 +855,18 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
             }
         };
         let done = match range {
-            Some((from, to)) => push_range(shared, layer, from, to).map(|()| Some((from, to))),
+            Some((from, to)) => {
+                let started = std::time::Instant::now();
+                let res = push_range(shared, layer, from, to);
+                crate::metered::pushed(
+                    match &res {
+                        Ok(()) => crate::metered::Moved::Bytes(to.saturating_sub(from)),
+                        Err(_) => crate::metered::Moved::Failed,
+                    },
+                    started,
+                );
+                res.map(|()| Some((from, to)))
+            }
             None => finish(shared, layer).map(|()| None),
         };
         match done {

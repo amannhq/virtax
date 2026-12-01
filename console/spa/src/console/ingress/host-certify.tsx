@@ -33,7 +33,7 @@ export function HostCertify({ host, done }: { host: Host; done: () => void }) {
         cancel={done}
         failure={failure}
       >
-        <Section title="Certificate" says="The host uses the new certificate from then on, without closing any connections. A certificate issued for this host alone is removed once the host uses another one.">
+        <Section title="Certificate" says="The host switches to the new certificate without closing connections. One issued only for this host is then removed.">
           <CertificateChoice
             holds={way}
             set={(next) => {

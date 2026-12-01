@@ -18,7 +18,7 @@ export function storeActions(store: SecretStore, open: (form: StoreForm) => void
       does: () => api.secret.removeStore({ store: store.id }),
       asks: {
         title: `Remove the secret store ${name}?`,
-        says: "The store and every secret in it are gone for good; their values cannot be got back from anywhere. A store is removed only when nothing refers to any of its secrets.",
+        says: "The store and its secrets are gone for good. It is removed only when nothing refers to its secrets.",
         confirm: "Remove store",
         typed: name,
       },
@@ -37,7 +37,7 @@ export function secretActions(store: SecretStore, secret: SecretName, open: (for
       does: () => api.secret.remove({ secret: { store: store.id, name: secret } }),
       asks: {
         title: `Remove the secret ${secret}?`,
-        says: "Its value is gone for good. A secret is removed only when nothing refers to it: no machine's variables or files, no certificate and no registry credentials.",
+        says: "Its value is gone for good. It is removed only when nothing refers to it.",
         confirm: "Remove secret",
         typed: secret,
       },
@@ -54,7 +54,7 @@ export function forEachSecret(store: SecretStore): ForEach<SecretName>[] {
       each: (secret) => api.secret.remove({ secret: { store: store.id, name: secret } }),
       asks: (count) => ({
         title: `Remove ${counted(count, "secret", "secrets")}?`,
-        says: "Their values are gone for good. A secret that something still refers to is not removed, and stays selected with what refers to it.",
+        says: "Their values are gone for good. A secret that something still refers to is not removed.",
         confirm: `Remove ${counted(count, "secret", "secrets")}`,
         typed: `${count}`,
       }),
@@ -70,7 +70,7 @@ export const forEachStore: ForEach<SecretStore>[] = [
     each: (store) => api.secret.removeStore({ store: store.id }),
     asks: (count) => ({
       title: `Remove ${counted(count, "secret store", "secret stores")}?`,
-      says: "The stores and every secret in them are gone for good. A store with a secret that something refers to is not removed, and the notice says which.",
+      says: "The stores and their secrets are gone for good. A store with a secret that something refers to is not removed.",
       confirm: `Remove ${counted(count, "store", "stores")}`,
       typed: `${count}`,
     }),

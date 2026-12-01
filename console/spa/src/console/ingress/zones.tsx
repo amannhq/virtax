@@ -63,7 +63,7 @@ export function Zones({ place }: { place: Extract<Place, { at: "zones" }> }) {
         seen={seen(zones.state === "ready" ? zones.value.zones : [])}
         empty={{
           title: "No zones yet",
-          says: "A zone is a domain, such as example.com, that the cluster answers DNS for. Hosts with names in it have their records kept for them, and certificates for its names, including wildcards, can be proved over DNS. To hand a zone to the cluster, add name server records in the zone above it.",
+          says: "A zone is a domain the cluster answers DNS for. Hosts in it get their records and certificates automatically.",
           first: { label: "New zone", does: () => go({ at: "zones", open: "new" }) },
         }}
         again={zones.again}

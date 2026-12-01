@@ -40,7 +40,7 @@ export function GatewaySheet({ id, doing: opening }: { id: GatewayId; doing?: Ga
   const waits = {
     phase: held.phase,
     waiting: (
-      <Section title="Connect" says="Use any SSH client, from a computer that has the private key for one of the keys below. sftp, scp and port forwarding work the same way.">
+      <Section title="Connect" says="Use any SSH client with the private key for one of the keys below. sftp, scp and forwarding work too.">
         <Details of={undefined} fields={{ Address: () => "", Machine: () => "", "Answered by": () => "", "Host key": () => "", "Allowed from": () => "" }} />
       </Section>
     ),
@@ -94,7 +94,7 @@ export function GatewaySheet({ id, doing: opening }: { id: GatewayId; doing?: Ga
     >
       <Behind since={gateway.behind} />
       <div className="flex flex-col gap-xl">
-        <Section title="Connect" says="Use any SSH client, from a computer that has the private key for one of the keys below. sftp, scp and port forwarding work the same way.">
+        <Section title="Connect" says="Use any SSH client with the private key for one of the keys below. sftp, scp and forwarding work too.">
           <div className="flex flex-col gap-m">
             <div className="max-w-[320px]">
               <TextField label="As the user inside the machine" holds={user} set={setTyped} hint="The key must allow this user, and the user must exist in the machine." mono />
@@ -102,7 +102,7 @@ export function GatewaySheet({ id, doing: opening }: { id: GatewayId; doing?: Ga
             <CopyText value={line} showing="block" />
           </div>
         </Section>
-        <Section title="Host key" says="The gateway's own key. Your SSH client shows this fingerprint the first time it connects; check that the two match. The key stays the same for as long as the gateway exists, wherever it points.">
+        <Section title="Host key" says="The gateway's own key. Your SSH client shows this fingerprint on first connect; check that they match.">
           <Details
             of={it.hostKey}
             fields={{
@@ -210,7 +210,7 @@ export function GatewaySheet({ id, doing: opening }: { id: GatewayId; doing?: Ga
             select={setSelected}
             empty={{
               title: "No keys yet",
-              says: "Nobody can sign in until a key is added. Add the public key of a person or a program, such as the line in ~/.ssh/id_ed25519.pub.",
+              says: "Nobody can sign in until a key is added. Add a public key, such as the line in ~/.ssh/id_ed25519.pub.",
               first: { label: "Add a key", does: () => open("authorize") },
             }}
             again={gateway.again}

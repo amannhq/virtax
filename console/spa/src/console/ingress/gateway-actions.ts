@@ -23,7 +23,7 @@ export function gatewayActions(gateway: Gateway, open: (form: GatewayForm) => vo
       does: () => api.gateway.point({ gateway: gateway.id }),
       asks: {
         title: `Point ${name} at nothing?`,
-        says: "Every sign-in is refused from now on, and the sessions open in the machine are ended. The gateway keeps its port, its host key and its keys, so it can be pointed at a machine again.",
+        says: "Every sign-in is refused and open sessions are ended. The gateway keeps its port, host key and keys.",
         confirm: "Point at nothing",
       },
       done: `${name} points at nothing`,
@@ -35,7 +35,7 @@ export function gatewayActions(gateway: Gateway, open: (form: GatewayForm) => vo
       does: () => api.gateway.remove({ gateway: gateway.id }),
       asks: {
         title: `Remove ${name}?`,
-        says: `The gateway is gone with its host key and its keys, its sessions are ended, and ${gateway.address}:${gateway.port} goes back to its range. A new gateway gets a new host key, which clients that knew this one will not trust.`,
+        says: `The gateway, its host key and its keys are gone; ${gateway.address}:${gateway.port} goes back to its range. A new gateway has a new host key.`,
         confirm: "Remove gateway",
         typed: `${gateway.port}`,
       },

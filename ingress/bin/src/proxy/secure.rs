@@ -170,6 +170,7 @@ async fn hosted(
     learned: Learned,
     name: DnsName,
 ) -> Result<(), Refused> {
+    let _active = crate::metered::Active::enter(crate::metered::Kind::Host);
     let preface = Preface::of(host.proxy_protocol, ends);
     match &host.mode {
         Mode::Pass => {

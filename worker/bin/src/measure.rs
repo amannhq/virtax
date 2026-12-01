@@ -134,6 +134,7 @@ pub async fn measure<C: Cluster>(cluster: Arc<C>, stop: CancellationToken, putti
             put_away_room: away.map(|(_, room)| room),
         };
         before = after;
+        crate::metered::usage(&usage);
         cluster.usage(usage).await;
     }
 }

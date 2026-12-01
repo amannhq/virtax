@@ -73,7 +73,7 @@ export function WriteFile({ machine, where, back }: { machine: Placed; where?: s
         <TextField label="Name in the machine" holds={name} set={setName} hint="If you type a path, any missing directories along it are made too." mono />
         <TextField label="Permissions" holds={mode} set={setMode} example="0644" hint="In octal. An existing file keeps its permissions unless you set them; a new file gets 0644." optional mono />
         <Callout tone="note" title="This replaces any existing file with the same name">
-          The new contents replace the old ones in a single step, so anything reading the file sees either the old version or the new one, never a mix. If the write is interrupted, the file is left unchanged.
+          The file is replaced in one step: readers see the old version or the new one, never a mix.
         </Callout>
         {sent !== undefined && chosen && (
           <p className="text-body text-muted tabular-nums">

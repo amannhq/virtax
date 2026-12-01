@@ -96,7 +96,7 @@ export function NetworkSheet({ id }: { id: NetworkId }) {
               open={(row) => go({ at: "machines", open: row.machine.id, tab: "devices" })}
               empty={{
                 title: "No machine is on this network",
-                says: "A machine joins a network with a net, added when the machine is made or plugged in later from the machine's Devices.",
+                says: "A machine joins with a net, added when it is made or plugged in later.",
               }}
               again={machines.again}
             />

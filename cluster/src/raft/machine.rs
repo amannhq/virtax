@@ -184,6 +184,7 @@ impl RaftStateMachine<Types> for Machine {
                     agreed.push(Agreed {
                         change,
                         at: Position(at),
+                        trace: proposal.trace.map(Into::into),
                     });
                     Some(outcome)
                 }

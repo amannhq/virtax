@@ -110,7 +110,7 @@ export function DiskFields({ draft, set }: Change) {
             "Boot disk",
             draft.boot.by === "same" ? "same" : "copy",
             (use) => set({ ...draft, boot: use === "same" ? { by: "same" } : { by: "copy" } }),
-            "A copy shares the point's contents and copies no data. The disk itself can be used only when nothing has written to it since.",
+            "A copy shares the point's contents. The disk itself works only if nothing wrote to it since.",
           )}
           {draft.linedUp.map((device, at) => device.kind === "block" && <div key={device.name}>{sameOrCopy(`Disk ${device.name}`, device.use, (use) => lined(at, { ...device, use }))}</div>)}
         </div>

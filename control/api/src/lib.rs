@@ -37,6 +37,8 @@ pub mod disk {
 
 pub const PORT: u16 = 7400;
 
+pub const METHODS: &[(&str, &[&str])] = include!(concat!(env!("OUT_DIR"), "/methods.rs"));
+
 pub mod proof {
     use tonic::metadata::{Ascii, MetadataMap, MetadataValue};
 

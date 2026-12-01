@@ -137,7 +137,7 @@ export function Files({ machine, path }: { machine: Placed; path?: string }) {
     },
     asks: (count) => ({
       title: `Remove ${counted(count, "entry", "entries")} from ${name}?`,
-      says: "Files and symlinks are removed, and directories are removed with everything in them. Removing a symlink does not affect what it points to. Anything removed inside a machine cannot be recovered.",
+      says: "Directories are removed with everything in them. Nothing removed inside a machine can be recovered.",
       confirm: `Remove ${counted(count, "entry", "entries")}`,
       typed: `${count}`,
     }),
@@ -171,7 +171,7 @@ export function Files({ machine, path }: { machine: Placed; path?: string }) {
           </Button>
         </div>
       </div>
-      <p className="text-body text-muted">{`The files as ${name}'s user sees them: the same files its command reads and writes. Directories open in place; files open in a sheet.`}</p>
+      <p className="text-body text-muted">{`The files as ${name}'s user sees them. Directories open in place, files in a sheet.`}</p>
       <DataTable<Entry>
         rows={entries}
         noun={["entry", "entries"]}

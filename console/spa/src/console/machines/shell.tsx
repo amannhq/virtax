@@ -63,7 +63,7 @@ export function Shell({ machine }: { machine: Placed }) {
   if (session === undefined) {
     return (
       <div className="flex max-w-form flex-col gap-xl">
-        <p className="text-body text-muted">Run a command inside the machine with a terminal, such as a shell. It runs alongside the machine's own command, with the machine's variables.</p>
+        <p className="text-body text-muted">Run a command inside the machine, such as a shell. It gets the machine's variables.</p>
         <CommandField label="Command" holds={command} set={setCommand} />
         <TextField label="As user" holds={user} set={setUser} example="root" optional mono />
         <div>

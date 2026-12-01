@@ -416,6 +416,7 @@ impl FakeWorker {
             .send(TalkRequest {
                 from_worker: Some(talk_request::FromWorker::Ordered(Ordered {
                     order: Some(order),
+                    trace: None,
                 })),
             })
             .expect("the fixture works");
@@ -1400,6 +1401,7 @@ async fn an_order_that_cannot_be_carried_out_is_told_failed_and_told_again_on_a_
             volume: "never-warmed".to_owned(),
             live: "never-live".to_owned(),
         })),
+        trace: None,
     };
     worker.order(freeze.order.clone().expect("an order"));
     let told::Told::Failed(failed) = worker.told().await else {
@@ -1412,6 +1414,7 @@ async fn an_order_that_cannot_be_carried_out_is_told_failed_and_told_again_on_a_
         order: Some(ordered::Order::Warm(virtax_storage::OrderWarm {
             volume: String::new(),
         })),
+        trace: None,
     };
     worker.order(unreadable.order.clone().expect("an order"));
     let told::Told::Failed(failed) = worker.told().await else {

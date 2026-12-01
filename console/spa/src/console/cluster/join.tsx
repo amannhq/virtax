@@ -37,7 +37,7 @@ export function JoinNode() {
         }}
       >
         <Callout tone="note" title="Before you add a node">
-          Adding a node makes it a learning member of the cluster: from then on, the leader sends it every change. The node must already be set up and running with the cluster's configuration, including the node key. Without the key, it cannot learn the cluster's state or report anything to it. Control nodes are not added here; they are named in the configuration.
+          The node must already run with the cluster's configuration and node key. Control nodes are not added here.
         </Callout>
         <Section title="Node">
           <div className="flex flex-col gap-l">

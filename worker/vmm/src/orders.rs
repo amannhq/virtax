@@ -48,6 +48,7 @@ struct Shared {
     changes: watch::Sender<proto::HoldingAnswer>,
     out: mpsc::UnboundedSender<Vec<u8>>,
     runs: std::sync::atomic::AtomicU64,
+    telemetry: Option<virtax_program::telemetry::VmmSink>,
 }
 
 #[derive(Clone)]
@@ -190,6 +191,15 @@ impl Held {
 
 impl Orders {
     pub fn new(storage: Storage, assets: PathBuf, stopping: CancellationToken) -> Self {
+        Self::with_telemetry(storage, assets, stopping, None)
+    }
+
+    pub fn with_telemetry(
+        storage: Storage,
+        assets: PathBuf,
+        stopping: CancellationToken,
+        telemetry: Option<virtax_program::telemetry::VmmSink>,
+    ) -> Self {
         let (out, mut written) = mpsc::unbounded_channel::<Vec<u8>>();
         let (console, _) = broadcast::channel(CONSOLE_BACKLOG);
         let forwarding = console.clone();
@@ -211,6 +221,7 @@ impl Orders {
                 changes,
                 out,
                 runs: std::sync::atomic::AtomicU64::new(0),
+                telemetry,
             }),
             console,
             stopping,
@@ -530,6 +541,9 @@ impl vmm_server::Vmm for Orders {
             assets: None,
             channel: None,
         };
+        if let Some(sink) = &self.shared.telemetry {
+            sink.set_machine(Some(held.machine.id.as_str().to_owned()));
+        }
         let reply = busy(&held);
         *holding = Holding::Busy(Box::new(held));
         self.shared.publish(&holding);
@@ -740,7 +754,36 @@ impl vmm_server::Vmm for Orders {
                 }
             }
         };
-        crate::call::call(channel, request.into_inner()).await
+        let parent = request
+            .extensions()
+            .get::<virtax_program::telemetry::grpc::ExtractedContext>()
+            .map(|cx| cx.0.clone());
+        crate::call::call_with_parent(channel, request.into_inner(), parent).await
+    }
+
+    async fn telemetry(
+        &self,
+        request: Request<proto::TelemetryRequest>,
+    ) -> Result<Response<Answers<proto::TelemetryBatch>>, Status> {
+        let req = request.into_inner();
+        let Some(sink) = &self.shared.telemetry else {
+            return Ok(Response::new(Box::pin(tokio_stream::empty())));
+        };
+        let rx = sink.subscribe(req.traces, req.logs);
+        let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(|batch| {
+            Ok(proto::TelemetryBatch {
+                kind: match batch.kind {
+                    virtax_program::telemetry::BatchKind::Traces => {
+                        proto::telemetry_batch::Kind::Traces as i32
+                    }
+                    virtax_program::telemetry::BatchKind::Logs => {
+                        proto::telemetry_batch::Kind::Logs as i32
+                    }
+                },
+                bytes: batch.bytes,
+            })
+        });
+        Ok(Response::new(Box::pin(stream)))
     }
 
     async fn gain(

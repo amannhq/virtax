@@ -6,7 +6,7 @@ use crate::proto::{self as wire, workers_server::Workers};
 
 pub type Client = wire::workers_client::WorkersClient<
     tonic::service::interceptor::InterceptedService<
-        tonic::transport::Channel,
+        virtax_program::telemetry::grpc::GrpcClientService<tonic::transport::Channel>,
         virtax_cluster::proof::Carry,
     >,
 >;

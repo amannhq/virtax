@@ -25,6 +25,7 @@ async fn a_control_node_that_cannot_be_reached_never_took_the_change() {
         .propose(ProposeRequest {
             from: String::from("ctl-1"),
             change: None,
+            trace: None,
         })
         .await
         .unwrap_err();

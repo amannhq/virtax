@@ -23,7 +23,7 @@ export function hostActions(host: Host, open: (form: HostForm) => void): (Action
           does: () => api.host.proxyProtocol({ host: host.id, on: true }),
           asks: {
             title: `Send the PROXY header for ${name}?`,
-            says: "Each new connection to the machine starts with the header of the PROXY protocol, version 2, which carries the caller's address. A machine that does not expect the header cannot read those connections. Connections already open stay as they are.",
+            says: "New connections start with a PROXY protocol v2 header carrying the caller's address. A machine that does not expect it cannot read them.",
             confirm: "Send the header",
           },
           done: `New connections to the machine behind ${name} start with the PROXY header`,
@@ -36,7 +36,7 @@ export function hostActions(host: Host, open: (form: HostForm) => void): (Action
       does: () => api.host.remove({ host: host.id }),
       asks: {
         title: `Remove ${name}?`,
-        says: "The host is gone, with the records the cluster kept for its name and the certificate that was issued for it alone. Every connection through it is cut, and the name no longer reaches the machine.",
+        says: "The host is gone, with its records and its own certificate. Its connections are cut and the name no longer reaches the machine.",
         confirm: "Remove host",
         typed: name,
       },

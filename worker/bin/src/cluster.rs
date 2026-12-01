@@ -76,6 +76,22 @@ pub trait Cluster: Send + Sync + 'static {
     fn peer(&self, _worker: &NodeName) -> Option<crate::peers::Client> {
         None
     }
+
+    fn triggered(
+        &self,
+        _of: &crate::triggers::Subject,
+        _through: u64,
+    ) -> impl Future<Output = Option<crate::triggers::Triggered>> + Send {
+        async { None }
+    }
+
+    fn keep_triggers(
+        &self,
+        _through: u64,
+        _relevant: &(dyn Fn(&crate::triggers::Subject) -> bool + Sync),
+    ) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 pub struct Local {
