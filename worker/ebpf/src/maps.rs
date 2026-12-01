@@ -1,9 +1,9 @@
 use aya_ebpf::bindings::{BPF_ANY, BPF_F_NO_PREALLOC};
 use aya_ebpf::helpers::bpf_ktime_get_ns;
 use aya_ebpf::macros::map;
-use aya_ebpf::maps::{Array, HashMap};
+use aya_ebpf::maps::{Array, HashMap, LruHashMap};
 use virtax_network_maps::{
-    Address, Config, Egress, Host, Net, PortKey, Reply, Tap, Trace, flags, host, most,
+    Address, Config, Egress, FlowKey, Host, Net, Tap, Through, Trace, flags, host, most,
 };
 
 #[map(name = "VIRTAX_NETS")]
@@ -21,8 +21,8 @@ static UNDERLAYS: HashMap<Address, Host> = HashMap::pinned(most::HOSTS, 0);
 #[map(name = "VIRTAX_SERVICES")]
 static SERVICES: HashMap<Address, u8> = HashMap::pinned(most::SERVICES, 0);
 
-#[map(name = "VIRTAX_REPLIES")]
-static REPLIES: HashMap<PortKey, Reply> = HashMap::pinned(most::PORTS, 0);
+#[map(name = "VIRTAX_FLOWS")]
+static FLOWS: LruHashMap<FlowKey, Through> = LruHashMap::pinned(most::FLOWS, 0);
 
 #[map(name = "VIRTAX_EGRESS")]
 static EGRESS: HashMap<Address, Egress> = HashMap::pinned(most::NETS, BPF_F_NO_PREALLOC);
@@ -64,9 +64,20 @@ pub fn is_this_host(address: Address) -> bool {
         || host(address).is_some_and(|host| host.kind == host::THIS)
 }
 
-pub fn reply(key: &PortKey) -> Option<Reply> {
+pub fn entered(key: &FlowKey, through: Address) {
+    let known = match FLOWS.get_ptr(key) {
+        // SAFETY: the pointer is the map's value for this key, valid for the program's run.
+        Some(at) => unsafe { (*at).ingress == through },
+        None => false,
+    };
+    if !known {
+        let _ = FLOWS.insert(key, &Through { ingress: through }, u64::from(BPF_ANY));
+    }
+}
+
+pub fn through(key: &FlowKey) -> Option<Address> {
     // SAFETY: as in net.
-    unsafe { REPLIES.get(key).copied() }
+    unsafe { FLOWS.get(key).map(|through| through.ingress) }
 }
 
 pub fn egress(address: Address) -> Option<&'static Egress> {

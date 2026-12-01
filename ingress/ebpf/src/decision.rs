@@ -2,7 +2,7 @@ use aya_ebpf::bindings::tcx_action_base::TCX_NEXT;
 use aya_ebpf::bindings::{TC_ACT_OK, TC_ACT_SHOT};
 use aya_ebpf::helpers::{bpf_redirect, bpf_redirect_neigh};
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::{Address, Config, Trace, reason, wrapped};
+use virtax_network_maps::{Address, Config, Trace, reason};
 
 use crate::{maps, wrap};
 
@@ -11,7 +11,6 @@ use crate::{maps, wrap};
 pub enum Reason {
     Blocked = reason::BLOCKED,
     NoRoute = reason::NO_ROUTE,
-    NotWrapped = reason::NOT_WRAPPED,
     UnknownSource = reason::UNKNOWN_SOURCE,
     Rewriting = reason::REWRITING,
     Wrapping = reason::WRAPPING,
@@ -68,14 +67,14 @@ impl Outcome {
         }
     }
 
-    pub fn wrap(ctx: &TcContext, config: &Config, remote: Address) -> Self {
-        match wrap::wrap(ctx, config, remote, wrapped::NORMAL) {
+    pub fn wrap(ctx: &TcContext, config: &Config, remote: Address, wrapped: u32) -> Self {
+        match wrap::wrap(ctx, config, remote, wrapped) {
             Ok(()) => Self {
                 action: redirect(config.tunnel),
                 trace: Trace {
                     ifindex: config.tunnel,
                     remote,
-                    wrapped: wrapped::NORMAL,
+                    wrapped,
                     ..Trace::default()
                 },
             },

@@ -453,21 +453,6 @@ fn apply_brings_every_map_the_routes_and_the_addresses_to_the_routes_given() {
         );
         let services: Vec<(Address, u8)> = ordered(&mut network, names::SERVICES);
         assert_eq!(services, [([10, 0, 0, 1], 1), ([10, 0, 0, 53], 1)]);
-        let replies: Vec<(maps::PortKey, maps::Reply)> = read(&mut network, names::REPLIES);
-        assert_eq!(
-            replies,
-            [(
-                maps::PortKey {
-                    address: [10, 1, 2, 3],
-                    port: 8080u16.to_be_bytes(),
-                    protocol: maps::protocol::TCP,
-                    _pad: 0
-                },
-                maps::Reply {
-                    ingress: INGRESS.octets()
-                },
-            )]
-        );
         let egress: Vec<(Address, maps::Egress)> = ordered(&mut network, names::EGRESS);
         let verdicts: Vec<_> = egress
             .iter()
@@ -515,7 +500,6 @@ fn apply_brings_every_map_the_routes_and_the_addresses_to_the_routes_given() {
             read::<Address, u8>(&mut network, names::SERVICES),
             [([10, 0, 0, 1], 1)]
         );
-        assert!(read::<maps::PortKey, maps::Reply>(&mut network, names::REPLIES).is_empty());
         assert_eq!(
             network.netlink.routes(device).expect("routes"),
             [Ipv4Addr::new(10, 1, 2, 4)]
@@ -620,6 +604,56 @@ fn a_move_holds_until_the_cluster_has_the_net_in_the_same_place() {
             ),
             Err(crate::Error::NoNet(_))
         ));
+    });
+}
+
+fn pin_a_map(path: &Path, key_size: u32, value_size: u32) {
+    const MAP_CREATE: libc::c_long = 0;
+    const OBJ_PIN: libc::c_long = 6;
+    const HASH: u32 = 1;
+    let mut create = [0u32; 32];
+    create[..4].copy_from_slice(&[HASH, key_size, value_size, 16]);
+    // SAFETY: create is a BPF_MAP_CREATE request of the size given, all zero but its type and sizes.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            MAP_CREATE,
+            create.as_mut_ptr(),
+            size_of_val(&create),
+        )
+    };
+    assert!(fd >= 0, "a map: {}", io::Error::last_os_error());
+    let name = CString::new(path.as_os_str().as_encoded_bytes()).expect("no NUL");
+    let mut pin = [0u64; 4];
+    pin[0] = name.as_ptr() as u64;
+    pin[1] = u64::try_from(fd).expect("a descriptor");
+    // SAFETY: pin is a BPF_OBJ_PIN request naming a live path and the map's descriptor.
+    let pinned =
+        unsafe { libc::syscall(libc::SYS_bpf, OBJ_PIN, pin.as_mut_ptr(), size_of_val(&pin)) };
+    assert_eq!(pinned, 0, "pinning: {}", io::Error::last_os_error());
+    // SAFETY: fd is the map's descriptor, owned here; the pin keeps the map.
+    unsafe { libc::close(i32::try_from(fd).expect("a descriptor")) };
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_pinned_map_of_another_layout_is_made_anew_and_one_no_longer_used_goes() {
+    isolated("layouts", |settings| {
+        let pins = settings.pins.clone();
+        std::fs::create_dir_all(&pins).expect("the pin directory");
+        pin_a_map(&pins.join(names::NETS), 4, 3);
+        pin_a_map(&pins.join(names::FLOWS), 8, 4);
+        pin_a_map(&pins.join("VIRTAX_REPLIES"), 8, 4);
+        let mut network = Network::open(settings).expect("the network opens over old pins");
+        let first = tap("vx-layouts");
+        network
+            .tap(&first, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        network.apply(&routes(&first)).expect("apply");
+        let nets: Vec<(Address, maps::Net)> = ordered(&mut network, names::NETS);
+        assert!(!nets.is_empty());
+        assert!(!pins.join("VIRTAX_REPLIES").exists());
+        assert!(pins.join(names::FLOWS).exists());
     });
 }
 

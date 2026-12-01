@@ -8,7 +8,7 @@ use std::time::Duration;
 use aya::maps::{Array, HashMap as Table, MapData, MapError};
 use aya::programs::links::{FdLink, LinkOrder, PinnedLink};
 use aya::programs::tc::{SchedClassifier, SchedClassifierLink, TcAttach, TcAttachType};
-use aya::{Ebpf, EbpfLoader, Pod};
+use aya::{Ebpf, EbpfError, EbpfLoader, Pod};
 use tracing::{debug, info, warn};
 use virtax_network_maps::{self as maps, Address, GENEVE_PORT, MOST_NAME_SERVERS, names};
 
@@ -27,14 +27,15 @@ const MAPS: [&str; 12] = [
     names::HOSTS,
     names::UNDERLAYS,
     names::SERVICES,
-    names::REPLIES,
+    names::FLOWS,
     names::PUBLIC,
-    names::BACK,
+    names::ENTERED,
     names::EGRESS,
     names::SEEN,
     names::CONFIG,
     names::TRACE,
 ];
+const GONE: [&str; 2] = ["VIRTAX_REPLIES", "VIRTAX_BACK"];
 pub(crate) const TAPS: &str = "taps";
 
 #[derive(Clone, Copy, Debug)]
@@ -241,7 +242,7 @@ impl Network {
         if self.edge.is_none() && !routes.public.is_empty() {
             return Err(Error::NoEdge);
         }
-        let (public, back) = entries::public_ports(&routes.public)?;
+        let public = entries::public_ports(&routes.public)?;
         let mut nets = HashMap::new();
         let mut egresses = HashMap::new();
         let mut untapped = None;
@@ -288,19 +289,6 @@ impl Network {
             .chain(routes.services.iter().copied())
             .map(|address| (address.octets(), 1))
             .collect();
-        let replies: HashMap<maps::PortKey, maps::Reply> = routes
-            .replies
-            .iter()
-            .map(|reply| {
-                (
-                    entries::port_key(reply.address, reply.port, reply.protocol),
-                    maps::Reply {
-                        ingress: reply.ingress.octets(),
-                    },
-                )
-            })
-            .collect();
-
         bring(&mut self.ebpf, names::NETS, &nets, entries::replaces)?;
         bring(&mut self.ebpf, names::EGRESS, &egresses, entries::always)?;
         bring(&mut self.ebpf, names::HOSTS, &hosts, entries::always)?;
@@ -311,9 +299,7 @@ impl Network {
             entries::always,
         )?;
         bring(&mut self.ebpf, names::SERVICES, &services, entries::always)?;
-        bring(&mut self.ebpf, names::REPLIES, &replies, entries::always)?;
         if let Some(edge) = &mut self.edge {
-            bring(edge, names::BACK, &back, entries::always)?;
             bring(edge, names::PUBLIC, &public, entries::always)?;
         }
 
@@ -447,7 +433,7 @@ impl Network {
         for program in Program::PINNED {
             unpin(&self.settings.pins.join(program.name()))?;
         }
-        for name in MAPS {
+        for name in MAPS.iter().chain(&GONE) {
             unpin(&self.settings.pins.join(name))?;
         }
         for directory in [&taps, &self.settings.pins] {
@@ -463,12 +449,34 @@ impl Network {
 }
 
 fn load(pins: &Path, object: &[u8], programs: &[Program]) -> Result<Ebpf, Error> {
-    let paths: Vec<(&str, PathBuf)> = MAPS.iter().map(|name| (*name, pins.join(name))).collect();
-    let mut loader = EbpfLoader::new();
-    for (name, path) in &paths {
-        loader.map_pin_path(name, path.as_path());
+    for name in GONE {
+        unpin(&pins.join(name))?;
     }
-    let mut ebpf = loader.load(object).map_err(Error::Load)?;
+    let paths: Vec<(&str, PathBuf)> = MAPS.iter().map(|name| (*name, pins.join(name))).collect();
+    let mut replaced = Vec::new();
+    let mut ebpf = loop {
+        let mut loader = EbpfLoader::new();
+        for (name, path) in &paths {
+            loader.map_pin_path(name, path.as_path());
+        }
+        match loader.load(object) {
+            Ok(ebpf) => break ebpf,
+            Err(EbpfError::MapError(MapError::IncompatiblePinnedMap {
+                name,
+                property,
+                expected,
+                actual,
+            })) if !replaced.contains(&name) => {
+                warn!(
+                    map = name,
+                    property, expected, actual, "a pinned map of another layout: made anew"
+                );
+                unpin(&pins.join(&name))?;
+                replaced.push(name);
+            }
+            Err(source) => return Err(Error::Load(source)),
+        }
+    };
     for program in programs {
         classifier(&mut ebpf, *program)?
             .load()
@@ -508,7 +516,7 @@ fn take_the_edge_away(pins: &Path) -> Result<(), Error> {
             info!(program = program.name(), "no edge: detached");
         }
     }
-    for name in [names::PUBLIC, names::BACK] {
+    for name in [names::PUBLIC, names::ENTERED] {
         let path = pins.join(name);
         if path.exists() {
             unpin(&path)?;

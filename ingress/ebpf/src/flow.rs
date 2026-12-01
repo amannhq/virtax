@@ -1,6 +1,6 @@
 use aya_ebpf::bindings::{BPF_F_MARK_MANGLED_0, BPF_F_PSEUDO_HDR};
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::{Address, Hardware, PortKey, protocol};
+use virtax_network_maps::{Address, Back, FlowKey, Hardware, PortKey, protocol};
 
 const IPV4: [u8; 2] = [0x08, 0x00];
 const ETHERNET: usize = 14;
@@ -138,11 +138,14 @@ impl Flow {
     }
 
     pub const fn key(&self, end: End) -> PortKey {
-        let point = self.point(end);
+        Self::key_of(self.point(end), self.transport)
+    }
+
+    pub const fn key_of(point: Point, transport: Transport) -> PortKey {
         PortKey {
             address: point.address,
             port: point.port,
-            protocol: self.transport.protocol(),
+            protocol: transport.protocol(),
             _pad: 0,
         }
     }
@@ -175,6 +178,25 @@ impl Flow {
         .map_err(|_| ())?;
         ctx.store(address, &to.address, 0).map_err(|_| ())?;
         ctx.store(port, &to.port, 0).map_err(|_| ())
+    }
+}
+
+pub const fn flow_key(machine: Point, caller: Point, transport: Transport) -> FlowKey {
+    FlowKey {
+        machine: machine.address,
+        caller: caller.address,
+        machine_port: machine.port,
+        caller_port: caller.port,
+        protocol: transport.protocol(),
+        _pad: [0; 3],
+    }
+}
+
+pub const fn back(public: Point) -> Back {
+    Back {
+        address: public.address,
+        port: public.port,
+        _pad: [0; 2],
     }
 }
 

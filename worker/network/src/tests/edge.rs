@@ -90,14 +90,6 @@ fn entry(to: Target, from: Option<Vec<maps::Block>>) -> maps::Public {
     entry
 }
 
-fn back(port: u16) -> maps::Back {
-    maps::Back {
-        address: PUBLIC.octets(),
-        port: port.to_be_bytes(),
-        _pad: [0; 2],
-    }
-}
-
 fn edge(network: &mut Network) -> &mut Ebpf {
     network.edge.as_mut().expect("the edge is loaded")
 }
@@ -136,7 +128,7 @@ fn an_edge_runs_back_out_before_from_other_hosts_and_at_the_edge_on_its_card_wit
             attached(index, TcAttachType::Ingress),
             [kernel_name("at_the_edge")]
         );
-        for name in ["at_the_edge", "back_out", names::PUBLIC, names::BACK] {
+        for name in ["at_the_edge", "back_out", names::PUBLIC, names::ENTERED] {
             assert!(pins.join(name).exists(), "{name} is pinned");
         }
 
@@ -234,7 +226,7 @@ fn reopening_keeps_the_edge_in_order_moves_it_to_a_new_card_and_takes_it_away_wi
             attached(tunnel, TcAttachType::Ingress),
             [kernel_name("from_other_hosts")]
         );
-        for name in ["at_the_edge", "back_out", names::PUBLIC, names::BACK] {
+        for name in ["at_the_edge", "back_out", names::PUBLIC, names::ENTERED] {
             assert!(!pins.join(name).exists(), "{name} is gone");
         }
         given.public.clear();
@@ -290,14 +282,6 @@ fn apply_brings_the_public_ports_and_their_way_back_to_the_routes_given() {
                 ),
             ]
         );
-        assert_eq!(
-            sorted::<maps::Back>(&mut network, names::BACK),
-            [
-                (key(MACHINE, 22, maps::protocol::TCP), back(22)),
-                (key(MACHINE, 8443, maps::protocol::TCP), back(443)),
-                (key(OTHER_MACHINE, 5353, maps::protocol::UDP), back(53)),
-            ]
-        );
 
         given.public.remove(1);
         given.public[0] = public(
@@ -317,12 +301,7 @@ fn apply_brings_the_public_ports_and_their_way_back_to_the_routes_given() {
                 entry(target(MACHINE, 9443), Some(vec![callers])),
             ),
         ];
-        let way_back = [
-            (key(MACHINE, 22, maps::protocol::TCP), back(22)),
-            (key(MACHINE, 9443, maps::protocol::TCP), back(443)),
-        ];
         assert_eq!(sorted::<maps::Public>(&mut network, names::PUBLIC), changed);
-        assert_eq!(sorted::<maps::Back>(&mut network, names::BACK), way_back);
 
         let mut crowded = given.clone();
         crowded.public[1].from = Some(vec![self::callers(); MOST_BLOCKS + 1]);
@@ -337,23 +316,25 @@ fn apply_brings_the_public_ports_and_their_way_back_to_the_routes_given() {
         let mut twice = given.clone();
         twice
             .public
-            .push(public(8080, Transport::Tcp, target(MACHINE, 9443), None));
-        assert!(matches!(
-            network.apply(&twice),
-            Err(Error::TargetTwice { port: 9443, .. })
-        ));
-        twice.public[2] = public(443, Transport::Tcp, target(MACHINE, 80), None);
+            .push(public(443, Transport::Tcp, target(MACHINE, 80), None));
         assert!(matches!(
             network.apply(&twice),
             Err(Error::PublicTwice { port: 443, .. })
         ));
         assert_eq!(sorted::<maps::Public>(&mut network, names::PUBLIC), changed);
-        assert_eq!(sorted::<maps::Back>(&mut network, names::BACK), way_back);
+
+        let mut one_target = given.clone();
+        one_target
+            .public
+            .push(public(8080, Transport::Tcp, target(MACHINE, 9443), None));
+        network
+            .apply(&one_target)
+            .expect("two public ports may point at one target");
+        assert_eq!(sorted::<maps::Public>(&mut network, names::PUBLIC).len(), 3);
 
         given.public.clear();
         network.apply(&given).expect("apply with no public port");
         assert!(sorted::<maps::Public>(&mut network, names::PUBLIC).is_empty());
-        assert!(sorted::<maps::Back>(&mut network, names::BACK).is_empty());
     });
 }
 

@@ -3,7 +3,7 @@ use core::mem::size_of;
 use aya_ebpf::EbpfContext;
 use aya_ebpf::bindings::__sk_buff;
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::{Address, Hardware, protocol};
+use virtax_network_maps::{Address, FlowKey, Hardware, protocol};
 
 pub const IPV4: [u8; 2] = [0x08, 0x00];
 pub const ARP: [u8; 2] = [0x08, 0x06];
@@ -114,6 +114,12 @@ impl Frame {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum End {
+    Source,
+    Destination,
+}
+
 pub struct Packet {
     pub frame: Frame,
     pub ip: &'static mut Ipv4,
@@ -121,6 +127,32 @@ pub struct Packet {
 }
 
 impl Packet {
+    pub fn flow(&self, machine: End) -> Option<FlowKey> {
+        let ports = self.ports()?;
+        let (machine, machine_port, caller, caller_port) = match machine {
+            End::Source => (
+                self.ip.source,
+                ports.source,
+                self.ip.destination,
+                ports.destination,
+            ),
+            End::Destination => (
+                self.ip.destination,
+                ports.destination,
+                self.ip.source,
+                ports.source,
+            ),
+        };
+        Some(FlowKey {
+            machine,
+            caller,
+            machine_port,
+            caller_port,
+            protocol: self.ip.protocol,
+            _pad: [0; 3],
+        })
+    }
+
     pub fn ports(&self) -> Option<Ports> {
         let carries = matches!(self.ip.protocol, protocol::TCP | protocol::UDP);
         let first = u16::from_be_bytes(self.ip.fragment) & FRAGMENT_OFFSET == 0;

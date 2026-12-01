@@ -1,10 +1,10 @@
 use aya_ebpf::EbpfContext;
 use aya_ebpf::bindings::__sk_buff;
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::Config;
+use virtax_network_maps::{Config, wrapped};
 
 use crate::decision::{Outcome, Reason};
-use crate::flow::{End, Flow, Point, readdress};
+use crate::flow::{End, Flow, Point, flow_key, readdress};
 use crate::route::{self, Route};
 use crate::{maps, wrap};
 
@@ -16,19 +16,27 @@ fn decide(ctx: &TcContext, config: &Config) -> Outcome {
     let Some(flow) = Flow::read(ctx) else {
         return Outcome::next();
     };
-    let Some(back) = maps::back(&flow.key(End::Source)) else {
+    let Some(wrapping) = wrap::wrapper(ctx, config) else {
         return Outcome::next();
     };
-    let Some(wrapper) = wrap::wrapper(ctx, config) else {
-        return Outcome::drop(Reason::NotWrapped);
-    };
-    if !maps::is_underlay(wrapper) {
+    if wrapping.wrapped != wrapped::PUBLIC {
+        return Outcome::next();
+    }
+    if !maps::is_underlay(wrapping.source) {
         return Outcome::drop(Reason::UnknownSource);
     }
+    let Some(back) = maps::back(&flow_key(flow.source, flow.destination, flow.transport)) else {
+        return Outcome::drop(Reason::NoRoute);
+    };
     let public = Point {
         address: back.address,
         port: back.port,
     };
+    let still = maps::public(&Flow::key_of(public, flow.transport))
+        .is_some_and(|port| port.address == flow.source.address && port.port == flow.source.port);
+    if !still {
+        return Outcome::drop(Reason::NoRoute);
+    }
     let Some(route) = route::out(ctx, arrived(ctx), &flow, public) else {
         return Outcome::drop(Reason::NoRoute);
     };

@@ -14,6 +14,7 @@ pub const fn hardware(address: Address) -> Hardware {
 pub mod wrapped {
     pub const NORMAL: u32 = 1;
     pub const SENT_ON: u32 = 2;
+    pub const PUBLIC: u32 = 3;
 }
 
 pub mod place {
@@ -62,8 +63,19 @@ pub struct PortKey {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FlowKey {
+    pub machine: Address,
+    pub caller: Address,
+    pub machine_port: [u8; 2],
+    pub caller_port: [u8; 2],
+    pub protocol: u8,
+    pub _pad: [u8; 3],
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Reply {
+pub struct Through {
     pub ingress: Address,
 }
 
@@ -154,9 +166,9 @@ pub mod names {
     pub const HOSTS: &str = "VIRTAX_HOSTS";
     pub const UNDERLAYS: &str = "VIRTAX_UNDER";
     pub const SERVICES: &str = "VIRTAX_SERVICES";
-    pub const REPLIES: &str = "VIRTAX_REPLIES";
+    pub const FLOWS: &str = "VIRTAX_FLOWS";
     pub const PUBLIC: &str = "VIRTAX_PUBLIC";
-    pub const BACK: &str = "VIRTAX_BACK";
+    pub const ENTERED: &str = "VIRTAX_ENTERED";
     pub const EGRESS: &str = "VIRTAX_EGRESS";
     pub const SEEN: &str = "VIRTAX_SEEN";
     pub const CONFIG: &str = "VIRTAX_CONFIG";
@@ -169,6 +181,7 @@ pub mod most {
     pub const HOSTS: u32 = 4_096;
     pub const SERVICES: u32 = 256;
     pub const PORTS: u32 = 65_536;
+    pub const FLOWS: u32 = 262_144;
 }
 
 pub mod reason {
@@ -202,7 +215,7 @@ pub struct Trace {
 
 #[cfg(feature = "user")]
 mod user {
-    use super::{Back, Config, Egress, Host, Net, PortKey, Public, Reply, Tap, Trace};
+    use super::{Back, Config, Egress, FlowKey, Host, Net, PortKey, Public, Tap, Through, Trace};
 
     macro_rules! pod {
         ($($t:ty),*) => {$(
@@ -212,6 +225,6 @@ mod user {
     }
 
     pod!(
-        Net, Tap, Host, PortKey, Reply, Public, Back, Egress, Config, Trace
+        Net, Tap, Host, PortKey, FlowKey, Through, Public, Back, Egress, Config, Trace
     );
 }

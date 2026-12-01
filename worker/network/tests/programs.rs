@@ -7,9 +7,8 @@ use aya::programs::SchedClassifier;
 use aya::{Ebpf, EbpfLoader, Pod};
 use tempfile::TempDir;
 use virtax_network_maps::{
-    Address, Block, Config, Egress, Hardware, Host, MOST_NAME_SERVERS, MOST_RULES, Net, PortKey,
-    Reply, Rule, Tap, Trace, flags, hardware, host, names, place, protocol, reason, verdict,
-    wrapped,
+    Address, Block, Config, Egress, Hardware, Host, MOST_NAME_SERVERS, MOST_RULES, Net, Rule, Tap,
+    Trace, flags, hardware, host, names, place, protocol, reason, verdict, wrapped,
 };
 
 // The TC actions of linux/pkt_cls.h.
@@ -231,16 +230,6 @@ impl Kernel {
         let mut services = self.hash::<Address, u8>(names::SERVICES);
         services.insert(&GATEWAY, &1, 0).expect("service");
         services.insert(&SERVICE, &1, 0).expect("service");
-
-        let published = PortKey {
-            address: SENDER,
-            port: PUBLISHED_PORT.to_be_bytes(),
-            protocol: protocol::TCP,
-            _pad: 0,
-        };
-        self.hash::<PortKey, Reply>(names::REPLIES)
-            .insert(&published, &Reply { ingress: INGRESS }, 0)
-            .expect("reply");
     }
 
     fn hash<K: Pod, V: Pod>(&mut self, name: &str) -> HashMap<&mut MapData, K, V> {
@@ -708,23 +697,109 @@ fn to_another_host_is_wrapped_to_it() {
     );
 }
 
+fn call(caller: Address, port: u16, protocol: u8) -> Vec<u8> {
+    let transport = match protocol {
+        protocol::UDP => udp(port, PUBLISHED_PORT, &[0; 8]),
+        _ => tcp(port, PUBLISHED_PORT),
+    };
+    frame(
+        [0x02, 0, 0, 0, 0, 0x99],
+        [0x02, 0, 0, 0, 0, 0x98],
+        ETHERNET_IPV4,
+        &ipv4(caller, SENDER, protocol, &transport),
+    )
+}
+
+fn answer(caller: Address, port: u16, protocol: u8) -> Vec<u8> {
+    let transport = match protocol {
+        protocol::UDP => udp(PUBLISHED_PORT, port, &[0; 8]),
+        _ => tcp(PUBLISHED_PORT, port),
+    };
+    from_machine(SENDER, caller, protocol, &transport)
+}
+
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
-fn a_reply_from_a_published_port_is_wrapped_to_the_ingress_node() {
+fn an_answer_goes_back_to_the_ingress_node_the_call_came_through_whoever_called() {
     let mut kernel = Kernel::new();
-    let reply = from_machine(SENDER, OUTSIDE, protocol::TCP, &tcp(PUBLISHED_PORT, 51000));
-    wrapped_to(
-        &kernel.sent_by_the_machine(&reply),
+    for caller in [OUTSIDE, OTHER_WORKER, INGRESS] {
+        let run = kernel.sent_by_another_host(
+            &call(caller, 51000, protocol::TCP),
+            INGRESS,
+            wrapped::PUBLIC,
+        );
+        redirected(&run, LOOPBACK);
+        wrapped_to(
+            &kernel.sent_by_the_machine(&answer(caller, 51000, protocol::TCP)),
+            INGRESS,
+            wrapped::PUBLIC,
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn only_the_flow_that_came_through_a_public_port_goes_back_that_way() {
+    let mut kernel = Kernel::new();
+    let run = kernel.sent_by_another_host(
+        &call(OUTSIDE, 51000, protocol::TCP),
+        INGRESS,
+        wrapped::PUBLIC,
+    );
+    redirected(&run, LOOPBACK);
+    passed(&kernel.sent_by_the_machine(&answer(OUTSIDE, 51001, protocol::TCP)));
+    passed(&kernel.sent_by_the_machine(&answer(OUTSIDE, 51000, protocol::UDP)));
+    passed(&kernel.sent_by_the_machine(&answer(FAR_OUTSIDE, 51000, protocol::TCP)));
+
+    let run = kernel.sent_by_another_host(
+        &call(INGRESS, 40000, protocol::TCP),
         INGRESS,
         wrapped::NORMAL,
     );
-    let other_protocol = from_machine(
-        SENDER,
-        OUTSIDE,
-        protocol::UDP,
-        &udp(PUBLISHED_PORT, 51000, &[0; 8]),
+    redirected(&run, LOOPBACK);
+    wrapped_to(
+        &kernel.sent_by_the_machine(&answer(INGRESS, 40000, protocol::TCP)),
+        INGRESS,
+        wrapped::NORMAL,
     );
-    passed(&kernel.sent_by_the_machine(&other_protocol));
+    wrapped_to(
+        &kernel.sent_by_the_machine(&answer(OTHER_WORKER, 40000, protocol::TCP)),
+        OTHER_WORKER,
+        wrapped::NORMAL,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_flow_goes_back_through_the_ingress_node_it_last_came_through() {
+    let mut kernel = Kernel::new();
+    for through in [INGRESS, OTHER_WORKER] {
+        let run = kernel.sent_by_another_host(
+            &call(OUTSIDE, 51000, protocol::TCP),
+            through,
+            wrapped::PUBLIC,
+        );
+        redirected(&run, LOOPBACK);
+        wrapped_to(
+            &kernel.sent_by_the_machine(&answer(OUTSIDE, 51000, protocol::TCP)),
+            through,
+            wrapped::PUBLIC,
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_public_call_for_a_moved_machine_is_sent_on_and_marked_as_sent_on() {
+    let mut kernel = Kernel::new();
+    let packet = frame(
+        [0x02, 0, 0, 0, 0, 0x99],
+        [0x02, 0, 0, 0, 0, 0x98],
+        ETHERNET_IPV4,
+        &ipv4(OUTSIDE, MOVED, protocol::TCP, &tcp(51000, PUBLISHED_PORT)),
+    );
+    let run = kernel.sent_by_another_host(&packet, INGRESS, wrapped::PUBLIC);
+    wrapped_to(&run, NEW_WORKER, wrapped::SENT_ON);
 }
 
 #[test]
