@@ -39,6 +39,23 @@ const LOCAL_EVERY: Duration = Duration::from_secs(60);
 const STILL_AFTER: Duration = Duration::from_secs(10);
 const MOVING_ON: Duration = Duration::from_secs(120);
 const LEFT_BEHIND: Duration = Duration::from_secs(3600);
+/// How long a machine whose work failed waits before it is tried again,
+/// after its first, second and later failures in a row. A machine with no
+/// vmm here, which failed to start or wake, is left as it is after
+/// [`TRIES`] failures, until what is wanted of it changes.
+#[cfg(not(test))]
+const AGAIN_AFTER: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+];
+#[cfg(test)]
+const AGAIN_AFTER: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+];
+const TRIES: u32 = 4;
 const ROUNDS: usize = 3;
 const SMALL: u64 = 64 << 20;
 
@@ -198,6 +215,32 @@ struct Slot {
     seen: Option<Seen>,
     busy: Option<tokio::task::JoinHandle<Back>>,
     quiet: Option<u64>,
+    trying: Option<Box<Machine>>,
+    failing: Option<Failing>,
+}
+
+/// The work for a machine failed, `tries` times in a row, for what was
+/// `asked` of it; it is not tried again before `next`.
+struct Failing {
+    asked: Box<Machine>,
+    tries: u32,
+    next: Instant,
+}
+
+impl Failing {
+    fn holds(&self, wanted: &Machine, now: Instant, has_vmm: bool) -> bool {
+        asked(wanted) == *self.asked && (now < self.next || (!has_vmm && self.tries >= TRIES))
+    }
+}
+
+/// What is asked of a machine, without what its work reports of it.
+fn asked(wanted: &Machine) -> Machine {
+    Machine {
+        on: None,
+        phase: Phase::Stopped,
+        regions: Vec::new(),
+        ..wanted.clone()
+    }
 }
 
 struct Seen {
@@ -210,6 +253,7 @@ struct Back {
     running: Option<Running>,
     captured: Vec<PointId>,
     quiet: Option<u64>,
+    failed: bool,
 }
 
 enum Job {
@@ -516,6 +560,24 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     slot.running = back.running;
                     slot.quiet = back.quiet;
                     self.captured.extend(back.captured);
+                    if let Some(asked) = slot.trying.take() {
+                        slot.failing = match back.failed {
+                            false => None,
+                            true => Some(failed_again(
+                                id,
+                                slot.failing.take(),
+                                asked,
+                                slot.running.is_some(),
+                            )),
+                        };
+                        if let Some(failing) = &slot.failing {
+                            let (wake, next) = (self.shared.wake.clone(), failing.next);
+                            tokio::spawn(async move {
+                                tokio::time::sleep_until(next.into()).await;
+                                let _ = wake.send(());
+                            });
+                        }
+                    }
                 }
                 Err(error) => {
                     tracing::error!(%id, "the work for the machine ended without handing its vmm back: {error}");
@@ -536,6 +598,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// reconcile that changed nothing is quiet until the state moves on.
     fn hand_out(&mut self, id: &MachineId, job: Job, state: &Arc<State>, at: u64) {
         let slot = self.slots.entry(id.clone()).or_default();
+        slot.trying = match &job {
+            Job::Reconcile { wanted, .. } => Some(Box::new(asked(wanted))),
+            Job::Ask(_) | Job::Leave => None,
+        };
         let hand = Hand {
             shared: Arc::clone(&self.shared),
             running: slot.running.take(),
@@ -549,6 +615,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             let mut back = hand.run(&id, job, &state).await;
             let now = back.running.as_ref().map(|running| running.phase);
             let quiet = plain
+                && !back.failed
                 && was == now
                 && back.captured.is_empty()
                 && shared.parts.cluster.position() == at;
@@ -621,6 +688,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     let Some(wanted) = state.machines.get(&id) else {
                         continue;
                     };
+                    if let Some(slot) = self.slots.get(&id)
+                        && slot.failing.as_ref().is_some_and(|failing| {
+                            failing.holds(wanted, Instant::now(), slot.running.is_some())
+                        })
+                    {
+                        continue;
+                    }
                     let captures: Vec<(PointId, Point)> = state
                         .points
                         .iter()
@@ -1211,6 +1285,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 impl<C: Cluster, P: Processes> Hand<C, P> {
     async fn run(mut self, id: &MachineId, job: Job, state: &State) -> Back {
         let mut captured = Vec::new();
+        let mut failed = false;
         match job {
             Job::Ask(asking) => {
                 let answer = self.answer(asking.asked).await;
@@ -1239,6 +1314,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     Err(error) => {
                         tracing::error!(%id, "{error:#}");
                         waiting::says(id, waiting::Source::Worker, format!("{error:#}"));
+                        failed = true;
                     }
                 }
                 for (point, found) in captures {
@@ -1259,6 +1335,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             running: self.running.take(),
             captured,
             quiet: None,
+            failed,
         }
     }
 
@@ -2806,6 +2883,35 @@ enum Steer {
     Stop {
         power_button: Option<Duration>,
     },
+}
+
+/// What follows the failure of the work for `id` asked `asked`: tried again
+/// after a while that grows with each failure in a row for the same thing
+/// asked, and, with no vmm here, left as it is after [`TRIES`] of them.
+fn failed_again(
+    id: &MachineId,
+    before: Option<Failing>,
+    asked: Box<Machine>,
+    has_vmm: bool,
+) -> Failing {
+    let tries = before
+        .filter(|before| before.asked == asked)
+        .map_or(0, |before| before.tries)
+        + 1;
+    let wait = AGAIN_AFTER[(tries as usize - 1).min(AGAIN_AFTER.len() - 1)];
+    match (has_vmm, tries >= TRIES) {
+        (false, true) => {
+            tracing::warn!(%id, tries, "the machine is left as it is after failing this many times in a row, until what is wanted of it changes")
+        }
+        _ => {
+            tracing::info!(%id, tries, wait_s = wait.as_secs(), "the machine's work failed; it is tried again later")
+        }
+    }
+    Failing {
+        asked,
+        tries,
+        next: Instant::now() + wait,
+    }
 }
 
 fn runs_elsewhere_by_mistake(state: &State, id: &MachineId, phase: Phase) -> bool {
