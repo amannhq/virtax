@@ -214,6 +214,21 @@ message Placed {
   optional string waiting = 17;
   optional string moving = 15;
   optional uint64 gently = 16;
+  optional CalledOff called_off = 18;
+}
+
+// What a worker was doing for a machine when it called it off.
+enum Doing {
+  DOING_MOVE = 0;
+  DOING_HIBERNATION = 1;
+}
+
+// The last move or hibernation of a machine that was called off, and why;
+// times counts them, so that each one is told.
+message CalledOff {
+  Doing doing = 1;
+  string why = 2;
+  uint64 times = 3;
 }
 
 message Wanted {
@@ -372,6 +387,7 @@ message Reported {
   message Stayed {
     string machine = 1;
     string why = 2;
+    Doing doing = 3;
   }
   message GivenBack {
     StoredLayerName layer = 1;

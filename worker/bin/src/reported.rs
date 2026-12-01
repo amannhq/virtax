@@ -121,6 +121,7 @@ pub fn reporting(change: &Change) -> Reporting {
         Change::Stayed { machine, why } => R::Stayed(cluster::reported::Stayed {
             machine: machine.0.clone(),
             why: why.clone(),
+            doing: cluster::Doing::Move.into(),
         }),
         Change::Waiting { machine, why } => R::Waiting(cluster::reported::Waiting {
             machine: machine.0.clone(),

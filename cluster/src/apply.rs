@@ -4063,6 +4063,7 @@ mod tests {
             Reported::Stayed(proto::reported::Stayed {
                 machine: String::from("m1"),
                 why: String::from("tried while paused"),
+                doing: proto::Doing::Move.into(),
             }),
         ));
         done::<proto::Wanted>(apply(
@@ -4085,6 +4086,7 @@ mod tests {
             Reported::Stayed(proto::reported::Stayed {
                 machine: String::from("m1"),
                 why: String::from("the other worker is full"),
+                doing: proto::Doing::Move.into(),
             }),
         ));
         assert_eq!(state.machines[0].moving, None);
