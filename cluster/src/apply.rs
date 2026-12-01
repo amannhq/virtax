@@ -1616,7 +1616,15 @@ fn remove_machine(state: &mut proto::State, change: proto::RemoveMachine) -> App
     if !matches!(machine.wanted(), Phase::Stopped | Phase::Hibernated) || !settled {
         return Err(wrong_phase(machine.wanted()));
     }
-    state.machines.remove(at);
+    let removed_machine = state.machines.remove(at);
+    let disks: HashSet<String> = blocks(removed_machine.shape.as_ref())
+        .map(|block| block.disk.clone())
+        .collect();
+    for volume in &mut state.volumes {
+        if disks.contains(&volume.name) {
+            volume.open = None;
+        }
+    }
     state
         .regions
         .retain(|region| region.machine != change.machine);
@@ -1625,6 +1633,9 @@ fn remove_machine(state: &mut proto::State, change: proto::RemoveMachine) -> App
     settle_drains(state);
     Ok(removed(change.machine))
 }
+
+#[cfg(test)]
+mod remove_tests;
 
 fn worker_gone(state: &proto::State, on: Option<&str>) -> bool {
     let Some(on) = on else { return false };
