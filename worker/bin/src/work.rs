@@ -111,7 +111,7 @@ pub struct Worker<C, P> {
     held: Held,
     saving: BTreeSet<MemoryLayerName>,
     making: Arc<Mutex<BTreeSet<VolumeName>>>,
-    unmade: BTreeSet<VolumeName>,
+    unmade: Started,
     routed: Option<virtax_network::Routes>,
     captured: BTreeSet<PointId>,
 }
@@ -178,7 +178,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             held,
             saving: BTreeSet::new(),
             making: Arc::default(),
-            unmade: BTreeSet::new(),
+            unmade: Started::default(),
             routed: None,
             captured: BTreeSet::new(),
         })
@@ -1077,6 +1077,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     }
 
     fn make_disks(&mut self, state: &State) {
+        self.unmade.keep_only(state.making.keys());
         let node = self.node();
         for (disk, making) in state.making.iter().filter(|(_, making)| making.on == node) {
             if state
@@ -1084,7 +1085,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .get(disk)
                 .is_some_and(|volume| volume.live.as_ref() == Some(&making.layer))
             {
-                if self.unmade.insert(disk.clone()) {
+                if self.unmade.first(disk) {
                     self.parts.cluster.register(Change::DiskFailed {
                         disk: disk.clone(),
                         why: "the disk has no frozen layer to be made into".into(),
@@ -1117,18 +1118,21 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 }),
             };
             if let Some(known) = known {
-                if self.unmade.insert(disk.clone()) {
+                if self.unmade.first(disk) {
                     tracing::info!(%disk, layer = %making.layer, "the disk's layer was made before");
                     self.parts.cluster.register(known);
                 }
                 continue;
             }
             let Some(maker) = self.parts.maker.clone() else {
-                if self.unmade.insert(disk.clone()) {
+                if self.unmade.first(disk) {
                     tracing::error!(%disk, "this worker cannot make disks");
                 }
                 continue;
             };
+            if !self.unmade.first(disk) {
+                continue;
+            }
             if !self
                 .making
                 .lock()
@@ -1216,6 +1220,20 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     }
 }
 
+#[derive(Debug, Default)]
+struct Started(BTreeSet<VolumeName>);
+
+impl Started {
+    fn keep_only<'a>(&mut self, listed: impl Iterator<Item = &'a VolumeName>) {
+        let listed: BTreeSet<&VolumeName> = listed.collect();
+        self.0.retain(|disk| listed.contains(disk));
+    }
+
+    fn first(&mut self, disk: &VolumeName) -> bool {
+        self.0.insert(disk.clone())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Leaving {
     Stays,
@@ -1230,3 +1248,19 @@ enum Steer {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod started {
+    use super::*;
+
+    #[test]
+    fn a_disk_is_started_once_until_the_state_no_longer_lists_it() {
+        let mut started = Started::default();
+        let disk = VolumeName::from("dsk_a");
+        assert!(started.first(&disk));
+        started.keep_only([&disk].into_iter());
+        assert!(!started.first(&disk));
+        started.keep_only(std::iter::empty());
+        assert!(started.first(&disk));
+    }
+}
