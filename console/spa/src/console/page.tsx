@@ -1,6 +1,8 @@
 import type { Control } from "@/api/types/cluster";
 import type { Person } from "@/api/types/access";
 import { failed } from "@/kit/failure";
+import { fadeLength, fadesIn } from "@/ui/gives-way";
+import { useLoading } from "@/ui/loading";
 import { Frame, type Choosing, type Group } from "@/ui/frame";
 import { Skeleton } from "@/ui/skeleton";
 import { StatusMark } from "@/ui/status";
@@ -108,6 +110,7 @@ export function Console() {
   const [signedOut, setSignedOut] = useState(false);
   const tried = useTried();
   const me = useKept(() => api.access.me({}), [], [signedOut]);
+  const held = useLoading(me);
   const here = useHere();
   const [look, setLook] = useLook();
   const lapsed = me.lately?.failure === "forbidden" && me.lately.reason === "the call does not prove who is calling";
@@ -118,10 +121,10 @@ export function Console() {
   }, [signedIn]);
 
   if (coming()) return <SignIn />;
-  if (me.state === "waiting") {
+  if (held.face === undefined || held.face.state === "waiting" || me.state === "waiting") {
     return (
       <div className="flex h-full items-center justify-center bg-canvas">
-        <div className="w-64">
+        <div className={held.face === undefined ? "invisible w-64" : "w-64"}>
           <Skeleton shape="box" />
         </div>
       </div>
@@ -135,49 +138,51 @@ export function Console() {
     { heading: "From outside", places: [place("ports"), place("gateways"), place("hosts"), place("zones"), place("certificates"), place("ranges"), place("issuers")] },
     { heading: "Secrets", places: [place("secrets")] },
     { heading: "Cluster", places: [place("nodes"), place("services"), place("events")] },
-    { heading: "You", places: [place("keys"), place("approve")] },
+    { heading: "You", places: [place("keys")] },
   ];
   const person: Person = me.value.person.email === "" && !me.value.person.name ? { ...me.value.person, email: me.value.person.id } : me.value.person;
 
   return (
-    <Frame
-      title={`${words[here.at]} · virtax`}
-      groups={groups}
-      top={<Leader />}
-      warning={
-        tried
-          ? {
-              title: "Trial mode",
-              says: "This console has no sign-in: everyone who reaches it acts as the operator, with the API key it was started with.",
-            }
-          : undefined
-      }
-      person={person}
-      look={look}
-      setLook={setLook}
-      signOut={async () => {
-        await asked.signOut();
-        setSignedOut(true);
-        window.location.reload();
-      }}
-    >
-      {here.at === "machines" && <Machines place={here} />}
-      {here.at === "disks" && <Disks place={here} />}
-      {here.at === "networks" && <Networks place={here} />}
-      {here.at === "points" && <Points place={here} />}
-      {here.at === "ports" && <Ports place={here} />}
-      {here.at === "gateways" && <Gateways place={here} />}
-      {here.at === "hosts" && <Hosts place={here} />}
-      {here.at === "zones" && <Zones place={here} />}
-      {here.at === "certificates" && <Certificates place={here} />}
-      {here.at === "ranges" && <Ranges place={here} />}
-      {here.at === "issuers" && <Issuers place={here} />}
-      {here.at === "secrets" && <Stores place={here} />}
-      {here.at === "nodes" && <Nodes place={here} />}
-      {here.at === "services" && <Services place={here} />}
-      {here.at === "events" && <Events place={here} />}
-      {here.at === "keys" && <Keys place={here} />}
-      {here.at === "approve" && <Approve place={here} />}
-    </Frame>
+    <div className={held.leaving ? `h-full ${fadesIn}` : "h-full"} style={held.leaving ? fadeLength : undefined}>
+      <Frame
+        title={`${words[here.at]} · virtax`}
+        groups={groups}
+        top={<Leader />}
+        warning={
+          tried
+            ? {
+                title: "Trial mode",
+                says: "This console has no sign-in: everyone who reaches it acts as the operator, with the API key it was started with.",
+              }
+            : undefined
+        }
+        person={person}
+        look={look}
+        setLook={setLook}
+        signOut={async () => {
+          await asked.signOut();
+          setSignedOut(true);
+          window.location.reload();
+        }}
+      >
+        {here.at === "machines" && <Machines place={here} />}
+        {here.at === "disks" && <Disks place={here} />}
+        {here.at === "networks" && <Networks place={here} />}
+        {here.at === "points" && <Points place={here} />}
+        {here.at === "ports" && <Ports place={here} />}
+        {here.at === "gateways" && <Gateways place={here} />}
+        {here.at === "hosts" && <Hosts place={here} />}
+        {here.at === "zones" && <Zones place={here} />}
+        {here.at === "certificates" && <Certificates place={here} />}
+        {here.at === "ranges" && <Ranges place={here} />}
+        {here.at === "issuers" && <Issuers place={here} />}
+        {here.at === "secrets" && <Stores place={here} />}
+        {here.at === "nodes" && <Nodes place={here} />}
+        {here.at === "services" && <Services place={here} />}
+        {here.at === "events" && <Events place={here} />}
+        {here.at === "keys" && <Keys place={here} />}
+        {here.at === "approve" && <Approve place={here} />}
+      </Frame>
+    </div>
   );
 }

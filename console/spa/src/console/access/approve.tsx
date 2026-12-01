@@ -9,6 +9,7 @@ import type { Loading } from "@/ui/loading";
 import { Moment } from "@/ui/moment";
 import { PageHeading } from "@/ui/page-heading";
 import { Problem } from "@/ui/problem";
+import { Awaits } from "@/ui/gives-way";
 import { Skeleton } from "@/ui/skeleton";
 import { TextField } from "@/ui/text-field";
 import { api } from "../console";
@@ -57,7 +58,9 @@ export function Approve({ place }: { place: Extract<Place, { at: "approve" }> })
         says="A program without a browser of its own, such as vx on another computer, signs in by showing a code and this page's address. Type the code it shows to sign it in as you."
       />
       <div className="flex flex-col gap-l">
-        {me.state === "waiting" ? <Skeleton shape="line" /> : <p className="text-body text-text">{`You are signed in as ${who}. The program will be signed in as ${who} too.`}</p>}
+        <Awaits loading={me} waiting={<Skeleton shape="line" />} failed={() => <p className="text-body text-text">{`You are signed in as ${who}. The program will be signed in as ${who} too.`}</p>}>
+          {() => <p className="text-body text-text">{`You are signed in as ${who}. The program will be signed in as ${who} too.`}</p>}
+        </Awaits>
         <TextField
           label="Code"
           holds={code}

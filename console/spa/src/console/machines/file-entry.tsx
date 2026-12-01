@@ -1,3 +1,4 @@
+import { useLoading } from "@/ui/loading";
 import { useEffect, useState } from "react";
 import type { Placed } from "@/api/types/cluster";
 import type { Entry } from "@/api/types/files";
@@ -12,6 +13,7 @@ import { Moment } from "@/ui/moment";
 import { Problem } from "@/ui/problem";
 import { Section } from "@/ui/section";
 import { Sheet } from "@/ui/sheet";
+import { Awaits } from "@/ui/gives-way";
 import { Skeleton } from "@/ui/skeleton";
 import { api } from "../console";
 import { entryActions } from "./file-actions";
@@ -71,23 +73,32 @@ export function FileEntry({ machine, path, back }: { machine: Placed; path: stri
     setContents(await readText(machine, path));
   };
 
-  if (entry.state === "waiting") {
-    return (
-      <Sheet title={path} close={back}>
+  const held = useLoading(entry);
+  const waits = {
+    phase: held.phase,
+    waiting: (
+      <Section title="What it is">
         <Details of={undefined} fields={{ Kind: () => "", Size: () => "", Permissions: () => "", Owner: () => "", Modified: () => "" }} />
+      </Section>
+    ),
+  };
+  if (held.face === undefined || held.face.state === "waiting" || entry.state === "waiting") {
+    return (
+      <Sheet title={path} id={<Skeleton shape="line" length="long" />} close={back} waits={waits}>
+        {null}
       </Sheet>
     );
   }
   if (entry.state === "failed") {
     return (
-      <Sheet title={path} close={back}>
+      <Sheet waits={waits} title={path} close={back}>
         <Problem of={entry.failure} />
       </Sheet>
     );
   }
   const it = entry.value;
   return (
-    <Sheet title={shown(it.name)} id={<CopyText value={shown(it.path)} />} actions={<ActionMenu actions={entryActions(machine, it, here)} />} close={back}>
+    <Sheet waits={waits} title={shown(it.name)} id={<CopyText value={shown(it.path)} />} actions={<ActionMenu actions={entryActions(machine, it, here)} />} close={back}>
       <div className="flex flex-col gap-xl">
         <Section title="What it is">
           <Details<Entry>
@@ -109,12 +120,10 @@ export function FileEntry({ machine, path, back }: { machine: Placed; path: stri
               <Button size="small" does={show}>
                 Show contents
               </Button>
-            ) : contents.state === "waiting" ? (
-              <Skeleton shape="box" />
-            ) : contents.state === "failed" ? (
-              <Problem of={contents.failure} />
             ) : (
-              <CopyText value={contents.value} showing="block" />
+              <Awaits loading={contents} waiting={<Skeleton shape="box" />} failed={(failure) => <Problem of={failure} />}>
+                {(value) => <CopyText value={value} showing="block" />}
+              </Awaits>
             )}
           </Section>
         )}

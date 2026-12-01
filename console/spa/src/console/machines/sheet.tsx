@@ -1,3 +1,4 @@
+import { useLoading } from "@/ui/loading";
 import { act } from "@/ui/action";
 import { Button } from "@/ui/button";
 import { CopyText } from "@/ui/copy";
@@ -41,16 +42,18 @@ import { Stop } from "./stop";
 export function MachineSheet({ id, tab, doing, path }: { id: string; tab: MachineTab; doing?: MachineForm; path?: string }) {
   const machine = useKept(() => api.machine.get({ machine: id }), [{ changed: "machine" }, "machine-phase", "machine-moved", "machine-removed"], [id]);
 
-  if (machine.state === "waiting") {
+  const held = useLoading(machine);
+  const waits = { phase: held.phase, waiting: <Skeleton shape="box" /> };
+  if (held.face === undefined || held.face.state === "waiting" || machine.state === "waiting") {
     return (
-      <Sheet title="Machine" id={<Skeleton shape="id" />} mark={<Skeleton shape="mark" />} breadth="wide" close={close}>
-        <Skeleton shape="box" />
+      <Sheet title="Machine" id={<Skeleton shape="id" />} mark={<Skeleton shape="mark" />} breadth="wide" close={close} waits={waits}>
+        {null}
       </Sheet>
     );
   }
   if (machine.state === "failed") {
     return (
-      <Sheet title="Machine" breadth="wide" close={close}>
+      <Sheet waits={waits} title="Machine" breadth="wide" close={close}>
         <Problem of={machine.failure} />
       </Sheet>
     );
@@ -91,6 +94,7 @@ export function MachineSheet({ id, tab, doing, path }: { id: string; tab: Machin
 
   return (
     <Sheet
+      waits={waits}
       title={name}
       id={<CopyText value={it.id} />}
       mark={<PhaseMark machine={it} />}

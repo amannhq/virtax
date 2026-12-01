@@ -8,6 +8,7 @@ import { tell } from "@/ui/notice";
 import { Section } from "@/ui/section";
 import { SelectField } from "@/ui/select-field";
 import { Sheet } from "@/ui/sheet";
+import { Awaits } from "@/ui/gives-way";
 import { Skeleton } from "@/ui/skeleton";
 import { api } from "../console";
 import { Describing } from "../describe";
@@ -90,27 +91,27 @@ export function NewCertificate() {
                 hint="Each name, or a wildcard one level deep such as *.preview.example.com."
                 mono
               />
-              {listed.state === "ready" ? (
-                <SelectField<IssuerName>
-                  label="Issuer"
-                  shape="menu"
-                  options={listed.value.issuers.map((one) => ({
-                    value: one.name,
-                    label: one.name === standard ? `${one.name} (default)` : one.name,
-                    says:
-                      one.kind === "ca"
-                        ? "Signs at once, for names the outside need not trust"
-                        : one.challenge === "http-01"
-                          ? "ACME, proved over HTTP: each name must already reach the cluster, and no wildcards"
-                          : "ACME, proved over DNS: each name must be in one of the cluster's zones, handed to it",
-                  }))}
-                  chosen={issuer}
-                  choose={touch(setIssuer)}
-                  hint={listed.value.issuers.length === 0 ? "The cluster's configuration names no issuers." : undefined}
-                />
-              ) : (
-                <Skeleton shape="button" />
-              )}
+              <Awaits loading={listed} waiting={<Skeleton shape="button" />}>
+                {(value) => (
+                    <SelectField<IssuerName>
+                      label="Issuer"
+                      shape="menu"
+                      options={value.issuers.map((one) => ({
+                        value: one.name,
+                        label: one.name === standard ? `${one.name} (default)` : one.name,
+                        says:
+                          one.kind === "ca"
+                            ? "Signs at once, for names the outside need not trust"
+                            : one.challenge === "http-01"
+                              ? "ACME, proved over HTTP: each name must already reach the cluster, and no wildcards"
+                              : "ACME, proved over DNS: each name must be in one of the cluster's zones, handed to it",
+                      }))}
+                      chosen={issuer}
+                      choose={touch(setIssuer)}
+                      hint={value.issuers.length === 0 ? "The cluster's configuration names no issuers." : undefined}
+                    />
+                )}
+              </Awaits>
             </div>
           </Section>
         ) : (

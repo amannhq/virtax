@@ -1,3 +1,4 @@
+import { useLoading } from "@/ui/loading";
 import { useState } from "react";
 import type { PortId } from "@/api/types/ingress";
 import { Button } from "@/ui/button";
@@ -8,6 +9,7 @@ import { Labels } from "@/ui/labels";
 import { ActionMenu } from "@/ui/menu";
 import { Problem } from "@/ui/problem";
 import { Section } from "@/ui/section";
+import { Skeleton } from "@/ui/skeleton";
 import { Sheet } from "@/ui/sheet";
 import { StatusMark } from "@/ui/status";
 import { api } from "../console";
@@ -25,16 +27,25 @@ export function PortSheet({ id, doing: opening }: { id: PortId; doing?: PortForm
   const port = useKept(() => api.port.get({ port: id }), [{ changed: "port" }], [id]);
   const [doing, open] = useState<PortForm | undefined>(opening);
 
-  if (port.state === "waiting") {
-    return (
-      <Sheet title="Public port" close={close}>
+  const held = useLoading(port);
+  const waits = {
+    phase: held.phase,
+    waiting: (
+      <Section title="Where it is">
         <Details of={undefined} fields={{ Address: () => "", Protocol: () => "", "Points at": () => "", "Allowed from": () => "", Range: () => "" }} />
+      </Section>
+    ),
+  };
+  if (held.face === undefined || held.face.state === "waiting" || port.state === "waiting") {
+    return (
+      <Sheet title="Public port" id={<Skeleton shape="id" />} mark={<Skeleton shape="mark" />} close={close} waits={waits}>
+        {null}
       </Sheet>
     );
   }
   if (port.state === "failed") {
     return (
-      <Sheet title="Public port" close={close}>
+      <Sheet waits={waits} title="Public port" close={close}>
         <Callout tone="problem" title="This public port could not be loaded">
           <Problem of={port.failure} />
         </Callout>
@@ -49,6 +60,7 @@ export function PortSheet({ id, doing: opening }: { id: PortId; doing?: PortForm
 
   return (
     <Sheet
+      waits={waits}
       title={portCalled(it)}
       id={<CopyText value={it.id} shorten />}
       mark={it.to ? <StatusMark tone="good" label="pointing at a machine" /> : <StatusMark tone="resting" label="pointing at nothing" />}

@@ -3,6 +3,7 @@ import type { MachineId, NetName } from "@/api/types/machine";
 import type { NetDevice } from "@/api/types/model";
 import { NumberField } from "@/ui/number-field";
 import { SelectField } from "@/ui/select-field";
+import { Awaits } from "@/ui/gives-way";
 import { Skeleton } from "@/ui/skeleton";
 import { api } from "../console";
 import { useKept } from "../current";
@@ -18,10 +19,19 @@ export function aimed(aim: Aim): { machine: MachineId; net: NetName; port: numbe
   return aim.machine !== undefined && aim.net !== undefined && aim.port !== undefined ? { machine: aim.machine, net: aim.net, port: aim.port } : undefined;
 }
 
-export function MachinePortField({ holds, set, nets, optional }: { holds: Aim; set: (next: Aim) => void; nets: boolean; optional?: boolean }) {
+type Props = { holds: Aim; set: (next: Aim) => void; nets: boolean; optional?: boolean };
+
+export function MachinePortField(props: Props) {
   const all = useKept(() => api.machine.list({}), [{ changed: "machine" }, "machine-created", "machine-removed"], []);
-  if (all.state !== "ready") return <Skeleton shape="button" />;
-  const machine = all.value.machines.find((one) => one.id === holds.machine);
+  return (
+    <Awaits loading={all} waiting={<Skeleton shape="button" />}>
+      {(value) => <Machines {...props} machines={value.machines} />}
+    </Awaits>
+  );
+}
+
+function Machines({ holds, set, nets, optional, machines }: Props & { machines: Placed[] }) {
+  const machine = machines.find((one) => one.id === holds.machine);
   const its = netsOf(machine);
   return (
     <div className="flex flex-col gap-l">
@@ -29,9 +39,9 @@ export function MachinePortField({ holds, set, nets, optional }: { holds: Aim; s
         label="Machine"
         shape="menu"
         none={optional ? "No machine for now" : undefined}
-        options={all.value.machines.map((one) => ({ value: one.id, label: called(one, one.id), says: `${one.shape.kind}, ${one.phase}` }))}
+        options={machines.map((one) => ({ value: one.id, label: called(one, one.id), says: `${one.shape.kind}, ${one.phase}` }))}
         chosen={holds.machine}
-        choose={(next) => set({ machine: next, net: netsOf(all.value.machines.find((one) => one.id === next))[0]?.name, port: holds.port })}
+        choose={(next) => set({ machine: next, net: netsOf(machines.find((one) => one.id === next))[0]?.name, port: holds.port })}
         hint={nets ? undefined : "The host reaches the machine on the address of its first net."}
         optional={optional}
       />

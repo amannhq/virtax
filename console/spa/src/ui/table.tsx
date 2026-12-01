@@ -9,7 +9,10 @@ import { useActing, type Action, type ForEach } from "@/ui/action";
 import { Button } from "@/ui/button";
 import { EmptyState } from "@/ui/empty";
 import { FilterBar, narrows, nothing, type Narrowing } from "@/ui/filter";
+import { fadeLength, fadesIn, fadesOut } from "@/ui/gives-way";
 import { useLoading, type Loading } from "@/ui/loading";
+
+const lines = "[&_td]:border-b [&_td]:border-line [&_tr:last-child_td]:border-b-0 [&_tr]:border-0";
 import { ActionMenu } from "@/ui/menu";
 import { Problem } from "@/ui/problem";
 import { SelectionBar } from "@/ui/selection-bar";
@@ -90,7 +93,7 @@ export function DataTable<Row>({
   empty: Empty;
   again: () => void;
 }) {
-  const face = useLoading(rows);
+  const { face, leaving } = useLoading(rows);
   const narrowed = (narrowing !== undefined && narrows(narrowing)) || Boolean(moreNarrowed);
   const words = narrowing?.words.trim().toLowerCase() ?? "";
   const selecting = each !== undefined && select !== undefined;
@@ -364,10 +367,20 @@ export function DataTable<Row>({
     <div className="flex min-w-0 flex-col gap-m">
       {narrowing && narrow && seen ? <FilterBar narrowing={narrowing} set={narrow} seen={seen} noun={noun[1]} more={more} moreNarrowed={moreNarrowed} /> : more}
       <div ref={box} tabIndex={0} onKeyDown={keys} onBlur={(event) => !box.current?.contains(event.relatedTarget as Node) && setCursor(undefined)} className="group/table min-w-0 overflow-x-auto rounded-s outline-none focus-visible:ring-[3px] focus-visible:ring-focus">
-        <table data-slot="table" className="w-full border-separate border-spacing-0 text-body">
-          {head}
-          <TableBody className="[&_td]:border-b [&_td]:border-line [&_tr:last-child_td]:border-b-0 [&_tr]:border-0">{body}</TableBody>
-        </table>
+        <div className="grid">
+          <table data-slot="table" className="w-full border-separate border-spacing-0 text-body [grid-area:1/1]">
+            {head}
+            <TableBody className={cn(lines, leaving && fadesIn)} style={leaving ? fadeLength : undefined}>
+              {body}
+            </TableBody>
+          </table>
+          {leaving && (
+            <table aria-hidden className={cn("w-full border-separate border-spacing-0 text-body [grid-area:1/1] [&_thead]:invisible", fadesOut)} style={fadeLength}>
+              {head}
+              <TableBody className={lines}>{waiting(false)}</TableBody>
+            </table>
+          )}
+        </div>
       </div>
       {selecting && <SelectionBar selected={selected ?? []} noun={noun} actions={each} clear={() => select([])} keep={select} />}
     </div>

@@ -1,13 +1,22 @@
 import type { SecretName, SecretRef, SecretStore, StoreId } from "@/api/types/model";
 import { SelectField } from "@/ui/select-field";
+import { Awaits } from "@/ui/gives-way";
 import { Skeleton } from "@/ui/skeleton";
 import { api } from "./console";
 import { useKept } from "./current";
 
-export function SecretField({ label, holds, set, hint }: { label: string; holds: SecretRef | undefined; set: (ref: SecretRef | undefined) => void; hint?: string }) {
+type Props = { label: string; holds: SecretRef | undefined; set: (ref: SecretRef | undefined) => void; hint?: string };
+
+export function SecretField(props: Props) {
   const stores = useKept(() => api.secret.listStores({}), [{ changed: "store" }], []);
-  if (stores.state !== "ready") return <Skeleton shape="button" />;
-  const all: SecretStore[] = stores.value.stores;
+  return (
+    <Awaits loading={stores} waiting={<Skeleton shape="button" />}>
+      {(value) => <Stores {...props} all={value.stores} />}
+    </Awaits>
+  );
+}
+
+function Stores({ label, holds, set, hint, all }: Props & { all: SecretStore[] }) {
   const store = all.find((one) => one.id === holds?.store);
   return (
     <div className="grid grid-cols-2 gap-s">

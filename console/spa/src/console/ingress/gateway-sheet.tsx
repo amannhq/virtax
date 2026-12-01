@@ -1,3 +1,4 @@
+import { useLoading } from "@/ui/loading";
 import { useState } from "react";
 import type { GatewayId, SshKey } from "@/api/types/gateways";
 import { Button } from "@/ui/button";
@@ -9,6 +10,7 @@ import { ActionMenu } from "@/ui/menu";
 import { Moment } from "@/ui/moment";
 import { Problem } from "@/ui/problem";
 import { Section } from "@/ui/section";
+import { Skeleton } from "@/ui/skeleton";
 import { Sheet } from "@/ui/sheet";
 import { StatusMark } from "@/ui/status";
 import { DataTable, type Order } from "@/ui/table";
@@ -33,16 +35,25 @@ export function GatewaySheet({ id, doing: opening }: { id: GatewayId; doing?: Ga
   const [order, setOrder] = useState<Order>({ by: "Made", going: "down" });
   const [typed, setTyped] = useState<string | undefined>(undefined);
 
-  if (gateway.state === "waiting") {
-    return (
-      <Sheet title="SSH gateway" breadth="wide" close={close}>
+  const held = useLoading(gateway);
+  const waits = {
+    phase: held.phase,
+    waiting: (
+      <Section title="Connect" says="With any SSH client, from a computer that has the private half of one of the keys below. sftp and scp work the same way, and so does forwarding ports.">
         <Details of={undefined} fields={{ Address: () => "", Machine: () => "", "Answered by": () => "", "Host key": () => "", "Allowed from": () => "" }} />
+      </Section>
+    ),
+  };
+  if (held.face === undefined || held.face.state === "waiting" || gateway.state === "waiting") {
+    return (
+      <Sheet title="SSH gateway" id={<Skeleton shape="id" />} mark={<Skeleton shape="mark" />} breadth="wide" close={close} waits={waits}>
+        {null}
       </Sheet>
     );
   }
   if (gateway.state === "failed") {
     return (
-      <Sheet title="SSH gateway" breadth="wide" close={close}>
+      <Sheet waits={waits} title="SSH gateway" breadth="wide" close={close}>
         <Callout tone="problem" title="This gateway could not be loaded">
           <Problem of={gateway.failure} />
         </Callout>
@@ -64,6 +75,7 @@ export function GatewaySheet({ id, doing: opening }: { id: GatewayId; doing?: Ga
 
   return (
     <Sheet
+      waits={waits}
       title={name}
       id={<CopyText value={it.id} shorten />}
       mark={it.to === undefined ? <StatusMark tone="resting" label="points at nothing" /> : it.keys.length === 0 ? <StatusMark tone="warning" label="no keys yet" /> : <StatusMark tone="good" label="lets keys in" />}

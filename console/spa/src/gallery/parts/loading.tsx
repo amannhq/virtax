@@ -11,7 +11,7 @@ export const title = "Loading";
 type Machine = { name: string; state: string };
 
 function Face({ loading }: { loading: Loading<Machine> }) {
-  const shown = useLoading(loading);
+  const { face: shown } = useLoading(loading);
   if (shown === undefined) return <div className="h-5" />;
   if (shown.state === "waiting") return <Skeleton shape="line" length="short" />;
   if (shown.state === "failed") return <Problem of={shown.failure} />;

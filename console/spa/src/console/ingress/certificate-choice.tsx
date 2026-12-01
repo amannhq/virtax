@@ -1,6 +1,7 @@
 import type { CertificateId, IssuerName, IssuerSeen } from "@/api/types/certificates";
 import type { HostName } from "@/api/types/names";
 import { SelectField } from "@/ui/select-field";
+import { Awaits } from "@/ui/gives-way";
 import { Skeleton } from "@/ui/skeleton";
 import { api } from "../console";
 import { useKept } from "../current";
@@ -42,35 +43,37 @@ export function CertificateChoice({ holds, set, hostname, offerDefault }: { hold
         chosen={holds.way}
         choose={(way) => set(way === "issuer" ? { way, issuer: issuers.default } : way === "certificate" ? { way } : { way: "default" })}
       />
-      {holds.way === "issuer" &&
-        (listed.state === "ready" ? (
-          <SelectField<IssuerName>
-            label="Issuer"
-            shape="menu"
-            options={issuers.issuers.map((issuer) => ({
-              value: issuer.name,
-              label: issuer.name === issuers.default ? `${issuer.name} (default)` : issuer.name,
-              says: kindOf(issuer),
-            }))}
-            chosen={holds.issuer}
-            choose={(issuer) => set({ way: "issuer", issuer })}
-          />
-        ) : (
-          <Skeleton shape="button" />
-        ))}
-      {holds.way === "certificate" &&
-        (covering.state === "ready" ? (
-          <SelectField<CertificateId>
-            label="Certificate"
-            shape="menu"
-            options={covering.value.certificates.map((one) => ({ value: one.id, label: called(one, one.id), says: `${one.hostnames.join(", ")} · ${one.state}` }))}
-            chosen={holds.certificate}
-            choose={(certificate) => set({ way: "certificate", certificate })}
-            hint={covering.value.certificates.length === 0 ? "No certificate the cluster has covers this name." : "Only certificates that cover the host's name are listed."}
-          />
-        ) : (
-          <Skeleton shape="button" />
-        ))}
+      {holds.way === "issuer" && (
+        <Awaits loading={listed} waiting={<Skeleton shape="button" />}>
+          {() => (
+            <SelectField<IssuerName>
+              label="Issuer"
+              shape="menu"
+              options={issuers.issuers.map((issuer) => ({
+                value: issuer.name,
+                label: issuer.name === issuers.default ? `${issuer.name} (default)` : issuer.name,
+                says: kindOf(issuer),
+              }))}
+              chosen={holds.issuer}
+              choose={(issuer) => set({ way: "issuer", issuer })}
+            />
+          )}
+        </Awaits>
+      )}
+      {holds.way === "certificate" && (
+        <Awaits loading={covering} waiting={<Skeleton shape="button" />}>
+          {(value) => (
+            <SelectField<CertificateId>
+              label="Certificate"
+              shape="menu"
+              options={value.certificates.map((one) => ({ value: one.id, label: called(one, one.id), says: `${one.hostnames.join(", ")} · ${one.state}` }))}
+              chosen={holds.certificate}
+              choose={(certificate) => set({ way: "certificate", certificate })}
+              hint={value.certificates.length === 0 ? "No certificate the cluster has covers this name." : "Only certificates that cover the host's name are listed."}
+            />
+          )}
+        </Awaits>
+      )}
     </div>
   );
 }

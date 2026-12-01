@@ -5,6 +5,9 @@ import type { Failure } from "@/kit/failure";
 import { Button, type Does } from "@/ui/button";
 import { Problem } from "@/ui/problem";
 import { Skeleton } from "@/ui/skeleton";
+import { fadeLength, fadesOut } from "@/ui/gives-way";
+import { useWaited } from "@/ui/loading";
+import { cn } from "@/ui/lib/utils";
 import { ansi, colour, text, typeface, type Look } from "@/ui/tokens";
 
 export type Session =
@@ -183,13 +186,20 @@ export function Terminal({
   const [cell, setCell] = useState(Math.ceil(text.body.size * 1.2));
   const height = { minHeight: `${lines * cell + 24}px` };
 
+  const phase = useWaited(session.state === "connecting");
+  const connecting = (
+    <>
+      <div className={cn("dark absolute inset-m flex opacity-60", phase === "quiet" && "invisible")}>
+        <Skeleton shape="box" />
+      </div>
+      <div className={cn("relative m-auto font-mono text-body text-terminal-text/70", phase === "quiet" && "invisible")}>Connecting</div>
+    </>
+  );
+
   if (session.state === "connecting") {
     return (
       <div className="relative flex h-full flex-col overflow-hidden rounded-l bg-terminal p-m" style={height}>
-        <div className="dark absolute inset-m flex opacity-60">
-          <Skeleton shape="box" />
-        </div>
-        <div className="relative m-auto font-mono text-body text-terminal-text/70">Connecting</div>
+        {connecting}
       </div>
     );
   }
@@ -200,9 +210,14 @@ export function Terminal({
     <div
       data-terminal
       tabIndex={-1}
-      className="flex h-full flex-col overflow-hidden rounded-l bg-terminal text-terminal-text outline-none"
+      className="relative flex h-full flex-col overflow-hidden rounded-l bg-terminal text-terminal-text outline-none"
       style={height}
     >
+      {phase !== "over" && (
+        <div aria-hidden className={cn("absolute inset-0 z-sticky flex flex-col bg-terminal p-m", phase === "leaving" && fadesOut)} style={phase === "leaving" ? fadeLength : undefined}>
+          {connecting}
+        </div>
+      )}
       <div className="min-h-0 flex-1 p-m [&_.xterm-viewport]:bg-transparent!">
         <Screen written={written} live={session.state === "open"} type={type} resize={resize} measured={setCell} />
       </div>

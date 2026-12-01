@@ -1,7 +1,8 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { cn } from "@/ui/lib/utils";
 import { ScrollArea } from "@/ui/shadcn/scroll-area";
 import { Button } from "@/ui/button";
+import { fadeLength, fadesIn, fadesOut } from "@/ui/gives-way";
 import { useLoading, type Loading } from "@/ui/loading";
 import { Moment } from "@/ui/moment";
 import { Problem } from "@/ui/problem";
@@ -57,7 +58,7 @@ export function Feed<Entry>({
   again: () => void;
   noun: string;
 }) {
-  const face = useLoading(entries);
+  const { face, leaving } = useLoading(entries);
   const all = face?.state === "ready" ? face.value : undefined;
   const shown = all ? (all.length > kept ? all.slice(-kept) : all) : [];
   const viewport = useRef<HTMLDivElement>(null);
@@ -99,13 +100,17 @@ export function Feed<Entry>({
     else if (!bottom && following) follow(false);
   };
 
-  const body =
+  const waiting = (className?: string, style?: CSSProperties) => (
+    <div aria-hidden className={cn("flex flex-col gap-hair p-m", className)} style={style}>
+      {Array.from({ length: 12 }, (_, line) => (
+        <Skeleton key={line} shape="line" length={(line + 1) % 4 === 0 ? "short" : "long"} />
+      ))}
+    </div>
+  );
+
+  const shownBody =
     face === undefined || face.state === "waiting" ? (
-      <div aria-hidden className={cn("flex flex-col gap-hair p-m", face === undefined && "invisible")}>
-        {Array.from({ length: 12 }, (_, line) => (
-          <Skeleton key={line} shape="line" length={(line + 1) % 4 === 0 ? "short" : "long"} />
-        ))}
-      </div>
+      waiting(face === undefined ? "invisible" : undefined)
     ) : face.state === "failed" ? (
       <div className="flex h-full min-h-[240px] items-center justify-center p-xl">
         <div className="flex max-w-[400px] flex-col items-center gap-m text-center">
@@ -130,12 +135,20 @@ export function Feed<Entry>({
         ))}
       </ol>
     );
+  const body = leaving ? (
+    <div className={cn("h-full", fadesIn)} style={fadeLength}>
+      {shownBody}
+    </div>
+  ) : (
+    shownBody
+  );
 
   return (
     <div className="relative flex h-full min-h-0 flex-col overflow-hidden rounded-l bg-sunken">
       <ScrollArea className="h-full min-h-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!" viewportRef={viewport} onViewportScroll={scrolled}>
         {body}
       </ScrollArea>
+      {leaving && waiting(cn("absolute inset-x-0 top-0", fadesOut), fadeLength)}
       {!following && face?.state === "ready" && (
         <div className="pointer-events-none absolute inset-x-0 bottom-m flex justify-center">
           <div className="pointer-events-auto rounded-m shadow-floating animate-in fade-in-0 slide-in-from-bottom-2 duration-base ease-settle">

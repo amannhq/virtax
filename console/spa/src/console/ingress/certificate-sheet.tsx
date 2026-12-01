@@ -10,6 +10,7 @@ import { Moment } from "@/ui/moment";
 import { Problem } from "@/ui/problem";
 import { Section } from "@/ui/section";
 import { Sheet } from "@/ui/sheet";
+import { Awaits } from "@/ui/gives-way";
 import { Skeleton } from "@/ui/skeleton";
 import { api } from "../console";
 import { settled, useKept } from "../current";
@@ -117,30 +118,34 @@ export function CertificateSheet({ id }: { id: CertificateId }) {
           />
         </Section>
         <Section title="Hosts that show it">
-          {hosts.state === "ready" ? (
-            hosts.value.hosts.length === 0 ? (
-              <p className="text-muted">No host shows it, so it can be removed.</p>
-            ) : (
-              <ul className="flex flex-col gap-xs">
-                {hosts.value.hosts.map((host) => (
-                  <li key={host.id} className="-ml-m flex items-center gap-s">
-                    <Button emphasis="quiet" size="small" does={() => go({ at: "hosts", open: host.id })}>
-                      {host.hostname}
-                    </Button>
-                    <HostMark host={host} />
-                  </li>
-                ))}
-              </ul>
-            )
-          ) : hosts.state === "failed" ? (
-            <Problem of={hosts.failure} />
-          ) : (
-            <div className="flex flex-col gap-s">
-              <Skeleton shape="line" />
-              <Skeleton shape="line" />
-              <Skeleton shape="line" />
-            </div>
-          )}
+          <Awaits
+            loading={hosts}
+            waiting={
+              <div className="flex flex-col gap-s">
+                <Skeleton shape="line" />
+                <Skeleton shape="line" />
+                <Skeleton shape="line" />
+              </div>
+            }
+            failed={(failure) => <Problem of={failure} />}
+          >
+            {(value) =>
+              value.hosts.length === 0 ? (
+                <p className="text-muted">No host shows it, so it can be removed.</p>
+              ) : (
+                <ul className="flex flex-col gap-xs">
+                  {value.hosts.map((host) => (
+                    <li key={host.id} className="-ml-m flex items-center gap-s">
+                      <Button emphasis="quiet" size="small" does={() => go({ at: "hosts", open: host.id })}>
+                        {host.hostname}
+                      </Button>
+                      <HostMark host={host} />
+                    </li>
+                  ))}
+                </ul>
+              )
+            }
+          </Awaits>
         </Section>
       </div>
     </Sheet>

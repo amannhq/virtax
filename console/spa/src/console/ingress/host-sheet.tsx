@@ -1,3 +1,4 @@
+import { useLoading } from "@/ui/loading";
 import { useEffect, useState } from "react";
 import type { HostId } from "@/api/types/names";
 import { Button } from "@/ui/button";
@@ -58,16 +59,25 @@ export function HostSheet({ id }: { id: HostId }) {
     if (waitingFor !== undefined) settled(() => api.host.ready({ host: waitingFor }));
   }, [waitingFor]);
 
-  if (host.state === "waiting") {
-    return (
-      <Sheet title="Host" close={close}>
+  const held = useLoading(host);
+  const waits = {
+    phase: held.phase,
+    waiting: (
+      <Section title="The name">
         <Details of={undefined} fields={{ "Name in DNS": () => "", Mode: () => "", "Points at": () => "", Certificate: () => "", "Allowed from": () => "" }} />
+      </Section>
+    ),
+  };
+  if (held.face === undefined || held.face.state === "waiting" || host.state === "waiting") {
+    return (
+      <Sheet title="Host" id={<Skeleton shape="id" />} mark={<Skeleton shape="mark" />} close={close} waits={waits}>
+        {null}
       </Sheet>
     );
   }
   if (host.state === "failed") {
     return (
-      <Sheet title="Host" close={close}>
+      <Sheet waits={waits} title="Host" close={close}>
         <Callout tone="problem" title="This host could not be loaded">
           <Problem of={host.failure} />
         </Callout>
@@ -86,6 +96,7 @@ export function HostSheet({ id }: { id: HostId }) {
 
   return (
     <Sheet
+      waits={waits}
       title={`${one.name ?? one.hostname}`}
       id={<CopyText value={one.id} shorten />}
       mark={<HostMark host={one} />}

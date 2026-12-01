@@ -1,3 +1,5 @@
+import { GivesWay } from "@/ui/gives-way";
+import type { Phase } from "@/ui/loading";
 import { createContext, useContext, useEffect, useId, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Dialog as SheetPrimitive } from "radix-ui";
 import { Sheet as ShadcnSheet, SheetTitle } from "@/ui/shadcn/sheet";
@@ -52,6 +54,7 @@ export function Sheet({
   tabs,
   breadth = "narrow",
   unsaved,
+  waits,
   close,
   children,
 }: {
@@ -63,6 +66,7 @@ export function Sheet({
   tabs?: ReactNode;
   breadth?: Breadth;
   unsaved?: boolean;
+  waits?: { phase: Phase; waiting: ReactNode };
   close: () => void;
   children: ReactNode;
 }) {
@@ -106,9 +110,9 @@ export function Sheet({
               <div className="flex min-w-0 flex-1 flex-col gap-xs">
                 <div className="flex min-h-control min-w-0 items-center gap-s">
                   <SheetTitle className="truncate text-title! font-strong text-text">{title}</SheetTitle>
-                  {mark}
+                  {mark && <span className={waits?.phase === "quiet" ? "invisible" : undefined}>{mark}</span>}
                 </div>
-                {id && <div className="flex min-w-0 text-muted">{id}</div>}
+                {id && <div className={`flex min-w-0 text-muted ${waits?.phase === "quiet" ? "invisible" : ""}`}>{id}</div>}
                 {labels && <div className="flex min-w-0">{labels}</div>}
               </div>
               {actions && <div className="flex shrink-0 items-center gap-s">{actions}</div>}
@@ -121,7 +125,15 @@ export function Sheet({
             {tabs}
           </header>
           <div className="min-h-0 flex-1 overflow-y-auto p-xl">
-            <Depth.Provider value={depth + 1}>{children}</Depth.Provider>
+            <Depth.Provider value={depth + 1}>
+              {waits ? (
+                <GivesWay phase={waits.phase} waiting={waits.waiting}>
+                  {children}
+                </GivesWay>
+              ) : (
+                children
+              )}
+            </Depth.Provider>
           </div>
         </SheetPrimitive.Content>
       </SheetPrimitive.Portal>
