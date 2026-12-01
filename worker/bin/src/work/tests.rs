@@ -522,6 +522,8 @@ struct Here {
     forgotten: Vec<wire::AnyLayer>,
     dropped: Vec<String>,
     grown: Vec<(String, u64)>,
+    warming_slowly: BTreeSet<String>,
+    saving_slowly: bool,
     keeping_fails: bool,
 }
 
@@ -542,6 +544,17 @@ fn whole(layer: wire::any_layer::Kind) -> Told {
 }
 
 impl FakeStorage {
+    /// Whether the answer to `order` is held back until a test lets it go.
+    fn slow(&self, order: &wire::ordered::Order) -> bool {
+        use wire::ordered::Order as O;
+        let here = self.here.lock().unwrap();
+        match order {
+            O::Warm(warm) => here.warming_slowly.contains(&warm.volume),
+            O::Save(_) => here.saving_slowly,
+            _ => false,
+        }
+    }
+
     fn answer(&self, order: wire::ordered::Order) -> Vec<Told> {
         use wire::ordered::Order as O;
         match order {
@@ -668,6 +681,18 @@ impl StorageLink for FakeStorage {
                     order: Some(order),
                 })) = message.from_worker
                 {
+                    if storage.slow(&order) {
+                        let (storage, saying) = (storage.clone(), saying.clone());
+                        tokio::spawn(async move {
+                            while storage.slow(&order) {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                            for answer in storage.answer(order) {
+                                let _ = saying.send(answer).await;
+                            }
+                        });
+                        continue;
+                    }
                     for answer in storage.answer(order) {
                         if saying.send(answer).await.is_err() {
                             return;
@@ -1413,6 +1438,7 @@ async fn an_image_layer_the_pool_cannot_read_is_reported_unreadable_and_others_a
         .unwrap();
 
     worker
+        .shared
         .find_unreadable(&["dsk_a".into(), "dsk_b".into(), "dsk_c".into()])
         .await;
 
@@ -1934,10 +1960,7 @@ async fn a_layer_absent_twice_while_the_cluster_moves_on_is_ordered_forgotten() 
     };
     let here = Arc::new(Mutex::new(Here {
         local: vec![disk("a"), disk("b"), memory.clone()],
-        forgotten: Vec::new(),
-        dropped: Vec::new(),
-        grown: Vec::new(),
-        keeping_fails: false,
+        ..Here::default()
     }));
     let storage = FakeStorage {
         cluster: Arc::new(
@@ -1967,11 +1990,17 @@ async fn a_layer_absent_twice_while_the_cluster_moves_on_is_ordered_forgotten() 
     });
     let maker = Arc::new(CountingMaker::default());
     let mut worker = maker_worker(directory.path(), cluster.clone(), maker);
-    worker.parts.link = Link::open(at, cluster.clone());
+    worker.shared_mut().parts.link = Link::open(at, cluster.clone());
     let forgotten = || here.lock().unwrap().forgotten.clone();
     async fn told_local(worker: &mut Worker<Recorded, FakeProcesses>, cluster: &Recorded) {
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !worker.parts.link.heard.read(|heard| heard.local.is_some()) {
+            while !worker
+                .shared
+                .parts
+                .link
+                .heard
+                .read(|heard| heard.local.is_some())
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -3349,10 +3378,11 @@ async fn a_live_layer_the_state_froze_under_a_running_machine_is_frozen_and_made
 }
 
 /// A worker of its own with a fake storage server whose answers `here` can
-/// change, and the fake module it holds memory in.
+/// hold back.
 struct Bench {
     _directory: tempfile::TempDir,
     local: Arc<Local>,
+    processes: Arc<FakeProcesses>,
     memory: FakeMemory,
     here: Arc<Mutex<Here>>,
     stop: CancellationToken,
@@ -3388,12 +3418,13 @@ impl Bench {
             )
             .await
         });
+        let processes = Arc::new(FakeProcesses::default());
         let memory = FakeMemory::default();
         let worker = Worker::new(Parts {
             cluster: local.clone(),
             link: Link::open(link_at, local.clone()),
             memory: Arc::new(memory.clone()),
-            processes: Arc::new(FakeProcesses::default()),
+            processes: processes.clone(),
             paths: Paths {
                 vmm: "virtax-vmm".into(),
                 vmms: directory.path().join("vmm"),
@@ -3412,6 +3443,7 @@ impl Bench {
         Self {
             _directory: directory,
             local,
+            processes,
             memory,
             here,
             stop,
@@ -3466,6 +3498,72 @@ impl Bench {
         self.stop.cancel();
         self.working.await.unwrap().unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_start_waiting_for_its_disk_holds_up_no_other_machine_and_what_is_wanted_meanwhile_follows()
+ {
+    let bench = Bench::new().await;
+    bench
+        .here
+        .lock()
+        .unwrap()
+        .warming_slowly
+        .insert("m.root".into());
+    bench.create("m", "10.64.0.3").await;
+    bench.create("n", "10.64.0.4").await;
+    want(&bench.local, phase_of("n", Phase::Running)).await;
+    assert_eq!(
+        bench.phase("m"),
+        Phase::Stopped,
+        "n runs while m still waits for its disk to warm"
+    );
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    bench.here.lock().unwrap().warming_slowly.clear();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.processes.power_buttons.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("m is stopped once its start is done, as was wanted meanwhile");
+    want(&bench.local, phase_of("m", Phase::Stopped)).await;
+    assert_eq!(bench.phase("n"), Phase::Running);
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn a_hibernation_waiting_for_its_memory_to_be_saved_holds_up_no_other_machine() {
+    let bench = Bench::new().await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.here.lock().unwrap().saving_slowly = true;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    bench.create("n", "10.64.0.4").await;
+    want(&bench.local, phase_of("n", Phase::Running)).await;
+    assert_eq!(
+        bench.phase("m"),
+        Phase::Running,
+        "n runs while m's memory is still being saved"
+    );
+    bench.here.lock().unwrap().saving_slowly = false;
+    want(&bench.local, phase_of("m", Phase::Hibernated)).await;
+    assert_eq!(bench.phase("n"), Phase::Running);
+    bench.end().await;
 }
 
 #[tokio::test]
@@ -3571,8 +3669,12 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         nets: nets(),
     })
     .unwrap();
-    worker
-        .bring(&local.state(), std::slice::from_ref(&layer))
+    let mut hand = Hand {
+        shared: Arc::clone(&worker.shared),
+        running: None,
+        using: Vec::new(),
+    };
+    hand.bring(&local.state(), std::slice::from_ref(&layer))
         .await
         .expect("a layer the module holds already counts as received, and is brought again");
     assert!(

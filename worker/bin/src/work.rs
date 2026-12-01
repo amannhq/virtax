@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, anyhow, bail};
@@ -107,20 +108,6 @@ struct Running {
     given: Given,
     after: After,
     library_checked: Arc<AtomicBool>,
-    shutting: Option<Shutting>,
-}
-
-/// A machine being shut down, in a task of its own: by init, after which its
-/// vmm is stopped; or by its vmm pressing its power button, which answers the
-/// phase the machine is left in.
-struct Shutting {
-    grace: Duration,
-    task: tokio::task::JoinHandle<Option<Phase>>,
-}
-
-enum Shut {
-    UnderWay,
-    Done(Option<Phase>),
 }
 
 type Given = Arc<Mutex<BTreeSet<String>>>;
@@ -171,25 +158,143 @@ pub struct Parts<C, P> {
     pub nets: crate::inside::Nets,
 }
 
-pub struct Worker<C, P> {
+/// What this worker shares between the work for each of its machines.
+struct Shared<C, P> {
     parts: Parts<C, P>,
-    running: BTreeMap<MachineId, Running>,
-    spares: Vec<PathBuf>,
-    held: Held,
-    saving: BTreeSet<MemoryLayerName>,
-    making: Arc<Mutex<BTreeSet<VolumeName>>>,
-    unmade: Started,
-    routed: Option<virtax_network::Routes>,
-    captured: BTreeSet<PointId>,
-    asked: Option<tokio::sync::mpsc::Receiver<crate::peers::Asking>>,
-    expecting: BTreeMap<MachineId, Expected>,
-    lives: BTreeMap<VolumeName, LayerName>,
-    asked_local: Instant,
-    absent: Option<Absent>,
+    held: Mutex<Held>,
+    spares: Mutex<Vec<PathBuf>>,
+    saving: Mutex<BTreeSet<MemoryLayerName>>,
+    lives: Mutex<BTreeMap<VolumeName, LayerName>>,
+    expecting: Mutex<BTreeMap<MachineId, Expected>>,
+    using: Mutex<BTreeMap<MemoryLayerName, usize>>,
+    routed: Mutex<Option<virtax_network::Routes>>,
     guests: crate::services::Guests,
     library: Option<crate::services::library::Library>,
     wake: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+pub struct Worker<C, P> {
+    shared: Arc<Shared<C, P>>,
+    slots: BTreeMap<MachineId, Slot>,
+    asks: BTreeMap<MachineId, VecDeque<crate::peers::Asking>>,
+    making: Arc<Mutex<BTreeSet<VolumeName>>>,
+    unmade: Started,
+    captured: BTreeSet<PointId>,
+    asked: Option<tokio::sync::mpsc::Receiver<crate::peers::Asking>>,
+    asked_local: Instant,
+    absent: Option<Absent>,
     woken: tokio::sync::mpsc::UnboundedReceiver<()>,
+}
+
+/// One machine of this worker: its vmm while nothing works on it, what was
+/// last seen of it, and the task that works on it, which has its vmm until it
+/// ends. One thing at a time is done for a machine.
+#[derive(Default)]
+struct Slot {
+    running: Option<Running>,
+    seen: Option<Seen>,
+    busy: Option<tokio::task::JoinHandle<Back>>,
+    quiet: Option<u64>,
+}
+
+struct Seen {
+    phase: Phase,
+    has: alter::Has,
+}
+
+/// What a machine's task hands back when it ends.
+struct Back {
+    running: Option<Running>,
+    captured: Vec<PointId>,
+    quiet: Option<u64>,
+}
+
+enum Job {
+    Ask(crate::peers::Asking),
+    Leave,
+    Reconcile {
+        wanted: Box<Machine>,
+        captures: Vec<(PointId, Point)>,
+    },
+}
+
+/// The work for one machine, in a task of its own: what nothing else waits for.
+struct Hand<C, P> {
+    shared: Arc<Shared<C, P>>,
+    running: Option<Running>,
+    using: Vec<MemoryLayerName>,
+}
+
+impl<C, P> Deref for Hand<C, P> {
+    type Target = Shared<C, P>;
+
+    fn deref(&self) -> &Shared<C, P> {
+        &self.shared
+    }
+}
+
+impl<C, P> Drop for Hand<C, P> {
+    fn drop(&mut self) {
+        let mut using = lock(&self.shared.using);
+        for layer in self.using.drain(..) {
+            if let Some(count) = using.get_mut(&layer) {
+                *count -= 1;
+                if *count == 0 {
+                    using.remove(&layer);
+                }
+            }
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A machine found running in `socket`'s vmm, which is not starting now.
+fn found_running(socket: PathBuf, orders: Orders, phase: Phase, has: alter::Has) -> Running {
+    Running {
+        socket,
+        orders,
+        phase,
+        has,
+        altered: alter::Altered::default(),
+        telling: None,
+        begun: Arc::new(AtomicBool::new(true)),
+        given: Given::default(),
+        after: After::default(),
+        library_checked: Arc::default(),
+    }
+}
+
+/// The vmm of `id` again, through the socket this worker knows it by, after
+/// the work for the machine ended without handing it back.
+async fn found_again<C: Cluster, P: Processes>(
+    shared: &Shared<C, P>,
+    id: &MachineId,
+) -> Option<Running> {
+    let socket = shared
+        .parts
+        .sockets
+        .read()
+        .expect("the sockets are not poisoned")
+        .get(id)
+        .cloned()?;
+    let mut orders = vmm::vmm_client::VmmClient::new(virtax_program::unix_channel(&socket));
+    match holding(&mut orders).await {
+        Ok(Holding::Machine(held, phase, has)) if held == *id => {
+            Some(found_running(socket, orders, phase, has))
+        }
+        Ok(_) | Err(_) => None,
+    }
+}
+
+fn asked_about(asked: &crate::peers::Asked) -> MachineId {
+    use crate::peers::Asked;
+    match asked {
+        Asked::Expect { machine, .. } | Asked::Forget { machine, .. } => machine.clone(),
+        Asked::Bring(coming) => MachineId::from(coming.machine.as_str()),
+    }
 }
 
 struct Absent {
@@ -257,32 +362,40 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let held = Held::load(&parts.paths.held)?;
         let (wake, woken) = tokio::sync::mpsc::unbounded_channel();
         Ok(Self {
-            parts,
-            running: BTreeMap::new(),
-            spares: Vec::new(),
-            held,
-            saving: BTreeSet::new(),
+            shared: Arc::new(Shared {
+                parts,
+                held: Mutex::new(held),
+                spares: Mutex::default(),
+                saving: Mutex::default(),
+                lives: Mutex::default(),
+                expecting: Mutex::default(),
+                using: Mutex::default(),
+                routed: Mutex::default(),
+                guests: crate::services::Guests::default(),
+                library: None,
+                wake,
+            }),
+            slots: BTreeMap::new(),
+            asks: BTreeMap::new(),
             making: Arc::default(),
             unmade: Started::default(),
-            routed: None,
             captured: BTreeSet::new(),
             asked: None,
-            expecting: BTreeMap::new(),
-            lives: BTreeMap::new(),
             asked_local: Instant::now(),
             absent: None,
-            guests: crate::services::Guests::default(),
-            library: None,
-            wake,
             woken,
         })
+    }
+
+    fn shared_mut(&mut self) -> &mut Shared<C, P> {
+        Arc::get_mut(&mut self.shared).expect("a worker is set up before it works")
     }
 
     /// The version of init's library every running oci machine here is to
     /// use; none unless given.
     #[must_use]
     pub fn with_library(mut self, library: Option<crate::services::library::Library>) -> Self {
-        self.library = library;
+        self.shared_mut().library = library;
         self
     }
 
@@ -290,26 +403,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// have them; none unless given.
     #[must_use]
     pub fn with_guests(mut self, guests: crate::services::Guests) -> Self {
-        self.guests = guests;
+        self.shared_mut().guests = guests;
         self
-    }
-
-    fn node(&self) -> NodeName {
-        self.parts.cluster.node().clone()
-    }
-
-    fn report(&self, machine: &MachineId, to: Phase) {
-        self.parts.cluster.register(Change::Transition {
-            machine: machine.clone(),
-            to,
-            on: self.node(),
-        });
-    }
-
-    fn keep_held(&self) {
-        if let Err(error) = self.held.store(&self.parts.paths.held) {
-            tracing::error!("cannot keep what the worker holds: {error:#}");
-        }
     }
 
     pub fn answering(mut self, asked: tokio::sync::mpsc::Receiver<crate::peers::Asking>) -> Self {
@@ -318,12 +413,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     }
 
     pub async fn work(mut self, stop: CancellationToken) -> anyhow::Result<()> {
-        std::fs::create_dir_all(&self.parts.paths.vmms)?;
+        std::fs::create_dir_all(&self.shared.parts.paths.vmms)?;
         self.inventory().await?;
-        let mut changes = self.parts.cluster.changes();
+        let mut changes = self.shared.parts.cluster.changes();
+        let mut ticked = true;
         loop {
             changes.mark_unchanged();
-            self.pass().await;
+            self.pass(ticked).await;
+            ticked = false;
             let asking = {
                 let (asked, woken) = (&mut self.asked, &mut self.woken);
                 let asked = async {
@@ -334,151 +431,26 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 };
                 tokio::select! {
                     _ = changes.changed() => None,
-                    () = tokio::time::sleep(TICK) => None,
+                    () = tokio::time::sleep(TICK) => {
+                        ticked = true;
+                        None
+                    }
                     _ = woken.recv() => None,
                     asking = asked => asking,
                     () = stop.cancelled() => return Ok(()),
                 }
             };
             if let Some(asking) = asking {
-                let answer = self.answer(asking.asked).await;
-                let _ = asking
-                    .answer
-                    .send(answer.map_err(|error| format!("{error:#}")));
+                self.asks
+                    .entry(asked_about(&asking.asked))
+                    .or_default()
+                    .push_back(asking);
             }
         }
-    }
-
-    async fn answer(&mut self, asked: crate::peers::Asked) -> anyhow::Result<()> {
-        use crate::peers::Asked;
-        match asked {
-            Asked::Expect { machine, from } => self.expect(&machine, from).await,
-            Asked::Bring(coming) => self.bring_coming(coming).await,
-            Asked::Forget { machine, from } => {
-                self.forget_coming(&machine, &from).await;
-                Ok(())
-            }
-        }
-    }
-
-    async fn expect(&mut self, id: &MachineId, from: NodeName) -> anyhow::Result<()> {
-        let state = self.parts.cluster.state();
-        let machine = state
-            .machines
-            .get(id)
-            .ok_or_else(|| anyhow!("no such machine {id} is on its way here"))?;
-        if machine.moving.as_ref() != Some(&self.node()) {
-            bail!("machine {id} is not being moved to this worker");
-        }
-        let mut nets = Vec::new();
-        for net in &machine.shape.nets {
-            let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
-            let address: std::net::Ipv4Addr = net
-                .address
-                .parse()
-                .with_context(|| format!("net {} of {id} has no address", net.name))?;
-            match &self.parts.network {
-                Some(network) => {
-                    network
-                        .lock()
-                        .expect("the network is not poisoned")
-                        .tap(&tap.parse()?, address)?;
-                }
-                None => self.parts.processes.make_tap(&tap)?,
-            }
-            nets.push((tap, address));
-        }
-        let (socket, mut orders) = self.spare().await?;
-        let held = orders
-            .hold(vmm::HoldRequest {
-                taps: nets.iter().map(|(tap, _)| tap.clone()).collect(),
-            })
-            .await;
-        if let Err(status) = held {
-            self.spares.push(socket);
-            bail!("a vmm does not hold the taps of {id}: {}", status.message());
-        }
-        tracing::info!(%id, %from, "a machine is expected here: a vmm holds its taps");
-        self.expecting.insert(
-            id.clone(),
-            Expected {
-                from,
-                nets,
-                vmm: Some(socket),
-            },
-        );
-        Ok(())
-    }
-
-    async fn bring_coming(&mut self, coming: crate::proto::Coming) -> anyhow::Result<()> {
-        let id = MachineId::from(coming.machine.as_str());
-        if !self.expecting.contains_key(&id) {
-            bail!("no machine {id} is on its way here");
-        }
-        let state = self.parts.cluster.state();
-        let layers: Vec<MemoryLayerName> = coming
-            .memory
-            .iter()
-            .map(|layer| MemoryLayerName::from(layer.as_str()))
-            .filter(|layer| state.memory.get(layer).is_some_and(|found| found.whole))
-            .collect();
-        self.bring(&state, &layers).await?;
-        let Some(network) = self.parts.network.clone() else {
-            return Ok(());
-        };
-        let at = virtax_network::Position(self.parts.cluster.position());
-        let mut network = network.lock().expect("the network is not poisoned");
-        if let Some(connections) = &coming.connections {
-            network.carry(
-                &crate::peers::connections_of(connections),
-                Duration::from_millis(coming.left_behind_ms),
-            )?;
-        }
-        for (tap, address) in &self.expecting[&id].nets {
-            network.moved(
-                *address,
-                &virtax_network::Place::Here { tap: tap.parse()? },
-                at,
-            )?;
-        }
-        tracing::info!(%id, layers = layers.len(), "what of a coming machine is in the pool is here, and its packets come here");
-        Ok(())
-    }
-
-    async fn forget_coming(&mut self, id: &MachineId, from: &NodeName) {
-        let Some(expected) = self.expecting.remove(id) else {
-            return;
-        };
-        if let Some(socket) = &expected.vmm
-            && let Err(error) = self.parts.processes.end(socket).await
-        {
-            tracing::warn!(socket = %socket.display(), "the vmm held for a machine that is not coming does not end: {error:#}");
-        }
-        let back = self.parts.cluster.worker_at(from);
-        for (tap, address) in &expected.nets {
-            match &self.parts.network {
-                Some(network) => {
-                    let mut network = network.lock().expect("the network is not poisoned");
-                    if let Some(worker) = back {
-                        let at = virtax_network::Position(self.parts.cluster.position());
-                        if let Err(error) =
-                            network.moved(*address, &virtax_network::Place::On { worker }, at)
-                        {
-                            tracing::warn!(%id, %address, "the net is not sent back: {error:#}");
-                        }
-                    }
-                    if let Err(error) = tap.parse().and_then(|tap| network.untap(&tap)) {
-                        tracing::warn!(%tap, "the tap stays: {error:#}");
-                    }
-                }
-                None => self.parts.processes.remove_tap(tap),
-            }
-        }
-        tracing::info!(%id, from = %expected.from, "a machine that was on its way here is not coming");
     }
 
     async fn inventory(&mut self) -> anyhow::Result<()> {
-        let mut sockets: Vec<PathBuf> = std::fs::read_dir(&self.parts.paths.vmms)?
+        let mut sockets: Vec<PathBuf> = std::fs::read_dir(&self.shared.parts.paths.vmms)?
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|path| {
@@ -492,27 +464,17 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             match holding(&mut orders).await {
                 Ok(Holding::Nothing) => {
                     tracing::info!(socket = %socket.display(), "found a spare vmm");
-                    self.spares.push(socket);
+                    lock(&self.shared.spares).push(socket);
                 }
                 Ok(Holding::Machine(id, phase, has)) => {
                     tracing::info!(%id, %phase, socket = %socket.display(), "found a machine running");
-                    self.sockets_insert(&id, &socket);
-                    self.running.insert(
-                        id,
-                        Running {
-                            socket,
-                            orders,
-                            phase,
-                            has,
-                            altered: alter::Altered::default(),
-                            telling: None,
-                            begun: Arc::new(AtomicBool::new(true)),
-                            given: Given::default(),
-                            after: After::default(),
-                            library_checked: Arc::default(),
-                            shutting: None,
-                        },
-                    );
+                    self.shared.sockets_insert(&id, &socket);
+                    let slot = self.slots.entry(id).or_default();
+                    slot.seen = Some(Seen {
+                        phase,
+                        has: has.clone(),
+                    });
+                    slot.running = Some(found_running(socket, orders, phase, has));
                 }
                 Err(error) => {
                     tracing::warn!(socket = %socket.display(), "a vmm socket nobody answers on is removed: {error:#}");
@@ -521,6 +483,534 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
         }
         Ok(())
+    }
+
+    /// Takes back each machine whose task has ended: its vmm, and the points
+    /// it captured.
+    async fn reap(&mut self) {
+        for (id, slot) in &mut self.slots {
+            if !slot
+                .busy
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+            {
+                continue;
+            }
+            let Some(busy) = slot.busy.take() else {
+                continue;
+            };
+            match busy.await {
+                Ok(back) => {
+                    slot.running = back.running;
+                    slot.quiet = back.quiet;
+                    self.captured.extend(back.captured);
+                }
+                Err(error) => {
+                    tracing::error!(%id, "the work for the machine ended without handing its vmm back: {error}");
+                    slot.running = found_again(&self.shared, id).await;
+                    slot.quiet = None;
+                }
+            }
+            slot.seen = slot.running.as_ref().map(|running| Seen {
+                phase: running.phase,
+                has: running.has.clone(),
+            });
+        }
+    }
+
+    /// Hands `job` for `id` to a task of the machine's own, with the vmm it
+    /// has. The work is woken when the task ends, so that what follows from
+    /// it, and what was wanted of the machine meanwhile, is done then; a
+    /// reconcile that changed nothing is quiet until the state moves on.
+    fn hand_out(&mut self, id: &MachineId, job: Job, state: &Arc<State>, at: u64) {
+        let slot = self.slots.entry(id.clone()).or_default();
+        let hand = Hand {
+            shared: Arc::clone(&self.shared),
+            running: slot.running.take(),
+            using: Vec::new(),
+        };
+        let (id, state) = (id.clone(), Arc::clone(state));
+        slot.busy = Some(tokio::spawn(async move {
+            let shared = Arc::clone(&hand.shared);
+            let was = hand.running.as_ref().map(|running| running.phase);
+            let plain = matches!(job, Job::Reconcile { .. });
+            let mut back = hand.run(&id, job, &state).await;
+            let now = back.running.as_ref().map(|running| running.phase);
+            let quiet = plain
+                && was == now
+                && back.captured.is_empty()
+                && shared.parts.cluster.position() == at;
+            back.quiet = quiet.then_some(at);
+            let _ = shared.wake.send(());
+            back
+        }));
+    }
+
+    async fn pass(&mut self, ticked: bool) {
+        self.reap().await;
+        let position = self.shared.parts.cluster.position();
+        let state = Arc::new(self.shared.parts.cluster.state());
+        let node = self.shared.node();
+        let present: BTreeSet<MachineId> = self
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.seen.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        lock(&self.shared.expecting).retain(|id, _| !present.contains(id));
+        let here: BTreeSet<MachineId> = state.here(&node).map(|(id, _)| id.clone()).collect();
+        let kept: BTreeSet<MachineId> = self
+            .slots
+            .iter()
+            .filter_map(|(id, slot)| Some((id, slot.seen.as_ref()?.phase)))
+            .filter(|(id, phase)| {
+                !here.contains(*id) && runs_elsewhere_by_mistake(&state, id, *phase)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &kept {
+            let on = state
+                .machines
+                .get(id)
+                .and_then(|machine| machine.on.clone());
+            tracing::warn!(%id, ?on, "the state places the machine on another worker, but it runs here and nothing moved it: it is kept running here");
+        }
+        let held: Vec<MachineId> = lock(&self.shared.held).0.keys().cloned().collect();
+        let gone: BTreeSet<MachineId> = present
+            .iter()
+            .chain(&held)
+            .filter(|id| !here.contains(*id) && !kept.contains(*id))
+            .cloned()
+            .collect();
+        let asked: Vec<MachineId> = self
+            .asks
+            .iter()
+            .filter(|(_, asks)| !asks.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let ids: BTreeSet<MachineId> = here.iter().chain(&gone).chain(&asked).cloned().collect();
+        for id in ids {
+            if let Some(slot) = self.slots.get(&id)
+                && (slot.busy.is_some()
+                    || (!ticked
+                        && slot.quiet == Some(position)
+                        && !gone.contains(&id)
+                        && !asked.contains(&id)))
+            {
+                continue;
+            }
+            let job = match self.asks.get_mut(&id).and_then(VecDeque::pop_front) {
+                Some(asking) => Job::Ask(asking),
+                None if gone.contains(&id) => {
+                    tracing::info!(%id, "the machine is no longer on this worker");
+                    Job::Leave
+                }
+                None => {
+                    let Some(wanted) = state.machines.get(&id) else {
+                        continue;
+                    };
+                    let captures: Vec<(PointId, Point)> = state
+                        .points
+                        .iter()
+                        .filter(|(point, found)| {
+                            found.of == id
+                                && found.taken.is_none()
+                                && found.kept == Kept::ForCallers
+                                && !self.captured.contains(*point)
+                        })
+                        .map(|(point, found)| (point.clone(), found.clone()))
+                        .collect();
+                    Job::Reconcile {
+                        wanted: Box::new(wanted.clone()),
+                        captures,
+                    }
+                }
+            };
+            self.hand_out(&id, job, &state, position);
+        }
+        self.asks.retain(|_, asks| !asks.is_empty());
+        self.slots
+            .retain(|id, slot| slot.busy.is_some() || slot.running.is_some() || here.contains(id));
+        self.drop_idle_volumes(&state);
+        self.freeze_what_the_state_froze(&state);
+        self.make_disks(&state);
+        self.route();
+        if let Err(error) = self.give_up_layers() {
+            tracing::error!("{error:#}");
+        }
+        self.forget_layers(&state);
+        if let Err(error) = self.stock().await {
+            tracing::error!("{error:#}");
+        }
+    }
+
+    /// The disks of every machine this worker has or works on, as the state
+    /// lists them and as their vmms hold them.
+    fn in_use(&self, state: &State) -> BTreeSet<VolumeName> {
+        self.slots
+            .iter()
+            .filter(|(_, slot)| slot.busy.is_some() || slot.seen.is_some())
+            .flat_map(|(id, slot)| {
+                state
+                    .machines
+                    .get(id)
+                    .into_iter()
+                    .flat_map(|machine| &machine.disks)
+                    .chain(slot.seen.iter().flat_map(|seen| &seen.has.blocks))
+                    .map(|disk| disk.volume.clone())
+            })
+            .collect()
+    }
+
+    fn freeze_what_the_state_froze(&self, state: &State) {
+        let open: BTreeSet<VolumeName> = self
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.busy.is_some() || slot.seen.is_some())
+            .filter_map(|(id, _)| state.machines.get(id))
+            .flat_map(|machine| machine.disks.iter().map(|disk| disk.volume.clone()))
+            .collect();
+        let mut lives = lock(&self.shared.lives);
+        lives.retain(|volume, _| open.contains(volume));
+        let heard = self
+            .shared
+            .parts
+            .link
+            .heard
+            .read(|heard| heard.frozen.clone());
+        for (volume, live) in heard {
+            if open.contains(&volume) {
+                lives.insert(volume, live);
+            }
+        }
+        let behind: Vec<(VolumeName, LayerName)> = lives
+            .iter()
+            .filter_map(|(volume, here)| {
+                let named = state.volumes.get(volume)?.live.clone()?;
+                (named != *here).then(|| (volume.clone(), named))
+            })
+            .collect();
+        for (volume, live) in behind {
+            tracing::info!(%volume, %live, "the state names a new live layer for a volume open here: it is frozen here too");
+            self.shared.parts.link.order(Order::Freeze {
+                volume: volume.clone(),
+                live: live.clone(),
+            });
+            lives.insert(volume, live);
+        }
+    }
+
+    fn drop_idle_volumes(&self, state: &State) {
+        let in_use = self.in_use(state);
+        let used: BTreeSet<&VolumeName> = in_use.iter().collect();
+        let idle = self
+            .shared
+            .parts
+            .link
+            .heard
+            .read(|heard| idle_volumes(&heard.warm, &heard.dropped, &used));
+        for volume in idle {
+            tracing::info!(%volume, "no machine here uses this warm volume; it is dropped");
+            self.shared.parts.link.order(Order::Drop(volume));
+        }
+    }
+
+    fn route(&self) {
+        let Some(network) = self.shared.parts.network.clone() else {
+            return;
+        };
+        let prefix = self.shared.parts.paths.taps.clone();
+        let Some(routes) = self
+            .shared
+            .parts
+            .cluster
+            .routes(&|machine, net| crate::vmm::tap_name(&prefix, machine, net))
+        else {
+            return;
+        };
+        if lock(&self.shared.routed).as_ref() == Some(&routes) {
+            return;
+        }
+        match network
+            .lock()
+            .expect("the network is not poisoned")
+            .apply(&routes)
+        {
+            Ok(()) => *lock(&self.shared.routed) = Some(routes),
+            Err(error) => tracing::error!("the routes are not applied: {error:#}"),
+        }
+    }
+
+    fn make_disks(&mut self, state: &State) {
+        self.unmade.keep_only(state.making.keys());
+        let node = self.shared.node();
+        for (disk, making) in state.making.iter().filter(|(_, making)| making.on == node) {
+            match &making.step {
+                Step::Resolve(image) => self.resolve(disk, image),
+                Step::Wait => {}
+                Step::Fail(why) => {
+                    if self.unmade.first(disk, Stage::Make) {
+                        tracing::warn!(%disk, why, "the disk cannot be made");
+                        self.shared.parts.cluster.register(Change::DiskFailed {
+                            disk: disk.clone(),
+                            why: why.clone(),
+                        });
+                    }
+                }
+                Step::Make {
+                    source,
+                    layer,
+                    before,
+                } => self.make_disk(state, disk, source, layer, before),
+            }
+        }
+    }
+
+    fn maker(&mut self, disk: &VolumeName, stage: Stage) -> Option<Arc<dyn Maker>> {
+        let Some(maker) = self.shared.parts.maker.clone() else {
+            if self.unmade.first(disk, stage) {
+                tracing::error!(%disk, "this worker cannot make disks");
+            }
+            return None;
+        };
+        self.unmade.first(disk, stage).then_some(maker)
+    }
+
+    fn resolve(&mut self, disk: &VolumeName, image: &Image) {
+        let Some(maker) = self.maker(disk, Stage::Resolve) else {
+            return;
+        };
+        let (cluster, disk, image) = (
+            self.shared.parts.cluster.clone(),
+            disk.clone(),
+            image.clone(),
+        );
+        tokio::spawn(async move {
+            tracing::info!(%disk, image = image.image, "resolving the disk's image");
+            let resolved = tokio::task::spawn_blocking(move || maker.resolve(&image))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|resolved| resolved);
+            cluster.register(match resolved {
+                Ok(digest) => {
+                    tracing::info!(%disk, %digest, "the disk's image is resolved");
+                    Change::Resolved { disk, digest }
+                }
+                Err(error) => Change::DiskFailed {
+                    disk,
+                    why: format!("{error:#}"),
+                },
+            });
+        });
+    }
+
+    fn make_disk(
+        &mut self,
+        state: &State,
+        disk: &VolumeName,
+        source: &Source,
+        layer: &LayerName,
+        before: &Before,
+    ) {
+        let unfrozen = state
+            .volumes
+            .get(disk)
+            .is_some_and(|volume| volume.live.as_ref() == Some(layer));
+        let known = match before {
+            _ if unfrozen => Some(Change::DiskFailed {
+                disk: disk.clone(),
+                why: "the disk has no frozen layer to be made into".into(),
+            }),
+            Before::Nothing => None,
+            Before::Whole { size, says } => Some(Change::DiskReady {
+                disk: disk.clone(),
+                size: *size,
+                says: says.as_deref().and_then(|says| {
+                    <virtax_machine::proto::ImageSays as prost::Message>::decode(says).ok()
+                }),
+            }),
+            Before::Unsized => Some(Change::DiskFailed {
+                disk: disk.clone(),
+                why: format!(
+                    "the layer {layer} is whole in the pool, and the cluster does not know how large it is"
+                ),
+            }),
+            Before::Half => Some(Change::DiskFailed {
+                disk: disk.clone(),
+                why: format!("the layer {layer} was left half made in the pool by an earlier try"),
+            }),
+        };
+        if let Some(known) = known {
+            if self.unmade.first(disk, Stage::Make) {
+                tracing::info!(%disk, %layer, ?known, "the disk's layer was there before");
+                self.shared.parts.cluster.register(known);
+            }
+            return;
+        }
+        let Some(maker) = self.maker(disk, Stage::Make) else {
+            return;
+        };
+        if !self
+            .making
+            .lock()
+            .expect("the disks being made are not poisoned")
+            .insert(disk.clone())
+        {
+            return;
+        }
+        let (cluster, making_now) = (self.shared.parts.cluster.clone(), self.making.clone());
+        let (disk, source, layer) = (disk.clone(), source.clone(), layer.clone());
+        tokio::spawn(async move {
+            tracing::info!(%disk, ?source, %layer, "making a disk");
+            let hooks = Arc::new(ClusterHooks {
+                cluster: cluster.clone(),
+                runtime: tokio::runtime::Handle::current(),
+            });
+            let made = tokio::task::spawn_blocking(move || maker.make(&source, &layer, hooks))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|made| made);
+            cluster.register(match made {
+                Ok(made) => Change::DiskReady {
+                    disk: disk.clone(),
+                    size: made.size,
+                    says: made.says,
+                },
+                Err(error) => Change::DiskFailed {
+                    disk: disk.clone(),
+                    why: format!("{error:#}"),
+                },
+            });
+            making_now
+                .lock()
+                .expect("the disks being made are not poisoned")
+                .remove(&disk);
+        });
+    }
+
+    fn give_up_layers(&self) -> anyhow::Result<()> {
+        let node = self.shared.node();
+        let state = self.shared.parts.cluster.state();
+        let mut used: BTreeSet<MemoryLayerName> = lock(&self.shared.held)
+            .0
+            .values()
+            .flat_map(|held| &held.regions)
+            .flat_map(|region| region.under.iter().cloned())
+            .collect();
+        used.extend(lock(&self.shared.using).keys().cloned());
+        let forgettable: Vec<MemoryLayerName> = state
+            .memory
+            .iter()
+            .filter(|(layer, found)| {
+                found.here.contains(&node)
+                    && !used.contains(layer)
+                    && (found.whole || !state.in_points(layer))
+            })
+            .map(|(layer, _)| layer.clone())
+            .collect();
+        for layer in forgettable {
+            let outcome = self.shared.parts.memory.forget(&layer)?;
+            tracing::info!(%layer, ?outcome, "a layer of memory is given up");
+            if outcome != Outcome::InUse {
+                lock(&self.shared.saving).remove(&layer);
+                self.shared.parts.cluster.register(Change::Gone {
+                    layer,
+                    on: node.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn forget_layers(&mut self, state: &State) {
+        if self.asked_local.elapsed() >= LOCAL_EVERY {
+            self.shared.parts.link.order(Order::Local);
+            self.asked_local = Instant::now();
+        }
+        let Some(local) = self.shared.parts.link.heard.take_local() else {
+            return;
+        };
+        let mut held: BTreeSet<MemoryLayerName> = lock(&self.shared.held)
+            .0
+            .values()
+            .flat_map(|held| &held.regions)
+            .flat_map(|region| region.under.iter().chain(std::iter::once(&region.own)))
+            .cloned()
+            .collect();
+        held.extend(lock(&self.shared.saving).iter().cloned());
+        held.extend(lock(&self.shared.using).keys().cloned());
+        let absent: BTreeSet<LocalLayer> = local
+            .into_iter()
+            .filter(|layer| match layer {
+                LocalLayer::Disk(name) => !state.has_disk_layer(name),
+                LocalLayer::Memory(name) => {
+                    !state.memory.contains_key(name)
+                        && !state.in_points(name)
+                        && !held.contains(name)
+                }
+            })
+            .collect();
+        let position = self.shared.parts.cluster.position();
+        let before = match self.absent.take() {
+            Some(before) if before.seen.elapsed() < LOCAL_EVERY => {
+                self.absent = Some(Absent {
+                    layers: before.layers.intersection(&absent).cloned().collect(),
+                    ..before
+                });
+                return;
+            }
+            before => before,
+        };
+        if let Some(before) = before
+            && position > before.position
+        {
+            let forgotten: Vec<LocalLayer> = before.layers.intersection(&absent).cloned().collect();
+            if !forgotten.is_empty() {
+                self.shared.parts.link.order(Order::Forget(forgotten));
+            }
+        }
+        self.absent = Some(Absent {
+            seen: Instant::now(),
+            position,
+            layers: absent,
+        });
+    }
+
+    async fn stock(&self) -> anyhow::Result<()> {
+        lock(&self.shared.spares).retain(|socket| socket.exists());
+        while lock(&self.shared.spares).len() < self.shared.parts.spare {
+            let socket = self
+                .shared
+                .parts
+                .paths
+                .vmms
+                .join(format!("{}.sock", fresh("vmm")));
+            self.shared.parts.processes.spawn(&socket)?;
+            crate::vmm::connect(&socket).await?;
+            tracing::info!(socket = %socket.display(), "a spare vmm is started");
+            lock(&self.shared.spares).push(socket);
+        }
+        Ok(())
+    }
+}
+
+impl<C: Cluster, P: Processes> Shared<C, P> {
+    fn node(&self) -> NodeName {
+        self.parts.cluster.node().clone()
+    }
+
+    fn report(&self, machine: &MachineId, to: Phase) {
+        self.parts.cluster.register(Change::Transition {
+            machine: machine.clone(),
+            to,
+            on: self.node(),
+        });
+    }
+
+    fn keep_held(&self) {
+        if let Err(error) = lock(&self.held).store(&self.parts.paths.held) {
+            tracing::error!("cannot keep what the worker holds: {error:#}");
+        }
     }
 
     fn sockets_insert(&self, id: &MachineId, socket: &Path) {
@@ -537,464 +1027,6 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .write()
             .expect("the sockets are not poisoned")
             .remove(id);
-    }
-
-    async fn pass(&mut self) {
-        let running: BTreeSet<MachineId> = self.running.keys().cloned().collect();
-        self.expecting.retain(|id, _| !running.contains(id));
-        let state = self.parts.cluster.state();
-        let node = self.node();
-        let ids: Vec<MachineId> = self.running.keys().cloned().collect();
-        for id in ids {
-            let Some(running) = self.running.get_mut(&id) else {
-                continue;
-            };
-            match holding(&mut running.orders).await {
-                Ok(Holding::Machine(held, phase, has)) if held == id => {
-                    running.phase = phase;
-                    running.has = has;
-                }
-                Ok(_) => {
-                    tracing::warn!(%id, "the vmm no longer holds the machine");
-                    running.phase = Phase::Stopped;
-                }
-                Err(error) => {
-                    tracing::warn!(%id, "the machine's vmm is gone: {error:#}");
-                    running.phase = Phase::Stopped;
-                }
-            }
-        }
-        let here: BTreeSet<MachineId> = state.here(&node).map(|(id, _)| id.clone()).collect();
-        let kept: BTreeSet<MachineId> = self
-            .running
-            .iter()
-            .filter(|(id, running)| {
-                !here.contains(*id) && runs_elsewhere_by_mistake(&state, id, running.phase)
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in &kept {
-            let on = state
-                .machines
-                .get(id)
-                .and_then(|machine| machine.on.clone());
-            tracing::warn!(%id, ?on, "the state places the machine on another worker, but it runs here and nothing moved it: it is kept running here");
-        }
-        let gone: Vec<MachineId> = self
-            .running
-            .keys()
-            .chain(self.held.0.keys())
-            .filter(|id| !here.contains(*id) && !kept.contains(*id))
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        for id in gone {
-            tracing::info!(%id, "the machine is no longer on this worker");
-            if let Err(error) = self.give_up_machine(&id, Leaving::Leaves).await {
-                tracing::error!(%id, "{error:#}");
-            }
-        }
-        for (id, wanted) in state.here(&node) {
-            match self.reconcile(&state, id, wanted).await {
-                Ok(()) => {
-                    if self
-                        .running
-                        .get(id)
-                        .map_or(Phase::Stopped, |running| running.phase)
-                        == wanted.wanted
-                    {
-                        waiting::over(id, waiting::Source::Worker);
-                    }
-                }
-                Err(error) => {
-                    tracing::error!(%id, "{error:#}");
-                    waiting::says(id, waiting::Source::Worker, format!("{error:#}"));
-                }
-            }
-        }
-        let captures: Vec<(PointId, Point)> = state
-            .points
-            .iter()
-            .filter(|(id, point)| {
-                point.taken.is_none()
-                    && point.kept == Kept::ForCallers
-                    && !self.captured.contains(*id)
-                    && self.running.contains_key(&point.of)
-            })
-            .map(|(id, point)| (id.clone(), point.clone()))
-            .collect();
-        for (id, point) in captures {
-            match self.capture(&id, &point).await {
-                Ok(_) => {
-                    tracing::info!(point = %id, machine = %point.of, "captured");
-                    self.captured.insert(id);
-                }
-                Err(error) => tracing::error!(point = %id, "{error:#}"),
-            }
-        }
-        self.drop_idle_volumes(&state);
-        self.freeze_what_the_state_froze(&state);
-        self.make_disks(&state);
-        self.route();
-        if let Err(error) = self.give_up_layers() {
-            tracing::error!("{error:#}");
-        }
-        self.forget_layers(&state);
-        if let Err(error) = self.stock().await {
-            tracing::error!("{error:#}");
-        }
-    }
-
-    async fn reconcile(
-        &mut self,
-        state: &State,
-        id: &MachineId,
-        wanted: &Machine,
-    ) -> anyhow::Result<()> {
-        if wanted.wanted != Phase::Stopped
-            && let Some(running) = self.running.get_mut(id)
-            && running
-                .shutting
-                .as_ref()
-                .is_some_and(|shutting| shutting.task.is_finished())
-        {
-            running.shutting = None;
-        }
-        let local = self.running.get(id).map(|running| running.phase);
-        match (local, wanted.wanted) {
-            (None, Phase::Running | Phase::Paused) => {
-                self.start(state, id, wanted).await?;
-                self.tell(id, wanted);
-                match wanted.wanted {
-                    Phase::Paused => {
-                        if self.running.get(id).map(|running| running.phase) != Some(Phase::Paused)
-                        {
-                            self.order(id, Steer::Pause).await?;
-                        }
-                        self.report(id, Phase::Paused);
-                    }
-                    _ if wanted.begin.is_none() => self.report(id, wanted.wanted),
-                    _ => {}
-                }
-            }
-            (None, Phase::Stopped) => {
-                if self
-                    .held
-                    .0
-                    .get(id)
-                    .is_some_and(|held| !held.regions.is_empty() || !held.taps.is_empty())
-                {
-                    self.give_up_machine(id, Leaving::Stays).await?;
-                }
-                if wanted.phase != Phase::Stopped {
-                    self.report(id, Phase::Stopped);
-                }
-            }
-            (None, Phase::Hibernated) => {
-                if matches!(wanted.phase, Phase::Running | Phase::Paused) {
-                    tracing::warn!(%id, "the machine has no vmm here to hibernate; it is stopped");
-                    self.give_up_machine(id, Leaving::Stays).await?;
-                    self.report(id, Phase::Stopped);
-                }
-            }
-            (Some(Phase::Stopped | Phase::Hibernated), _) => {
-                self.give_up_machine(id, Leaving::Stays).await?;
-                self.report(id, Phase::Stopped);
-            }
-            (Some(phase), Phase::Stopped) => {
-                if phase == Phase::Running
-                    && let Some(grace) = wanted.gently
-                {
-                    let by_init = wanted.begin.is_some();
-                    match self.shutting_down(id, grace, by_init).await {
-                        Shut::UnderWay => return Ok(()),
-                        Shut::Done(Some(now)) => {
-                            if let Some(running) = self.running.get_mut(id) {
-                                running.phase = now;
-                            }
-                        }
-                        Shut::Done(None) => {}
-                    }
-                }
-                if self
-                    .running
-                    .get(id)
-                    .is_some_and(|running| running.phase != Phase::Stopped)
-                {
-                    self.order(id, Steer::Stop).await?;
-                }
-                self.give_up_machine(id, Leaving::Stays).await?;
-                self.report(id, Phase::Stopped);
-            }
-            (Some(_), Phase::Hibernated) => {
-                self.hibernate(state, id).await?;
-            }
-            (Some(Phase::Running), Phase::Paused) => {
-                self.order(id, Steer::Pause).await?;
-                self.report(id, Phase::Paused);
-            }
-            (Some(Phase::Paused), Phase::Running) => {
-                self.order(id, Steer::Resume).await?;
-                self.alter(state, id, wanted).await;
-                self.tell(id, wanted);
-                if self.reached(id, wanted) {
-                    self.report(id, Phase::Running);
-                }
-            }
-            (Some(phase @ (Phase::Running | Phase::Paused)), wanted_phase)
-                if phase == wanted_phase
-                    && wanted.moving.as_ref().is_some_and(|to| *to != self.node()) =>
-            {
-                let to = wanted.moving.clone().expect("the machine is moving");
-                self.move_out(id, wanted, &to).await?;
-            }
-            (Some(phase @ (Phase::Running | Phase::Paused)), _) => {
-                if phase == Phase::Running {
-                    self.alter(state, id, wanted).await;
-                    self.tell(id, wanted);
-                }
-                if wanted.phase != phase && (phase == Phase::Paused || self.reached(id, wanted)) {
-                    self.report(id, phase);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn freeze_what_the_state_froze(&mut self, state: &State) {
-        let open: BTreeSet<VolumeName> = self
-            .running
-            .keys()
-            .filter_map(|id| state.machines.get(id))
-            .flat_map(|machine| machine.disks.iter().map(|disk| disk.volume.clone()))
-            .collect();
-        self.lives.retain(|volume, _| open.contains(volume));
-        let heard = self.parts.link.heard.read(|heard| heard.frozen.clone());
-        for (volume, live) in heard {
-            if open.contains(&volume) {
-                self.lives.insert(volume, live);
-            }
-        }
-        let behind: Vec<(VolumeName, LayerName)> = self
-            .lives
-            .iter()
-            .filter_map(|(volume, here)| {
-                let named = state.volumes.get(volume)?.live.clone()?;
-                (named != *here).then(|| (volume.clone(), named))
-            })
-            .collect();
-        for (volume, live) in behind {
-            tracing::info!(%volume, %live, "the state names a new live layer for a volume open here: it is frozen here too");
-            self.parts.link.order(Order::Freeze {
-                volume: volume.clone(),
-                live: live.clone(),
-            });
-            self.lives.insert(volume, live);
-        }
-    }
-
-    fn drop_idle_volumes(&self, state: &State) {
-        let used: BTreeSet<&VolumeName> = self
-            .running
-            .iter()
-            .flat_map(|(id, running)| {
-                state
-                    .machines
-                    .get(id)
-                    .into_iter()
-                    .flat_map(|machine| &machine.disks)
-                    .chain(&running.has.blocks)
-                    .map(|disk| &disk.volume)
-            })
-            .collect();
-        let idle = self
-            .parts
-            .link
-            .heard
-            .read(|heard| idle_volumes(&heard.warm, &heard.dropped, &used));
-        for volume in idle {
-            tracing::info!(%volume, "no machine here uses this warm volume; it is dropped");
-            self.parts.link.order(Order::Drop(volume));
-        }
-    }
-
-    /// Has `id` shut down within `grace` in a task of its own, so that
-    /// nothing else waits for it: by init when `by_init`, otherwise by its vmm
-    /// pressing its power button. The work is woken when it is done.
-    async fn shutting_down(&mut self, id: &MachineId, grace: Duration, by_init: bool) -> Shut {
-        let Some(running) = self.running.get_mut(id) else {
-            return Shut::Done(None);
-        };
-        if let Some(shutting) = &running.shutting {
-            if !shutting.task.is_finished() {
-                return Shut::UnderWay;
-            }
-            if shutting.grace == grace
-                && let Some(shutting) = running.shutting.take()
-            {
-                return Shut::Done(shutting.task.await.ok().flatten());
-            }
-        }
-        let (id, wake) = (id.clone(), self.wake.clone());
-        let task = if by_init {
-            let socket = running.socket.clone();
-            tracing::info!(%id, grace_ms = grace.as_millis(), "init is asked to shut the machine down");
-            tokio::spawn(async move {
-                let started = Instant::now();
-                match crate::inside::stop(&socket, grace).await {
-                    Ok(()) => {
-                        tracing::info!(%id, took_ms = started.elapsed().as_millis(), "init shut the machine down")
-                    }
-                    Err(error) => {
-                        tracing::warn!(%id, "the machine is ended without init having shut it down: {error:#}")
-                    }
-                }
-                let _ = wake.send(());
-                None
-            })
-        } else {
-            let mut orders = running.orders.clone();
-            tracing::info!(%id, grace_ms = grace.as_millis(), "the vmm presses the machine's power button");
-            tokio::spawn(async move {
-                let started = Instant::now();
-                let stopped = orders
-                    .stop(vmm::StopRequest {
-                        grace: Some(grace.as_secs_f64()),
-                    })
-                    .await
-                    .map_err(refused("stop"))
-                    .and_then(|busy| phase(busy.into_inner().phase));
-                let now = match stopped {
-                    Ok(now) => {
-                        tracing::info!(%id, took_ms = started.elapsed().as_millis(), "the vmm stopped the machine after pressing its power button");
-                        Some(now)
-                    }
-                    Err(error) => {
-                        tracing::warn!(%id, "{error:#}");
-                        None
-                    }
-                };
-                let _ = wake.send(());
-                now
-            })
-        };
-        running.shutting = Some(Shutting { grace, task });
-        Shut::UnderWay
-    }
-
-    fn reached(&self, id: &MachineId, wanted: &Machine) -> bool {
-        self.running
-            .get(id)
-            .is_some_and(|running| running.reached(wanted))
-    }
-
-    fn tell(&mut self, id: &MachineId, wanted: &Machine) {
-        let told = match self.told(id, wanted) {
-            Some(Ok(told)) => told,
-            Some(Err(error)) => {
-                tracing::error!(%id, "{error:#}");
-                return;
-            }
-            None => return,
-        };
-        let (Some(begin), Some(running)) = (&wanted.begin, self.running.get_mut(id)) else {
-            return;
-        };
-        let missing = crate::services::guest::missing(id, &self.guests, begin, &running.given);
-        if missing.is_empty()
-            && running
-                .telling
-                .as_ref()
-                .is_some_and(|telling| telling.told == told)
-        {
-            return;
-        }
-        let gaining = crate::services::guest::gaining(
-            id,
-            running.orders.clone(),
-            missing,
-            Arc::clone(&running.given),
-        );
-        let telling = crate::inside::tell(id.0.clone(), running.socket.clone(), told.clone());
-        let (after, mut told_orders, machine) = (
-            Arc::clone(&running.after),
-            running.orders.clone(),
-            id.clone(),
-        );
-        let library = self
-            .library
-            .clone()
-            .filter(|_| !running.library_checked.load(Ordering::Acquire));
-        let library_checked = Arc::clone(&running.library_checked);
-        let begun = Arc::clone(&running.begun);
-        let answered = Arc::new(AtomicBool::new(false));
-        let answering = Arc::clone(&answered);
-        let report =
-            (wanted.wanted == Phase::Running && wanted.phase != Phase::Running).then(|| {
-                (
-                    Arc::clone(&self.parts.cluster),
-                    Change::Transition {
-                        machine: id.clone(),
-                        to: Phase::Running,
-                        on: self.parts.cluster.node().clone(),
-                    },
-                )
-            });
-        let task = tokio::spawn(async move {
-            gaining.await;
-            telling.await;
-            answering.store(true, Ordering::Release);
-            if let Some(library) = library {
-                match crate::services::library::ensure(&machine, &mut told_orders, &library).await {
-                    Ok(_) => library_checked.store(true, Ordering::Release),
-                    Err(error) => {
-                        tracing::warn!(%machine, "the machine's init library could not be checked: {error:#}");
-                    }
-                }
-            }
-            let moment = after.lock().ok().and_then(|mut after| after.take());
-            if let Some(moment) = moment {
-                crate::services::hooks::tell(&machine, &mut told_orders, moment).await;
-            }
-            begun.store(true, Ordering::Release);
-            if let Some((cluster, running)) = report {
-                cluster.register(running);
-            }
-        })
-        .abort_handle();
-        running.telling = Some(Telling {
-            told,
-            answered,
-            since: Instant::now(),
-            task,
-        });
-    }
-
-    async fn order(&mut self, id: &MachineId, order: Steer) -> anyhow::Result<()> {
-        let running = self
-            .running
-            .get_mut(id)
-            .ok_or_else(|| anyhow!("{id} has no vmm here"))?;
-        let busy = match order {
-            Steer::Pause => running
-                .orders
-                .pause(vmm::PauseRequest {})
-                .await
-                .map_err(refused("pause"))?,
-            Steer::Resume => running
-                .orders
-                .resume(vmm::ResumeRequest {})
-                .await
-                .map_err(refused("resume"))?,
-            Steer::Stop => running
-                .orders
-                .stop(vmm::StopRequest { grace: None })
-                .await
-                .map_err(refused("stop"))?,
-        };
-        running.phase = phase(busy.into_inner().phase)?;
-        Ok(())
     }
 
     async fn until(
@@ -1080,7 +1112,513 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .ok_or_else(|| anyhow!("the state of {point} was fetched and is gone"))
     }
 
-    async fn bring(&self, state: &State, layers: &[MemoryLayerName]) -> anyhow::Result<()> {
+    async fn find_unreadable(&self, volumes: &[VolumeName]) {
+        let Some(maker) = self.parts.maker.clone() else {
+            return;
+        };
+        let state = self.parts.cluster.state();
+        let layers: BTreeSet<&LayerName> = volumes
+            .iter()
+            .filter_map(|volume| state.volumes.get(volume))
+            .flat_map(|volume| &volume.frozen)
+            .filter(|layer| state.images.contains(*layer))
+            .collect();
+        for layer in layers {
+            let Some(found) = state.layers.get(layer).filter(|found| found.is_whole()) else {
+                continue;
+            };
+            let (checking, layer, segments) =
+                (maker.clone(), layer.clone(), found.segments.clone());
+            let checked = tokio::task::spawn_blocking({
+                let layer = layer.clone();
+                move || checking.readability(&layer, &segments)
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|checked| checked);
+            match checked {
+                Ok(Readability::Readable) => {}
+                Ok(Readability::Unreadable { why }) => {
+                    tracing::warn!(%layer, why, "an image's layer cannot be read");
+                    self.parts
+                        .cluster
+                        .register(Change::Unreadable { layer, why });
+                }
+                Err(error) => {
+                    tracing::warn!(%layer, "cannot tell whether an image's layer can be read: {error:#}")
+                }
+            }
+        }
+    }
+
+    async fn spare(&self) -> anyhow::Result<(PathBuf, Orders)> {
+        loop {
+            let popped = lock(&self.spares).pop();
+            let Some(socket) = popped else {
+                break;
+            };
+            let mut orders = vmm::vmm_client::VmmClient::new(virtax_program::unix_channel(&socket));
+            match holding(&mut orders).await {
+                Ok(Holding::Nothing) => return Ok((socket, orders)),
+                Ok(Holding::Machine(..)) | Err(_) => {
+                    tracing::warn!(socket = %socket.display(), "a spare vmm is not spare any more");
+                }
+            }
+        }
+        let socket = self.parts.paths.vmms.join(format!("{}.sock", fresh("vmm")));
+        self.parts.processes.spawn(&socket)?;
+        let orders = crate::vmm::connect(&socket).await?;
+        Ok((socket, orders))
+    }
+
+    fn nets_of(&self, id: &MachineId, wanted: &Machine) -> Vec<(String, std::net::Ipv4Addr)> {
+        wanted
+            .shape
+            .nets
+            .iter()
+            .filter_map(|net| {
+                Some((
+                    crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0),
+                    net.address.parse().ok()?,
+                ))
+            })
+            .collect()
+    }
+
+    fn save(&self, taken: &Taken) {
+        let state = self.parts.cluster.state();
+        for layer in taken.memory.iter().flat_map(|region| &region.layers) {
+            let whole = state.memory.get(layer).is_some_and(|found| found.whole);
+            if !whole && lock(&self.saving).insert(layer.clone()) {
+                self.parts.link.order(Order::Save(layer.clone()));
+            }
+        }
+    }
+}
+
+impl<C: Cluster, P: Processes> Hand<C, P> {
+    async fn run(mut self, id: &MachineId, job: Job, state: &State) -> Back {
+        let mut captured = Vec::new();
+        match job {
+            Job::Ask(asking) => {
+                let answer = self.answer(asking.asked).await;
+                let _ = asking
+                    .answer
+                    .send(answer.map_err(|error| format!("{error:#}")));
+            }
+            Job::Leave => {
+                if let Err(error) = self.give_up_machine(id, Leaving::Leaves).await {
+                    tracing::error!(%id, "{error:#}");
+                }
+            }
+            Job::Reconcile { wanted, captures } => {
+                self.look(id).await;
+                match self.reconcile(state, id, &wanted).await {
+                    Ok(()) => {
+                        if self
+                            .running
+                            .as_ref()
+                            .map_or(Phase::Stopped, |running| running.phase)
+                            == wanted.wanted
+                        {
+                            waiting::over(id, waiting::Source::Worker);
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!(%id, "{error:#}");
+                        waiting::says(id, waiting::Source::Worker, format!("{error:#}"));
+                    }
+                }
+                for (point, found) in captures {
+                    if self.running.is_none() {
+                        break;
+                    }
+                    match self.capture(&point, &found).await {
+                        Ok(_) => {
+                            tracing::info!(%point, machine = %found.of, "captured");
+                            captured.push(point);
+                        }
+                        Err(error) => tracing::error!(%point, "{error:#}"),
+                    }
+                }
+            }
+        }
+        Back {
+            running: self.running.take(),
+            captured,
+            quiet: None,
+        }
+    }
+
+    /// Asks the machine's vmm what it holds, and how.
+    async fn look(&mut self, id: &MachineId) {
+        let Some(running) = self.running.as_mut() else {
+            return;
+        };
+        match holding(&mut running.orders).await {
+            Ok(Holding::Machine(held, phase, has)) if held == *id => {
+                running.phase = phase;
+                running.has = has;
+            }
+            Ok(_) => {
+                tracing::warn!(%id, "the vmm no longer holds the machine");
+                running.phase = Phase::Stopped;
+            }
+            Err(error) => {
+                tracing::warn!(%id, "the machine's vmm is gone: {error:#}");
+                running.phase = Phase::Stopped;
+            }
+        }
+    }
+
+    async fn answer(&mut self, asked: crate::peers::Asked) -> anyhow::Result<()> {
+        use crate::peers::Asked;
+        match asked {
+            Asked::Expect { machine, from } => self.expect(&machine, from).await,
+            Asked::Bring(coming) => self.bring_coming(coming).await,
+            Asked::Forget { machine, from } => {
+                self.forget_coming(&machine, &from).await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn expect(&mut self, id: &MachineId, from: NodeName) -> anyhow::Result<()> {
+        let state = self.parts.cluster.state();
+        let machine = state
+            .machines
+            .get(id)
+            .ok_or_else(|| anyhow!("no such machine {id} is on its way here"))?;
+        if machine.moving.as_ref() != Some(&self.node()) {
+            bail!("machine {id} is not being moved to this worker");
+        }
+        let mut nets = Vec::new();
+        for net in &machine.shape.nets {
+            let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
+            let address: std::net::Ipv4Addr = net
+                .address
+                .parse()
+                .with_context(|| format!("net {} of {id} has no address", net.name))?;
+            match &self.parts.network {
+                Some(network) => {
+                    network
+                        .lock()
+                        .expect("the network is not poisoned")
+                        .tap(&tap.parse()?, address)?;
+                }
+                None => self.parts.processes.make_tap(&tap)?,
+            }
+            nets.push((tap, address));
+        }
+        let (socket, mut orders) = self.spare().await?;
+        let held = orders
+            .hold(vmm::HoldRequest {
+                taps: nets.iter().map(|(tap, _)| tap.clone()).collect(),
+            })
+            .await;
+        if let Err(status) = held {
+            lock(&self.spares).push(socket);
+            bail!("a vmm does not hold the taps of {id}: {}", status.message());
+        }
+        tracing::info!(%id, %from, "a machine is expected here: a vmm holds its taps");
+        lock(&self.expecting).insert(
+            id.clone(),
+            Expected {
+                from,
+                nets,
+                vmm: Some(socket),
+            },
+        );
+        Ok(())
+    }
+
+    async fn bring_coming(&mut self, coming: crate::proto::Coming) -> anyhow::Result<()> {
+        let id = MachineId::from(coming.machine.as_str());
+        let Some(nets) = lock(&self.expecting)
+            .get(&id)
+            .map(|expected| expected.nets.clone())
+        else {
+            bail!("no machine {id} is on its way here");
+        };
+        let state = self.parts.cluster.state();
+        let layers: Vec<MemoryLayerName> = coming
+            .memory
+            .iter()
+            .map(|layer| MemoryLayerName::from(layer.as_str()))
+            .filter(|layer| state.memory.get(layer).is_some_and(|found| found.whole))
+            .collect();
+        self.bring(&state, &layers).await?;
+        let Some(network) = self.parts.network.clone() else {
+            return Ok(());
+        };
+        let at = virtax_network::Position(self.parts.cluster.position());
+        let mut network = network.lock().expect("the network is not poisoned");
+        if let Some(connections) = &coming.connections {
+            network.carry(
+                &crate::peers::connections_of(connections),
+                Duration::from_millis(coming.left_behind_ms),
+            )?;
+        }
+        for (tap, address) in &nets {
+            network.moved(
+                *address,
+                &virtax_network::Place::Here { tap: tap.parse()? },
+                at,
+            )?;
+        }
+        tracing::info!(%id, layers = layers.len(), "what of a coming machine is in the pool is here, and its packets come here");
+        Ok(())
+    }
+
+    async fn forget_coming(&mut self, id: &MachineId, from: &NodeName) {
+        let removed = lock(&self.expecting).remove(id);
+        let Some(expected) = removed else {
+            return;
+        };
+        if let Some(socket) = &expected.vmm
+            && let Err(error) = self.parts.processes.end(socket).await
+        {
+            tracing::warn!(socket = %socket.display(), "the vmm held for a machine that is not coming does not end: {error:#}");
+        }
+        let back = self.parts.cluster.worker_at(from);
+        for (tap, address) in &expected.nets {
+            match &self.parts.network {
+                Some(network) => {
+                    let mut network = network.lock().expect("the network is not poisoned");
+                    if let Some(worker) = back {
+                        let at = virtax_network::Position(self.parts.cluster.position());
+                        if let Err(error) =
+                            network.moved(*address, &virtax_network::Place::On { worker }, at)
+                        {
+                            tracing::warn!(%id, %address, "the net is not sent back: {error:#}");
+                        }
+                    }
+                    if let Err(error) = tap.parse().and_then(|tap| network.untap(&tap)) {
+                        tracing::warn!(%tap, "the tap stays: {error:#}");
+                    }
+                }
+                None => self.parts.processes.remove_tap(tap),
+            }
+        }
+        tracing::info!(%id, from = %expected.from, "a machine that was on its way here is not coming");
+    }
+
+    async fn reconcile(
+        &mut self,
+        state: &State,
+        id: &MachineId,
+        wanted: &Machine,
+    ) -> anyhow::Result<()> {
+        let local = self.running.as_ref().map(|running| running.phase);
+        match (local, wanted.wanted) {
+            (None, Phase::Running | Phase::Paused) => {
+                self.start(state, id, wanted).await?;
+                self.tell(id, wanted);
+                match wanted.wanted {
+                    Phase::Paused => {
+                        if self.running.as_ref().map(|running| running.phase) != Some(Phase::Paused)
+                        {
+                            self.order(id, Steer::Pause).await?;
+                        }
+                        self.report(id, Phase::Paused);
+                    }
+                    _ if wanted.begin.is_none() => self.report(id, wanted.wanted),
+                    _ => {}
+                }
+            }
+            (None, Phase::Stopped) => {
+                let holds = lock(&self.held)
+                    .0
+                    .get(id)
+                    .is_some_and(|held| !held.regions.is_empty() || !held.taps.is_empty());
+                if holds {
+                    self.give_up_machine(id, Leaving::Stays).await?;
+                }
+                if wanted.phase != Phase::Stopped {
+                    self.report(id, Phase::Stopped);
+                }
+            }
+            (None, Phase::Hibernated) => {
+                if matches!(wanted.phase, Phase::Running | Phase::Paused) {
+                    tracing::warn!(%id, "the machine has no vmm here to hibernate; it is stopped");
+                    self.give_up_machine(id, Leaving::Stays).await?;
+                    self.report(id, Phase::Stopped);
+                }
+            }
+            (Some(Phase::Stopped | Phase::Hibernated), _) => {
+                self.give_up_machine(id, Leaving::Stays).await?;
+                self.report(id, Phase::Stopped);
+            }
+            (Some(phase), Phase::Stopped) => {
+                let gently = wanted.gently.filter(|_| phase == Phase::Running);
+                let power_button = match (gently, &wanted.begin) {
+                    (Some(grace), Some(_)) => {
+                        self.shut_down(id, grace).await;
+                        None
+                    }
+                    (gently, _) => gently,
+                };
+                self.order(id, Steer::Stop { power_button }).await?;
+                self.give_up_machine(id, Leaving::Stays).await?;
+                self.report(id, Phase::Stopped);
+            }
+            (Some(_), Phase::Hibernated) => {
+                self.hibernate(state, id).await?;
+            }
+            (Some(Phase::Running), Phase::Paused) => {
+                self.order(id, Steer::Pause).await?;
+                self.report(id, Phase::Paused);
+            }
+            (Some(Phase::Paused), Phase::Running) => {
+                self.order(id, Steer::Resume).await?;
+                self.alter(state, id, wanted).await;
+                self.tell(id, wanted);
+                if self.reached(wanted) {
+                    self.report(id, Phase::Running);
+                }
+            }
+            (Some(phase @ (Phase::Running | Phase::Paused)), wanted_phase)
+                if phase == wanted_phase
+                    && wanted
+                        .moving
+                        .as_ref()
+                        .is_some_and(|to| *to != self.shared.node()) =>
+            {
+                let to = wanted.moving.clone().expect("the machine is moving");
+                self.move_out(id, wanted, &to).await?;
+            }
+            (Some(phase @ (Phase::Running | Phase::Paused)), _) => {
+                if phase == Phase::Running {
+                    self.alter(state, id, wanted).await;
+                    self.tell(id, wanted);
+                }
+                if wanted.phase != phase && (phase == Phase::Paused || self.reached(wanted)) {
+                    self.report(id, phase);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reached(&self, wanted: &Machine) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|running| running.reached(wanted))
+    }
+
+    fn tell(&mut self, id: &MachineId, wanted: &Machine) {
+        let told = match self.told(wanted) {
+            Some(Ok(told)) => told,
+            Some(Err(error)) => {
+                tracing::error!(%id, "{error:#}");
+                return;
+            }
+            None => return,
+        };
+        let (Some(begin), Some(running)) = (&wanted.begin, self.running.as_mut()) else {
+            return;
+        };
+        let missing =
+            crate::services::guest::missing(id, &self.shared.guests, begin, &running.given);
+        if missing.is_empty()
+            && running
+                .telling
+                .as_ref()
+                .is_some_and(|telling| telling.told == told)
+        {
+            return;
+        }
+        let gaining = crate::services::guest::gaining(
+            id,
+            running.orders.clone(),
+            missing,
+            Arc::clone(&running.given),
+        );
+        let telling = crate::inside::tell(id.0.clone(), running.socket.clone(), told.clone());
+        let (after, mut told_orders, machine) = (
+            Arc::clone(&running.after),
+            running.orders.clone(),
+            id.clone(),
+        );
+        let library = self
+            .shared
+            .library
+            .clone()
+            .filter(|_| !running.library_checked.load(Ordering::Acquire));
+        let library_checked = Arc::clone(&running.library_checked);
+        let begun = Arc::clone(&running.begun);
+        let answered = Arc::new(AtomicBool::new(false));
+        let answering = Arc::clone(&answered);
+        let report =
+            (wanted.wanted == Phase::Running && wanted.phase != Phase::Running).then(|| {
+                (
+                    Arc::clone(&self.shared.parts.cluster),
+                    Change::Transition {
+                        machine: id.clone(),
+                        to: Phase::Running,
+                        on: self.shared.parts.cluster.node().clone(),
+                    },
+                )
+            });
+        let task = tokio::spawn(async move {
+            gaining.await;
+            telling.await;
+            answering.store(true, Ordering::Release);
+            if let Some(library) = library {
+                match crate::services::library::ensure(&machine, &mut told_orders, &library).await {
+                    Ok(_) => library_checked.store(true, Ordering::Release),
+                    Err(error) => {
+                        tracing::warn!(%machine, "the machine's init library could not be checked: {error:#}");
+                    }
+                }
+            }
+            let moment = after.lock().ok().and_then(|mut after| after.take());
+            if let Some(moment) = moment {
+                crate::services::hooks::tell(&machine, &mut told_orders, moment).await;
+            }
+            begun.store(true, Ordering::Release);
+            if let Some((cluster, running)) = report {
+                cluster.register(running);
+            }
+        })
+        .abort_handle();
+        running.telling = Some(Telling {
+            told,
+            answered,
+            since: Instant::now(),
+            task,
+        });
+    }
+
+    async fn order(&mut self, id: &MachineId, order: Steer) -> anyhow::Result<()> {
+        let running = self
+            .running
+            .as_mut()
+            .ok_or_else(|| anyhow!("{id} has no vmm here"))?;
+        let busy = match order {
+            Steer::Pause => running
+                .orders
+                .pause(vmm::PauseRequest {})
+                .await
+                .map_err(refused("pause"))?,
+            Steer::Resume => running
+                .orders
+                .resume(vmm::ResumeRequest {})
+                .await
+                .map_err(refused("resume"))?,
+            Steer::Stop { power_button } => running
+                .orders
+                .stop(vmm::StopRequest {
+                    grace: power_button.map(|grace| grace.as_secs_f64()),
+                })
+                .await
+                .map_err(refused("stop"))?,
+        };
+        running.phase = phase(busy.into_inner().phase)?;
+        Ok(())
+    }
+
+    async fn bring(&mut self, state: &State, layers: &[MemoryLayerName]) -> anyhow::Result<()> {
         let node = self.node();
         let lacking: Vec<(MemoryLayerName, u64)> = layers
             .iter()
@@ -1096,6 +1634,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         if lacking.is_empty() {
             return Ok(());
         }
+        self.uses(lacking.iter().map(|(layer, _)| layer.clone()));
         for (layer, size) in &lacking {
             let received = self
                 .parts
@@ -1137,7 +1676,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     .get(point)
                     .and_then(|found| found.taken.clone())
                     .ok_or_else(|| anyhow!("{id} starts from {point}, which is not taken"))?;
-                if taken.on != self.node() {
+                if taken.on != self.shared.node() {
                     taken.state = self.fetch(point).await?;
                 }
                 Some(taken)
@@ -1151,7 +1690,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .get(&disk.volume)
                 .and_then(|volume| volume.live.clone())
             {
-                self.lives.insert(disk.volume.clone(), live);
+                lock(&self.lives).insert(disk.volume.clone(), live);
             }
         }
         let regions: Vec<Region> = match &from {
@@ -1187,7 +1726,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     *after = crate::services::hooks::after_start(state, id, wanted.from.as_ref());
                 }
                 self.sockets_insert(id, &running.socket);
-                self.running.insert(id.clone(), running);
+                self.running = Some(running);
                 self.parts.cluster.register(Change::Regions {
                     machine: id.clone(),
                     regions: held.regions.iter().map(HeldRegion::region).collect(),
@@ -1208,8 +1747,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         wanted: &Machine,
         regions: &[Region],
     ) -> anyhow::Result<HeldMachine> {
-        let entry = self.held.0.entry(id.clone()).or_default();
-        entry.volumes = wanted
+        lock(&self.held).0.entry(id.clone()).or_default().volumes = wanted
             .disks
             .iter()
             .map(|disk| disk.volume.clone())
@@ -1221,37 +1759,26 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .parts
                 .memory
                 .create(region.size, &region.layers, &own)?;
-            entry.regions.push(HeldRegion {
-                name: made.name.clone(),
-                at: region.at,
-                size: region.size,
-                under: made.under,
-                own: made.own,
-            });
+            lock(&self.held)
+                .0
+                .entry(id.clone())
+                .or_default()
+                .regions
+                .push(HeldRegion {
+                    name: made.name.clone(),
+                    at: region.at,
+                    size: region.size,
+                    under: made.under,
+                    own: made.own,
+                });
             self.parts.memory.map(&made.name, &memory, region.at)?;
         }
         for net in &wanted.shape.nets {
             self.tap(id, net)?;
         }
-        let held = self.held.0.get(id).cloned().unwrap_or_default();
+        let held = lock(&self.held).0.get(id).cloned().unwrap_or_default();
         self.keep_held();
         Ok(held)
-    }
-
-    async fn spare(&mut self) -> anyhow::Result<(PathBuf, Orders)> {
-        while let Some(socket) = self.spares.pop() {
-            let mut orders = vmm::vmm_client::VmmClient::new(virtax_program::unix_channel(&socket));
-            match holding(&mut orders).await {
-                Ok(Holding::Nothing) => return Ok((socket, orders)),
-                Ok(Holding::Machine(..)) | Err(_) => {
-                    tracing::warn!(socket = %socket.display(), "a spare vmm is not spare any more");
-                }
-            }
-        }
-        let socket = self.parts.paths.vmms.join(format!("{}.sock", fresh("vmm")));
-        self.parts.processes.spawn(&socket)?;
-        let orders = crate::vmm::connect(&socket).await?;
-        Ok((socket, orders))
     }
 
     async fn take(
@@ -1260,8 +1787,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         wanted: &Machine,
         state: Option<&Saved>,
     ) -> anyhow::Result<Running> {
-        let held_for_it = self
-            .expecting
+        let held_for_it = lock(&self.expecting)
             .get_mut(id)
             .and_then(|expected| expected.vmm.take());
         let (socket, mut orders) = match held_for_it {
@@ -1271,9 +1797,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             None => self.spare().await?,
         };
-        let services = self.guests.of(wanted.begin.as_deref());
-        let taps = self
-            .held
+        let services = self.shared.guests.of(wanted.begin.as_deref());
+        let taps = lock(&self.held)
             .0
             .get(id)
             .map(|held| held.taps.clone())
@@ -1365,7 +1890,6 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 )),
                 after: After::default(),
                 library_checked: Arc::default(),
-                shutting: None,
             }),
             Err(error) => {
                 self.parts.processes.end(&socket).await?;
@@ -1386,8 +1910,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .get(id)
             .ok_or_else(|| anyhow!("no such machine {id}"))?
             .clone();
-        let held = self
-            .held
+        let held = lock(&self.held)
             .0
             .get(id)
             .cloned()
@@ -1416,7 +1939,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .collect();
         let running = self
             .running
-            .get_mut(id)
+            .as_mut()
             .ok_or_else(|| anyhow!("{id} has no vmm here"))?;
         let was = running.phase;
         if was == Phase::Running && found.begin.is_some() {
@@ -1434,7 +1957,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .await
                 .map_err(refused("pause"))?;
         }
-        let memory = self.parts.memory.clone();
+        let memory = self.shared.parts.memory.clone();
         let still = async {
             let saved = running
                 .orders
@@ -1485,7 +2008,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         if waited.is_err() || resume(kept) {
             let running = self
                 .running
-                .get_mut(id)
+                .as_mut()
                 .ok_or_else(|| anyhow!("{id} has no vmm here"))?;
             if was == Phase::Running {
                 running
@@ -1495,7 +2018,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     .map_err(refused("resume"))?;
             }
         }
-        if let Some(entry) = self.held.0.get_mut(id) {
+        if let Some(entry) = lock(&self.held).0.get_mut(id) {
             for (region, made) in entry.regions.iter_mut().zip(&frozen) {
                 region.under.clone_from(&made.under);
                 region.own = made.own.clone();
@@ -1504,7 +2027,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.keep_held();
         waited?;
         let taken = Taken {
-            on: self.node(),
+            on: self.shared.node(),
             state: Saved(saved.bytes),
             memory: held
                 .regions
@@ -1536,7 +2059,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             machine: id.clone(),
             taken: taken.clone(),
         });
-        let node = self.node();
+        let node = self.shared.node();
         for layer in taken
             .memory
             .iter()
@@ -1561,24 +2084,18 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         } else {
             self.keep(point, &taken);
         }
-        if let Some(entry) = self.held.0.get(id) {
+        let regions = lock(&self.held)
+            .0
+            .get(id)
+            .map(|entry| entry.regions.iter().map(HeldRegion::region).collect());
+        if let Some(regions) = regions {
             self.parts.cluster.register(Change::Regions {
                 machine: id.clone(),
-                regions: entry.regions.iter().map(HeldRegion::region).collect(),
+                regions,
             });
         }
         self.save(&taken);
         Ok(taken)
-    }
-
-    fn save(&mut self, taken: &Taken) {
-        let state = self.parts.cluster.state();
-        for layer in taken.memory.iter().flat_map(|region| &region.layers) {
-            let whole = state.memory.get(layer).is_some_and(|found| found.whole);
-            if !whole && self.saving.insert(layer.clone()) {
-                self.parts.link.order(Order::Save(layer.clone()));
-            }
-        }
     }
 
     async fn capture(&mut self, point: &PointId, found: &Point) -> anyhow::Result<Taken> {
@@ -1669,7 +2186,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             let expected = peer
                 .expect(crate::proto::ExpectRequest {
                     machine: id.0.clone(),
-                    from: self.node().0,
+                    from: self.shared.node().0,
                 })
                 .await;
             if let Err(status) = expected {
@@ -1791,20 +2308,6 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         })
     }
 
-    fn nets_of(&self, id: &MachineId, wanted: &Machine) -> Vec<(String, std::net::Ipv4Addr)> {
-        wanted
-            .shape
-            .nets
-            .iter()
-            .filter_map(|net| {
-                Some((
-                    crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0),
-                    net.address.parse().ok()?,
-                ))
-            })
-            .collect()
-    }
-
     async fn rounds(
         &mut self,
         id: &MachineId,
@@ -1818,7 +2321,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 self.parts.memory.held(layer).map(|held| sum + held)
             })?;
             for layer in &frozen {
-                if self.saving.insert(layer.clone()) {
+                if lock(&self.saving).insert(layer.clone()) {
                     self.parts.link.order(Order::Save(layer.clone()));
                 }
             }
@@ -1834,8 +2337,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             )
             .await?;
             let state = self.parts.cluster.state();
-            let whole: Vec<String> = self
-                .held
+            let whole: Vec<String> = lock(&self.held)
                 .0
                 .get(id)
                 .into_iter()
@@ -1855,7 +2357,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         .collect(),
                     connections: None,
                     left_behind_ms: 0,
-                    from: self.node().0,
+                    from: self.shared.node().0,
                 })
                 .await
                 .map_err(|status| {
@@ -1883,8 +2385,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         id: &MachineId,
         wanted: &Machine,
     ) -> anyhow::Result<(Vec<MemoryLayerName>, Duration)> {
-        let held = self
-            .held
+        let held = lock(&self.held)
             .0
             .get(id)
             .cloned()
@@ -1896,7 +2397,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .collect();
         let running = self
             .running
-            .get_mut(id)
+            .as_mut()
             .ok_or_else(|| anyhow!("{id} has no vmm here"))?;
         let was = running.phase;
         let still = Instant::now();
@@ -1907,7 +2408,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .await
                 .map_err(refused("pause"))?;
         }
-        let memory = self.parts.memory.clone();
+        let memory = self.shared.parts.memory.clone();
         let frozen: anyhow::Result<Vec<crate::memory::Made>> = held
             .regions
             .iter()
@@ -1934,7 +2435,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         if was == Phase::Running {
             let running = self
                 .running
-                .get_mut(id)
+                .as_mut()
                 .ok_or_else(|| anyhow!("{id} has no vmm here"))?;
             running
                 .orders
@@ -1946,18 +2447,27 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let frozen = frozen?;
         waited?;
         let mut newly = Vec::new();
-        if let Some(entry) = self.held.0.get_mut(id) {
-            for (region, made) in entry.regions.iter_mut().zip(&frozen) {
-                newly.extend(made.under.last().cloned());
-                region.under.clone_from(&made.under);
-                region.own = made.own.clone();
-            }
-        }
+        let regions = {
+            let mut held = lock(&self.held);
+            let entry = held.0.get_mut(id);
+            entry.map(|entry| {
+                for (region, made) in entry.regions.iter_mut().zip(&frozen) {
+                    newly.extend(made.under.last().cloned());
+                    region.under.clone_from(&made.under);
+                    region.own = made.own.clone();
+                }
+                entry
+                    .regions
+                    .iter()
+                    .map(HeldRegion::region)
+                    .collect::<Vec<_>>()
+            })
+        };
         self.keep_held();
-        if let Some(entry) = self.held.0.get(id) {
+        if let Some(regions) = regions {
             self.parts.cluster.register(Change::Regions {
                 machine: id.clone(),
-                regions: entry.regions.iter().map(HeldRegion::region).collect(),
+                regions,
             });
         }
         Ok((newly, still))
@@ -1992,7 +2502,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 volumes: volumes.iter().map(|volume| volume.0.clone()).collect(),
                 connections,
                 left_behind_ms: u64::try_from(LEFT_BEHIND.as_millis()).unwrap_or(u64::MAX),
-                from: self.node().0,
+                from: self.shared.node().0,
             })
             .await
             .map_err(|status| {
@@ -2019,7 +2529,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             let forgotten = peer
                 .forget(crate::proto::ForgetRequest {
                     machine: id.0.clone(),
-                    from: self.node().0,
+                    from: self.shared.node().0,
                 })
                 .await;
             if let Err(status) = forgotten {
@@ -2056,11 +2566,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         if matches!(leaving, Leaving::Leaves) {
             waiting::forget(id);
         }
-        if let Some(running) = self.running.remove(id) {
+        if let Some(running) = self.running.take() {
             self.sockets_remove(id);
             self.parts.processes.end(&running.socket).await?;
         }
-        let Some(held) = self.held.0.get(id).cloned() else {
+        let found = lock(&self.held).0.get(id).cloned();
+        let Some(held) = found else {
             return Ok(());
         };
         for region in &held.regions {
@@ -2080,324 +2591,44 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         }
         match leaving {
             Leaving::Stays => {
-                if let Some(entry) = self.held.0.get_mut(id) {
+                if let Some(entry) = lock(&self.held).0.get_mut(id) {
                     entry.regions.clear();
                     entry.taps.clear();
                 }
             }
             Leaving::Leaves => {
                 self.drop_volumes(&held.volumes).await;
-                self.held.0.remove(id);
+                lock(&self.held).0.remove(id);
             }
         }
         self.keep_held();
         Ok(())
     }
 
-    fn route(&mut self) {
-        let Some(network) = self.parts.network.clone() else {
+    async fn shut_down(&self, id: &MachineId, grace: Duration) {
+        let Some(running) = &self.running else {
             return;
         };
-        let prefix = self.parts.paths.taps.clone();
-        let Some(routes) = self
-            .parts
-            .cluster
-            .routes(&|machine, net| crate::vmm::tap_name(&prefix, machine, net))
-        else {
-            return;
-        };
-        if self.routed.as_ref() == Some(&routes) {
-            return;
-        }
-        match network
-            .lock()
-            .expect("the network is not poisoned")
-            .apply(&routes)
-        {
-            Ok(()) => self.routed = Some(routes),
-            Err(error) => tracing::error!("the routes are not applied: {error:#}"),
-        }
-    }
-
-    fn make_disks(&mut self, state: &State) {
-        self.unmade.keep_only(state.making.keys());
-        let node = self.node();
-        for (disk, making) in state.making.iter().filter(|(_, making)| making.on == node) {
-            match &making.step {
-                Step::Resolve(image) => self.resolve(disk, image),
-                Step::Wait => {}
-                Step::Fail(why) => {
-                    if self.unmade.first(disk, Stage::Make) {
-                        tracing::warn!(%disk, why, "the disk cannot be made");
-                        self.parts.cluster.register(Change::DiskFailed {
-                            disk: disk.clone(),
-                            why: why.clone(),
-                        });
-                    }
-                }
-                Step::Make {
-                    source,
-                    layer,
-                    before,
-                } => self.make_disk(state, disk, source, layer, before),
+        let started = Instant::now();
+        tracing::info!(%id, grace_ms = grace.as_millis(), "init is asked to shut the machine down");
+        match crate::inside::stop(&running.socket, grace).await {
+            Ok(()) => {
+                tracing::info!(%id, took_ms = started.elapsed().as_millis(), "init shut the machine down")
+            }
+            Err(error) => {
+                tracing::warn!(%id, "the machine is ended without init having shut it down: {error:#}")
             }
         }
     }
 
-    fn maker(&mut self, disk: &VolumeName, stage: Stage) -> Option<Arc<dyn Maker>> {
-        let Some(maker) = self.parts.maker.clone() else {
-            if self.unmade.first(disk, stage) {
-                tracing::error!(%disk, "this worker cannot make disks");
-            }
-            return None;
-        };
-        self.unmade.first(disk, stage).then_some(maker)
-    }
-
-    fn resolve(&mut self, disk: &VolumeName, image: &Image) {
-        let Some(maker) = self.maker(disk, Stage::Resolve) else {
-            return;
-        };
-        let (cluster, disk, image) = (self.parts.cluster.clone(), disk.clone(), image.clone());
-        tokio::spawn(async move {
-            tracing::info!(%disk, image = image.image, "resolving the disk's image");
-            let resolved = tokio::task::spawn_blocking(move || maker.resolve(&image))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|resolved| resolved);
-            cluster.register(match resolved {
-                Ok(digest) => {
-                    tracing::info!(%disk, %digest, "the disk's image is resolved");
-                    Change::Resolved { disk, digest }
-                }
-                Err(error) => Change::DiskFailed {
-                    disk,
-                    why: format!("{error:#}"),
-                },
-            });
-        });
-    }
-
-    fn make_disk(
-        &mut self,
-        state: &State,
-        disk: &VolumeName,
-        source: &Source,
-        layer: &LayerName,
-        before: &Before,
-    ) {
-        let unfrozen = state
-            .volumes
-            .get(disk)
-            .is_some_and(|volume| volume.live.as_ref() == Some(layer));
-        let known = match before {
-            _ if unfrozen => Some(Change::DiskFailed {
-                disk: disk.clone(),
-                why: "the disk has no frozen layer to be made into".into(),
-            }),
-            Before::Nothing => None,
-            Before::Whole { size, says } => Some(Change::DiskReady {
-                disk: disk.clone(),
-                size: *size,
-                says: says.as_deref().and_then(|says| {
-                    <virtax_machine::proto::ImageSays as prost::Message>::decode(says).ok()
-                }),
-            }),
-            Before::Unsized => Some(Change::DiskFailed {
-                disk: disk.clone(),
-                why: format!(
-                    "the layer {layer} is whole in the pool, and the cluster does not know how large it is"
-                ),
-            }),
-            Before::Half => Some(Change::DiskFailed {
-                disk: disk.clone(),
-                why: format!("the layer {layer} was left half made in the pool by an earlier try"),
-            }),
-        };
-        if let Some(known) = known {
-            if self.unmade.first(disk, Stage::Make) {
-                tracing::info!(%disk, %layer, ?known, "the disk's layer was there before");
-                self.parts.cluster.register(known);
-            }
-            return;
-        }
-        let Some(maker) = self.maker(disk, Stage::Make) else {
-            return;
-        };
-        if !self
-            .making
-            .lock()
-            .expect("the disks being made are not poisoned")
-            .insert(disk.clone())
-        {
-            return;
-        }
-        let (cluster, making_now) = (self.parts.cluster.clone(), self.making.clone());
-        let (disk, source, layer) = (disk.clone(), source.clone(), layer.clone());
-        tokio::spawn(async move {
-            tracing::info!(%disk, ?source, %layer, "making a disk");
-            let hooks = Arc::new(ClusterHooks {
-                cluster: cluster.clone(),
-                runtime: tokio::runtime::Handle::current(),
-            });
-            let made = tokio::task::spawn_blocking(move || maker.make(&source, &layer, hooks))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|made| made);
-            cluster.register(match made {
-                Ok(made) => Change::DiskReady {
-                    disk: disk.clone(),
-                    size: made.size,
-                    says: made.says,
-                },
-                Err(error) => Change::DiskFailed {
-                    disk: disk.clone(),
-                    why: format!("{error:#}"),
-                },
-            });
-            making_now
-                .lock()
-                .expect("the disks being made are not poisoned")
-                .remove(&disk);
-        });
-    }
-
-    async fn find_unreadable(&self, volumes: &[VolumeName]) {
-        let Some(maker) = self.parts.maker.clone() else {
-            return;
-        };
-        let state = self.parts.cluster.state();
-        let layers: BTreeSet<&LayerName> = volumes
-            .iter()
-            .filter_map(|volume| state.volumes.get(volume))
-            .flat_map(|volume| &volume.frozen)
-            .filter(|layer| state.images.contains(*layer))
-            .collect();
+    /// Keeps `layers` from being given up while this task uses them, before
+    /// they are held.
+    fn uses(&mut self, layers: impl IntoIterator<Item = MemoryLayerName>) {
+        let mut using = lock(&self.shared.using);
         for layer in layers {
-            let Some(found) = state.layers.get(layer).filter(|found| found.is_whole()) else {
-                continue;
-            };
-            let (checking, layer, segments) =
-                (maker.clone(), layer.clone(), found.segments.clone());
-            let checked = tokio::task::spawn_blocking({
-                let layer = layer.clone();
-                move || checking.readability(&layer, &segments)
-            })
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|checked| checked);
-            match checked {
-                Ok(Readability::Readable) => {}
-                Ok(Readability::Unreadable { why }) => {
-                    tracing::warn!(%layer, why, "an image's layer cannot be read");
-                    self.parts
-                        .cluster
-                        .register(Change::Unreadable { layer, why });
-                }
-                Err(error) => {
-                    tracing::warn!(%layer, "cannot tell whether an image's layer can be read: {error:#}")
-                }
-            }
+            *using.entry(layer.clone()).or_default() += 1;
+            self.using.push(layer);
         }
-    }
-
-    fn give_up_layers(&mut self) -> anyhow::Result<()> {
-        let node = self.node();
-        let state = self.parts.cluster.state();
-        let used: BTreeSet<&MemoryLayerName> = self
-            .held
-            .0
-            .values()
-            .flat_map(|held| &held.regions)
-            .flat_map(|region| &region.under)
-            .collect();
-        let forgettable: Vec<MemoryLayerName> = state
-            .memory
-            .iter()
-            .filter(|(layer, found)| {
-                found.here.contains(&node)
-                    && !used.contains(layer)
-                    && (found.whole || !state.in_points(layer))
-            })
-            .map(|(layer, _)| layer.clone())
-            .collect();
-        for layer in forgettable {
-            let outcome = self.parts.memory.forget(&layer)?;
-            tracing::info!(%layer, ?outcome, "a layer of memory is given up");
-            if outcome != Outcome::InUse {
-                self.saving.remove(&layer);
-                self.parts.cluster.register(Change::Gone {
-                    layer,
-                    on: node.clone(),
-                });
-            }
-        }
-        Ok(())
-    }
-
-    fn forget_layers(&mut self, state: &State) {
-        if self.asked_local.elapsed() >= LOCAL_EVERY {
-            self.parts.link.order(Order::Local);
-            self.asked_local = Instant::now();
-        }
-        let Some(local) = self.parts.link.heard.take_local() else {
-            return;
-        };
-        let held: BTreeSet<&MemoryLayerName> = self
-            .held
-            .0
-            .values()
-            .flat_map(|held| &held.regions)
-            .flat_map(|region| region.under.iter().chain(std::iter::once(&region.own)))
-            .chain(&self.saving)
-            .collect();
-        let absent: BTreeSet<LocalLayer> = local
-            .into_iter()
-            .filter(|layer| match layer {
-                LocalLayer::Disk(name) => !state.has_disk_layer(name),
-                LocalLayer::Memory(name) => {
-                    !state.memory.contains_key(name)
-                        && !state.in_points(name)
-                        && !held.contains(name)
-                }
-            })
-            .collect();
-        let position = self.parts.cluster.position();
-        let before = match self.absent.take() {
-            Some(before) if before.seen.elapsed() < LOCAL_EVERY => {
-                self.absent = Some(Absent {
-                    layers: before.layers.intersection(&absent).cloned().collect(),
-                    ..before
-                });
-                return;
-            }
-            before => before,
-        };
-        if let Some(before) = before
-            && position > before.position
-        {
-            let forgotten: Vec<LocalLayer> = before.layers.intersection(&absent).cloned().collect();
-            if !forgotten.is_empty() {
-                self.parts.link.order(Order::Forget(forgotten));
-            }
-        }
-        self.absent = Some(Absent {
-            seen: Instant::now(),
-            position,
-            layers: absent,
-        });
-    }
-
-    async fn stock(&mut self) -> anyhow::Result<()> {
-        self.spares.retain(|socket| socket.exists());
-        while self.spares.len() < self.parts.spare {
-            let socket = self.parts.paths.vmms.join(format!("{}.sock", fresh("vmm")));
-            self.parts.processes.spawn(&socket)?;
-            crate::vmm::connect(&socket).await?;
-            tracing::info!(socket = %socket.display(), "a spare vmm is started");
-            self.spares.push(socket);
-        }
-        Ok(())
     }
 }
 
@@ -2430,7 +2661,11 @@ enum Leaving {
 enum Steer {
     Pause,
     Resume,
-    Stop,
+    /// Ends the machine; with `power_button`, the vmm first presses its power
+    /// button and waits up to that long for it to power itself off.
+    Stop {
+        power_button: Option<Duration>,
+    },
 }
 
 fn runs_elsewhere_by_mistake(state: &State, id: &MachineId, phase: Phase) -> bool {
