@@ -387,6 +387,7 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::CreateCredential(change) => registries::create(state, change),
         Change::UpdateCredential(change) => registries::change(state, change),
         Change::RemoveCredential(change) => registries::remove(state, change),
+        Change::NodeHeld(_) => Err(malformed("a change this build does not apply yet")),
         Change::CertificateIssued(issued) => public::certificate_issued(state, issued),
         Change::CertificateFailed(failed) => public::certificate_failed(state, failed),
         Change::AcmeAccount(account) => public::acme_account(state, account),
