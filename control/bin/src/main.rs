@@ -4,7 +4,6 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
-use tonic::transport::Server;
 use tower::Layer;
 use virtax_cluster::{Cluster, Configuration, Control, Node, ports};
 
@@ -139,7 +138,7 @@ async fn run(config: PathBuf) -> anyhow::Result<()> {
     tokio::spawn(build::tell(api.clone(), stop.clone()));
     tokio::try_join!(
         virtax_program::serve_tcp(
-            Server::builder()
+            virtax_program::server()
                 .add_service(gate.layer(ClusterServer::new(api.clone())))
                 .add_service(gate.layer(NetworkServer::new(api.clone())))
                 .add_service(gate.layer(DiskServer::new(api.clone())))
@@ -162,12 +161,12 @@ async fn run(config: PathBuf) -> anyhow::Result<()> {
             stop.clone(),
         ),
         virtax_program::serve_tcp(
-            Server::builder().add_service(nodes),
+            virtax_program::server().add_service(nodes),
             SocketAddr::new(own.listen, ports::NODES),
             stop.clone(),
         ),
         virtax_program::serve_tcp(
-            Server::builder().add_service(replica),
+            virtax_program::server().add_service(replica),
             SocketAddr::new(own.listen, ports::REPLICA),
             stop,
         ),
