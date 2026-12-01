@@ -111,3 +111,98 @@ async fn the_operator_makes_a_key_with_the_configuration_alone() {
     .await
     .expect("the test finishes within two minutes");
 }
+
+#[tokio::test]
+async fn the_operator_makes_and_revokes_keys_on_any_control_node_of_three() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let directory = tempfile::tempdir().unwrap();
+        let base = loopback().octets();
+        let at = |n: u8| std::net::Ipv4Addr::new(127, base[1], base[2], n);
+        let controls: Vec<String> = (1..=3)
+            .map(|n| format!(r#"{{ name = "ctl-{n}", at = "{}" }}"#, at(n)))
+            .collect();
+        let program = env!("CARGO_BIN_EXE_virtax-control");
+        let mut configs = Vec::new();
+        let mut running = Vec::new();
+        for n in 1..=3u8 {
+            let config = directory.path().join(format!("control-{n}.toml"));
+            std::fs::write(
+                &config,
+                format!(
+                    r#"
+                    [common]
+                    controls = [{controls}]
+                    kek = "kek"
+                    node_key = "node-key"
+
+                    [own]
+                    name = "ctl-{n}"
+                    at = "{address}"
+                    listen = "{address}"
+                    keep = "{keep}"
+                    "#,
+                    controls = controls.join(", "),
+                    address = at(n),
+                    keep = directory.path().join(format!("keep-{n}")).display()
+                ),
+            )
+            .unwrap();
+            running.push(Running::start(
+                program,
+                &["--config", config.to_str().unwrap()],
+            ));
+            configs.push(config);
+        }
+        let run = |config: &std::path::Path, arguments: &[&str]| {
+            let mut all = arguments.to_vec();
+            all.extend(["--config", config.to_str().unwrap()]);
+            Command::new(program).args(&all).output().unwrap()
+        };
+        let made = loop {
+            let made = run(&configs[0], &["key", "--name", "first"]);
+            if made.status.success() {
+                break made;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        };
+        let secret = String::from_utf8(made.stdout).unwrap();
+        let api = tcp(&mut running[0], SocketAddr::new(at(1).into(), PORT)).await;
+        let me =
+            AccessClient::with_interceptor(api.clone(), Proof::new(secret.trim_end()).unwrap())
+                .me(access::MeRequest {})
+                .await
+                .unwrap()
+                .into_inner();
+        assert_eq!(me.person.unwrap().id, "operator");
+        for config in &configs {
+            let made = run(config, &["key", "--name", "everywhere"]);
+            assert!(
+                made.status.success(),
+                "{}",
+                String::from_utf8_lossy(&made.stderr)
+            );
+        }
+        let listed = String::from_utf8(run(&configs[1], &["keys"]).stdout).unwrap();
+        assert_eq!(listed.lines().count(), 5, "{listed}");
+        let one = listed
+            .lines()
+            .find(|line| line.contains("everywhere"))
+            .and_then(|line| line.split('\t').next())
+            .unwrap()
+            .to_owned();
+        let revoked = run(&configs[2], &["revoke", &one]);
+        assert!(
+            revoked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&revoked.stderr)
+        );
+        let listed = String::from_utf8(run(&configs[0], &["keys"]).stdout).unwrap();
+        assert_eq!(listed.lines().count(), 4, "{listed}");
+        drop(api);
+        for node in running {
+            assert!(node.stop().await.success());
+        }
+    })
+    .await
+    .expect("the test finishes within two minutes");
+}
