@@ -1,24 +1,32 @@
 #!/bin/bash
 # Proves the network of a running cluster through its control API:
-#   a ping and a TCP stream to a machine keep going while it moves from FROM to TO;
-#   a machine reaches every host service at the service's address;
-#   a net plugged into a running machine answers.
-# usage: proofs [FROM] [TO]          (worker-1 and worker-0 unless given)
-# needs: vx on PATH (or VX=...), VIRTAX_API and VIRTAX_API_KEY set for the cluster.
-# VIRTAX_PROOF_IMAGE (alpine:3.20 unless given), VIRTAX_PROOF_SERVICE_PORT: a TCP port every
+#   move:     a ping and a TCP stream to a machine keep going while it moves from FROM to TO;
+#   services: a machine reaches every host service at the service's address;
+#   plug:     a net plugged into a running machine answers.
+# usage: proofs [FROM] [TO] [PROOF...]   (worker-1, worker-0 and every proof unless given)
+# needs: vx on PATH (or VX=...), jq, VIRTAX_API and VIRTAX_API_KEY set for the cluster.
+# VIRTAX_PROOF_IMAGE (alpine:3.20 unless given); VIRTAX_PROOF_NAME, the start of the name of
+# everything made (network-proofs unless given); VIRTAX_PROOF_SERVICE_PORT, a TCP port every
 # host service listens on at its address, to connect to besides pinging the address.
 set -euo pipefail
 shopt -s inherit_errexit
 
 from=${1:-worker-1}
 to=${2:-worker-0}
+shift $(($# < 2 ? $# : 2))
+proofs=("$@")
+[ ${#proofs[@]} -gt 0 ] || proofs=(move services plug)
 vx=${VX:-vx}
 image=${VIRTAX_PROOF_IMAGE:-docker.io/library/alpine:3.20}
+prefix=${VIRTAX_PROOF_NAME:-network-proofs}
 service_port=${VIRTAX_PROOF_SERVICE_PORT:-}
 lines=800
 
 say() { printf '\n== %s\n' "$*"; }
-fail() { printf '\n!! %s\n' "$*" >&2; failed=1; }
+fail() {
+    printf '\n!! %s\n' "$*" >&2
+    failed=1
+}
 json() { "$vx" --json "$@"; }
 inside() {
     local machine=$1
@@ -29,8 +37,13 @@ inside() {
 made_machines=()
 made_networks=()
 made_disk=""
+made_copies=()
 made=""
 failed=""
+
+phase_of() {
+    json machine get "$1" | jq -r '(.phase // "stopped") | ascii_downcase | sub("^phase_"; "")'
+}
 
 forget() {
     set +e
@@ -40,13 +53,16 @@ forget() {
     done
     for machine in "${made_machines[@]}"; do
         for _ in $(seq 120); do
-            [ "$(json machine get "$machine" | jq -r '.phase // "PHASE_STOPPED"')" = PHASE_STOPPED ] && break
+            [ "$(phase_of "$machine")" = stopped ] && break
             sleep 1
         done
         "$vx" machine remove "$machine" >/dev/null
     done
     for network in "${made_networks[@]}"; do
         "$vx" network remove "$network" >/dev/null
+    done
+    for disk in "${made_copies[@]}"; do
+        "$vx" disk remove "$disk" >/dev/null
     done
     [ -n "$made_disk" ] && "$vx" disk remove "$made_disk" >/dev/null
 }
@@ -55,8 +71,9 @@ trap forget EXIT
 until_running_on() {
     local machine=$1 worker=$2 got=""
     for _ in $(seq 300); do
-        got=$(json machine get "$machine" | jq -r '"\(.phase // "PHASE_STOPPED") \(.on // "") \(.moving // "")"')
-        [ "$got" = "PHASE_RUNNING $worker " ] && return 0
+        got=$(json machine get "$machine" |
+            jq -r '"\((.phase // "stopped") | ascii_downcase | sub("^phase_"; "")) \(.on // "") \(.moving // "")"')
+        [ "$got" = "running $worker " ] && return 0
         sleep 1
     done
     echo "$machine is '$got', not running on $worker, after 5 minutes" >&2
@@ -65,93 +82,137 @@ until_running_on() {
 
 address_of() {
     json machine get "$1" |
-        jq -r --arg net "$2" '.shape.devices[]?.net? | select(. != null and .name == $net) | .address'
+        jq -r --arg net "$2" '.shape.devices[]? | select(.kind == "net" and .name == $net) | .address // empty'
 }
 
 machine() {
     local name=$1 on=$2
     shift 2
-    made=$(json machine create --name "$name" --on "$on" "$@" "$made_disk" | jq -r .id)
+    local boot
+    boot=$(json disk copy --name "$prefix-$name" "$made_disk" | jq -r .id)
+    made_copies+=("$boot")
+    "$vx" disk wait "$boot" >/dev/null
+    made=$(json machine create --name "$prefix-$name" --on "$on" "$@" "$boot" | jq -r .id)
     made_machines+=("$made")
     until_running_on "$made" "$on"
 }
 
-say "a disk from $image"
-made_disk=$(json disk from-image "$image" --name virtax-proofs | jq -r .id)
-"$vx" disk wait "$made_disk" >/dev/null
+network() {
+    made=$(json network create --name "$prefix-$1" | jq -r .id)
+    made_networks+=("$made")
+}
 
-first=$(json network create --name virtax-proofs-a | jq -r .id)
-second=$(json network create --name virtax-proofs-b | jq -r .id)
-made_networks+=("$first" "$second")
-
-say "the move: a ping and a TCP stream from a machine on $from to one that moves from $from to $to"
-machine virtax-proofs-mover "$from" --net "eth0=$first" \
-    --command sh --command=-c --command "nc -l -p 5001 > /tmp/got; sleep infinity"
-mover=$made
-target=$(address_of "$mover" eth0)
-machine virtax-proofs-caller "$from" --net "eth0=$first" --env "TARGET=$target" \
-    --command sh --command=-c --command "sleep 5; (ping -c 90 \$TARGET > /tmp/ping.log 2>&1 &); \
+move_proof() {
+    local first mover target caller got count gaps pinged sent answered
+    say "the move: a ping and a TCP stream from a machine on $from to one that moves from $from to $to"
+    network move
+    first=$made
+    machine mover "$from" --net "eth0=$first" \
+        --command sh --command=-c --command "nc -l -p 5001 > /tmp/got; sleep infinity"
+    mover=$made
+    target=$(address_of "$mover" eth0)
+    machine caller "$from" --net "eth0=$first" --env "TARGET=$target" \
+        --command sh --command=-c --command "sleep 5; (ping -c 90 \$TARGET > /tmp/ping.log 2>&1 &); \
 i=0; while [ \$i -lt $lines ]; do echo \$i; i=\$((i+1)); sleep 0.1; done | timeout 150 nc \$TARGET 5001; \
 sleep infinity"
-caller=$made
-echo "mover $mover at $target, caller $caller"
-sleep 25
-say "moving $mover to $to while the stream runs"
-"$vx" machine move "$mover" --to "$to"
-until_running_on "$mover" "$to"
-echo "$mover runs on $to"
-sleep 75
-got=$(inside "$mover" sh -c "wc -l < /tmp/got; awk 'NR-1 != \$1 { bad = 1 } END { print bad + 0 }' /tmp/got")
-count=$(sed -n 1p <<<"$got" | tr -d ' ')
-gaps=$(sed -n 2p <<<"$got" | tr -d ' ')
-echo "the mover received $count of $lines lines, gaps: $gaps"
-[ "$count" = "$lines" ] && [ "$gaps" = 0 ] || fail "the TCP stream did not go on across the move"
-pinged=$(inside "$caller" sh -c "tail -n 3 /tmp/ping.log")
-echo "$pinged"
-sent=$(grep -oE '[0-9]+ packets transmitted' <<<"$pinged" | grep -oE '^[0-9]+' || echo 0)
-answered=$(grep -oE '[0-9]+ packets received' <<<"$pinged" | grep -oE '^[0-9]+' || echo 0)
-[ "$sent" -gt 0 ] && [ $((sent - answered)) -le 3 ] || fail "the ping lost more than 3 of $sent across the move"
+    caller=$made
+    echo "mover $mover at $target, caller $caller"
+    sleep 25
+    say "moving $mover to $to while the stream runs"
+    "$vx" machine move "$mover" --to "$to"
+    until_running_on "$mover" "$to"
+    echo "$mover runs on $to"
+    sleep 75
+    got=$(inside "$mover" sh -c "wc -l < /tmp/got; awk 'NR-1 != \$1 { bad = 1 } END { print bad + 0 }' /tmp/got")
+    count=$(sed -n 1p <<<"$got" | tr -d ' ')
+    gaps=$(sed -n 2p <<<"$got" | tr -d ' ')
+    echo "the mover received $count of $lines lines, gaps: $gaps"
+    [ "$count" = "$lines" ] && [ "$gaps" = 0 ] || fail "the TCP stream did not go on across the move"
+    pinged=$(inside "$caller" sh -c "tail -n 3 /tmp/ping.log")
+    echo "$pinged"
+    sent=$(grep -oE '[0-9]+ packets transmitted' <<<"$pinged" | grep -oE '^[0-9]+' || echo 0)
+    answered=$(grep -oE '[0-9]+ packets received' <<<"$pinged" | grep -oE '^[0-9]+' || echo 0)
+    [ "$sent" -gt 0 ] && [ $((sent - answered)) -le 3 ] || fail "the ping lost more than 3 of $sent across the move"
+}
 
-say "host services: a machine reaches each at its address"
-services=$(json host-service list | jq -r '(.hostServices // .host_services // [])[] | "\(.name) \(.at)"')
-if [ -z "$services" ]; then
-    fail "the cluster has no host service to reach"
-fi
-while read -r name at; do
-    [ -n "$name" ] || continue
-    if inside "$caller" ping -c 3 -W 2 "$at"; then
-        echo "host service $name answers at $at"
+services_proof() {
+    local reacher services name at
+    say "host services: a machine on $from reaches each at its address"
+    network services
+    machine services "$from" --net "eth0=$made" --command sleep --command infinity
+    reacher=$made
+    services=$(json host-service list | jq -r '(.hostServices // .host_services // [])[] | "\(.name) \(.at)"')
+    [ -n "$services" ] || fail "the cluster has no host service to reach"
+    while read -r name at; do
+        [ -n "$name" ] || continue
+        if inside "$reacher" ping -c 3 -W 2 "$at"; then
+            echo "host service $name: its address $at answers"
+        else
+            fail "host service $name: its address $at does not answer"
+        fi
+        if [ -n "$service_port" ]; then
+            if inside "$reacher" nc -z -w 3 "$at" "$service_port"; then
+                echo "host service $name takes a connection on $at:$service_port"
+            else
+                fail "host service $name takes no connection on $at:$service_port"
+            fi
+        fi
+    done <<<"$services"
+}
+
+plug_proof() {
+    local first second plugged_into other other_address plugged answered=""
+    say "a net plugged into a running machine on $from answers a machine on $to"
+    network plug-a
+    first=$made
+    network plug-b
+    second=$made
+    machine plugged "$from" --net "eth0=$first" --command sleep --command infinity
+    plugged_into=$made
+    machine other "$to" --net "eth0=$second" --command sleep --command infinity
+    other=$made
+    other_address=$(address_of "$other" eth0)
+    "$vx" machine plug "$plugged_into" net eth1 "$second"
+    plugged=""
+    for _ in $(seq 60); do
+        plugged=$(address_of "$plugged_into" eth1)
+        [ -n "$plugged" ] && break
+        sleep 1
+    done
+    echo "the plugged net eth1 has $plugged; the machine on $to on that network has $other_address"
+    for _ in $(seq 30); do
+        if inside "$other" ping -c 1 -W 1 "$plugged" >/dev/null 2>&1; then
+            answered=1
+            break
+        fi
+        sleep 1
+    done
+    if [ -n "$answered" ]; then
+        inside "$other" ping -c 3 -W 2 "$plugged"
+        echo "the plugged net answers at $plugged"
     else
-        fail "host service $name does not answer at $at"
+        fail "the plugged net does not answer at $plugged"
     fi
-    if [ -n "$service_port" ]; then
-        inside "$caller" nc -z -w 3 "$at" "$service_port" && echo "host service $name takes a connection on $at:$service_port" ||
-            fail "host service $name takes no connection on $at:$service_port"
-    fi
-done <<<"$services"
+    inside "$plugged_into" ping -c 3 -W 2 "$other_address" || fail "the plugged net does not reach $other_address"
+}
 
-say "a net plugged into a running machine answers"
-machine virtax-proofs-other "$to" --net "eth0=$second" --command sleep --command infinity
-other=$made
-other_address=$(address_of "$other" eth0)
-"$vx" machine plug "$caller" net eth1 "$second"
-plugged=""
-for _ in $(seq 60); do
-    plugged=$(address_of "$caller" eth1)
-    [ -n "$plugged" ] && break
-    sleep 1
+for proof in "${proofs[@]}"; do
+    case "$proof" in
+    move | services | plug) ;;
+    *)
+        echo "no such proof: $proof (move, services or plug)" >&2
+        exit 2
+        ;;
+    esac
 done
-echo "the caller's plugged net eth1 has $plugged; the other machine on that network has $other_address"
-answered=""
-for _ in $(seq 30); do
-    if inside "$other" ping -c 1 -W 1 "$plugged" >/dev/null 2>&1; then
-        answered=1
-        break
-    fi
-    sleep 1
+
+say "a disk from $image"
+made_disk=$(json disk from-image "$image" --name "$prefix" | jq -r .id)
+"$vx" disk wait "$made_disk" >/dev/null
+
+for proof in "${proofs[@]}"; do
+    "${proof}_proof"
 done
-[ -n "$answered" ] && echo "the plugged net answers at $plugged" || fail "the plugged net does not answer at $plugged"
-inside "$caller" ping -c 3 -W 2 "$other_address" || fail "the plugged net does not reach $other_address"
 
 if [ -n "$failed" ]; then
     say "the proofs FAILED"
