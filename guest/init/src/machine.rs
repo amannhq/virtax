@@ -340,15 +340,16 @@ impl Machine {
             let _serial = self.serial.lock().await;
             let disks: Vec<disks::Mounted> = {
                 let state = self.state();
-                state
-                    .dropped
-                    .then(disks::Mounted::boot)
-                    .into_iter()
-                    .chain(state.mounted.iter().map(|mount| disks::Mounted {
-                        block: mount.block.clone(),
-                        at: PathBuf::from(&mount.at),
-                    }))
-                    .collect()
+                if state.stopping || !state.dropped {
+                    Vec::new()
+                } else {
+                    std::iter::once(disks::Mounted::boot())
+                        .chain(state.mounted.iter().map(|mount| disks::Mounted {
+                            block: mount.block.clone(),
+                            at: PathBuf::from(&mount.at),
+                        }))
+                        .collect()
+                }
             };
             match tokio::task::spawn_blocking(move || {
                 fitting.fit(&disks);

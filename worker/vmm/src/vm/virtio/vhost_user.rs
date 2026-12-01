@@ -269,9 +269,12 @@ impl Link {
     }
 
     fn watch(&mut self, changes: Changes) -> anyhow::Result<()> {
-        let Channel::Given(requests) = std::mem::replace(&mut self.channel, Channel::Refused)
-        else {
-            return Ok(());
+        let requests = match std::mem::replace(&mut self.channel, Channel::Refused) {
+            Channel::Given(requests) => requests,
+            kept @ (Channel::Refused | Channel::Heard(_)) => {
+                self.channel = kept;
+                return Ok(());
+            }
         };
         // SAFETY: the descriptor is the requests' own socket, open while `requests` lives here.
         let stop = unsafe { BorrowedFd::borrow_raw(requests.as_raw_fd()) }.try_clone_to_owned()?;
