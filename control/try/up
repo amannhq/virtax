@@ -25,8 +25,10 @@ fi
 cd "$repository"
 cargo build --release --package virtax-control --package virtax-console
 
-ssh "$host" "if ls $work/*.pid >/dev/null 2>&1; then echo 'control nodes are up already; run down first' >&2; exit 1; fi; mkdir -p $work"
-scp -q target/release/virtax-control target/release/virtax-console "$host:$work/"
+ssh "$host" "if ls $work/ctl-*.pid >/dev/null 2>&1; then echo 'control nodes are up already; run down first' >&2; exit 1; fi; mkdir -p $work"
+scp -q target/release/virtax-control "$host:$work/virtax-control.new"
+scp -q target/release/virtax-console "$host:$work/virtax-console.new"
+ssh "$host" "cd $work && mv virtax-control.new virtax-control && mv virtax-console.new virtax-console"
 ssh "$host" VIRTAX_CONTROL_RANGES="'${VIRTAX_CONTROL_RANGES:-}'" VIRTAX_CONTROL_NAME_SERVERS="'${VIRTAX_CONTROL_NAME_SERVERS:-}'" bash -s -- "$count" $addresses <<REMOTE
 set -euo pipefail
 cd $work
@@ -86,6 +88,10 @@ for n in \$(seq 0 \$((count - 1))); do
         ss -ltn | grep -q "\$address:7400 " && break
         sleep 0.1
     done
+    if [ -e console-\$n.pid ] && kill -0 "\$(cat console-\$n.pid)" 2>/dev/null; then
+        echo "the console beside ctl-\$n keeps running, and the browsers signed in there stay signed in; down --console restarts it"
+        continue
+    fi
     (
         if [ -s $key ] && [ ! -e sign-in.toml ]; then export VIRTAX_CONSOLE_TRY_KEY="\$(cat $key)"; fi
         VIRTAX_LOG=\${VIRTAX_LOG:-info} setsid nohup ./virtax-console --listen "\$address:7480" --control "\$address" >console-\$n.log 2>&1 </dev/null &

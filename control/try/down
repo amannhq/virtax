@@ -7,9 +7,9 @@ work=/var/tmp/virtax-control
 device=eno2.2063
 
 case "$forget" in
-"" | --forget) ;;
+"" | --console | --forget) ;;
 *)
-    echo "down takes a host and, to remove the cluster's state too, --forget" >&2
+    echo "down takes a host and, to stop the consoles too, --console, or to stop everything and remove the cluster's state, --forget" >&2
     exit 2
     ;;
 esac
@@ -20,11 +20,12 @@ set -euo pipefail
 cd $work
 for pid in *.pid; do
     [ -e "\$pid" ] || continue
+    case "\$pid:\${1:-}" in console-*:) continue ;; esac
     kill "\$(cat "\$pid")" 2>/dev/null || true
     for _ in \$(seq 100); do kill -0 "\$(cat "\$pid")" 2>/dev/null || break; sleep 0.1; done
     rm -f "\$pid"
 done
-if [ -e added-addresses ]; then
+if [ -n "\${1:-}" ] && [ -e added-addresses ]; then
     while read -r address; do sudo ip addr del "\$address/24" dev $device || true; done <added-addresses
     rm -f added-addresses
 fi
