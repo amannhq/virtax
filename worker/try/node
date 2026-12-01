@@ -69,7 +69,7 @@ remove_keeping_local() {
         return 1
         ;;
     esac
-    if [ -d "$layers" ] && [ -n "$(ls -A "$layers" 2>/dev/null)" ]; then
+    if [ -d "$layers" ] && [ -n "$(find "$layers" -type f -print -quit 2>/dev/null)" ]; then
         find "$remote" -mindepth 1 -maxdepth 1 ! -name run -exec rm -rf {} +
         find "$remote/run" -mindepth 1 -maxdepth 1 ! -name "$node" -exec rm -rf {} +
         find "$remote/run/$node" -mindepth 1 -maxdepth 1 ! -name local -exec rm -rf {} +
