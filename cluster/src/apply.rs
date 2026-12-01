@@ -175,6 +175,7 @@ failures! {
     proto::NoSuchNode => "virtax.cluster.NoSuchNode", Missing, "no such node";
     proto::NotDrained => "virtax.cluster.NotDrained", Conflict, "the worker still has machines on it";
     proto::NotWorker => "virtax.cluster.NotWorker", Invalid, "the node is not a worker";
+    proto::NotItsWorker => "virtax.cluster.NotItsWorker", Forbidden, "only the worker the machine is on, or is moving to, reports of it";
     proto::NoSuchKey => "virtax.cluster.NoSuchKey", Missing, "no such API key";
     proto::Malformed => "virtax.cluster.Malformed", Invalid, "the change does not carry what applying it needs";
     proto::NotWaiting => "virtax.cluster.NotWaiting", Missing, "nothing of that is waiting; it may have taken too long";

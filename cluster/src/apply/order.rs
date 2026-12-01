@@ -1,4 +1,5 @@
-use super::{Answer, Applied, proto};
+use super::{Answer, Applied, Refusal, proto};
+use proto::reported::Reported;
 
 pub fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
     if reported.by.is_empty() {
@@ -20,5 +21,30 @@ pub fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied 
             sequence: reported.sequence,
         }),
     }
+    its_worker(state, &reported)?;
     super::reported(state, reported)
+}
+
+fn its_worker(state: &proto::State, reported: &proto::Reported) -> Result<(), Refusal> {
+    let machine = match &reported.reported {
+        Some(Reported::Transition(transition)) => &transition.machine,
+        Some(Reported::Regions(regions)) => &regions.machine,
+        Some(Reported::Ended(ended)) => &ended.machine,
+        Some(Reported::Moved(moved)) => &moved.machine,
+        Some(Reported::Stayed(stayed)) => &stayed.machine,
+        Some(Reported::Waiting(waiting)) => &waiting.machine,
+        _ => return Ok(()),
+    };
+    let Some(placed) = state.machines.iter().find(|placed| placed.id == *machine) else {
+        return Ok(());
+    };
+    let by = Some(reported.by.as_str());
+    if placed.on.is_none() || placed.on.as_deref() == by || placed.moving.as_deref() == by {
+        return Ok(());
+    }
+    Err(proto::NotItsWorker {
+        machine: machine.clone(),
+        node: reported.by.clone(),
+    }
+    .into())
 }

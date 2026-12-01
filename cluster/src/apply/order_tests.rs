@@ -43,6 +43,7 @@ fn a_report_older_than_what_its_worker_has_had_applied_is_ignored() {
     assert_eq!(why(&state), Some("second"));
     apply(&mut state, waiting("w1", 2, 1, "restarted"));
     assert_eq!(why(&state), Some("restarted"));
+    state.machines[0].moving = Some(String::from("w2"));
     apply(&mut state, waiting("w2", 1, 1, "other worker"));
     assert_eq!(why(&state), Some("other worker"));
 }
@@ -75,4 +76,17 @@ fn a_report_that_says_nothing_of_its_order_is_applied_as_before() {
     apply(&mut state, waiting("", 0, 0, "unordered"));
     assert_eq!(why(&state), Some("unordered"));
     assert_eq!(state.reported.len(), 1);
+}
+
+#[test]
+fn a_report_of_a_machine_is_taken_only_from_its_worker_or_where_it_is_moving() {
+    let mut state = machine();
+    match apply(&mut state, waiting("w9", 1, 1, "not mine")) {
+        Outcome::Refused(refusal) => assert_eq!(refusal.detail_type, "virtax.cluster.NotItsWorker"),
+        Outcome::Done(answer) => panic!("another worker's report was applied: {answer:?}"),
+    }
+    assert_eq!(why(&state), None);
+    state.machines[0].moving = Some(String::from("w9"));
+    apply(&mut state, waiting("w9", 1, 2, "arriving"));
+    assert_eq!(why(&state), Some("arriving"));
 }
