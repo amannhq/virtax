@@ -20,7 +20,7 @@ use super::{
 };
 use crate::state::Learned;
 
-mod proto {
+pub mod proto {
     tonic::include_proto!("virtax.worker");
 }
 
@@ -346,6 +346,7 @@ impl Reach {
 
     pub async fn read(
         &self,
+        user: Option<&str>,
         path: FilePath,
         offset: Option<u64>,
         length: Option<u64>,
@@ -358,7 +359,7 @@ impl Reach {
         };
         let _ = send.send(Bytes::from(request.encode_to_vec())).await;
         drop(send);
-        let failed = |status: Status| file_failure(&path, &status);
+        let failed = |status: Status| file_failure(&path, user, &status);
         let mut answers = self.call(Method::Read, said).await.map_err(failed)?;
         let mut entry = None;
         let mut bytes = Vec::new();
@@ -391,6 +392,7 @@ impl Reach {
 
     pub async fn write(
         &self,
+        user: Option<&str>,
         path: FilePath,
         mode: Option<u32>,
         size: Option<u64>,
@@ -421,7 +423,7 @@ impl Reach {
                 }
             }
         });
-        let failed = |status: Status| file_failure(&path, &status);
+        let failed = |status: Status| file_failure(&path, user, &status);
         let mut answers = self.call(Method::Write, said).await.map_err(failed)?;
         let chunk = answers
             .message()
@@ -433,20 +435,20 @@ impl Reach {
             .map_err(|error| FileFailed::Unreachable(error.to_string()))
     }
 
-    pub async fn stat(&self, path: FilePath) -> Result<Entry, FileFailed> {
+    pub async fn stat(&self, user: Option<&str>, path: FilePath) -> Result<Entry, FileFailed> {
         let request = wire_files::StatRequest { path: path.clone() };
         self.once::<wire_files::Entry>(Method::Stat, request)
             .await
             .map(from_wire)
-            .map_err(|status| file_failure(&path, &status))
+            .map_err(|status| file_failure(&path, user, &status))
     }
 
-    pub async fn list(&self, path: FilePath) -> Result<Vec<Entry>, FileFailed> {
+    pub async fn list(&self, user: Option<&str>, path: FilePath) -> Result<Vec<Entry>, FileFailed> {
         let (send, said) = mpsc::channel(1);
         let request = wire_files::ListRequest { path: path.clone() };
         let _ = send.send(Bytes::from(request.encode_to_vec())).await;
         drop(send);
-        let failed = |status: Status| file_failure(&path, &status);
+        let failed = |status: Status| file_failure(&path, user, &status);
         let mut answers = self.call(Method::List, said).await.map_err(failed)?;
         let mut entries = Vec::new();
         while let Some(chunk) = answers.message().await.map_err(failed)? {
@@ -457,7 +459,12 @@ impl Reach {
         Ok(entries)
     }
 
-    pub async fn mkdir(&self, path: FilePath, mode: Option<u32>) -> Result<Entry, FileFailed> {
+    pub async fn mkdir(
+        &self,
+        user: Option<&str>,
+        path: FilePath,
+        mode: Option<u32>,
+    ) -> Result<Entry, FileFailed> {
         let request = wire_files::MkdirRequest {
             path: path.clone(),
             mode,
@@ -465,10 +472,15 @@ impl Reach {
         self.once::<wire_files::Entry>(Method::Mkdir, request)
             .await
             .map(from_wire)
-            .map_err(|status| file_failure(&path, &status))
+            .map_err(|status| file_failure(&path, user, &status))
     }
 
-    pub async fn remove(&self, path: FilePath, recursive: bool) -> Result<FilePath, FileFailed> {
+    pub async fn remove(
+        &self,
+        user: Option<&str>,
+        path: FilePath,
+        recursive: bool,
+    ) -> Result<FilePath, FileFailed> {
         let request = wire_files::RemoveRequest {
             path: path.clone(),
             recursive: Some(recursive),
@@ -476,11 +488,12 @@ impl Reach {
         self.once::<wire_files::RemoveAnswer>(Method::Remove, request)
             .await
             .map(|answer| answer.removed)
-            .map_err(|status| file_failure(&path, &status))
+            .map_err(|status| file_failure(&path, user, &status))
     }
 
     pub async fn rename(
         &self,
+        user: Option<&str>,
         from: FilePath,
         to: FilePath,
         overwrite: bool,
@@ -493,15 +506,19 @@ impl Reach {
         self.once::<wire_files::Entry>(Method::Rename, request)
             .await
             .map(from_wire)
-            .map_err(|status| file_failure(&from, &status))
+            .map_err(|status| file_failure(&from, user, &status))
     }
 
-    pub async fn realpath(&self, path: FilePath) -> Result<FilePath, FileFailed> {
+    pub async fn realpath(
+        &self,
+        user: Option<&str>,
+        path: FilePath,
+    ) -> Result<FilePath, FileFailed> {
         let request = wire_files::RealpathRequest { path: path.clone() };
         self.once::<wire_files::RealpathAnswer>(Method::Realpath, request)
             .await
             .map(|answer| answer.path)
-            .map_err(|status| file_failure(&path, &status))
+            .map_err(|status| file_failure(&path, user, &status))
     }
 }
 
@@ -546,9 +563,12 @@ fn from_wire(entry: wire_files::Entry) -> Entry {
     }
 }
 
-fn file_failure(path: &[u8], status: &Status) -> FileFailed {
+fn file_failure(path: &[u8], user: Option<&str>, status: &Status) -> FileFailed {
     let path = path.to_vec();
     match (status.code(), status.message()) {
+        (Code::InvalidArgument, "the machine has no such user") => {
+            FileFailed::NoSuchUser(user.unwrap_or_default().to_owned())
+        }
         (Code::NotFound, _) => FileFailed::NotFound(path),
         (Code::PermissionDenied, _) => FileFailed::Denied(path),
         (Code::ResourceExhausted, _) => FileFailed::NoSpace(path),

@@ -1,5 +1,5 @@
 mod fake;
-mod reach;
+pub mod reach;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -176,6 +176,8 @@ pub enum FileFailed {
     NoSpace(FilePath),
     #[error("the disk under the file system failed")]
     IoError(FilePath),
+    #[error("the machine has no such user")]
+    NoSuchUser(String),
     #[error("init cannot be reached: {0}")]
     Unreachable(String),
 }
@@ -250,15 +252,30 @@ impl Init {
         }
     }
 
+    pub fn files(&self, user: Option<String>) -> Files {
+        Files {
+            init: self.clone(),
+            user,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Files {
+    init: Init,
+    user: Option<String>,
+}
+
+impl Files {
     pub async fn read(
         &self,
         path: FilePath,
         offset: Option<u64>,
         length: Option<u64>,
     ) -> Result<Contents, FileFailed> {
-        match self {
-            Self::Fake(fake, _) => fake.read(path, offset, length).await,
-            Self::Reach(reach) => reach.read(path, offset, length).await,
+        match &self.init {
+            Init::Fake(fake, _) => fake.read(path, offset, length).await,
+            Init::Reach(reach) => reach.read(self.user.as_deref(), path, offset, length).await,
         }
     }
 
@@ -269,37 +286,41 @@ impl Init {
         size: Option<u64>,
         bytes: mpsc::Receiver<Bytes>,
     ) -> Result<Entry, FileFailed> {
-        match self {
-            Self::Fake(fake, _) => fake.write(path, mode, size, bytes).await,
-            Self::Reach(reach) => reach.write(path, mode, size, bytes).await,
+        match &self.init {
+            Init::Fake(fake, _) => fake.write(path, mode, size, bytes).await,
+            Init::Reach(reach) => {
+                reach
+                    .write(self.user.as_deref(), path, mode, size, bytes)
+                    .await
+            }
         }
     }
 
     pub async fn stat(&self, path: FilePath) -> Result<Entry, FileFailed> {
-        match self {
-            Self::Fake(fake, _) => fake.stat(path).await,
-            Self::Reach(reach) => reach.stat(path).await,
+        match &self.init {
+            Init::Fake(fake, _) => fake.stat(path).await,
+            Init::Reach(reach) => reach.stat(self.user.as_deref(), path).await,
         }
     }
 
     pub async fn list(&self, path: FilePath) -> Result<Vec<Entry>, FileFailed> {
-        match self {
-            Self::Fake(fake, _) => fake.list(path).await,
-            Self::Reach(reach) => reach.list(path).await,
+        match &self.init {
+            Init::Fake(fake, _) => fake.list(path).await,
+            Init::Reach(reach) => reach.list(self.user.as_deref(), path).await,
         }
     }
 
     pub async fn mkdir(&self, path: FilePath, mode: Option<u32>) -> Result<Entry, FileFailed> {
-        match self {
-            Self::Fake(fake, _) => fake.mkdir(path, mode).await,
-            Self::Reach(reach) => reach.mkdir(path, mode).await,
+        match &self.init {
+            Init::Fake(fake, _) => fake.mkdir(path, mode).await,
+            Init::Reach(reach) => reach.mkdir(self.user.as_deref(), path, mode).await,
         }
     }
 
     pub async fn remove(&self, path: FilePath, recursive: bool) -> Result<FilePath, FileFailed> {
-        match self {
-            Self::Fake(fake, _) => fake.remove(path, recursive).await,
-            Self::Reach(reach) => reach.remove(path, recursive).await,
+        match &self.init {
+            Init::Fake(fake, _) => fake.remove(path, recursive).await,
+            Init::Reach(reach) => reach.remove(self.user.as_deref(), path, recursive).await,
         }
     }
 
@@ -309,16 +330,20 @@ impl Init {
         to: FilePath,
         overwrite: bool,
     ) -> Result<Entry, FileFailed> {
-        match self {
-            Self::Fake(fake, _) => fake.rename(from, to, overwrite).await,
-            Self::Reach(reach) => reach.rename(from, to, overwrite).await,
+        match &self.init {
+            Init::Fake(fake, _) => fake.rename(from, to, overwrite).await,
+            Init::Reach(reach) => {
+                reach
+                    .rename(self.user.as_deref(), from, to, overwrite)
+                    .await
+            }
         }
     }
 
     pub async fn realpath(&self, path: FilePath) -> Result<FilePath, FileFailed> {
-        match self {
-            Self::Fake(fake, _) => fake.realpath(path).await,
-            Self::Reach(reach) => reach.realpath(path).await,
+        match &self.init {
+            Init::Fake(fake, _) => fake.realpath(path).await,
+            Init::Reach(reach) => reach.realpath(self.user.as_deref(), path).await,
         }
     }
 }

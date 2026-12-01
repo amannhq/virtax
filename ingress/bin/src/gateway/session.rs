@@ -139,7 +139,7 @@ pub async fn run(mut channel: Channel<Msg>, signed: Signed, handle: Handle) {
     match asked {
         Asked::Subsystem(Subsystem::Sftp) => {
             let (ours, theirs) = tokio::io::duplex(SFTP_PIPE);
-            sftp::serve(signed.init, theirs);
+            sftp::serve(signed.init.files(Some(signed.user.clone())), theirs);
             let (mut reading, writing) = channel.split();
             let (mut from_sftp, mut to_sftp) = tokio::io::split(ours);
             let mut from_client = reading.make_reader();
@@ -158,7 +158,7 @@ pub async fn run(mut channel: Channel<Msg>, signed: Signed, handle: Handle) {
         Asked::Scp(scp) => {
             let (mut reading, writing) = channel.split();
             let status = scp::serve(
-                &signed.init,
+                &signed.init.files(Some(signed.user.clone())),
                 scp,
                 reading.make_reader(),
                 writing.make_writer(),

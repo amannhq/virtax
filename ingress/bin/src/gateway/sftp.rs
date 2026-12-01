@@ -10,7 +10,7 @@ use russh_sftp::server::{Handler, StatusReply};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
-use super::inside::{Entry, EntryType, FileFailed, FilePath, Init};
+use super::inside::{Entry, EntryType, FileFailed, FilePath, Files};
 
 const MOST_BUFFERED: u64 = 1 << 30;
 const MOST_READ: u32 = 256 * 1024;
@@ -19,11 +19,11 @@ const SENT_AT_ONCE: usize = 1 << 20;
 const NEW_FILE_MODE: u32 = 0o644;
 const PERMISSION_BITS: u32 = 0o7777;
 
-pub fn serve<S>(init: Init, stream: S)
+pub fn serve<S>(init: Files, stream: S)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let files = Files {
+    let files = Answering {
         init,
         opened: HashMap::new(),
         made: 0,
@@ -31,8 +31,8 @@ where
     tokio::spawn(russh_sftp::server::run(stream, files));
 }
 
-struct Files {
-    init: Init,
+struct Answering {
+    init: Files,
     opened: HashMap<Vec<u8>, Opened>,
     made: u64,
 }
@@ -174,7 +174,7 @@ fn must_be_regular(entry: &Entry) -> Answer<()> {
     }
 }
 
-impl Files {
+impl Answering {
     fn keep(&mut self, opened: Opened) -> SftpHandle {
         let handle = self.made.to_string().into_bytes();
         self.made = self.made.wrapping_add(1);
@@ -279,7 +279,7 @@ impl Files {
     }
 }
 
-impl Handler for Files {
+impl Handler for Answering {
     type Error = StatusReply;
 
     fn unimplemented(&self) -> Self::Error {
@@ -572,7 +572,9 @@ mod tests {
     use crate::gateway::inside::Backend;
 
     async fn session(root: &std::path::Path) -> SftpSession {
-        let init = Backend::fake(root.to_path_buf()).init(&MachineId::from("m"));
+        let init = Backend::fake(root.to_path_buf())
+            .init(&MachineId::from("m"))
+            .files(None);
         let (client, server) = tokio::io::duplex(1 << 20);
         serve(init, server);
         SftpSession::new(client).await.unwrap()
