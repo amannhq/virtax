@@ -107,6 +107,8 @@ struct Memories {
     kept: Arc<Mutex<Kept>>,
     holding_saves: Arc<AtomicBool>,
     saves_begun: Arc<AtomicUsize>,
+    holding_brings: Arc<AtomicBool>,
+    brings_begun: Arc<AtomicUsize>,
 }
 
 impl Memories {
@@ -249,6 +251,9 @@ struct Incoming {
 
 impl PageSink for Incoming {
     fn write(&self, from: u64, data: &[u8]) -> std::io::Result<()> {
+        while self.memories.holding_brings.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let mut wanted = vec![0u8; data.len()];
         content(seed(&self.layer.0), from, &mut wanted);
         let mut kept = self.memories.kept.lock().unwrap();
@@ -346,6 +351,7 @@ impl virtax_storage::memory::Module for Memories {
         &self,
         layer: &virtax_host_module::MemoryLayerName,
     ) -> std::io::Result<Box<dyn PageSink>> {
+        self.brings_begun.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(Incoming {
             memories: self.clone(),
             layer: MemoryLayerName::from(layer.as_str()),
@@ -447,6 +453,7 @@ struct Staged {
     between: Between,
     stop: CancellationToken,
     worker: Option<Running>,
+    silences: crate::work::Silences,
 }
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -479,6 +486,17 @@ fn change(change: cluster::change::Change) -> cluster::Change {
 impl Staged {
     /// `place` picks this test's own addresses on loopback.
     async fn up(place: u8) -> Self {
+        Self::up_with(
+            place,
+            crate::work::Silences {
+                any: Duration::from_secs(30),
+                saving: Duration::from_secs(120),
+            },
+        )
+        .await
+    }
+
+    async fn up_with(place: u8, silences: crate::work::Silences) -> Self {
         static LOGS: std::sync::Once = std::sync::Once::new();
         LOGS.call_once(virtax_program::logs);
         let directory = tempfile::tempdir().unwrap();
@@ -607,6 +625,7 @@ impl Staged {
             between,
             stop,
             worker: None,
+            silences,
         };
         staged
             .propose(cluster::change::Change::Join(cluster::JoinNode {
@@ -630,10 +649,11 @@ impl Staged {
 
     fn start_worker(&mut self) {
         let directory = self.directory.path().to_owned();
-        let (real, memories, processes) = (
+        let (real, memories, processes, silences) = (
             Arc::clone(&self.real),
             self.memories.clone(),
             Arc::clone(&self.processes),
+            self.silences,
         );
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -667,10 +687,7 @@ impl Staged {
                     network: None,
                     nets: nets(),
                 })?
-                .with_silences(crate::work::Silences {
-                    any: Duration::from_secs(30),
-                    saving: Duration::from_secs(120),
-                });
+                .with_silences(silences);
                 worker.work(stop).await
             }
         });
@@ -1120,5 +1137,51 @@ async fn a_hibernation_called_off_after_its_state_was_kept_leaves_no_point_and_a
         .until_phase("mch-kept-off", model::Phase::Hibernated)
         .await;
     staged.wake_and_compare("mch-kept-off").await;
+    staged.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bring_that_says_nothing_for_long_is_waited_for_and_never_ordered_twice() {
+    let staged = Staged::up_with(
+        7,
+        crate::work::Silences {
+            any: Duration::from_millis(300),
+            saving: Duration::from_millis(900),
+        },
+    )
+    .await;
+    staged.machine("mch-bring", SMALL).await;
+    staged.hibernate("mch-bring").await;
+    staged
+        .until_phase("mch-bring", model::Phase::Hibernated)
+        .await;
+    let restored = staged.states.restored_of("mch-bring").len();
+    staged.memories.holding_brings.store(true, Ordering::SeqCst);
+    staged.wake("mch-bring").await;
+    tokio::time::timeout(PATIENCE, async {
+        while staged.memories.brings_begun.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine's memory is being brought");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    staged
+        .memories
+        .holding_brings
+        .store(false, Ordering::SeqCst);
+    staged.until_phase("mch-bring", model::Phase::Running).await;
+    assert_eq!(
+        staged.memories.brings_begun.load(Ordering::SeqCst),
+        1,
+        "the layer is brought once, though the bring said nothing for longer than the short silence and the start was tried again"
+    );
+    assert_eq!(staged.memories.wrong(), Vec::<String>::new());
+    let restored_now = staged.states.restored_of("mch-bring");
+    assert_eq!(restored_now.len(), restored + 1);
+    assert_eq!(
+        restored_now.last(),
+        staged.states.last("mch-bring").as_ref()
+    );
     staged.down().await;
 }
