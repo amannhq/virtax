@@ -58,7 +58,14 @@ export class Networks$ implements Networks {
 }
 
 export function diskOut(wire: W): Disk {
-  return { ...described(wire), id: outward("disk", wire["id"]), size: wire["size"] as Bytes, ready: Boolean(wire["ready"]), frozen: Boolean(wire["frozen"]) };
+  return {
+    ...described(wire),
+    id: outward("disk", wire["id"]),
+    size: wire["size"] as Bytes,
+    ready: Boolean(wire["ready"]),
+    frozen: Boolean(wire["frozen"]),
+    ...(present(wire, "waiting") && wire["waiting"] !== "" ? { waiting: wire["waiting"] } : {}),
+  };
 }
 
 function unmade(wire: W): void {

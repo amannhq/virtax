@@ -26,6 +26,7 @@ pub struct Pools {
     pub segment: u64,
     pools: HashMap<PoolName, Arc<dyn PoolIo>>,
     losses: Arc<AtomicU64>,
+    read_again_at: HashMap<PoolName, AtomicU64>,
 }
 
 #[derive(Debug, Default)]
@@ -34,6 +35,7 @@ pub struct Found {
     pub map: BTreeMap<u32, PoolPlace>,
     pub memory: BTreeMap<u32, PoolPlace>,
     pub state: BTreeMap<u32, PoolPlace>,
+    pub checkpoint: BTreeMap<u32, PoolPlace>,
     pub held_here: usize,
     pub held_elsewhere: usize,
     pub sealed: usize,
@@ -53,7 +55,12 @@ impl Pools {
                 )));
             }
         }
+        let read_again_at = pools
+            .keys()
+            .map(|name| (name.clone(), AtomicU64::new(u64::MAX)))
+            .collect();
         Ok(Self {
+            read_again_at,
             node,
             segment,
             pools,
@@ -70,10 +77,8 @@ impl Pools {
             .pools
             .get(&segment.on)
             .ok_or_else(|| EngineError::NoSuchPool(segment.on.clone()))?;
-        let fits = segment
-            .at
-            .checked_add(self.segment)
-            .is_some_and(|end| end <= pool.size());
+        let end = segment.at.checked_add(self.segment);
+        let fits = end.is_some_and(|end| end <= pool.size() || self.larger(&segment.on, pool, end));
         if !fits || !segment.at.is_multiple_of(BLOCK_U64) {
             return Err(EngineError::Invalid(format!(
                 "a segment at {} of {} is not a whole segment of {} bytes in it",
@@ -86,6 +91,31 @@ impl Pools {
             at: segment.at,
             losses: Arc::clone(&self.losses),
         })
+    }
+
+    /// Whether the pool volume has grown to `end` since its size was last
+    /// read: it is read again once for each size that falls short, never on
+    /// every call, so a place that is really outside costs one question.
+    fn larger(&self, name: &PoolName, pool: &Arc<dyn PoolIo>, end: u64) -> bool {
+        let known = pool.size();
+        let Some(read_at) = self.read_again_at.get(name) else {
+            return false;
+        };
+        if read_at.swap(known, Ordering::AcqRel) == known {
+            return false;
+        }
+        match pool.refresh() {
+            Ok(size) => {
+                if size != known {
+                    tracing::info!(pool = %name, from = known, to = size, "the pool volume is larger");
+                }
+                end <= size
+            }
+            Err(failure) => {
+                tracing::warn!(pool = %name, %failure, "cannot read the pool volume's size again");
+                false
+            }
+        }
     }
 
     pub fn header(
@@ -200,6 +230,7 @@ impl Pools {
                 SegmentKind::Map => &mut found.map,
                 SegmentKind::Memory => &mut found.memory,
                 SegmentKind::State => &mut found.state,
+                SegmentKind::Checkpoint => &mut found.checkpoint,
             };
             if kind.insert(header.ordinal, place).is_some() {
                 return Err(EngineError::Corrupt(

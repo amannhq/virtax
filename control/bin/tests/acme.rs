@@ -287,6 +287,7 @@ async fn an_acme_issuer_proves_names_over_dns_and_gets_and_renews_certificates()
                         }),
                     }),
                     build: virtax_cluster::BUILD.to_owned(),
+                    ..Default::default()
                 })
                 .await;
             tokio::time::sleep(Duration::from_secs(2)).await;

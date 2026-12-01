@@ -416,3 +416,51 @@ fn a_read_into_a_given_buffer_hands_that_buffer_back_and_a_shared_write_lets_go_
     );
     assert!(back[..] == ours[..]);
 }
+
+#[test]
+fn a_volume_made_larger_while_in_use_is_larger_once_refreshed_and_never_smaller() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_secs(5));
+    assert_eq!(v.size(), 16 << 20);
+    let past = 20 << 20;
+    assert!(
+        matches!(
+            v.write(past, &[7u8; 4096]),
+            Err(PoolError::OutOfRange { .. })
+        ),
+        "the new room is not used before it is known"
+    );
+
+    f.resize(32 << 20);
+    assert_eq!(v.refresh().expect("the target answers"), 32 << 20);
+    assert_eq!(v.size(), 32 << 20);
+    v.write(past, &[7u8; 4096])
+        .expect("the new room takes writes");
+    v.flush().expect("flushed");
+    assert_eq!(f.disk(past as usize, 4096), vec![7u8; 4096]);
+
+    f.resize(24 << 20);
+    assert_eq!(
+        v.refresh().expect("the target answers"),
+        32 << 20,
+        "a smaller size is not taken"
+    );
+    assert_eq!(v.size(), 32 << 20);
+}
+
+#[test]
+fn a_connection_that_comes_back_to_a_larger_volume_is_taken_again() {
+    let f = fake(Options::default(), 1);
+    let v = connect(&f, 1, Duration::from_secs(5));
+    f.resize(32 << 20);
+    f.kill_admins();
+    assert!(
+        until(Duration::from_secs(10), || v.size() == 32 << 20
+            && v.connections_up() == 2),
+        "the controller comes back and says the larger size: {} bytes, {} up",
+        v.size(),
+        v.connections_up()
+    );
+    v.write(20 << 20, &[9u8; 4096])
+        .expect("the new room takes writes");
+}

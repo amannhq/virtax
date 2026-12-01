@@ -180,6 +180,7 @@ failures! {
     proto::NoSuchNode => "virtax.cluster.NoSuchNode", Missing, "no such node";
     proto::NotDrained => "virtax.cluster.NotDrained", Conflict, "the worker still has machines on it";
     proto::NotWorker => "virtax.cluster.NotWorker", Invalid, "the node is not a worker";
+    proto::PoolFull => "virtax.cluster.PoolFull", Exhausted, "the pool has no room left to hand out";
     proto::NotItsWorker => "virtax.cluster.NotItsWorker", Forbidden, "only the worker the machine is on, or is moving to, reports of it";
     proto::NoSuchKey => "virtax.cluster.NoSuchKey", Missing, "no such API key";
     proto::Malformed => "virtax.cluster.Malformed", Invalid, "the change does not carry what applying it needs";
@@ -369,6 +370,7 @@ pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
         Ok(answer) => {
             public::settle_hosts(state);
             settle_copies(state);
+            settle_unplaced(state);
             for disk in state.disks.iter_mut().filter(|disk| disk.ready) {
                 disk.waiting = None;
             }
@@ -387,6 +389,7 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::CreateCredential(change) => registries::create(state, change),
         Change::UpdateCredential(change) => registries::change(state, change),
         Change::RemoveCredential(change) => registries::remove(state, change),
+        Change::NodeHeld(_) => Err(malformed("a change this build does not apply yet")),
         Change::CertificateIssued(issued) => public::certificate_issued(state, issued),
         Change::CertificateFailed(failed) => public::certificate_failed(state, failed),
         Change::AcmeAccount(account) => public::acme_account(state, account),
@@ -443,17 +446,21 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
             }
         }
         Change::PauseMachine(change) => {
+            settled(state, &change.machine)?;
             want(state, &change.machine, &[Phase::Running], Phase::Paused)
         }
         Change::ResumeMachine(change) => {
+            settled(state, &change.machine)?;
             want(state, &change.machine, &[Phase::Paused], Phase::Running)
         }
-        Change::HibernateMachine(change) => want(
-            state,
-            &change.machine,
-            &[Phase::Running, Phase::Paused],
-            Phase::Hibernated,
-        ),
+        Change::HibernateMachine(change) => settled(state, &change.machine).and_then(|()| {
+            want(
+                state,
+                &change.machine,
+                &[Phase::Running, Phase::Paused],
+                Phase::Hibernated,
+            )
+        }),
         Change::WakeMachine(change) => wake(state, change),
         Change::CaptureMachine(change) => capture(state, change),
         Change::MoveMachine(change) => move_machine(state, change),
@@ -1807,6 +1814,15 @@ fn create_machine(state: &mut proto::State, change: proto::CreateMachine) -> App
 fn wrong_phase(phase: Phase) -> Refusal {
     model::WrongPhase {
         phase: phase as i32,
+        toward: None,
+    }
+    .into()
+}
+
+fn on_its_way(machine: &proto::Placed) -> Refusal {
+    model::WrongPhase {
+        phase: machine.phase,
+        toward: Some(machine.wanted),
     }
     .into()
 }
@@ -1860,6 +1876,60 @@ fn wanted(machine: &proto::Placed) -> Answer {
     })
 }
 
+fn settle_unplaced(state: &mut proto::State) {
+    let stopping: Vec<String> = state
+        .machines
+        .iter()
+        .filter(|machine| {
+            machine.phase() == Phase::Hibernated
+                && machine.wanted() == Phase::Stopped
+                && machine.on.is_none()
+        })
+        .map(|machine| machine.id.clone())
+        .collect();
+    for machine in stopping {
+        let _ = stop_hibernated(state, machine);
+    }
+    for at in 0..state.machines.len() {
+        let machine = &state.machines[at];
+        let stuck = machine.on.is_none()
+            || machine.phase() == Phase::Hibernated
+            || !matches!(machine.wanted(), Phase::Running | Phase::Paused);
+        if machine.moving.is_some() && stuck {
+            state.machines[at].moving = None;
+        }
+        let machine = &state.machines[at];
+        if machine.on.is_some() || !matches!(machine.wanted(), Phase::Running | Phase::Paused) {
+            continue;
+        }
+        let need = place::Need::of(machine.shape.as_ref());
+        let open = place::where_open(
+            state,
+            blocks(machine.shape.as_ref()).map(|block| block.disk.as_str()),
+        );
+        match place::near(state, "", need, open) {
+            Ok(on) => {
+                state.machines[at].on = Some(on);
+                state.machines[at].waiting = None;
+            }
+            Err(_) => {
+                state.machines[at].waiting = Some(String::from("no worker has room for it"));
+            }
+        }
+    }
+}
+
+fn settled(state: &proto::State, id: &str) -> Result<(), Refusal> {
+    let machine = &state.machines[machine_at(state, id)?];
+    if machine.phase != machine.wanted {
+        return Err(on_its_way(machine));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod between_phases_tests;
+
 fn want(state: &mut proto::State, id: &str, from: &[Phase], to: Phase) -> Applied {
     let at = machine_at(state, id)?;
     let machine = &mut state.machines[at];
@@ -1902,6 +1972,7 @@ fn wake(state: &mut proto::State, change: proto::WakeMachine) -> Applied {
     if state.machines[at].wanted() != Phase::Hibernated {
         return Err(wrong_phase(state.machines[at].wanted()));
     }
+    settled(state, &change.machine)?;
     let need = place::Need::of(state.machines[at].shape.as_ref());
     let open = place::where_open(
         state,
@@ -1918,6 +1989,9 @@ fn running(machine: &proto::Placed) -> Result<(), Refusal> {
     if machine.wanted() != Phase::Running {
         return Err(wrong_phase(machine.wanted()));
     }
+    if machine.phase() != Phase::Running {
+        return Err(on_its_way(machine));
+    }
     Ok(())
 }
 
@@ -1927,7 +2001,11 @@ fn move_machine(state: &mut proto::State, change: proto::MoveMachine) -> Applied
     if !matches!(wanted, Phase::Running | Phase::Paused) {
         return Err(wrong_phase(wanted));
     }
-    let from = state.machines[at].on.clone();
+    settled(state, &change.machine)?;
+    let Some(from) = state.machines[at].on.clone() else {
+        return Err(wrong_phase(state.machines[at].phase()));
+    };
+    let from = Some(from);
     let machine = &state.machines[at];
     if !change.to.is_empty()
         && (from.as_deref() == Some(change.to.as_str())
@@ -2157,6 +2235,7 @@ fn capture(state: &mut proto::State, change: proto::CaptureMachine) -> Applied {
     ) {
         return Err(wrong_phase(machine.wanted()));
     }
+    settled(state, &change.machine)?;
     let kept_hibernation = machine
         .from
         .clone()
@@ -2470,6 +2549,10 @@ fn noted() -> Applied {
 fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
     match reported.reported {
         Some(Reported::DiskWaiting(report)) => disk_waiting(state, report),
+        Some(Reported::GivenBack(report)) => pool::given_back(state, &report),
+        Some(Reported::RoomWanted(_) | Reported::RoomGiven(_)) => {
+            Err(malformed("a report this build does not apply yet"))
+        }
         Some(Reported::Transition(transition)) => transitioned(state, transition),
         Some(Reported::Granted(granted)) => {
             let (Some(segment), Some(layer)) = (granted.granted, granted.to) else {
@@ -2796,7 +2879,12 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     if short && machine.phase == machine.wanted {
         machine.waiting = None;
     }
-    if matches!(to, Phase::Hibernated | Phase::Stopped) {
+    if to == Phase::Hibernated {
+        machine.moving = None;
+    }
+    if matches!(to, Phase::Hibernated | Phase::Stopped)
+        && !matches!(machine.wanted(), Phase::Running | Phase::Paused)
+    {
         machine.on = None;
     }
     if to == Phase::Stopped {
@@ -3123,6 +3211,7 @@ mod tests {
     fn wanted_phases_follow_the_operations() {
         let mut state = cluster();
         done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        transition(&mut state, "m1", Phase::Running);
         let machine = || String::from("m1");
         let pause = |state: &mut proto::State| {
             apply(
@@ -3136,6 +3225,7 @@ mod tests {
         assert_eq!(wanted.wanted(), Phase::Paused);
         let refusal = refused(pause(&mut state));
         assert_eq!(refusal.detail_type, "virtax.machine.WrongPhase");
+        transition(&mut state, "m1", Phase::Paused);
         let wanted: proto::Wanted = done(apply(
             &mut state,
             change(Change::ResumeMachine(proto::ResumeMachine {
@@ -3957,6 +4047,7 @@ mod tests {
                 machine: String::from("m1"),
             })),
         ));
+        transition(&mut state, "m1", Phase::Paused);
         let paused: proto::Placed = done(apply(&mut state, move_to(other)));
         assert_eq!(
             paused.moving.as_deref(),
@@ -3976,6 +4067,7 @@ mod tests {
                 machine: String::from("m1"),
             })),
         ));
+        transition(&mut state, "m1", Phase::Running);
         let asked: proto::Placed = done(apply(&mut state, move_to(other)));
         assert_eq!(asked.moving.as_deref(), Some(other));
         assert_eq!(

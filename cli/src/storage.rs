@@ -132,6 +132,7 @@ fn disk_item(disk: &model::Disk) -> View {
         ("Size", shown::bytes(disk.size).into()),
         ("State", DiskState::of(disk).word().into()),
         ("Failed", disk.failed.clone().into()),
+        ("Waiting for", disk.waiting.clone().into()),
         ("Image", says.map(|says| says.image.clone()).into()),
         ("Command", command.into()),
         ("Workdir", says.and_then(|says| says.workdir.clone()).into()),

@@ -181,7 +181,23 @@ test("zones, hosts and certificates: records, certify, allow, proxy protocol", a
 
 test("nodes and the cluster: one node, joining, excluding, the leader as a stream", async () => {
   expect(await client.node.get("control-1")).toEqual({ kind: "control", name: "control-1", at: "127.0.0.1", leading: true });
-  expect(await client.node.get("worker-1")).toMatchObject({ kind: "worker", membership: "serving", health: "alive", placement: "included" });
+  expect(await client.node.get("worker-1")).toMatchObject({
+    kind: "worker",
+    membership: "serving",
+    health: "alive",
+    placement: "included",
+    cpus: 8,
+    memoryTotal: GiB(32),
+    memoryInUse: GiB(10),
+    memoryReclaimable: GiB(3),
+    memoryGiven: GiB(40),
+    pool: GiB(64),
+    poolFree: GiB(48),
+    memoryPutAway: GiB(2),
+    putAwayRoom: GiB(30),
+    overcommit: 1.5,
+  });
+  expect((await client.node.get("worker-2")).pool).toBeUndefined();
   expect(await client.node.join({ kind: "worker", name: "worker-3", at: "10.0.0.13" })).toMatchObject({ name: "worker-3", membership: "serving" });
   expect((await client.node.exclude("worker-3")).placement).toBe("excluded");
   expect((await client.node.include("worker-3")).placement).toBe("included");

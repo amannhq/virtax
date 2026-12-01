@@ -92,6 +92,8 @@ pub struct Usage {
     pub memory_total: u64,
     pub memory_in_use: Option<u64>,
     pub memory_reclaimable: Option<u64>,
+    pub memory_put_away: Option<u64>,
+    pub put_away_room: Option<u64>,
 }
 
 type Up = NodesClient<InterceptedService<Channel, Carry>>;
@@ -348,22 +350,29 @@ pub(crate) fn capacity_told(
         true => (usage.memory_in_use, usage.memory_reclaimable),
         false => (None, None),
     };
+    let away = moved(member.memory_put_away, usage.memory_put_away)
+        || moved(member.put_away_room, usage.put_away_room);
+    let (put_away, room) = match away {
+        true => (usage.memory_put_away, usage.put_away_room),
+        false => (None, None),
+    };
     let overcommit = usage
         .overcommit
         .filter(|told| member.overcommit.as_ref() != Some(told));
     let pool = !usage.pool.is_empty()
         && kept.is_none_or(|kept| kept.stretches != usage.pool || kept.segment != usage.segment);
-    (sized || memory || overcommit.is_some() || pool).then(|| crate::proto::Capacity {
+    (sized || memory || away || overcommit.is_some() || pool).then(|| crate::proto::Capacity {
         node: from.to_owned(),
         cpus: usage.cpus,
         memory_total: usage.memory_total,
         memory_in_use: in_use,
         overcommit,
         memory_reclaimable: reclaimable,
-        memory_put_away: None,
-        put_away_room: None,
+        memory_put_away: put_away,
+        put_away_room: room,
         pool: if pool { usage.pool.clone() } else { Vec::new() },
         segment: if pool { usage.segment } else { 0 },
+        volumes: Vec::new(),
     })
 }
 
@@ -510,6 +519,8 @@ impl nodes_server::Nodes for Nodes {
                     memory_total: usage.memory_total,
                     memory_in_use: usage.memory_in_use,
                     memory_reclaimable: usage.memory_reclaimable,
+                    memory_put_away: usage.memory_put_away,
+                    put_away_room: usage.put_away_room,
                 },
             );
         }

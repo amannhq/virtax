@@ -773,6 +773,166 @@ fn a_live_log_comes_back_after_the_storage_server_stops() {
     );
 }
 
+fn stats(engine: &Engine, layer: &str) -> virtax_storage::engine::LogStats {
+    engine
+        .log_stats(&LayerName::from(layer))
+        .expect("the engine has the layer")
+}
+
+fn overwrite(model: &mut Model, disk: &Disk, rounds: u64, region: u64) {
+    for round in 0..rounds {
+        let data = pattern(round + 1, region as usize);
+        model.write(disk, 0, &data);
+    }
+}
+
+#[test]
+fn a_segment_counts_only_the_bytes_a_read_can_still_reach() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    overwrite(&mut model, &disk, 60, MIB);
+    model.write(&disk, 4 * MIB, &pattern(99, (2 * MIB) as usize));
+    model.zero(&disk, 5 * MIB, MIB);
+    let found = stats(&engine, "v-0");
+    let live: u64 = found.live.values().sum();
+    assert_eq!(live, 2 * MIB, "{found:?}");
+    assert!(found.end > 60 * MIB, "{found:?}");
+    model.check(&disk);
+}
+
+#[test]
+fn a_live_log_is_read_back_from_its_newest_checkpoint_after_a_restart() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let checkpoint = {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        scribble(&mut model, &disk, 41, 600);
+        disk.flush().expect("a flush");
+        settle(&engine);
+        scribble(&mut model, &disk, 42, 50);
+        disk.flush().expect("a flush");
+        settle(&engine);
+        let found = stats(&engine, "v-0");
+        assert!(
+            found.checkpoint > 4096,
+            "no checkpoint was written: {found:?}"
+        );
+        engine.stop();
+        found.checkpoint
+    };
+    let engine = place.worker("worker-0");
+    let disk = engine
+        .warm(&VolumeName::from("v"))
+        .expect("warm after a restart");
+    let found = stats(&engine, "v-0");
+    assert_eq!(found.replayed_from, checkpoint, "{found:?}");
+    model.check(&disk);
+    scribble(&mut model, &disk, 43, 200);
+    model.check(&disk);
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("freeze");
+    settle(&engine);
+    place
+        .record
+        .put("copy", size, &["v-0"], Some("copy-0"), None);
+    let other = place.worker("worker-1");
+    model.check(
+        &other
+            .warm(&VolumeName::from("copy"))
+            .expect("warm the copy"),
+    );
+}
+
+#[test]
+fn a_live_layer_opens_on_another_worker_from_its_checkpoint_in_the_pool() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        scribble(&mut model, &disk, 51, 700);
+        disk.flush().expect("a flush");
+        settle(&engine);
+        assert!(stats(&engine, "v-0").checkpoint > 4096);
+        engine.stop();
+    }
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other
+        .warm(&VolumeName::from("v"))
+        .expect("warm on another worker");
+    let found = stats(&other, "v-0");
+    assert!(found.replayed_from > 4096, "{found:?}");
+    model.check(&disk);
+    scribble(&mut model, &disk, 52, 700);
+    disk.flush().expect("a flush");
+    settle(&other);
+    model.check(&disk);
+    let later = stats(&other, "v-0");
+    assert!(later.checkpoint > found.replayed_from, "{later:?}");
+    other.stop();
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-2"));
+    let third = place.worker("worker-2");
+    let disk = third
+        .warm(&VolumeName::from("v"))
+        .expect("warm on a third worker");
+    assert_eq!(stats(&third, "v-0").replayed_from, later.checkpoint);
+    model.check(&disk);
+}
+
+#[test]
+fn a_live_log_without_a_checkpoint_is_read_back_from_its_start() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        scribble(&mut model, &disk, 61, 20);
+        disk.flush().expect("a flush");
+        settle(&engine);
+        assert_eq!(stats(&engine, "v-0").checkpoint, 0);
+        engine.stop();
+    }
+    let engine = place.worker("worker-0");
+    let disk = engine
+        .warm(&VolumeName::from("v"))
+        .expect("warm after a restart");
+    assert_eq!(stats(&engine, "v-0").replayed_from, 4096);
+    model.check(&disk);
+    drop(engine);
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other.warm(&VolumeName::from("v")).expect("warm elsewhere");
+    assert_eq!(stats(&other, "v-0").replayed_from, 4096);
+    model.check(&disk);
+}
+
 #[test]
 fn a_frozen_layer_left_unfinished_is_finished_after_a_restart() {
     let place = Place::small();
@@ -1166,6 +1326,85 @@ fn memory_far_larger_than_the_pieces_an_engine_holds_is_saved_and_brought_back_w
             brought[from..to] == memory[from..to],
             "the run at {from} came back whole"
         );
+    }
+}
+
+fn segments_of(record: &Record, layer: &AnyLayer) -> usize {
+    let state = record.state.lock().expect("record");
+    state
+        .segments
+        .iter()
+        .filter(|segment| segment.layer() == Some(layer))
+        .count()
+}
+
+fn brought_whole(engine: &Engine, layer: &MemoryLayerName, memory: &[u8]) {
+    let sink = Sink {
+        memory: Mutex::new(vec![0; memory.len()]),
+        written: Mutex::new(Vec::new()),
+        finished: AtomicBool::new(false),
+    };
+    engine.bring_memory(layer, &sink).expect("bring");
+    assert!(sink.finished.load(Ordering::SeqCst));
+    assert!(
+        *sink.memory.lock().expect("sink") == memory,
+        "{layer} differs"
+    );
+}
+
+#[test]
+fn a_layer_of_memory_saved_twice_one_after_the_other_or_at_once_is_in_the_pool_once() {
+    let place = Place::small();
+    let size = 24 * MIB;
+    let memory = pattern(5, size as usize);
+    let pages = vec![Pages {
+        from: Bytes(0),
+        size: Bytes(size),
+    }];
+    let source = || Source {
+        pages: pages.clone(),
+        memory: memory.clone(),
+        fail_after: None,
+        reads: AtomicU64::new(0),
+    };
+    let engine = place.worker("worker-0");
+    let once = MemoryLayerName::try_from("once").expect("a name");
+    engine.save_memory(&once, &source()).expect("save once");
+    let segments = segments_of(&place.record, &AnyLayer::Memory(once.clone()));
+    assert!(segments > 1);
+
+    let after = MemoryLayerName::try_from("one-after-the-other").expect("a name");
+    engine
+        .save_memory(&after, &source())
+        .expect("the first save");
+    let again = source();
+    engine.save_memory(&after, &again).expect("the second save");
+    assert_eq!(
+        again.reads.load(Ordering::SeqCst),
+        0,
+        "the second save read the memory again"
+    );
+    assert_eq!(
+        segments_of(&place.record, &AnyLayer::Memory(after.clone())),
+        segments
+    );
+
+    let together = MemoryLayerName::try_from("at-once").expect("a name");
+    let (first, second) = (source(), source());
+    thread::scope(|scope| {
+        let one = scope.spawn(|| engine.save_memory(&together, &first));
+        let two = scope.spawn(|| engine.save_memory(&together, &second));
+        one.join().expect("a save").expect("one save");
+        two.join().expect("a save").expect("the other save");
+    });
+    assert_eq!(
+        segments_of(&place.record, &AnyLayer::Memory(together.clone())),
+        segments
+    );
+
+    let other = place.worker("worker-1");
+    for layer in [&once, &after, &together] {
+        brought_whole(&other, layer, &memory);
     }
 }
 
@@ -2083,4 +2322,116 @@ fn the_layers_kept_here_are_listed_and_forgotten_unless_a_warm_volume_uses_them(
         engine.forget(&all[1..]).expect("forget what is gone"),
         vec![]
     );
+}
+
+#[test]
+fn a_pool_volume_made_larger_while_in_use_takes_segments_in_its_new_room() {
+    let place = Place::small();
+    let path = place.dir.path().join("growing");
+    let pool = Arc::new(FilePool::create(&path, 8 * MIB, 512).expect("a small pool"));
+    assert_eq!(pool.size(), 8 * MIB);
+    place.record.put("v", 64 * MIB, &[], Some("v-0"), None);
+    let engine = place.worker_on("worker-0", Arc::clone(&pool) as Arc<dyn PoolIo>);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("the pool's file")
+        .set_len(512 * MIB)
+        .expect("made larger");
+    assert_eq!(pool.size(), 8 * MIB, "not known until it is read again");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(64 * MIB);
+    scribble(&mut model, &disk, 7, 600);
+    disk.flush().expect("a flush");
+    settle(&engine);
+    assert_eq!(
+        pool.size(),
+        512 * MIB,
+        "read again once a segment lay past it"
+    );
+    model.check(&disk);
+
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("the pool's file")
+        .set_len(256 * MIB)
+        .expect("made smaller");
+    assert_eq!(
+        pool.refresh().expect("read again"),
+        512 * MIB,
+        "never smaller"
+    );
+}
+
+struct Counted {
+    pool: Arc<FilePool>,
+    refreshed: std::sync::atomic::AtomicUsize,
+}
+
+impl PoolIo for Counted {
+    fn size(&self) -> u64 {
+        self.pool.size()
+    }
+
+    fn refresh(&self) -> Result<u64, PoolFailure> {
+        self.refreshed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.pool.refresh()
+    }
+
+    fn block(&self) -> u32 {
+        self.pool.block()
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.pool.read(at, into)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        self.pool.write(at, data)
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        self.pool.write_zeroes(at, len)
+    }
+
+    fn flush(&self) -> Result<(), PoolFailure> {
+        self.pool.flush()
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        self.pool.read_then(at, len, done);
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        self.pool.write_then(at, data, done);
+    }
+}
+
+#[test]
+fn a_place_past_a_pool_volume_that_did_not_grow_asks_its_size_once_however_often_it_is_tried() {
+    let place = Place::small();
+    let counted = Arc::new(Counted {
+        pool: Arc::new(
+            FilePool::create(&place.dir.path().join("short"), 8 * MIB, 512).expect("a small pool"),
+        ),
+        refreshed: std::sync::atomic::AtomicUsize::new(0),
+    });
+    place.record.put("v", 64 * MIB, &[], Some("v-0"), None);
+    let engine = place.worker_on("worker-0", Arc::clone(&counted) as Arc<dyn PoolIo>);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let mut model = Model::new(64 * MIB);
+    scribble(&mut model, &disk, 11, 600);
+    disk.flush().expect("a flush");
+    assert!(
+        !engine.settle(Duration::from_secs(3)),
+        "the pushes cannot all reach a pool that is too short"
+    );
+    assert_eq!(
+        counted.refreshed.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the size is asked once, not on every try"
+    );
+    model.check(&disk);
 }

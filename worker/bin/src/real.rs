@@ -122,8 +122,8 @@ fn usage_request(
             memory_in_use: usage.memory_in_use,
             memory_reclaimable: usage.memory_reclaimable,
             overcommit: Some(overcommit.proto()),
-            memory_put_away: None,
-            put_away_room: None,
+            memory_put_away: usage.memory_put_away,
+            put_away_room: usage.put_away_room,
             pool: stretches
                 .iter()
                 .map(|stretch| cluster::PoolStretch {
@@ -133,8 +133,10 @@ fn usage_request(
                 })
                 .collect(),
             segment: virtax_storage::engine::SEGMENT,
+            volumes: Vec::new(),
         }),
         build: virtax_cluster::BUILD.to_owned(),
+        held: None,
     }
 }
 
@@ -190,16 +192,11 @@ impl Real {
             overcommit: std::sync::OnceLock::new(),
             proof: proof.clone(),
         });
-        if let Some(mut agreed) = real.cluster.repository().subscribe() {
+        if let Some(mut moves) = real.cluster.repository().moves() {
             let changed = real.changed.clone();
             tokio::spawn(async move {
-                loop {
-                    match agreed.recv().await {
-                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            changed.send_modify(|generation| *generation += 1);
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-                    }
+                while moves.moved().await.is_some() {
+                    changed.send_modify(|generation| *generation += 1);
                 }
             });
         }
@@ -1674,6 +1671,8 @@ mod tests {
                     memory_total: 32 << 30,
                     memory_in_use: None,
                     memory_reclaimable: None,
+                    memory_put_away: None,
+                    put_away_room: None,
                 },
                 overcommit,
                 &[],
@@ -1712,6 +1711,8 @@ mod tests {
                 memory_total: 32 << 30,
                 memory_in_use: None,
                 memory_reclaimable: None,
+                memory_put_away: None,
+                put_away_room: None,
             },
             virtax_cluster::Overcommit::default(),
             &[Stretch {
@@ -1792,6 +1793,8 @@ mod tests {
             memory_total: 32 << 30,
             memory_in_use: Some(24 << 30),
             memory_reclaimable: Some(600 << 30),
+            memory_put_away: Some(3 << 30),
+            put_away_room: Some(61 << 30),
         })
         .await;
         let sent = usages.lock().unwrap().get("worker-0").copied();
@@ -1805,6 +1808,8 @@ mod tests {
                 memory_total: 32 << 30,
                 memory_in_use: Some(24 << 30),
                 memory_reclaimable: Some(600 << 30),
+                memory_put_away: Some(3 << 30),
+                put_away_room: Some(61 << 30),
             })
         );
         stop.cancel();

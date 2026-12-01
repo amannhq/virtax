@@ -42,12 +42,14 @@ message Usage {
   optional uint64 put_away_room = 10;
   repeated PoolStretch pool = 11;
   uint64 segment = 12;
+  repeated PoolSeen volumes = 13;
 }
 
 message UsageRequest {
   string from = 1;
   Usage usage = 2;
   string build = 3;
+  optional string held = 4;
 }
 
 message UsageAnswer {}
@@ -56,6 +58,7 @@ message HereRequest {
   string from = 1;
   IngressConfig config = 2;
   string build = 3;
+  optional string held = 4;
 }
 
 message HereAnswer {}

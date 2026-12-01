@@ -278,6 +278,11 @@ impl Link {
         self.state().said.failed.clone()
     }
 
+    #[cfg(test)]
+    pub fn said_here(&self, layer: &MemoryLayerName) -> bool {
+        self.state().said.here.contains(layer)
+    }
+
     pub fn refused(&self, order: crate::Ordered, why: String) {
         self.fail(order, why, Remembered::No);
     }

@@ -11,7 +11,7 @@ use super::cluster::{
 use super::disk::{Chain, Disk};
 use super::extents::ExtentMap;
 use super::format::{BLOCK, BLOCK_U64, MapHeader, Pushed, decode_extents, tag};
-use super::layer::{Layer, Log, Phase, push, replay};
+use super::layer::{Layer, Log, LogStats, Phase, newest_checkpoint, push, replay};
 use super::place::{Found, Stream};
 use super::shared::Shared;
 use super::store::{LayerStore, Opening, StoreError, escaped, unescaped};
@@ -53,6 +53,7 @@ pub struct Engine {
     pushing: Mutex<Vec<Arc<Layer>>>,
     forgetting: RwLock<()>,
     pub(super) memory_work: Mutex<HashMap<MemoryLayerName, InUse>>,
+    pub(super) saves: Mutex<HashMap<MemoryLayerName, Arc<super::memory::OneSave>>>,
 }
 
 impl From<StoreError> for EngineError {
@@ -118,6 +119,7 @@ impl Engine {
             pushing: Mutex::new(Vec::new()),
             forgetting: RwLock::new(()),
             memory_work: Mutex::new(HashMap::new()),
+            saves: Mutex::new(HashMap::new()),
         });
         let shared = Arc::clone(&engine.shared);
         engine
@@ -196,6 +198,11 @@ impl Engine {
         );
         *slot = Some(Arc::clone(&disk));
         Ok(disk)
+    }
+
+    /// What the log of `name` holds, while this engine has the layer.
+    pub fn log_stats(&self, name: &LayerName) -> Option<LogStats> {
+        self.known(name).map(|layer| layer.stats())
     }
 
     fn known(&self, name: &LayerName) -> Option<Arc<Layer>> {
@@ -346,7 +353,13 @@ impl Engine {
             store.set_place(*ordinal, place.clone());
         }
         let layer_tag = tag(name.as_str());
-        let replayed = replay(&store, layer_tag)?;
+        let newest = newest_checkpoint(
+            Some(store.dir()),
+            &found.checkpoint,
+            self.shared.segment,
+            layer_tag,
+        );
+        let replayed = replay(&store, layer_tag, newest.as_ref())?;
         let pooled = match store.local_from() {
             0 => BLOCK_U64,
             from => from + BLOCK_U64,
@@ -357,7 +370,7 @@ impl Engine {
             .filter(|marker| marker.tag == layer_tag)
             .map_or(pooled, |marker| marker.through.max(pooled))
             .min(replayed.end);
-        tracing::info!(layer = %name, end = replayed.end, batches = replayed.seq, pushed, "a layer's log was read back from this worker's disk");
+        tracing::info!(layer = %name, end = replayed.end, batches = replayed.seq, from = replayed.from, pushed, "a layer's log was read back from this worker's disk");
         let log = Log {
             end: replayed.end,
             seq: replayed.seq,
@@ -368,8 +381,10 @@ impl Engine {
             failure: None,
             dropped: false,
         };
+        let from = replayed.from;
         let layer = Layer::new(name.clone(), store, replayed.map, log);
         layer.set_map_places(found.map.clone());
+        layer.set_checkpoints(&found.checkpoint, newest.as_ref(), from);
         Ok(layer)
     }
 
@@ -392,8 +407,16 @@ impl Engine {
         for (ordinal, place) in &found.log {
             store.set_place(*ordinal, place.clone());
         }
-        let replayed = replay(&store, tag(name.as_str()))?;
-        tracing::info!(layer = %name, end = replayed.end, batches = replayed.seq, "a layer's log was read back from the pool");
+        let newest = newest_checkpoint(
+            None,
+            &found.checkpoint,
+            self.shared.segment,
+            tag(name.as_str()),
+        )
+        .filter(|checkpoint| checkpoint.at < end);
+        let replayed = replay(&store, tag(name.as_str()), newest.as_ref())?;
+        tracing::info!(layer = %name, end = replayed.end, batches = replayed.seq, from = replayed.from, "a layer's log was read back from the pool");
+        let from = replayed.from;
         let mut ends = replayed.ends;
         let (log_end, pushed) = match phase {
             Phase::Live if end > 0 => {
@@ -417,6 +440,7 @@ impl Engine {
         };
         let layer = Layer::new(name.clone(), store, replayed.map, log);
         layer.set_map_places(found.map.clone());
+        layer.set_checkpoints(&found.checkpoint, newest.as_ref(), from);
         Ok(layer)
     }
 

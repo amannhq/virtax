@@ -116,6 +116,11 @@ message UpdateCredential {
   virtax.machine.Described described = 5;
 }
 
+message NodeHeld {
+  string node = 1;
+  optional string held = 2;
+}
+
 message RemoveCredential {
   string credential = 1;
 }
@@ -681,6 +686,23 @@ message Capacity {
   optional uint64 put_away_room = 8;
   repeated PoolStretch pool = 9;
   uint64 segment = 10;
+  repeated PoolSeen volumes = 11;
+}
+
+message PoolSeen {
+  string pool = 1;
+  uint64 size = 2;
+}
+
+message RoomHanded {
+  PoolStretch piece = 1;
+}
+
+message PoolFull {}
+
+message SegmentAt {
+  string on = 1;
+  uint64 at = 2;
 }
 
 message PoolStretch {

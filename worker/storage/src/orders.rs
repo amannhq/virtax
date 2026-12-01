@@ -235,7 +235,18 @@ impl Orders {
                 }
             }
             Job::Bring(layer) => {
-                let sink = self.module.incoming(layer).map_err(Failed::Module)?;
+                let sink = match self.module.incoming(layer) {
+                    Ok(sink) => sink,
+                    Err(refused)
+                        if refused.raw_os_error() == Some(libc::EPERM)
+                            && self.module.outgoing(layer).is_ok() =>
+                    {
+                        tracing::info!(%layer, "the layer of memory is here and whole already; it is not brought again");
+                        self.link.tell(Told::Here(layer.clone()));
+                        return Ok(());
+                    }
+                    Err(refused) => return Err(Failed::Module(refused)),
+                };
                 self.engine.bring_memory(layer, sink.as_ref())?;
                 tracing::info!(%layer, "brought");
                 self.link.tell(Told::Here(layer.clone()));
@@ -356,5 +367,64 @@ mod tests {
             ));
         }
         assert!(orders.queues().is_empty(), "nothing waits behind the panic");
+    }
+
+    struct HeldWhole;
+
+    struct NoPages;
+
+    impl PageSource for NoPages {
+        fn pages(&self) -> Vec<crate::engine::Pages> {
+            Vec::new()
+        }
+
+        fn read(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Module for HeldWhole {
+        fn outgoing(&self, _: &MemoryLayerName) -> std::io::Result<Box<dyn PageSource>> {
+            Ok(Box::new(NoPages))
+        }
+
+        fn incoming(&self, _: &MemoryLayerName) -> std::io::Result<Box<dyn PageSink>> {
+            Err(std::io::Error::from_raw_os_error(libc::EPERM))
+        }
+    }
+
+    #[test]
+    fn a_bring_of_a_layer_the_module_holds_whole_already_is_answered_here() {
+        let directory = tempfile::tempdir().unwrap();
+        let link = Link::new();
+        let engine = Engine::new(EngineConfig {
+            node: NodeName::from("worker-test"),
+            local: directory.path().to_path_buf(),
+            pools: HashMap::new(),
+            chunk: crate::engine::CHUNK,
+            segment: crate::engine::SEGMENT,
+            cluster: link.clone(),
+            pieces: 4,
+        })
+        .unwrap();
+        let blocks = Arc::new(Blocks::new(
+            engine.clone(),
+            vhost::Watcher::start(Arc::new(Plenty), vhost::BUDGET).unwrap(),
+            directory.path().join("vhost"),
+            1,
+        ));
+        let orders = Orders::new(engine, link.clone(), Arc::new(HeldWhole), blocks);
+        let layer = MemoryLayerName::try_from("mem_here".to_owned()).unwrap();
+        orders.order(Order::Bring(vec![layer.clone()]));
+        let started = Instant::now();
+        while !link.said_here(&layer) {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "failed: {:?}",
+                link.failures()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(link.failures().is_empty(), "{:?}", link.failures());
     }
 }

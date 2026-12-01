@@ -71,6 +71,7 @@ fn controls(api: &Api) -> Vec<Control> {
             name: control.name.to_string(),
             at: control.at.to_string(),
             build: builds.get(control.name.as_str()).cloned(),
+            held: None,
         })
         .collect()
 }

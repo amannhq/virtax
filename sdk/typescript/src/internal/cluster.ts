@@ -21,7 +21,7 @@ function memberOut(wire: W): Node {
   const learner: W = wire["node"] ?? {};
   const kind = (learner["kind"] ?? (learner["worker"] ? "worker" : "ingress")) as "worker" | "ingress";
   const inner: W = learner[kind] ?? {};
-  const node: { kind: NodeKind; name: NodeName; at: string; membership?: Membership; health?: Health; placement?: "included" | "excluded"; build?: string } = {
+  const node: { -readonly [Field in keyof Node]?: Node[Field] } & { kind: NodeKind; name: NodeName; at: string } = {
     kind,
     name: inner["name"],
     at: inner["at"],
@@ -30,8 +30,26 @@ function memberOut(wire: W): Node {
   };
   if (kind === "worker" && present(wire, "placement")) node.placement = word(wire["placement"], "placement") as "included" | "excluded";
   if (wire["build"]) node.build = wire["build"];
+  if (kind === "worker") {
+    for (const [field, from] of workerNumbers) if (present(wire, from)) node[field] = Number(wire[from]);
+    const overcommit: W | null | undefined = wire["overcommit"];
+    if (overcommit?.["most"] === "disabled" && overcommit["disabled"]) node.overcommit = "disabled";
+    else if (overcommit?.["most"] === "times") node.overcommit = Number(overcommit["times"]);
+  }
   return node;
 }
+
+const workerNumbers = [
+  ["cpus", "cpus"],
+  ["memoryTotal", "memory_total"],
+  ["memoryInUse", "memory_in_use"],
+  ["memoryReclaimable", "memory_reclaimable"],
+  ["memoryGiven", "memory_given"],
+  ["pool", "pool"],
+  ["poolFree", "pool_free"],
+  ["memoryPutAway", "memory_put_away"],
+  ["putAwayRoom", "put_away_room"],
+] as const;
 
 export class Nodes$ implements Nodes {
   constructor(
