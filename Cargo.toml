@@ -55,6 +55,7 @@ aya = "0.16"
 aya-obj = "0.6"
 base64 = "0.22"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = { version = "4", features = ["unstable-dynamic"] }
@@ -80,7 +81,7 @@ netlink-packet-route = "0.25"
 netlink-sys = "0.8"
 nix = { version = "0.32", features = ["socket", "fs"] }
 prost = "0.14"
-prost-reflect = { version = "0.16", features = ["serde"] }
+prost-reflect = "0.16"
 prost-types = "0.14"
 rusqlite = { version = "0.37", features = ["bundled"] }
 protox = "0.10"

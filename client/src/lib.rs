@@ -1,6 +1,7 @@
 mod name;
 mod proof;
 mod route;
+pub mod shape;
 
 use std::io;
 use std::net::SocketAddr;

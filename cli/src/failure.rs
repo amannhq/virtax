@@ -1,28 +1,13 @@
 use serde_json::{Map, Value};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Class {
-    Invalid,
-    Missing,
-    Conflict,
-    Exhausted,
-    Forbidden,
-    Unavailable,
+pub use virtax_client::shape::Class;
+
+pub trait Exit {
+    fn exit(self) -> u8;
 }
 
-impl Class {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Invalid => "invalid",
-            Self::Missing => "missing",
-            Self::Conflict => "conflict",
-            Self::Exhausted => "exhausted",
-            Self::Forbidden => "forbidden",
-            Self::Unavailable => "unavailable",
-        }
-    }
-
-    pub fn exit(self) -> u8 {
+impl Exit for Class {
+    fn exit(self) -> u8 {
         match self {
             Self::Invalid => 2,
             Self::Missing => 3,
@@ -30,19 +15,6 @@ impl Class {
             Self::Exhausted => 5,
             Self::Forbidden => 6,
             Self::Unavailable => 7,
-        }
-    }
-
-    pub fn of_code(code: tonic::Code) -> Self {
-        match code {
-            tonic::Code::InvalidArgument | tonic::Code::OutOfRange => Self::Invalid,
-            tonic::Code::NotFound => Self::Missing,
-            tonic::Code::FailedPrecondition | tonic::Code::AlreadyExists | tonic::Code::Aborted => {
-                Self::Conflict
-            }
-            tonic::Code::ResourceExhausted => Self::Exhausted,
-            tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => Self::Forbidden,
-            _ => Self::Unavailable,
         }
     }
 }
@@ -105,7 +77,12 @@ impl Failure {
 
 impl From<tonic::Status> for Failure {
     fn from(status: tonic::Status) -> Self {
-        crate::json::failure(&status)
+        let failed = virtax_client::shape::failure(&status);
+        Self {
+            class: failed.class,
+            reason: failed.reason,
+            details: failed.details.into_iter().collect(),
+        }
     }
 }
 
