@@ -95,7 +95,10 @@ struct Running {
     phase: Phase,
     telling: Option<Telling>,
     begun: Arc<AtomicBool>,
+    given: Given,
 }
+
+type Given = Arc<Mutex<BTreeSet<String>>>;
 
 impl Running {
     fn reached(&self, wanted: &Machine) -> bool {
@@ -125,6 +128,7 @@ pub struct Parts<C, P> {
     pub maker: Option<Arc<dyn Maker>>,
     pub network: Option<Arc<Mutex<virtax_network::Network>>>,
     pub nets: crate::inside::Nets,
+    pub guests: crate::services::Guests,
 }
 
 pub struct Worker<C, P> {
@@ -278,6 +282,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                             phase,
                             telling: None,
                             begun: Arc::new(AtomicBool::new(true)),
+                            given: Given::default(),
                         },
                     );
                 }
@@ -504,13 +509,21 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 return;
             }
         };
-        if running
-            .telling
-            .as_ref()
-            .is_some_and(|telling| telling.told == told)
+        let missing = crate::services::guest::missing(&self.parts.guests, begin, &running.given);
+        if missing.is_empty()
+            && running
+                .telling
+                .as_ref()
+                .is_some_and(|telling| telling.told == told)
         {
             return;
         }
+        let gaining = crate::services::guest::gaining(
+            id,
+            running.orders.clone(),
+            missing,
+            Arc::clone(&running.given),
+        );
         let telling = crate::inside::tell(id.0.clone(), running.socket.clone(), told.clone());
         let begun = Arc::clone(&running.begun);
         let report =
@@ -525,6 +538,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 )
             });
         let task = tokio::spawn(async move {
+            gaining.await;
             telling.await;
             begun.store(true, Ordering::Release);
             if let Some((cluster, running)) = report {
@@ -820,6 +834,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         state: Option<&Saved>,
     ) -> anyhow::Result<Running> {
         let (socket, mut orders) = self.spare().await?;
+        let services = self.parts.guests.of(wanted.begin.as_deref());
         let taps = self
             .held
             .0
@@ -875,7 +890,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 state: state.map(|saved| vmm::Saved {
                     bytes: saved.0.clone(),
                 }),
-                assets: assets(&wanted.boot),
+                assets: assets(&wanted.boot, &services),
             }),
         };
         let started = async {
@@ -898,6 +913,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 phase,
                 telling: None,
                 begun: Arc::new(AtomicBool::new(false)),
+                given: Arc::new(Mutex::new(
+                    services.into_iter().map(|(service, _)| service).collect(),
+                )),
             }),
             Err(error) => {
                 self.parts.processes.end(&socket).await?;
@@ -1558,13 +1576,16 @@ fn fitted_boot(boot: &Boot) -> vmm::fittings::Boot {
     }
 }
 
-fn assets(boot: &Boot) -> Option<vmm::Assets> {
+fn assets(boot: &Boot, services: &[(String, PathBuf)]) -> Option<vmm::Assets> {
     match boot {
         Boot::Kernel {
             assets: Some(assets),
             ..
         } => Some(vmm::Assets {
-            from: vec![assets.display().to_string()],
+            from: std::iter::once(assets)
+                .chain(services.iter().map(|(_, part)| part))
+                .map(|part| part.display().to_string())
+                .collect(),
         }),
         Boot::Kernel { assets: None, .. } | Boot::Firmware { .. } => None,
     }
