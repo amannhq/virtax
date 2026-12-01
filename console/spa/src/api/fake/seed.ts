@@ -79,8 +79,8 @@ function seedWorld(): World {
   };
 
   const members: Member[] = [
-    { kind: "worker", name: "wrk-0", at: "10.0.1.10", membership: "serving", placement: "included", health: "alive", cpus: 32, memoryTotal: 128 * GiB, memoryInUse: 61 * GiB, memoryGiven: 180 * GiB, overcommit: 2 },
-    { kind: "worker", name: "wrk-1", at: "10.0.1.11", membership: "serving", placement: "included", health: "alive", cpus: 32, memoryTotal: 128 * GiB, memoryInUse: 44 * GiB, memoryGiven: 96 * GiB, overcommit: "disabled" },
+    { kind: "worker", name: "wrk-0", at: "10.0.1.10", membership: "serving", placement: "included", health: "alive", cpus: 32, memoryTotal: 128 * GiB, memoryInUse: 61 * GiB, memoryReclaimable: 23 * GiB, memoryGiven: 180 * GiB, overcommit: 2 },
+    { kind: "worker", name: "wrk-1", at: "10.0.1.11", membership: "serving", placement: "included", health: "alive", cpus: 32, memoryTotal: 128 * GiB, memoryInUse: 44 * GiB, memoryReclaimable: 31 * GiB, memoryGiven: 96 * GiB, overcommit: "disabled" },
     { kind: "worker", name: "wrk-2", at: "10.0.1.12", membership: "serving", placement: "excluded", health: "alive", cpus: 16, memoryTotal: 64 * GiB, memoryInUse: 9 * GiB, memoryGiven: 12 * GiB, overcommit: 1.5 },
     { kind: "worker", name: "wrk-3", at: "10.0.1.13", membership: "draining", placement: "included", health: "alive" },
     { kind: "ingress", name: "ing-0", at: "10.0.2.10", membership: "serving", health: "alive" },

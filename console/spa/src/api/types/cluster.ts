@@ -22,6 +22,7 @@ export type Size = {
   cpus?: number;
   memoryTotal?: Bytes;
   memoryInUse?: Bytes;
+  memoryReclaimable?: Bytes;
   memoryGiven?: Bytes;
   overcommit?: number | "disabled";
 };
