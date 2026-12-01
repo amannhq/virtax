@@ -13,6 +13,7 @@ mod machine;
 mod mount;
 mod services;
 mod spawn;
+mod tunnel;
 mod users;
 
 use std::ffi::c_uint;

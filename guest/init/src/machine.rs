@@ -14,8 +14,9 @@ use tonic::codegen::BoxStream;
 use tonic::{Request, Response, Status, Streaming};
 use virtax_init_proto::init::init_server::{Init, InitServer};
 use virtax_init_proto::init::{
-    BeginAnswer, BeginRequest, ExecRequest, Line, LogsRequest, Mount, StopAnswer, StopRequest,
-    Stream, WhenItEnds, Written,
+    AcceptRequest, BeginAnswer, BeginRequest, Chunk, ExecRequest, Line, ListenAnswer,
+    ListenRequest, LogsRequest, Mount, StopAnswer, StopRequest, Stream, TunnelRequest, WhenItEnds,
+    Written,
 };
 use virtax_init_proto::init::{CallRequest, Hook, ToldAnswer, ToldRequest};
 
@@ -26,6 +27,7 @@ use crate::handoff::{self, Handoff};
 use crate::log::{self, Log};
 use crate::services::{self, Services};
 use crate::spawn::{self, Ending, Plan, Stdio};
+use crate::tunnel::Waiting;
 use crate::users::{self, User};
 
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -85,6 +87,7 @@ pub struct Machine {
     log: Arc<Log>,
     children: Arc<Children>,
     ends: watch::Sender<u32>,
+    waiting: Arc<Waiting>,
 }
 
 fn internal(why: impl std::fmt::Display) -> Status {
@@ -216,6 +219,7 @@ impl Machine {
             log: Log::new(handoff.lines),
             children,
             ends: watch::channel(0).0,
+            waiting: Waiting::new(),
         });
         if let Some(begun) = machine.state().begun.as_ref() {
             machine.services.resume(&handoff.services, &begun.machine);
@@ -260,6 +264,27 @@ impl Machine {
             .command
             .as_ref()
             .and_then(|running| running.pidfd.try_clone().ok())
+    }
+
+    pub fn pid(&self) -> Option<i32> {
+        self.state().command.as_ref().map(|running| running.pid)
+    }
+
+    pub fn waiting(&self) -> Arc<Waiting> {
+        Arc::clone(&self.waiting)
+    }
+
+    pub fn owner(&self) -> Option<(u32, u32)> {
+        let user = self
+            .state()
+            .begun
+            .as_ref()?
+            .run
+            .as_ref()
+            .and_then(|run| run.user.clone());
+        users::find(Path::new("/"), user.as_deref())
+            .ok()
+            .map(|user| (user.identity.uid, user.identity.gid))
     }
 
     pub fn place(&self) -> Result<files::Place, Status> {
@@ -575,6 +600,33 @@ impl Init for Service {
         request: Request<Streaming<ExecRequest>>,
     ) -> Result<Response<BoxStream<Written>>, Status> {
         crate::exec::exec(Arc::clone(&self.0), request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn tunnel(
+        &self,
+        request: Request<Streaming<TunnelRequest>>,
+    ) -> Result<Response<BoxStream<Chunk>>, Status> {
+        crate::tunnel::tunnel(&self.0, request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn listen(
+        &self,
+        request: Request<ListenRequest>,
+    ) -> Result<Response<BoxStream<ListenAnswer>>, Status> {
+        crate::tunnel::listen(&self.0, request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn accept(
+        &self,
+        request: Request<Streaming<AcceptRequest>>,
+    ) -> Result<Response<BoxStream<Chunk>>, Status> {
+        crate::tunnel::accept(&self.0, request.into_inner())
             .await
             .map(Response::new)
     }
