@@ -1269,3 +1269,31 @@ async fn a_hibernation_asked_for_the_instant_one_is_called_off_goes_through_ever
     }
     staged.down().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hibernation_asked_for_the_instant_a_machine_runs_begins_without_waiting_for_a_tick() {
+    let staged = Staged::up(10).await;
+    staged.machine("mch-at-once", SMALL).await;
+    for round in 1..=5 {
+        let saves = staged.memories.saves_begun.load(Ordering::SeqCst);
+        let asked = std::time::Instant::now();
+        staged.hibernate("mch-at-once").await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while staged.memories.saves_begun.load(Ordering::SeqCst) == saves {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "round {round}: the hibernation has not begun {:?} after it was asked for",
+                asked.elapsed()
+            )
+        });
+        staged
+            .until_phase("mch-at-once", model::Phase::Hibernated)
+            .await;
+        staged.wake_and_compare("mch-at-once").await;
+    }
+    staged.down().await;
+}
