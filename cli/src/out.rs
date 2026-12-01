@@ -270,7 +270,7 @@ pub fn problem(failure: &Failure, stream: Stream) -> String {
         failure.reason
     );
     for (name, value) in &failure.details {
-        if let Some(value) = detail(name, value) {
+        if let Some(value) = detail(name, value).filter(|shown| *shown != failure.reason) {
             text.push_str(&format!("  {name}: {value}\n"));
         }
     }
@@ -734,6 +734,22 @@ mod tests {
         assert_eq!(
             failure.json()["most"],
             serde_json::json!({"cpus": 1, "memory": 1_073_741_824_u64})
+        );
+    }
+
+    #[test]
+    fn a_detail_that_says_what_the_reason_says_is_left_out() {
+        let reason = "changing a running machine's processors and memory is not built yet";
+        let failure = Failure::new(Class::Unavailable, reason).detail("what", reason);
+        assert_eq!(
+            problem(&failure, Stream::plain()),
+            format!("error: {reason}\n")
+        );
+        assert_eq!(failure.json()["what"], reason);
+        let other = Failure::new(Class::Unavailable, reason).detail("machine", "mch_1");
+        assert_eq!(
+            problem(&other, Stream::plain()),
+            format!("error: {reason}\n  machine: mch_1\n")
         );
     }
 }
