@@ -17,7 +17,6 @@ use crate::state::{
 };
 
 const AGAIN: Duration = Duration::from_secs(1);
-const DECIDING: Duration = Duration::from_secs(10);
 const BOOT: &str = "boot";
 
 #[derive(Debug, Clone)]
@@ -97,6 +96,7 @@ pub struct Real {
     stretches: Vec<Stretch>,
     fitted: Fitted,
     changed: watch::Sender<u64>,
+    reports: tokio::sync::mpsc::UnboundedSender<Queued>,
     granting: tokio::sync::Mutex<()>,
     granted: Mutex<BTreeSet<(PoolVolumeName, u64)>>,
     usage: Mutex<BTreeMap<String, Nodes>>,
@@ -123,12 +123,21 @@ impl Real {
             anyhow::bail!("the configuration names no control node");
         }
         let cluster = Arc::new(virtax_cluster::Cluster::start(node, common, keep).await?);
+        let changed = watch::Sender::new(0);
+        let (reports, queued) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(report_in_order(
+            Arc::clone(&cluster),
+            name.clone(),
+            changed.clone(),
+            queued,
+        ));
         let real = Arc::new(Self {
             node: name,
             cluster,
             stretches,
             fitted,
-            changed: watch::Sender::new(0),
+            changed,
+            reports,
             granting: tokio::sync::Mutex::new(()),
             granted: Mutex::new(BTreeSet::new()),
             usage: Mutex::new(BTreeMap::new()),
@@ -156,39 +165,101 @@ impl Real {
 
     fn propose(&self, reported: cluster::Reported) {
         let change = cluster::Change {
-            change: Some(cluster::change::Change::Reported(reported)),
+            change: Some(cluster::change::Change::Reported(reported.clone())),
         };
-        let repository = Arc::clone(self.cluster.repository());
-        repository.register(change.clone());
+        self.cluster.repository().register(change.clone());
         self.changed.send_modify(|generation| *generation += 1);
-        let proposer = Arc::clone(self.cluster.proposer());
-        let changed = self.changed.clone();
-        tokio::spawn(async move {
-            let mut change = change;
-            loop {
-                match proposer.propose(change.clone()).await {
+        let queued = Queued {
+            reported,
+            registered: Some(change),
+            done: None,
+        };
+        if self.reports.send(queued).is_err() {
+            tracing::error!("the worker's reports are no longer proposed");
+        }
+    }
+}
+
+struct Queued {
+    reported: cluster::Reported,
+    registered: Option<cluster::Change>,
+    done: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+}
+
+fn stamped(
+    reported: &cluster::Reported,
+    by: &NodeName,
+    incarnation: u64,
+    sequence: u64,
+) -> cluster::Change {
+    cluster::Change {
+        change: Some(cluster::change::Change::Reported(cluster::Reported {
+            by: by.0.clone(),
+            incarnation,
+            sequence,
+            ..reported.clone()
+        })),
+    }
+}
+
+async fn report_in_order(
+    cluster: Arc<virtax_cluster::Cluster>,
+    by: NodeName,
+    changed: watch::Sender<u64>,
+    mut queued: tokio::sync::mpsc::UnboundedReceiver<Queued>,
+) {
+    let incarnation = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+        });
+    let mut sequence: u64 = 0;
+    let repository = Arc::clone(cluster.repository());
+    let proposer = Arc::clone(cluster.proposer());
+    while let Some(first) = queued.recv().await {
+        let mut next = Some(first);
+        while let Some(report) = next.take() {
+            sequence += 1;
+            let stamped = stamped(&report.reported, &by, incarnation, sequence);
+            let outcome = loop {
+                match proposer.propose(stamped.clone()).await {
                     Ok((at, outcome)) => {
-                        tracing::debug!(?change, ?outcome, "the cluster took a change");
                         repository.reached(at).await;
-                        repository.forget(&change);
-                        changed.send_modify(|generation| *generation += 1);
-                        match after_refusal(&change, outcome.as_ref()) {
-                            Some(next) => {
-                                tracing::warn!(refused = ?change, then = ?next, "the cluster refused a change");
-                                repository.register(next.clone());
-                                changed.send_modify(|generation| *generation += 1);
-                                change = next;
-                            }
-                            None => return,
-                        }
+                        break outcome;
                     }
                     Err(error) => {
-                        tracing::debug!(%error, "proposing again");
+                        tracing::debug!(%error, sequence, "proposing again");
                         tokio::time::sleep(AGAIN).await;
                     }
                 }
+            };
+            tracing::debug!(sequence, ?outcome, "the cluster took a report");
+            if let Some(registered) = &report.registered {
+                repository.forget(registered);
             }
-        });
+            changed.send_modify(|generation| *generation += 1);
+            let unordered = cluster::Change {
+                change: Some(cluster::change::Change::Reported(report.reported.clone())),
+            };
+            if let Some(follow) = after_refusal(&unordered, outcome.as_ref()) {
+                tracing::warn!(refused = ?unordered, then = ?follow, "the cluster refused a report");
+                repository.register(follow.clone());
+                changed.send_modify(|generation| *generation += 1);
+                if let Some(cluster::change::Change::Reported(reported)) = follow.change.clone() {
+                    next = Some(Queued {
+                        reported,
+                        registered: Some(follow),
+                        done: None,
+                    });
+                }
+            }
+            if let Some(done) = report.done {
+                let _ = done.send(match outcome {
+                    Some(virtax_cluster::apply::Outcome::Refused(refusal)) => Err(refusal.reason),
+                    Some(virtax_cluster::apply::Outcome::Done(_)) | None => Ok(()),
+                });
+            }
+        }
     }
 }
 
@@ -226,30 +297,17 @@ impl Cluster for Real {
         let Reporting::Reported(reported) = reported::reporting(&change) else {
             return Err(format!("the cluster has no change for {change:?}"));
         };
-        let change = cluster::Change {
-            change: Some(cluster::change::Change::Reported(reported)),
-        };
-        let proposer = Arc::clone(self.cluster.proposer());
-        let started = std::time::Instant::now();
-        loop {
-            match proposer.propose(change.clone()).await {
-                Ok((at, outcome)) => {
-                    self.cluster.repository().reached(at).await;
-                    self.changed.send_modify(|generation| *generation += 1);
-                    return match outcome {
-                        Some(virtax_cluster::apply::Outcome::Refused(refusal)) => {
-                            Err(refusal.reason)
-                        }
-                        Some(virtax_cluster::apply::Outcome::Done(_)) | None => Ok(()),
-                    };
-                }
-                Err(error) if started.elapsed() < DECIDING => {
-                    tracing::debug!(%error, "proposing again");
-                    tokio::time::sleep(AGAIN).await;
-                }
-                Err(error) => return Err(format!("the cluster could not be reached: {error}")),
-            }
-        }
+        let (done, decided) = tokio::sync::oneshot::channel();
+        self.reports
+            .send(Queued {
+                reported,
+                registered: None,
+                done: Some(done),
+            })
+            .map_err(|_| String::from("the worker's reports are no longer proposed"))?;
+        decided
+            .await
+            .map_err(|_| String::from("the worker's reports stopped before this one was decided"))?
     }
 
     fn node(&self) -> &NodeName {
@@ -1248,6 +1306,24 @@ mod tests {
             ),
             Err(Refused::PoolFull)
         ));
+    }
+
+    #[test]
+    fn a_report_is_proposed_with_who_sent_it_and_its_place_in_their_order() {
+        let reported = cluster::Reported {
+            reported: Some(cluster::reported::Reported::Kept("pnt_a".into())),
+            ..Default::default()
+        };
+        let Some(cluster::change::Change::Reported(sent)) =
+            stamped(&reported, &NodeName::from("worker-1"), 1_700, 42).change
+        else {
+            panic!("a report");
+        };
+        assert_eq!(
+            (sent.by.as_str(), sent.incarnation, sent.sequence),
+            ("worker-1", 1_700, 42)
+        );
+        assert_eq!(sent.reported, reported.reported);
     }
 
     #[test]
