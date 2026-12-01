@@ -75,6 +75,10 @@ message Member {
   optional uint64 pool = 14;
   optional uint64 pool_free = 15;
   optional string held = 16;
+  optional uint64 disk = 17;
+  optional uint64 disk_used = 18;
+  optional uint64 disk_unpushed = 19;
+  optional uint64 disk_cached = 20;
 }
 
 message WorkerPool {

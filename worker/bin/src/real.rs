@@ -139,6 +139,10 @@ fn usage_request(
                 .into_iter()
                 .map(|(pool, size)| cluster::PoolSeen { pool, size })
                 .collect(),
+            disk: None,
+            disk_used: None,
+            disk_unpushed: None,
+            disk_cached: None,
         }),
         build: virtax_cluster::BUILD.to_owned(),
         held: None,
