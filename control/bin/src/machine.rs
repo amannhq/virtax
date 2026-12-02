@@ -12,9 +12,9 @@ use virtax_cluster::proto::{
 use virtax_control_api::machine::machine_server::Machine as Service;
 use virtax_control_api::machine::{
     CaptureRequest, Chunk, ConsoleRequest, CreateRequest, EgressRequest, GetRequest,
-    HibernateRequest, ListAnswer, ListRequest, MoveRequest, NamesRequest, PauseRequest,
-    PlugRequest, RemoveAnswer, RemoveRequest, ResizeRequest, ResumeRequest, StartRequest,
-    StopRequest, UnplugRequest, UpdateRequest, WakeRequest, console_request,
+    HibernateRequest, ListAnswer, ListRequest, MoveRequest, MovingRequest, NamesRequest,
+    PauseRequest, PlugRequest, RemoveAnswer, RemoveRequest, ResizeRequest, ResumeRequest,
+    StartRequest, StopRequest, UnplugRequest, UpdateRequest, WakeRequest, console_request,
 };
 use virtax_machine::proto::{Device, NoSuchMachine, Point, device, start};
 
@@ -87,8 +87,9 @@ impl Api {
     fn machine(&self, id: &str) -> Result<Placed, Status> {
         self.state()
             .machines
-            .into_iter()
+            .iter()
             .find(|machine| machine.id == id)
+            .cloned()
             .ok_or_else(|| no_such_machine(id))
     }
 }
@@ -129,9 +130,7 @@ impl Service for Api {
         let machines = self
             .state()
             .machines
-            .into_iter()
-            .filter(|machine| request.on.as_ref().is_none_or(|on| machine.on.as_ref() == Some(on)))
-            .filter(|machine| request.phase.is_none_or(|phase| machine.phase == phase))
+            .iter().filter(|&machine| request.on.as_ref().is_none_or(|on| machine.on.as_ref() == Some(on))).filter(|&machine| request.phase.is_none_or(|phase| machine.phase == phase))
             .filter(|machine| {
                 request.kind.is_none_or(|kind| machine.shape.as_ref().is_some_and(|shape| shape.kind == kind))
             })
@@ -144,8 +143,8 @@ impl Service for Api {
                     devices.any(|device| matches!(&device.kind, Some(device::Kind::Block(block)) if &block.disk == disk))
                 })
             })
-            .filter(|machine| matches(machine, request.matching.as_ref()))
-            .collect();
+            .filter(|machine| matches(*machine, request.matching.as_ref()))
+            .cloned().collect();
         Ok(Response::new(ListAnswer { machines }))
     }
 
@@ -326,6 +325,15 @@ impl Service for Api {
         }))
         .await
         .map(Response::new)
+    }
+
+    async fn moving(
+        &self,
+        request: Request<MovingRequest>,
+    ) -> Result<Response<crate::reach::Progress>, Status> {
+        let machine = request.into_inner().machine;
+        let progress = self.progress(&machine).await?;
+        Ok(Response::new(Box::pin(self.ending(progress))))
     }
 
     async fn console(
