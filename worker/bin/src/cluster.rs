@@ -133,6 +133,11 @@ impl Local {
         })
     }
 
+    #[cfg(test)]
+    pub fn told_usage(&self) -> Option<Usage> {
+        *self.usage.lock().expect("the usage is not poisoned")
+    }
+
     /// Another worker on the same stand-in: it shares the state, and the pool
     /// with it.
     #[cfg(test)]
