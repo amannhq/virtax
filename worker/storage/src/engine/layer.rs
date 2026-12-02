@@ -53,6 +53,8 @@ pub struct Layer {
     written: std::sync::atomic::AtomicU64,
     spent: [std::sync::atomic::AtomicU64; 4],
     throttled: std::sync::atomic::AtomicBool,
+    /// Whether the push waits for the pool to grant the log a segment.
+    starved: std::sync::atomic::AtomicBool,
     escapes: std::sync::atomic::AtomicU64,
     waiting_since: std::sync::atomic::AtomicU64,
     queued: Mutex<Vec<Arc<Queued>>>,
@@ -307,6 +309,7 @@ impl Layer {
             written: std::sync::atomic::AtomicU64::new(0),
             spent: Default::default(),
             throttled: std::sync::atomic::AtomicBool::new(false),
+            starved: std::sync::atomic::AtomicBool::new(false),
             escapes: std::sync::atomic::AtomicU64::new(0),
             waiting_since: std::sync::atomic::AtomicU64::new(0),
             queued: Mutex::new(Vec::new()),
@@ -460,7 +463,8 @@ impl Layer {
     /// checkpoints'. It counts every place the log holds, the dead segments a
     /// checkpoint still reaches among them, and each segment of the unpushed
     /// tail that has no place yet, since the push gives it one, unless the
-    /// push is failing. The guest's writes wait while it does.
+    /// push is failing or waits for the pool to grant a segment. The guest's
+    /// writes wait while it does.
     fn over_bound(&self) -> bool {
         let log = self.log();
         self.over_bound_at(&log)
@@ -468,9 +472,10 @@ impl Layer {
 
     fn over_bound_at(&self, log: &Log) -> bool {
         let segment = self.store.segment_size();
-        let unplaced = match log.failure {
-            Some(_) => 0,
-            None => self.unplaced(log.end, log.pushed),
+        let starved = self.starved.load(std::sync::atomic::Ordering::Acquire);
+        let unplaced = match (&log.failure, starved) {
+            (None, false) => self.unplaced(log.end, log.pushed),
+            (Some(_), _) | (_, true) => 0,
         };
         let held = self.store.places_held() + unplaced;
         let checkpoints = {
@@ -481,7 +486,7 @@ impl Layer {
             Ok(map) => map.live().values().sum(),
             Err(poisoned) => poisoned.into_inner().live().values().sum(),
         };
-        let bound = (reached / LOG_BOUND.1 * LOG_BOUND.0).div_ceil(segment) + 2;
+        let bound = bound_segments(reached, segment, LOG_BOUND_PERCENT);
         THROTTLE && held > bound + checkpoints
     }
 
@@ -727,8 +732,7 @@ impl Layer {
                 log.end.saturating_sub(before),
                 std::sync::atomic::Ordering::Relaxed,
             );
-            if self.store.ordinal(log.end) != self.store.ordinal(before)
-                && self.over_bound_at(&log)
+            if self.store.ordinal(log.end) != self.store.ordinal(before) && self.over_bound_at(&log)
             {
                 self.throttled
                     .store(true, std::sync::atomic::Ordering::Release);
@@ -1201,7 +1205,7 @@ fn write_checkpoint(
         if layer.checkpoints().places[usize::from(slot)].contains_key(&index) {
             continue;
         }
-        let segment = shared.segment_waiting(&any)?;
+        let segment = segment_for(shared, layer, &any)?;
         let place = taken(
             shared,
             &layer.name,
@@ -1348,6 +1352,7 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
             Err(error) => {
                 tracing::warn!(layer = %layer.name, %error, "pushing a layer failed; trying again");
                 layer.log().failure = Some(error.to_string());
+                layer.judge();
                 if shared.pause(wait) {
                     return;
                 }
@@ -1357,9 +1362,26 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
     }
 }
 
-/// How large the log may grow next to what its map reaches, as a fraction:
-/// beyond it, mostly live segments are cleaned too, whatever it costs.
-const LOG_BOUND: (u64, u64) = (5, 4);
+/// How large the log may grow in the pool next to what its map reaches, in
+/// hundredths: the guest's writes wait while it is larger, and beyond it
+/// mostly live segments are cleaned too, whatever it costs.
+pub const LOG_BOUND_PERCENT: u64 = 125;
+
+/// The bytes the log may take of the pool when its map reaches `reached`,
+/// at a bound of `percent` hundredths.
+fn bounded(reached: u64, percent: u64) -> u64 {
+    reached / 100 * percent
+}
+
+/// The segments the log may hold before the guest's writes wait: its bound,
+/// the segment the log's end is in and the one cleaning copies into.
+fn bound_segments(reached: u64, segment: u64, percent: u64) -> u64 {
+    bounded(reached, percent).div_ceil(segment) + 2
+}
+
+#[cfg(test)]
+#[path = "bound_tests.rs"]
+mod bound_tests;
 /// Whether the guest's writes wait while the log is over its bound.
 const THROTTLE: bool = true;
 /// The longest a guest's write waits for the log to come within its bound.
@@ -1372,6 +1394,23 @@ const CLEAN_MOST: u64 = 8;
 const CLEAN_FLOOR: u64 = 16;
 /// The most a cleaning pass reads at once.
 const CLEAN_READ: u64 = 4 << 20;
+
+/// A segment the pool grants the layer's log; while the push waits for one,
+/// the log's unpushed tail does not hold the guest's writes back.
+fn segment_for(shared: &Shared, layer: &Layer, any: &AnyLayer) -> Result<Segment, EngineError> {
+    if let Ok(segment) = shared.cluster.segment(any.clone()) {
+        return Ok(segment);
+    }
+    layer
+        .starved
+        .store(true, std::sync::atomic::Ordering::Release);
+    layer.judge();
+    let granted = shared.segment_waiting(any);
+    layer
+        .starved
+        .store(false, std::sync::atomic::Ordering::Release);
+    granted
+}
 
 /// A place granted to disk layer `layer` made its `kind` segment `ordinal`:
 /// its header written. A grant whose header is not written is given back at
@@ -1430,7 +1469,7 @@ fn victim(shared: &Shared, layer: &Layer) -> Option<Victim> {
     let live = map.live();
     let reached: u64 = live.values().sum();
     let holding = live.len() as u64 * shared.segment;
-    let over = holding > reached / LOG_BOUND.1 * LOG_BOUND.0 + 2 * shared.segment;
+    let over = holding > bounded(reached, LOG_BOUND_PERCENT) + 2 * shared.segment;
     let most = match over {
         true => shared.segment / 10 * 9,
         false => shared.segment / 2,
@@ -1686,7 +1725,7 @@ fn push_range(
         Some(place) => place,
         None => {
             let any = AnyLayer::Disk(layer.name.clone());
-            let segment = shared.segment_waiting(&any)?;
+            let segment = segment_for(shared, layer, &any)?;
             let place = taken(shared, &layer.name, segment, SegmentKind::Log, ordinal)?;
             layer.store.set_place(ordinal, place.clone());
             place
@@ -1743,7 +1782,7 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
         .unwrap_or_default();
     for ordinal in 0..layout.segments_for(stream.len() as u64) {
         if let std::collections::btree_map::Entry::Vacant(vacant) = places.entry(ordinal) {
-            let segment = shared.segment_waiting(&any)?;
+            let segment = segment_for(shared, layer, &any)?;
             vacant.insert(taken(
                 shared,
                 &layer.name,

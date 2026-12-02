@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use virtax_machine::Bytes;
 use virtax_storage::engine::{
     AnyLayer, Asking, Chain, Cluster, Disk, DiskError, Engine, EngineConfig, EngineError, FilePool,
-    InUse, LayerName, LocalLayer, MemoryLayerName, NoSuchLayer, NoSuchPoint, NoSuchVolume,
-    NodeName, PageSink, PageSource, Pages, PointId, PoolFailure, PoolFull, PoolIo, PoolName,
-    ReadDone, Readability, Refused, Segment, Told, Use, Volume, VolumeName, WriteDone, readability,
+    InUse, LOG_BOUND_PERCENT, LayerName, LocalLayer, MemoryLayerName, NoSuchLayer, NoSuchPoint,
+    NoSuchVolume, NodeName, PageSink, PageSource, Pages, PointId, PoolFailure, PoolFull, PoolIo,
+    PoolName, ReadDone, Readability, Refused, Segment, Told, Use, Volume, VolumeName, WriteDone,
+    readability,
 };
 
 const MIB: u64 = 1 << 20;
@@ -998,7 +999,7 @@ fn a_region_written_over_and_over_keeps_the_log_near_what_its_map_reaches() {
     assert!(!found.given_back.is_empty(), "{found:?}");
     let in_the_pool = held(&place.record, "v-0") as u64 * 4 * MIB;
     assert!(
-        in_the_pool <= reached + reached / 4 + 12 * 4 * MIB,
+        in_the_pool <= reached / 100 * LOG_BOUND_PERCENT + 12 * 4 * MIB,
         "the pool holds {in_the_pool} bytes of the log for {reached} a read reaches; {found:?}"
     );
     assert!(
@@ -1051,7 +1052,7 @@ fn a_region_written_over_and_over_keeps_the_log_near_what_its_map_reaches() {
 }
 
 #[test]
-fn a_full_disk_written_over_at_random_keeps_its_log_within_a_quarter_over_what_it_holds() {
+fn a_full_disk_written_over_at_random_keeps_its_log_within_its_bound_over_what_it_holds() {
     let place = Place::new(1024 * MIB, 4 * MIB, 2 * MIB);
     let size = 64 * MIB;
     place
@@ -1079,7 +1080,7 @@ fn a_full_disk_written_over_at_random_keeps_its_log_within_a_quarter_over_what_i
             most = most.max(in_the_pool);
             let holding = found.live.len() as u64 * 4 * MIB;
             assert!(
-                holding <= reached + reached / 4 + 5 * 4 * MIB,
+                holding <= reached / 100 * LOG_BOUND_PERCENT + 5 * 4 * MIB,
                 "after {round} writes the log's segments that a read reaches come to {} MiB for {} MiB it reaches",
                 holding / MIB,
                 reached / MIB
@@ -1101,11 +1102,11 @@ fn a_full_disk_written_over_at_random_keeps_its_log_within_a_quarter_over_what_i
 
 /// The most the pool holds of a live layer's log whose map reaches `reached`
 /// bytes, as the engine bounds it: segments holding what a read reaches, at
-/// most a quarter over it and 4 more; dead ones waiting out two checkpoints of
+/// most its bound over it and 4 more; dead ones waiting out two checkpoints of
 /// at least 4 segments each before they are given back; two checkpoints of a
 /// segment each; the segment being written and the one being pushed.
 fn most_a_log_holds(reached: u64, segment: u64) -> u64 {
-    reached + reached / 4 + (4 + 2 * 4 + 2 + 2) * segment
+    reached / 100 * LOG_BOUND_PERCENT + (4 + 2 * 4 + 2 + 2) * segment
 }
 
 #[test]
@@ -2977,8 +2978,7 @@ fn a_worker_s_disk_counts_what_is_not_in_the_pool_yet_and_what_is_kept_only_to_b
     );
 
     record.free("pool-a", 0, 512 * MIB, 4 * MIB);
-    settle(&engine);
-    let pushed = engine.disk_usage();
+    let pushed = usage_once_pushed(&engine);
     assert_eq!(pushed.unpushed, 0, "{pushed:?}");
     let reached: u64 = stats(&engine, "v-0").live.values().sum();
     assert!(
@@ -2993,6 +2993,20 @@ fn a_worker_s_disk_counts_what_is_not_in_the_pool_yet_and_what_is_kept_only_to_b
         gone.cached + 4 * MIB <= pushed.cached,
         "a volume given up leaves nothing to keep: {pushed:?} then {gone:?}"
     );
+}
+
+/// The engine's use of its disk once nothing waits to be pushed. The cleaner
+/// may append what it moves right after the engine settled, so a reading
+/// that finds some of that unpushed is taken again after settling again.
+fn usage_once_pushed(engine: &Engine) -> virtax_storage::engine::DiskUsage {
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        settle(engine);
+        let usage = engine.disk_usage();
+        if usage.unpushed == 0 || Instant::now() >= until {
+            return usage;
+        }
+    }
 }
 
 fn on_disk(path: &std::path::Path) -> u64 {
@@ -3221,6 +3235,9 @@ mod priority;
 #[path = "engine/grouped.rs"]
 mod grouped;
 
+#[path = "engine/starved.rs"]
+mod starved;
+
 struct LosingGivenBack {
     inner: Arc<View>,
     losing: Arc<AtomicBool>,
@@ -3324,7 +3341,7 @@ fn a_segment_given_back_whose_tell_was_lost_is_given_back_again_after_a_restart(
     let reached: u64 = found.live.values().sum();
     let in_the_pool = held(&place.record, "v-0") as u64 * 4 * MIB;
     assert!(
-        in_the_pool <= reached + reached / 4 + 16 * 4 * MIB,
+        in_the_pool <= reached / 100 * LOG_BOUND_PERCENT + 16 * 4 * MIB,
         "the pool holds {} MiB of the log after the restart (it held {} MiB before) for {} MiB the map reaches",
         in_the_pool / MIB,
         held_before as u64 * 4,
