@@ -307,11 +307,15 @@ fn a_machine_waiting_to_start_from_a_point_that_is_gone_rests_stopped_and_says_w
         &mut state,
         change(Change::LeaderElected(proto::LeaderElected::default())),
     ));
-    let waiting = m2(&state);
-    assert_eq!(waiting.wanted(), Phase::Stopped);
-    assert_eq!(waiting.on, None);
+    let resting = m2(&state);
+    assert_eq!(resting.wanted(), Phase::Stopped);
+    assert_eq!(resting.on, None);
     assert_eq!(
-        waiting.waiting.as_deref(),
-        Some("it cannot start: the point it starts from, m1.h1, is gone")
+        resting.waiting, None,
+        "a machine as wanted has no waiting reason"
     );
+    let off = resting.called_off.expect("its start is called off");
+    assert_eq!(off.doing(), proto::Doing::Start);
+    assert_eq!(off.why, "the point it was to carry on from, m1.h1, is gone");
+    assert_eq!(state.called_off["m2"].times, 1, "the events say so");
 }
