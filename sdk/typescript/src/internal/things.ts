@@ -16,7 +16,7 @@ import type { Wire } from "./wire.js";
 type W = Record<string, any>;
 
 export function networkOut(wire: W): Network {
-  return { ...described(wire), id: outward("network", wire["id"]) };
+  return { ...described(wire), id: outward("network", wire["id"]), ...(present(wire, "range") && wire["range"] ? { range: wire["range"] } : {}) };
 }
 
 export class Networks$ implements Networks {
@@ -25,8 +25,8 @@ export class Networks$ implements Networks {
     private readonly machines: Machines$,
   ) {}
 
-  async create(options: Described = {}): Promise<Network> {
-    return networkOut(await this.wire.unary("Network", "Create", describing(options)));
+  async create(options: { range?: string } & Described = {}): Promise<Network> {
+    return networkOut(await this.wire.unary("Network", "Create", { ...describing(options), ...(options.range !== undefined ? { range: options.range } : {}) }));
   }
 
   async get(network: NetworkId): Promise<Network> {

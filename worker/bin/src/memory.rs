@@ -177,6 +177,54 @@ pub struct ByRegion<R> {
     /// size; in order of where they start.
     placed: Vec<(RegionName, u64, u64)>,
     took: Took,
+    /// The memory's name, for what is logged.
+    memory: String,
+    bytes: std::sync::atomic::AtomicU64,
+    check: Option<Check>,
+}
+
+/// The module's reads checked against a mapping of the same memory: a sample
+/// of pages of each read compared, counted, and the first that differ
+/// logged; it never fails a read.
+struct Check {
+    mapped: Box<dyn PagesOut>,
+    compared: std::sync::atomic::AtomicU64,
+    meanwhile: std::sync::atomic::AtomicU64,
+    differed: std::sync::atomic::AtomicU64,
+    logged: std::sync::atomic::AtomicU64,
+}
+
+/// What the check found since last asked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Checked {
+    /// Pages compared.
+    compared: u64,
+    /// Pages that read differently once, but alike when read both ways again:
+    /// the machine wrote them meanwhile.
+    meanwhile: u64,
+    /// Pages the module and the mapping read differently, twice.
+    differed: u64,
+}
+
+impl Check {
+    fn new(mapped: Box<dyn PagesOut>) -> Self {
+        Self {
+            mapped,
+            compared: std::sync::atomic::AtomicU64::new(0),
+            meanwhile: std::sync::atomic::AtomicU64::new(0),
+            differed: std::sync::atomic::AtomicU64::new(0),
+            logged: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn taken(&self) -> Checked {
+        use std::sync::atomic::Ordering::Relaxed;
+        Checked {
+            compared: self.compared.swap(0, Relaxed),
+            meanwhile: self.meanwhile.swap(0, Relaxed),
+            differed: self.differed.swap(0, Relaxed),
+        }
+    }
 }
 
 impl<R: Regions> ByRegion<R> {
@@ -196,7 +244,106 @@ impl<R: Regions> ByRegion<R> {
             regions,
             placed,
             took: Took::default(),
+            memory: String::new(),
+            bytes: std::sync::atomic::AtomicU64::new(0),
+            check: None,
         }))
+    }
+
+    /// Reads as [`PagesOut::read`] does, and answers the runs the module
+    /// named as zeros, as places in the machine's memory.
+    fn read_named(&self, at: u64, into: &mut [u8]) -> anyhow::Result<Vec<(u64, u64)>> {
+        let mut named = Vec::new();
+        let mut done = 0usize;
+        while done < into.len() {
+            let here = at + done as u64;
+            let (name, start, size) = self
+                .placed
+                .iter()
+                .find(|(_, start, size)| here >= *start && here - start < *size)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("no region of the machine holds its memory at {here}")
+                })?;
+            let len = usize::try_from(start + size - here)?.min(into.len() - done);
+            let part = &mut into[done..done + len];
+            let from = here - start;
+            let zeros = self
+                .regions
+                .read(name, from, part)?
+                .ok_or_else(|| anyhow::anyhow!("the host module no longer reads a region"))?;
+            for (zero, length) in zeros {
+                let first = usize::try_from(zero.saturating_sub(from))?.min(part.len());
+                let end = first
+                    .saturating_add(usize::try_from(length)?)
+                    .min(part.len());
+                part[first..end].fill(0);
+                if end > first {
+                    named.push((here + first as u64, (end - first) as u64));
+                }
+            }
+            done += len;
+        }
+        Ok(named)
+    }
+
+    /// Compares two pages of what was just read at `at` into `read` with a
+    /// mapping of the memory: one picked from where the read lies, and the
+    /// first of a zero run the module named there. A page that differs is
+    /// read both ways again and counts as differing only when it does twice.
+    fn checked(&self, check: &Check, at: u64, read: &[u8], named: &[(u64, u64)]) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let pages = read.len() as u64 / PAGE;
+        if pages == 0 {
+            return;
+        }
+        let mut samples = vec![at + (at / PAGE).wrapping_mul(2_654_435_761) % pages * PAGE];
+        if let Some((zero, _)) = named.first()
+            && !samples.contains(zero)
+        {
+            samples.push(*zero);
+        }
+        let mut mapped = vec![0u8; PAGE as usize];
+        let mut again = vec![0u8; PAGE as usize];
+        for page in samples {
+            let Ok(offset) = usize::try_from(page - at) else {
+                continue;
+            };
+            let Some(ours) = read.get(offset..offset + PAGE as usize) else {
+                continue;
+            };
+            check.compared.fetch_add(1, Relaxed);
+            if check.mapped.read(page, &mut mapped).is_err() || ours == mapped.as_slice() {
+                continue;
+            }
+            if self.read_named(page, &mut again).is_err()
+                || check.mapped.read(page, &mut mapped).is_err()
+            {
+                continue;
+            }
+            if again == mapped {
+                check.meanwhile.fetch_add(1, Relaxed);
+                continue;
+            }
+            check.differed.fetch_add(1, Relaxed);
+            if check.logged.fetch_add(1, Relaxed) < 8 {
+                let region = self
+                    .placed
+                    .iter()
+                    .find(|(_, start, size)| page >= *start && page - start < *size)
+                    .map(|(name, start, _)| format!("{name} at {}", page - start))
+                    .unwrap_or_default();
+                let zero_named = named
+                    .iter()
+                    .any(|(zero, len)| page >= *zero && page - zero < *len);
+                tracing::warn!(
+                    memory = %self.memory,
+                    page,
+                    %region,
+                    zero_named,
+                    "a page of a moving machine read through the host module differs from the source's mapping, twice"
+                );
+            }
+        }
     }
 }
 
@@ -204,39 +351,48 @@ const PAGE: u64 = 4096;
 
 impl<R: Regions> PagesOut for ByRegion<R> {
     fn read(&self, at: u64, into: &mut [u8]) -> anyhow::Result<()> {
-        self.took.timed(|| {
-            let mut done = 0usize;
-            while done < into.len() {
-                let here = at + done as u64;
-                let (name, start, size) = self
-                    .placed
-                    .iter()
-                    .find(|(_, start, size)| here >= *start && here - start < *size)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("no region of the machine holds its memory at {here}")
-                    })?;
-                let len = usize::try_from(start + size - here)?.min(into.len() - done);
-                let part = &mut into[done..done + len];
-                let from = here - start;
-                let zeros = self
-                    .regions
-                    .read(name, from, part)?
-                    .ok_or_else(|| anyhow::anyhow!("the host module no longer reads a region"))?;
-                for (zero, length) in zeros {
-                    let first = usize::try_from(zero.saturating_sub(from))?.min(part.len());
-                    let end = first
-                        .saturating_add(usize::try_from(length)?)
-                        .min(part.len());
-                    part[first..end].fill(0);
-                }
-                done += len;
-            }
-            Ok(())
-        })
+        let named = self.took.timed(|| self.read_named(at, into))?;
+        self.bytes
+            .fetch_add(into.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        if let Some(check) = &self.check {
+            self.checked(check, at, into, &named);
+        }
+        Ok(())
     }
 
     fn took(&self) -> std::time::Duration {
-        self.took.taken()
+        let took = self.took.taken();
+        let bytes = self.bytes.swap(0, std::sync::atomic::Ordering::Relaxed);
+        match self.check.as_ref().map(Check::taken) {
+            Some(checked) if checked.differed > 0 => tracing::warn!(
+                memory = %self.memory,
+                reader = "module",
+                bytes,
+                read_us = took.as_micros(),
+                compared = checked.compared,
+                meanwhile = checked.meanwhile,
+                differed = checked.differed,
+                "pages of a moving machine read through the host module differ from the source's mapping"
+            ),
+            Some(checked) => tracing::info!(
+                memory = %self.memory,
+                reader = "module",
+                bytes,
+                read_us = took.as_micros(),
+                compared = checked.compared,
+                meanwhile = checked.meanwhile,
+                differed = 0,
+                "pages of a moving machine were read through the host module"
+            ),
+            None => tracing::info!(
+                memory = %self.memory,
+                reader = "module",
+                bytes,
+                read_us = took.as_micros(),
+                "pages of a moving machine were read through the host module"
+            ),
+        }
+        took
     }
 }
 
@@ -257,6 +413,8 @@ pub struct Mapped {
     base: std::ptr::NonNull<u8>,
     size: usize,
     took: Took,
+    memory: String,
+    bytes: std::sync::atomic::AtomicU64,
 }
 
 // SAFETY: the mapping is read only and lives as long as the struct; reading
@@ -294,6 +452,8 @@ impl Mapped {
             base,
             size,
             took: Took::default(),
+            memory: memory.to_owned(),
+            bytes: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -318,11 +478,21 @@ impl PagesOut for Mapped {
         // SAFETY: the range is inside the read-only mapping, which lives as long as self.
         let from = unsafe { std::slice::from_raw_parts(self.base.as_ptr().add(at), into.len()) };
         self.took.timed(|| into.copy_from_slice(from));
+        self.bytes
+            .fetch_add(into.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
     fn took(&self) -> std::time::Duration {
-        self.took.taken()
+        let took = self.took.taken();
+        tracing::info!(
+            memory = %self.memory,
+            reader = "mapping",
+            bytes = self.bytes.swap(0, std::sync::atomic::Ordering::Relaxed),
+            read_us = took.as_micros(),
+            "pages of a moving machine were read through a mapping of it"
+        );
+        took
     }
 }
 
@@ -331,7 +501,11 @@ impl PagesOut for Mapped {
 #[derive(Default)]
 pub struct Module {
     mapped: std::sync::Mutex<std::collections::HashMap<String, Writable>>,
+    reader: MoveReader,
+    check: bool,
 }
+
+pub use virtax_cluster::configuration::MoveReader;
 
 /// A memory of the host module mapped into this worker, shared and writable.
 struct Writable {
@@ -387,7 +561,28 @@ impl Drop for Writable {
     }
 }
 
+/// Refuses what is not for use yet: reading a moving machine's memory
+/// through the host module, whose read copies to the worker while it holds a
+/// lock that the worker's own faults on the same memory wait for.
+pub fn usable(reader: MoveReader, check: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        reader == MoveReader::Mapping && !check,
+        "a moving machine's memory read through the host module is not for use yet: leave out move_reader (it reads through a mapping) and move_self_check"
+    );
+    Ok(())
+}
+
 impl Module {
+    /// The host module, a moving machine's memory read as `reader` says and,
+    /// with `check`, the module's reads checked against a mapping.
+    pub fn new(reader: MoveReader, check: bool) -> Self {
+        Self {
+            reader,
+            check,
+            ..Self::default()
+        }
+    }
+
     fn with_mapped<T>(
         &self,
         memory: &str,
@@ -530,9 +725,17 @@ impl Memory for Module {
     }
 
     fn written(&self, region: &RegionName, size: u64) -> anyhow::Result<Vec<(u64, u64)>> {
+        let asked = std::time::Instant::now();
         let runs = control()?
             .written(&region_name(region)?, Bytes(size))?
             .map_err(|_| anyhow::anyhow!("no such region {region}"))?;
+        tracing::info!(
+            %region,
+            runs = runs.len(),
+            bytes = runs.iter().map(|run| run.size.0).sum::<u64>(),
+            written_us = asked.elapsed().as_micros(),
+            "the host module told the pages written since last asked"
+        );
         Ok(runs.iter().map(|run| (run.from.0, run.size.0)).collect())
     }
 
@@ -552,12 +755,40 @@ impl Memory for Module {
         memory: &str,
         regions: &[(RegionName, u64, u64)],
     ) -> anyhow::Result<std::sync::Arc<dyn PagesOut>> {
+        if self.reader == MoveReader::Mapping {
+            tracing::info!(
+                memory,
+                reader = "mapping",
+                "a moving machine's memory is read through a mapping of it, as this worker's configuration says"
+            );
+            return self.reader(memory);
+        }
         match ByRegion::try_new(control()?, regions)? {
-            Some(by_region) => Ok(std::sync::Arc::new(by_region)),
+            Some(mut by_region) => {
+                by_region.memory = memory.to_owned();
+                if self.check {
+                    match Mapped::take(memory) {
+                        Ok(mapped) => by_region.check = Some(Check::new(Box::new(mapped))),
+                        Err(error) => tracing::warn!(
+                            memory,
+                            "the module's reads of a moving machine's memory are not checked: {error:#}"
+                        ),
+                    }
+                }
+                tracing::info!(
+                    memory,
+                    reader = "module",
+                    regions = regions.len(),
+                    checked = by_region.check.is_some(),
+                    "a moving machine's memory is read region by region through the host module"
+                );
+                Ok(std::sync::Arc::new(by_region))
+            }
             None => {
                 tracing::info!(
                     memory,
-                    "the host module does not read a region: the memory is read through a mapping of it"
+                    reader = "mapping",
+                    "the host module does not read a region: a moving machine's memory is read through a mapping of it"
                 );
                 self.reader(memory)
             }
@@ -637,6 +868,15 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_refuses_the_modules_read_and_its_check_for_now() {
+        assert!(usable(MoveReader::Mapping, false).is_ok());
+        assert!(usable(MoveReader::default(), false).is_ok());
+        assert!(usable(MoveReader::Module, false).is_err());
+        assert!(usable(MoveReader::Mapping, true).is_err());
+        assert!(usable(MoveReader::Module, true).is_err());
+    }
+
+    #[test]
     fn a_machines_memory_is_read_region_by_region_where_each_lies() {
         let low = pages(8, |page| page as u8 + 1);
         let high = pages(8, |page| page as u8 + 101);
@@ -693,6 +933,140 @@ mod tests {
             ByRegion::try_new(fake, &[]).unwrap().is_none(),
             "a machine with no regions is not read by region"
         );
+    }
+
+    /// What a mapping of the memory reads: `bytes` as they are, and a page
+    /// that `changing` names reads differently each time.
+    struct Seen {
+        bytes: Vec<u8>,
+        changing: Option<u64>,
+        reads: std::sync::atomic::AtomicU64,
+    }
+
+    impl PagesOut for Seen {
+        fn read(&self, at: u64, into: &mut [u8]) -> anyhow::Result<()> {
+            let at = usize::try_from(at)?;
+            into.copy_from_slice(&self.bytes[at..at + into.len()]);
+            if self.changing == Some(at as u64) {
+                let count = self
+                    .reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                into[0] = into[0].wrapping_add(u8::try_from(count % 200)?);
+            }
+            Ok(())
+        }
+    }
+
+    fn checked(module: Vec<(RegionName, Vec<u8>)>, seen: Seen) -> ByRegion<Fake> {
+        let size = seen.bytes.len() as u64;
+        let mut reader = ByRegion::try_new(Fake::new(module), &[("region-1".into(), 0, size)])
+            .unwrap()
+            .unwrap();
+        reader.check = Some(Check::new(Box::new(seen)));
+        reader
+    }
+
+    #[test]
+    fn the_self_check_counts_pages_the_module_reads_wrong_and_never_fails_a_read() {
+        let truth = pages(64, |page| page as u8 + 1);
+        let mut wrong = truth.clone();
+        wrong[(5 * PAGE) as usize..(6 * PAGE) as usize].fill(0);
+        wrong[(9 * PAGE) as usize..(10 * PAGE) as usize].fill(0x99);
+        let reader = checked(
+            vec![("region-1".into(), wrong.clone())],
+            Seen {
+                bytes: truth.clone(),
+                changing: None,
+                reads: Default::default(),
+            },
+        );
+        let mut into = vec![0u8; PAGE as usize];
+        for page in 0..64 {
+            reader.read(page * PAGE, &mut into).unwrap();
+            assert_eq!(
+                into,
+                wrong[(page * PAGE) as usize..((page + 1) * PAGE) as usize],
+                "the read gives what the module read, checked or not"
+            );
+        }
+        let found = reader.check.as_ref().unwrap().taken();
+        assert_eq!(
+            (found.differed, found.meanwhile),
+            (2, 0),
+            "a page named as zeros that is not, and a page read from elsewhere, both differ"
+        );
+        assert!(found.compared >= 64);
+        assert_eq!(reader.check.as_ref().unwrap().taken(), Checked::default());
+    }
+
+    /// A module whose one region reads as `before` the first time and as
+    /// `after` from then on: the machine wrote between.
+    struct Written {
+        before: Vec<u8>,
+        after: Vec<u8>,
+        reads: std::sync::atomic::AtomicU64,
+    }
+
+    impl Regions for Written {
+        fn read(
+            &self,
+            _region: &RegionName,
+            from: u64,
+            into: &mut [u8],
+        ) -> anyhow::Result<Option<Vec<(u64, u64)>>> {
+            let first = self
+                .reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                < 2;
+            let bytes = if first { &self.before } else { &self.after };
+            let from = usize::try_from(from)?;
+            into.copy_from_slice(&bytes[from..from + into.len()]);
+            Ok(Some(Vec::new()))
+        }
+    }
+
+    #[test]
+    fn the_self_check_does_not_count_a_page_the_machine_writes_meanwhile() {
+        let before = pages(4, |_| 1);
+        let after = pages(4, |_| 2);
+        let module = Written {
+            before,
+            after: after.clone(),
+            reads: std::sync::atomic::AtomicU64::new(0),
+        };
+        let mut reader = ByRegion::try_new(module, &[("region-1".into(), 0, 4 * PAGE)])
+            .unwrap()
+            .unwrap();
+        reader.check = Some(Check::new(Box::new(Seen {
+            bytes: after,
+            changing: None,
+            reads: Default::default(),
+        })));
+        let mut into = vec![0u8; (4 * PAGE) as usize];
+        reader.read(0, &mut into).unwrap();
+        let found = reader.check.as_ref().unwrap().taken();
+        assert_eq!(
+            (found.compared, found.meanwhile, found.differed),
+            (1, 1, 0),
+            "a page read before the machine wrote it, and alike both ways after, was written meanwhile"
+        );
+    }
+
+    #[test]
+    fn a_page_that_reads_differently_both_times_differs() {
+        let truth = pages(8, |page| page as u8 + 1);
+        let reader = checked(
+            vec![("region-1".into(), truth.clone())],
+            Seen {
+                bytes: truth,
+                changing: Some(3 * PAGE),
+                reads: std::sync::atomic::AtomicU64::new(1),
+            },
+        );
+        let mut into = vec![0u8; PAGE as usize];
+        reader.read(3 * PAGE, &mut into).unwrap();
+        let found = reader.check.as_ref().unwrap().taken();
+        assert_eq!((found.compared, found.meanwhile, found.differed), (1, 0, 1));
     }
 
     #[test]

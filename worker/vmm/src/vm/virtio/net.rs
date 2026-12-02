@@ -307,6 +307,9 @@ fn serve_control(memory: &GuestMemoryMmap, mut active: Active, stop: &EventFd) -
         let _ = active.kick.read();
         let queue = &mut active.queue;
         let mut answered = false;
+        if !super::ring::reachable(queue, memory) {
+            continue;
+        }
         while let Some(chain) = queue.pop_descriptor_chain(memory) {
             let head = chain.head_index();
             let descriptors: Vec<_> = chain.collect();

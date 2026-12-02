@@ -145,6 +145,7 @@ fn machines() -> Vec<cluster::Placed> {
             why: "no room".into(),
             at: at(),
         }),
+        held_still_at_most: None,
     };
     let mut efi = everything.clone();
     efi.id = "mch_2".into();
@@ -253,6 +254,7 @@ async fn a_disk_a_network_and_a_point_are_the_same_json_as_the_apis() {
         labels: Default::default(),
         tags: vec![],
         made: at(),
+        range: None,
     };
     lock(&fake.state.networks).insert(network.id.clone(), network.clone());
     let got = client.networks().get("net_1").await.unwrap();

@@ -174,6 +174,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                         regions: Vec::new(),
                         moving: None,
                         gently: None,
+                        held_still_at_most: None,
                         begin: None,
                     },
                 );
@@ -293,6 +294,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                         regions: Vec::new(),
                         moving: None,
                         gently: None,
+                        held_still_at_most: None,
                         begin: None,
                     },
                 );

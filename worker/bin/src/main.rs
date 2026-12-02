@@ -517,6 +517,9 @@ async fn run(flags: NodeFlags) -> ExitCode {
         Ok(loaded) => loaded,
         Err(error) => return refused(error),
     };
+    if let Err(error) = memory::usable(own.move_reader, own.move_self_check) {
+        return refused(error);
+    }
     let telemetry = match virtax_program::telemetry::init(
         virtax_program::telemetry::Service::Worker,
         Some(own.name.as_str()),
@@ -731,7 +734,7 @@ async fn serve<C: cluster::Cluster>(
     let worker = work::Worker::new(work::Parts {
         cluster: cluster.clone(),
         link,
-        memory: Arc::new(memory::Module::default()),
+        memory: Arc::new(memory::Module::new(own.move_reader, own.move_self_check)),
         processes,
         paths,
         spare: usize::try_from(own.worker().spare)?,
@@ -745,6 +748,7 @@ async fn serve<C: cluster::Cluster>(
     })?
     .with_guests(guests)
     .with_longest(usize::try_from(own.longest())?)
+    .with_move_way(own.move_way)
     .with_library(
         flags
             .assets

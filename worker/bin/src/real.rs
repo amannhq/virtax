@@ -86,7 +86,7 @@ impl Fitted {
             (Ok(model::Kind::Oci), Some(inside), _) => Boot::Kernel {
                 kernel: self.kernel.clone(),
                 command_line: format!(
-                    "console=ttyS0 panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library {}",
+                    "console=ttyS0 quiet panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library {}",
                     inside.library
                 ),
                 assets: Some(inside.assets.clone()),
@@ -407,7 +407,7 @@ impl Real {
         self.changed.send_modify(|generation| *generation += 1);
         let queued = Queued {
             reported,
-            registered: Some(change),
+            registered: vec![change],
             done: None,
             trace: virtax_program::telemetry::propagate::current_trace_context(),
         };
@@ -419,7 +419,7 @@ impl Real {
 
 struct Queued {
     reported: cluster::Reported,
-    registered: Option<cluster::Change>,
+    registered: Vec<cluster::Change>,
     done: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
     trace: Option<virtax_program::TraceContext>,
 }
@@ -440,6 +440,147 @@ fn stamped(
     }
 }
 
+/// How many queued reports go to the cluster in one proposal.
+const BATCH: usize = 64;
+
+/// How many places one set of grants carries at most.
+const SET: usize = 64;
+
+/// The grant `queued` reports, when nothing waits for its answer.
+fn grant(queued: &Queued) -> Option<&cluster::reported::Granted> {
+    match &queued.reported.reported {
+        Some(cluster::reported::Reported::Granted(granted)) if queued.done.is_none() => {
+            Some(granted)
+        }
+        _ => None,
+    }
+}
+
+/// Where in `pending` a single grant joins a set: a waiting grant to the
+/// same layer by the same worker, with nothing but grants after it, and room
+/// left in it.
+fn set_for(
+    pending: &std::collections::VecDeque<Queued>,
+    granted: &cluster::reported::Granted,
+) -> Option<usize> {
+    for (at, waiting) in pending.iter().enumerate().rev() {
+        let set = grant(waiting)?;
+        if set.to == granted.to
+            && set.by == granted.by
+            && set.also.len() + 1 < SET
+            && waiting.registered.len() == set.also.len() + 1
+        {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// Puts `next` last in `pending`, or, when it is a single grant, into the set
+/// of grants to the same layer that waits for it there: the cluster agrees
+/// the set as it would agree its grants one by one.
+fn enqueue(pending: &mut std::collections::VecDeque<Queued>, next: Queued) {
+    let joins = grant(&next)
+        .filter(|granted| granted.also.is_empty() && next.registered.len() == 1)
+        .and_then(|granted| Some((set_for(pending, granted)?, granted.granted.clone()?)));
+    let Some((at, place)) = joins else {
+        pending.push_back(next);
+        return;
+    };
+    let waiting = &mut pending[at];
+    if let Some(cluster::reported::Reported::Granted(set)) = &mut waiting.reported.reported {
+        set.also.push(place);
+        waiting.registered.extend(next.registered);
+    }
+}
+
+/// A set of grants the cluster refused, as the grants it was made of, so
+/// that every free place is still agreed and only a taken one is refused.
+fn split(set: Queued) -> Vec<Queued> {
+    set.registered
+        .into_iter()
+        .filter_map(|change| match &change.change {
+            Some(cluster::change::Change::Reported(reported)) => Some(Queued {
+                reported: reported.clone(),
+                registered: vec![change],
+                done: None,
+                trace: set.trace.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Proposes `reports`, stamped in order: one alone as it is, several as one
+/// change the cluster applies one after another. Answers what each came to,
+/// in the same order.
+async fn propose_in_order(
+    proposer: &virtax_cluster::proposer::Proposer,
+    repository: &virtax_cluster::repository::Repository,
+    stamped: Vec<cluster::Reported>,
+    trace: Option<virtax_program::TraceContext>,
+) -> Vec<Option<virtax_cluster::apply::Outcome>> {
+    let count = stamped.len();
+    let change = match <[cluster::Reported; 1]>::try_from(stamped) {
+        Ok([one]) => cluster::change::Change::Reported(one),
+        Err(many) => cluster::change::Change::ReportedMany(cluster::ReportedMany { reports: many }),
+    };
+    let change = cluster::Change {
+        change: Some(change),
+    };
+    let outcome = loop {
+        match proposer.propose_traced(change.clone(), trace.clone()).await {
+            Ok((at, outcome)) => {
+                repository.reached(at).await;
+                break outcome;
+            }
+            Err(error) => {
+                tracing::debug!(%error, count, "proposing again");
+                tokio::time::sleep(AGAIN).await;
+            }
+        }
+    };
+    if count == 1 {
+        return vec![outcome];
+    }
+    each_outcome(outcome.as_ref(), count)
+}
+
+/// What each report of a batch came to, from the batch's own answer.
+fn each_outcome(
+    outcome: Option<&virtax_cluster::apply::Outcome>,
+    count: usize,
+) -> Vec<Option<virtax_cluster::apply::Outcome>> {
+    use cluster::report_outcomes::outcome::Outcome as One;
+    use prost::Message as _;
+    use virtax_cluster::apply::{Answer, Outcome, Refusal};
+    let told = match outcome {
+        Some(Outcome::Done(answer)) => {
+            cluster::ReportOutcomes::decode(answer.bytes.as_slice()).ok()
+        }
+        _ => None,
+    };
+    let Some(told) = told.filter(|told| told.outcomes.len() == count) else {
+        return vec![outcome.cloned(); count];
+    };
+    told.outcomes
+        .into_iter()
+        .map(|each| match each.outcome {
+            Some(One::Answered(answered)) => Some(Outcome::Done(Answer {
+                type_name: answered.type_name,
+                bytes: answered.bytes,
+            })),
+            Some(One::Refused(refused)) => Some(Outcome::Refused(Refusal {
+                code: refused.code,
+                reason: refused.reason,
+                detail_type: refused.detail_type,
+                detail: refused.detail,
+            })),
+            None => None,
+        })
+        .collect()
+}
+
 async fn report_in_order(
     cluster: Arc<virtax_cluster::Cluster>,
     by: NodeName,
@@ -455,47 +596,57 @@ async fn report_in_order(
     let mut sequence: u64 = 0;
     let repository = Arc::clone(cluster.repository());
     let proposer = Arc::clone(cluster.proposer());
-    let mut waiting: std::collections::VecDeque<Queued> = std::collections::VecDeque::new();
+    let mut pending: std::collections::VecDeque<Queued> = std::collections::VecDeque::new();
     loop {
-        if waiting.is_empty() {
+        if pending.is_empty() {
             match queued.recv().await {
-                Some(first) => waiting.push_back(first),
+                Some(first) => coalesce(&mut pending, first, &|change| repository.forget(change)),
                 None => return,
             }
         }
-        while let Ok(more) = queued.try_recv() {
-            coalesce(&mut waiting, more, &|change| repository.forget(change));
-        }
-        let mut next = waiting.pop_front();
-        while let Some(report) = next.take() {
-            while held_back.load(std::sync::atomic::Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        while pending.len() < BATCH {
+            match queued.try_recv() {
+                Ok(next) => coalesce(&mut pending, next, &|change| repository.forget(change)),
+                Err(_) => break,
             }
-            sequence += 1;
-            let stamped = stamped(&report.reported, &by, incarnation, sequence);
-            let outcome = loop {
-                match proposer
-                    .propose_traced(stamped.clone(), report.trace.clone())
-                    .await
-                {
-                    Ok((at, outcome)) => {
-                        repository.reached(at).await;
-                        break outcome;
-                    }
-                    Err(error) => {
-                        tracing::debug!(%error, sequence, "proposing again");
-                        tokio::time::sleep(AGAIN).await;
-                    }
+        }
+        while held_back.load(std::sync::atomic::Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let batch: Vec<Queued> = pending.drain(..pending.len().min(BATCH)).collect();
+        let stamped: Vec<cluster::Reported> = batch
+            .iter()
+            .map(|report| {
+                sequence += 1;
+                match stamped(&report.reported, &by, incarnation, sequence).change {
+                    Some(cluster::change::Change::Reported(reported)) => reported,
+                    _ => unreachable!("a stamped report is a report"),
                 }
-            };
+            })
+            .collect();
+        let trace = batch.first().and_then(|report| report.trace.clone());
+        let outcomes = propose_in_order(&proposer, &repository, stamped, trace).await;
+        let mut follows = Vec::new();
+        for (report, outcome) in batch.into_iter().zip(outcomes) {
+            if matches!(outcome, Some(virtax_cluster::apply::Outcome::Refused(_)))
+                && report.registered.len() > 1
+                && grant(&report).is_some()
+            {
+                tracing::info!(
+                    places = report.registered.len(),
+                    "a set of grants was refused: its grants go again one by one"
+                );
+                follows.extend(split(report));
+                continue;
+            }
             if let Some(virtax_cluster::apply::Outcome::Refused(refusal)) = outcome.as_ref()
                 && let Some(cluster::reported::Reported::Granted(granted)) =
                     &report.reported.reported
             {
                 refused_grant(&repository.agreed().1, granted, &refusal.reason);
             }
-            tracing::debug!(sequence, ?outcome, "the cluster took a report");
-            if let Some(registered) = &report.registered {
+            tracing::debug!(?outcome, "the cluster took a report");
+            for registered in &report.registered {
                 repository.forget(registered);
             }
             changed.send_modify(|generation| *generation += 1);
@@ -507,9 +658,9 @@ async fn report_in_order(
                 repository.register(follow.clone());
                 changed.send_modify(|generation| *generation += 1);
                 if let Some(cluster::change::Change::Reported(reported)) = follow.change.clone() {
-                    next = Some(Queued {
+                    follows.push(Queued {
                         reported,
-                        registered: Some(follow),
+                        registered: vec![follow],
                         done: None,
                         trace: report.trace.clone(),
                     });
@@ -521,6 +672,9 @@ async fn report_in_order(
                     Some(virtax_cluster::apply::Outcome::Done(_)) | None => Ok(()),
                 });
             }
+        }
+        for follow in follows.into_iter().rev() {
+            pending.push_front(follow);
         }
     }
 }
@@ -566,7 +720,7 @@ fn coalesce(
             .iter_mut()
             .find(|queued| alone(queued) && latest(&queued.reported).as_ref() == Some(&newer))
     {
-        if let Some(registered) = &older.registered {
+        for registered in &older.registered {
             forget(registered);
         }
         *older = report;
@@ -585,7 +739,8 @@ fn coalesce(
     {
         for registered in waiting
             .remove(at)
-            .and_then(|here| here.registered)
+            .map(|here| here.registered)
+            .unwrap_or_default()
             .iter()
             .chain(report.registered.iter())
         {
@@ -593,7 +748,7 @@ fn coalesce(
         }
         return;
     }
-    waiting.push_back(report);
+    enqueue(waiting, report);
 }
 
 /// The worker that makes the disks still to be made: the one with the
@@ -798,7 +953,7 @@ impl Real {
         self.reports
             .send(Queued {
                 reported,
-                registered: None,
+                registered: Vec::new(),
                 done: Some(done),
                 trace: virtax_program::telemetry::propagate::current_trace_context(),
             })
@@ -881,6 +1036,15 @@ impl Cluster for Real {
     fn agreed(&self) -> Arc<State> {
         let (_, agreed) = self.cluster.repository().agreed();
         self.view_of(&self.agreed_views, agreed)
+    }
+
+    fn agreed_reports(&self) -> (u64, u64) {
+        let (_, agreed) = self.cluster.repository().agreed();
+        agreed
+            .reported
+            .iter()
+            .find(|known| known.node == self.node.0)
+            .map_or((0, 0), |known| (known.incarnation, known.sequence))
     }
 
     fn granted(&self) -> Places {
@@ -1530,6 +1694,7 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                 from: placed.from.as_deref().map(PointId::from),
                 moving: placed.moving.as_deref().map(NodeName::from),
                 gently: placed.gently.map(Duration::from_secs),
+                held_still_at_most: placed.held_still_at_most.map(Duration::from_millis),
                 begin: begin(placed, &secrets),
                 regions: agreed
                     .regions
@@ -1708,6 +1873,9 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
 }
 
 #[cfg(test)]
+mod batch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1728,6 +1896,7 @@ mod tests {
             r#use: Some(segment::Use::Held(segment::Held {
                 by: "worker-0".into(),
                 layer: None,
+                ..Default::default()
             })),
         });
         keep_until_agreed(&mut granted, &held_places(&agreed));
@@ -1871,6 +2040,7 @@ mod tests {
                 r#use: Some(segment::Use::Held(segment::Held {
                     by: format!("worker-{}", machine % 2),
                     layer: disk_name(&layer),
+                    ..Default::default()
                 })),
             });
         }
@@ -1947,6 +2117,7 @@ mod tests {
                         }),
                         to: disk_name("lyr_0000_b"),
                         by: "worker-0".into(),
+                        also: Vec::new(),
                     },
                 )),
                 ..Default::default()
@@ -2124,6 +2295,25 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn an_oci_machine_boots_quietly_from_its_assets_with_its_library() {
+        let with = Fitted {
+            inside: Some(Inside {
+                assets: "/assets".into(),
+                library: "0123abcd".into(),
+            }),
+            ..fitted()
+        };
+        assert_eq!(
+            with.boot(model::Kind::Oci.into()),
+            Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: "console=ttyS0 quiet panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library 0123abcd".into(),
+                assets: Some("/assets".into()),
+            }
+        );
+    }
+
     fn image_volume(name: &str, layer: &str) -> cluster::Volume {
         cluster::Volume {
             name: name.into(),
@@ -2236,6 +2426,7 @@ mod tests {
                 layer: Some(cluster::StoredLayerName {
                     name: Some(stored_layer_name::Name::State(point.into())),
                 }),
+                ..Default::default()
             })),
         };
         let agreed = cluster::State {
@@ -2485,6 +2676,7 @@ mod tests {
             r#use: Some(segment::Use::Held(segment::Held {
                 by: "worker-0".into(),
                 layer: disk_name(layer),
+                ..Default::default()
             })),
         };
         let whole = |layer: &str| cluster::StoredLayer {
@@ -2787,9 +2979,9 @@ mod tests {
             ..Default::default()
         };
         Queued {
-            registered: Some(cluster::Change {
+            registered: vec![cluster::Change {
                 change: Some(cluster::change::Change::Reported(reported.clone())),
-            }),
+            }],
             reported,
             done: None,
             trace: None,

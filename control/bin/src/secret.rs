@@ -87,10 +87,15 @@ fn seen(state: &virtax_cluster::proto::State, store: &str, name: &str) -> Secret
         store: store.to_owned(),
         name: name.to_owned(),
     };
+    let set = state
+        .stores
+        .iter()
+        .find(|kept| kept.store.as_ref().is_some_and(|known| known.id == store))
+        .and_then(|kept| kept.set.get(name).copied());
     SecretSeen {
         store: secret.store.clone(),
         name: secret.name.clone(),
-        set: None,
+        set,
         used_by: used_by(state, &secret),
     }
 }
@@ -204,6 +209,7 @@ impl Service for Api {
         self.propose(Change::SetSecret(SetSecret {
             secret: request.secret,
             sealed: self.seal(&request.value)?,
+            made: Some(now()),
         }))
         .await
         .map(Response::new)
@@ -217,6 +223,7 @@ impl Service for Api {
         self.propose(Change::SetAllSecrets(SetAllSecrets {
             store: request.store,
             sealed: self.seal_all(request.secrets)?,
+            made: Some(now()),
         }))
         .await
         .map(Response::new)

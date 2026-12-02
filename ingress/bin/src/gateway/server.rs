@@ -29,6 +29,9 @@ pub struct Signed {
     pub key: SshKeyId,
     pub machine: MachineId,
     pub init: Init,
+    /// This node's view, by which a broken command is joined again where
+    /// the machine is.
+    pub learned: Learned,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,11 +122,42 @@ pub fn standing(view: &View, gateway: &GatewayId, signed: &Signed) -> Result<(),
         .ok_or_else(|| Ended::MachineGone(signed.machine.clone()))?;
     let resting = match machine.phase {
         Phase::Running => return Ok(()),
+        Phase::Stopped if machine.landing() => return Ok(()),
         Phase::Stopped => Resting::Stopped,
         Phase::Paused => Resting::Paused,
         Phase::Hibernated => Resting::Hibernated,
     };
     Err(Ended::Machine(signed.machine.clone(), resting))
+}
+
+/// How long a session waits for its machine to run where it lands.
+pub const LANDING: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Waits while the machine is between two workers, or starting, for at most
+/// `patience`: whether it runs now.
+pub async fn running(
+    learned: &Learned,
+    machine: &MachineId,
+    patience: std::time::Duration,
+) -> bool {
+    let mut learned = learned.clone();
+    tokio::time::timeout(patience, async {
+        loop {
+            let landing = {
+                let view = learned.borrow_and_update();
+                match view.machine(machine) {
+                    Some(found) if found.phase == Phase::Running => return true,
+                    Some(found) => found.landing(),
+                    None => false,
+                }
+            };
+            if !landing || learned.changed().await.is_err() {
+                return false;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false)
 }
 
 pub async fn connection(
@@ -232,12 +266,14 @@ impl russh::server::Handler for Connection {
             key,
             init: self.backend.init(&machine),
             machine,
+            learned: self.learned.clone(),
         });
         Ok(Auth::Accept)
     }
 
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
         let signed = self.signed()?.clone();
+        running(&self.learned, &signed.machine, LANDING).await;
         let standing = standing(&self.learned.borrow(), &self.gateway, &signed);
         if let Err(ended) = standing {
             tracing::info!(gateway = %self.gateway, user = signed.user, reason = %ended, "turned away");

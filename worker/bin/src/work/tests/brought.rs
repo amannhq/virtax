@@ -403,3 +403,108 @@ async fn a_machine_of_two_regions_as_after_a_resize_is_held_with_each_regions_ow
     );
     destination.end().await;
 }
+
+#[tokio::test]
+async fn a_machine_moved_here_again_soon_after_a_move_was_forgotten_has_its_layers_brought_again() {
+    let destination = Destination::new().await;
+    let whole = |whole: bool, here: &[&str]| {
+        let layer = destination.layer.clone();
+        let here: BTreeSet<NodeName> = here.iter().map(|node| NodeName::from(*node)).collect();
+        destination
+            .local
+            .change(move |state| {
+                if let Some(found) = state.memory.get_mut(&layer) {
+                    found.whole = whole;
+                    found.here = here;
+                }
+            })
+            .unwrap();
+    };
+    let frozen = MemoryLayerName::from("m.18ed0002");
+    destination
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.regions = vec![crate::state::Region {
+                    at: 0,
+                    size: 64 * MIB,
+                    layers: vec![
+                        destination.layer.clone(),
+                        frozen.clone(),
+                        MemoryLayerName::from("m.18ed0003"),
+                    ],
+                }];
+            }
+        })
+        .unwrap();
+    let round_0 = || {
+        let mut client = destination.client.clone();
+        let over = frozen.0.clone();
+        async move {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                client.pages(tokio_stream::iter(vec![crate::proto::PageChunk {
+                    machine: "m".into(),
+                    round: 0,
+                    over,
+                    at: 0,
+                    data: vec![0xab; 4096],
+                    ..Default::default()
+                }])),
+            )
+            .await
+            .expect("round 0 is held within the bound")
+            .expect("round 0 is held")
+        }
+    };
+    let brings = || {
+        destination
+            .here
+            .lock()
+            .unwrap()
+            .brings
+            .iter()
+            .filter(|layer| **layer == destination.layer.0)
+            .count()
+    };
+
+    whole(false, &["worker-0"]);
+    destination.expect().await.expect("the machine is expected");
+    whole(true, &["worker-0"]);
+    round_0().await;
+    assert_eq!(
+        brings(),
+        1,
+        "round 0 brings the layer its view now has whole"
+    );
+
+    destination
+        .client
+        .clone()
+        .forget(crate::proto::ForgetRequest {
+            machine: "m".into(),
+            from: "worker-0".into(),
+        })
+        .await
+        .expect("the move is forgotten");
+    destination
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .layers
+        .remove(&destination.layer);
+    whole(true, &["worker-0"]);
+
+    destination
+        .expect()
+        .await
+        .expect("the machine is expected again");
+    round_0().await;
+    assert_eq!(
+        brings(),
+        2,
+        "the same machine moved here again within moments has its layer brought again, not waited for"
+    );
+    destination.end().await;
+}

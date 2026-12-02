@@ -1429,7 +1429,7 @@ fn taken(
     if let Err(error) = &made {
         tracing::warn!(%layer, %on, at, %error, "a place granted to the layer was not made its own; it is given back");
         shared.tell(Told::GivenBack {
-            layer: layer.clone(),
+            layer: AnyLayer::Disk(layer.clone()),
             segments: vec![(on, at)],
         });
     }
@@ -1708,7 +1708,7 @@ fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
     }
     tracing::info!(layer = %layer.name, segments = segments.len(), "segments of the log nothing reads any more are given back");
     shared.tell(Told::GivenBack {
-        layer: layer.name.clone(),
+        layer: AnyLayer::Disk(layer.name.clone()),
         segments,
     });
 }

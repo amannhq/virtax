@@ -222,3 +222,67 @@ async fn only_the_hand_over_gives_the_machines_address_to_the_worker_it_moves_to
     let _ = peer_serving.await;
     answering.abort();
 }
+
+/// A cluster that writes down every report its worker makes, then passes it
+/// on.
+pub(super) struct Recorded {
+    pub(super) inner: Peered,
+    pub(super) seen: Arc<Mutex<Vec<Change>>>,
+}
+
+impl Recorded {
+    /// The reports of `machine` that said it stopped.
+    pub(super) fn stopped(seen: &Mutex<Vec<Change>>, machine: &str) -> Vec<Change> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|change| {
+                matches!(change, Change::Transition { machine: id, to: Phase::Stopped, .. } if id.0 == machine)
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+impl Cluster for Recorded {
+    fn node(&self) -> &NodeName {
+        self.inner.node()
+    }
+
+    fn state(&self) -> Arc<State> {
+        self.inner.state()
+    }
+
+    fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.changes()
+    }
+
+    fn position(&self) -> u64 {
+        self.inner.position()
+    }
+
+    fn register(&self, change: Change) {
+        self.seen.lock().unwrap().push(change.clone());
+        self.inner.register(change);
+    }
+
+    async fn decide(&self, change: Change) -> Result<(), String> {
+        self.seen.lock().unwrap().push(change.clone());
+        self.inner.decide(change).await
+    }
+
+    async fn grant(
+        &self,
+        layer: &crate::state::AnyLayer,
+    ) -> Result<crate::state::Placed, crate::state::Refused> {
+        self.inner.grant(layer).await
+    }
+
+    async fn usage(&self, usage: virtax_cluster::Usage) {
+        self.inner.usage(usage).await;
+    }
+
+    fn peer(&self, worker: &NodeName) -> Option<crate::peers::Client> {
+        self.inner.peer(worker)
+    }
+}

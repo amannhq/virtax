@@ -73,6 +73,43 @@ fn chunks(answer: impl Stream<Item = Result<vmm::Characters, Status>> + Send + '
     }))
 }
 
+fn ends(step: &crate::progress::Step) -> bool {
+    matches!(
+        step,
+        crate::progress::Step::Done { .. } | crate::progress::Step::Failed { .. }
+    )
+}
+
+/// A step of a move as the wire says it.
+fn said_of(moving: crate::progress::Moving) -> MoveProgress {
+    use crate::progress::Step;
+    use crate::proto::move_progress::Step as Said;
+    let mut said = MoveProgress {
+        machine: moving.machine.0,
+        from: moving.from.0,
+        to: moving.to.0,
+        ..MoveProgress::default()
+    };
+    match moving.step {
+        Step::Preparing => said.set_step(Said::Preparing),
+        Step::CopyingMemory { round, remaining } => {
+            said.set_step(Said::CopyingMemory);
+            said.round = Some(round);
+            said.remaining = Some(remaining);
+        }
+        Step::SwitchingOver => said.set_step(Said::SwitchingOver),
+        Step::Done { held_still_ms } => {
+            said.set_step(Said::Done);
+            said.held_still = Some(held_still_ms);
+        }
+        Step::Failed { why } => {
+            said.set_step(Said::Failed);
+            said.why = Some(why);
+        }
+    }
+    said
+}
+
 fn started<T>(first: Option<T>) -> Result<T, Status> {
     first.ok_or_else(|| Status::invalid_argument("the first message of a request is its start"))
 }
@@ -86,7 +123,35 @@ impl Reach for Reached {
         Response<std::pin::Pin<Box<dyn Stream<Item = Result<MoveProgress, Status>> + Send>>>,
         Status,
     > {
-        Err(not_moving(&request.into_inner().machine))
+        let machine = request.into_inner().machine;
+        let id = MachineId::from(machine.as_str());
+        let Some((now, mut later)) = crate::progress::follow(&id) else {
+            return Err(if self.socket(&machine).is_ok() {
+                not_moving(&machine)
+            } else {
+                no_such_machine(&machine)
+            });
+        };
+        let (sending, said) = tokio::sync::mpsc::channel(8);
+        tokio::spawn(async move {
+            let mut step = now;
+            loop {
+                let ended = ends(&step.step);
+                if sending.send(Ok(said_of(step))).await.is_err() || ended {
+                    return;
+                }
+                step = loop {
+                    match later.recv().await {
+                        Ok(next) => break next,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    }
+                };
+            }
+        });
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(said),
+        )))
     }
 
     async fn console(
@@ -208,6 +273,165 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    use crate::progress::{Moving, Step, told};
+    use crate::proto::move_progress::Step as Said;
+
+    fn moving(machine: &str, step: Step) -> Moving {
+        Moving {
+            machine: machine.into(),
+            from: "worker-0".into(),
+            to: "worker-1".into(),
+            step,
+        }
+    }
+
+    fn reached(here: &[&str]) -> Reached {
+        let sockets = Sockets::default();
+        for machine in here {
+            sockets
+                .write()
+                .unwrap()
+                .insert(MachineId::from(*machine), PathBuf::from("/nowhere"));
+        }
+        Reached { sockets }
+    }
+
+    async fn followed(
+        reached: &Reached,
+        machine: &str,
+    ) -> Result<std::pin::Pin<Box<dyn Stream<Item = Result<MoveProgress, Status>> + Send>>, Status>
+    {
+        reached
+            .progress(Request::new(ProgressRequest {
+                machine: machine.into(),
+            }))
+            .await
+            .map(Response::into_inner)
+    }
+
+    async fn all(
+        mut said: std::pin::Pin<Box<dyn Stream<Item = Result<MoveProgress, Status>> + Send>>,
+    ) -> Vec<MoveProgress> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut all = Vec::new();
+            while let Some(one) = said.next().await {
+                all.push(one.unwrap());
+            }
+            all
+        })
+        .await
+        .expect("the stream ends")
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_is_not_here_is_no_such_machine_and_one_here_that_does_not_move_is_not_moving()
+     {
+        let reached = reached(&["progress-still"]);
+        let missing = followed(&reached, "progress-elsewhere")
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(missing.code(), tonic::Code::NotFound);
+        assert_eq!(missing.message(), "no such machine");
+        let still = followed(&reached, "progress-still").await.err().unwrap();
+        assert_eq!(still.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(still.message(), "the machine is not moving");
+    }
+
+    #[tokio::test]
+    async fn a_follower_hears_where_the_move_stands_then_each_step_and_nothing_after_it_is_done() {
+        let machine = "progress-done";
+        let reached = reached(&[machine]);
+        told(moving(machine, Step::Preparing));
+        told(moving(
+            machine,
+            Step::CopyingMemory {
+                round: 0,
+                remaining: 3 << 30,
+            },
+        ));
+        let said = followed(&reached, machine).await.unwrap();
+        told(moving(
+            machine,
+            Step::CopyingMemory {
+                round: 1,
+                remaining: 1 << 30,
+            },
+        ));
+        told(moving(machine, Step::SwitchingOver));
+        told(moving(machine, Step::Done { held_still_ms: 42 }));
+        let said = all(said).await;
+        let steps: Vec<_> = said
+            .iter()
+            .map(|one| (one.step(), one.round, one.remaining, one.held_still))
+            .collect();
+        assert_eq!(
+            steps,
+            vec![
+                (Said::CopyingMemory, Some(0), Some(3 << 30), None),
+                (Said::CopyingMemory, Some(1), Some(1 << 30), None),
+                (Said::SwitchingOver, None, None, None),
+                (Said::Done, None, None, Some(42)),
+            ],
+            "where it stood when asked first, then each later step, and nothing after done"
+        );
+        assert!(said.iter().all(|one| one.machine == machine
+            && one.from == "worker-0"
+            && one.to == "worker-1"
+            && one.why.is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_move_called_off_ends_with_its_words_also_for_one_who_asks_after() {
+        let machine = "progress-failed";
+        let reached = reached(&[machine]);
+        told(moving(machine, Step::Preparing));
+        let early = followed(&reached, machine).await.unwrap();
+        let why = "worker-1 did not take the last of the machine within 5 s; it runs on here";
+        told(moving(machine, Step::Failed { why: why.into() }));
+        let early = all(early).await;
+        assert_eq!(
+            early.iter().map(MoveProgress::step).collect::<Vec<_>>(),
+            vec![Said::Preparing, Said::Failed]
+        );
+        assert_eq!(early[1].why.as_deref(), Some(why));
+        let late = all(followed(&reached, machine).await.unwrap()).await;
+        assert_eq!(late.len(), 1, "one who asks once it failed hears only that");
+        assert_eq!(
+            (late[0].step(), late[0].why.as_deref()),
+            (Said::Failed, Some(why))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_follower_that_reads_slowly_still_hears_the_end() {
+        let machine = "progress-slow";
+        let reached = reached(&[machine]);
+        told(moving(machine, Step::Preparing));
+        let said = followed(&reached, machine).await.unwrap();
+        for round in 0..500 {
+            told(moving(
+                machine,
+                Step::CopyingMemory {
+                    round,
+                    remaining: 1 << 20,
+                },
+            ));
+        }
+        told(moving(machine, Step::Done { held_still_ms: 7 }));
+        let said = all(said).await;
+        assert_eq!(said.first().map(MoveProgress::step), Some(Said::Preparing));
+        assert_eq!(
+            said.last().map(|one| (one.step(), one.held_still)),
+            Some((Said::Done, Some(7)))
+        );
+        let rounds: Vec<u32> = said.iter().filter_map(|one| one.round).collect();
+        assert!(
+            rounds.windows(2).all(|pair| pair[0] < pair[1]),
+            "rounds come in order, however many a slow follower misses"
+        );
+    }
 
     #[tokio::test]
     #[ignore = "types into the console of a machine a vmm runs already, through reach"]

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use super::cluster::{
-    AnyLayer, Asking, LayerName, LocalLayer, MemoryLayerName, Segment, Told, VolumeName,
+    AnyLayer, Asking, LayerName, LocalLayer, MemoryLayerName, PointId, PoolName, Segment, Told,
+    VolumeName,
 };
 use super::disk::{Chain, Disk};
 use super::extents::ExtentMap;
@@ -14,7 +15,7 @@ use super::format::{BLOCK, BLOCK_U64, LayerState, MapHeader, Pushed, decode_exte
 use super::layer::{
     Layer, Log, LogStats, Phase, keep_clean, newest_checkpoint, push, referenced, replay,
 };
-use super::place::{Found, Stream};
+use super::place::{Found, PoolPlace, Stream};
 use super::shared::Shared;
 use super::store::{LayerStore, Opening, StoreError, escaped, unescaped};
 use super::{EngineConfig, EngineError};
@@ -55,6 +56,7 @@ pub struct Engine {
     pushing: Mutex<Vec<Arc<Layer>>>,
     forgetting: RwLock<()>,
     pub(super) memory_work: Mutex<HashMap<MemoryLayerName, InUse>>,
+    pub(super) keeping: Mutex<BTreeSet<PointId>>,
     pub(super) saves: Mutex<HashMap<MemoryLayerName, Arc<super::memory::OneSave>>>,
     pub(super) tight: Arc<std::sync::atomic::AtomicBool>,
     pub(super) wanted: Arc<(Mutex<u64>, std::sync::Condvar)>,
@@ -124,6 +126,7 @@ impl Engine {
             pushing: Mutex::new(Vec::new()),
             forgetting: RwLock::new(()),
             memory_work: Mutex::new(HashMap::new()),
+            keeping: Mutex::new(BTreeSet::new()),
             saves: Mutex::new(HashMap::new()),
             tight,
             wanted: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
@@ -425,8 +428,25 @@ impl Engine {
         }
         tracing::warn!(layer = %name, places = ?found.strays, "places granted to the layer hold no header of it; they are given back");
         self.shared.tell(Told::GivenBack {
-            layer: name.clone(),
+            layer: AnyLayer::Disk(name.clone()),
             segments: found.strays.clone(),
+        });
+    }
+
+    /// Gives back the places granted to a memory or state layer that its
+    /// writing, now done, did not use.
+    pub(super) fn give_back_unused(&self, layer: &AnyLayer, places: &[PoolPlace]) {
+        if places.is_empty() {
+            return;
+        }
+        let segments: Vec<(PoolName, u64)> = places
+            .iter()
+            .map(|place| (place.name.clone(), place.at))
+            .collect();
+        tracing::warn!(%layer, places = ?segments, "places granted to the layer that it did not use are given back");
+        self.shared.tell(Told::GivenBack {
+            layer: layer.clone(),
+            segments,
         });
     }
 
@@ -888,6 +908,27 @@ impl Engine {
         remove_layer_dir(layer)?;
         tracing::info!(layer = %layer.name, took = ?started.elapsed(), "a layer is in the pool and given up here");
         Ok(())
+    }
+
+    /// Every layer this worker keeps or is putting into the pool. The saves
+    /// and keeps under way are read before what is on this worker's disk, so
+    /// a layer whose first place was asked for before the call is among them.
+    pub fn in_hand(&self) -> Result<Vec<AnyLayer>, EngineError> {
+        self.tell_in_hand(|layers| layers)
+    }
+
+    /// Hands [`Engine::in_hand`] to `tell` while no save or keep can begin,
+    /// so that a layer missing from it asks for its first place only after
+    /// `tell` has returned.
+    pub fn tell_in_hand<T>(&self, tell: impl FnOnce(Vec<AnyLayer>) -> T) -> Result<T, EngineError> {
+        let work = self.memory_work.lock().map_err(|_| EngineError::Stopped)?;
+        let keeping = self.keeping.lock().map_err(|_| EngineError::Stopped)?;
+        let mut layers: Vec<AnyLayer> = work.keys().cloned().map(AnyLayer::Memory).collect();
+        layers.extend(keeping.iter().cloned().map(AnyLayer::State));
+        layers.extend(self.local_layers()?.into_iter().map(AnyLayer::from));
+        let mut seen = HashSet::new();
+        layers.retain(|layer| seen.insert(layer.clone()));
+        Ok(tell(layers))
     }
 
     pub fn local_layers(&self) -> Result<Vec<LocalLayer>, EngineError> {

@@ -164,6 +164,9 @@ impl Serving {
         let queue: &mut Queue = &mut self.active.queue;
         loop {
             queue.disable_notification(memory)?;
+            if !super::ring::reachable(queue, memory) {
+                return Ok(());
+            }
             while let Some(chain) = queue.pop_descriptor_chain(memory) {
                 let head = chain.head_index();
                 let descriptors: Vec<_> = chain.collect();

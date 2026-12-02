@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::mem::DropGuard;
+use std::sync::PoisonError;
 
 use super::EngineError;
 use super::cluster::{AnyLayer, PointId, SeenFile, Told};
@@ -25,6 +27,16 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let started = std::time::Instant::now();
         let any = AnyLayer::State(point.clone());
+        self.keeping
+            .lock()
+            .map_err(|_| EngineError::Stopped)?
+            .insert(point.clone());
+        let _keeping = DropGuard::new(point, |point| {
+            self.keeping
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(point);
+        });
         let len = state.len() as u64;
         if len > MAX_STATE {
             return Err(EngineError::Invalid(format!(
@@ -115,6 +127,7 @@ impl Engine {
             }
         }
         tracing::info!(%point, bytes = len, assets = ?seen.map(|seen| &seen.assets), assets_bytes, segments = places.len(), took = ?started.elapsed(), "a point's state is in the pool");
+        self.give_back_unused(&any, &strays);
         self.shared.tell(Told::Kept(point.clone()));
         Ok(())
     }

@@ -20,7 +20,8 @@ use tokio::net::TcpStream;
 
 use super::control::{self, Controls};
 use super::machine::{self, Preface, Unanswered, Unreachable};
-use crate::state::{DnsName, HostTarget, Learned};
+use super::wake::Wakes;
+use crate::state::{DnsName, Host, Learned};
 
 type Body = BoxBody<Bytes, hyper::Error>;
 
@@ -47,7 +48,7 @@ const HOP_BY_HOP: [HeaderName; 6] = [
 ];
 
 pub enum Upstream {
-    Machine(Option<HostTarget>),
+    Machine { host: Box<Host>, wakes: Wakes },
     Console(Controls),
 }
 
@@ -80,7 +81,7 @@ impl Forwarding {
         name: DnsName,
     ) -> Self {
         let controls = match &to {
-            Upstream::Machine(_) => None,
+            Upstream::Machine { .. } => None,
             Upstream::Console(controls) => Some(controls.clone()),
         };
         let client = Client::builder(TokioExecutor::new())
@@ -97,13 +98,10 @@ impl Forwarding {
 
     async fn pass(&self, mut request: Request<Incoming>) -> Response<Body> {
         let at = match &self.to {
-            Upstream::Machine(to) => {
-                let view = self.learned.borrow().clone();
-                match machine::reach(&view, to.as_ref()) {
-                    Ok(at) => at.to_string(),
-                    Err(unreachable) => return unanswered(Gone::from(&unreachable)),
-                }
-            }
+            Upstream::Machine { host, wakes } => match wakes.reach(&self.learned, host).await {
+                Ok(at) => at.to_string(),
+                Err(unreachable) => return unanswered(Gone::from(&unreachable)),
+            },
             Upstream::Console(_) => CONSOLES.to_owned(),
         };
         let upgrading = upgrading(&request);
@@ -146,7 +144,7 @@ impl Forwarding {
             Err(error) => {
                 tracing::debug!(error = ?anyhow::Error::from(error), %at, "a request was not answered");
                 return unanswered(match self.to {
-                    Upstream::Machine(_) => Gone::Silent,
+                    Upstream::Machine { .. } => Gone::Silent,
                     Upstream::Console(_) => Gone::NoConsole,
                 });
             }
@@ -172,7 +170,7 @@ where
         async move {
             let started = std::time::Instant::now();
             let upstream = match forwarding.to {
-                Upstream::Machine(_) => crate::metered::UpstreamKind::Machine,
+                Upstream::Machine { .. } => crate::metered::UpstreamKind::Machine,
                 Upstream::Console(_) => crate::metered::UpstreamKind::Console,
             };
             let response = forwarding.pass(request).await;

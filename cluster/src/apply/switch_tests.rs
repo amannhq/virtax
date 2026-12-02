@@ -59,6 +59,7 @@ fn moving() -> proto::State {
             id: String::from("n1"),
             made: None,
             described: None,
+            range: None,
         })),
     ));
     done(apply(
@@ -131,6 +132,7 @@ fn moving() -> proto::State {
                     granted: Some(place(at)),
                     to: Some(disk_layer(LIVE)),
                     by: String::from("w1"),
+                    also: Vec::new(),
                 }),
             ),
         ));
@@ -140,6 +142,7 @@ fn moving() -> proto::State {
         change(Change::MoveMachine(proto::MoveMachine {
             machine: String::from("m1"),
             to: String::from("w2"),
+            held_still_at_most: None,
         })),
     ));
     state

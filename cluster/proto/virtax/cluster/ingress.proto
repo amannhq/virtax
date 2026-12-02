@@ -132,6 +132,9 @@ message Host {
   map<string, string> labels = 13;
   repeated string tags = 14;
   google.protobuf.Timestamp made = 15;
+  // Whether a connection that arrives while its machine is hibernated wakes
+  // the machine.
+  bool wakes = 16;
 }
 
 message NoSuchHost {

@@ -1,4 +1,5 @@
 use std::os::fd::AsRawFd;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
@@ -33,6 +34,40 @@ struct Shared<B> {
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Why a queue takes no more requests.
+#[derive(Debug, thiserror::Error)]
+pub enum Broken {
+    #[error(
+        "the guest says {waiting} requests wait in a ring of {size}: its available index {available} is not one this ring can reach from {next}"
+    )]
+    Index {
+        available: u16,
+        next: u16,
+        waiting: u16,
+        size: u16,
+    },
+    #[error(transparent)]
+    Queue(#[from] virtio_queue::Error),
+}
+
+/// Whether the ring the guest wrote is one a queue can take from: no more
+/// requests wait in it than it has room for.
+pub fn reachable(queue: &Queue, memory: &GuestMemoryMmap) -> Result<(), Broken> {
+    let available = queue.avail_idx(memory, Ordering::Acquire)?.0;
+    let next = queue.next_avail();
+    let waiting = available.wrapping_sub(next);
+    let size = queue.size();
+    if waiting > size {
+        return Err(Broken::Index {
+            available,
+            next,
+            waiting,
+            size,
+        });
+    }
+    Ok(())
 }
 
 impl<B: Block> Shared<B> {
@@ -87,11 +122,12 @@ impl<B: Block> Shared<B> {
         });
     }
 
-    fn take(self: &Arc<Self>) -> Result<bool, virtio_queue::Error> {
+    fn take(self: &Arc<Self>) -> Result<bool, Broken> {
         let memory = self.serving.memory.as_ref();
         let mut taken: Vec<(u16, Vec<Descriptor>)> = Vec::new();
         let more = {
             let mut queue = locked(&self.queue);
+            reachable(&queue, memory)?;
             queue.disable_notification(memory)?;
             while let Some(chain) = queue.pop_descriptor_chain(memory) {
                 taken.push((chain.head_index(), chain.collect()));
@@ -196,15 +232,20 @@ impl Running {
     }
 }
 
+/// Takes and carries out the queue's requests whenever the guest kicks,
+/// until it is stopped. A queue found broken is said to be once and takes
+/// nothing more: whatever the guest writes or kicks, it waits to be stopped
+/// and set up again, as a device reset does.
 fn run<B: Block>(shared: &Arc<Shared<B>>, kick: &EventFd, stop: &EventFd) -> u16 {
     let mut ready = true;
+    let mut broken = false;
     loop {
-        while ready {
+        while ready && !broken {
             match shared.take() {
                 Ok(more) => ready = more,
                 Err(error) => {
-                    tracing::warn!(queue = shared.index, %error, "the queue is broken");
-                    ready = false;
+                    tracing::error!(queue = shared.index, %error, "the queue is broken; it takes no more requests until the device is set up again");
+                    broken = true;
                 }
             }
         }

@@ -51,6 +51,7 @@ fn cluster() -> proto::State {
             id: String::from("n1"),
             made: None,
             described: None,
+            range: None,
         })),
     ));
     state
@@ -206,6 +207,7 @@ fn template() -> proto::State {
                 name: Some(proto::stored_layer_name::Name::State(String::from("p1"))),
             }),
             by: String::from("w1"),
+            also: Vec::new(),
         }),
     ));
     done::<proto::Noted>(report(&mut state, Reported::Kept(String::from("p1"))));

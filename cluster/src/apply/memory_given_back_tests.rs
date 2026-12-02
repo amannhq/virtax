@@ -51,6 +51,7 @@ fn cluster() -> proto::State {
             id: String::from("n1"),
             made: None,
             described: None,
+            range: None,
         })),
     ));
     state
@@ -118,6 +119,7 @@ fn grant(state: &mut proto::State, at: u64, layer: &str) {
             }),
             to: Some(memory_layer(layer)),
             by: String::from("w1"),
+            also: Vec::new(),
         }),
     ));
 }

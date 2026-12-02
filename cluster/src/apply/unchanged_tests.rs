@@ -72,6 +72,7 @@ fn base() -> proto::State {
             id: String::from("n1"),
             made: None,
             described: None,
+            range: None,
         })),
     ));
     for disk in ["d1", "d2"] {

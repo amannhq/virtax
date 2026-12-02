@@ -101,6 +101,7 @@ async fn hosts_and_zones_are_the_same_json_as_the_apis() {
         labels: Default::default(),
         tags: vec![],
         made: at(),
+        wakes: false,
     };
     let mut owner = host.clone();
     owner.dns = Some(c::host::Dns::Owner(c::host::ByOwner {

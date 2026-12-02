@@ -264,6 +264,12 @@ fn machine(placed: &proto::Placed) -> Machine {
             virtax_machine::proto::Phase::Paused => Phase::Paused,
             virtax_machine::proto::Phase::Hibernated => Phase::Hibernated,
         },
+        wanted: Some(match placed.wanted() {
+            virtax_machine::proto::Phase::Stopped => Phase::Stopped,
+            virtax_machine::proto::Phase::Running => Phase::Running,
+            virtax_machine::proto::Phase::Paused => Phase::Paused,
+            virtax_machine::proto::Phase::Hibernated => Phase::Hibernated,
+        }),
         nets: nets
             .iter()
             .map(|net| Net {
@@ -312,6 +318,7 @@ fn host(host: &proto::Host) -> Option<Host> {
                 .transpose()?,
             from: from(&host.from).map_err(|error| error.to_string())?,
             proxy_protocol: host.proxy_protocol.unwrap_or(false),
+            wakes: host.wakes,
         })
     })();
     skipped("host", &host.id, read)
@@ -662,6 +669,7 @@ mod tests {
                 ("key".to_owned(), kek::seal(&kek, b"SECRET KEY").unwrap()),
             ]
             .into(),
+            set: Default::default(),
         });
         let view = view(&state, Some(&kek));
         let certificate = view.certificate(&CertificateId::from("c1")).unwrap();

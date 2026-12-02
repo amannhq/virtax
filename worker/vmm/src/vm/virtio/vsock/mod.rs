@@ -391,6 +391,9 @@ fn transmitted<M: GuestMemory>(
 ) -> Result<bool, virtio_queue::Error> {
     let mut used = false;
     let mut buffer = Vec::new();
+    if !super::ring::reachable(queue, memory) {
+        return Ok(false);
+    }
     while let Some(chain) = queue.pop_descriptor_chain(memory) {
         let head = chain.head_index();
         let descriptors: Vec<_> = chain.collect();
@@ -420,6 +423,9 @@ fn received<M: GuestMemory>(
 ) -> Result<bool, virtio_queue::Error> {
     let mut used = false;
     let mut connections = lock(connections);
+    if !super::ring::reachable(queue, memory) {
+        return Ok(false);
+    }
     while let Some(chain) = queue.pop_descriptor_chain(memory) {
         let head = chain.head_index();
         let descriptors: Vec<_> = chain.collect();
@@ -441,6 +447,9 @@ fn received<M: GuestMemory>(
 }
 
 fn announced<M: GuestMemory>(memory: &M, queue: &mut Queue) -> Result<bool, virtio_queue::Error> {
+    if !super::ring::reachable(queue, memory) {
+        return Ok(false);
+    }
     let Some(chain) = queue.pop_descriptor_chain(memory) else {
         return Ok(false);
     };

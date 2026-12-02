@@ -7,6 +7,7 @@ import "google/protobuf/timestamp.proto";
 service Init {
   rpc Begin(BeginRequest) returns (BeginAnswer);
   rpc Exec(stream ExecRequest) returns (stream Written);
+  rpc Join(stream JoinRequest) returns (stream Written);
   rpc Tunnel(stream TunnelRequest) returns (stream Chunk);
   rpc Listen(ListenRequest) returns (stream ListenAnswer);
   rpc Accept(stream AcceptRequest) returns (stream Chunk);
@@ -111,7 +112,28 @@ message ExecRequest {
   optional double timeout = 6;
   Typed typed = 7;
   optional bool keep = 8;
+  // A name the caller gives a kept command, by which it is joined again.
+  optional string name = 9;
 }
+
+// The first request names the kept command; each later one carries only
+// what is typed.
+message JoinRequest {
+  string exec = 1;
+  Typed typed = 2;
+}
+
+message ExecNameTaken {
+  string exec = 1;
+}
+
+message NoSuchExec {
+  string exec = 1;
+}
+
+// The last thing said to the caller that had a kept command, when a join
+// takes it: the command runs on.
+message Taken {}
 
 message Exited {
   oneof exited {
@@ -125,6 +147,7 @@ message Written {
     bytes output = 1;
     bytes errors = 2;
     Exited exited = 3;
+    Taken taken = 4;
   }
 }
 

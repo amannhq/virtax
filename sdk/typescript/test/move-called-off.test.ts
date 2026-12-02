@@ -1,0 +1,38 @@
+import { afterEach, expect, test } from "bun:test";
+import { connect, type Client } from "@virtax/sdk";
+import { fake, type Fake } from "../src/testing/fake.js";
+
+let server: Fake | undefined;
+let client: Client | undefined;
+
+afterEach(async () => {
+  await client?.close();
+  await server?.close();
+});
+
+const why = "worker-1 did not take the machine within 0.05 s; it runs on here, and the move can be tried again";
+
+function placed(fields: Record<string, unknown> = {}) {
+  return { id: "mch_m1", name: "web", shape: { cpus: 1, memory: 1 << 30, kind: "KIND_OCI", devices: [] }, phase: "PHASE_RUNNING", wanted: "PHASE_RUNNING", on: "worker-0", ...fields };
+}
+
+test("a waited move called off at its bound ends with the worker's words, even when only a change tells of it", async () => {
+  let gets = 0;
+  server = await fake({
+    "Machine.Move": () => placed({ moving: "worker-1" }),
+    "Machine.Get": () => (++gets === 1 ? placed({ moving: "worker-1" }) : placed({ called_off: { doing: "DOING_MOVE", why, at: { seconds: 1_798_761_600, nanos: 0 } } })),
+    "Cluster.Events": async (call: { write(event: unknown): void }) => {
+      while (gets === 0) await Bun.sleep(5);
+      call.write({ at: 7, time: { seconds: 10, nanos: 0 }, changed: { of: "OF_MACHINE", id: "mch_m1", gone: false } });
+      await new Promise(() => {});
+    },
+  });
+  client = await connect({ endpoint: "api.virtax.example" });
+  const arrival = await client.machine.move("mch_m1", { to: "worker-1", heldStillAtMost: 50, wait: true });
+  expect("calledOff" in arrival).toBe(true);
+  if (!("calledOff" in arrival)) return;
+  expect(arrival.doing).toBe("move");
+  expect(arrival.why).toBe(why);
+  expect(arrival.calledOff.on).toBe("worker-0");
+  expect(gets).toBeGreaterThanOrEqual(2);
+});

@@ -232,6 +232,9 @@ pub struct Machine {
     pub on: Option<NodeName>,
     #[serde(with = "PhaseName")]
     pub phase: Phase,
+    /// The phase the cluster wants it in; as it is, unless said.
+    #[serde(default, deserialize_with = "wanted_phase")]
+    pub wanted: Option<Phase>,
     #[serde(default)]
     pub nets: Vec<Net>,
 }
@@ -279,6 +282,20 @@ enum PhaseName {
     Hibernated,
 }
 
+fn wanted_phase<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Phase>, D::Error> {
+    #[derive(Deserialize)]
+    struct Wanted(#[serde(with = "PhaseName")] Phase);
+    Option::<Wanted>::deserialize(deserializer).map(|wanted| wanted.map(|Wanted(phase)| phase))
+}
+
+impl Machine {
+    /// Whether the machine is between two workers, or starting: not running
+    /// yet, and wanted running. A gateway does not take that for a stop.
+    pub fn landing(&self) -> bool {
+        self.phase == Phase::Stopped && self.wanted == Some(Phase::Running)
+    }
+}
+
 fn machine_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<MachineId, D::Error> {
     String::deserialize(deserializer).map(MachineId::from)
 }
@@ -313,6 +330,9 @@ pub struct Host {
     pub to: Option<HostTarget>,
     pub from: Option<Vec<AddressBlock>>,
     pub proxy_protocol: bool,
+    /// Whether a connection that arrives while its machine is hibernated
+    /// wakes the machine.
+    pub wakes: bool,
 }
 
 #[derive(Deserialize)]
@@ -335,6 +355,8 @@ struct WrittenHost {
     from: Option<Vec<AddressBlock>>,
     #[serde(default)]
     proxy_protocol: bool,
+    #[serde(default)]
+    wakes: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -365,6 +387,7 @@ impl TryFrom<WrittenHost> for Host {
             to: written.to,
             from: written.from,
             proxy_protocol: written.proxy_protocol,
+            wakes: written.wakes,
         })
     }
 }

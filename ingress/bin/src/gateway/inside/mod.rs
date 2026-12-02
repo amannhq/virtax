@@ -1,4 +1,6 @@
 mod fake;
+#[cfg(test)]
+mod fake_tests;
 pub mod reach;
 
 use std::collections::BTreeMap;
@@ -32,6 +34,8 @@ pub struct Exec {
     pub terminal: Option<Size>,
     pub timeout: Option<Duration>,
     pub keep: bool,
+    /// The name it is joined again by, once the call that started it broke.
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,10 +61,14 @@ pub enum Exited {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// What a command writes, ending with how it ended; or, said last to the
+/// caller a join took it from, that it was taken. A call that ends with
+/// neither has broken, and the command can be joined again.
 pub enum Written {
     Output(Bytes),
     Errors(Bytes),
     Exited(Exited),
+    Taken,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +100,16 @@ pub struct Unreachable(pub String);
 pub enum ExecFailed {
     #[error("the machine has no such user: {0}")]
     NoSuchUser(String),
+    #[error(transparent)]
+    Unreachable(#[from] Unreachable),
+}
+
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum JoinFailed {
+    #[error("the command is no longer kept in the machine")]
+    NoSuchExec(String),
+    #[error("the machine's init cannot join a command again")]
+    Unknown,
     #[error(transparent)]
     Unreachable(#[from] Unreachable),
 }
@@ -230,8 +248,19 @@ impl Init {
         typed: mpsc::Receiver<Typed>,
     ) -> Result<mpsc::Receiver<Written>, ExecFailed> {
         match self {
-            Self::Fake(fake, _) => fake.exec(exec, typed).await,
+            Self::Fake(fake, machine) => fake.exec(machine, exec, typed).await,
             Self::Reach(reach) => reach.exec(exec, typed).await,
+        }
+    }
+
+    pub async fn join(
+        &self,
+        name: &str,
+        typed: mpsc::Receiver<Typed>,
+    ) -> Result<mpsc::Receiver<Written>, JoinFailed> {
+        match self {
+            Self::Fake(fake, machine) => fake.join(machine, name, typed).await,
+            Self::Reach(reach) => reach.join(name, typed).await,
         }
     }
 

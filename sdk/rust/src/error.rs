@@ -339,6 +339,25 @@ pub enum Invalid {
         /// The certificate.
         certificate: CertificateId,
     },
+    /// The longest a machine may be held still for a move's switch is more than nothing.
+    NotASpan {
+        /// What was given, in milliseconds.
+        held_still_at_most: i64,
+    },
+    /// A network's range is not within the addresses the cluster gives machines, or holds the gateway's address.
+    NotInAddresses {
+        /// The range given.
+        range: String,
+        /// The addresses the cluster gives machines.
+        addresses: String,
+    },
+    /// The address asked for a net is not one of its network's range.
+    NotOfTheNetwork {
+        /// The address given.
+        address: String,
+        /// The network's range.
+        range: String,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure, such as `virtax.machine.Something`; empty when it sent none.
@@ -392,6 +411,11 @@ impl Invalid {
                 "the secrets do not hold a certificate and the key that goes with it"
             }
             Self::NotIssued { .. } => "only a certificate from an issuer can be got anew",
+            Self::NotASpan { .. } => "the longest a machine may be held still is more than nothing",
+            Self::NotInAddresses { .. } => {
+                "the range is not within the addresses the cluster gives machines, or holds the gateway's address"
+            }
+            Self::NotOfTheNetwork { .. } => "the address is not one of the network's range",
             Self::Other { reason, .. } => reason,
         }
     }
@@ -444,6 +468,16 @@ impl fmt::Display for Invalid {
             Self::NotIssued { certificate } => {
                 Said::new(self.reason()).field("certificate", certificate)
             }
+            Self::NotASpan { held_still_at_most } => Said::new(self.reason()).field(
+                "held still at most",
+                format_args!("{held_still_at_most} ms"),
+            ),
+            Self::NotInAddresses { range, addresses } => Said::new(self.reason())
+                .field("range", range)
+                .field("addresses", addresses),
+            Self::NotOfTheNetwork { address, range } => Said::new(self.reason())
+                .field("address", address)
+                .field("range", range),
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -732,6 +766,15 @@ pub enum Conflict {
         /// The store.
         store: StoreId,
     },
+    /// The range shares addresses with another network's range, or holds an address a net already has.
+    RangeTaken {
+        /// The range given.
+        range: String,
+        /// The network whose range it shares addresses with, when that is why.
+        network: Option<NetworkId>,
+        /// The address a net already has in it, when that is why.
+        address: Option<String>,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -783,6 +826,9 @@ impl Conflict {
             Self::CertificateInUse { .. } => "hosts still show the certificate",
             Self::SecretInUse { .. } => "something still refers to the secret",
             Self::StoreInUse { .. } => "something still refers to a secret in the store",
+            Self::RangeTaken { .. } => {
+                "the range shares addresses with another network's range, or holds an address a net already has"
+            }
             Self::Other { reason, .. } => reason,
         }
     }
@@ -835,6 +881,14 @@ impl fmt::Display for Conflict {
             }
             Self::SecretInUse { secret } => Said::new(self.reason()).field("secret", secret),
             Self::StoreInUse { store } => Said::new(self.reason()).field("store", store),
+            Self::RangeTaken {
+                range,
+                network,
+                address,
+            } => Said::new(self.reason())
+                .field("range", range)
+                .maybe("network", network.as_ref())
+                .maybe("address", address.as_ref()),
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -1488,6 +1542,34 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
         "virtax.cluster.NoFreePort" => {
             let it: cluster::NoFreePort = decoded(bytes)?;
             Error::Exhausted(Exhausted::NoFreePort {
+                address: it.address,
+            })
+        }
+        "virtax.control.machine.NotASpan" => {
+            let it: api::machine::NotASpan = decoded(bytes)?;
+            Error::Invalid(Invalid::NotASpan {
+                held_still_at_most: it.held_still_at_most,
+            })
+        }
+        "virtax.machine.NotInAddresses" => {
+            let it: model::NotInAddresses = decoded(bytes)?;
+            Error::Invalid(Invalid::NotInAddresses {
+                range: it.range,
+                addresses: it.addresses,
+            })
+        }
+        "virtax.machine.NotOfTheNetwork" => {
+            let it: model::NotOfTheNetwork = decoded(bytes)?;
+            Error::Invalid(Invalid::NotOfTheNetwork {
+                address: it.address,
+                range: it.range,
+            })
+        }
+        "virtax.machine.RangeTaken" => {
+            let it: model::RangeTaken = decoded(bytes)?;
+            Error::Conflict(Conflict::RangeTaken {
+                range: it.range,
+                network: it.network.map(NetworkId::from),
                 address: it.address,
             })
         }

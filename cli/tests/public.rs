@@ -69,6 +69,7 @@ fn a_host() -> cluster::Host {
         labels: HashMap::new(),
         tags: Vec::new(),
         made: None,
+        wakes: false,
     }
 }
 

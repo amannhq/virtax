@@ -83,6 +83,15 @@ pub enum LocalLayer {
     Memory(MemoryLayerName),
 }
 
+impl From<LocalLayer> for AnyLayer {
+    fn from(layer: LocalLayer) -> Self {
+        match layer {
+            LocalLayer::Disk(name) => Self::Disk(name),
+            LocalLayer::Memory(name) => Self::Memory(name),
+        }
+    }
+}
+
 impl fmt::Display for LocalLayer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -149,11 +158,15 @@ pub enum Told {
         seen: Option<SeenFile>,
     },
     Dropped(VolumeName),
-    Local(Vec<LocalLayer>),
-    /// Segments of a live layer's log that nothing reads any more: the
-    /// cluster may hand them out again.
+    /// Every layer this worker keeps or is putting into the pool: the
+    /// cluster frees the places of a memory or state layer it holds that is
+    /// not among them.
+    Local(Vec<AnyLayer>),
+    /// Places of a layer that it does not use: segments of a live layer's
+    /// log that nothing reads any more, or places granted to a layer that it
+    /// never wrote. The cluster may hand them out again.
     GivenBack {
-        layer: LayerName,
+        layer: AnyLayer,
         segments: Vec<(PoolName, u64)>,
     },
     Disk(DiskUsage),

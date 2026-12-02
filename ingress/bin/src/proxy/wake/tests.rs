@@ -1,0 +1,140 @@
+use std::net::{IpAddr, Ipv4Addr};
+
+use tokio::sync::watch;
+
+use super::*;
+use crate::state::{HostName, HostTarget, Machine, Mode, View};
+
+/// The cluster as a fake control would have it: what it was asked to wake.
+#[derive(Default)]
+struct Cluster {
+    asked: Mutex<Vec<(MachineId, HostId)>>,
+}
+
+struct Asking(Arc<Cluster>);
+
+impl Asker for Asking {
+    fn wake(&self, machine: &MachineId, host: &HostId) -> Asked {
+        self.0
+            .asked
+            .lock()
+            .unwrap()
+            .push((machine.clone(), host.clone()));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+const AT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 64, 0, 3));
+
+fn view(phase: Phase) -> Arc<View> {
+    Arc::new(View {
+        machines: vec![Machine {
+            id: MachineId::from("m"),
+            address: Some(AT),
+            on: None,
+            phase,
+            wanted: None,
+            nets: Vec::new(),
+        }],
+        ..Default::default()
+    })
+}
+
+fn host(wakes: bool) -> Host {
+    Host {
+        id: HostId::from("hst_one"),
+        hostname: HostName::try_from(String::from("app.example.test")).unwrap(),
+        mode: Mode::Pass,
+        to: Some(HostTarget {
+            machine: MachineId::from("m"),
+            port: 80,
+        }),
+        from: None,
+        proxy_protocol: false,
+        wakes,
+    }
+}
+
+fn wakes() -> (Wakes, Arc<Cluster>) {
+    let cluster = Arc::new(Cluster::default());
+    (Wakes::new(Arc::new(Asking(cluster.clone()))), cluster)
+}
+
+/// Connections for a hibernated machine's host that wakes are held, the
+/// cluster is asked once however many arrive while it wakes, and each goes
+/// on to the machine the moment this node's view shows it running.
+#[tokio::test(start_paused = true)]
+async fn connections_are_held_while_the_machine_wakes_and_carried_on_once_it_runs() {
+    let (wakes, cluster) = wakes();
+    let (tell, learned) = watch::channel(view(Phase::Hibernated));
+    let host = host(true);
+    let held: Vec<_> = (0..3)
+        .map(|_| {
+            let (wakes, learned, host) = (wakes.clone(), learned.clone(), host.clone());
+            tokio::spawn(async move { wakes.reach(&learned, &host).await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(held.iter().all(|one| !one.is_finished()), "they are held");
+    assert_eq!(
+        *cluster.asked.lock().unwrap(),
+        vec![(MachineId::from("m"), HostId::from("hst_one"))],
+        "one wake for every connection that arrived while it wakes"
+    );
+    tell.send_replace(view(Phase::Running));
+    for one in held {
+        assert_eq!(one.await.unwrap().unwrap(), SocketAddr::new(AT, 80));
+    }
+}
+
+/// A machine that does not run within ten seconds is answered as one that
+/// does not answer, and a connection after that may ask again.
+#[tokio::test(start_paused = true)]
+async fn a_machine_not_running_after_ten_seconds_is_answered_as_not_running() {
+    let (wakes, cluster) = wakes();
+    let (_tell, learned) = watch::channel(view(Phase::Hibernated));
+    let started = Instant::now();
+    let reached = wakes.reach(&learned, &host(true)).await;
+    assert!(matches!(
+        reached,
+        Err(Unreachable::NotRunning {
+            phase: Phase::Hibernated,
+            ..
+        })
+    ));
+    assert!(started.elapsed() >= WAKING && started.elapsed() < WAKING + Duration::from_secs(1));
+    assert_eq!(cluster.asked.lock().unwrap().len(), 1);
+    let _ = wakes.reach(&learned, &host(true)).await;
+    assert_eq!(cluster.asked.lock().unwrap().len(), 2, "asked again later");
+}
+
+/// Only a hibernated machine is woken, and only for a host that wakes: a
+/// stopped or a paused machine, or a host that does not wake, is answered at
+/// once and the cluster is asked nothing.
+#[tokio::test(start_paused = true)]
+async fn only_a_hibernated_machine_of_a_host_that_wakes_is_woken() {
+    let (wakes, cluster) = wakes();
+    for (phase, wakes_it) in [
+        (Phase::Stopped, true),
+        (Phase::Paused, true),
+        (Phase::Hibernated, false),
+    ] {
+        let (_tell, learned) = watch::channel(view(phase));
+        let started = Instant::now();
+        let reached = wakes.reach(&learned, &host(wakes_it)).await;
+        assert!(
+            matches!(reached, Err(Unreachable::NotRunning { phase: found, .. }) if found == phase)
+        );
+        assert_eq!(started.elapsed(), Duration::ZERO, "answered at once");
+    }
+    assert!(cluster.asked.lock().unwrap().is_empty());
+    let (_tell, learned) = watch::channel(view(Phase::Running));
+    assert_eq!(
+        wakes.reach(&learned, &host(true)).await.unwrap(),
+        SocketAddr::new(AT, 80)
+    );
+    assert!(
+        cluster.asked.lock().unwrap().is_empty(),
+        "a running one is not woken"
+    );
+}

@@ -1,4 +1,4 @@
-use super::handover::Peered;
+use super::handover::{Peered, Recorded};
 use super::*;
 
 /// A worker with machine `name` running on one disk, whose moves go to a
@@ -9,6 +9,7 @@ struct CalledOff {
     local: Arc<Local>,
     here: Arc<Mutex<Here>>,
     processes: Arc<FakeProcesses>,
+    seen: Arc<Mutex<Vec<Change>>>,
     stop: CancellationToken,
     working: tokio::task::JoinHandle<anyhow::Result<()>>,
     serving: Vec<tokio::task::JoinHandle<Result<(), virtax_program::Error>>>,
@@ -126,10 +127,14 @@ impl CalledOff {
             },
         )
         .await;
+        let seen: Arc<Mutex<Vec<Change>>> = Arc::default();
         let worker = Worker::new(Parts {
-            cluster: Arc::new(Peered {
-                local: local.clone(),
-                peer: peer_at,
+            cluster: Arc::new(Recorded {
+                inner: Peered {
+                    local: local.clone(),
+                    peer: peer_at,
+                },
+                seen: seen.clone(),
             }),
             link: Link::open(link_at, local.clone()),
             memory: Arc::new(memory),
@@ -155,6 +160,7 @@ impl CalledOff {
             local,
             here,
             processes,
+            seen,
             stop,
             working,
             serving: vec![storage, peer],
@@ -331,6 +337,34 @@ async fn a_called_off_machine_the_vmm_cannot_resume_stays_paused_says_why_and_is
         crate::waiting::reason(&MachineId::from(bench.name), crate::waiting::Source::Worker),
         None,
         "it no longer says it waits"
+    );
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn a_source_whose_hand_over_is_called_off_reports_nothing_that_says_it_stopped() {
+    let bench = CalledOff::running("no-stop-off").await;
+    bench
+        .until("the machine runs", Duration::from_secs(10), |bench| {
+            bench.vmm() == Some(machine::Phase::Running)
+        })
+        .await;
+    bench.seen.lock().unwrap().clear();
+    bench.move_it();
+    bench
+        .until(
+            "the move is called off and the machine runs on here",
+            STILL_AFTER + Duration::from_secs(30),
+            |bench| {
+                let m = bench.machine();
+                bench.dropped() && m.moving.is_none() && m.phase == Phase::Running
+            },
+        )
+        .await;
+    assert!(
+        Recorded::stopped(&bench.seen, bench.name).is_empty(),
+        "nothing the source reported while its hand-over was in flight says the machine stopped: {:?}",
+        bench.seen.lock().unwrap()
     );
     bench.end().await;
 }

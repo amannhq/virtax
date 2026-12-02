@@ -304,6 +304,7 @@ mod merged_tests {
                             name: Some(proto::stored_layer_name::Name::Disk("lyr_live".into())),
                         }),
                         by: "worker-0".into(),
+                        also: Vec::new(),
                     },
                 )),
                 ..Default::default()
@@ -391,6 +392,7 @@ mod light_tests {
                     name: Some(proto::stored_layer_name::Name::Disk("lyr_live".into())),
                 }),
                 by: "worker-0".into(),
+                also: Vec::new(),
             },
         ))
     }
@@ -433,6 +435,7 @@ mod light_tests {
                                 index % 500
                             ))),
                         }),
+                        ..Default::default()
                     })),
                 })
                 .collect(),

@@ -21,6 +21,12 @@ pub const MOST_ROUNDS: u32 = 30;
 /// How long the switch holds the machine still, when the configuration does
 /// not say.
 pub const STILL: Duration = Duration::from_millis(50);
+/// What the rounds aim at: the stillness the move asked for when it is
+/// shorter than the configured aim, else the configured aim.
+pub fn aim(asked: Option<Duration>) -> Duration {
+    asked.map_or(STILL, |asked| asked.min(STILL))
+}
+
 /// What the switch costs besides sending the last pages, until it is
 /// measured: boxd measured its own at 30 ms.
 pub const SWITCH_FIXED: Duration = Duration::from_millis(30);

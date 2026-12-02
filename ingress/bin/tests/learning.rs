@@ -71,6 +71,7 @@ async fn propose(cluster: &Cluster, id: &str) -> Position {
             id: id.to_owned(),
             made: None,
             described: None,
+            range: None,
         })),
     };
     tokio::time::timeout(PATIENCE, async {

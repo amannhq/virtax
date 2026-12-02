@@ -441,6 +441,7 @@ struct Shared<C, P> {
     /// answered.
     arrivals: Mutex<BTreeMap<MachineId, Arrival>>,
     longest: usize,
+    move_way: virtax_cluster::configuration::MoveWay,
     silences: Silences,
     sent: Mutex<BTreeMap<PointId, Saved>>,
     guests: crate::services::Guests,
@@ -772,6 +773,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 receiving: tokio::sync::Mutex::default(),
                 arrivals: Mutex::default(),
                 longest: LONGEST,
+                move_way: virtax_cluster::configuration::MoveWay::default(),
                 silences: Silences::default(),
                 sent: Mutex::default(),
                 guests: crate::services::Guests::default(),
@@ -803,6 +805,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// made shorter.
     pub fn with_longest(mut self, longest: usize) -> Self {
         self.shared_mut().longest = longest;
+        self
+    }
+
+    /// How machines move away from this worker: straight, in rounds, unless
+    /// given.
+    pub fn with_move_way(mut self, way: virtax_cluster::configuration::MoveWay) -> Self {
+        self.shared_mut().move_way = way;
         self
     }
 
@@ -1891,7 +1900,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 break;
             };
             let mut orders = crate::vmm::orders(&socket);
-            match holding(&mut orders).await {
+            let popped = guard::Taken::new(socket, Arc::clone(&self.parts.processes));
+            let held = holding(&mut orders).await;
+            let socket = popped.handed();
+            match held {
                 Ok(Holding::Nothing) => {
                     self.attach_vmm_telemetry(&socket, orders.clone());
                     return Ok((socket, orders));
@@ -1903,7 +1915,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
         let socket = self.parts.paths.vmms.join(format!("{}.sock", fresh("vmm")));
         self.parts.processes.spawn(&socket)?;
-        let orders = crate::vmm::connect(&socket).await?;
+        let spawned = guard::Taken::new(socket, Arc::clone(&self.parts.processes));
+        let orders = crate::vmm::connect(spawned.socket()).await?;
+        let socket = spawned.handed();
         self.attach_vmm_telemetry(&socket, orders.clone());
         Ok((socket, orders))
     }
@@ -2077,24 +2091,23 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 .cloned()
                 .collect()
         };
+        let needed: BTreeSet<MemoryLayerName> = regions.iter().flat_map(under).collect();
         let brought = tokio::time::timeout(RECEIVING, async {
             loop {
-                let lacking = regions
-                    .iter()
-                    .flat_map(under)
-                    .any(|layer| self.parts.memory.held(&layer).is_err());
-                if !lacking {
-                    return;
+                if !self.bring_lacking(id, &needed)? {
+                    return anyhow::Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await;
-        if brought.is_err() {
-            bail!(
+        match brought {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error),
+            Err(_) => bail!(
                 "the layers of machine {id}'s memory the pool has are not brought here within {} s",
                 RECEIVING.as_secs()
-            );
+            ),
         }
         let memory = memory_name(id);
         let mut made = Vec::new();
@@ -2223,11 +2236,65 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
+    /// Whether any of `layers` is still lacking here; each lacking one is
+    /// ordered from the pool once this worker's view has it whole, and kept
+    /// for the coming machine.
+    fn bring_lacking(
+        &self,
+        id: &MachineId,
+        layers: &BTreeSet<MemoryLayerName>,
+    ) -> anyhow::Result<bool> {
+        let state = self.parts.cluster.state();
+        let node = self.node();
+        let mut lacking = false;
+        let mut ordered = Vec::new();
+        for layer in layers {
+            let here = match state.memory.get(layer) {
+                Some(found) => found.here.contains(&node),
+                None => self.parts.memory.held(layer).is_ok(),
+            };
+            if here {
+                lock(&self.bringing).remove(layer);
+                continue;
+            }
+            lacking = true;
+            let Some(found) = state.memory.get(layer).filter(|found| found.whole) else {
+                continue;
+            };
+            let under_way = lock(&self.bringing)
+                .get(layer)
+                .is_some_and(|since| since.elapsed() < BRINGING);
+            if under_way {
+                continue;
+            }
+            self.parts
+                .memory
+                .receive(layer, found.size)
+                .context("its memory cannot be received from the pool")?;
+            lock(&self.bringing).insert(layer.clone(), Instant::now());
+            ordered.push(layer.clone());
+        }
+        if !ordered.is_empty() {
+            tracing::info!(%id, layers = ?ordered, "layers of a coming machine's memory the rounds did not send are brought from the pool");
+            if let Some(expected) = lock(&self.expecting).get_mut(id) {
+                expected.layers.extend(ordered.iter().cloned());
+            }
+            self.parts.link.order(Order::Bring(ordered));
+        }
+        Ok(lacking)
+    }
+
     /// Lets go of what was made here for a coming machine's pages.
     async fn stop_receiving(&self, id: &MachineId) {
         let Some(received) = self.receiving.lock().await.remove(id) else {
             return;
         };
+        {
+            let mut bringing = lock(&self.bringing);
+            for layer in received.regions.iter().flat_map(|region| &region.under) {
+                bringing.remove(layer);
+            }
+        }
         self.unprepare(id, &received).await;
         self.parts.memory.unmap(&memory_name(id));
         for region in &received.regions {
@@ -2402,11 +2469,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .map(|region| {
                 let mut region = region.clone();
                 if let Some(own) = sent.get(&region.at) {
-                    for layer in &mut region.layers {
-                        if received.over.contains(layer) {
-                            *layer = own.clone();
-                        }
-                    }
+                    region.layers = stood_in(&region.layers, &received.over, own);
                 }
                 region
             })
@@ -2630,6 +2693,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if machine.moving.as_ref() != Some(&self.node()) {
             bail!("machine {id} is not being moved to this worker");
         }
+        let earlier = lock(&self.expecting)
+            .get(id)
+            .map(|expected| expected.from.clone());
+        match earlier {
+            Some(earlier) if earlier == from => {
+                tracing::info!(%id, %from, "a machine expected here already is expected again: nothing more is made for it");
+                return Ok(());
+            }
+            Some(earlier) => self.forget_coming(id, &earlier).await,
+            None => {}
+        }
         let mut nets = Vec::new();
         for net in &machine.shape.nets {
             let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
@@ -2664,6 +2738,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .iter()
             .flat_map(|region| region.layers[..region.layers.len().saturating_sub(1)].iter())
             .filter(|layer| self.parts.memory.held(layer).is_err())
+            .filter(|layer| state.memory.get(*layer).is_some_and(|found| found.whole))
             .cloned()
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -2753,6 +2828,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let Some(expected) = removed else {
             return;
         };
+        {
+            let mut bringing = lock(&self.bringing);
+            for layer in &expected.layers {
+                bringing.remove(layer);
+            }
+        }
         let back = self.parts.cluster.worker_at(from);
         for (tap, address) in &expected.nets {
             match &self.parts.network {
@@ -3758,9 +3839,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .get_mut(id)
             .and_then(|expected| expected.vmm.take())
             .ok_or_else(|| anyhow!("no vmm was built ahead for it"))?;
+        let socket = guard::Taken::new(socket, Arc::clone(&self.parts.processes));
         let started = Instant::now();
         let restored = async {
-            let mut orders = crate::vmm::connect(&socket).await?;
+            let mut orders = crate::vmm::connect(socket.socket()).await?;
             let busy = orders
                 .restore(vmm::RestoreRequest {
                     state: state.0.clone(),
@@ -3775,19 +3857,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let (orders, busy) = match restored {
             Ok(restored) => restored,
             Err(error) => {
-                self.parts
-                    .processes
-                    .end(&socket, crate::vmm::ENDING)
-                    .await?;
+                socket.end().await?;
                 return Err(error);
             }
         };
+        let phase = phase(busy.phase)?;
+        let socket = socket.handed();
         tracing::info!(%id, restored_us = started.elapsed().as_micros(), "the moved machine runs in the vmm built ahead for it");
         let services = self.shared.guests.of(wanted.begin.as_deref());
         Ok(Running {
             socket,
             orders,
-            phase: phase(busy.phase)?,
+            phase,
             has: busy
                 .holding
                 .as_ref()
@@ -3819,10 +3900,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .and_then(|expected| expected.vmm.take());
         let (socket, mut orders) = match held_for_it {
             Some(socket) => {
-                let orders = crate::vmm::connect(&socket).await?;
+                let socket = guard::Taken::new(socket, Arc::clone(&self.parts.processes));
+                let orders = crate::vmm::connect(socket.socket()).await?;
                 (socket, orders)
             }
-            None => self.spare().await?,
+            None => {
+                let (socket, orders) = self.spare().await?;
+                (
+                    guard::Taken::new(socket, Arc::clone(&self.parts.processes)),
+                    orders,
+                )
+            }
         };
         let taps = lock(&self.held)
             .0
@@ -3898,7 +3986,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         .await;
         match started {
             Ok((phase, has, boots)) => Ok(Running {
-                socket,
+                socket: socket.handed(),
                 orders,
                 phase,
                 has,
@@ -3914,10 +4002,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 library_checked: Arc::default(),
             }),
             Err(error) => {
-                self.parts
-                    .processes
-                    .end(&socket, crate::vmm::ENDING)
-                    .await?;
+                socket.end().await?;
                 Err(error)
             }
         }
@@ -4478,7 +4563,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 return Ok(());
             }
         }
-        if let Err(why) = self.rounds(id, wanted, to).await {
+        let rounds = match self.move_way {
+            virtax_cluster::configuration::MoveWay::Straight => self.rounds(id, wanted, to).await,
+            virtax_cluster::configuration::MoveWay::Pool => {
+                tracing::info!(%id, %to, way = "pool", "the machine moves through the pool, with no rounds, as this worker's configuration says: the move goes to the switch");
+                Ok(())
+            }
+        };
+        if let Err(why) = rounds {
             let why = format!("{why:#}");
             tracing::warn!(%id, %to, "the move is called off: {why}");
             self.stay(id, wanted, to, &why, None).await;
@@ -4547,6 +4639,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         point: &PointId,
         still: Instant,
     ) -> anyhow::Result<Handed> {
+        let at_most = wanted.held_still_at_most.unwrap_or(STILL_AFTER);
         let taken = self
             .held_still(id, point, &Kept::ForTheMachineAlone)
             .await?;
@@ -4592,7 +4685,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .context("the machine's memory cannot be read to be sent")?;
             let collected = still.elapsed();
             let (sent, ready_us) = tokio::time::timeout(
-                STILL_AFTER.saturating_sub(still.elapsed()),
+                at_most.saturating_sub(still.elapsed()),
                 straight::send_last(
                     peer,
                     reader,
@@ -4605,12 +4698,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .map_err(|_| {
                 anyhow!(
                     "{to} did not take the last of the machine within {} s; it runs on here",
-                    STILL_AFTER.as_secs()
+                    at_most.as_secs_f64()
                 )
             })??;
             last = Some((collected, sent, ready_us, still.elapsed()));
             self.until(
-                STILL_AFTER.saturating_sub(still.elapsed()),
+                at_most.saturating_sub(still.elapsed()),
                 "its point to be taken in the cluster",
                 |_| false,
                 |state, _| {
@@ -4624,14 +4717,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .with_context(|| {
                 format!(
                     "its point was not taken in the cluster within the {} s a moving machine may be held still; it runs on here",
-                    STILL_AFTER.as_secs()
+                    at_most.as_secs_f64()
                 )
             })?;
         } else {
             saying(
                 id,
                 self.until(
-                    STILL_AFTER.saturating_sub(still.elapsed()),
+                    at_most.saturating_sub(still.elapsed()),
                     "its memory and state to be in the pool",
                     |order| {
                         matches!(order, Order::Save(layer) if layers.contains(layer))
@@ -4650,7 +4743,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .with_context(|| {
                 format!(
                     "its memory and state did not reach the pool within the {} s a moving machine may be held still ({} saved): the pool is too slow for a move now, and the move can be tried again",
-                    STILL_AFTER.as_secs(),
+                    at_most.as_secs_f64(),
                     progress()
                 )
             })?;
@@ -4665,24 +4758,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .await
             .context("the machine's disks are not let go in time; the move is called off")?;
         let dropped = still.elapsed();
-        if dropped > STILL_AFTER {
+        if dropped > at_most {
             bail!(
                 "it would be held still {:.1} s, more than the {} s a moving machine may be: saving its memory and state took {:.1} s and letting its disks go {:.1} s; the pool is too slow for a move now, and the move can be tried again",
                 dropped.as_secs_f64(),
-                STILL_AFTER.as_secs(),
+                at_most.as_secs_f64(),
                 saved.saturating_sub(frozen).as_secs_f64(),
                 dropped.saturating_sub(saved).as_secs_f64()
             );
         }
         tokio::time::timeout(
-            STILL_AFTER.saturating_sub(dropped),
+            at_most.saturating_sub(dropped),
             self.send_ahead(id, wanted, to, &layers, &volumes, point),
         )
         .await
         .map_err(|_| {
             anyhow!(
                 "{to} did not take the machine within {} s; it runs on here (its disks were let go after {:.1} s), and the move can be tried again",
-                STILL_AFTER.as_secs(),
+                at_most.as_secs_f64(),
                 dropped.as_secs_f64()
             )
         })??;
@@ -4796,11 +4889,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         written(&memory)?;
         let state = self.parts.cluster.state();
         let mut runs = Vec::new();
+        let mut sent: BTreeSet<MemoryLayerName> = frozen.iter().cloned().collect();
         for region in &held.regions {
             for layer in &region.under {
                 if state.memory.get(layer).is_some_and(|found| found.whole) {
                     continue;
                 }
+                sent.insert(layer.clone());
                 for (from, len) in memory.holds(layer).context(
                     "the host module does not say what a layer of the machine's memory holds",
                 )? {
@@ -4822,7 +4917,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let Some(peer) = peer else {
             return self.saved_before_rounds(id, &frozen).await;
         };
-        let over = frozen
+        let over = sent
             .iter()
             .map(|layer| layer.0.as_str())
             .collect::<Vec<_>>()
@@ -4844,7 +4939,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 left,
                 before,
                 sent.rate(),
-                straight::STILL,
+                straight::aim(wanted.held_still_at_most),
                 straight::SWITCH_FIXED,
                 straight::MOST_ROUNDS,
             );
@@ -5195,6 +5290,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 outcome = self.parts.memory.remove(&region.name)?;
             }
+            if outcome == Outcome::InUse && self.end_forgotten(id).await > 0 {
+                outcome = self.parts.memory.remove(&region.name)?;
+            }
             if outcome == Outcome::InUse {
                 bail!("its memory on this worker is still in use");
             }
@@ -5437,6 +5535,27 @@ fn idle_volumes(
         .collect()
 }
 
+/// A point's chain of layers with the pages sent straight standing in for
+/// the layers they were sent of: every one of those leaves the chain, and
+/// `own`, which holds the pages, takes the place of the topmost of them.
+fn stood_in(
+    layers: &[MemoryLayerName],
+    over: &BTreeSet<MemoryLayerName>,
+    own: &MemoryLayerName,
+) -> Vec<MemoryLayerName> {
+    let Some(top) = layers.iter().rposition(|layer| over.contains(layer)) else {
+        return layers.to_vec();
+    };
+    layers
+        .iter()
+        .enumerate()
+        .filter_map(|(at, layer)| match at == top {
+            true => Some(own.clone()),
+            false => (!over.contains(layer)).then(|| layer.clone()),
+        })
+        .collect()
+}
+
 fn by(boot: &Boot) -> machine::boot::By {
     match boot {
         Boot::Kernel { .. } => machine::boot::By::Kernel,
@@ -5478,6 +5597,8 @@ mod tests;
 
 mod alter;
 mod built;
+mod forgotten;
+mod guard;
 mod straight;
 
 #[cfg(test)]

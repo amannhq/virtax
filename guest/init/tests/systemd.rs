@@ -80,7 +80,7 @@ async fn exec(vmm: &mut VmmClient<Channel>, script: &str) -> Result<Ran, tonic::
                 ran.output.push_str(&String::from_utf8_lossy(&bytes));
             }
             Some(init::written::Written::Exited(exited)) => ran.exited = exited.exited,
-            None => {}
+            Some(init::written::Written::Taken(_)) | None => {}
         }
     }
     Ok(ran)
