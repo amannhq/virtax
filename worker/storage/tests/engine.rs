@@ -1200,6 +1200,57 @@ fn a_worker_that_restarts_before_it_writes_to_a_layer_it_took_over_goes_on_in_it
 }
 
 #[test]
+fn a_sealed_segment_that_holds_another_layer_is_said_given_twice_naming_both() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    for (volume, live, next) in [("v", "v-0", "v-1"), ("w", "w-0", "w-1")] {
+        place
+            .record
+            .put(volume, size, &[], Some(live), Some("worker-0"));
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from(volume)).expect("warm");
+        let mut model = Model::new(size);
+        scribble(&mut model, &disk, 61, 100);
+        engine
+            .freeze(&VolumeName::from(volume), LayerName::from(next))
+            .expect("freeze");
+        settle(&engine);
+        engine.stop();
+    }
+    let at = |layer: &str| {
+        let state = place.record.state.lock().expect("record");
+        state
+            .segments
+            .iter()
+            .find(|segment| {
+                matches!(&segment.usage, Use::Sealed { layer: held } if *held == AnyLayer::Disk(LayerName::from(layer)))
+            })
+            .map(|segment| segment.at)
+            .expect("a sealed segment")
+    };
+    let (ours, theirs) = (at("v-0"), at("w-0"));
+    let mut header = vec![0; 4096];
+    place.pool.read(theirs, &mut header).expect("w-0's header");
+    place
+        .pool
+        .write(ours, &header)
+        .expect("w-0's header over v-0's segment");
+    place
+        .record
+        .put("copy", size, &["v-0"], Some("copy-0"), None);
+    let other = place.worker("worker-1");
+    let refused = other
+        .warm(&VolumeName::from("copy"))
+        .err()
+        .expect("a layer overwritten in the pool is not opened")
+        .to_string();
+    assert!(
+        refused.contains("v-0") && refused.contains("w-0") && refused.contains("given twice"),
+        "{refused}"
+    );
+}
+
+#[test]
 fn a_frozen_layer_left_unfinished_is_finished_after_a_restart() {
     let place = Place::small();
     let size = 32 * MIB;
