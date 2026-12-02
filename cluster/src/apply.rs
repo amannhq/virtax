@@ -1450,6 +1450,8 @@ mod address_tests;
 mod range_tests;
 #[cfg(test)]
 mod secret_set_tests;
+#[cfg(test)]
+mod wake_for_host_tests;
 
 /// An IPv4 block as its first address and its size.
 fn block_of(block: &str) -> Option<(u32, u32)> {
