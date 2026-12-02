@@ -302,6 +302,9 @@ message State {
   // The last move or hibernation of each machine that was called off, by
   // machine id: the cluster's own record, from which the events tell it.
   map<string, CalledOff> called_off = 37;
+  // The worker a start or wake named, by machine id, while the machine waits
+  // for its disk to be let go by another worker.
+  map<string, string> asked_on = 38;
 }
 
 message Listener {

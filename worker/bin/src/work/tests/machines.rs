@@ -761,3 +761,129 @@ async fn a_machine_that_starts_paused_is_told_to_begin_only_once_it_is_resumed()
     told_times(&bench.processes.begun, "m-paused", before + 1).await;
     bench.end().await;
 }
+
+fn lone_machine(state: &mut State, id: &str, point: Option<&str>) {
+    let machine = MachineId::from(id);
+    if let Some(point) = point {
+        state.points.insert(
+            PointId::from(point),
+            Point {
+                of: machine.clone(),
+                kept: Kept::ForTheMachineAlone,
+                shape: Shape {
+                    cpus: 1,
+                    memory: 64 * MIB,
+                    boot: "root".into(),
+                    nets: Vec::new(),
+                },
+                boot: Boot::Firmware {
+                    firmware: "/firmware.fd".into(),
+                },
+                taken: Some(crate::state::Taken {
+                    on: "worker-0".into(),
+                    state: Saved(Vec::new()),
+                    memory: Vec::new(),
+                    disks: Vec::new(),
+                }),
+                kept_in_pool: true,
+                segments: Vec::new(),
+                disks: Vec::new(),
+                ready: true,
+            },
+        );
+    }
+    state.machines.insert(
+        machine,
+        Machine {
+            most: None,
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: Vec::new(),
+            },
+            boot: Boot::Firmware {
+                firmware: "/firmware.fd".into(),
+            },
+            disks: Vec::new(),
+            on: Some("worker-0".into()),
+            phase: Phase::Running,
+            wanted: Phase::Hibernated,
+            from: point.map(PointId::from),
+            regions: Vec::new(),
+            begin: None,
+            moving: None,
+            gently: None,
+        },
+    );
+}
+
+#[tokio::test]
+async fn a_machine_wanted_hibernated_with_no_vmm_here_is_hibernated_when_its_hibernation_is_kept() {
+    let bench = Bench::new().await;
+    bench
+        .local
+        .change(|state| lone_machine(state, "m-kept-novmm", Some("m-kept-novmm.1")))
+        .unwrap();
+    want(&bench.local, phase_of("m-kept-novmm", Phase::Hibernated)).await;
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn a_machine_wanted_hibernated_with_no_vmm_and_no_hibernation_says_its_memory_is_lost() {
+    let bench = Bench::new().await;
+    bench
+        .local
+        .change(|state| lone_machine(state, "m-lost", None))
+        .unwrap();
+    let why = reason_once(&MachineId::from("m-lost"), |why| why.contains("lost")).await;
+    assert_eq!(
+        why,
+        "its memory is lost: it has no vmm on this worker and no hibernation of it is in the pool"
+    );
+    want(&bench.local, phase_of("m-lost", Phase::Stopped)).await;
+    bench.end().await;
+}
+
+#[test]
+fn the_same_begin_encoded_in_another_order_is_the_same_thing_asked() {
+    use prost::Message;
+    let entry = |key: &str, value: &str| {
+        let mut one = init::BeginRequest {
+            machine: String::from("m-begin"),
+            ..Default::default()
+        };
+        one.env.insert(key.to_owned(), value.as_bytes().to_vec());
+        one.encode_to_vec()
+    };
+    let (a, b) = (entry("A", "1"), entry("B", "2"));
+    let one: Vec<u8> = a.iter().chain(&b).copied().collect();
+    let other: Vec<u8> = b.iter().chain(&a).copied().collect();
+    assert_ne!(one, other, "the bytes differ");
+    let machine = |begin: Vec<u8>| Machine {
+        most: None,
+        shape: Shape {
+            cpus: 1,
+            memory: 64 * MIB,
+            boot: "root".into(),
+            nets: Vec::new(),
+        },
+        boot: Boot::Firmware {
+            firmware: "/firmware.fd".into(),
+        },
+        disks: Vec::new(),
+        on: Some("worker-0".into()),
+        phase: Phase::Stopped,
+        wanted: Phase::Running,
+        from: None,
+        regions: Vec::new(),
+        begin: Some(begin),
+        moving: None,
+        gently: None,
+    };
+    assert_eq!(
+        super::super::asked(&machine(one)),
+        super::super::asked(&machine(other)),
+        "a start that fails is backed off however the begin's maps were encoded"
+    );
+}
