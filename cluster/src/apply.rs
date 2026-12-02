@@ -374,6 +374,7 @@ pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
             settle_copies(state);
             settle_unplaced(state);
             fail_points(state);
+            stop_unstartable(state);
             for machine in state.machines.iter().filter(|machine| stranded(machine)) {
                 tracing::error!(
                     machine = machine.id,
@@ -2090,6 +2091,9 @@ fn dropped(state: &mut proto::State, report: &proto::reported::Dropped) -> Appli
 mod start_tests;
 
 #[cfg(test)]
+mod point_carried_tests;
+
+#[cfg(test)]
 mod point_failed_tests;
 
 #[cfg(test)]
@@ -2910,9 +2914,12 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
             if hidden && let Some(machine) = owner.map(|at| &mut state.machines[at]) {
                 machine.from = Some(taken.point.clone());
                 let owner = machine.id.clone();
-                state
-                    .taken
-                    .retain(|known| known.machine != owner || known.point == taken.point);
+                let carried: HashSet<String> = state.carried.values().cloned().collect();
+                state.taken.retain(|known| {
+                    known.machine != owner
+                        || known.point == taken.point
+                        || carried.contains(&known.point)
+                });
                 if let Some(known) = state
                     .taken
                     .iter_mut()
@@ -3050,6 +3057,7 @@ fn fail_points(state: &mut proto::State) {
         if let Some(point) = state.points.iter_mut().find(|point| point.id == id) {
             point.failed = Some(why);
         }
+        state.carried.remove(&id);
         state.taken.retain(|taken| taken.point != id);
         state.point_on.remove(&id);
         pool::free(
@@ -3059,6 +3067,44 @@ fn fail_points(state: &mut proto::State) {
             },
             pool::Release::HeldToo,
         );
+    }
+}
+
+/// A machine made from a point and waiting to start rests stopped, and says
+/// why, once that point has failed or is gone: nothing can start it from it.
+fn stop_unstartable(state: &mut proto::State) {
+    let failed: HashMap<String, String> = state
+        .points
+        .iter()
+        .filter_map(|point| Some((point.id.clone(), point.failed.clone()?)))
+        .collect();
+    let starting: Vec<(usize, String)> = state
+        .machines
+        .iter()
+        .enumerate()
+        .filter(|(_, machine)| {
+            machine.phase() == Phase::Stopped && machine.wanted() == Phase::Running
+        })
+        .filter_map(|(at, machine)| Some((at, machine.from.clone()?)))
+        .collect();
+    for (at, from) in starting {
+        let named = state
+            .carried
+            .iter()
+            .find(|(_, hidden)| **hidden == from)
+            .map_or(from.clone(), |(point, _)| point.clone());
+        let why = match failed.get(&named).or_else(|| failed.get(&from)) {
+            Some(why) => format!("it cannot start: its point {named} failed: {why}"),
+            None if !pool::point_known(state, &from) => {
+                format!("it cannot start: the point it starts from, {named}, is gone")
+            }
+            None => continue,
+        };
+        let machine = &mut state.machines[at];
+        machine.set_wanted(Phase::Stopped);
+        machine.on = None;
+        machine.from = None;
+        machine.waiting = Some(why);
     }
 }
 
