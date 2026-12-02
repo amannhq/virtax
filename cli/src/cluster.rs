@@ -12,9 +12,9 @@ use crate::shown;
 
 pub const INTERRUPTED: u8 = 130;
 
-/// How long `vx cluster events` waits before it follows the events again from the last one it showed, when the
-/// stream breaks or a control node ends it.
-const FOLLOW_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
+/// How long `vx cluster events`, `vx cluster leader` and `vx machine logs --follow` wait before they follow again,
+/// when the stream breaks or a control node ends it.
+pub const FOLLOW_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
 
 pub async fn interruptible<T>(work: impl Future<Output = T>) -> Option<T> {
     tokio::select! {
@@ -537,6 +537,37 @@ pub struct ClusterVersion {}
 #[derive(Args)]
 pub struct ClusterPool {}
 
+#[derive(Args)]
+pub struct ClusterTotals {}
+
+fn totals(all: &api::Totals) -> View {
+    View::Item(Item {
+        fields: vec![
+            ("Workers", all.workers.to_string().into()),
+            ("Machines", all.machines.to_string().into()),
+            ("Processors", all.cpus.to_string().into()),
+            (
+                "Memory",
+                format!(
+                    "{} of {} in use",
+                    shown::bytes(all.memory_used),
+                    shown::bytes(all.memory)
+                )
+                .into(),
+            ),
+            (
+                "Pool",
+                format!(
+                    "{} of {} in use",
+                    shown::bytes(all.pool_used),
+                    shown::bytes(all.pool)
+                )
+                .into(),
+            ),
+        ],
+    })
+}
+
 fn pool(answer: &api::PoolAnswer) -> View {
     let table = View::Table(Table {
         headings: vec!["VOLUME", "SIZE", "USED", "HANDED", "FREE", "WORKERS"],
@@ -596,6 +627,8 @@ fn version(answer: &api::VersionAnswer) -> View {
 pub enum Cluster {
     #[command(about = "Show which build of virtax the cluster runs")]
     Version(ClusterVersion),
+    #[command(about = "Show what the cluster as a whole has and uses")]
+    Totals(ClusterTotals),
     #[command(
         about = "Show the storage pool: each volume, how much of it is used and handed to which worker"
     )]
@@ -619,6 +652,13 @@ impl Cluster {
                         version(&answer),
                     );
                 }
+                Self::Totals(_) => {
+                    let answer = control.totals(api::TotalsRequest {}).await?.into_inner();
+                    out.item(
+                        json::of(&answer, "virtax.control.cluster.Totals"),
+                        totals(&answer),
+                    );
+                }
                 Self::Pool(_) => {
                     let answer = control.pool(api::PoolRequest {}).await?.into_inner();
                     out.item(
@@ -626,19 +666,20 @@ impl Cluster {
                         pool(&answer),
                     );
                 }
-                Self::Leader(_) => {
+                Self::Leader(_) => loop {
                     let mut leaders = control
                         .leadership(api::LeadershipRequest {})
                         .await?
                         .into_inner();
-                    while let Some(now) = leaders.message().await? {
+                    while let Ok(Some(now)) = leaders.message().await {
                         let leader = now.leader.clone().unwrap_or_default();
                         out.item(
                             json::of(&now, "virtax.control.cluster.LeadershipAnswer"),
                             View::Text(format!("{} ({}) leads.", leader.name, leader.at)),
                         );
                     }
-                }
+                    tokio::time::sleep(FOLLOW_AGAIN_AFTER).await;
+                },
                 Self::Events(command) => {
                     let mut after = command.after;
                     loop {

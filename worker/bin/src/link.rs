@@ -179,16 +179,27 @@ impl From<wire::Seen> for SeenFile {
     }
 }
 
+/// `saved` of the `of` bytes of a layer of memory are in the pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Saving {
+    pub saved: u64,
+    pub of: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct Heard {
     pub failed: Vec<(Order, String)>,
     pub warm: BTreeSet<VolumeName>,
     pub dropped: BTreeSet<VolumeName>,
     pub fetched: BTreeMap<PointId, Saved>,
+    /// How far each save of a layer of memory this worker's storage server
+    /// is making has come, until the layer is whole.
+    pub saving: BTreeMap<MemoryLayerName, Saving>,
     pub seen: BTreeMap<PointId, SeenFile>,
     pub frozen: BTreeMap<VolumeName, LayerName>,
     pub local: Option<Vec<LocalLayer>>,
     pub kept: BTreeSet<PointId>,
+    pub saved: BTreeSet<MemoryLayerName>,
 }
 
 pub struct Hearing {
@@ -470,7 +481,7 @@ async fn talk<C: Cluster>(
                         match message {
                             Ok(Some(wire::TalkAnswer {
                                 said: Some(wire::talk_answer::Said::Asked(asked)),
-                            })) if not_known_yet(cluster.as_ref(), &asked) => {
+                            })) => {
                                 tokio::spawn(answer_once_known(cluster.clone(), asked, sending.clone()));
                             }
                             Ok(Some(wire::TalkAnswer { said: Some(said) })) => {
@@ -574,7 +585,9 @@ async fn hear<C: Cluster>(
                         |order| matches!(order, Order::Drop(volume) if volume.0 == dropped.volume),
                     );
                     heard.change(|heard| {
-                        heard.dropped.insert(dropped.volume.clone().into());
+                        let volume = VolumeName::from(dropped.volume.clone());
+                        heard.frozen.remove(&volume);
+                        heard.dropped.insert(volume);
                     });
                     cluster.register(Change::Dropped {
                         volumes: vec![dropped.volume.into()],
@@ -608,6 +621,37 @@ async fn hear<C: Cluster>(
                             .collect(),
                     );
                 }
+                T::Waiting(waiting) => {
+                    let volumes: std::collections::BTreeSet<String> =
+                        waiting.volumes.into_iter().collect();
+                    let state = cluster.state();
+                    for (id, machine) in &state.machines {
+                        if machine.on.as_ref() != Some(cluster.node()) {
+                            continue;
+                        }
+                        match machine
+                            .disks
+                            .iter()
+                            .any(|disk| volumes.contains(&disk.volume.0))
+                        {
+                            true => crate::waiting::says(
+                                id,
+                                crate::waiting::Source::PoolRoom,
+                                "its disk waits for room in the pool to be freed",
+                            ),
+                            false => crate::waiting::over(id, crate::waiting::Source::PoolRoom),
+                        }
+                    }
+                }
+                T::Saving(saving) => heard.change(|heard| {
+                    heard.saving.insert(
+                        MemoryLayerName::from(saving.layer),
+                        Saving {
+                            saved: saving.saved,
+                            of: saving.of,
+                        },
+                    );
+                }),
                 T::Disk(disk) => heard.told_disk(Disk {
                     size: disk.size,
                     used: disk.used,
@@ -650,9 +694,15 @@ async fn hear<C: Cluster>(
                 told => match change(told, cluster.node()) {
                     Some(change) => {
                         match &change {
-                            Change::Whole(AnyLayer::Memory(whole)) => heard.answered(
-                                |order| matches!(order, Order::Save(layer) if layer == whole),
-                            ),
+                            Change::Whole(AnyLayer::Memory(whole)) => {
+                                heard.answered(
+                                    |order| matches!(order, Order::Save(layer) if layer == whole),
+                                );
+                                heard.change(|heard| {
+                                    heard.saved.insert(whole.clone());
+                                    heard.saving.remove(whole);
+                                });
+                            }
                             Change::Here { layer: here, .. } => {
                                 heard.answered(|order| match order {
                                     Order::Bring(layers) => {
@@ -718,7 +768,9 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Fetched(_)
         | T::Local(_)
         | T::Sizes(_)
-        | T::Disk(_) => {
+        | T::Disk(_)
+        | T::Waiting(_)
+        | T::Saving(_) => {
             return None;
         }
     })
@@ -769,6 +821,21 @@ async fn answer_once_known<C: Cluster>(
         .await;
 }
 
+/// Adds to `segments` the places this worker granted to `layer` that the
+/// agreed state does not hold yet and that `segments` does not have: an
+/// answer is made from the state without the pool's reports on their way, so
+/// these are added from what this worker granted, for the asked layer alone.
+fn with_own_grants<C: Cluster>(cluster: &C, segments: &mut Vec<wire::Segment>, layer: &AnyLayer) {
+    for placed in cluster.granted_to(layer) {
+        let known = segments
+            .iter()
+            .any(|known| known.on == placed.on.0 && known.at == placed.at);
+        if !known {
+            segments.push(segment(&placed, wire_layer(layer), false));
+        }
+    }
+}
+
 pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answered {
     use wire::answered::To;
     let question = asked.question;
@@ -776,7 +843,11 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
         Some(wire::asked::Ask::Volume(ask)) => {
             let name = VolumeName::from(ask.volume);
             match cluster.state().volume(&name) {
-                Ok((volume, segments)) => {
+                Ok((volume, mut segments)) => {
+                    for layer in &volume.chain {
+                        let layer = AnyLayer::Disk(LayerName::from(layer.layer.as_str()));
+                        with_own_grants(cluster, &mut segments, &layer);
+                    }
                     tracing::info!(question, volume = %name, layers = volume.chain.len(), segments = segments.len(), "answered a volume");
                     To::Volume(wire::VolumeAnswer {
                         volume: Some(volume),
@@ -791,8 +862,16 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
         }
         Some(wire::asked::Ask::Layer(ask)) => {
             let name = MemoryLayerName::from(ask.layer);
-            match cluster.state().memory_layer(&name) {
-                Ok(segments) => {
+            let own = AnyLayer::Memory(name.clone());
+            let found = cluster.state().memory_layer(&name).or_else(|refused| {
+                match cluster.granted_to(&own).is_empty() {
+                    true => Err(refused),
+                    false => Ok(Vec::new()),
+                }
+            });
+            match found {
+                Ok(mut segments) => {
+                    with_own_grants(cluster, &mut segments, &own);
                     tracing::info!(question, layer = %name, segments = segments.len(), "answered a layer of memory");
                     To::Layer(wire::LayerAnswer {
                         layer: name.0,
@@ -800,7 +879,7 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
                     })
                 }
                 Err(refused) => {
-                    tracing::warn!(question, %refused, "asked for a layer of memory");
+                    tracing::info!(question, %refused, "asked for a layer of memory no segment is granted to yet");
                     To::MissingLayer(wire::NoSuchLayer { layer: name.0 })
                 }
             }
@@ -808,7 +887,8 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
         Some(wire::asked::Ask::State(ask)) => {
             let point = PointId::from(ask.point);
             match cluster.state().state_segments(&point) {
-                Ok(segments) => {
+                Ok(mut segments) => {
+                    with_own_grants(cluster, &mut segments, &AnyLayer::State(point.clone()));
                     tracing::info!(question, %point, segments = segments.len(), "answered a point's state");
                     To::State(wire::StateAnswer {
                         point: point.0,
@@ -849,6 +929,11 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
         to: Some(to),
     }
 }
+
+#[cfg(test)]
+mod answer_tests;
+#[cfg(test)]
+mod dropped_tests;
 
 #[cfg(test)]
 mod tests {

@@ -105,7 +105,36 @@ pub struct Proposer {
     from: NodeName,
     raft: Option<Raft>,
     up: Vec<(u64, Up)>,
+    lane: Lane,
 }
+
+/// How many changes other than a switch the leader has agreed at once: a
+/// switch waits behind no more than these.
+const AT_ONCE: usize = 4;
+
+/// The leader's way in for changes: a moving machine's switch goes straight
+/// in, every other change waits until fewer than [`AT_ONCE`] are on their
+/// way, in the order they came.
+pub(crate) struct Lane(tokio::sync::Semaphore);
+
+impl Default for Lane {
+    fn default() -> Self {
+        Self(tokio::sync::Semaphore::new(AT_ONCE))
+    }
+}
+
+impl Lane {
+    /// Waits for `change`'s turn; it lasts until what is returned is dropped.
+    pub(crate) async fn enter(&self, change: &Change) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        if matches!(change.change, Some(crate::proto::change::Change::Switch(_))) {
+            return None;
+        }
+        self.0.acquire().await.ok()
+    }
+}
+
+#[cfg(test)]
+mod lane_tests;
 
 impl Proposer {
     pub(crate) fn new(
@@ -127,7 +156,12 @@ impl Proposer {
                 })
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self { from, raft, up })
+        Ok(Self {
+            from,
+            raft,
+            up,
+            lane: Lane::default(),
+        })
     }
 
     pub fn from(&self) -> &NodeName {
@@ -174,6 +208,7 @@ impl Proposer {
         if let Some(raft) = &self.raft
             && raft.is_leader()
         {
+            let _turn = self.lane.enter(&change).await;
             let res = raft
                 .client_write(proposal)
                 .await
@@ -335,17 +370,37 @@ fn stamped(mut change: Change) -> Change {
     change
 }
 
-fn report_kind(change: &Change) -> Option<String> {
+fn report_kind(change: &Change) -> Option<&'static str> {
+    use crate::proto::reported::Reported;
     let Some(crate::proto::change::Change::Reported(reported)) = &change.change else {
         return None;
     };
-    let shown = format!("{:?}", reported.reported);
-    let kind = shown
-        .trim_start_matches("Some(")
-        .split('(')
-        .next()
-        .unwrap_or("unknown");
-    Some(kind.to_owned())
+    Some(match reported.reported.as_ref() {
+        None => "unknown",
+        Some(Reported::Transition(_)) => "Transition",
+        Some(Reported::Granted(_)) => "Granted",
+        Some(Reported::Whole(_)) => "Whole",
+        Some(Reported::Frozen(_)) => "Frozen",
+        Some(Reported::Here(_)) => "Here",
+        Some(Reported::Gone(_)) => "Gone",
+        Some(Reported::Kept(_)) => "Kept",
+        Some(Reported::Ready(_)) => "Ready",
+        Some(Reported::Failed(_)) => "Failed",
+        Some(Reported::Resolved(_)) => "Resolved",
+        Some(Reported::Unreadable(_)) => "Unreadable",
+        Some(Reported::Moved(_)) => "Moved",
+        Some(Reported::Stayed(_)) => "Stayed",
+        Some(Reported::Empty(_)) => "Empty",
+        Some(Reported::Waiting(_)) => "Waiting",
+        Some(Reported::Taken(_)) => "Taken",
+        Some(Reported::Regions(_)) => "Regions",
+        Some(Reported::Ended(_)) => "Ended",
+        Some(Reported::DiskWaiting(_)) => "DiskWaiting",
+        Some(Reported::RoomWanted(_)) => "RoomWanted",
+        Some(Reported::RoomGiven(_)) => "RoomGiven",
+        Some(Reported::GivenBack(_)) => "GivenBack",
+        Some(Reported::Dropped(_)) => "Dropped",
+    })
 }
 
 fn not_newer(state: &crate::proto::State, change: &Change) -> bool {
@@ -360,10 +415,10 @@ fn not_newer(state: &crate::proto::State, change: &Change) -> bool {
 }
 
 pub(crate) fn changes_nothing(state: &crate::proto::State, change: &Change) -> Option<Outcome> {
-    let mut after = state.clone();
-    let outcome = crate::apply::apply(&mut after, change.clone());
-    after.reported.clone_from(&state.reported);
-    (after == *state).then_some(outcome)
+    let Some(crate::proto::change::Change::Reported(reported)) = &change.change else {
+        return None;
+    };
+    crate::apply::unchanged::by(state, reported)
 }
 
 #[cfg(test)]

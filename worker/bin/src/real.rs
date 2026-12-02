@@ -13,8 +13,17 @@ use crate::names::*;
 use crate::reported::{self, Reporting};
 use crate::state::{
     self, AnyLayer, Boot, Change, Disk, Kept, Layer, LayerIs, Machine, MemoryLayer, Most, Net,
-    Phase, Placed, Point, Refused, Region, Shape, Source, State, Step, Stretch, Taken, Volume,
+    Phase, Placed, Places, Point, Refused, Region, Shape, Source, State, Step, Stretch, Taken,
+    Volume,
 };
+
+/// How many of this worker's reports may be on their way before the writes of
+/// disks that exist already wait for more room: at tonight's peak a worker
+/// granted 44 places a second while the cluster agreed reports at about 25 a
+/// second, so 500 is some 20 seconds behind. Beyond it, more of a disk's
+/// pushes only make the pile longer; what a machine waits on (memory, a
+/// point's state, a disk being made) never waits for it.
+pub(crate) const PILE: usize = 500;
 
 /// How often a report proposed at once is tried before it is given up.
 const NOW_TRIES: u32 = 20;
@@ -100,7 +109,7 @@ pub struct Real {
     changed: watch::Sender<u64>,
     reports: tokio::sync::mpsc::UnboundedSender<Queued>,
     granting: tokio::sync::Mutex<()>,
-    granted: Mutex<BTreeSet<(PoolVolumeName, u64)>>,
+    granted: Mutex<Granted>,
     usage: Mutex<BTreeMap<String, Nodes>>,
     overcommit: std::sync::OnceLock<virtax_cluster::Overcommit>,
     flag_ignored: std::sync::atomic::AtomicBool,
@@ -108,10 +117,53 @@ pub struct Real {
     sizes: Mutex<BTreeMap<String, u64>>,
     views: Views,
     agreed_views: Views,
+    free: Mutex<Option<Arc<Free>>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    held_back: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The worker's view last made, and the state of the cluster it was made of.
 type Views = Mutex<Option<(Arc<cluster::State>, Arc<State>)>>;
+
+/// What a grant needs of one agreed state, made once for it and only from
+/// it: the worker's view of it, the places the agreed state holds, and those
+/// together with every place the view has something in.
+struct Free {
+    agreed: Arc<cluster::State>,
+    view: Arc<State>,
+    held: Places,
+    taken: Places,
+    free: u64,
+}
+
+/// The places this worker granted that the agreed state does not hold yet,
+/// and the agreed state they were last checked against.
+#[derive(Default)]
+struct Granted {
+    places: Places,
+    /// The same places by the layer they were granted to.
+    to: BTreeMap<AnyLayer, Vec<(PoolVolumeName, u64)>>,
+    checked: Option<Arc<cluster::State>>,
+    /// Only to be fast: how many of `places` are free in the agreed state
+    /// checked against, and the position every place below which is taken
+    /// in it or granted. Both are asserted against what they are made from
+    /// at every grant in debug builds.
+    unagreed: u64,
+    from: usize,
+}
+
+fn held_places(agreed: &cluster::State) -> Places {
+    let mut held = Places::default();
+    for segment in &agreed.segments {
+        if matches!(
+            segment.r#use,
+            Some(segment::Use::Held(_) | segment::Use::Sealed(_))
+        ) {
+            held.insert(PoolVolumeName::from(segment.on.as_str()), segment.at);
+        }
+    }
+    held
+}
 
 /// The view of `of`: made by `build` the first time this state of the cluster
 /// is looked at, and shared by every later look until the state moves on.
@@ -216,11 +268,13 @@ impl Real {
             .map(crate::triggers::Triggers::new);
         let changed = watch::Sender::new(0);
         let (reports, queued) = tokio::sync::mpsc::unbounded_channel();
+        let held_back = Arc::new(std::sync::atomic::AtomicBool::new(false));
         tokio::spawn(report_in_order(
             Arc::clone(&cluster),
             name.clone(),
             changed.clone(),
             queued,
+            Arc::clone(&held_back),
         ));
         let real = Arc::new(Self {
             node: name,
@@ -230,13 +284,15 @@ impl Real {
             changed,
             reports,
             granting: tokio::sync::Mutex::new(()),
-            granted: Mutex::new(BTreeSet::new()),
+            granted: Mutex::new(Granted::default()),
             usage: Mutex::new(BTreeMap::new()),
             overcommit: std::sync::OnceLock::new(),
             flag_ignored: std::sync::atomic::AtomicBool::new(false),
             sizes: Mutex::new(BTreeMap::new()),
             views: Mutex::new(None),
             agreed_views: Mutex::new(None),
+            free: Mutex::new(None),
+            held_back,
             proof: proof.clone(),
             triggers,
         });
@@ -259,6 +315,64 @@ impl Real {
     /// shared by every caller until the state moves on.
     fn view_of(&self, made: &Views, of: Arc<cluster::State>) -> Arc<State> {
         shared_view(made, of, |state| self.view(state))
+    }
+
+    /// Holds this worker's reports back from the cluster, as when agreement
+    /// lags: they stay registered and wait, in order, until let go.
+    #[cfg(test)]
+    pub fn hold_reports_back(&self, held: bool) {
+        self.held_back
+            .store(held, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Waits while more than [`PILE`] of this worker's reports are on their
+    /// way, before a disk that exists already is granted one more place.
+    async fn while_reports_pile_up(&self, layer: &AnyLayer) {
+        let repository = self.cluster.repository();
+        if repository.pending() <= PILE {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let pending = repository.pending();
+        tracing::info!(%layer, pending, "a disk's writes wait while this worker's reports pile up");
+        let mut changes = self.changed.subscribe();
+        while repository.pending() > PILE {
+            let _ = tokio::time::timeout(Duration::from_millis(100), changes.changed()).await;
+        }
+        tracing::info!(%layer, waited_ms = started.elapsed().as_millis(), "a disk's writes go on");
+    }
+
+    /// What a grant needs of the agreed state as it is now, made once for
+    /// each agreed state however many grants read it.
+    fn free(&self) -> Arc<Free> {
+        let (_, agreed) = self.cluster.repository().agreed();
+        let mut free = self
+            .free
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(made) = free.as_ref()
+            && Arc::ptr_eq(&made.agreed, &agreed)
+        {
+            return Arc::clone(made);
+        }
+        let view = self.view_of(&self.agreed_views, Arc::clone(&agreed));
+        let held = held_places(&agreed);
+        let mut taken = view.places_used();
+        for (on, ats) in &held.0 {
+            for at in ats {
+                taken.insert(on.clone(), *at);
+            }
+        }
+        let free_count = view.free_places(&self.node, &|on, at| taken.holds(on, at));
+        let made = Arc::new(Free {
+            agreed,
+            view,
+            held,
+            taken,
+            free: free_count,
+        });
+        *free = Some(Arc::clone(&made));
+        made
     }
 
     /// The worker's view of `agreed`, a state of the cluster.
@@ -331,6 +445,7 @@ async fn report_in_order(
     by: NodeName,
     changed: watch::Sender<u64>,
     mut queued: tokio::sync::mpsc::UnboundedReceiver<Queued>,
+    held_back: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let incarnation = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -340,9 +455,22 @@ async fn report_in_order(
     let mut sequence: u64 = 0;
     let repository = Arc::clone(cluster.repository());
     let proposer = Arc::clone(cluster.proposer());
-    while let Some(first) = queued.recv().await {
-        let mut next = Some(first);
+    let mut waiting: std::collections::VecDeque<Queued> = std::collections::VecDeque::new();
+    loop {
+        if waiting.is_empty() {
+            match queued.recv().await {
+                Some(first) => waiting.push_back(first),
+                None => return,
+            }
+        }
+        while let Ok(more) = queued.try_recv() {
+            coalesce(&mut waiting, more, &|change| repository.forget(change));
+        }
+        let mut next = waiting.pop_front();
         while let Some(report) = next.take() {
+            while held_back.load(std::sync::atomic::Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             sequence += 1;
             let stamped = stamped(&report.reported, &by, incarnation, sequence);
             let outcome = loop {
@@ -397,6 +525,77 @@ async fn report_in_order(
     }
 }
 
+/// What a report waiting to be sent says it is the latest of: a machine's
+/// words on why it waits, or a disk's. A newer one of these says all the
+/// cluster keeps of it, so it takes the place of an older one still waiting.
+#[derive(PartialEq, Eq)]
+enum Latest<'a> {
+    Waiting(&'a str),
+    DiskWaiting(&'a str),
+}
+
+fn latest(reported: &cluster::Reported) -> Option<Latest<'_>> {
+    match reported.reported.as_ref()? {
+        cluster::reported::Reported::Waiting(waiting) => Some(Latest::Waiting(&waiting.machine)),
+        cluster::reported::Reported::DiskWaiting(waiting) => {
+            Some(Latest::DiskWaiting(&waiting.disk))
+        }
+        _ => None,
+    }
+}
+
+/// Adds `report` to the reports waiting to be sent, `waiting`, in their
+/// order, except where it can only change what an older one still waiting
+/// would have said:
+/// - a machine's or a disk's newer words on why it waits take the place of
+///   its older ones, where those were;
+/// - that a layer is gone from this worker cancels, with it, that it was here,
+///   when the cluster was never sent that it was here.
+///
+/// A report someone waits on the answer to is never replaced, and every
+/// other kind keeps its place. What is no longer sent is forgotten.
+fn coalesce(
+    waiting: &mut std::collections::VecDeque<Queued>,
+    report: Queued,
+    forget: &dyn Fn(&cluster::Change),
+) {
+    let alone = |queued: &Queued| queued.done.is_none();
+    if alone(&report)
+        && let Some(newer) = latest(&report.reported)
+        && let Some(older) = waiting
+            .iter_mut()
+            .find(|queued| alone(queued) && latest(&queued.reported).as_ref() == Some(&newer))
+    {
+        if let Some(registered) = &older.registered {
+            forget(registered);
+        }
+        *older = report;
+        return;
+    }
+    if alone(&report)
+        && let Some(cluster::reported::Reported::Gone(gone)) = report.reported.reported.as_ref()
+        && let Some(at) = waiting.iter().position(|queued| {
+            alone(queued)
+                && matches!(
+                    queued.reported.reported.as_ref(),
+                    Some(cluster::reported::Reported::Here(here))
+                        if here.here == gone.gone && here.on == gone.on
+                )
+        })
+    {
+        for registered in waiting
+            .remove(at)
+            .and_then(|here| here.registered)
+            .iter()
+            .chain(report.registered.iter())
+        {
+            forget(registered);
+        }
+        return;
+    }
+    waiting.push_back(report);
+}
+
 /// The worker that makes the disks still to be made: the one with the
 /// lowest name among the workers that are members of the cluster, whatever
 /// their health. A worker called dead keeps making what it began; the making
@@ -412,22 +611,38 @@ fn maker(members: &[cluster::Member]) -> Option<&str> {
         .min()
 }
 
+/// Brings `granted` up to the agreed state `free` was made of, once for each
+/// agreed state: what that state holds leaves it.
+fn checked_against(granted: &mut Granted, free: &Free) {
+    if granted
+        .checked
+        .as_ref()
+        .is_some_and(|checked| Arc::ptr_eq(checked, &free.agreed))
+    {
+        return;
+    }
+    keep_until_agreed(&mut granted.places, &free.held);
+    let places = &granted.places;
+    granted.to.retain(|_, layer| {
+        layer.retain(|(on, at)| places.holds(on, *at));
+        !layer.is_empty()
+    });
+    granted.checked = Some(Arc::clone(&free.agreed));
+    let places = &granted.places;
+    granted.unagreed = places
+        .0
+        .iter()
+        .flat_map(|(on, ats)| ats.iter().map(move |at| (on, *at)))
+        .filter(|(on, at)| !free.taken.holds(on, *at))
+        .count() as u64;
+    granted.from = 0;
+}
+
 /// Drops from `granted` every place the agreed state holds, and only those:
 /// a place this worker granted is no longer its own to watch once the cluster
 /// has agreed it, and never before.
-fn keep_until_agreed(granted: &mut BTreeSet<(PoolVolumeName, u64)>, agreed: &cluster::State) {
-    let held: BTreeSet<(&str, u64)> = agreed
-        .segments
-        .iter()
-        .filter(|segment| {
-            matches!(
-                segment.r#use,
-                Some(segment::Use::Held(_) | segment::Use::Sealed(_))
-            )
-        })
-        .map(|segment| (segment.on.as_str(), segment.at))
-        .collect();
-    granted.retain(|(on, at)| !held.contains(&(on.0.as_str(), *at)));
+fn keep_until_agreed(granted: &mut Places, held: &Places) {
+    granted.retain(|on, at| !held.holds(on, at));
 }
 
 /// A place in the pool this worker granted, and its storage server may have
@@ -644,13 +859,35 @@ impl Cluster for Real {
     }
 
     fn state(&self) -> Arc<State> {
-        let merged = self.cluster.repository().merged();
-        self.view_of(&self.views, merged)
+        let light = self.cluster.repository().merged_light();
+        self.view_of(&self.views, light)
+    }
+
+    fn granted_to(&self, layer: &AnyLayer) -> Vec<Placed> {
+        let granted = self.granted.lock().expect("the grants are not poisoned");
+        granted.to.get(layer).map_or_else(Vec::new, |places| {
+            places
+                .iter()
+                .filter(|(on, at)| granted.places.holds(on, *at))
+                .map(|(on, at)| Placed {
+                    on: on.clone(),
+                    at: *at,
+                    by: self.node.clone(),
+                })
+                .collect()
+        })
     }
 
     fn agreed(&self) -> Arc<State> {
         let (_, agreed) = self.cluster.repository().agreed();
         self.view_of(&self.agreed_views, agreed)
+    }
+
+    fn granted(&self) -> Places {
+        let mut granted = self.granted.lock().expect("the grants are not poisoned");
+        let free = self.free();
+        checked_against(&mut granted, &free);
+        granted.places.clone()
     }
 
     fn changes(&self) -> watch::Receiver<u64> {
@@ -680,43 +917,68 @@ impl Cluster for Real {
     }
 
     async fn grant(&self, layer: &AnyLayer) -> Result<Placed, Refused> {
+        if self.agreed().writes_of_an_existing_disk(layer) {
+            self.while_reports_pile_up(layer).await;
+        }
         let _turn = self.granting.lock().await;
-        let mut state = State::clone(&self.state());
-        let mut granted = self
-            .granted
-            .lock()
-            .expect("the grants are not poisoned")
-            .clone();
-        // A place this worker granted is kept here until the AGREED state holds
-        // it, never because a report on its way holds it: the agreed state only
-        // moves on, so from then on every view holds it until its give-back is
-        // agreed, and only then may it be granted again.
-        let (_, agreed) = self.cluster.repository().agreed();
-        keep_until_agreed(&mut granted, &agreed);
-        let placed = match layer {
-            AnyLayer::Disk(name) => {
-                state.layers.entry(name.clone()).or_insert_with(|| Layer {
-                    is: LayerIs::Live { pushed: 0 },
-                    segments: Vec::new(),
-                });
-                state.grant_avoiding(layer, &self.node, &granted)?
+        // A place is free for a grant only if the AGREED state does not hold
+        // it and this worker has not granted it. A place this worker granted
+        // is kept here until the agreed state holds it, never because a
+        // report on its way holds it: the agreed state only moves on, so from
+        // then on every view holds it until its give-back is agreed, and only
+        // then may it be granted again. Reports on their way are not read at
+        // all: a give-back not agreed yet only keeps its place from being
+        // granted again a little longer.
+        if let AnyLayer::State(point) = layer
+            && !self.agreed().points.contains_key(point)
+            && !self.state().points.contains_key(point)
+        {
+            return Err(Refused::NoSuchPoint(point.clone()));
+        }
+        let placed = {
+            let mut granted = self.granted.lock().expect("the grants are not poisoned");
+            let granted = &mut *granted;
+            // Read only under this lock: the agreed state only moves on, so
+            // whoever holds the lock never checks the grants against a state
+            // older than one they were checked against before. Checked
+            // against an older one, a place this worker granted and the newer
+            // state holds would be neither in `granted` nor held in the older
+            // state's free places, and could be granted again.
+            let free = self.free();
+            checked_against(granted, &free);
+            let places = &granted.places;
+            let taken =
+                |on: &PoolVolumeName, at: u64| free.taken.holds(on, at) || places.holds(on, at);
+            let left = free.free.saturating_sub(granted.unagreed);
+            let found = free
+                .view
+                .place_for(layer, &self.node, granted.from, left, &taken);
+            #[cfg(debug_assertions)]
+            {
+                let derived = free.view.free_places(&self.node, &taken);
+                assert_eq!(left, derived, "the free places counted are the free places");
+                let lowest = free.view.place_for(layer, &self.node, 0, derived, &taken);
+                assert_eq!(
+                    found.as_ref().map(|(place, _)| place),
+                    lowest.as_ref().map(|(place, _)| place),
+                    "the place granted is the lowest free place"
+                );
             }
-            AnyLayer::Memory(name) => {
-                state
-                    .memory
-                    .entry(name.clone())
-                    .or_insert_with(|| MemoryLayer {
-                        size: 0,
-                        segments: Vec::new(),
-                        whole: false,
-                        here: BTreeSet::new(),
-                    });
-                state.grant_avoiding(layer, &self.node, &granted)?
+            let ((on, at), position) = found?;
+            granted.places.insert(on.clone(), at);
+            granted
+                .to
+                .entry(layer.clone())
+                .or_default()
+                .push((on.clone(), at));
+            granted.unagreed += 1;
+            granted.from = position + 1;
+            Placed {
+                on,
+                at,
+                by: self.node.clone(),
             }
-            AnyLayer::State(_) => state.grant_avoiding(layer, &self.node, &granted)?,
         };
-        granted.insert((placed.on.clone(), placed.at));
-        *self.granted.lock().expect("the grants are not poisoned") = granted;
         match reported::granted(&placed, layer) {
             Reporting::Reported(reported) => self.propose(reported),
             Reporting::Lacking(what) => tracing::warn!(what, "a grant the cluster cannot hold"),
@@ -1452,11 +1714,12 @@ mod tests {
     #[test]
     fn a_granted_place_stays_this_worker_s_to_watch_until_the_agreed_state_holds_it() {
         let place = (PoolVolumeName::from("storage-1"), 64 << 20);
-        let mut granted = BTreeSet::from([place.clone()]);
+        let mut granted = Places::default();
+        granted.insert(place.0.clone(), place.1);
         let mut agreed = cluster::State::default();
-        keep_until_agreed(&mut granted, &agreed);
+        keep_until_agreed(&mut granted, &held_places(&agreed));
         assert!(
-            granted.contains(&place),
+            granted.holds(&place.0, place.1),
             "a report on its way, or one agreed and not yet seen, keeps it"
         );
         agreed.segments.push(cluster::Segment {
@@ -1467,12 +1730,15 @@ mod tests {
                 layer: None,
             })),
         });
-        keep_until_agreed(&mut granted, &agreed);
-        assert!(granted.is_empty(), "the agreed state holds it from now on");
-        agreed.segments[0].r#use = Some(segment::Use::Free(segment::Free {}));
-        keep_until_agreed(&mut granted, &agreed);
+        keep_until_agreed(&mut granted, &held_places(&agreed));
         assert!(
-            granted.is_empty(),
+            !granted.holds(&place.0, place.1),
+            "the agreed state holds it from now on"
+        );
+        agreed.segments[0].r#use = Some(segment::Use::Free(segment::Free {}));
+        keep_until_agreed(&mut granted, &held_places(&agreed));
+        assert!(
+            !granted.holds(&place.0, place.1),
             "given back and agreed: it may be granted again"
         );
     }
@@ -1725,6 +1991,7 @@ mod tests {
                 ],
                 open: None,
                 held: None,
+                left: None,
             }],
             segments: vec![cluster::Segment {
                 on: "storage-1".into(),
@@ -1873,6 +2140,7 @@ mod tests {
             ],
             open: None,
             held: None,
+            left: None,
         }
     }
 
@@ -2075,6 +2343,7 @@ mod tests {
             }],
             open: None,
             held: None,
+            left: None,
         }
     }
 
@@ -2510,5 +2779,159 @@ mod tests {
         );
         stop.cancel();
         let _ = serving.await;
+    }
+
+    fn queued(reported: cluster::reported::Reported) -> Queued {
+        let reported = cluster::Reported {
+            reported: Some(reported),
+            ..Default::default()
+        };
+        Queued {
+            registered: Some(cluster::Change {
+                change: Some(cluster::change::Change::Reported(reported.clone())),
+            }),
+            reported,
+            done: None,
+            trace: None,
+        }
+    }
+
+    fn waiting_words(machine: &str, why: &str) -> Queued {
+        queued(cluster::reported::Reported::Waiting(
+            cluster::reported::Waiting {
+                machine: machine.into(),
+                why: Some(why.into()),
+            },
+        ))
+    }
+
+    fn disk_words(disk: &str, why: &str) -> Queued {
+        queued(cluster::reported::Reported::DiskWaiting(
+            cluster::reported::DiskWaiting {
+                disk: disk.into(),
+                why: Some(why.into()),
+            },
+        ))
+    }
+
+    fn here(layer: &str) -> Queued {
+        queued(cluster::reported::Reported::Here(cluster::reported::Here {
+            here: layer.into(),
+            on: "worker-0".into(),
+        }))
+    }
+
+    fn gone(layer: &str) -> Queued {
+        queued(cluster::reported::Reported::Gone(cluster::reported::Gone {
+            gone: layer.into(),
+            on: "worker-0".into(),
+        }))
+    }
+
+    fn transition(machine: &str) -> Queued {
+        queued(cluster::reported::Reported::Transition(
+            cluster::Transition {
+                machine: machine.into(),
+                to: model::Phase::Running.into(),
+                on: "worker-0".into(),
+            },
+        ))
+    }
+
+    fn regions(machine: &str, layer: &str) -> Queued {
+        queued(cluster::reported::Reported::Regions(cluster::Regions {
+            machine: machine.into(),
+            are: vec![cluster::MemoryRegion {
+                at: 0,
+                size: 1 << 30,
+                layers: vec![layer.into()],
+            }],
+        }))
+    }
+
+    /// Coalesces `reports` in their order, and says what is left to send and
+    /// how many were forgotten.
+    fn coalesced(reports: Vec<Queued>) -> (Vec<cluster::Reported>, usize) {
+        let forgotten = std::cell::Cell::new(0);
+        let mut waiting = std::collections::VecDeque::new();
+        for report in reports {
+            coalesce(&mut waiting, report, &|_| {
+                forgotten.set(forgotten.get() + 1)
+            });
+        }
+        (
+            waiting.into_iter().map(|queued| queued.reported).collect(),
+            forgotten.get(),
+        )
+    }
+
+    #[test]
+    fn a_machine_s_newer_words_take_the_place_of_its_older_ones_still_waiting() {
+        let (left, forgotten) = coalesced(vec![
+            waiting_words("mch_a", "first"),
+            transition("mch_b"),
+            waiting_words("mch_b", "other"),
+            waiting_words("mch_a", "latest"),
+        ]);
+        assert_eq!(
+            left,
+            vec![
+                waiting_words("mch_a", "latest").reported,
+                transition("mch_b").reported,
+                waiting_words("mch_b", "other").reported,
+            ]
+        );
+        assert_eq!(forgotten, 1);
+    }
+
+    #[test]
+    fn a_disk_s_newer_words_take_the_place_of_its_older_ones_still_waiting() {
+        let (left, forgotten) = coalesced(vec![
+            disk_words("dsk_a", "first"),
+            disk_words("dsk_b", "other"),
+            disk_words("dsk_a", "latest"),
+        ]);
+        assert_eq!(
+            left,
+            vec![
+                disk_words("dsk_a", "latest").reported,
+                disk_words("dsk_b", "other").reported,
+            ]
+        );
+        assert_eq!(forgotten, 1);
+    }
+
+    #[test]
+    fn a_layer_gone_before_its_being_here_was_sent_cancels_both() {
+        let (left, forgotten) = coalesced(vec![here("lyr_a"), transition("mch_a"), gone("lyr_a")]);
+        assert_eq!(left, vec![transition("mch_a").reported]);
+        assert_eq!(forgotten, 2);
+        let (left, forgotten) = coalesced(vec![here("lyr_b"), gone("lyr_a")]);
+        assert_eq!(
+            left,
+            vec![here("lyr_b").reported, gone("lyr_a").reported],
+            "a gone of another layer, or one whose here was sent already, is sent"
+        );
+        assert_eq!(forgotten, 0);
+    }
+
+    #[test]
+    fn regions_facts_and_what_someone_waits_on_keep_their_place() {
+        let (left, forgotten) = coalesced(vec![
+            regions("mch_a", "lyr_1"),
+            transition("mch_a"),
+            regions("mch_a", "lyr_2"),
+            transition("mch_a"),
+        ]);
+        assert_eq!(left.len(), 4, "every one is sent, in its order");
+        assert_eq!(forgotten, 0);
+        let (answer, _) = tokio::sync::oneshot::channel();
+        let awaited = Queued {
+            done: Some(answer),
+            ..waiting_words("mch_a", "someone waits on this")
+        };
+        let (left, forgotten) = coalesced(vec![awaited, waiting_words("mch_a", "later")]);
+        assert_eq!(left.len(), 2, "what someone waits on is not replaced");
+        assert_eq!(forgotten, 0);
     }
 }

@@ -11,7 +11,6 @@ use tokio_stream::wrappers::ReceiverStream;
 use virtax_client::Link;
 use virtax_client::api::inside as api;
 use virtax_client::api::inside::inside_client::InsideClient;
-use virtax_cluster::proto::Placed;
 
 use crate::Ran;
 use crate::completion::{self, Thing};
@@ -290,25 +289,38 @@ pub struct Logs {
 
 impl Logs {
     pub async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::LogsRequest {
+        let mut request = api::LogsRequest {
             machine: self.machine,
             follow: self.follow.then_some(true),
             tail: self.tail,
         };
         let mut interrupt = listen_for(SignalKind::interrupt())?;
-        let mut lines = cx.control().await?.inside.logs(request).await?.into_inner();
+        let mut lines = cx
+            .control()
+            .await?
+            .inside
+            .logs(request.clone())
+            .await?
+            .into_inner();
         loop {
             tokio::select! {
-                line = lines.message() => match line? {
-                    Some(line) if cx.out.json => cx.out.item(json::of(&line, "virtax.control.inside.Line"), View::Nothing),
-                    Some(line) => {
+                line = lines.message() => match line {
+                    Ok(None) | Err(_) if self.follow => {
+                        // A followed log goes on from now: what was written while it was away is not repeated.
+                        tokio::time::sleep(crate::cluster::FOLLOW_AGAIN_AFTER).await;
+                        request.tail = Some(0);
+                        lines = cx.control().await?.inside.logs(request.clone()).await?.into_inner();
+                    }
+                    Err(status) => return Err(status.into()),
+                    Ok(Some(line)) if cx.out.json => cx.out.item(json::of(&line, "virtax.control.inside.Line"), View::Nothing),
+                    Ok(Some(line)) => {
                         let text = format!("{}\n", line.line);
                         match line.stream() {
                             api::line::Stream::Output => cx.out.bytes(text.as_bytes()),
                             api::line::Stream::Errors => stderr(text.as_bytes()),
                         }
                     }
-                    None => return Ok(0),
+                    Ok(None) => return Ok(0),
                 },
                 _ = interrupt.recv() => return Ok(INTERRUPTED),
             }
@@ -532,8 +544,6 @@ impl Call {
     }
 }
 
-const PLACED: &str = "virtax.cluster.Placed";
-
 #[derive(Args)]
 pub struct Env {
     #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
@@ -542,11 +552,11 @@ pub struct Env {
     pub inner: Inner,
 }
 
-pub fn environment_text(machine: &Placed) -> View {
+pub fn environment_text(machine: &virtax::Machine) -> View {
     let environment = machine
         .inside
         .as_ref()
-        .and_then(|inside| inside.environment.clone())
+        .map(|inside| inside.environment.clone())
         .unwrap_or_default();
     View::Text(format!(
         "The machine {} has {} variables, {} stores of variables and {} secret files.",
@@ -559,19 +569,15 @@ pub fn environment_text(machine: &Placed) -> View {
 
 impl Env {
     pub async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::EnvironmentRequest {
-            environment: Some(making::environment(&self.inner)?),
-            machine: self.machine,
-        };
+        let environment = making::environment(&self.inner)?;
         let machine = cx
-            .control()
+            .client()
             .await?
-            .inside
-            .environment(request)
-            .await?
-            .into_inner();
+            .machine(self.machine)
+            .set_environment(environment)
+            .await?;
         cx.out
-            .answer(json::of(&machine, PLACED), environment_text(&machine));
+            .answer(crate::machine::answer(&machine), environment_text(&machine));
         Ok(0)
     }
 }
@@ -586,7 +592,7 @@ pub struct GuestServices {
     pub services: Services,
 }
 
-pub fn services_text(machine: &Placed) -> View {
+pub fn services_text(machine: &virtax::Machine) -> View {
     let names: Vec<&str> = machine
         .inside
         .as_ref()
@@ -605,19 +611,15 @@ pub fn services_text(machine: &Placed) -> View {
 
 impl GuestServices {
     pub async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::ServicesRequest {
-            services: making::services(&self.names, &self.services)?,
-            machine: self.machine,
-        };
+        let services = making::services(&self.names, &self.services)?;
         let machine = cx
-            .control()
+            .client()
             .await?
-            .inside
-            .services(request)
-            .await?
-            .into_inner();
+            .machine(self.machine)
+            .set_services(services)
+            .await?;
         cx.out
-            .answer(json::of(&machine, PLACED), services_text(&machine));
+            .answer(crate::machine::answer(&machine), services_text(&machine));
         Ok(0)
     }
 }

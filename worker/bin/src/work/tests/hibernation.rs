@@ -20,6 +20,8 @@ use virtax_storage::engine::{PageSink, PageSource};
 use virtax_storage::storage_link_client::StorageLinkClient;
 
 use super::*;
+
+mod order;
 use crate::real::{Fitted, Real};
 
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -197,6 +199,16 @@ impl Memory for Memories {
             own,
         })
     }
+
+    fn write(&self, _: &str, _: u64, _: &[u8]) -> anyhow::Result<()> {
+        bail!("pages are not written here")
+    }
+
+    fn zero(&self, _: &str, _: u64, _: u64) -> anyhow::Result<()> {
+        bail!("pages are not written here")
+    }
+
+    fn unmap(&self, _: &str) {}
 
     fn receive(&self, layer: &MemoryLayerName, size: u64) -> anyhow::Result<Received> {
         let mut kept = self.kept.lock().unwrap();

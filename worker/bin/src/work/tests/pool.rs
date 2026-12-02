@@ -21,6 +21,9 @@ use super::*;
 use crate::real::{Fitted, Real};
 use crate::state::{AnyLayer, PIECE, Stretch};
 
+mod held_back;
+mod pile;
+
 const PATIENCE: Duration = Duration::from_secs(120);
 const P0: u64 = 4 * PIECE;
 const P1: u64 = PIECE;

@@ -19,7 +19,7 @@ import { Describe } from "../describe";
 import { PointMark } from "../marks";
 import { close, go } from "../places";
 import { called, shortened } from "../words";
-import { pointActions } from "./actions";
+import { pointActions, startsMachines } from "./actions";
 
 type Frozen = { name: BlockName; disk: DiskId; mountAt?: string };
 
@@ -37,6 +37,10 @@ function taken(id: PointId): boolean {
 
 const never = <T,>(): Promise<T> => new Promise<T>(() => {});
 
+export function stillComing(point: Point): boolean {
+  return !point.ready && point.failed === undefined;
+}
+
 export function PointSheet({ id }: { id: PointId }) {
   const point = useKept(() => api.point.get({ point: id }), about.point, [id]);
   const [describing, setDescribing] = useState<boolean>(() => taken(id));
@@ -47,7 +51,7 @@ export function PointSheet({ id }: { id: PointId }) {
   const of = shown?.of;
   const owner = useKept(() => (of === undefined ? never<Awaited<ReturnType<typeof api.machine.get>>>() : api.machine.get({ machine: of })), about.machine, [of]);
   const networks = useKept(() => api.network.list({}), about.network, []);
-  const waiting = shown !== undefined && !shown.ready;
+  const waiting = shown !== undefined && stillComing(shown);
   useEffect(() => {
     if (waiting) settled(() => api.point.ready({ point: id }));
   }, [waiting, id]);
@@ -91,9 +95,11 @@ export function PointSheet({ id }: { id: PointId }) {
       actions={
         shown && (
           <>
-            <Button emphasis="primary" does={() => go({ at: "machines", open: { new: { point: id } } })}>
-              New machine from this point
-            </Button>
+            {startsMachines(shown) && (
+              <Button emphasis="primary" does={() => go({ at: "machines", open: { new: { point: id } } })}>
+                New machine from this point
+              </Button>
+            )}
             <ActionMenu actions={pointActions(shown, () => setDescribing(true))} />
           </>
         )
@@ -102,6 +108,14 @@ export function PointSheet({ id }: { id: PointId }) {
     >
       <div className="flex flex-col gap-xl">
         <Behind since={point.behind} />
+        {shown?.failed !== undefined && (
+          <Callout tone="problem" title="This point could not be kept">
+            <div className="flex flex-col gap-xs">
+              <p>{shown.failed}</p>
+              <p>It will never become ready. Remove it, and capture the machine again.</p>
+            </div>
+          </Callout>
+        )}
         {waiting && (
           <Callout tone="note" title="On its worker only, for now">
             For now it can only be used on its own worker. Once it is in the pool, any worker can.

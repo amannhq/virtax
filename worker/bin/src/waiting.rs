@@ -9,6 +9,8 @@ use crate::names::MachineId;
 pub enum Source {
     /// The worker cannot make the machine as the state wants it.
     Worker,
+    /// A block of the machine cannot be had back from the storage server.
+    Lost,
     /// A guest service of the machine cannot be started.
     GuestServices,
     /// A net or a disk cannot be given to the running machine or taken from it.
@@ -24,6 +26,9 @@ pub enum Source {
     /// The cluster refused a place in the pool the worker had granted for one
     /// of the machine's layers: what was written there is not safe.
     Pool,
+    /// A disk's writes wait for what the disk holds in the pool to come
+    /// within its bound.
+    PoolRoom,
 }
 
 const BETWEEN: &str = "; ";
@@ -124,7 +129,6 @@ pub fn holds(machine: &MachineId, source: Source) -> bool {
 }
 
 /// What `source` says holds `machine` back.
-#[cfg(test)]
 pub fn reason(machine: &MachineId, source: Source) -> Option<String> {
     waiting()
         .reasons
