@@ -88,7 +88,7 @@ while :; do
     status=$?
     if [ $status -ne 0 ]; then
         said=$(cat "$out" "$err")
-        if grep -qiE 'unavailable|connection refused|no leader|transport error|error trying to connect|connection reset|broken pipe|tcp connect' <<<"$said" && [ $((SECONDS - began)) -lt 30 ]; then
+        if grep -qiE 'unavailable|connection refused|no leader|transport error|error trying to connect|connection reset|broken pipe|tcp connect|broke before it answered' <<<"$said" && [ $((SECONDS - began)) -lt 30 ]; then
             [ -n "$away" ] || { printf '%s %s: %s
 ' "$(date -u +%H:%M:%S)" "${words[*]:0:3}" "$(head -n 1 <<<"$said")" >>"$state/control-away"; away=1; }
             sleep 0.5
@@ -628,7 +628,7 @@ step_point_after_hibernating_again() {
     until_phase "$name" running || return 1
     verify "$name" "a second wake" same || return 1
     destroy "$name" || return 0
-    from_point "$name" "$point" "$(cat "$state/$name.point_freezes" 2>/dev/null || echo 0)" || return 0
+    made_again "$name" from_point "$name" "$point" "$(cat "$state/$name.point_freezes" 2>/dev/null || echo 0)" || return 0
     until_phase "$name" running || return 1
     record point-captured-hibernated-then-hibernated-again-and-started "$name" "$(took "$started")" ok
     verify "$name" "a start from the point $point captured while it was hibernated, after it woke and hibernated again" restored
@@ -656,17 +656,33 @@ step_restore() {
     point=$(cat "$state/$name.point")
     started=$(now)
     destroy "$name" || return 0
-    from_point "$name" "$point" "$(cat "$state/$name.point_freezes" 2>/dev/null || echo 0)" || return 0
+    made_again "$name" from_point "$name" "$point" "$(cat "$state/$name.point_freezes" 2>/dev/null || echo 0)" || return 0
     until_phase "$name" running || return 1
     record destroy-and-restore-from-its-point "$name" "$(took "$started")" ok
     verify "$name" "a restore from its point $point" restored
+}
+
+# Makes a removed machine again: a create the cluster refuses (no room during a drain, say) is asked again
+# every 30 s for 5 minutes; past that the name is set aside with the words, never left on a removed machine.
+made_again() {
+    local name=$1 tries
+    shift
+    for tries in $(seq 10); do
+        "$@" && return 0
+        [ -e "$state/stop" ] && break
+        sleep 30
+    done
+    echo "$name" >>"$state/kept"
+    touch "$state/$name.aside"
+    known="" damage="" failed "$name could not be made again within 5 minutes after it was removed: $(tail -n 1 "$state/refusals" | cut -c1-200)"
+    return 1
 }
 
 step_recreate_image() {
     local name=$1 started
     started=$(now)
     destroy "$name" || return 0
-    create "$name" "${workers[$((RANDOM % ${#workers[@]}))]}" "$(cat "$state/$name.size")" "$(cat "$state/$name.seed")" || return 0
+    made_again "$name" create "$name" "${workers[$((RANDOM % ${#workers[@]}))]}" "$(cat "$state/$name.size")" "$(cat "$state/$name.seed")" || return 0
     cp "$state/$name.own_sha" "$state/$name.sha"
     rm -f "$state/$name.point"
     until_phase "$name" running || return 1
@@ -678,7 +694,7 @@ step_recreate_golden() {
     local name=$1 started
     started=$(now)
     destroy "$name" || return 0
-    from_point "$name" "$golden" "$(cat "$state/soak-golden.point_freezes")" || return 0
+    made_again "$name" from_point "$name" "$golden" "$(cat "$state/soak-golden.point_freezes")" || return 0
     cp "$state/golden.sha" "$state/$name.sha"
     rm -f "$state/$name.point"
     until_phase "$name" running || return 1
