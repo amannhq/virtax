@@ -82,3 +82,49 @@ fn a_save_of_memory_beside_disks_pushing_on_a_slow_pool() {
     );
     engine.stop();
 }
+
+#[test]
+#[ignore = "measures the latency of random 4 KiB writes while the layer's cleaner and checkpoints work"]
+fn random_writes_while_the_layer_is_cleaned() {
+    let seconds: u64 = std::env::var("VIRTAX_MEASURE_SECONDS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(20);
+    let size = 1024 * MIB;
+    let place = Place::new(8192 * MIB, 64 * MIB, 2 * MIB);
+    place
+        .record
+        .put("w", size, &[], Some("w-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("w")).expect("warm");
+    let fill = pattern(3, 4 * MIB as usize);
+    for step in 0..size / (4 * MIB) {
+        disk.write(step * 4 * MIB, &fill).expect("a write");
+    }
+    let block = pattern(4, 4096);
+    let mut seed = 99u64;
+    let mut took = Vec::new();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(seconds) {
+        seed = next(seed);
+        let at = (seed >> 12) % (size / 4096) * 4096;
+        let one = Instant::now();
+        disk.write(at, &block).expect("a write");
+        took.push(one.elapsed());
+    }
+    let count = took.len();
+    took.sort();
+    let at = |p: f64| took[((count as f64 * p) as usize).min(count - 1)];
+    println!(
+        "{count} random 4 KiB writes in {seconds} s ({:.0} a second): p50 {:?} p99 {:?} p99.9 {:?} max {:?}; the log's map has {} runs",
+        count as f64 / seconds as f64,
+        at(0.5),
+        at(0.99),
+        at(0.999),
+        took[count - 1],
+        engine
+            .log_stats(&LayerName::from("w-0"))
+            .map_or(0, |stats| stats.live.len())
+    );
+    engine.stop();
+}

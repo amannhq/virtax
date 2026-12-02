@@ -92,10 +92,38 @@ struct Refs {
 }
 
 #[derive(Debug)]
+/// A copy of the layer's map for a checkpoint. The copy is taken a piece at
+/// a time while writes go on, so it holds the map as it was at `end`, with
+/// some of what was written after `end` and before `safe` already in it:
+/// replaying the log from `end` puts every one of those writes in place
+/// again, in order. It is written only once the pool has the log up to
+/// `safe`, so every place it names is there.
 struct Snapshot {
     extents: Vec<Extent>,
     end: u64,
     seq: u64,
+    safe: u64,
+}
+
+/// How many runs a checkpoint copies of the map while it holds the map's
+/// lock: the longest a write waits for a checkpoint.
+const SNAPSHOT_PIECE: usize = 4096;
+
+fn copied(layer: &Layer) -> Vec<Extent> {
+    let mut all = Vec::new();
+    let mut after = 0;
+    loop {
+        let (piece, next) = layer
+            .map
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extents_from(after, SNAPSHOT_PIECE);
+        all.extend(piece);
+        match next {
+            Some(next) => after = next,
+            None => return all,
+        }
+    }
 }
 
 /// What a layer's log holds, and how much of each of its segments a read can
@@ -835,30 +863,37 @@ pub fn newest_checkpoint(
 /// its end: with the log on this worker's disk synced through that end
 /// first, then into the pool, then onto this worker's disk.
 fn checkpoint(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
-    let due = {
+    let begun = {
         let log = layer.log();
         if log.phase != Phase::Live || log.dropped {
             return;
         }
+        let held = layer.checkpoints();
+        let runs = layer
+            .map
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        let stream = BLOCK_U64 + runs as u64 * EXTENT_BYTES as u64;
+        let gap = shared.segment.max(4 * stream);
+        let throttled = layer.throttled.load(std::sync::atomic::Ordering::Acquire);
+        let due = log.end.saturating_sub(held.at) >= gap || (throttled && log.end > held.at);
+        (held.pending.is_none() && due).then_some((log.end, log.seq))
+    };
+    if let Some((end, seq)) = begun {
+        let extents = copied(layer);
+        let safe = layer.log().end;
+        layer.checkpoints().pending = Some(Snapshot {
+            extents,
+            end,
+            seq,
+            safe,
+        });
+    }
+    let due = {
         let mut held = layer.checkpoints();
-        if held.pending.is_none() {
-            let map = layer
-                .map
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let stream = BLOCK_U64 + map.len() as u64 * EXTENT_BYTES as u64;
-            let gap = shared.segment.max(4 * stream);
-            let throttled = layer.throttled.load(std::sync::atomic::Ordering::Acquire);
-            if log.end.saturating_sub(held.at) >= gap || (throttled && log.end > held.at) {
-                held.pending = Some(Snapshot {
-                    extents: map.extents(),
-                    end: log.end,
-                    seq: log.seq,
-                });
-            }
-        }
         match &held.pending {
-            Some(snapshot) if snapshot.end <= pushed => held.pending.take(),
+            Some(snapshot) if snapshot.safe <= pushed => held.pending.take(),
             Some(_) | None => None,
         }
     };
@@ -891,7 +926,7 @@ fn write_checkpoint(
 ) -> Result<u8, EngineError> {
     let since = layer.checkpoints().at.max(layer.store.local_from());
     let first = layer.store.ordinal(since);
-    let last = layer.store.ordinal(snapshot.end.saturating_sub(1));
+    let last = layer.store.ordinal(snapshot.safe.saturating_sub(1));
     for ordinal in first..=last {
         if u64::from(ordinal + 1) * shared.segment > layer.store.local_from()
             && layer.store.has_ordinal(ordinal)
@@ -1226,10 +1261,7 @@ fn clean_segment(
         .map
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .extents()
-        .into_iter()
-        .filter(|extent| extent.place.is_some_and(|at| at >= from && at < to))
-        .collect();
+        .extents_placed(from, to);
     let mut moved = 0;
     let mut data = Vec::new();
     let mut moving = Vec::new();
