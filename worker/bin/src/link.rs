@@ -889,7 +889,7 @@ mod tests {
             self.local.node()
         }
 
-        fn state(&self) -> State {
+        fn state(&self) -> Arc<State> {
             self.local.state()
         }
 

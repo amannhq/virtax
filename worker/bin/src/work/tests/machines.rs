@@ -242,15 +242,15 @@ impl Cluster for Slowly {
         self.local.node()
     }
 
-    fn state(&self) -> State {
-        let mut state = self.local.state();
+    fn state(&self) -> Arc<State> {
+        let mut state = State::clone(&self.local.state());
         for change in self.pending.lock().unwrap().iter() {
             let _ = state.apply(change);
         }
-        state
+        Arc::new(state)
     }
 
-    fn agreed(&self) -> State {
+    fn agreed(&self) -> Arc<State> {
         self.local.state()
     }
 
