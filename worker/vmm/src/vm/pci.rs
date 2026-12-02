@@ -39,6 +39,12 @@ pub trait Function: Send {
     fn queues(&self) -> usize {
         0
     }
+    /// Whether what serves the function was lost and could not be had back.
+    fn lost(&self) -> bool {
+        false
+    }
+    /// Sets the function going again after the link to what serves it broke.
+    fn repair(&mut self) {}
 }
 
 pub struct Config {
@@ -251,6 +257,31 @@ impl Root {
                     .map_err(|_| anyhow::anyhow!("joining a device panicked"))?
             })
         })
+    }
+
+    /// The names of the functions whose backends were lost and could not be
+    /// had back.
+    pub fn lost(&self) -> Vec<String> {
+        self.functions
+            .iter()
+            .flatten()
+            .filter(|function| function.lost())
+            .map(|function| function.label().name.clone())
+            .collect()
+    }
+
+    /// Tries again each function whose backend was lost.
+    pub fn repair_lost(&mut self) {
+        for function in self.functions().filter(|function| function.lost()) {
+            function.repair();
+        }
+    }
+
+    /// Sets the function in `slot` going again after its link broke.
+    pub fn repair(&mut self, slot: usize) {
+        if let Some(Some(function)) = self.functions.get_mut(slot) {
+            function.repair();
+        }
     }
 
     /// The name and queue count of each function of `kind`.

@@ -73,6 +73,10 @@ pub const store = struct {
     extern fn virtax_store_drop(of: *Store, index: u64, page: *Page) bool;
     extern fn virtax_store_next_page(of: *Store, index: *u64) bool;
     extern fn virtax_store_read(of: *Store, index: u64, bounce: *Page) ?*Page;
+    extern fn virtax_store_set(of: *Store, index: u64, page: *Page) c_int;
+    extern fn virtax_store_unzero(of: *Store, index: u64, page: *Page) ?*Page;
+    pub const set = virtax_store_set;
+    pub const unzero = virtax_store_unzero;
     pub const new = virtax_store_new;
     pub const free = virtax_store_free;
     pub const get = virtax_store_get;
@@ -95,6 +99,8 @@ pub const page = struct {
     extern fn virtax_page_copy(to: *Page, from: *Page) void;
     extern fn virtax_page_put(put: *Page) void;
     extern fn virtax_page_to_user(to: u64, page: *Page) c_int;
+    extern fn virtax_page_from_user(page: *Page, from: u64) c_int;
+    pub const fromUser = virtax_page_from_user;
     extern fn virtax_page_is_zero(page: *Page) bool;
     extern fn virtax_resched() void;
     pub const toUser = virtax_page_to_user;

@@ -4,9 +4,9 @@ import type { EfiImage, EfiResume, Images, OciImage, OciResume } from "../image.
 import type { Network, Networks } from "../network.js";
 import type { EfiPoint, OciPoint } from "../point.js";
 import type { RegistryCredential } from "../registry.js";
-import type { SecretRef, SecretStore, Secrets } from "../secret.js";
+import type { Secret, SecretRef, SecretStore, Secrets } from "../secret.js";
 import { VirtaxError } from "../errors.js";
-import { bytes, describing, described, matching, present, ref } from "./convert.js";
+import { bytes, describing, described, matching, present, ref, time } from "./convert.js";
 import { inward, outward } from "./ids.js";
 import { mac, secretRefIn, type Machines$ } from "./machines.js";
 import { passwordIn } from "./registries.js";
@@ -181,6 +181,15 @@ export class Images$ implements Images {
   }
 }
 
+function secretOut(wire: W): Secret {
+  return {
+    store: outward("store", wire["store"]),
+    name: wire["name"],
+    ...(present(wire, "set") && wire["set"] ? { set: time(wire["set"]) } : {}),
+    usedBy: wire["used_by"] ?? [],
+  };
+}
+
 export function storeOut(wire: W): SecretStore {
   return { ...described(wire), id: outward("store", wire["id"]), secrets: [...(wire["secrets"] ?? [])] };
 }
@@ -226,6 +235,14 @@ export class Secrets$ implements Secrets {
 
   async remove(secret: SecretRef): Promise<void> {
     await this.wire.unary("Secret", "Remove", { secret: secretRefIn(secret) });
+  }
+
+  async get(secret: SecretRef): Promise<Secret> {
+    return secretOut(await this.wire.unary("Secret", "Get", { secret: secretRefIn(secret) }));
+  }
+
+  async list(store: Ref<SecretStore>): Promise<Secret[]> {
+    return ((await this.wire.unary("Secret", "List", { store: inward("store", ref(store)) }))["secrets"] ?? []).map(secretOut);
   }
 
   ref(store: Ref<SecretStore>, name: SecretName): SecretRef {

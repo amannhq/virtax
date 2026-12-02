@@ -9,7 +9,7 @@ use crate::abi::{self, Plain};
 use crate::failures::{
     CreateFailure, Error, ExportFailure, ForgetFailure, FreezeFailure, LayerExists, LayerInUse,
     LayerIncomplete, MergeFailure, NoSuchLayer, NoSuchRegion, NotShared, NotTogether, RegionInUse,
-    RemoveFailure, Unencodable, unknown,
+    RemoveFailure, Unencodable, WriteFailure, unknown,
 };
 use crate::names::{MemoryLayerName, MemoryName, RegionName, decoded};
 use crate::pages::{Pages, counted, listed};
@@ -308,6 +308,63 @@ impl Control {
         }
         zeros.truncate(usize::try_from(argument.count).map_err(|_| io::ErrorKind::InvalidData)?);
         Ok(Ok(zeros.iter().map(Pages::decode).collect()))
+    }
+
+    /// Puts `bytes` into the region's own layer from `from` on, in place of
+    /// whatever it had there, and marks those pages written. Only while no
+    /// vmm runs the region's machine: while its memory is taken this is
+    /// refused. Several callers may write disjoint runs at once.
+    pub fn write(
+        &self,
+        region: &RegionName,
+        from: Bytes,
+        bytes: &[u8],
+    ) -> io::Result<Result<Bytes, WriteFailure>> {
+        if bytes.is_empty() {
+            return Ok(Ok(Bytes(0)));
+        }
+        self.laid(
+            region,
+            from,
+            bytes.len() as u64,
+            bytes.as_ptr().addr() as u64,
+        )
+    }
+
+    /// Makes the run read as zeros from now on, whatever the layers below
+    /// the region's own layer hold, as [`Control::write`] does for bytes.
+    pub fn write_zeros(
+        &self,
+        region: &RegionName,
+        pages: Pages,
+    ) -> io::Result<Result<Bytes, WriteFailure>> {
+        self.laid(region, pages.from, pages.size.0, 0)
+    }
+
+    fn laid(
+        &self,
+        region: &RegionName,
+        from: Bytes,
+        size: u64,
+        buffer: u64,
+    ) -> io::Result<Result<Bytes, WriteFailure>> {
+        if !from.0.is_multiple_of(PAGE) || !size.is_multiple_of(PAGE) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut argument = abi::Write::zeroed();
+        argument.region = region.encode();
+        argument.from = from.0;
+        argument.size = size;
+        argument.buffer = buffer;
+        // SAFETY: the argument is the struct this ioctl takes; a buffer it points at holds size bytes and lives through the call.
+        unsafe { abi::write(self.0.as_raw_fd(), &mut *argument) }?;
+        let region = region.clone();
+        Ok(match argument.failure {
+            abi::NONE => Ok(Bytes(argument.written)),
+            abi::NO_SUCH_REGION => Err(WriteFailure::NoSuchRegion(NoSuchRegion { region })),
+            abi::REGION_IN_USE => Err(WriteFailure::RegionInUse(RegionInUse { region })),
+            other => return Err(unknown(other)),
+        })
     }
 
     pub fn receive(

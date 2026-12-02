@@ -627,7 +627,7 @@ async fn found_again<C: Cluster, P: Processes>(
         .cloned()?;
     let mut orders = crate::vmm::orders(&socket);
     match holding(&mut orders).await {
-        Ok(Holding::Machine(held, phase, has, boots)) if held == *id => {
+        Ok(Holding::Machine(held, phase, has, boots, _)) if held == *id => {
             Some(found_running(socket, orders, phase, has, boots))
         }
         Ok(_) | Err(_) => None,
@@ -705,7 +705,27 @@ fn refused(what: &'static str) -> impl FnOnce(tonic::Status) -> anyhow::Error {
 
 enum Holding {
     Nothing,
-    Machine(MachineId, Phase, alter::Has, u64),
+    Machine(MachineId, Phase, alter::Has, u64, Vec<String>),
+}
+
+/// Shows the blocks of machine `id` its vmm cannot get back from the storage
+/// server as the machine's trouble: an error when they change, and its
+/// waiting reason for as long as they are lost.
+fn say_lost(id: &MachineId, lost: &[String]) {
+    if lost.is_empty() {
+        waiting::over(id, waiting::Source::Lost);
+        return;
+    }
+    let why = format!(
+        "its block{} {} cannot be had back from the storage server: the machine gets no answer from {}",
+        if lost.len() == 1 { "" } else { "s" },
+        lost.join(", "),
+        if lost.len() == 1 { "it" } else { "them" },
+    );
+    if waiting::reason(id, waiting::Source::Lost).as_deref() != Some(why.as_str()) {
+        tracing::error!(%id, ?lost, "{why}");
+    }
+    waiting::says(id, waiting::Source::Lost, why);
 }
 
 async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
@@ -722,6 +742,7 @@ async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
                 phase(busy.phase)?,
                 alter::Has::from(&held),
                 busy.boots,
+                busy.lost,
             )
         }
         Some(vmm::holding_answer::Holding::Spare(_)) | None => Holding::Nothing,
@@ -910,7 +931,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     self.shared.attach_vmm_telemetry(&socket, orders);
                     lock(&self.shared.spares).push(socket);
                 }
-                Ok(Holding::Machine(id, phase, has, boots)) => {
+                Ok(Holding::Machine(id, phase, has, boots, _)) => {
                     tracing::info!(%id, %phase, socket = %socket.display(), "found a machine running");
                     self.shared.attach_vmm_telemetry(&socket, orders.clone());
                     self.shared.sockets_insert(&id, &socket);
@@ -2538,9 +2559,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             return;
         };
         match holding(&mut running.orders).await {
-            Ok(Holding::Machine(held, phase, has, boots)) if held == *id => {
+            Ok(Holding::Machine(held, phase, has, boots, lost)) if held == *id => {
                 running.phase = phase;
                 running.has = has;
+                say_lost(id, &lost);
                 if boots != running.boots {
                     tracing::info!(%id, boots, "the machine restarted itself; init is told everything again");
                     running.boots = boots;
@@ -2909,6 +2931,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 );
                 let started = Instant::now();
                 let res = async {
+                    self.warm(&wanted.disks)
+                        .await
+                        .context("its disks are not ready to be resumed on")?;
                     self.order(Steer::Resume).await?;
                     self.alter(state, id, wanted).await;
                     self.tell(id, wanted);
@@ -5010,14 +5035,20 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
         }
-        if let Err(error) = self.warm(&wanted.disks).await {
-            tracing::error!(%id, "the volumes of a machine whose move was called off do not warm again: {error:#}");
-        }
-        if wanted.wanted == Phase::Running
-            && self.paused_here(id).await
-            && let Err(error) = self.order(Steer::Resume).await
-        {
-            tracing::error!(%id, "a machine whose move was called off does not resume: {error:#}");
+        let resumed = match self.warm(&wanted.disks).await {
+            Err(error) => Err(error.context("its disks are not ready here again")),
+            Ok(()) if wanted.wanted == Phase::Running && self.paused_here(id).await => {
+                self.order(Steer::Resume).await
+            }
+            Ok(()) => Ok(()),
+        };
+        if let Err(error) = resumed {
+            let why = format!(
+                "its move was called off and it does not run on here yet: {error:#}; it stays paused and is tried again"
+            );
+            tracing::error!(%id, "{why}");
+            waiting::says(id, waiting::Source::Worker, why);
+            self.report(id, Phase::Paused);
         }
         if let Some(mut peer) = self.parts.cluster.peer(to) {
             let (id, to, from) = (id.clone(), to.clone(), self.shared.node().0);

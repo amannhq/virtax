@@ -55,6 +55,9 @@ message Busy {
   AsBuilt built = 4;
   // Whether the machine is prepared and waits for its state.
   bool prepared = 5;
+  // The blocks whose link to the storage server went down while the machine
+  // ran and that the vmm could not get back; none in a sound machine.
+  repeated string lost = 6;
 }
 
 // What a vmm builds a machine as; a saved state only fits a machine built

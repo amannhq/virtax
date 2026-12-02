@@ -82,6 +82,7 @@ fn busy(held: &Held) -> proto::Busy {
         boots: held.boots,
         built,
         prepared: held.prepared.is_some(),
+        lost: held.vm.as_ref().map_or_else(Vec::new, Vm::lost),
     }
 }
 
@@ -199,6 +200,16 @@ fn sized(held: &mut Held) {
         held.machine.cpus = size.cpus;
         held.machine.memory = Bytes(size.memory);
     }
+}
+
+/// A machine that cannot run on because these blocks cannot be had back
+/// from the storage server.
+fn blocks_lost(lost: &[String]) -> Status {
+    cannot_start(format!(
+        "the block{} {} cannot be had back from the storage server",
+        if lost.len() == 1 { "" } else { "s" },
+        lost.join(", ")
+    ))
 }
 
 fn cannot_start(why: String) -> Status {
@@ -1066,7 +1077,10 @@ impl vmm_server::Vmm for Orders {
             let (Phase::Paused, Some(vm)) = (held.phase, &held.vm) else {
                 return Err(wrong_phase(held.phase));
             };
-            vm.resume();
+            if let Err(lost) = vm.resume() {
+                shared.publish(&holding);
+                return Err(blocks_lost(&lost));
+            }
             held.phase = Phase::Running;
             let reply = busy(held);
             shared.publish(&holding);
@@ -1535,3 +1549,6 @@ fn no_such_device(name: &str) -> Status {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod lost;
