@@ -2557,7 +2557,15 @@ fn remove_point(state: &mut proto::State, change: proto::RemovePoint) -> Applied
         .volumes
         .retain(|volume| !frozen.contains(volume.name.as_str()));
     state.taken.retain(|taken| taken.point != point.id);
-    state.carried.remove(&point.id);
+    if let Some(hidden) = state.carried.remove(&point.id)
+        && !state.carried.values().any(|other| *other == hidden)
+        && !state
+            .machines
+            .iter()
+            .any(|machine| machine.from.as_deref() == Some(hidden.as_str()))
+    {
+        state.taken.retain(|taken| taken.point != hidden);
+    }
     state.point_on.remove(&point.id);
     pool::release(state, &layers, pool::Release::Sealed);
     Ok(removed(point.id))
