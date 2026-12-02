@@ -405,6 +405,7 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
             let doing = match off.doing() {
                 virtax_cluster::proto::Doing::Move => machine_called_off::Doing::Move,
                 virtax_cluster::proto::Doing::Hibernation => machine_called_off::Doing::Hibernation,
+                virtax_cluster::proto::Doing::Start => machine_called_off::Doing::Start,
             };
             events.push(What::MachineCalledOff(MachineCalledOff {
                 machine: machine.clone(),

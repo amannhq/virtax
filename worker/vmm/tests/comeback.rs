@@ -174,6 +174,7 @@ impl Try {
             memory: None,
             files: [(boot, disk.display().to_string().into())].into(),
             state: None,
+            seen: None,
             assets: None,
         };
         let storage = Storage::new(
