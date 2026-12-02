@@ -27,6 +27,10 @@
 # SOAK_MACHINES (8), SOAK_MINUTES (10), SOAK_ACTORS (machines / 3, at least 3), SOAK_WAIT (60),
 # SOAK_SEED (1), SOAK_SIZE_MIN (256), SOAK_SIZE_MAX (1024), SOAK_DRAIN_EVERY (0),
 # SOAK_IMAGE (docker.io/library/python:3.12-alpine), SOAK_KEEP=1 leaves what was made.
+# SOAK_STEPS: the steps a machine may take, of hibernate wake pause resume stop start stop_start
+# capture_running capture_hibernated restore move move_paused recreate_image recreate_golden (all).
+# SOAK_DUMPS=HOST: on a failure the run's notes are copied there, to /tmp/walk-HHMM/.
+# A machine that fails is left in place, with its disks and points; the rest is removed.
 set -uo pipefail
 
 workers=("${1:-worker-1}")
@@ -41,6 +45,8 @@ size_min=${SOAK_SIZE_MIN:-256}
 size_max=${SOAK_SIZE_MAX:-1024}
 drain_every=${SOAK_DRAIN_EVERY:-0}
 image=${SOAK_IMAGE:-docker.io/library/python:3.12-alpine}
+allowed=" ${SOAK_STEPS:-hibernate wake pause resume stop start stop_start capture_running capture_hibernated restore move move_paused recreate_image recreate_golden} "
+dumps=${SOAK_DUMPS:-}
 state=$(mktemp -d /tmp/soak.XXXXXX)
 log=$state/ops
 for file in ops refusals failures seen known wakes wake-kinds waiting; do touch "$state/$file"; done
@@ -141,6 +147,7 @@ worker_lines() {
 
 stop_the_run() {
     local name=$1 id=$2 wanted=$3 got=$4 worker
+    echo "$name" >>"$state/kept"
     failed "$name ($id) is wanted $wanted and is '$got' after ${wait_for}s"
     {
         echo "== vx machine get $id"
@@ -242,6 +249,7 @@ verify() {
     echo "$start" >"$state/$name.start"
     echo "$counter" >"$state/$name.counter"
     if [ -n "$problems" ]; then
+        echo "$name" >>"$state/kept"
         failed "$name after $after:$problems"
         return 1
     fi
@@ -512,7 +520,12 @@ choose() {
     stopped) steps=(start start start start recreate_image recreate_golden) ;;
     *) return 1 ;;
     esac
-    echo "${steps[$((RANDOM % ${#steps[@]}))]}"
+    local allowed_steps=() one
+    for one in "${steps[@]}"; do
+        [[ "$allowed" == *" $one "* ]] && allowed_steps+=("$one")
+    done
+    [ ${#allowed_steps[@]} -gt 0 ] || return 1
+    echo "${allowed_steps[$((RANDOM % ${#allowed_steps[@]}))]}"
 }
 
 walk() {
@@ -565,12 +578,20 @@ drainer() {
 
 forget() {
     [ -n "${SOAK_KEEP:-}" ] && { say "SOAK_KEEP: what was made stays"; return; }
-    say "removing everything named soak-"
-    local id kind
-    for id in $(json machine list | jq -r '.machines[]? | select((.name // "") | startswith("soak-")) | .id'); do
+    local id kind kept_names="" name
+    for name in $(sort -u "$state/kept" 2>/dev/null); do kept_names="$kept_names $name"; done
+    say "removing everything named soak-${kept_names:+ but$kept_names, kept as they are}"
+    keep() {
+        local named=$1 one
+        for one in $kept_names; do
+            case "$named" in "$one" | "$one"-*) return 0 ;; esac
+        done
+        return 1
+    }
+    for id in $(json machine list | jq -r '.machines[]? | select((.name // "") | startswith("soak-")) | "\(.id) \(.name)"' | while read -r id name; do keep "$name" || echo "$id"; done); do
         "$vx" machine stop --force "$id" >/dev/null 2>&1
     done
-    for id in $(json machine list | jq -r '.machines[]? | select((.name // "") | startswith("soak-")) | .id'); do
+    for id in $(json machine list | jq -r '.machines[]? | select((.name // "") | startswith("soak-")) | "\(.id) \(.name)"' | while read -r id name; do keep "$name" || echo "$id"; done); do
         for _ in $(seq 120); do
             case "$(placed "$id" | cut -d' ' -f1)" in stopped | hibernated) break ;; esac
             sleep 1
@@ -578,7 +599,7 @@ forget() {
         "$vx" machine remove "$id" >/dev/null 2>&1 || say "could not remove machine $id"
     done
     for kind in point disk; do
-        for id in $(json "$kind" list | jq -r --arg k "${kind}s" '.[$k][]? | select((.name // "") | startswith("soak-")) | .id'); do
+        for id in $(json "$kind" list | jq -r --arg k "${kind}s" '.[$k][]? | select((.name // "") | startswith("soak-")) | "\(.id) \(.name)"' | while read -r id name; do keep "$name" || [ "$name" = soak-image ] && [ -n "$kept_names" ] || echo "$id"; done); do
             "$vx" "$kind" remove "$id" >/dev/null 2>&1 || say "could not remove $kind $id"
         done
     done
@@ -588,6 +609,7 @@ say "soak: $machines machines over ${workers[*]}, $minutes minutes, $actors acto
 base=$(json disk from-image "$image" --name soak-image | jq -r .id)
 "$vx" disk wait "$base" >/dev/null || { say "the image disk is not ready"; forget; exit 1; }
 
+if [[ "$allowed" == *" recreate_golden "* ]]; then
 echo $((256 << 20)) >"$state/soak-golden.size"
 echo $((seed * 1000 + 999)) >"$state/soak-golden.seed"
 create soak-golden "${workers[0]}" "$(cat "$state/soak-golden.size")" "$(cat "$state/soak-golden.seed")" || { forget; exit 1; }
@@ -599,6 +621,7 @@ captured soak-golden >/dev/null || { forget; exit 1; }
 golden=$(cat "$state/soak-golden.point")
 say "the golden point is $golden (sha256 $(cut -c1-16 "$state/golden.sha")…)"
 destroy soak-golden
+fi
 
 for n in $(seq "$machines"); do
     name=soak-$n
@@ -646,6 +669,10 @@ if [ -s "$state/failures" ]; then
     echo "failures:"
     cat "$state/failures"
     verdict=FAIL
+    if [ -n "$dumps" ]; then
+        where=/tmp/walk-$(date -u +%H%M)
+        ssh "$dumps" "mkdir -p $where" && scp -q -r "$state"/. "$dumps:$where/" && echo "the run's notes are on $dumps in $where"
+    fi
 else
     verdict=PASS
 fi
