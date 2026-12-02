@@ -118,6 +118,7 @@ impl crate::proto::workers_server::Workers for TakesPages {
     }
 }
 mod bounded;
+mod calledoff;
 mod disks;
 mod handover;
 mod hibernation;
@@ -459,11 +460,12 @@ impl States {
     }
 }
 
-/// Whether the stand-in vmms refuse to start their machine, and how many
-/// starts they were asked for.
+/// Whether the stand-in vmms refuse to start their machine or to resume it,
+/// and how many starts they were asked for.
 #[derive(Default)]
 struct StartsOf {
     refusing: std::sync::atomic::AtomicBool,
+    refusing_resume: std::sync::atomic::AtomicBool,
     asked: std::sync::atomic::AtomicUsize,
     /// The vmms are of a build that cannot be built ahead for a machine.
     old: std::sync::atomic::AtomicBool,
@@ -718,6 +720,15 @@ impl Vmm for FakeVmm {
     }
 
     async fn resume(&self, _: Request<vmm::ResumeRequest>) -> Result<Response<vmm::Busy>, Status> {
+        if self
+            .6
+            .refusing_resume
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Status::failed_precondition(
+                "the machine cannot start: block boot cannot be had back",
+            ));
+        }
         {
             let mut held = self.0.lock().unwrap();
             if held
