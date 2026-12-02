@@ -253,7 +253,7 @@ fn extents(file: &std::fs::File, len: u64) -> Vec<(u64, u64)> {
 }
 
 /// A file as the pool keeps it: its length, where its data is, then that
-/// data, with what the file system holds as holes left out.
+/// data, with its holes and its pages of zeros left out.
 fn packed(seen: &SeenFile) -> Result<(AssetsPart, Vec<u8>), EngineError> {
     use std::os::unix::fs::FileExt;
     let reading = || format!("reading the assets {}", seen.file.display());
@@ -264,7 +264,24 @@ fn packed(seen: &SeenFile) -> Result<(AssetsPart, Vec<u8>), EngineError> {
         .map_err(|_| EngineError::Invalid(format!("{:?} does not name assets", seen.assets)))?;
     let file = std::fs::File::open(&seen.file).map_err(io_error(reading()))?;
     let len = file.metadata().map_err(io_error(reading()))?.len();
-    let extents = extents(&file, len);
+    let mut data = Vec::new();
+    let mut extents: Vec<(u64, u64)> = Vec::new();
+    for (at, length) in self::extents(&file, len) {
+        let mut read = vec![0; length as usize];
+        file.read_exact_at(&mut read, at)
+            .map_err(io_error(reading()))?;
+        for (index, page) in read.chunks(BLOCK).enumerate() {
+            if page.iter().all(|byte| *byte == 0) {
+                continue;
+            }
+            let start = at + (index * BLOCK) as u64;
+            match extents.last_mut() {
+                Some((from, length)) if *from + *length == start => *length += page.len() as u64,
+                _ => extents.push((start, page.len() as u64)),
+            }
+            data.extend_from_slice(page);
+        }
+    }
     let mut bytes = Vec::new();
     bytes.extend_from_slice(PACKED);
     bytes.extend_from_slice(&len.to_le_bytes());
@@ -274,12 +291,7 @@ fn packed(seen: &SeenFile) -> Result<(AssetsPart, Vec<u8>), EngineError> {
         bytes.extend_from_slice(&length.to_le_bytes());
     }
     bytes.resize(bytes.len().next_multiple_of(BLOCK), 0);
-    for (at, length) in &extents {
-        let start = bytes.len();
-        bytes.resize(start + *length as usize, 0);
-        file.read_exact_at(&mut bytes[start..], *at)
-            .map_err(io_error(reading()))?;
-    }
+    bytes.extend_from_slice(&data);
     bytes.resize(bytes.len().next_multiple_of(BLOCK), 0);
     let part = AssetsPart {
         name,

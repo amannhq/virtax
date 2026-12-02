@@ -169,7 +169,7 @@ fn unseen(error: Unseen) -> Status {
 /// The assets a state named `taken` was taken on: the handed ones, the ones
 /// made from the machine's directories, or the ones this worker kept under
 /// that name, whichever is the very same; never others.
-fn carried(
+pub fn carried(
     fittings: &Fittings,
     taken: &SeenName,
     cache: &std::path::Path,
