@@ -529,6 +529,10 @@ impl Cluster for Real {
             .lock()
             .expect("the grants are not poisoned")
             .clone();
+        // A grant this worker made is kept here only until the view holds it:
+        // from then on the view says whether the place is in use, and a place
+        // given back may be granted again.
+        granted.retain(|place| !state.occupied.contains(place));
         let placed = match layer {
             AnyLayer::Disk(name) => {
                 state.layers.entry(name.clone()).or_insert_with(|| Layer {
@@ -1335,6 +1339,7 @@ mod tests {
                     },
                 ],
                 open: None,
+                held: None,
             }],
             segments: vec![cluster::Segment {
                 on: "storage-1".into(),
@@ -1482,6 +1487,7 @@ mod tests {
                 },
             ],
             open: None,
+            held: None,
         }
     }
 
@@ -1683,6 +1689,7 @@ mod tests {
                 is: chain_layer::Is::Live.into(),
             }],
             open: None,
+            held: None,
         }
     }
 

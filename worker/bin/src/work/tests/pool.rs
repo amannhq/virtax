@@ -628,3 +628,70 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
 
     pool.down().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_whose_segments_come_and_go_grants_again_where_they_were_given_back() {
+    let pool = Pool::up(1).await;
+    pool.until(
+        "worker-1, started with nothing, is handed a piece",
+        |pool| pool.held("worker-1") == PIECE,
+    )
+    .await;
+    pool.propose(cluster::change::Change::CreateDisk(cluster::CreateDisk {
+        id: "dsk-c".into(),
+        made: None,
+        size: 8 << 30,
+        described: None,
+        live: "dsk-c-live".into(),
+        base: "dsk-c-base".into(),
+    }))
+    .await;
+    pool.until("the disk is made", |pool| {
+        let agreed = pool.agreed();
+        !agreed.making.iter().any(|making| making.disk == "dsk-c")
+            && agreed.volumes.iter().any(|volume| volume.name == "dsk-c")
+    })
+    .await;
+    let writer = Arc::clone(&pool.workers[1]);
+    let live = LayerName::from("dsk-c-live");
+    let layer = AnyLayer::Disk(live.clone());
+    let per_round = 400usize;
+    let mut granted = 0usize;
+    let mut given_back: Vec<(crate::names::PoolVolumeName, u64)> = Vec::new();
+    for _ in 0..4 {
+        let mut placed = Vec::new();
+        for _ in 0..per_round {
+            let segment = writer
+                .grant(&layer)
+                .await
+                .expect("a place given back is granted again");
+            placed.push((segment.on, segment.at));
+            granted += 1;
+        }
+        if !given_back.is_empty() {
+            assert!(
+                placed.iter().any(|place| given_back.contains(place)),
+                "a place given back is granted again in the same place"
+            );
+        }
+        given_back.clone_from(&placed);
+        writer
+            .decide(crate::state::Change::GivenBack {
+                layer: live.clone(),
+                segments: placed,
+                by: crate::names::NodeName::from("worker-1"),
+            })
+            .await
+            .expect("the cluster takes what is given back");
+    }
+    assert!(
+        granted as u64 > PIECE / virtax_storage::engine::SEGMENT,
+        "more grants than the piece has segments: {granted}"
+    );
+    assert_eq!(
+        pool.held("worker-1"),
+        PIECE,
+        "the worker needed no more room than one piece"
+    );
+    pool.down().await;
+}
