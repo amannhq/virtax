@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use virtax_machine::Bytes;
 use virtax_storage::engine::{
     AnyLayer, Asking, Chain, Cluster, Disk, DiskError, Engine, EngineConfig, EngineError, FilePool,
-    InUse, LayerName, LocalLayer, MemoryLayerName, NoSuchLayer, NoSuchPoint, NoSuchVolume,
-    NodeName, PageSink, PageSource, Pages, PointId, PoolFailure, PoolFull, PoolIo, PoolName,
-    ReadDone, Readability, Refused, Segment, Told, Use, Volume, VolumeName, WriteDone, readability,
+    InUse, LOG_BOUND_PERCENT, LayerName, LocalLayer, MemoryLayerName, NoSuchLayer, NoSuchPoint,
+    NoSuchVolume, NodeName, PageSink, PageSource, Pages, PointId, PoolFailure, PoolFull, PoolIo,
+    PoolName, ReadDone, Readability, Refused, Segment, Told, Use, Volume, VolumeName, WriteDone,
+    readability,
 };
 
 const MIB: u64 = 1 << 20;
@@ -997,7 +998,7 @@ fn a_region_written_over_and_over_keeps_the_log_near_what_its_map_reaches() {
     assert!(!found.given_back.is_empty(), "{found:?}");
     let in_the_pool = held(&place.record, "v-0") as u64 * 4 * MIB;
     assert!(
-        in_the_pool <= reached + reached / 4 + 12 * 4 * MIB,
+        in_the_pool <= reached / 100 * LOG_BOUND_PERCENT + 12 * 4 * MIB,
         "the pool holds {in_the_pool} bytes of the log for {reached} a read reaches; {found:?}"
     );
     assert!(
@@ -1050,7 +1051,7 @@ fn a_region_written_over_and_over_keeps_the_log_near_what_its_map_reaches() {
 }
 
 #[test]
-fn a_full_disk_written_over_at_random_keeps_its_log_within_a_quarter_over_what_it_holds() {
+fn a_full_disk_written_over_at_random_keeps_its_log_within_its_bound_over_what_it_holds() {
     let place = Place::new(1024 * MIB, 4 * MIB, 2 * MIB);
     let size = 64 * MIB;
     place
@@ -1078,7 +1079,7 @@ fn a_full_disk_written_over_at_random_keeps_its_log_within_a_quarter_over_what_i
             most = most.max(in_the_pool);
             let holding = found.live.len() as u64 * 4 * MIB;
             assert!(
-                holding <= reached + reached / 4 + 5 * 4 * MIB,
+                holding <= reached / 100 * LOG_BOUND_PERCENT + 5 * 4 * MIB,
                 "after {round} writes the log's segments that a read reaches come to {} MiB for {} MiB it reaches",
                 holding / MIB,
                 reached / MIB
@@ -1100,11 +1101,11 @@ fn a_full_disk_written_over_at_random_keeps_its_log_within_a_quarter_over_what_i
 
 /// The most the pool holds of a live layer's log whose map reaches `reached`
 /// bytes, as the engine bounds it: segments holding what a read reaches, at
-/// most a quarter over it and 4 more; dead ones waiting out two checkpoints of
+/// most its bound over it and 4 more; dead ones waiting out two checkpoints of
 /// at least 4 segments each before they are given back; two checkpoints of a
 /// segment each; the segment being written and the one being pushed.
 fn most_a_log_holds(reached: u64, segment: u64) -> u64 {
-    reached + reached / 4 + (4 + 2 * 4 + 2 + 2) * segment
+    reached / 100 * LOG_BOUND_PERCENT + (4 + 2 * 4 + 2 + 2) * segment
 }
 
 #[test]
@@ -2989,8 +2990,7 @@ fn a_worker_s_disk_counts_what_is_not_in_the_pool_yet_and_what_is_kept_only_to_b
     );
 
     record.free("pool-a", 0, 512 * MIB, 4 * MIB);
-    settle(&engine);
-    let pushed = engine.disk_usage();
+    let pushed = usage_once_pushed(&engine);
     assert_eq!(pushed.unpushed, 0, "{pushed:?}");
     let reached: u64 = stats(&engine, "v-0").live.values().sum();
     assert!(
@@ -3005,6 +3005,20 @@ fn a_worker_s_disk_counts_what_is_not_in_the_pool_yet_and_what_is_kept_only_to_b
         gone.cached + 4 * MIB <= pushed.cached,
         "a volume given up leaves nothing to keep: {pushed:?} then {gone:?}"
     );
+}
+
+/// The engine's use of its disk once nothing waits to be pushed. The cleaner
+/// may append what it moves right after the engine settled, so a reading
+/// that finds some of that unpushed is taken again after settling again.
+fn usage_once_pushed(engine: &Engine) -> virtax_storage::engine::DiskUsage {
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        settle(engine);
+        let usage = engine.disk_usage();
+        if usage.unpushed == 0 || Instant::now() >= until {
+            return usage;
+        }
+    }
 }
 
 fn on_disk(path: &std::path::Path) -> u64 {
@@ -3230,6 +3244,12 @@ mod stress;
 #[path = "engine/priority.rs"]
 mod priority;
 
+#[path = "engine/grouped.rs"]
+mod grouped;
+
+#[path = "engine/starved.rs"]
+mod starved;
+
 struct LosingGivenBack {
     inner: Arc<View>,
     losing: Arc<AtomicBool>,
@@ -3333,7 +3353,7 @@ fn a_segment_given_back_whose_tell_was_lost_is_given_back_again_after_a_restart(
     let reached: u64 = found.live.values().sum();
     let in_the_pool = held(&place.record, "v-0") as u64 * 4 * MIB;
     assert!(
-        in_the_pool <= reached + reached / 4 + 16 * 4 * MIB,
+        in_the_pool <= reached / 100 * LOG_BOUND_PERCENT + 16 * 4 * MIB,
         "the pool holds {} MiB of the log after the restart (it held {} MiB before) for {} MiB the map reaches",
         in_the_pool / MIB,
         held_before as u64 * 4,
@@ -3896,6 +3916,152 @@ fn a_state_whose_keeping_crashed_at_a_header_writes_the_place_as_its_own_and_is_
     assert_eq!(
         place.worker("worker-1").fetch_state(&point).expect("fetch"),
         state
+    );
+}
+
+fn warm_on(place: &Place, node: &str, size: u64) -> (Arc<Engine>, Arc<Disk>) {
+    place.record.put("v", size, &[], Some("v-0"), Some(node));
+    let engine = place.worker(node);
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    (engine, disk)
+}
+
+fn read_frozen_on(place: &Place, node: &str, size: u64) -> Model {
+    place
+        .record
+        .put("copy", size, &["v-0"], Some("copy-0"), Some(node));
+    let engine = place.worker(node);
+    let disk = engine
+        .warm(&VolumeName::from("copy"))
+        .expect("warm the frozen layer");
+    let mut bytes = vec![0; size as usize];
+    disk.read(0, &mut bytes).expect("a read");
+    Model { bytes }
+}
+
+#[test]
+fn a_worker_that_took_a_live_layer_over_never_reads_a_cached_chunk_its_writer_wrote_on_since() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    let mut model = Model::new(size);
+    {
+        let (engine, disk) = warm_on(&place, "worker-0", size);
+        model.write(&disk, 0, &pattern(1, 9 * MIB as usize));
+        disk.flush().expect("a flush");
+        settle(&engine);
+        engine.stop();
+    }
+    {
+        let (engine, disk) = warm_on(&place, "worker-1", size);
+        let mut whole = vec![0; size as usize];
+        disk.read(0, &mut whole)
+            .expect("the taking over reads the layer");
+        assert!(whole == model.bytes);
+        engine.stop();
+    }
+    {
+        let (engine, disk) = warm_on(&place, "worker-0", size);
+        model.write(&disk, 4 * MIB + 512 * 1024, &pattern(2, 256 * 1024));
+        disk.flush().expect("a flush");
+        settle(&engine);
+        engine
+            .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+            .expect("freeze");
+        settle(&engine);
+        engine.stop();
+    }
+    let read = read_frozen_on(&place, "worker-1", size);
+    assert!(
+        read.bytes == model.bytes,
+        "the frozen layer read where it was once taken over reads what its writer wrote since"
+    );
+}
+
+#[test]
+fn a_worker_that_took_a_live_layer_over_never_reads_a_cached_chunk_its_writer_pushed_into_since() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    let mut model = Model::new(size);
+    {
+        let (engine, disk) = warm_on(&place, "worker-0", size);
+        model.write(&disk, 0, &pattern(3, 9 * MIB as usize));
+        disk.flush().expect("a flush");
+        settle(&engine);
+        place.pool.set_broken(true);
+        model.write(&disk, 4 * MIB + 512 * 1024, &pattern(4, 256 * 1024));
+        disk.flush().expect("a flush");
+        thread::sleep(Duration::from_millis(100));
+        engine.stop();
+        place.pool.set_broken(false);
+    }
+    {
+        let (engine, disk) = warm_on(&place, "worker-1", size);
+        let mut whole = vec![0; size as usize];
+        disk.read(0, &mut whole)
+            .expect("the taking over reads what the pool has");
+        engine.stop();
+    }
+    {
+        let (engine, disk) = warm_on(&place, "worker-0", size);
+        model.check(&disk);
+        settle(&engine);
+        engine
+            .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+            .expect("freeze");
+        settle(&engine);
+        engine.stop();
+    }
+    let read = read_frozen_on(&place, "worker-1", size);
+    assert!(
+        read.bytes == model.bytes,
+        "the frozen layer read where it was once taken over reads the tail its writer pushed later"
+    );
+}
+
+#[test]
+fn a_live_layer_whose_push_mark_was_lost_behind_a_checkpoint_pushes_on_from_that_checkpoint() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    let mut model = Model::new(size);
+    let mark = place.dir.path().join("worker-0/layers/v-0/pushed");
+    let lost = {
+        let (engine, disk) = warm_on(&place, "worker-0", size);
+        model.write(&disk, 0, &pattern(5, 9 * MIB as usize));
+        disk.flush().expect("a flush");
+        settle(&engine);
+        engine.stop();
+        std::fs::read(&mark).expect("the push mark")
+    };
+    {
+        let (engine, disk) = warm_on(&place, "worker-0", size);
+        for round in 0..4 {
+            model.write(
+                &disk,
+                round * 6 * MIB,
+                &pattern(6 + round, 6 * MIB as usize),
+            );
+            disk.flush().expect("a flush");
+            settle(&engine);
+        }
+        engine.stop();
+    }
+    std::fs::write(&mark, lost).expect("an old push mark");
+    {
+        let (engine, disk) = warm_on(&place, "worker-0", size);
+        model.check(&disk);
+        model.write(&disk, MIB, &pattern(11, 64 * 1024));
+        disk.flush().expect("a flush");
+        settle(&engine);
+        engine
+            .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+            .expect("freeze");
+        settle(&engine);
+        engine.stop();
+    }
+    let read = read_frozen_on(&place, "worker-1", size);
+    assert!(
+        read.bytes == model.bytes,
+        "the frozen layer reads what was written before and after the lost push mark"
     );
 }
 

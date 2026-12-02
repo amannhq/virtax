@@ -558,11 +558,18 @@ impl Engine {
             ends.insert(store.ordinal(own), end);
             end = pooled;
         }
+        let segment = self.shared.segment;
+        if phase == Phase::Live && end % segment > BLOCK_U64 {
+            let last = store.ordinal(end - 1);
+            ends.insert(last, end);
+            end = (u64::from(last) + 1) * segment + BLOCK_U64;
+        }
         let pushed = fs::read(store.dir().join("pushed"))
             .ok()
             .and_then(|record| Pushed::decode(&record).ok())
             .filter(|marker| marker.tag == layer_tag)
             .map_or(pooled, |marker| marker.through.max(pooled))
+            .max(replayed.from)
             .min(end);
         tracing::info!(layer = %name, end, batches = replayed.seq, from = replayed.from, pushed, "a layer's log was read back from this worker's disk");
         let log = Log {
@@ -607,7 +614,7 @@ impl Engine {
             self.shared.segment,
             tag(name.as_str()),
         )
-        .filter(|checkpoint| checkpoint.at < end);
+        .filter(|checkpoint| checkpoint.at <= end + BLOCK_U64);
         let replayed = replay(&store, tag(name.as_str()), newest.as_ref())?;
         tracing::info!(layer = %name, end = replayed.end, batches = replayed.seq, from = replayed.from, "a layer's log was read back from the pool");
         let from = replayed.from;
@@ -615,7 +622,7 @@ impl Engine {
         let (log_end, pushed) = match phase {
             Phase::Live if end > 0 => {
                 let last = u32::try_from(end / self.shared.segment - 1).unwrap_or(u32::MAX);
-                ends.insert(last, replayed.end);
+                ends.insert(last, replayed.end.min(end));
                 (end + BLOCK_U64, end + BLOCK_U64)
             }
             Phase::Live | Phase::Sealing | Phase::Sealed | Phase::Whole => {
