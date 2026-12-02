@@ -313,6 +313,8 @@ struct Held {
     prepared: Option<(vmm::AsBuilt, Option<String>)>,
     /// The state the machine built ahead was given.
     restored: Option<Vec<u8>>,
+    /// The blocks the vmm says it cannot get back.
+    lost: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -495,6 +497,7 @@ impl FakeVmm {
             holding: Some(machine),
             phase,
             boots: held.boots,
+            lost: held.lost.clone(),
             ..Default::default()
         }))
     }
@@ -4849,4 +4852,47 @@ async fn a_machine_woken_where_its_assets_come_out_the_same_fetches_none() {
     want(&bench.local, phase_of("m", Phase::Running)).await;
     assert_eq!(bench.here.lock().unwrap().fetched_seen, 0);
     bench.end().await;
+}
+
+#[tokio::test]
+async fn a_block_its_vmm_cannot_get_back_is_the_machines_trouble_until_it_has_it_again() {
+    let bench = Bench::new().await;
+    bench.create("lost-block", "10.64.0.5").await;
+    want(&bench.local, phase_of("lost-block", Phase::Running)).await;
+    let id = MachineId::from("lost-block");
+    let lose = |lost: Vec<String>| {
+        for (_, vmm) in bench.processes.running.lock().unwrap().values() {
+            let mut held = vmm.0.lock().unwrap();
+            if held
+                .holding
+                .as_ref()
+                .is_some_and(|(machine, _)| machine.id == "lost-block")
+            {
+                held.lost.clone_from(&lost);
+            }
+        }
+    };
+    lose(vec!["root".into()]);
+    let said = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(said) = crate::waiting::reason(&id, crate::waiting::Source::Lost) {
+                break said;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a lost block is shown as the machine's trouble");
+    assert!(said.contains("block root cannot be had back"), "{said}");
+
+    lose(Vec::new());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while crate::waiting::holds(&id, crate::waiting::Source::Lost) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the trouble is over once the vmm has the block again");
+    bench.stop.cancel();
+    bench.working.await.unwrap().unwrap();
 }
