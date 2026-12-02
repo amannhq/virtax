@@ -827,3 +827,9 @@ message HostDoesNotWake {
   string host = 1;
   string machine = 2;
 }
+
+// Only the worker that has a volume reports what is written to it.
+message NotItsVolume {
+  string volume = 1;
+  string node = 2;
+}
