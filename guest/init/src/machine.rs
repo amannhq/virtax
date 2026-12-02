@@ -14,7 +14,7 @@ use tonic::codegen::BoxStream;
 use tonic::{Request, Response, Status, Streaming};
 use virtax_init_proto::init::init_server::{Init, InitServer};
 use virtax_init_proto::init::{
-    AcceptRequest, BeginAnswer, BeginRequest, Chunk, ExecRequest, Line, ListenAnswer,
+    AcceptRequest, BeginAnswer, BeginRequest, Chunk, ExecRequest, JoinRequest, Line, ListenAnswer,
     ListenRequest, LogsRequest, Mount, StopAnswer, StopRequest, Stream, TunnelRequest, WhenItEnds,
     Written,
 };
@@ -783,6 +783,15 @@ impl Init for Service {
         request: Request<Streaming<ExecRequest>>,
     ) -> Result<Response<BoxStream<Written>>, Status> {
         crate::exec::exec(Arc::clone(&self.0), request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn join(
+        &self,
+        request: Request<Streaming<JoinRequest>>,
+    ) -> Result<Response<BoxStream<Written>>, Status> {
+        crate::exec::join(request.into_inner())
             .await
             .map(Response::new)
     }
