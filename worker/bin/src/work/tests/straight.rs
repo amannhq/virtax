@@ -1,5 +1,5 @@
 use super::super::straight::{self, Next, Piece, Run};
-use super::handover::Peered;
+use super::handover::{Peered, Recorded};
 use super::*;
 
 #[test]
@@ -213,10 +213,14 @@ async fn a_moving_machines_first_round_names_it_the_round_and_the_layer_its_page
         },
     )
     .await;
+    let seen: Arc<Mutex<Vec<Change>>> = Arc::default();
     let worker = Worker::new(Parts {
-        cluster: Arc::new(Peered {
-            local: local.clone(),
-            peer: peer_at,
+        cluster: Arc::new(Recorded {
+            inner: Peered {
+                local: local.clone(),
+                peer: peer_at,
+            },
+            seen: seen.clone(),
         }),
         link: Link::open(link_at, local.clone()),
         memory: Arc::new(memory.clone()),
@@ -252,6 +256,11 @@ async fn a_moving_machines_first_round_names_it_the_round_and_the_layer_its_page
     })
     .await
     .expect("the machine is handed over to worker-1");
+    assert!(
+        Recorded::stopped(&seen, "m").is_empty(),
+        "nothing the source reported while it handed the machine over says it stopped: {:?}",
+        seen.lock().unwrap()
+    );
 
     let sent = sent.lock().unwrap().clone();
     let first = sent
