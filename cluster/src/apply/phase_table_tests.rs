@@ -448,3 +448,21 @@ fn a_machine_stopped_before_it_ever_ran_lets_go_of_its_worker_at_once() {
         "nothing ran, so nothing waits for a report"
     );
 }
+
+#[test]
+fn a_paused_machine_at_the_handover_of_its_move_is_not_stranded() {
+    let mut state = machine_in(Shape {
+        phase: Phase::Stopped,
+        wanted: Phase::Paused,
+        moving: true,
+    });
+    assert!(
+        !stranded(&state.machines[0]),
+        "the move carries it to paused"
+    );
+    state.machines[0].moving = None;
+    assert!(
+        stranded(&state.machines[0]),
+        "with no move under way nothing does"
+    );
+}
