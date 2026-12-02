@@ -65,6 +65,9 @@ impl crate::proto::workers_server::Workers for TakesPages {
                 machine.clone_from(&chunk.machine);
                 round = chunk.round;
             }
+            if machine.starts_with("unheld") {
+                std::future::pending::<()>().await;
+            }
             chunk.round = round;
             bytes += chunk.data.len() as u64 + chunk.zeros;
             self.1.lock().unwrap().push(chunk);

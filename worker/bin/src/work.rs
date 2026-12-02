@@ -61,6 +61,15 @@ const STILL_AFTER: Duration = Duration::from_secs(10);
 /// How long a move asks again a worker it moves to that cannot be reached,
 /// as one that is starting up, before the move is called off.
 const REACHING: Duration = Duration::from_secs(5);
+/// The longest the worker a machine moves to may take to say it expects it,
+/// the layers it brings from the pool for it included.
+#[cfg(not(test))]
+const EXPECTING: Duration = Duration::from_secs(120);
+#[cfg(test)]
+const EXPECTING: Duration = Duration::from_secs(5);
+/// The longest the worker a machine moved to may take to answer that it runs
+/// it; past it, it runs it once its view shows the move.
+const TELLING_RUN: Duration = Duration::from_secs(10);
 const MOVING_ON: Duration = Duration::from_secs(120);
 const ASK_WAITED: Duration = Duration::from_millis(250);
 const LEFT_BEHIND: Duration = Duration::from_secs(3600);
@@ -4550,13 +4559,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if let Some(mut peer) = self.parts.cluster.peer(to) {
             let since = Instant::now();
             let expected = loop {
-                let expected = peer
-                    .expect(crate::proto::ExpectRequest {
+                let expected = tokio::time::timeout(
+                    EXPECTING,
+                    peer.expect(crate::proto::ExpectRequest {
                         machine: id.0.clone(),
                         from: self.shared.node().0,
                         built: built.clone(),
-                    })
-                    .await;
+                    }),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(tonic::Status::deadline_exceeded(format!(
+                        "it did not say within {} s that it expects the machine",
+                        EXPECTING.as_secs()
+                    )))
+                });
                 match expected {
                     Err(status)
                         if status.code() == tonic::Code::Unavailable
@@ -4812,13 +4829,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let mut ran_us = 0;
         if let Some(mut peer) = peer {
             let at = self.parts.cluster.position();
-            match peer
-                .run(crate::proto::RunRequest {
+            let told = tokio::time::timeout(
+                TELLING_RUN,
+                peer.run(crate::proto::RunRequest {
                     machine: id.0.clone(),
                     at,
-                })
-                .await
-            {
+                }),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(tonic::Status::deadline_exceeded(format!(
+                    "it did not answer within {} s",
+                    TELLING_RUN.as_secs()
+                )))
+            });
+            match told {
                 Ok(answer) => ran_us = answer.into_inner().ran_us,
                 Err(status) => {
                     tracing::warn!(%id, %to, "the worker it moved to was not told to run it; it runs it once its view shows the move: {}", status.message())
@@ -4957,13 +4982,23 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         tracing::info!(%id, %to, frozen_us = frozen_for.as_micros(), over = %over, "the move's rounds begin: its memory goes straight to the other worker");
         let mut round = 0;
         let mut before = None;
+        let rounds_began = Instant::now();
         loop {
             let units = straight::units(&runs);
-            let sent = straight::send_round(&peer, Arc::clone(&reader), units, &id.0, round, &over)
-                .await
-                .with_context(|| {
-                    format!("round {round} of the machine's memory did not reach {to}")
-                })?;
+            let bytes: u64 = units.iter().map(|unit| unit.len).sum();
+            let bound = straight::round_bound(bytes, rounds_began.elapsed());
+            let sent = tokio::time::timeout(
+                bound,
+                straight::send_round(&peer, Arc::clone(&reader), units, &id.0, round, &over),
+            )
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "round {round} of the machine's memory did not reach {to} within {:.0} s",
+                    bound.as_secs_f64()
+                )
+            })?
+            .with_context(|| format!("round {round} of the machine's memory did not reach {to}"))?;
             runs = written(&memory)?;
             let left: u64 = runs.iter().map(|run| run.len).sum();
             let next = straight::next(
