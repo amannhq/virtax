@@ -91,3 +91,8 @@ message NoLeader {}
 message OutcomeUnknown {
   string why = 1;
 }
+
+message ChangeTooLarge {
+  uint64 size = 1;
+  uint64 most = 2;
+}

@@ -16,6 +16,7 @@ use crate::ports;
 use crate::proof::{Carry, NodeProof};
 use crate::proto::replica_client::ReplicaClient;
 use crate::proto::{LearnRequest, RestoreRequest, VoteRequest as Asked};
+use crate::sizes::{BYTES_AT_ONCE, LARGEST_MESSAGE};
 
 #[derive(Clone)]
 pub struct Network {
@@ -41,7 +42,11 @@ impl RaftNetworkFactory<Types> for Network {
     async fn new_client(&mut self, _target: u64, node: &BasicNode) -> Peer {
         Peer {
             replica: virtax_program::tcp_channel(&node.addr, ports::REPLICA)
-                .map(|channel| ReplicaClient::with_interceptor(channel, self.proof.carry()))
+                .map(|channel| {
+                    ReplicaClient::with_interceptor(channel, self.proof.carry())
+                        .max_decoding_message_size(LARGEST_MESSAGE)
+                        .max_encoding_message_size(LARGEST_MESSAGE)
+                })
                 .map_err(|error| error.to_string()),
         }
     }
@@ -57,6 +62,42 @@ fn unreachable<E: std::error::Error>(why: impl ToString) -> RPCError<Types, E> {
 
 fn encode<T: Serialize, E: std::error::Error>(value: &T) -> Result<Vec<u8>, RPCError<Types, E>> {
     serde_json::to_vec(value).map_err(|error| RPCError::Network(NetworkError::new(&error)))
+}
+
+/// How many bytes `value` takes as it travels.
+fn size<T: Serialize>(value: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    match serde_json::to_writer(&mut count, value) {
+        Ok(()) => count.0,
+        Err(_) => usize::MAX,
+    }
+}
+
+/// The first of `rpc`'s entries that together take no more than `most`
+/// bytes, and always the first one: the follower answers how far it got,
+/// and the leader sends the rest next.
+fn bounded(mut rpc: AppendEntriesRequest<Types>, most: usize) -> AppendEntriesRequest<Types> {
+    let mut taken = 0usize;
+    let keep = rpc
+        .entries
+        .iter()
+        .position(|entry| {
+            taken = taken.saturating_add(size(entry));
+            taken > most
+        })
+        .map_or(rpc.entries.len(), |over| over.max(1));
+    rpc.entries.truncate(keep);
+    rpc
 }
 
 fn decode<T: DeserializeOwned, E: std::error::Error>(
@@ -88,7 +129,7 @@ impl RaftNetworkV2<Types> for Peer {
         rpc: AppendEntriesRequest<Types>,
         _option: RPCOption,
     ) -> Result<AppendResult<Types>, RPCError<Types>> {
-        let raft = encode(&rpc)?;
+        let raft = encode(&bounded(rpc, BYTES_AT_ONCE))?;
         let answer = self
             .replica()?
             .learn(LearnRequest {
@@ -143,3 +184,6 @@ impl RaftNetworkV2<Types> for Peer {
             .map_err(|error| StreamingError::Network(NetworkError::new(&Failed(error))))
     }
 }
+
+#[cfg(test)]
+mod bounded_tests;

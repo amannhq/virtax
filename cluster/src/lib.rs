@@ -10,6 +10,7 @@ pub mod proposer;
 pub mod raft;
 pub mod replica;
 pub mod repository;
+mod sizes;
 mod traced;
 
 use std::collections::BTreeMap;
@@ -22,6 +23,7 @@ use openraft::BasicNode;
 use openraft::async_runtime::watch::WatchReceiver;
 pub use proposer::{NotProposed, Proposer, Seen, Usage, Usages, never_proposed};
 pub use repository::{Moves, Repository};
+pub use sizes::{LARGEST_CHANGE, LARGEST_MESSAGE};
 
 use crate::proof::NodeProof;
 use crate::raft::Raft;
@@ -258,8 +260,13 @@ impl Cluster {
             Some(_) => self.proof.check(),
             None => NodeProof::default().check(),
         };
-        proto::replica_server::ReplicaServer::with_interceptor(
-            replica::Replica::new(self.raft.clone(), Arc::clone(&self.heard)),
+        tonic::service::interceptor::InterceptedService::new(
+            proto::replica_server::ReplicaServer::new(replica::Replica::new(
+                self.raft.clone(),
+                Arc::clone(&self.heard),
+            ))
+            .max_decoding_message_size(LARGEST_MESSAGE)
+            .max_encoding_message_size(LARGEST_MESSAGE),
             check,
         )
     }
@@ -270,14 +277,16 @@ impl Cluster {
         proto::nodes_server::NodesServer<proposer::Nodes>,
         proof::Check,
     > {
-        proto::nodes_server::NodesServer::with_interceptor(
-            proposer::nodes(
+        tonic::service::interceptor::InterceptedService::new(
+            proto::nodes_server::NodesServer::new(proposer::nodes(
                 Arc::clone(&self.proposer),
                 Arc::clone(&self.usage),
                 Arc::clone(&self.seen),
                 self.common.ranges.clone(),
                 Arc::clone(&self.repository),
-            ),
+            ))
+            .max_decoding_message_size(LARGEST_MESSAGE)
+            .max_encoding_message_size(LARGEST_MESSAGE),
             self.proof.check(),
         )
     }

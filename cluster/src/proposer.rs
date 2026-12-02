@@ -16,6 +16,7 @@ use crate::proto::{
     nodes_server,
 };
 use crate::raft::{Proposal, Raft, id};
+use crate::sizes::{LARGEST_CHANGE, LARGEST_MESSAGE};
 use crate::{Position, ports};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -24,22 +25,45 @@ pub enum NotProposed {
     NoLeader,
     #[error("the change may or may not have been made: {0}")]
     Unknown(String),
+    #[error("the change takes {size} bytes, more than the {most} the cluster takes in one change")]
+    TooLarge { size: usize, most: usize },
 }
 
 const PROPOSED: &str = "virtax-proposed";
 
 impl NotProposed {
     pub fn status(&self) -> Status {
-        let mut status = Status::unavailable(self.to_string());
-        let said = match self {
-            Self::NoLeader => "no",
-            Self::Unknown(_) => "unknown",
+        let (mut status, said) = match self {
+            Self::NoLeader => (Status::unavailable(self.to_string()), "no"),
+            Self::Unknown(_) => (Status::unavailable(self.to_string()), "unknown"),
+            Self::TooLarge { .. } => (Status::invalid_argument(self.to_string()), TOO_LARGE),
         };
         status
             .metadata_mut()
             .insert(PROPOSED, tonic::metadata::MetadataValue::from_static(said));
         status
     }
+}
+
+const TOO_LARGE: &str = "too-large";
+
+/// Whether `change` is small enough for the cluster to take.
+pub fn fits(change: &Change) -> Result<(), NotProposed> {
+    let size = change.encoded_len();
+    match size > LARGEST_CHANGE {
+        true => Err(NotProposed::TooLarge {
+            size,
+            most: LARGEST_CHANGE,
+        }),
+        false => Ok(()),
+    }
+}
+
+fn too_large(status: &Status) -> bool {
+    status
+        .metadata()
+        .get(PROPOSED)
+        .is_some_and(|said| said.as_bytes() == TOO_LARGE.as_bytes())
 }
 
 pub fn never_proposed(status: &Status) -> bool {
@@ -151,7 +175,9 @@ impl Proposer {
                     let channel = crate::traced::up(channel);
                     (
                         id(&control.name),
-                        NodesClient::with_interceptor(channel, proof.carry()),
+                        NodesClient::with_interceptor(channel, proof.carry())
+                            .max_decoding_message_size(LARGEST_MESSAGE)
+                            .max_encoding_message_size(LARGEST_MESSAGE),
                     )
                 })
             })
@@ -200,6 +226,11 @@ impl Proposer {
         trace: Option<virtax_program::TraceContext>,
     ) -> Result<(Position, Option<Outcome>), NotProposed> {
         let change = stamped(change);
+        if let Err(refused) = fits(&change) {
+            tracing::warn!(%refused, from, "a change too large for the cluster is refused");
+            crate::raft::metrics::proposed("too_large");
+            return Err(refused);
+        }
         let proposal = Proposal {
             from: from.to_owned(),
             change: change.encode_to_vec(),
@@ -221,6 +252,7 @@ impl Proposer {
                 Ok(_) => "ok",
                 Err(NotProposed::NoLeader) => "no_leader",
                 Err(NotProposed::Unknown(_)) => "unknown",
+                Err(NotProposed::TooLarge { .. }) => "too_large",
             });
             return res;
         }
@@ -253,6 +285,12 @@ impl Proposer {
                         .then(|| serde_json::from_slice(&answer.outcome).ok())
                         .flatten();
                     return Ok((Position(answer.at), outcome));
+                }
+                Err(status) if too_large(&status) => {
+                    return Err(NotProposed::TooLarge {
+                        size: change.encoded_len(),
+                        most: LARGEST_CHANGE,
+                    });
                 }
                 Err(status) if never_proposed(&status) => {
                     tracing::debug!(%status, "a control node did not take a change");
@@ -598,6 +636,10 @@ impl nodes_server::Nodes for Nodes {
         let change = request
             .change
             .ok_or_else(|| Status::invalid_argument("a proposal carries a change"))?;
+        fits(&change).map_err(|refused| {
+            tracing::warn!(%refused, from = request.from, "a change too large for the cluster is refused");
+            refused.status()
+        })?;
         let raft = self
             .proposer
             .raft
