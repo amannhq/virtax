@@ -153,6 +153,14 @@ impl Client {
         Ok(Self { services })
     }
 
+    /// The connection's raw services, for vx's commands that do not stand on the SDK yet; it goes when they all do.
+    #[cfg(feature = "tool")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn services(&self) -> &Services {
+        &self.services
+    }
+
     /// Whether calls are waiting just now, for a new leader or for the API to answer at all: for a tool that tells
     /// a person why it is slow.
     #[cfg(feature = "tool")]

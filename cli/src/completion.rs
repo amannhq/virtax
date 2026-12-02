@@ -412,7 +412,8 @@ fn lossy(typed: &OsStr) -> String {
 async fn connect() -> Option<Control> {
     let api = crate::api::api().ok()?;
     let proof = crate::api::proof(&api).ok()?;
-    api.reach(Some(proof)).await.ok()
+    let client = virtax::Client::connect(&api, proof).await.ok()?;
+    Some(client.services().clone())
 }
 
 fn ask<T>(question: impl AsyncFnOnce(&mut Control) -> Result<T, Failure>) -> Option<T> {
