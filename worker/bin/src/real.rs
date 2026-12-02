@@ -86,7 +86,7 @@ impl Fitted {
             (Ok(model::Kind::Oci), Some(inside), _) => Boot::Kernel {
                 kernel: self.kernel.clone(),
                 command_line: format!(
-                    "console=ttyS0 panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library {}",
+                    "console=ttyS0 quiet panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library {}",
                     inside.library
                 ),
                 assets: Some(inside.assets.clone()),
@@ -2122,6 +2122,25 @@ mod tests {
             fitted().boot(model::Kind::Efi.into()),
             Boot::Kernel { .. }
         ));
+    }
+
+    #[test]
+    fn an_oci_machine_boots_quietly_from_its_assets_with_its_library() {
+        let with = Fitted {
+            inside: Some(Inside {
+                assets: "/assets".into(),
+                library: "0123abcd".into(),
+            }),
+            ..fitted()
+        };
+        assert_eq!(
+            with.boot(model::Kind::Oci.into()),
+            Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: "console=ttyS0 quiet panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library 0123abcd".into(),
+                assets: Some("/assets".into()),
+            }
+        );
     }
 
     fn image_volume(name: &str, layer: &str) -> cluster::Volume {
