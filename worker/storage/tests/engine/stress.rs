@@ -414,7 +414,19 @@ impl Run {
 
     fn settle(&self) {
         if !self.engine.settle(Duration::from_secs(120)) {
-            self.fail("the engine did not settle");
+            let (free, held) = {
+                let state = self.place.record.state.lock().expect("record");
+                let free = state
+                    .segments
+                    .iter()
+                    .filter(|segment| segment.usage == Use::Free)
+                    .count();
+                (free, state.segments.len() - free)
+            };
+            self.fail(&format!(
+                "the engine did not settle: the pool has {free} free segments, {held} held or sealed; left to push: {:?}",
+                self.engine.left_to_push()
+            ));
         }
     }
 
