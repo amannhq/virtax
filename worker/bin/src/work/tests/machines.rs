@@ -1119,3 +1119,35 @@ async fn a_machine_whose_memory_was_made_short_moves_with_its_merged_layer() {
     );
     bench.end().await;
 }
+
+#[tokio::test]
+async fn a_hibernation_whose_memory_is_slow_to_be_saved_says_how_far_the_save_is() {
+    let bench = Bench::new().await;
+    bench.create("m-slow", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-slow", Phase::Running)).await;
+    bench.here.lock().unwrap().saving_slowly = true;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-slow".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    let id = MachineId::from("m-slow");
+    let why = reason_once(&id, |why| {
+        why.starts_with("it waits for its memory to be saved in the pool: ")
+    })
+    .await;
+    assert!(why.ends_with(" GiB"), "{why}");
+    bench.here.lock().unwrap().saving_slowly = false;
+    want(&bench.local, phase_of("m-slow", Phase::Hibernated)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while crate::waiting::holds(&id, crate::waiting::Source::Worker) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the reason is gone once the save is done");
+    bench.end().await;
+}
