@@ -74,15 +74,33 @@ impl Repository {
     }
 
     pub fn forget(&self, change: &Change) {
-        if let Ok(mut overrides) = self.overrides.lock() {
-            let before = overrides.changes.len();
-            overrides.changes.retain(|registered| registered != change);
-            if overrides.changes.len() != before {
-                overrides.generation += 1;
-                if !of_the_pool(change) {
-                    overrides.light_generation += 1;
-                }
+        if let Ok(mut overrides) = self.overrides.lock()
+            && let Some(at) = overrides
+                .changes
+                .iter()
+                .position(|registered| registered == change)
+        {
+            overrides.changes.remove(at);
+            overrides.generation += 1;
+            if !of_the_pool(change) {
+                overrides.light_generation += 1;
             }
+        }
+    }
+
+    /// How many of this node's own changes are on their way.
+    pub fn pending(&self) -> usize {
+        self.overrides
+            .lock()
+            .map_or(0, |overrides| overrides.changes.len())
+    }
+
+    /// Waits until this node's copy of the state has stopped and is kept, for
+    /// at most `patience`; at once on a node that keeps no copy.
+    pub async fn stopped(&self, patience: std::time::Duration) -> bool {
+        match &self.shared {
+            Some(shared) => shared.stopped(patience).await,
+            None => true,
         }
     }
 

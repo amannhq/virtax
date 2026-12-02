@@ -779,6 +779,17 @@ message CertificateFailed {
   string why = 2;
 }
 
+// An order made with an ACME authority for a certificate, kept until the
+// authority answers it: its URL, the certificate's key once it is made for
+// the order's finalize, sealed with the kek, and when it was made. An empty
+// url forgets the order.
+message CertificateOrdered {
+  string certificate = 1;
+  string url = 2;
+  bytes key = 3;
+  int64 at = 4;
+}
+
 message Prove {
   string certificate = 1;
   repeated DnsProof dns = 2;
