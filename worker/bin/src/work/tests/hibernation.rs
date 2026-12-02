@@ -20,6 +20,8 @@ use virtax_storage::engine::{PageSink, PageSource};
 use virtax_storage::storage_link_client::StorageLinkClient;
 
 use super::*;
+
+mod order;
 use crate::real::{Fitted, Real};
 
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -1528,198 +1530,188 @@ async fn a_merge_cut_short_by_a_restart_is_finished_and_leaves_nothing_in_the_po
     staged.down().await;
 }
 
-/// What the cluster agrees during one hibernation of `machine`, in the order
-/// it agrees it, until the machine is reported hibernated or the hibernation
-/// is called off.
-async fn agreed_until_settled(
-    agreed: &mut tokio::sync::broadcast::Receiver<virtax_cluster::Agreed>,
-    machine: &str,
-) -> Vec<cluster::reported::Reported> {
-    use cluster::reported::Reported as R;
-    let mut seen = Vec::new();
-    tokio::time::timeout(PATIENCE, async {
-        loop {
-            let change = match agreed.recv().await {
-                Ok(agreed) => agreed.change,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    panic!("the test fell behind what the cluster agrees")
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    panic!("the control node stopped")
-                }
-            };
-            let Some(cluster::change::Change::Reported(cluster::Reported {
-                reported: Some(reported),
-                ..
-            })) = change.change
-            else {
-                continue;
-            };
-            let settled = match &reported {
-                R::Transition(transition) => {
-                    transition.machine == machine
-                        && transition.to == model::Phase::Hibernated as i32
-                }
-                R::Stayed(stayed) => stayed.machine == machine,
-                _ => false,
-            };
-            seen.push(reported);
-            if settled {
-                return seen;
+impl Staged {
+    /// Captures `machine` as `point`, with a frozen copy of its boot disk.
+    async fn capture(&self, machine: &str, point: &str) {
+        self.propose(cluster::change::Change::CaptureMachine(
+            cluster::CaptureMachine {
+                machine: machine.into(),
+                point: point.into(),
+                made: None,
+                described: None,
+                disks: vec![cluster::CapturedDisk {
+                    name: "boot".into(),
+                    disk: format!("dsk-{point}"),
+                    live: format!("lyr-{point}"),
+                }],
+            },
+        ))
+        .await;
+        let ready = tokio::time::timeout(PATIENCE, async {
+            while !self
+                .control
+                .repository()
+                .agreed()
+                .1
+                .points
+                .iter()
+                .any(|found| found.id == point && found.ready)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }
-    })
-    .await
-    .expect("the hibernation settles")
-}
+        })
+        .await;
+        assert!(ready.is_ok(), "the point {point} is ready in time");
+    }
 
-fn memory_whole(reported: &cluster::reported::Reported) -> Option<&str> {
-    match reported {
-        cluster::reported::Reported::Whole(cluster::StoredLayerName {
-            name: Some(cluster::stored_layer_name::Name::Memory(layer)),
-        }) => Some(layer),
-        _ => None,
+    async fn stop_and_remove(&self, machine: &str) {
+        self.propose(cluster::change::Change::StopMachine(cluster::StopMachine {
+            machine: machine.into(),
+            force: true,
+            grace: 0,
+        }))
+        .await;
+        self.until_phase(machine, model::Phase::Stopped).await;
+        self.propose(cluster::change::Change::RemoveMachine(
+            cluster::RemoveMachine {
+                machine: machine.into(),
+            },
+        ))
+        .await;
+    }
+
+    /// Makes `machine` from `point` on a copy of the point's own disk, and
+    /// checks it came back as the point was taken: its memory page by page,
+    /// the state it was taken from, and a disk over the point's frozen one.
+    async fn start_from(&self, machine: &str, point: &str, state: &[u8]) {
+        let copy = format!("dsk-{machine}");
+        self.propose(cluster::change::Change::CopyDisk(cluster::CopyDisk {
+            id: copy.clone(),
+            made: None,
+            disk: format!("dsk-{point}"),
+            described: None,
+            live: format!("lyr-{machine}"),
+            source_live: String::new(),
+        }))
+        .await;
+        self.propose(cluster::change::Change::CreateMachine(
+            cluster::CreateMachine {
+                id: machine.into(),
+                made: None,
+                start: Some(model::Start {
+                    from: Some(model::start::From::Point(model::FromPoint {
+                        point: point.into(),
+                        disk: copy.clone(),
+                    })),
+                }),
+                described: None,
+                devices: Vec::new(),
+                on: String::new(),
+            },
+        ))
+        .await;
+        self.until_phase(machine, model::Phase::Running).await;
+        assert_eq!(
+            self.memories.wrong(),
+            Vec::<String>::new(),
+            "{machine}'s memory is the point's, page by page"
+        );
+        assert_eq!(
+            self.states.restored_of(machine),
+            vec![state.to_vec()],
+            "{machine} was taken from the state the point was taken with"
+        );
+        let (_, agreed) = self.control.repository().agreed();
+        let chain = |volume: &str| -> Vec<String> {
+            agreed
+                .volumes
+                .iter()
+                .find(|found| found.name == volume)
+                .map(|found| {
+                    found
+                        .chain
+                        .iter()
+                        .map(|layer| layer.layer.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let frozen = chain(&format!("dsk-{point}"));
+        assert!(!frozen.is_empty(), "the point's disk is kept");
+        assert_eq!(
+            chain(&copy)[..frozen.len()],
+            frozen[..],
+            "{machine}'s disk lies over the point's frozen disk"
+        );
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_hibernation_s_memory_is_named_before_it_is_whole_and_whole_and_kept_before_it_is_hibernated()
+async fn a_point_captured_while_its_machine_was_hibernated_outlives_a_later_hibernation_and_the_removal()
  {
-    use cluster::reported::Reported as R;
-    let staged = Staged::up(27).await;
-    staged.machine("mch-order", SMALL).await;
-    for round in 1..=3 {
-        let mut agreed = staged
-            .control
-            .repository()
-            .subscribe()
-            .expect("a control node tells what it agrees");
-        staged.hibernate("mch-order").await;
-        let seen = agreed_until_settled(&mut agreed, "mch-order").await;
-        let taken_at = seen
-            .iter()
-            .position(
-                |reported| matches!(reported, R::Taken(taken) if taken.machine == "mch-order"),
-            )
-            .unwrap_or_else(|| panic!("round {round}: the taking is agreed"));
-        let R::Taken(taken) = &seen[taken_at] else {
-            unreachable!()
-        };
-        let named: Vec<&str> = taken
-            .of
-            .iter()
-            .flat_map(|of| &of.memory)
-            .flat_map(|region| &region.layers)
-            .map(String::as_str)
-            .collect();
-        let hibernated_at = seen.len() - 1;
-        assert!(
-            matches!(&seen[hibernated_at], R::Transition(_)),
-            "round {round}: the machine is hibernated, not called off"
-        );
-        let wholes: Vec<(usize, &str)> = seen
-            .iter()
-            .enumerate()
-            .filter_map(|(at, reported)| Some((at, memory_whole(reported)?)))
-            .filter(|(_, layer)| named.contains(layer))
-            .collect();
-        assert!(
-            !wholes.is_empty(),
-            "round {round}: a layer of the hibernation is saved"
-        );
-        for (at, layer) in &wholes {
-            assert!(
-                taken_at < *at,
-                "round {round}: {layer} is agreed whole before the taking that names it"
-            );
-        }
-        let kept_at = seen
-            .iter()
-            .position(|reported| matches!(reported, R::Kept(point) if *point == taken.point))
-            .unwrap_or_else(|| panic!("round {round}: the state is agreed kept"));
-        assert!(
-            kept_at < hibernated_at && wholes.iter().all(|(at, _)| *at < hibernated_at),
-            "round {round}: the machine is reported hibernated only after its memory is agreed whole and its state kept"
-        );
-        staged.wake_and_compare("mch-order").await;
-    }
+    let staged = Staged::up(30).await;
+    staged.machine("mch-again-src", SMALL).await;
+    staged.hibernate("mch-again-src").await;
+    staged
+        .until_phase("mch-again-src", model::Phase::Hibernated)
+        .await;
+    let saved = staged.states.last("mch-again-src").expect("a state");
+    staged.capture("mch-again-src", "pnt-again").await;
+    staged.wake_and_compare("mch-again-src").await;
+    staged.hibernate("mch-again-src").await;
+    staged
+        .until_phase("mch-again-src", model::Phase::Hibernated)
+        .await;
+    staged.wake_and_compare("mch-again-src").await;
+    staged.stop_and_remove("mch-again-src").await;
+    staged
+        .start_from("mch-again-new", "pnt-again", &saved)
+        .await;
     staged.down().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_layer_saved_for_a_hibernation_called_off_stays_named_by_the_machine_and_is_never_given_back_under_it()
+async fn points_captured_while_hibernated_and_after_the_wake_both_start_machines_as_they_were_taken()
  {
-    use cluster::reported::Reported as R;
-    let staged = Staged::up(28).await;
-    staged.machine("mch-saved-off", SMALL).await;
-    let mut agreed = staged
-        .control
-        .repository()
-        .subscribe()
-        .expect("a control node tells what it agrees");
-    staged.between.tampering.store(1, Ordering::SeqCst);
-    staged.hibernate("mch-saved-off").await;
-    let seen = agreed_until_settled(&mut agreed, "mch-saved-off").await;
-    assert!(
-        matches!(seen.last(), Some(R::Stayed(_))),
-        "the hibernation is called off: what the pool keeps is not what the vmm gave"
-    );
-    let saved: Vec<String> = seen
-        .iter()
-        .filter_map(memory_whole)
-        .map(String::from)
-        .collect();
-    assert!(
-        !saved.is_empty(),
-        "the memory was saved before the call-off"
-    );
-    tokio::time::timeout(PATIENCE, async {
-        while staged
-            .control
-            .repository()
-            .agreed()
-            .1
-            .taken
-            .iter()
-            .any(|taken| taken.machine == "mch-saved-off")
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the cluster drops the called-off hibernation's taking");
-    let state = staged.control.repository().agreed().1;
-    for layer in &saved {
-        assert!(
-            state
-                .regions
-                .iter()
-                .filter(|region| region.machine == "mch-saved-off")
-                .any(|region| region.layers.contains(layer)),
-            "{layer} lies under the machine that runs on"
-        );
-        let name = cluster::StoredLayerName {
-            name: Some(cluster::stored_layer_name::Name::Memory(layer.clone())),
-        };
-        assert!(
-            state
-                .layers
-                .iter()
-                .any(|known| known.layer.as_ref() == Some(&name) && known.whole),
-            "{layer} is still whole in the pool"
-        );
-        assert!(
-            state.segments.iter().any(|segment| matches!(
-                &segment.r#use,
-                Some(cluster::segment::Use::Sealed(sealed)) if sealed.layer.as_ref() == Some(&name)
-            )),
-            "{layer}'s segments are not given back while the machine has it under it"
-        );
-    }
-    staged.hibernate("mch-saved-off").await;
+    let staged = Staged::up(31).await;
+    staged.machine("mch-twice-src", SMALL).await;
+    staged.hibernate("mch-twice-src").await;
     staged
-        .until_phase("mch-saved-off", model::Phase::Hibernated)
+        .until_phase("mch-twice-src", model::Phase::Hibernated)
         .await;
-    staged.wake_and_compare("mch-saved-off").await;
+    let hibernated = staged.states.last("mch-twice-src").expect("a state");
+    staged.capture("mch-twice-src", "pnt-twice-1").await;
+    staged.wake_and_compare("mch-twice-src").await;
+    staged.capture("mch-twice-src", "pnt-twice-2").await;
+    let running = staged.states.last("mch-twice-src").expect("a state");
+    staged.hibernate("mch-twice-src").await;
+    staged
+        .until_phase("mch-twice-src", model::Phase::Hibernated)
+        .await;
+    staged.wake_and_compare("mch-twice-src").await;
+    staged.stop_and_remove("mch-twice-src").await;
+    staged
+        .start_from("mch-twice-one", "pnt-twice-1", &hibernated)
+        .await;
+    staged
+        .start_from("mch-twice-two", "pnt-twice-2", &running)
+        .await;
+    staged.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_captured_while_its_machine_was_hibernated_outlives_the_machine_stopped() {
+    let staged = Staged::up(32).await;
+    staged.machine("mch-stopped-src", SMALL).await;
+    staged.hibernate("mch-stopped-src").await;
+    staged
+        .until_phase("mch-stopped-src", model::Phase::Hibernated)
+        .await;
+    let saved = staged.states.last("mch-stopped-src").expect("a state");
+    staged.capture("mch-stopped-src", "pnt-stopped").await;
+    staged.stop_and_remove("mch-stopped-src").await;
+    staged
+        .start_from("mch-stopped-new", "pnt-stopped", &saved)
+        .await;
     staged.down().await;
 }
