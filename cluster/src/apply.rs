@@ -150,6 +150,7 @@ failures! {
     model::NoSuchNetwork => "virtax.machine.NoSuchNetwork", Missing, "no such network";
     model::NoSuchDisk => "virtax.machine.NoSuchDisk", Missing, "no such disk";
     model::NoSuchPoint => "virtax.machine.NoSuchPoint", Missing, "no such point";
+    model::PointFailed => "virtax.machine.PointFailed", Conflict, "the point could not be kept, and never becomes ready";
     model::NoRoom => "virtax.machine.NoRoom", Exhausted, "no worker has room for the machine";
     model::NetworkInUse => "virtax.machine.NetworkInUse", Conflict, "machines still have nets on the network";
     model::DiskInUse => "virtax.machine.DiskInUse", Conflict, "a machine has the disk as a block";
@@ -372,6 +373,7 @@ pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
             public::settle_hosts(state);
             settle_copies(state);
             settle_unplaced(state);
+            fail_points(state);
             let waiting: HashSet<String> = state
                 .machines
                 .iter()
@@ -1695,6 +1697,13 @@ fn started(state: &proto::State, start: Option<model::Start>) -> Result<Started,
         }
         Some(model::start::From::Point(from)) => {
             let point = state.points[point_at(state, &from.point)?].clone();
+            if let Some(why) = point.failed.clone() {
+                return Err(model::PointFailed {
+                    point: point.id,
+                    why,
+                }
+                .into());
+            }
             let shape = point.shape.clone().unwrap_or_default();
             let inside = point.inside.clone().or_else(|| {
                 state
@@ -2044,6 +2053,9 @@ fn dropped(state: &mut proto::State, report: &proto::reported::Dropped) -> Appli
 
 #[cfg(test)]
 mod start_tests;
+
+#[cfg(test)]
+mod point_failed_tests;
 
 #[cfg(test)]
 mod memory_given_back_tests;
@@ -2942,6 +2954,71 @@ mod taken_tests;
 
 #[cfg(test)]
 mod point_tests;
+
+/// Fails every point that is not ready yet and that nothing can finish any
+/// more, and gives back what was already kept of it.
+fn fail_points(state: &mut proto::State) {
+    let workers: HashSet<String> = state
+        .members
+        .iter()
+        .filter_map(member_name)
+        .map(String::from)
+        .collect();
+    let mut failed = Vec::new();
+    for point in state
+        .points
+        .iter()
+        .filter(|point| !point.ready && point.failed.is_none())
+    {
+        let kept = state
+            .taken
+            .iter()
+            .any(|taken| taken.point == point.id && taken.kept);
+        let machine = state.machines.iter().find(|machine| machine.id == point.of);
+        let why = match machine {
+            None if !kept => Some("its machine was removed before the point's state was kept"),
+            Some(machine)
+                if !kept
+                    && machine.moving.is_none()
+                    && matches!(machine.phase(), Phase::Stopped | Phase::Hibernated) =>
+            {
+                Some(match machine.phase() {
+                    Phase::Hibernated => {
+                        "its machine was hibernated before the point's state was kept"
+                    }
+                    _ => "its machine stopped before the point's state was kept",
+                })
+            }
+            _ => None,
+        };
+        let why = why.or_else(|| {
+            state
+                .point_on
+                .get(&point.id)
+                .filter(|worker| !workers.contains(*worker))
+                .map(
+                    |_| "the worker that had it left the cluster before the point's state was kept",
+                )
+        });
+        if let Some(why) = why {
+            failed.push((point.id.clone(), String::from(why)));
+        }
+    }
+    for (id, why) in failed {
+        if let Some(point) = state.points.iter_mut().find(|point| point.id == id) {
+            point.failed = Some(why);
+        }
+        state.taken.retain(|taken| taken.point != id);
+        state.point_on.remove(&id);
+        pool::free(
+            state,
+            &proto::StoredLayerName {
+                name: Some(proto::stored_layer_name::Name::State(id)),
+            },
+            pool::Release::HeldToo,
+        );
+    }
+}
 
 fn settle_points(state: &mut proto::State) {
     let whole: HashSet<proto::StoredLayerName> = state
