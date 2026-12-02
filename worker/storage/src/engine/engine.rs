@@ -507,6 +507,12 @@ impl Engine {
             ends.insert(store.ordinal(own), end);
             end = pooled;
         }
+        let segment = self.shared.segment;
+        if phase == Phase::Live && end % segment > BLOCK_U64 {
+            let last = store.ordinal(end - 1);
+            ends.insert(last, end);
+            end = (u64::from(last) + 1) * segment + BLOCK_U64;
+        }
         let pushed = fs::read(store.dir().join("pushed"))
             .ok()
             .and_then(|record| Pushed::decode(&record).ok())
