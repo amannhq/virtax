@@ -225,6 +225,7 @@ function seedWorld(): World {
       wanted: plan.wanted ?? plan.phase,
       ...(plan.waiting ? { waiting: plan.waiting } : {}),
       ...(plan.name === "redis-cache" ? { calledOff: { doing: "hibernation" as const, why: "its worker could not write its memory to the pool in time", at: new Date(Date.now() - 1000 * 60 * 42).toISOString() } } : {}),
+      ...(plan.name === "preview-pr-482" ? { calledOff: { doing: "start" as const, why: "the point it was to start from could not be kept", at: new Date(Date.now() - 1000 * 60 * 18).toISOString() } } : {}),
       made: ago(plan.age),
     };
     if (plan.labels) machine.labels = { ...plan.labels };
@@ -303,6 +304,11 @@ function seedWorld(): World {
   point(machine("api-1"), "release-2.14.0", 86400 * 9 - 600);
   point(machine("windows-dev"), "fresh-install", 86400 * 4 - 3600);
   point(machine("staging-api"), "pre-migration", 86400 * 2);
+  const reviewed = machine("preview-pr-482");
+  const lost = point(reviewed, "before-review", 60 * 25, false);
+  lost.failed = "its machine stopped before all of the point was kept";
+  happened(60 * 24, { what: "point-failed", point: lost.id, of: lost.of, why: lost.failed });
+  happened(60 * 18, { what: "machine-called-off", machine: reviewed.id, doing: "start", why: "the point it was to start from could not be kept" });
   const nightly = point(postgres, "nightly-2026-12-01", 30, false);
   setTimeout(() => {
     nightly.ready = true;
