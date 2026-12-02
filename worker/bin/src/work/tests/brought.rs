@@ -508,3 +508,45 @@ async fn a_machine_moved_here_again_soon_after_a_move_was_forgotten_has_its_laye
     );
     destination.end().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_sender_whose_pages_are_slow_to_lay_holds_up_no_other_sender_of_the_round() {
+    let destination = Destination::new().await;
+    tokio::time::timeout(Duration::from_secs(20), destination.expect())
+        .await
+        .expect("the machine is expected within the bound")
+        .expect("the machine is expected");
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    destination.memory.0.lock().unwrap().gated_write = Some((0, Arc::clone(&gate)));
+    let chunk = |at: u64| crate::proto::PageChunk {
+        machine: "m".into(),
+        round: 0,
+        at,
+        data: vec![0xab; 4096],
+        ..Default::default()
+    };
+    let slow = {
+        let mut client = destination.client.clone();
+        let chunk = chunk(0);
+        tokio::spawn(async move { client.pages(tokio_stream::iter(vec![chunk])).await })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let other = tokio::time::timeout(
+        Duration::from_secs(5),
+        destination
+            .client
+            .clone()
+            .pages(tokio_stream::iter(vec![chunk(1 << 20)])),
+    )
+    .await;
+    let (open, opened) = &*gate;
+    *open.lock().unwrap() = true;
+    opened.notify_all();
+    other
+        .expect("the other sender's pages are held while the slow one's are still being laid")
+        .expect("the other sender's pages are held");
+    slow.await
+        .unwrap()
+        .expect("the slow sender's pages are held too");
+    destination.end().await;
+}

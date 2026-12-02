@@ -1987,13 +1987,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     None => break,
                 },
             };
-            if chunk.data.is_empty() {
-                self.parts.memory.zero(&memory, chunk.at, chunk.zeros)?;
-                bytes += chunk.zeros;
-            } else {
-                self.parts.memory.write(&memory, chunk.at, &chunk.data)?;
-                bytes += chunk.data.len() as u64;
-            }
+            bytes += lay(
+                &self.parts.memory,
+                &memory,
+                chunk.at,
+                chunk.data,
+                chunk.zeros,
+            )
+            .await?;
         }
         tracing::info!(%id, round, bytes, took_us = started.elapsed().as_micros(), "a round's pages from one sender are held");
         Ok(bytes)
@@ -2341,13 +2342,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     None => break,
                 },
             };
-            if !chunk.data.is_empty() {
-                self.parts.memory.write(&memory, chunk.at, &chunk.data)?;
-                bytes += chunk.data.len() as u64;
-            } else if chunk.zeros > 0 {
-                self.parts.memory.zero(&memory, chunk.at, chunk.zeros)?;
-                bytes += chunk.zeros;
-            }
+            bytes += lay(
+                &self.parts.memory,
+                &memory,
+                chunk.at,
+                chunk.data,
+                chunk.zeros,
+            )
+            .await?;
         }
         let written = started.elapsed();
         match self.receiving.lock().await.get_mut(&id) {
@@ -5590,6 +5592,32 @@ fn runs_elsewhere_by_mistake(state: &State, id: &MachineId, phase: Phase) -> boo
         && state.machines.get(id).is_some_and(|machine| {
             matches!(machine.wanted, Phase::Running | Phase::Paused) && machine.on.is_some()
         })
+}
+
+/// Lays one chunk of a coming machine's pages into its memory here, off the
+/// threads that read the senders' streams: its data at `at`, or `zeros` bytes
+/// of zeros there when it carries no data. Answers the bytes laid.
+async fn lay(
+    memory: &Arc<dyn crate::memory::Memory>,
+    name: &str,
+    at: u64,
+    data: Vec<u8>,
+    zeros: u64,
+) -> anyhow::Result<u64> {
+    let (memory, name) = (Arc::clone(memory), name.to_owned());
+    tokio::task::spawn_blocking(move || {
+        if data.is_empty() {
+            if zeros > 0 {
+                memory.zero(&name, at, zeros)?;
+            }
+            Ok(zeros)
+        } else {
+            memory.write(&name, at, &data)?;
+            Ok(data.len() as u64)
+        }
+    })
+    .await
+    .context("laying a chunk of a coming machine's pages ended early")?
 }
 
 fn idle_volumes(
