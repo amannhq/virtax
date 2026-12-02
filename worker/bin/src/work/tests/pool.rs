@@ -712,3 +712,41 @@ async fn a_worker_whose_segments_come_and_go_grants_again_where_they_were_given_
     );
     pool.down().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grants_from_many_tasks_while_their_reports_are_agreed_never_give_one_place_twice() {
+    let pool = Pool::up(2).await;
+    pool.until(
+        "worker-1, started with nothing, is handed a piece",
+        |pool| pool.held("worker-1") == PIECE,
+    )
+    .await;
+    let writer = Arc::clone(&pool.workers[1]);
+    let tasks: Vec<_> = (0..8)
+        .map(|task| {
+            let writer = Arc::clone(&writer);
+            tokio::spawn(async move {
+                let layer = AnyLayer::Memory(MemoryLayerName::from(format!("mch_many.{task}")));
+                let mut placed = Vec::new();
+                for _ in 0..96 {
+                    match writer.grant(&layer).await {
+                        Ok(segment) => placed.push((segment.on, segment.at)),
+                        Err(why) => panic!("a grant failed: {why}"),
+                    }
+                    tokio::task::yield_now().await;
+                }
+                placed
+            })
+        })
+        .collect();
+    let mut seen = BTreeMap::new();
+    for (task, running) in tasks.into_iter().enumerate() {
+        for place in running.await.expect("the task ends") {
+            if let Some(other) = seen.insert(place.clone(), task) {
+                panic!("{place:?} was granted to task {other} and to task {task}");
+            }
+        }
+    }
+    assert_eq!(seen.len(), 8 * 96);
+    pool.down().await;
+}
