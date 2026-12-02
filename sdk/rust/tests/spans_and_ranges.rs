@@ -148,6 +148,10 @@ async fn the_failures_of_spans_and_ranges_come_with_their_fields() {
             },
         ),
     ];
+    assert!(
+        cases[0].3.is_empty(),
+        "a span of nothing is all defaults, so its detail is empty on the wire"
+    );
     for (code, sentence, name, detail, shown, is) in cases {
         fake.fail("Network.Create", failure(code, sentence, name, detail));
         let error = client.networks().create().await.expect_err("it fails");
