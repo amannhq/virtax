@@ -1,5 +1,6 @@
 import type { Cancel, Bytes, Described, DiskId, Matching, NetworkId, Ref, SecretName, StoreId } from "../common.js";
 import type { Disk, Disks } from "../disk.js";
+import type { Waiting } from "../machine.js";
 import type { EfiImage, EfiResume, Images, OciImage, OciResume } from "../image.js";
 import type { Network, Networks } from "../network.js";
 import type { EfiPoint, OciPoint } from "../point.js";
@@ -77,12 +78,17 @@ function unmade(wire: W): void {
 export class Disks$ implements Disks {
   constructor(private readonly wire: Wire) {}
 
-  async create(options: { size: Bytes } & Described): Promise<Disk> {
-    return diskOut(await this.wire.unary("Disk", "Create", { size: options.size, ...describing(options) }));
+  async create(options: { size: Bytes } & Described, waiting?: Waiting): Promise<Disk> {
+    return this.#waited(await this.wire.unary("Disk", "Create", { size: options.size, ...describing(options) }), waiting);
   }
 
-  async copy(disk: Ref<Disk>, options: Described = {}): Promise<Disk> {
-    return diskOut(await this.wire.unary("Disk", "Copy", { disk: inward("disk", ref(disk)), ...describing(options) }));
+  async copy(disk: Ref<Disk>, options: Described = {}, waiting?: Waiting): Promise<Disk> {
+    return this.#waited(await this.wire.unary("Disk", "Copy", { disk: inward("disk", ref(disk)), ...describing(options) }), waiting);
+  }
+
+  async #waited(made: W, waiting?: Waiting): Promise<Disk> {
+    if (!waiting?.wait) return diskOut(made);
+    return diskOut(await this.readyRaw(outward("disk", made["id"]), waiting));
   }
 
   async grow(disk: Ref<Disk>, options: { size: Bytes }): Promise<Disk> {

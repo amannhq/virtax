@@ -223,6 +223,7 @@ export interface Machines {
   get(machine: MachineId): Promise<Machine>;
   list(options?: { on?: NodeName; phase?: Phase; kind?: Kind; network?: NetworkId; disk?: DiskId } & Matching): Promise<Machine[]>;
   update: Update<Machine>;
+  /** The machine as it is now, then again each time something of it changes, until it is removed. An event that changes nothing of the machine gives nothing. */
   watch(machine: Ref<Machine>, options?: Cancel): AsyncIterable<Machine>;
   net(machine: Ref<Machine>, name: string): Promise<NetState>;
   block(machine: Ref<Machine>, name: string): Promise<BlockState>;
