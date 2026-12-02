@@ -409,7 +409,10 @@ impl Layer {
         if writes.is_empty() {
             return Ok(0);
         }
-        let drained = self.drained();
+        let drained = match self.throttled.load(std::sync::atomic::Ordering::Acquire) {
+            true => Vec::new(),
+            false => self.drained(),
+        };
         writes.extend(
             drained
                 .iter()
@@ -451,13 +454,25 @@ impl Layer {
         held.replayed_from = replayed_from;
     }
 
-    /// Whether the layer's log takes more of the pool than its bound: what
-    /// the map reaches and a quarter again, the segment the log's end is in
-    /// and the one cleaning copies into, and the checkpoints'. The guest's
-    /// writes wait while it does.
+    /// Whether the layer's log takes, or is about to take, more of the pool
+    /// than its bound: what the map reaches and a quarter again, the segment
+    /// the log's end is in and the one cleaning copies into, and the
+    /// checkpoints'. It counts every place the log holds, the dead segments a
+    /// checkpoint still reaches among them, and each segment of the unpushed
+    /// tail that has no place yet, since the push gives it one, unless the
+    /// push is failing. The guest's writes wait while it does.
     fn over_bound(&self) -> bool {
+        let log = self.log();
+        self.over_bound_at(&log)
+    }
+
+    fn over_bound_at(&self, log: &Log) -> bool {
         let segment = self.store.segment_size();
-        let held = self.store.places_held();
+        let unplaced = match log.failure {
+            Some(_) => 0,
+            None => self.unplaced(log.end, log.pushed),
+        };
+        let held = self.store.places_held() + unplaced;
         let checkpoints = {
             let held = self.checkpoints();
             (held.places[0].len() + held.places[1].len()) as u64
@@ -468,6 +483,17 @@ impl Layer {
         };
         let bound = (reached / LOG_BOUND.1 * LOG_BOUND.0).div_ceil(segment) + 2;
         THROTTLE && held > bound + checkpoints
+    }
+
+    /// The segments of the log between `pushed` and `end` that have no place
+    /// in the pool yet.
+    fn unplaced(&self, end: u64, pushed: u64) -> u64 {
+        if end <= pushed {
+            return 0;
+        }
+        let first = self.store.ordinal(pushed);
+        let last = self.store.ordinal(end - 1);
+        u64::from(last - first + 1) - self.store.placed_between(first, last)
     }
 
     /// Whether a write has waited at least `long` for the log to come within
@@ -701,6 +727,12 @@ impl Layer {
                 log.end.saturating_sub(before),
                 std::sync::atomic::Ordering::Relaxed,
             );
+            if self.store.ordinal(log.end) != self.store.ordinal(before)
+                && self.over_bound_at(&log)
+            {
+                self.throttled
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             appended
         } else {
             Err(AppendError::Sealed)
@@ -1068,24 +1100,38 @@ pub fn newest_checkpoint(
 /// Takes a snapshot of the map once the log has grown enough since the last
 /// checkpoint, and writes it as the next checkpoint once the push has passed
 /// its end: with the log on this worker's disk synced through that end
-/// first, then into the pool, then onto this worker's disk.
+/// first, then into the pool, then onto this worker's disk. The snapshot is
+/// copied a piece at a time while writes go on, and at once while they wait
+/// for the log to come within its bound, so that the dead segments it reaches
+/// are given back as soon as the push passes the log's end of that moment.
 fn checkpoint(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
     let begun = {
         let log = layer.log();
         if log.phase != Phase::Live || log.dropped {
             return;
         }
-        let held = layer.checkpoints();
-        let runs = layer
+        let mut held = layer.checkpoints();
+        let map = layer
             .map
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len();
-        let stream = BLOCK_U64 + runs as u64 * EXTENT_BYTES as u64;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stream = BLOCK_U64 + map.len() as u64 * EXTENT_BYTES as u64;
         let gap = shared.segment.max(4 * stream);
         let throttled = layer.throttled.load(std::sync::atomic::Ordering::Acquire);
         let due = log.end.saturating_sub(held.at) >= gap || (throttled && log.end > held.at);
-        (held.pending.is_none() && due).then_some((log.end, log.seq))
+        match (held.pending.is_none() && due, throttled) {
+            (true, true) => {
+                held.pending = Some(Snapshot {
+                    extents: map.extents(),
+                    end: log.end,
+                    seq: log.seq,
+                    safe: log.end,
+                });
+                None
+            }
+            (true, false) => Some((log.end, log.seq)),
+            (false, _) => None,
+        }
     };
     if let Some((end, seq)) = begun {
         let extents = copied(layer);
@@ -1443,39 +1489,46 @@ pub fn keep_clean(shared: &Arc<Shared>, layer: &Arc<Layer>) {
             return;
         }
         let started = Instant::now();
-        clean(
+        let cleaned = clean(
             shared,
             layer,
             layer.written.swap(0, std::sync::atomic::Ordering::Relaxed),
         );
         layer.judge();
         layer.spend(3, started);
+        if !cleaned {
+            let log = layer.log();
+            drop(layer.changed.wait_timeout(log, Duration::from_millis(20)));
+        }
     }
 }
 
-fn clean(shared: &Arc<Shared>, layer: &Arc<Layer>, written: u64) {
+/// Cleans what [`allowance`] lets a pass copy; whether it cleaned anything.
+fn clean(shared: &Arc<Shared>, layer: &Arc<Layer>, written: u64) -> bool {
     let mut budget = None;
+    let mut cleaned = false;
     loop {
         if shared.is_stopped() {
-            return;
+            return cleaned;
         }
         let Some(chosen) = victim(shared, layer) else {
-            return;
+            return cleaned;
         };
         let left = budget.get_or_insert_with(|| allowance(written, shared.segment, &chosen));
         if *left == 0 {
-            return;
+            return cleaned;
         }
         let ordinal = chosen.ordinal;
         let started = Instant::now();
         match clean_segment(shared, layer, ordinal, left) {
             Ok(moved) => {
+                cleaned = true;
                 tracing::debug!(layer = %layer.name, ordinal, moved, took = ?started.elapsed(), "a segment of the log is cleaned");
             }
-            Err(AppendError::Sealed) => return,
+            Err(AppendError::Sealed) => return cleaned,
             Err(AppendError::Store(error)) => {
                 tracing::warn!(layer = %layer.name, ordinal, %error, "cleaning a segment of the log failed; trying again later");
-                return;
+                return cleaned;
             }
         }
     }

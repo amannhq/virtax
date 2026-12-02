@@ -4,6 +4,11 @@ use super::*;
 
 const SEGMENT: u64 = MIB;
 const LAYER: &str = "v-0";
+/// The segments the pool may hold over the bound for a moment, whatever the
+/// volume's size: those the cleaner emptied while writes waited, which the
+/// next checkpoint gives back (up to ten in a release build at 128 MiB to
+/// 2 GiB), and the one a write opens as it crosses the bound.
+const SLACK: u64 = 12;
 
 #[derive(Default)]
 struct Peak {
@@ -205,7 +210,6 @@ fn a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at
     let took = started.elapsed();
     let peak = peak.lock().expect("peak");
     let bound = (size + size / 4) / SEGMENT + 2 + 2;
-    let in_flight = 16;
     let worst = worst.expect("samples");
     let last = engine
         .log_stats(&LayerName::from(LAYER))
@@ -239,8 +243,8 @@ fn a_volume_rewritten_over_and_over_at_full_speed_holds_its_bound_in_the_pool_at
     );
     assert_eq!(last.escapes, 0, "no write gave up waiting");
     assert!(
-        peak.most <= bound + in_flight,
-        "the pool held {} segments of the log at its most, over the bound of {bound} and {in_flight} for what the newest checkpoint still reaches and what is in flight",
+        peak.most <= bound + SLACK,
+        "the pool held {} segments of the log at its most, over the bound of {bound} and {SLACK} for what the cleaner emptied that the next checkpoint gives back and the segment a write opens",
         peak.most
     );
 }

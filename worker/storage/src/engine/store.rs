@@ -399,6 +399,14 @@ impl LayerStore {
         self.places.read().map_or(0, |places| places.len() as u64)
     }
 
+    /// How many of the log's segments `first` to `last` have a place in the
+    /// pool.
+    pub fn placed_between(&self, first: u32, last: u32) -> u64 {
+        self.places
+            .read()
+            .map_or(0, |places| places.range(first..=last).count() as u64)
+    }
+
     pub fn set_place(&self, ordinal: u32, place: PoolPlace) {
         if let Ok(mut places) = self.places.write() {
             places.insert(ordinal, place);
