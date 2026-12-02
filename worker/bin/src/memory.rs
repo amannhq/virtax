@@ -500,7 +500,7 @@ impl PagesOut for Mapped {
 /// into.
 #[derive(Default)]
 pub struct Module {
-    mapped: std::sync::Mutex<std::collections::HashMap<String, Writable>>,
+    mapped: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Writable>>>,
     reader: MoveReader,
     check: bool,
 }
@@ -588,14 +588,17 @@ impl Module {
         memory: &str,
         each: impl FnOnce(&Writable) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let mut mapped = self.mapped.lock().expect("the mappings are not poisoned");
-        if !mapped.contains_key(memory) {
-            let name = module::MemoryName::try_from(memory)?;
-            let taken = module::Memory::take(&name)?
-                .map_err(|_| anyhow::anyhow!("no memory named {memory}"))?;
-            mapped.insert(memory.to_owned(), Writable::of(taken)?);
-        }
-        each(&mapped[memory])
+        let writable = {
+            let mut mapped = self.mapped.lock().expect("the mappings are not poisoned");
+            if !mapped.contains_key(memory) {
+                let name = module::MemoryName::try_from(memory)?;
+                let taken = module::Memory::take(&name)?
+                    .map_err(|_| anyhow::anyhow!("no memory named {memory}"))?;
+                mapped.insert(memory.to_owned(), std::sync::Arc::new(Writable::of(taken)?));
+            }
+            std::sync::Arc::clone(&mapped[memory])
+        };
+        each(&writable)
     }
 }
 

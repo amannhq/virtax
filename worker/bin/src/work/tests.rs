@@ -154,6 +154,9 @@ struct Module {
     pages: BTreeMap<(String, u64), Vec<u8>>,
     unmapped: Vec<String>,
     in_use: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// A write at this place in the machine's memory waits until its gate is
+    /// opened, as a write that faults its pages in slowly does.
+    gated_write: Option<(u64, Gate)>,
     /// Runs of pages written since the module was last asked, as (start in
     /// the region, bytes); and runs written at the next freeze, as a writer
     /// on the host does while the machine is held still for it.
@@ -165,6 +168,9 @@ struct Module {
     /// writes it, once.
     during_read: Vec<(u64, u64)>,
 }
+
+/// A gate a test opens: whether it is open, and its waiters' wake-up.
+type Gate = Arc<(Mutex<bool>, std::sync::Condvar)>;
 
 #[derive(Default, Clone)]
 struct FakeMemory(Arc<Mutex<Module>>);
@@ -271,6 +277,20 @@ impl Memory for FakeMemory {
     }
 
     fn write(&self, memory: &str, at: u64, data: &[u8]) -> anyhow::Result<()> {
+        let gate = self
+            .0
+            .lock()
+            .unwrap()
+            .gated_write
+            .clone()
+            .filter(|(gated, _)| *gated == at);
+        if let Some((_, gate)) = gate {
+            let (open, opened) = &*gate;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = opened.wait(open).unwrap();
+            }
+        }
         self.0
             .lock()
             .unwrap()
