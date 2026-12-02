@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::forward;
-use super::inside::{Exec, ExecFailed, Exited, Place, Signal, Size, Typed, Written};
+use super::inside::{Exec, ExecFailed, Exited, JoinFailed, Place, Signal, Size, Typed, Written};
 use super::scp::{self, Scp};
 use super::server::Signed;
 use super::sftp;
@@ -22,6 +22,24 @@ const TYPED_WAITING: usize = 64;
 const SFTP_PIPE: usize = 256 * 1024;
 
 static AGENT_SOCKETS: AtomicU64 = AtomicU64::new(0);
+static NAMES: AtomicU64 = AtomicU64::new(0);
+
+/// How soon a join that found nobody inside to answer is tried again.
+const AGAIN: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// A name of the gateway's own for a command a person starts, by which it is
+/// joined again where the machine lands.
+fn named() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    format!(
+        "gw-{:x}-{:x}-{}",
+        now,
+        std::process::id(),
+        NAMES.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Subsystem {
@@ -218,6 +236,7 @@ fn person(
         terminal,
         timeout: None,
         keep: true,
+        name: Some(named()),
     }
 }
 
@@ -255,9 +274,12 @@ async fn exec(
         env,
         asking.terminal.map(|terminal| terminal.size),
     );
+    let name = exec.name.clone().unwrap_or_else(named);
     let (typing, typed) = mpsc::channel(TYPED_WAITING);
+    let (first, inside) = mpsc::channel(TYPED_WAITING);
+    let (target, aimed) = tokio::sync::watch::channel(first);
     let (reading, writing) = channel.split();
-    let mut written = match signed.init.exec(exec, typed).await {
+    let mut written = match signed.init.exec(exec, inside).await {
         Ok(written) => written,
         Err(error) => {
             let said = match &error {
@@ -270,8 +292,23 @@ async fn exec(
         }
     };
     let typing = tokio::spawn(type_in(reading, typing));
+    let pumping = tokio::spawn(aim(typed, aimed));
     let id = writing.id();
-    while let Some(said) = written.recv().await {
+    loop {
+        let Some(said) = written.recv().await else {
+            match rejoin(&signed, &name, &target).await {
+                Ok(again) => {
+                    written = again;
+                    continue;
+                }
+                Err(why) => {
+                    let _ = writing
+                        .extended_data_bytes(ERRORS, Bytes::from(format!("{why}\r\n")))
+                        .await;
+                    break;
+                }
+            }
+        };
         let sent = match said {
             Written::Output(bytes) => writing.data_bytes(bytes).await,
             Written::Errors(bytes) => writing.extended_data_bytes(ERRORS, bytes).await,
@@ -287,13 +324,76 @@ async fn exec(
                     .await;
                 break;
             }
+            Written::Taken => {
+                let _ = writing
+                    .extended_data_bytes(
+                        ERRORS,
+                        Bytes::from_static(b"the command was taken up by another connection\r\n"),
+                    )
+                    .await;
+                break;
+            }
         };
         if sent.is_err() {
             break;
         }
     }
     typing.abort();
+    pumping.abort();
     end(&writing, None).await;
+}
+
+/// Passes what the person types to whichever call has the command now.
+async fn aim(
+    mut typed: mpsc::Receiver<Typed>,
+    aimed: tokio::sync::watch::Receiver<mpsc::Sender<Typed>>,
+) {
+    while let Some(said) = typed.recv().await {
+        let to = aimed.borrow().clone();
+        let _ = to.send(said).await;
+    }
+}
+
+/// Joins a command whose call broke again where the machine is: once the
+/// machine runs, as often as nobody inside answers yet, for as long as a
+/// session waits for a machine to land.
+async fn rejoin(
+    signed: &Signed,
+    name: &str,
+    target: &tokio::sync::watch::Sender<mpsc::Sender<Typed>>,
+) -> Result<mpsc::Receiver<Written>, String> {
+    let until = tokio::time::Instant::now() + super::server::LANDING;
+    loop {
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return Err(String::from(
+                "the machine did not run again where it moved; sign in again",
+            ));
+        }
+        if !super::server::running(&signed.learned, &signed.machine, left).await {
+            return Err(format!("the machine {} is not running", signed.machine));
+        }
+        let (aim, inside) = mpsc::channel(TYPED_WAITING);
+        target.send_replace(aim);
+        match signed.init.join(name, inside).await {
+            Ok(again) => {
+                tracing::info!(machine = %signed.machine, exec = name, "a command whose call broke is joined again");
+                return Ok(again);
+            }
+            Err(JoinFailed::NoSuchExec(_)) => {
+                return Err(String::from("the command is no longer kept in the machine"));
+            }
+            Err(JoinFailed::Unknown) => {
+                return Err(String::from(
+                    "the machine moved to another worker; sign in again",
+                ));
+            }
+            Err(JoinFailed::Unreachable(why)) => {
+                tracing::debug!(machine = %signed.machine, exec = name, %why, "nobody inside answers a join yet");
+                tokio::time::sleep(AGAIN).await;
+            }
+        }
+    }
 }
 
 async fn type_in(mut reading: ChannelReadHalf, typing: mpsc::Sender<Typed>) {

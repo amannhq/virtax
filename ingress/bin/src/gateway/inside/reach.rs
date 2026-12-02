@@ -18,8 +18,8 @@ use virtax_machine::MachineId;
 
 use super::{
     AcceptFailed, Arrived, Connection, ConnectionId, Contents, Entry, EntryType, Exec, ExecFailed,
-    Exited, FileFailed, FilePath, ListenFailed, Place, Signal, TunnelFailed, Typed, Unreachable,
-    Written,
+    Exited, FileFailed, FilePath, JoinFailed, ListenFailed, Place, Signal, TunnelFailed, Typed,
+    Unreachable, Written,
 };
 use crate::state::Learned;
 
@@ -36,6 +36,7 @@ const PIPE: usize = 64 * 1024;
 #[derive(Debug, Clone, Copy)]
 enum Method {
     Exec,
+    Join,
     Tunnel,
     Listen,
     Accept,
@@ -53,6 +54,7 @@ impl Method {
     fn path(self) -> &'static str {
         match self {
             Self::Exec => "/virtax.init.Init/Exec",
+            Self::Join => "/virtax.init.Init/Join",
             Self::Tunnel => "/virtax.init.Init/Tunnel",
             Self::Listen => "/virtax.init.Init/Listen",
             Self::Accept => "/virtax.init.Init/Accept",
@@ -133,7 +135,60 @@ fn first_request(exec: Exec) -> wire::ExecRequest {
         timeout: exec.timeout.map(|timeout| timeout.as_secs_f64()),
         typed: None,
         keep: exec.keep.then_some(true),
+        name: exec.name,
     }
+}
+
+fn wire_typed(said: Typed) -> wire::Typed {
+    let typed = match said {
+        Typed::Chunk(bytes) => wire::typed::Typed::Chunk(wire::Chunk {
+            bytes: bytes.to_vec(),
+        }),
+        Typed::Resize(size) => wire::typed::Typed::Resize(wire::Resize {
+            columns: size.columns,
+            rows: size.rows,
+        }),
+        Typed::Signal(signal) => wire::typed::Typed::Signal(match signal {
+            Signal::Int => wire::Signal::Int,
+            Signal::Term => wire::Signal::Term,
+            Signal::Kill => wire::Signal::Kill,
+            Signal::Hup => wire::Signal::Hup,
+        } as i32),
+        Typed::End => wire::typed::Typed::End(true),
+    };
+    wire::Typed { typed: Some(typed) }
+}
+
+/// What a command writes, as init says it, until it ends or is taken; a
+/// call that breaks just ends the stream, so that the command can be joined
+/// again.
+fn relayed(mut answers: Streaming<Chunk>) -> mpsc::Receiver<Written> {
+    let (written, out) = mpsc::channel(SAID_WAITING);
+    tokio::spawn(async move {
+        while let Ok(Some(chunk)) = answers.message().await {
+            let Ok(said) = wire::Written::decode(chunk.bytes.as_slice()) else {
+                continue;
+            };
+            let said = match said.written {
+                Some(wire::written::Written::Output(bytes)) => Written::Output(bytes.into()),
+                Some(wire::written::Written::Errors(bytes)) => Written::Errors(bytes.into()),
+                Some(wire::written::Written::Exited(exited)) => {
+                    Written::Exited(match exited.exited {
+                        Some(wire::exited::Exited::Code(code)) => Exited::Code(code),
+                        Some(wire::exited::Exited::Signal(signal)) => Exited::Signal(signal),
+                        None => Exited::Code(-1),
+                    })
+                }
+                Some(wire::written::Written::Taken(_)) => Written::Taken,
+                None => continue,
+            };
+            let last = matches!(said, Written::Exited(_) | Written::Taken);
+            if written.send(said).await.is_err() || last {
+                return;
+            }
+        }
+    });
+    out
 }
 
 impl Reach {
@@ -226,25 +281,8 @@ impl Reach {
         let _ = send.send(Bytes::from(first.encode_to_vec())).await;
         tokio::spawn(async move {
             while let Some(said) = typed.recv().await {
-                let typed = match said {
-                    Typed::Chunk(bytes) => wire::typed::Typed::Chunk(wire::Chunk {
-                        bytes: bytes.to_vec(),
-                    }),
-                    Typed::Resize(size) => wire::typed::Typed::Resize(wire::Resize {
-                        columns: size.columns,
-                        rows: size.rows,
-                    }),
-                    Typed::Signal(signal) => wire::typed::Typed::Signal(match signal {
-                        Signal::Int => wire::Signal::Int,
-                        Signal::Term => wire::Signal::Term,
-                        Signal::Kill => wire::Signal::Kill,
-                        Signal::Hup => wire::Signal::Hup,
-                    }
-                        as i32),
-                    Typed::End => wire::typed::Typed::End(true),
-                };
                 let request = wire::ExecRequest {
-                    typed: Some(wire::Typed { typed: Some(typed) }),
+                    typed: Some(wire_typed(said)),
                     ..wire::ExecRequest::default()
                 };
                 if send
@@ -256,45 +294,53 @@ impl Reach {
                 }
             }
         });
-        let mut answers =
+        let answers =
             self.call(Method::Exec, said)
                 .await
                 .map_err(|status| match status.code() {
                     Code::InvalidArgument => ExecFailed::NoSuchUser(user.unwrap_or_default()),
                     _ => ExecFailed::Unreachable(unreachable(&status)),
                 })?;
-        let (written, out) = mpsc::channel(SAID_WAITING);
+        Ok(relayed(answers))
+    }
+
+    /// Takes up again the kept command of this name where the machine is
+    /// now: what it wrote while nobody had it, then what it writes.
+    pub async fn join(
+        &self,
+        name: &str,
+        mut typed: mpsc::Receiver<Typed>,
+    ) -> Result<mpsc::Receiver<Written>, JoinFailed> {
+        let (send, said) = mpsc::channel(SAID_WAITING);
+        let first = wire::JoinRequest {
+            exec: name.to_owned(),
+            typed: None,
+        };
+        let _ = send.send(Bytes::from(first.encode_to_vec())).await;
         tokio::spawn(async move {
-            loop {
-                let chunk = match answers.message().await {
-                    Ok(Some(chunk)) => chunk,
-                    Ok(None) | Err(_) => {
-                        let _ = written.send(Written::Exited(Exited::Code(-1))).await;
-                        return;
-                    }
+            while let Some(said) = typed.recv().await {
+                let request = wire::JoinRequest {
+                    exec: String::new(),
+                    typed: Some(wire_typed(said)),
                 };
-                let Ok(said) = wire::Written::decode(chunk.bytes.as_slice()) else {
-                    continue;
-                };
-                let said = match said.written {
-                    Some(wire::written::Written::Output(bytes)) => Written::Output(bytes.into()),
-                    Some(wire::written::Written::Errors(bytes)) => Written::Errors(bytes.into()),
-                    Some(wire::written::Written::Exited(exited)) => {
-                        Written::Exited(match exited.exited {
-                            Some(wire::exited::Exited::Code(code)) => Exited::Code(code),
-                            Some(wire::exited::Exited::Signal(signal)) => Exited::Signal(signal),
-                            None => Exited::Code(-1),
-                        })
-                    }
-                    None => continue,
-                };
-                let ended = matches!(said, Written::Exited(_));
-                if written.send(said).await.is_err() || ended {
+                if send
+                    .send(Bytes::from(request.encode_to_vec()))
+                    .await
+                    .is_err()
+                {
                     return;
                 }
             }
         });
-        Ok(out)
+        let answers =
+            self.call(Method::Join, said)
+                .await
+                .map_err(|status| match status.code() {
+                    Code::NotFound => JoinFailed::NoSuchExec(name.to_owned()),
+                    Code::Unimplemented => JoinFailed::Unknown,
+                    _ => JoinFailed::Unreachable(unreachable(&status)),
+                })?;
+        Ok(relayed(answers))
     }
 
     async fn piped<M: Message + 'static>(
@@ -689,6 +735,7 @@ mod keeping {
             terminal: None,
             timeout: None,
             keep,
+            name: None,
         }
     }
 

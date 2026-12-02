@@ -15,11 +15,18 @@ use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::process::Child;
 use tokio::sync::mpsc;
 
+use virtax_cluster::NodeName;
+use virtax_machine::MachineId;
+
 use super::{
     AcceptFailed, Arrived, Connection, ConnectionId, Contents, Entry, EntryType, Exec, ExecFailed,
-    Exited, FileFailed, FilePath, ListenFailed, Place, Signal, Size, TunnelFailed, Typed,
-    Unreachable, Written,
+    Exited, FileFailed, FilePath, JoinFailed, ListenFailed, Place, Signal, Size, TunnelFailed,
+    Typed, Unreachable, Written,
 };
+use crate::state::Learned;
+
+/// The most a kept command's output held for its next join comes to.
+const KEPT: usize = 1024 * 1024;
 
 const NEW_FILE_MODE: u32 = 0o644;
 const NEW_DIRECTORY_MODE: u32 = 0o755;
@@ -31,6 +38,61 @@ pub struct Fake {
     root: PathBuf,
     waiting: Mutex<HashMap<ConnectionId, Waiting>>,
     made: AtomicU64,
+    kept: Mutex<HashMap<String, Kept>>,
+}
+
+/// A command started with keep and a name: what it wrote while nobody had
+/// it, who has it now, and how it ended if it did while nobody had it.
+#[derive(Debug)]
+struct Kept {
+    machine: MachineId,
+    input: mpsc::Sender<Typed>,
+    held: Vec<Written>,
+    holder: Option<Holder>,
+    ended: Option<Exited>,
+}
+
+#[derive(Debug)]
+struct Holder {
+    written: mpsc::Sender<Written>,
+    typing: tokio::task::AbortHandle,
+}
+
+impl Kept {
+    fn hold(&mut self, said: Written) {
+        self.held.push(said);
+        let mut size: usize = self.held.iter().map(written_len).sum();
+        while size > KEPT && !self.held.is_empty() {
+            size -= written_len(&self.held.remove(0));
+        }
+    }
+
+    fn let_go(&mut self) {
+        if let Some(holder) = self.holder.take() {
+            holder.typing.abort();
+        }
+    }
+}
+
+fn written_len(said: &Written) -> usize {
+    match said {
+        Written::Output(bytes) | Written::Errors(bytes) => bytes.len(),
+        Written::Exited(_) | Written::Taken => 0,
+    }
+}
+
+fn typing_into(
+    mut typed: mpsc::Receiver<Typed>,
+    input: mpsc::Sender<Typed>,
+) -> tokio::task::AbortHandle {
+    tokio::spawn(async move {
+        while let Some(said) = typed.recv().await {
+            if input.send(said).await.is_err() {
+                return;
+            }
+        }
+    })
+    .abort_handle()
 }
 
 enum Waiting {
@@ -53,10 +115,165 @@ impl Fake {
             root,
             waiting: Mutex::new(HashMap::new()),
             made: AtomicU64::new(0),
+            kept: Mutex::new(HashMap::new()),
         }
     }
 
+    /// Follows the machines' workers in this node's view: when a machine
+    /// is on another worker, the calls that had its kept commands break, as
+    /// the vmm a moved machine leaves takes its calls with it; the commands
+    /// run on, to be joined again.
+    pub fn following(self: &std::sync::Arc<Self>, mut learned: Learned) {
+        let fake = std::sync::Arc::clone(self);
+        tokio::spawn(async move {
+            let mut on: HashMap<MachineId, Option<NodeName>> = HashMap::new();
+            loop {
+                let now: HashMap<MachineId, Option<NodeName>> = learned
+                    .borrow_and_update()
+                    .machines
+                    .iter()
+                    .map(|machine| (machine.id.clone(), machine.on.clone()))
+                    .collect();
+                let moved: Vec<&MachineId> = now
+                    .iter()
+                    .filter(|(machine, worker)| on.get(*machine).is_some_and(|was| was != *worker))
+                    .map(|(machine, _)| machine)
+                    .collect();
+                if !moved.is_empty() {
+                    let mut kept = fake
+                        .kept
+                        .lock()
+                        .expect("the kept commands are not poisoned");
+                    for command in kept
+                        .values_mut()
+                        .filter(|command| moved.contains(&&command.machine))
+                    {
+                        command.let_go();
+                    }
+                }
+                on = now;
+                if learned.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Takes up again a kept command: what it wrote meanwhile, then what it
+    /// writes; whoever had it is told it was taken.
+    pub async fn join(
+        &self,
+        machine: &MachineId,
+        name: &str,
+        typed: mpsc::Receiver<Typed>,
+    ) -> Result<mpsc::Receiver<Written>, JoinFailed> {
+        let (written, out) = mpsc::channel(4096);
+        let mut kept = self
+            .kept
+            .lock()
+            .expect("the kept commands are not poisoned");
+        let Some(command) = kept
+            .get_mut(name)
+            .filter(|command| &command.machine == machine)
+        else {
+            return Err(JoinFailed::NoSuchExec(name.to_owned()));
+        };
+        if let Some(before) = command.holder.take() {
+            before.typing.abort();
+            let _ = before.written.try_send(Written::Taken);
+        }
+        for said in command.held.drain(..) {
+            let _ = written.try_send(said);
+        }
+        if let Some(ended) = command.ended.take() {
+            let _ = written.try_send(Written::Exited(ended));
+            kept.remove(name);
+            return Ok(out);
+        }
+        command.holder = Some(Holder {
+            written,
+            typing: typing_into(typed, command.input.clone()),
+        });
+        Ok(out)
+    }
+
+    /// Keeps a named command's output for whoever has it, or for its next
+    /// join while nobody has it.
+    fn keeping(self: &std::sync::Arc<Self>, name: String, mut said: mpsc::Receiver<Written>) {
+        let fake = std::sync::Arc::clone(self);
+        tokio::spawn(async move {
+            while let Some(written) = said.recv().await {
+                let mut kept = fake
+                    .kept
+                    .lock()
+                    .expect("the kept commands are not poisoned");
+                let Some(command) = kept.get_mut(&name) else {
+                    return;
+                };
+                let sent = match &command.holder {
+                    Some(holder) => holder.written.try_send(written.clone()).is_ok(),
+                    None => false,
+                };
+                match (written, sent) {
+                    (Written::Exited(_), true) => {
+                        kept.remove(&name);
+                        return;
+                    }
+                    (Written::Exited(exited), false) => {
+                        command.let_go();
+                        command.ended = Some(exited);
+                    }
+                    (_, true) => {}
+                    (other, false) => {
+                        command.let_go();
+                        command.hold(other);
+                    }
+                }
+            }
+        });
+    }
+
     pub async fn exec(
+        self: &std::sync::Arc<Self>,
+        machine: &MachineId,
+        exec: Exec,
+        typed: mpsc::Receiver<Typed>,
+    ) -> Result<mpsc::Receiver<Written>, ExecFailed> {
+        let Some(name) = exec.name.clone().filter(|_| exec.keep) else {
+            return self.run(exec, typed);
+        };
+        if self
+            .kept
+            .lock()
+            .expect("the kept commands are not poisoned")
+            .contains_key(&name)
+        {
+            return Err(Unreachable(format!("a command named {name} runs already")).into());
+        }
+        let (input, inside) = mpsc::channel(64);
+        let said = self.run(exec, inside)?;
+        let (written, out) = mpsc::channel(4096);
+        self.kept
+            .lock()
+            .expect("the kept commands are not poisoned")
+            .insert(
+                name.clone(),
+                Kept {
+                    machine: machine.clone(),
+                    input: input.clone(),
+                    held: Vec::new(),
+                    holder: Some(Holder {
+                        written,
+                        typing: typing_into(typed, input),
+                    }),
+                    ended: None,
+                },
+            );
+        self.keeping(name, said);
+        Ok(out)
+    }
+
+    fn run(
         &self,
         exec: Exec,
         typed: mpsc::Receiver<Typed>,
