@@ -148,20 +148,22 @@ fn gib(bytes: u64) -> String {
     format!("{:.1}", bytes as f64 / f64::from(1u32 << 30))
 }
 
-/// How far a save of `layers` into the pool has got, and of how much: of
-/// what the host module holds of each layer, as much as the segments granted
-/// to it hold, and all of it once it is whole.
-fn saved(state: &State, memory: &dyn Memory, layers: &[MemoryLayerName]) -> (u64, u64) {
+/// How far a save of `layers` into the pool has got, and of how much: as
+/// far as the storage server says each save has come, all of a layer once it
+/// is whole, and nothing yet of one it has said nothing of.
+fn saved(
+    state: &State,
+    memory: &dyn Memory,
+    saving: &BTreeMap<MemoryLayerName, crate::link::Saving>,
+    layers: &[MemoryLayerName],
+) -> (u64, u64) {
     layers.iter().fold((0, 0), |(done, all), layer| {
         let held = memory.held(layer).unwrap_or(0);
-        let so_far = match state.memory.get(layer) {
-            Some(found) if found.whole => held,
-            Some(found) => (found.segments.len() as u64)
-                .saturating_mul(virtax_storage::engine::SEGMENT)
-                .min(held),
-            None => 0,
-        };
-        (done + so_far, all + held)
+        match (state.memory.get(layer), saving.get(layer)) {
+            (Some(found), _) if found.whole => (done + held, all + held),
+            (_, Some(said)) => (done + said.saved.min(said.of), all + said.of),
+            _ => (done, all + held),
+        }
     })
 }
 
@@ -2989,6 +2991,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                                     )
                                 )
                             })?;
+                            tracing::info!(%id, %point, assets = seen.assets, file = %seen.file.display(), "the assets the machine's state was taken on came from the pool; the vmm is handed them");
                             let mut request = request;
                             if let Some(fittings) = request.fittings.as_mut() {
                                 fittings.seen = Some(vmm::Seen {
@@ -3378,6 +3381,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 let (done, all) = saved(
                     &shared.parts.cluster.state(),
                     shared.parts.memory.as_ref(),
+                    &shared.parts.link.heard.read(|heard| heard.saving.clone()),
                     &said_layers,
                 );
                 format!(
@@ -3666,6 +3670,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let (done, all) = saved(
                 &shared.parts.cluster.state(),
                 shared.parts.memory.as_ref(),
+                &shared.parts.link.heard.read(|heard| heard.saving.clone()),
                 &layers,
             );
             format!("{} of {} GiB", gib(done), gib(all))
@@ -3779,8 +3784,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     },
                 ),
                 || {
-                    let (done, all) =
-                        saved(&shared.parts.cluster.state(), shared.parts.memory.as_ref(), &frozen);
+                    let (done, all) = saved(
+                        &shared.parts.cluster.state(),
+                        shared.parts.memory.as_ref(),
+                        &shared.parts.link.heard.read(|heard| heard.saving.clone()),
+                        &frozen,
+                    );
                     format!(
                         "its move waits for round {round} of its memory to be saved in the pool: {} of {} GiB",
                         gib(done),

@@ -179,12 +179,22 @@ impl From<wire::Seen> for SeenFile {
     }
 }
 
+/// `saved` of the `of` bytes of a layer of memory are in the pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Saving {
+    pub saved: u64,
+    pub of: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct Heard {
     pub failed: Vec<(Order, String)>,
     pub warm: BTreeSet<VolumeName>,
     pub dropped: BTreeSet<VolumeName>,
     pub fetched: BTreeMap<PointId, Saved>,
+    /// How far each save of a layer of memory this worker's storage server
+    /// is making has come, until the layer is whole.
+    pub saving: BTreeMap<MemoryLayerName, Saving>,
     pub seen: BTreeMap<PointId, SeenFile>,
     pub frozen: BTreeMap<VolumeName, LayerName>,
     pub local: Option<Vec<LocalLayer>>,
@@ -633,6 +643,15 @@ async fn hear<C: Cluster>(
                         }
                     }
                 }
+                T::Saving(saving) => heard.change(|heard| {
+                    heard.saving.insert(
+                        MemoryLayerName::from(saving.layer),
+                        Saving {
+                            saved: saving.saved,
+                            of: saving.of,
+                        },
+                    );
+                }),
                 T::Disk(disk) => heard.told_disk(Disk {
                     size: disk.size,
                     used: disk.used,
@@ -681,6 +700,7 @@ async fn hear<C: Cluster>(
                                 );
                                 heard.change(|heard| {
                                     heard.saved.insert(whole.clone());
+                                    heard.saving.remove(whole);
                                 });
                             }
                             Change::Here { layer: here, .. } => {
@@ -749,7 +769,8 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Local(_)
         | T::Sizes(_)
         | T::Disk(_)
-        | T::Waiting(_) => {
+        | T::Waiting(_)
+        | T::Saving(_) => {
             return None;
         }
     })
