@@ -2263,6 +2263,9 @@ mod move_held_tests;
 #[cfg(test)]
 mod stop_tests;
 
+#[cfg(test)]
+mod stuck_move_tests;
+
 fn wake(state: &mut proto::State, change: proto::WakeMachine) -> Applied {
     let at = machine_at(state, &change.machine)?;
     settled(state, &change.machine)?;
@@ -3319,6 +3322,7 @@ fn stop_unstartable(state: &mut proto::State) {
         let machine = &mut state.machines[at];
         machine.set_wanted(Phase::Stopped);
         machine.on = None;
+        machine.moving = None;
         machine.from = None;
         machine.waiting = None;
         machine.called_off = Some(proto::LastCalledOff {
@@ -3467,7 +3471,7 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
             at: None,
         });
     }
-    if to == Phase::Hibernated {
+    if matches!(to, Phase::Hibernated | Phase::Stopped) {
         machine.moving = None;
     }
     if matches!(to, Phase::Hibernated | Phase::Stopped)

@@ -546,18 +546,21 @@ async fn list(thing: Thing, client: &virtax::Client) -> Result<Vec<Known>, Failu
                 )
             })
             .collect(),
-        Thing::Port => control
-            .port
-            .list(api::port::ListRequest::default())
+        Thing::Port => client
+            .ports()
+            .list()
             .await?
-            .into_inner()
-            .ports
             .into_iter()
             .map(|port| {
-                let protocol = word(port.protocol().as_str_name(), "PROTOCOL_");
-                let at = format!("{}:{}/{protocol}", port.address, port.port);
+                let at = format!("{}:{}/{}", port.address, port.port, port.protocol);
                 let beside = vec![at, port.name.clone()];
-                described_by(port.id, port.name, port.labels, port.tags, beside)
+                described_by(
+                    port.id.into(),
+                    port.name,
+                    labelled(port.labels),
+                    port.tags,
+                    beside,
+                )
             })
             .collect(),
         Thing::Gateway => control
@@ -579,59 +582,69 @@ async fn list(thing: Thing, client: &virtax::Client) -> Result<Vec<Known>, Failu
                 )
             })
             .collect(),
-        Thing::Host => control
-            .host
-            .list(api::host::ListRequest::default())
+        Thing::Host => client
+            .hosts()
+            .list()
             .await?
-            .into_inner()
-            .hosts
             .into_iter()
             .map(|host| {
                 let beside = vec![host.hostname];
-                described_by(host.id, host.name, host.labels, host.tags, beside)
+                described_by(
+                    host.id.into(),
+                    host.name,
+                    labelled(host.labels),
+                    host.tags,
+                    beside,
+                )
             })
             .collect(),
-        Thing::Zone => control
-            .zone
-            .list(api::zone::ListRequest::default())
+        Thing::Zone => client
+            .zones()
+            .list()
             .await?
-            .into_inner()
-            .zones
             .into_iter()
             .map(|zone| {
                 let beside = vec![zone.domain];
-                described_by(zone.id, zone.name, zone.labels, zone.tags, beside)
+                described_by(
+                    zone.id.into(),
+                    zone.name,
+                    labelled(zone.labels),
+                    zone.tags,
+                    beside,
+                )
             })
             .collect(),
-        Thing::Certificate => control
-            .certificate
-            .list(api::certificate::ListRequest::default())
+        Thing::Certificate => client
+            .certificates()
+            .list()
             .await?
-            .into_inner()
-            .certificates
             .into_iter()
             .map(|certificate| {
                 let mut beside = vec![certificate.name.clone()];
                 beside.extend(certificate.hostnames);
                 described_by(
-                    certificate.id,
+                    certificate.id.into(),
                     certificate.name,
-                    certificate.labels,
+                    labelled(certificate.labels),
                     certificate.tags,
                     beside,
                 )
             })
             .collect(),
-        Thing::Store => control
-            .secret
-            .list_stores(api::secret::ListStoresRequest::default())
+        Thing::Store => client
+            .secrets()
+            .list_stores()
             .await?
-            .into_inner()
-            .stores
             .into_iter()
             .map(|store| {
                 let beside = vec![store.name.clone()];
-                described_by(store.id, store.name, store.labels, store.tags, beside)
+                described_by(
+                    store.id.into(),
+                    store.name,
+                    labelled(store.labels),
+                    store.tags,
+                    beside,
+                )
             })
             .collect(),
         Thing::Key => control
@@ -646,16 +659,20 @@ async fn list(thing: Thing, client: &virtax::Client) -> Result<Vec<Known>, Failu
                 described_by(key.id, key.name, key.labels, key.tags, beside)
             })
             .collect(),
-        Thing::RegistryCredential => control
-            .registry
-            .list(api::registry::ListRequest::default())
+        Thing::RegistryCredential => client
+            .registry_credentials()
+            .list()
             .await?
-            .into_inner()
-            .credentials
             .into_iter()
             .map(|one| {
                 let beside = vec![one.name.clone(), one.registry, one.username];
-                described_by(one.id, one.name, one.labels, one.tags, beside)
+                described_by(
+                    one.id.into(),
+                    one.name,
+                    labelled(one.labels),
+                    one.tags,
+                    beside,
+                )
             })
             .collect(),
         Thing::Node => {
@@ -681,35 +698,24 @@ async fn list(thing: Thing, client: &virtax::Client) -> Result<Vec<Known>, Failu
             nodes.sort_by(|one, other| one.id.cmp(&other.id));
             nodes
         }
-        Thing::Range => control
-            .range
-            .list(api::range::ListRequest::default())
+        Thing::Range => client
+            .ranges()
+            .list()
             .await?
-            .into_inner()
-            .ranges
             .into_iter()
-            .map(|range| {
-                let used = word(range.r#use().as_str_name(), "RANGE_USE_");
-                named(range.name, vec![used])
+            .map(|range| named(range.name.into(), vec![range.used_for.to_string()]))
+            .collect(),
+        Thing::Issuer => client
+            .issuers()
+            .list()
+            .await?
+            .issuers
+            .into_iter()
+            .map(|issuer| match issuer {
+                virtax::Issuer::Ca(ca) => named(ca.name.into(), vec!["ca".to_owned()]),
+                virtax::Issuer::Acme(acme) => named(acme.name.into(), vec!["acme".to_owned()]),
             })
             .collect(),
-        Thing::Issuer => {
-            use virtax_cluster::proto::issuer_seen::Kind;
-            control
-                .issuer
-                .list(api::issuer::ListRequest::default())
-                .await?
-                .into_inner()
-                .issuers
-                .into_iter()
-                .filter_map(|issuer| {
-                    Some(match issuer.kind? {
-                        Kind::Ca(ca) => named(ca.name, vec!["ca".to_owned()]),
-                        Kind::Acme(acme) => named(acme.name, vec!["acme".to_owned()]),
-                    })
-                })
-                .collect()
-        }
         Thing::HostService => control
             .host_service
             .list(api::host_service::ListRequest::default())
