@@ -188,10 +188,10 @@ impl PublicPort {
     }
 }
 
+/// The blocks, or none when there are none: everyone may connect.
 fn blocks<B: Into<String>>(blocks: impl IntoIterator<Item = B>) -> Option<model::AddressBlocks> {
-    Some(model::AddressBlocks {
-        blocks: blocks.into_iter().map(Into::into).collect(),
-    })
+    let blocks: Vec<String> = blocks.into_iter().map(Into::into).collect();
+    (!blocks.is_empty()).then_some(model::AddressBlocks { blocks })
 }
 
 impl Client {
@@ -270,20 +270,14 @@ pub struct PublicPorts {
 }
 
 impl PublicPorts {
-    /// Gives out a port of an address of a range for ports, sending what arrives at it to `to`. The address and the
-    /// port are picked unless given.
-    pub fn allocate(
-        &self,
-        range: impl Into<RangeName>,
-        protocol: PortProtocol,
-        to: Target,
-    ) -> Allocate {
+    /// Gives out a port of an address of a range for ports. The address and the port are picked unless given, and what
+    /// arrives at it is dropped until [`Allocate::to`] or [`PortHandle::point`] says where it goes.
+    pub fn allocate(&self, range: impl Into<RangeName>, protocol: PortProtocol) -> Allocate {
         Allocate {
             client: self.client.clone(),
             request: api::AllocateRequest {
                 range: range.into().into(),
                 protocol: protocol.wire().into(),
-                to: Some(to.wire()),
                 ..Default::default()
             },
             described: Describing::default(),
@@ -345,15 +339,15 @@ impl PortHandle {
         }
     }
 
-    /// Sends what arrives at it to another port of a machine from now on.
+    /// Sends what arrives at it to this port of a machine from now on, or drops it when `to` is `None`.
     ///
     /// # Errors
     ///
     /// [`Missing::NoSuchPort`](crate::Missing::NoSuchPort) when there is none of this id.
-    pub async fn point(&self, to: Target) -> Result<PublicPort, Error> {
+    pub async fn point(&self, to: Option<Target>) -> Result<PublicPort, Error> {
         let request = api::PointRequest {
             port: self.id.clone().into(),
-            to: Some(to.wire()),
+            to: to.map(Target::wire),
         };
         let given = self.client.services.port.clone().point(request).await?;
         Ok(PublicPort::from_wire(given.into_inner()))
@@ -400,6 +394,12 @@ pub struct Allocate {
 }
 
 impl Allocate {
+    /// Sends what arrives at it to this port of a machine.
+    pub fn to(mut self, to: Target) -> Self {
+        self.request.to = Some(to.wire());
+        self
+    }
+
     /// On this address of the range.
     pub fn address(mut self, address: impl Into<String>) -> Self {
         self.request.address = Some(address.into());

@@ -20,11 +20,8 @@ async fn ports_and_hosts_send_what_their_builders_were_given() {
     let (fake, client) = Fake::start().await;
     client
         .ports()
-        .allocate(
-            "public",
-            PortProtocol::Udp,
-            Target::new("mch_1", "main", 5432),
-        )
+        .allocate("public", PortProtocol::Udp)
+        .to(Target::new("mch_1", "main", 5432))
         .address("198.51.100.7")
         .port(Ports::Span(30000, 30010))
         .from(["192.0.2.0/24"])
@@ -57,7 +54,10 @@ async fn ports_and_hosts_send_what_their_builders_were_given() {
     assert_eq!(allocate.described.unwrap().name.as_deref(), Some("db"));
 
     let port = client.port("prt_1");
-    port.point(Target::new("mch_2", "main", 80)).await.unwrap();
+    port.point(Some(Target::new("mch_2", "main", 80)))
+        .await
+        .unwrap();
+    port.point(None).await.unwrap();
     port.allow(Vec::<String>::new()).await.unwrap();
     port.release().await.unwrap();
     client
@@ -79,7 +79,10 @@ async fn ports_and_hosts_send_what_their_builders_were_given() {
         .asked::<api::port::AllowRequest>("Port.Allow")
         .try_into()
         .unwrap();
-    assert!(allow.from.unwrap().blocks.is_empty());
+    assert!(
+        allow.from.is_none(),
+        "no blocks is everyone, as the API says when none are given"
+    );
 
     client
         .hosts()
