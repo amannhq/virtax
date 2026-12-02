@@ -28,6 +28,8 @@ pub struct Current {
 pub struct Shared {
     current: watch::Sender<Current>,
     agreed: broadcast::Sender<Agreed>,
+    /// Whether the state machine has stopped, its state kept.
+    stopped: watch::Sender<bool>,
 }
 
 impl Shared {
@@ -40,6 +42,7 @@ impl Shared {
                 state: Arc::new(state),
             }),
             agreed: broadcast::Sender::new(16),
+            stopped: watch::Sender::new(false),
         }
     }
 
@@ -53,6 +56,15 @@ impl Shared {
 
     pub fn agreed(&self) -> broadcast::Receiver<Agreed> {
         self.agreed.subscribe()
+    }
+
+    /// Waits until the state machine has stopped and kept its state, for at
+    /// most `patience`.
+    pub async fn stopped(&self, patience: Duration) -> bool {
+        let mut stopped = self.stopped.subscribe();
+        tokio::time::timeout(patience, stopped.wait_for(|stopped| *stopped))
+            .await
+            .is_ok_and(|seen| seen.is_ok())
     }
 }
 
@@ -187,7 +199,11 @@ impl Machine {
         let mut machine = Self {
             connection: Arc::new(Mutex::new(connection)),
             kept,
-            shared: Arc::new(Shared { current, agreed }),
+            shared: Arc::new(Shared {
+                current,
+                agreed,
+                stopped: watch::Sender::new(false),
+            }),
             on_disk,
             since_kept: 0,
             keep_after_entries: KEEP_AFTER_ENTRIES,
@@ -351,6 +367,7 @@ impl Drop for Machine {
         {
             tracing::warn!(%error, "the state could not be kept as the node stops");
         }
+        self.shared.stopped.send_replace(true);
     }
 }
 

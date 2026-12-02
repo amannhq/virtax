@@ -256,3 +256,22 @@ async fn a_node_whose_commit_was_told_ahead_of_its_log_starts_from_what_its_log_
     let mut node = node.killed(500).await;
     node.is_as_uncrashed(5, "a commit told past the log").await;
 }
+
+#[tokio::test]
+async fn a_node_that_stops_keeps_its_state_and_needs_no_log_to_start_again() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let mut node = Node::open(directory.path(), 500).await;
+    node.written(1, 40).await;
+    node.applied(1, 40).await;
+    let shared = node.machine.shared();
+    drop(node.machine);
+    assert!(
+        shared.stopped(Duration::from_secs(1)).await,
+        "the machine says it stopped"
+    );
+    drop(node.log);
+    std::fs::remove_dir_all(directory.path().join("log")).expect("the log is gone");
+    let mut node = Node::open(directory.path(), 500).await;
+    node.is_as_uncrashed(40, "stopped, then started without its log")
+        .await;
+}
