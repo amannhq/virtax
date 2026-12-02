@@ -39,7 +39,10 @@ fn sent(sizes: &[usize], most: usize) -> Vec<u64> {
 #[test]
 fn small_entries_travel_together_up_to_the_bound() {
     let one = size(&entry(1, 100));
-    assert_eq!(sent(&[100; 10], one * 10 + 10), (1..=10).collect::<Vec<_>>());
+    assert_eq!(
+        sent(&[100; 10], one * 10 + 10),
+        (1..=10).collect::<Vec<_>>()
+    );
     assert_eq!(sent(&[100; 10], one * 10 - 10), (1..=9).collect::<Vec<_>>());
     assert_eq!(sent(&[100; 10], one * 3 + one / 2), vec![1, 2, 3]);
 }
