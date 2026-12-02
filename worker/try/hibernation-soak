@@ -44,6 +44,11 @@
 # a capture one, a move or a drain's move of it four (three rounds and the switch); a machine from a point
 # starts with the point's count. "No space left on device" is a fault only below SOAK_FREEZE_KNOWN (50).
 # A machine that fails is left in place, with its disks and points; the rest is removed.
+# After every step, called-off moves and drains included, each machine the step touched that runs has its disk
+# checked: its counter goes on (its loop writes and syncs the disk between counts) and a write and sync of a
+# file on its disk ends within SOAK_DISK_BOUND (10) s. A disk that answers nothing is damage. So is every
+# "a device cannot go on" in a worker's vmm logs and every "cannot be had back from the storage server" in its
+# worker log since the run began, looked for every 30 s; each is written to disk-damage with its machine.
 set -uo pipefail
 
 workers=("${1:-worker-1}")
@@ -58,6 +63,7 @@ seed=${SOAK_SEED:-1}
 size_min=${SOAK_SIZE_MIN:-256}
 size_max=${SOAK_SIZE_MAX:-1024}
 drain_every=${SOAK_DRAIN_EVERY:-0}
+disk_bound=${SOAK_DISK_BOUND:-10}
 image=${SOAK_IMAGE:-docker.io/library/python:3.12-alpine}
 allowed=" ${SOAK_STEPS:-hibernate wake pause resume stop start stop_start start_stop capture_running capture_hibernated capture_paused point_after_hibernating_again restore move move_paused recreate_image recreate_golden} "
 dumps=${SOAK_DUMPS:-}
@@ -111,7 +117,7 @@ WRAPPER
 chmod +x "$state/vx"
 vx=$state/vx
 log=$state/ops
-for file in ops refusals failures faults slow retired clock-after-resume start-lost control-away asked-again seen known wakes wake-kinds waiting not-whole; do touch "$state/$file"; done
+for file in disk-checks disk-damage devices-seen ops refusals failures faults slow retired clock-after-resume start-lost control-away asked-again seen known wakes wake-kinds waiting not-whole; do touch "$state/$file"; done
 RANDOM=$seed
 
 agent='
@@ -317,6 +323,91 @@ until_phase() {
     done
 }
 
+disk_probe='
+import json, os, threading, time
+bound = float(os.environ.get("BOUND", "10"))
+first = int(open("/mem/counter").read())
+done = {}
+def write():
+    began = time.time()
+    with open("/soak/probe", "wb") as file:
+        file.write(os.urandom(4096))
+        file.flush()
+        os.fsync(file.fileno())
+    done["ms"] = int((time.time() - began) * 1000)
+thread = threading.Thread(target=write, daemon=True)
+thread.start()
+thread.join(bound)
+deadline = time.time() + bound
+while time.time() < deadline and int(open("/mem/counter").read()) <= first:
+    time.sleep(0.25)
+print(json.dumps({"moved": int(open("/mem/counter").read()) > first, "synced": "ms" in done, "ms": done.get("ms")}), flush=True)
+os._exit(0)
+'
+
+# Checks that the disk of NAME, when it runs, still takes writes after STEP; a disk that answers nothing is
+# damage and stops the run.
+disk_alive() {
+    local name=$1 after=$2 id answer tries
+    [ -e "$state/$name.id" ] || return 0
+    id=$(id_of "$name")
+    [ "$(placed "$id" | cut -f1)" = running ] || return 0
+    for tries in 1 2; do
+        answer=$(timeout -s KILL $((disk_bound * 3 + 30)) "$vx" machine exec --no-terminal --timeout $((disk_bound * 3))s \
+            -e BOUND="$disk_bound" "$id" -- python3 -c "$disk_probe" 2>&1 | tail -n 1)
+        jq -e 'has("moved")' <<<"$answer" >/dev/null 2>&1 && break
+        [ "$(placed "$id" | cut -f1)" = running ] || return 0
+    done
+    if jq -e '.moved and .synced' <<<"$answer" >/dev/null 2>&1; then
+        printf '%s\t%s\t%s\t%s\n' "$(date -u +%H:%M:%S)" "$name" "$after" "$(jq -r .ms <<<"$answer")" >>"$state/disk-checks"
+        return 0
+    fi
+    printf '%s %s (%s) after %s: %s\n' "$(date -u +%H:%M:%S)" "$name" "$id" "$after" "$(tr '\n' ' ' <<<"$answer" | cut -c1-200)" >>"$state/disk-damage"
+    echo "$name" >>"$state/kept"
+    touch "$state/$name.aside"
+    damage=1 failed "$name ($id) after $after: its disk answers nothing (counter going on and a write and sync within ${disk_bound} s: $(tr '\n' ' ' <<<"$answer" | cut -c1-200))"
+    return 1
+}
+
+# What a worker's logs say of devices lost since SINCE (UTC, 2026-12-02T08:00:00): a line each, the log, the
+# machines it names, and the line.
+devices_lost='
+since=$1
+config=$(ps -eo args | grep -o "[v]irtax-worker --config [^ ]*" | head -1 | awk "{print \$3}")
+[ -n "$config" ] || exit 0
+dir=$(dirname "$config")
+for f in $(sudo -n find "$dir/vmm" -name "*.log" -newermt "$since" 2>/dev/null); do
+    lines=$(sudo -n grep -a "a device cannot go on" "$f" | sed -E "s/\x1b\[[0-9;]*m//g" | awk -v s="$since" "\$1 >= s")
+    [ -n "$lines" ] || continue
+    ids=$(sudo -n sed -E "s/\x1b\[[0-9;]*m//g" "$f" | grep -ao "machine=mch_[a-z0-9]*" | sort -u | sed "s/machine=//" | tr "\n" " ")
+    while IFS= read -r line; do printf "%s\t%s\t%s\n" "vmm/$(basename "$f")" "${ids:-?}" "$line"; done <<<"$lines"
+done
+sudo -n grep -a "cannot be had back from the storage server" "$dir/worker.log" | sed -E "s/\x1b\[[0-9;]*m//g" | awk -v s="$since" "\$1 >= s" |
+    while IFS= read -r line; do printf "%s\t%s\t%s\n" worker.log "$(grep -o "id=mch_[a-z0-9]*" <<<"$line" | head -1 | sed "s/id=//")" "$line"; done
+'
+
+# Every 30 s, each device a worker lost since the run began is damage, once each.
+device_watch() {
+    local end=$1 since=$2 worker log ids line name ours
+    while [ "$(date +%s)" -lt "$end" ] && [ ! -e "$state/stop" ]; do
+        for worker in "${workers[@]}"; do
+            while IFS=$'\t' read -r log ids line; do
+                [ -n "$line" ] || continue
+                grep -qxF "$worker $log $line" "$state/devices-seen" && continue
+                echo "$worker $log $line" >>"$state/devices-seen"
+                ours=""
+                for name in $(seq -f soak-%g "$machines") soak-golden; do
+                    [ -e "$state/$name.id" ] && [[ " $ids " == *" $(id_of "$name") "* ]] && ours="$ours $name"
+                done
+                printf '%s %s %s (%s%s): %s\n' "$(date -u +%H:%M:%S)" "$worker" "$log" "$ids" "${ours:+ =$ours}" "$line" >>"$state/disk-damage"
+                for name in $ours; do echo "$name" >>"$state/kept"; touch "$state/$name.aside"; done
+                damage=1 failed "$worker lost a device of ${ours:-$ids, none of them the walk ones} ($log): $line"
+            done < <(ssh -o BatchMode=yes -o ConnectTimeout=10 "$worker" bash -s -- "$since" <<<"$devices_lost" 2>/dev/null)
+        done
+        sleep 30
+    done
+}
+
 checked() {
     local id=$1 answer
     answer=$("$vx" machine exec --no-terminal --timeout 60s "$id" -- python3 -c "$check" 2>&1 | tail -n 1)
@@ -439,7 +530,7 @@ disk_copy() {
 create() {
     local name=$1 worker=$2 size=$3 machine_seed=$4 disk made
     disk=$(disk_copy "$base" "$name-$RANDOM") || { refused create "$name" "no copy of the image disk"; return 1; }
-    made=$(json machine create --name "$name" --on "$worker" --memory "$(((size >> 20) + 1024))M" \
+    made=$(json machine create --name "$name" ${worker:+--on "$worker"} --memory "$(((size >> 20) + 1024))M" \
         --env "SOAK_SIZE=$size" --env "SOAK_SEED=$machine_seed" \
         --command python3 --command=-c --command "$agent" "$disk" 2>&1)
     jq -e .id <<<"$made" >/dev/null 2>&1 || { refused create "$name" "$made"; return 1; }
@@ -682,7 +773,7 @@ step_recreate_image() {
     local name=$1 started
     started=$(now)
     destroy "$name" || return 0
-    made_again "$name" create "$name" "${workers[$((RANDOM % ${#workers[@]}))]}" "$(cat "$state/$name.size")" "$(cat "$state/$name.seed")" || return 0
+    made_again "$name" create "$name" "" "$(cat "$state/$name.size")" "$(cat "$state/$name.seed")" || return 0
     cp "$state/$name.own_sha" "$state/$name.sha"
     rm -f "$state/$name.point"
     until_phase "$name" running || return 1
@@ -733,6 +824,7 @@ three_at_once() {
     record hibernate-three-at-once "${names[*]}" "$(took "$started")" ok
     for name in "${names[@]}"; do
         step_wake "$name"
+        disk_alive "$name" "three at once"
         unlock "$name"
     done
 }
@@ -784,6 +876,7 @@ walk() {
     move | move_paused) "step_$step" "$name" "$place" ;;
     *) "step_$step" "$name" ;;
     esac
+    disk_alive "$name" "$step"
 }
 
 actor() {
@@ -823,6 +916,11 @@ drainer() {
         answer=$("$vx" node drain "$worker" 2>&1) || { refused drain "$worker" "$answer"; continue; }
         for _ in $(seq 900); do [ "$(json node list | jq -r --arg w "$worker" '.members[] | select(.name == $w) | .membership')" = drained ] && break; sleep 1; done
         record drain "$worker" "$(took "$started")" ok
+        for name in $(seq -f soak-%g "$machines"); do
+            [ -e "$state/$name.id" ] && lock "$name" || continue
+            disk_alive "$name" "the drain of $worker"
+            unlock "$name"
+        done
         started=$(now)
         answer=$("$vx" node undrain "$worker" 2>&1) || { refused undrain "$worker" "$answer"; continue; }
         for _ in $(seq 300); do worker_serving "$worker" && break; sleep 1; done
@@ -906,11 +1004,13 @@ for n in $(seq "$machines"); do
 done
 
 end=$(($(date +%s) + minutes * 60))
+walk_since=$(date -u -d "@$(($(date +%s) - 60))" +%Y-%m-%dT%H:%M:%S)
 say "the soak runs until $(date -u -d "@$end" +%H:%M:%S)"
 for _ in $(seq "$actors"); do
     actor "$end" &
 done
 drainer "$end" &
+device_watch "$end" "$walk_since" &
 (
     first=$(date +%s)
     next=$((first + 1200))
@@ -931,6 +1031,8 @@ done
 echo "wakes landed: $(sort "$state/wakes" | uniq -c | awk '{ printf "%s on %s, ", $1, $2 }' | sed 's/, $//')"
 echo "wakes on the worker the machine was saved on: $(grep -c '^same' "$state/wake-kinds" || true); on the other worker: $(grep -c '^other' "$state/wake-kinds" || true)"
 echo "stops and starts at once: $(sort "$state/stop-start-kinds" 2>/dev/null | uniq -c | awk '{ c = $1; $1 = ""; printf "%s%s, ", c, $0 }' | sed 's/, $//')"
+echo "disks checked after steps: $(wc -l <"$state/disk-checks"), the slowest sync $(awk -F'\t' '$4 > m { m = $4 } END { print m + 0 }' "$state/disk-checks") ms; disk damage: $(wc -l <"$state/disk-damage")"
+cat "$state/disk-damage"
 echo "refusals: $(wc -l <"$state/refusals")"
 cat "$state/refusals"
 echo "waiting reasons seen: $(cut -d' ' -f3- "$state/waiting" | sort -u | wc -l)"
