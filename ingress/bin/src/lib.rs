@@ -90,6 +90,12 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         own.name.clone(),
         learned,
         proxy::Controls::new(cluster.controls().to_vec(), cluster.leading()),
+        proxy::Wakes::new(Arc::new(proxy::Asking::new(
+            own.name.clone(),
+            &controls,
+            proof.clone(),
+            cluster.leading(),
+        ))),
         stop.clone(),
     ));
     tokio::spawn(report::report(

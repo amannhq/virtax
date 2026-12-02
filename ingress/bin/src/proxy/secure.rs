@@ -15,6 +15,7 @@ use super::forward::{self, Forwarding, Upstream};
 use super::hello::{self, Hello, NoHello};
 use super::machine::{self, Preface, Unanswered};
 use super::preface::Ends;
+use super::wake::Wakes;
 use crate::addresses;
 use crate::state::{
     Certificate, CertificateId, DnsName, Host, Learned, Mode, NotAName, OwnName, Program, Served,
@@ -64,8 +65,14 @@ enum Inside {
     Bytes,
 }
 
-pub async fn connection(stream: TcpStream, ends: Ends, learned: Learned, controls: Controls) {
-    if let Err(refused) = handle(stream, ends, learned, controls).await {
+pub async fn connection(
+    stream: TcpStream,
+    ends: Ends,
+    learned: Learned,
+    controls: Controls,
+    wakes: Wakes,
+) {
+    if let Err(refused) = handle(stream, ends, learned, controls, wakes).await {
         tracing::debug!(caller = %ends.caller, error = ?anyhow::Error::from(refused), "a connection to port 443 ended");
     }
 }
@@ -75,6 +82,7 @@ async fn handle(
     ends: Ends,
     learned: Learned,
     controls: Controls,
+    wakes: Wakes,
 ) -> Result<(), Refused> {
     let Hello { accepted, seen } = hello::read(&mut stream).await?;
     let name: DnsName = accepted
@@ -112,7 +120,10 @@ async fn handle(
         }
         Served::Host(host) => {
             let host = host.clone();
-            let res = hosted(stream, accepted, seen, ends, view, host, learned, name).await;
+            let res = hosted(
+                stream, accepted, seen, ends, view, host, learned, name, wakes,
+            )
+            .await;
             crate::metered::connected(crate::metered::Kind::Host, res.is_ok());
             res
         }
@@ -171,19 +182,26 @@ async fn hosted(
     host: Host,
     learned: Learned,
     name: DnsName,
+    wakes: Wakes,
 ) -> Result<(), Refused> {
     let _active = crate::metered::Active::enter(crate::metered::Kind::Host);
     let preface = Preface::of(host.proxy_protocol, ends);
     match &host.mode {
         Mode::Pass => {
-            let at = machine::reach(&view, host.to.as_ref()).map_err(Unanswered::from)?;
+            let at = wakes
+                .reach(&learned, &host)
+                .await
+                .map_err(Unanswered::from)?;
             let mut machine = machine::dial(at, preface).await?;
             machine.write_all(&seen).await.map_err(Refused::Broken)?;
             copy(&mut stream, &mut machine).await?;
         }
         Mode::Tls { certificate } => {
             let config = server_config(view.certificate(certificate), certificate, Inside::Bytes)?;
-            let at = machine::reach(&view, host.to.as_ref()).map_err(Unanswered::from)?;
+            let at = wakes
+                .reach(&learned, &host)
+                .await
+                .map_err(Unanswered::from)?;
             let mut machine = machine::dial(at, preface).await?;
             let mut tls = StartHandshake::from_parts(accepted, stream)
                 .into_stream(config)
@@ -202,7 +220,10 @@ async fn hosted(
                 tls,
                 Forwarding::new(
                     learned,
-                    Upstream::Machine(host.to.clone()),
+                    Upstream::Machine {
+                        host: Box::new(host.clone()),
+                        wakes,
+                    },
                     preface,
                     ends.caller.ip(),
                     name,
