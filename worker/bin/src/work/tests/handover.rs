@@ -1,9 +1,9 @@
 use super::*;
 
 /// The cluster of worker-0, with worker-1 reached through a fake that writes down what it is asked.
-struct Peered {
-    local: Arc<Local>,
-    peer: PathBuf,
+pub(super) struct Peered {
+    pub(super) local: Arc<Local>,
+    pub(super) peer: PathBuf,
 }
 
 impl Cluster for Peered {

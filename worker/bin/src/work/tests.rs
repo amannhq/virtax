@@ -22,6 +22,7 @@ use crate::state::{Boot, Net, Shape, Source, Step, Stretch, Wanted};
 
 mod ahead;
 mod alter;
+mod bounded;
 mod disks;
 mod handover;
 mod hibernation;

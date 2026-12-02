@@ -3775,8 +3775,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .await
             .context("the machine's disks are not let go in time; the move is called off")?;
         let dropped = still.elapsed();
-        self.send_ahead(id, wanted, to, &layers, &volumes, point)
-            .await?;
         if dropped > STILL_AFTER {
             bail!(
                 "it would be held still {:.1} s, more than the {} s a moving machine may be: saving its memory and state took {:.1} s and letting its disks go {:.1} s; the pool is too slow for a move now, and the move can be tried again",
@@ -3786,6 +3784,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 dropped.saturating_sub(saved).as_secs_f64()
             );
         }
+        tokio::time::timeout(
+            STILL_AFTER.saturating_sub(dropped),
+            self.send_ahead(id, wanted, to, &layers, &volumes, point),
+        )
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "{to} did not take the machine within {} s; it runs on here (its disks were let go after {:.1} s), and the move can be tried again",
+                STILL_AFTER.as_secs(),
+                dropped.as_secs_f64()
+            )
+        })??;
         self.parts
             .cluster
             .decide(Change::Moved {
@@ -4072,17 +4082,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         why: &str,
         point: Option<&PointId>,
     ) {
-        if let Some(mut peer) = self.parts.cluster.peer(to) {
-            let forgotten = peer
-                .forget(crate::proto::ForgetRequest {
-                    machine: id.0.clone(),
-                    from: self.shared.node().0,
-                })
-                .await;
-            if let Err(status) = forgotten {
-                tracing::warn!(%id, %to, "the worker it was going to did not forget it: {}", status.message());
-            }
-        }
         if let Some(network) = &self.parts.network {
             let at = virtax_network::Position(self.parts.cluster.position());
             let mut network = network.lock().expect("the network is not poisoned");
@@ -4103,6 +4102,20 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             && let Err(error) = self.order(Steer::Resume).await
         {
             tracing::error!(%id, "a machine whose move was called off does not resume: {error:#}");
+        }
+        if let Some(mut peer) = self.parts.cluster.peer(to) {
+            let (id, to, from) = (id.clone(), to.clone(), self.shared.node().0);
+            tokio::spawn(async move {
+                let forgotten = peer
+                    .forget(crate::proto::ForgetRequest {
+                        machine: id.0.clone(),
+                        from,
+                    })
+                    .await;
+                if let Err(status) = forgotten {
+                    tracing::warn!(%id, %to, "the worker it was going to did not forget it: {}", status.message());
+                }
+            });
         }
         self.parts.cluster.register(Change::Stayed {
             machine: id.clone(),
