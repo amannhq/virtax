@@ -21,6 +21,27 @@ pub const MOST_ROUNDS: u32 = 30;
 /// How long the switch holds the machine still, when the configuration does
 /// not say.
 pub const STILL: Duration = Duration::from_millis(50);
+/// The least time a round may take before the move is called off, and the
+/// slowest rate it is allowed beyond that.
+#[cfg(not(test))]
+pub const ROUND_FLOOR: Duration = Duration::from_secs(30);
+#[cfg(test)]
+pub const ROUND_FLOOR: Duration = Duration::from_secs(2);
+pub const ROUND_SLOWEST: u64 = 20 << 20;
+/// The longest all of a move's rounds may take together.
+#[cfg(not(test))]
+pub const ROUNDS_AT_MOST: Duration = Duration::from_secs(600);
+#[cfg(test)]
+pub const ROUNDS_AT_MOST: Duration = Duration::from_secs(5);
+
+/// How long a round of `bytes` may take: [`ROUND_FLOOR`] and the bytes at
+/// [`ROUND_SLOWEST`], within what is left of [`ROUNDS_AT_MOST`] after
+/// `spent`.
+pub fn round_bound(bytes: u64, spent: Duration) -> Duration {
+    let own = ROUND_FLOOR + Duration::from_secs_f64(bytes as f64 / ROUND_SLOWEST as f64);
+    own.min(ROUNDS_AT_MOST.saturating_sub(spent))
+}
+
 /// What the rounds aim at: the stillness the move asked for when it is
 /// shorter than the configured aim, else the configured aim.
 pub fn aim(asked: Option<Duration>) -> Duration {

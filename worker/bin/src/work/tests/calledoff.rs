@@ -368,3 +368,55 @@ async fn a_source_whose_hand_over_is_called_off_reports_nothing_that_says_it_sto
     );
     bench.end().await;
 }
+
+#[tokio::test]
+async fn a_round_the_other_worker_never_holds_is_called_off_within_its_bound_and_the_machine_runs_on()
+ {
+    let bench = CalledOff::running("unheld-rounds").await;
+    bench
+        .until("the machine runs", Duration::from_secs(10), |bench| {
+            bench.vmm() == Some(machine::Phase::Running)
+        })
+        .await;
+    let asked = std::time::Instant::now();
+    bench.move_it();
+    bench
+        .until(
+            "the move is called off once its round outlasts its bound",
+            straight_bound() + Duration::from_secs(10),
+            |bench| bench.machine().moving.is_none(),
+        )
+        .await;
+    assert!(
+        asked.elapsed() < straight_bound() + Duration::from_secs(8),
+        "the round is given up at its bound, not later: {:?}",
+        asked.elapsed()
+    );
+    let m = bench.machine();
+    assert_eq!(
+        m.on,
+        Some("worker-0".into()),
+        "the machine stays where it ran"
+    );
+    assert_eq!(m.phase, Phase::Running, "and runs on");
+    assert_eq!(bench.vmm(), Some(machine::Phase::Running));
+    let said = bench
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|change| match change {
+            Change::Stayed { why, .. } => Some(why.clone()),
+            _ => None,
+        });
+    let said = said.expect("the call-off is reported");
+    assert!(
+        said.contains("round 0 of the machine's memory did not reach worker-1 within"),
+        "{said}"
+    );
+    bench.end().await;
+}
+
+fn straight_bound() -> Duration {
+    crate::work::straight::ROUND_FLOOR
+}
