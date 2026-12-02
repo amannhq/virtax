@@ -984,3 +984,24 @@ async fn a_move_called_off_before_it_paused_the_machine_does_not_ask_its_vmm_to_
     );
     bench.end().await;
 }
+
+#[test]
+fn a_freeze_refused_for_want_of_layers_is_said_in_words_and_any_other_names_the_freeze() {
+    let deep = super::super::freeze_failed(anyhow::Error::from(std::io::Error::from_raw_os_error(
+        libc::ENOSPC,
+    )));
+    assert_eq!(
+        format!("{deep:#}"),
+        "its memory on this worker has 64 layers, as many as a region may have, and cannot be frozen once more"
+    );
+    let other = super::super::freeze_failed(anyhow::Error::from(
+        std::io::Error::from_raw_os_error(libc::EIO),
+    ));
+    assert_eq!(
+        format!("{other:#}"),
+        format!(
+            "its memory on this worker cannot be frozen: {}",
+            std::io::Error::from_raw_os_error(libc::EIO)
+        )
+    );
+}

@@ -79,6 +79,27 @@ const SILENCE_SAVING: Duration = Duration::from_millis(300);
 const SILENCES: u32 = 3;
 
 /// The storage server refused an order that work waited on.
+/// How many layers the host module lets a region of memory have under it.
+const MOST_LAYERS: usize = 64;
+
+/// A freeze of a machine's memory in words: the host module refuses one
+/// more layer under a region that has as many as it may have with no room
+/// (ENOSPC), and that is said as what it is, never as an OS error.
+fn freeze_failed(error: anyhow::Error) -> anyhow::Error {
+    let too_deep = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
+            == Some(libc::ENOSPC)
+    });
+    match too_deep {
+        true => anyhow!(
+            "its memory on this worker has {MOST_LAYERS} layers, as many as a region may have, and cannot be frozen once more"
+        ),
+        false => error.context("its memory on this worker cannot be frozen"),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("the storage server refused it while waiting for {what}: {why}")]
 struct Refused {
@@ -2665,7 +2686,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let mut frozen = Vec::new();
             for region in &held.regions {
                 let own = MemoryLayerName::from(fresh(&id.0));
-                frozen.push(memory.freeze(&region.name, &own)?);
+                frozen.push(memory.freeze(&region.name, &own).map_err(freeze_failed)?);
             }
             anyhow::Ok((saved, frozen))
         }
@@ -3208,9 +3229,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         for round in 1..=ROUNDS {
             let started = Instant::now();
             let (frozen, still) = self.freeze_round(id, wanted).await?;
-            let bytes = frozen.iter().try_fold(0, |sum, layer| {
-                self.parts.memory.held(layer).map(|held| sum + held)
-            })?;
+            let bytes = frozen
+                .iter()
+                .try_fold(0, |sum, layer| {
+                    self.parts.memory.held(layer).map(|held| sum + held)
+                })
+                .context("the host module does not say how much of its memory a round froze")?;
             for layer in &frozen {
                 if lock(&self.saving).insert(layer.clone()) {
                     self.parts.link.order(Order::Save(layer.clone()));
@@ -3303,7 +3327,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let frozen: anyhow::Result<Vec<crate::memory::Made>> = held
             .regions
             .iter()
-            .map(|region| memory.freeze(&region.name, &MemoryLayerName::from(fresh(&id.0))))
+            .map(|region| {
+                memory
+                    .freeze(&region.name, &MemoryLayerName::from(fresh(&id.0)))
+                    .map_err(freeze_failed)
+            })
             .collect();
         for (volume, live) in &lives {
             self.parts.link.order(Order::Freeze {
@@ -3378,7 +3406,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 let mut network = network.lock().expect("the network is not poisoned");
                 let mut all = virtax_network::Connections::default();
                 for (_, address) in &nets {
-                    let found = network.connections(*address)?;
+                    let found = network
+                        .connections(*address)
+                        .context("its connections are not read from this worker's network")?;
                     all.public.extend(found.public);
                     all.outside.extend(found.outside);
                 }
@@ -3409,7 +3439,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let at = virtax_network::Position(self.parts.cluster.position());
             let mut network = network.lock().expect("the network is not poisoned");
             for (_, address) in &nets {
-                network.moved(*address, &virtax_network::Place::On { worker }, at)?;
+                network
+                    .moved(*address, &virtax_network::Place::On { worker }, at)
+                    .with_context(|| format!("its packets are not sent on to {to}"))?;
             }
         }
         Ok(())
