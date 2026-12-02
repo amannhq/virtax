@@ -8,10 +8,14 @@ export function startsMachines(point: Point): boolean {
   return point.failed === undefined;
 }
 
+export function machineFrom(point: Point): Action[] {
+  return startsMachines(point) ? [{ label: "New machine from this point", does: async () => go({ at: "machines", open: { new: { point: point.id } } }) }] : [];
+}
+
 export function pointActions(point: Point, describe: () => void): (Action | "line")[] {
   const name = called(point, point.id);
   return [
-    ...(startsMachines(point) ? [{ label: "New machine from this point", does: async () => go({ at: "machines", open: { new: { point: point.id } } }) }] : []),
+    ...machineFrom(point),
     { label: "Edit name, labels and tags", does: async () => describe() },
     "line",
     {
