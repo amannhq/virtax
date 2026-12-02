@@ -1115,6 +1115,7 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                 frozen,
                 live,
                 open: volume.open.as_deref().map(NodeName::from),
+                held: volume.held.as_deref().map(NodeName::from),
             },
         );
     }

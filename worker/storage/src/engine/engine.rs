@@ -669,13 +669,17 @@ impl Engine {
                 }
                 Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
             };
+            let open_here = record.open.as_ref() == Some(&self.shared.pools.node);
             let left_here = record
                 .chain
                 .frozen
                 .iter()
                 .chain(&record.chain.live)
                 .any(|layer| LayerStore::exists(&self.shared.layers_root, layer.as_str()));
-            if !left_here {
+            if !open_here || !left_here {
+                if left_here {
+                    tracing::info!(%volume, open = ?record.open, "a volume that is not open here is let go without opening it again");
+                }
                 self.shared.tell(Told::Dropped(volume.clone()));
                 return Ok(());
             }
