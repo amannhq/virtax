@@ -72,6 +72,13 @@ impl Memory for FakeMemory {
 
     fn freeze(&self, region: &RegionName, own: &MemoryLayerName) -> anyhow::Result<Made> {
         let mut module = self.0.lock().unwrap();
+        if module
+            .regions
+            .get(region)
+            .is_some_and(|(under, _)| under.len() + 1 >= super::MOST_LAYERS)
+        {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into());
+        }
         let (mut under, old) = module
             .regions
             .remove(region)
@@ -136,6 +143,7 @@ struct Held {
     held_taps: Vec<String>,
     boots: u64,
     called_not_running: usize,
+    resumed_not_paused: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,7 +199,8 @@ impl FakeAssets {
 /// The states the stand-in vmms saved, when they are strict as the real one
 /// is: each save of a machine is a state of its own, known bytes that name
 /// the machine and the save, and a vmm takes a machine from a state only when
-/// it is the last one saved of that machine.
+/// it is the last one saved of that machine, or, for a machine never saved,
+/// one saved of another that it starts from a point of.
 #[derive(Default)]
 struct States {
     saved: Mutex<BTreeMap<String, Vec<Vec<u8>>>>,
@@ -243,7 +252,14 @@ impl States {
             .unwrap()
             .get(machine)
             .and_then(|saved| saved.last().cloned());
-        if last.as_deref() != Some(state) {
+        let started_from_a_point = last.is_none()
+            && self
+                .saved
+                .lock()
+                .unwrap()
+                .values()
+                .any(|saved| saved.iter().any(|one| one == state));
+        if last.as_deref() != Some(state) && !started_from_a_point {
             return Err(Status::failed_precondition(format!(
                 "the state cannot be read: it is not a state a vmm saved ({} bytes for {machine})",
                 state.len()
@@ -461,6 +477,17 @@ impl Vmm for FakeVmm {
     }
 
     async fn resume(&self, _: Request<vmm::ResumeRequest>) -> Result<Response<vmm::Busy>, Status> {
+        {
+            let mut held = self.0.lock().unwrap();
+            if held
+                .holding
+                .as_ref()
+                .is_some_and(|(_, phase)| *phase != i32::from(machine::Phase::Paused))
+            {
+                held.resumed_not_paused += 1;
+                return Err(Status::failed_precondition("the machine is not paused"));
+            }
+        }
         self.0.lock().unwrap().ran = true;
         self.ran_strictly();
         self.to(machine::Phase::Running)
@@ -696,6 +723,23 @@ struct FakeProcesses {
 }
 
 impl FakeProcesses {
+    /// How many times the vmm of `machine` was asked to resume it while it
+    /// was not paused, which a vmm refuses.
+    fn resumed_not_paused(&self, machine: &str) -> usize {
+        self.running
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, vmm)| vmm.0.lock().unwrap())
+            .filter(|held| {
+                held.holding
+                    .as_ref()
+                    .is_some_and(|(holding, _)| holding.id == machine)
+            })
+            .map(|held| held.resumed_not_paused)
+            .sum()
+    }
+
     /// How many calls into init the vmm of `machine` refused because the
     /// machine did not run.
     fn called_not_running(&self, machine: &str) -> usize {
@@ -811,6 +855,7 @@ struct Here {
     dropping_slowly: bool,
     keeping_fails: bool,
     keeping_nothing: bool,
+    saving_fails: bool,
     refused_keeps: usize,
     unanswered_keeps: usize,
     saves: usize,
@@ -961,6 +1006,15 @@ impl FakeStorage {
                 }))];
                 said.extend(old.map(|layer| whole(wire::any_layer::Kind::Disk(layer.0))));
                 said
+            }
+            O::Save(save) if self.here.lock().unwrap().saving_fails => {
+                vec![told(wire::told::Told::Failed(wire::TellFailed {
+                    order: Some(wire::Ordered {
+                        order: Some(O::Save(save)),
+                        trace: None,
+                    }),
+                    why: String::from("the pool has no room"),
+                }))]
             }
             O::Save(save) => vec![whole(wire::any_layer::Kind::Memory(save.layer))],
             O::Bring(bring) => bring
@@ -1533,7 +1587,7 @@ impl Cluster for Recorded {
         self.local.node()
     }
 
-    fn state(&self) -> State {
+    fn state(&self) -> Arc<State> {
         self.local.state()
     }
 
@@ -1696,7 +1750,7 @@ async fn a_disk_that_waits_for_another_to_make_its_layer_is_neither_resolved_nor
     let cluster = recorded(directory.path());
     let maker = Arc::new(CountingMaker::default());
     let mut worker = maker_worker(directory.path(), cluster.clone(), maker.clone());
-    let mut state = cluster.state();
+    let mut state = State::clone(&cluster.state());
     state.making.insert(
         "dsk_b".into(),
         crate::state::Making {
@@ -1719,7 +1773,7 @@ async fn a_layer_left_half_made_or_whole_without_a_size_fails_its_disk_and_is_no
     let cluster = recorded(directory.path());
     let maker = Arc::new(CountingMaker::default());
     let mut worker = maker_worker(directory.path(), cluster.clone(), maker.clone());
-    let mut state = cluster.state();
+    let mut state = State::clone(&cluster.state());
     for (disk, before) in [("dsk_half", Before::Half), ("dsk_whole", Before::Unsized)] {
         state.making.insert(
             disk.into(),
@@ -4065,7 +4119,7 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         at: 0,
         triggered: None,
     };
-    hand.bring(&local.state(), std::slice::from_ref(&layer))
+    hand.bring(None, std::slice::from_ref(&layer))
         .await
         .expect("a layer the module holds already counts as received, and is brought again");
     assert!(

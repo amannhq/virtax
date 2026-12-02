@@ -34,6 +34,11 @@ const WARMING: Duration = Duration::from_secs(120);
 const DROPPING: Duration = Duration::from_secs(60);
 const FETCHING: Duration = Duration::from_secs(120);
 const KNOWING: Duration = Duration::from_secs(30);
+/// How long work waits for this worker's view of the cluster to show what
+/// another worker, or this one a moment ago, put in the pool: a point's state
+/// kept, a layer of memory whole. Below that it is a wait, said in the
+/// machine's reason, not a failure.
+const HANDED: Duration = Duration::from_secs(60);
 #[cfg(not(test))]
 const STATE_AGAIN: Duration = Duration::from_secs(30);
 #[cfg(test)]
@@ -74,6 +79,27 @@ const SILENCE_SAVING: Duration = Duration::from_millis(300);
 const SILENCES: u32 = 3;
 
 /// The storage server refused an order that work waited on.
+/// How many layers the host module lets a region of memory have under it.
+const MOST_LAYERS: usize = 64;
+
+/// A freeze of a machine's memory in words: the host module refuses one
+/// more layer under a region that has as many as it may have with no room
+/// (ENOSPC), and that is said as what it is, never as an OS error.
+fn freeze_failed(error: anyhow::Error) -> anyhow::Error {
+    let too_deep = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
+            == Some(libc::ENOSPC)
+    });
+    match too_deep {
+        true => anyhow!(
+            "its memory on this worker has {MOST_LAYERS} layers, as many as a region may have, and cannot be frozen once more"
+        ),
+        false => error.context("its memory on this worker cannot be frozen"),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("the storage server refused it while waiting for {what}: {why}")]
 struct Refused {
@@ -913,6 +939,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .collect()
     }
 
+    /// Freezes here what the cluster's state froze and this worker has not:
+    /// a volume whose live layer the state names otherwise than the storage
+    /// server last said. The state is read after what was heard, and the link
+    /// puts what it hears in the state before it marks it heard, so a freeze
+    /// of this worker's own is never taken for one it is behind on.
     fn freeze_what_the_state_froze(&self, state: &State) {
         let open: BTreeSet<VolumeName> = self
             .slots
@@ -934,10 +965,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 lives.insert(volume, live);
             }
         }
+        let now = self.shared.parts.cluster.state();
         let behind: Vec<(VolumeName, LayerName)> = lives
             .iter()
             .filter_map(|(volume, here)| {
-                let named = state.volumes.get(volume)?.live.clone()?;
+                let named = now.volumes.get(volume)?.live.clone()?;
                 (named != *here).then(|| (volume.clone(), named))
             })
             .collect();
@@ -1779,7 +1811,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .map(|layer| MemoryLayerName::from(layer.as_str()))
             .filter(|layer| state.memory.get(layer).is_some_and(|found| found.whole))
             .collect();
-        self.bring(&state, &layers).await?;
+        self.bring(Some(&id), &layers).await?;
         let Some(network) = self.parts.network.clone() else {
             return Ok(());
         };
@@ -1930,10 +1962,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             (None, Phase::Hibernated) => {
                 if matches!(wanted.phase, Phase::Running | Phase::Paused) {
-                    tracing::warn!(%id, "the machine has no vmm here to hibernate; it is stopped");
-                    self.give_up_machine(id, Leaving::Stays).await?;
-                    self.let_disks_go(id, wanted).await?;
-                    self.report(id, Phase::Stopped);
+                    self.no_vmm_to_hibernate(state, id, wanted).await?;
                 }
             }
             (Some(Phase::Stopped | Phase::Hibernated), _) => {
@@ -2219,7 +2248,86 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         Ok(())
     }
 
-    async fn bring(&mut self, state: &State, layers: &[MemoryLayerName]) -> anyhow::Result<()> {
+    /// Waits, at most [`HANDED`], until this worker's view of the cluster
+    /// shows `done`; the machine `id` says meanwhile that it waits for
+    /// `what`.
+    async fn in_view(
+        &self,
+        id: Option<&MachineId>,
+        what: &str,
+        done: impl Fn(&State) -> bool,
+    ) -> anyhow::Result<()> {
+        if done(&self.parts.cluster.state()) {
+            return Ok(());
+        }
+        if let Some(id) = id {
+            waiting::says(id, waiting::Source::Worker, format!("it waits for {what}"));
+        }
+        self.until(HANDED, what, |_| false, |state, _| done(state))
+            .await
+    }
+
+    /// The state of `point`, once this worker's view shows it kept: a
+    /// storage server that answers that it is not whole yet is asked again,
+    /// for [`HANDED`] at most.
+    async fn fetch_whole(&self, id: Option<&MachineId>, point: &PointId) -> anyhow::Result<Saved> {
+        self.in_view(id, "its point's state to be in the pool", |state| {
+            state
+                .points
+                .get(point)
+                .is_some_and(|found| found.kept_in_pool)
+        })
+        .await?;
+        let since = Instant::now();
+        loop {
+            match self.fetch(point).await {
+                Ok(kept) => return Ok(kept),
+                Err(error)
+                    if error.downcast_ref::<Refused>().is_some() && since.elapsed() < HANDED =>
+                {
+                    tracing::warn!(%point, "the state of the point is not read yet; it is read again: {error:#}");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn bring(
+        &mut self,
+        id: Option<&MachineId>,
+        layers: &[MemoryLayerName],
+    ) -> anyhow::Result<()> {
+        let node = self.node();
+        self.in_view(id, "its memory to be in the pool", |state| {
+            layers.iter().all(|layer| {
+                state
+                    .memory
+                    .get(layer)
+                    .is_some_and(|found| found.here.contains(&node) || found.whole)
+            })
+        })
+        .await?;
+        let since = Instant::now();
+        loop {
+            let brought = self.bring_once(layers).await;
+            match brought {
+                Err(error)
+                    if error.downcast_ref::<Refused>().is_some() && since.elapsed() < HANDED =>
+                {
+                    tracing::warn!(
+                        "a layer of memory is not brought yet; it is ordered again: {error:#}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                brought => return brought,
+            }
+        }
+    }
+
+    async fn bring_once(&mut self, layers: &[MemoryLayerName]) -> anyhow::Result<()> {
+        let state = self.parts.cluster.state();
+        let state = &state;
         let node = self.node();
         let lacking: Vec<(MemoryLayerName, u64)> = layers
             .iter()
@@ -2296,7 +2404,20 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     ) -> anyhow::Result<()> {
         let from = match &wanted.from {
             Some(point) => {
-                let mut taken = state
+                self.in_view(Some(id), &format!("point {point} to be taken"), |state| {
+                    state
+                        .points
+                        .get(point)
+                        .is_some_and(|found| found.taken.is_some())
+                })
+                .await
+                .with_context(|| {
+                    format!("it starts from point {point}, which has not been taken")
+                })?;
+                let mut taken = self
+                    .parts
+                    .cluster
+                    .state()
                     .points
                     .get(point)
                     .and_then(|found| found.taken.clone())
@@ -2304,7 +2425,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         anyhow!("it starts from point {point}, which has not been taken yet")
                     })?;
                 if taken.on != self.shared.node() {
-                    taken.state = self.fetch(point).await?;
+                    taken.state = self.fetch_whole(Some(id), point).await?;
                 }
                 Some(taken)
             }
@@ -2334,7 +2455,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .iter()
                 .flat_map(|region| region.layers.iter().cloned())
                 .collect();
-            self.bring(state, &layers).await?;
+            self.bring(Some(id), &layers).await?;
         }
         let made = self.make(id, wanted, &regions);
         let held = match made {
@@ -2653,7 +2774,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let mut frozen = Vec::new();
             for region in &held.regions {
                 let own = MemoryLayerName::from(fresh(&id.0));
-                frozen.push(memory.freeze(&region.name, &own)?);
+                frozen.push(memory.freeze(&region.name, &own).map_err(freeze_failed)?);
             }
             anyhow::Ok((saved, frozen, seen))
         }
@@ -2895,7 +3016,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             "the machine stays held here, paused, until its hibernation is safe in the pool",
         )?;
         if let Err(error) =
-            unless_stopped(&self.stopping, self.read_back(&point, &taken.state)).await
+            unless_stopped(&self.stopping, self.read_back(id, &point, &taken.state)).await
         {
             if self.stopping.is_cancelled() {
                 return Err(error);
@@ -2908,14 +3029,56 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         Ok(())
     }
 
+    /// A machine wanted hibernated that has no vmm here though the cluster
+    /// has it running or paused. Its own hibernation, when one is in the
+    /// pool, is what it is: it is reported hibernated, and its memory is
+    /// safe. One whose state is not kept yet is waited for. Only a machine
+    /// with no hibernation of its own at all has lost its memory, and that is
+    /// said, never only reported as a stop.
+    async fn no_vmm_to_hibernate(
+        &mut self,
+        state: &State,
+        id: &MachineId,
+        wanted: &Machine,
+    ) -> anyhow::Result<()> {
+        let own: Vec<&Point> = state
+            .points
+            .values()
+            .filter(|point| {
+                point.of == *id && point.kept == Kept::ForTheMachineAlone && point.taken.is_some()
+            })
+            .collect();
+        if own.iter().any(|point| point.kept_in_pool) {
+            tracing::warn!(%id, "the machine has no vmm here and its hibernation is kept in the pool: it is hibernated");
+            self.give_up_machine(id, Leaving::Leaves).await?;
+            self.report(id, Phase::Hibernated);
+            return Ok(());
+        }
+        if !own.is_empty() {
+            bail!("its hibernation waits for its state to be kept in the pool");
+        }
+        let why = "its memory is lost: it has no vmm on this worker and no hibernation of it is in the pool";
+        tracing::error!(%id, "{why}");
+        self.parts.cluster.register(Change::Stayed {
+            machine: id.clone(),
+            why: why.to_owned(),
+            doing: crate::state::Doing::Hibernation,
+            point: None,
+        });
+        self.give_up_machine(id, Leaving::Stays).await?;
+        self.let_disks_go(id, wanted).await?;
+        self.report(id, Phase::Stopped);
+        bail!("{why}")
+    }
+
     /// Reads back the state the storage server says it keeps for `point`:
     /// a machine is given up only once its hibernation's state comes back
     /// from the pool as the bytes its vmm gave.
-    async fn read_back(&self, point: &PointId, sent: &Saved) -> anyhow::Result<()> {
+    async fn read_back(&self, id: &MachineId, point: &PointId, sent: &Saved) -> anyhow::Result<()> {
         if sent.0.is_empty() {
             bail!("no state was taken for it");
         }
-        let kept = self.fetch(point).await?;
+        let kept = self.fetch_whole(Some(id), point).await?;
         if kept != *sent {
             bail!(
                 "what the pool keeps for its point {point} is {} bytes, not the {} bytes saved",
@@ -3154,11 +3317,26 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         to: &NodeName,
     ) -> anyhow::Result<()> {
         for round in 1..=ROUNDS {
+            let deepest = lock(&self.held)
+                .0
+                .get(id)
+                .into_iter()
+                .flat_map(|held| &held.regions)
+                .map(|region| region.under.len() + 1)
+                .max()
+                .unwrap_or(0);
+            if deepest + 2 > MOST_LAYERS {
+                tracing::info!(%id, %to, layers = deepest, "its memory has too many layers for another round: the move goes to the switch");
+                break;
+            }
             let started = Instant::now();
             let (frozen, still) = self.freeze_round(id, wanted).await?;
-            let bytes = frozen.iter().try_fold(0, |sum, layer| {
-                self.parts.memory.held(layer).map(|held| sum + held)
-            })?;
+            let bytes = frozen
+                .iter()
+                .try_fold(0, |sum, layer| {
+                    self.parts.memory.held(layer).map(|held| sum + held)
+                })
+                .context("the host module does not say how much of its memory a round froze")?;
             for layer in &frozen {
                 if lock(&self.saving).insert(layer.clone()) {
                     self.parts.link.order(Order::Save(layer.clone()));
@@ -3251,7 +3429,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let frozen: anyhow::Result<Vec<crate::memory::Made>> = held
             .regions
             .iter()
-            .map(|region| memory.freeze(&region.name, &MemoryLayerName::from(fresh(&id.0))))
+            .map(|region| {
+                memory
+                    .freeze(&region.name, &MemoryLayerName::from(fresh(&id.0)))
+                    .map_err(freeze_failed)
+            })
             .collect();
         for (volume, live) in &lives {
             self.parts.link.order(Order::Freeze {
@@ -3326,7 +3508,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 let mut network = network.lock().expect("the network is not poisoned");
                 let mut all = virtax_network::Connections::default();
                 for (_, address) in &nets {
-                    let found = network.connections(*address)?;
+                    let found = network
+                        .connections(*address)
+                        .context("its connections are not read from this worker's network")?;
                     all.public.extend(found.public);
                     all.outside.extend(found.outside);
                 }
@@ -3357,7 +3541,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let at = virtax_network::Position(self.parts.cluster.position());
             let mut network = network.lock().expect("the network is not poisoned");
             for (_, address) in &nets {
-                network.moved(*address, &virtax_network::Place::On { worker }, at)?;
+                network
+                    .moved(*address, &virtax_network::Place::On { worker }, at)
+                    .with_context(|| format!("its packets are not sent on to {to}"))?;
             }
         }
         Ok(())
@@ -3391,6 +3577,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             tracing::error!(%id, "the volumes of a machine whose move was called off do not warm again: {error:#}");
         }
         if wanted.wanted == Phase::Running
+            && self.paused_here(id).await
             && let Err(error) = self.order(Steer::Resume).await
         {
             tracing::error!(%id, "a machine whose move was called off does not resume: {error:#}");
@@ -3402,6 +3589,26 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             point: None,
         });
         crate::metered::called_off(crate::metered::CalledOff::Move);
+    }
+
+    /// Whether this worker's vmm holds `id` paused: a machine wanted
+    /// running that is paused here was paused by its move, and only such a
+    /// machine is resumed when the move is called off.
+    async fn paused_here(&mut self, id: &MachineId) -> bool {
+        let Some(running) = self.running.as_mut() else {
+            return false;
+        };
+        match holding(&mut running.orders).await {
+            Ok(Holding::Machine(held, phase, ..)) if held == *id => {
+                running.phase = phase;
+                phase == Phase::Paused
+            }
+            Ok(_) => false,
+            Err(error) => {
+                tracing::warn!(%id, "the vmm does not say whether it holds the machine paused; it is asked to resume: {error:#}");
+                true
+            }
+        }
     }
 
     async fn give_up_machine(&mut self, id: &MachineId, leaving: Leaving) -> anyhow::Result<()> {

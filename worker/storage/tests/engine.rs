@@ -1298,6 +1298,88 @@ fn a_warm_right_behind_a_drop_on_one_storage_server_opens_the_volume_whole_again
 }
 
 #[test]
+fn a_storage_server_told_to_stop_pushes_what_was_written_first() {
+    let place = Place::small();
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        place.pool.set_delay(Duration::from_millis(50));
+        scribble(&mut model, &disk, 51, 300);
+        disk.flush().expect("a flush");
+        assert!(
+            stats(&engine, "v-0").pushed < stats(&engine, "v-0").end,
+            "something is still to be pushed when the stop comes"
+        );
+        assert!(
+            engine.push_then_stop(Duration::from_secs(60)),
+            "everything is pushed before it stops"
+        );
+        place.pool.set_delay(Duration::ZERO);
+    }
+    std::fs::remove_dir_all(place.dir.path().join("worker-0")).expect("worker-0's disk is gone");
+    open_on(&place, "worker-1");
+    let other = place.worker("worker-1");
+    model.check(
+        &other
+            .warm(&VolumeName::from("v"))
+            .expect("warm on worker-1"),
+    );
+}
+
+#[test]
+fn a_sealed_segment_that_holds_another_layer_is_said_given_twice_naming_both() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    for (volume, live, next) in [("v", "v-0", "v-1"), ("w", "w-0", "w-1")] {
+        place
+            .record
+            .put(volume, size, &[], Some(live), Some("worker-0"));
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from(volume)).expect("warm");
+        let mut model = Model::new(size);
+        scribble(&mut model, &disk, 61, 100);
+        engine
+            .freeze(&VolumeName::from(volume), LayerName::from(next))
+            .expect("freeze");
+        settle(&engine);
+        engine.stop();
+    }
+    let at = |layer: &str| {
+        let state = place.record.state.lock().expect("record");
+        state
+            .segments
+            .iter()
+            .find(|segment| {
+                matches!(&segment.usage, Use::Sealed { layer: held } if *held == AnyLayer::Disk(LayerName::from(layer)))
+            })
+            .map(|segment| segment.at)
+            .expect("a sealed segment")
+    };
+    let (ours, theirs) = (at("v-0"), at("w-0"));
+    let mut header = vec![0; 4096];
+    place.pool.read(theirs, &mut header).expect("w-0's header");
+    place
+        .pool
+        .write(ours, &header)
+        .expect("w-0's header over v-0's segment");
+    place
+        .record
+        .put("copy", size, &["v-0"], Some("copy-0"), None);
+    let other = place.worker("worker-1");
+    let refused = other
+        .warm(&VolumeName::from("copy"))
+        .err()
+        .expect("a layer overwritten in the pool is not opened")
+        .to_string();
+    assert!(
+        refused.contains("v-0") && refused.contains("w-0") && refused.contains("given twice"),
+        "{refused}"
+    );
+}
+
+#[test]
 fn a_frozen_layer_left_unfinished_is_finished_after_a_restart() {
     let place = Place::small();
     let size = 32 * MIB;
