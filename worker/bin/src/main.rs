@@ -593,7 +593,7 @@ async fn run_loaded(
                 false => None,
             };
             let nodes = real.clone();
-            serve(
+            let served = serve(
                 real,
                 network,
                 nodes.cluster(),
@@ -602,7 +602,9 @@ async fn run_loaded(
                 vmm_telemetry,
                 stop,
             )
-            .await?;
+            .await;
+            nodes.cluster().stop().await;
+            served?;
         }
     }
     Ok(())

@@ -56,6 +56,9 @@ pub enum Unstarted {
     Raft(#[from] raft::Unstarted),
 }
 
+/// How long a stopping node waits for its state to be kept.
+const STOPPING: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub struct Cluster {
     node: Node,
     common: Common,
@@ -70,6 +73,22 @@ pub struct Cluster {
 }
 
 impl Cluster {
+    /// Stops this node's part in the cluster: its state is kept on disk as it
+    /// is applied, so that the node starts again from there.
+    pub async fn stop(&self) {
+        let Some(raft) = &self.raft else {
+            return;
+        };
+        if let Err(error) = raft.shutdown().await {
+            tracing::warn!(%error, "the node's part in the cluster did not stop cleanly");
+        }
+        if !self.repository.stopped(STOPPING).await {
+            tracing::warn!(
+                "the node's state was not kept as it stopped: it starts again from its log"
+            );
+        }
+    }
+
     pub fn new(node: Node, common: Common) -> Result<Self, virtax_program::Error> {
         let proof = NodeProof::new(common.node_key.as_ref());
         let proposer = Proposer::new(node.name().clone(), &common, &proof, None)?;
