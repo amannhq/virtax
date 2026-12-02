@@ -36,6 +36,9 @@ const DROPPING: Duration = Duration::from_secs(60);
 const RUNNING_HERE: Duration = Duration::from_secs(10);
 /// How long a worker a machine's pages come to waits for the layers the
 /// pool has of its memory to be brought before it makes its regions.
+/// How long a carry-on waits for the vmm kept for a moved machine to be
+/// built ahead, before it takes and starts the machine instead.
+const PREPARING: Duration = Duration::from_secs(10);
 const RECEIVING: Duration = Duration::from_secs(60);
 /// How long a worker a machine is handed over to waits for its view to have
 /// the machine's point kept, to bring its state ahead of the agreed move.
@@ -331,6 +334,9 @@ impl Running {
 /// pages the rounds sent.
 struct Receiving {
     regions: Vec<HeldRegion>,
+    /// Whether the vmm kept for the machine is built ahead for it, once it
+    /// is known.
+    prepared: tokio::sync::watch::Receiver<Option<Prepared>>,
     /// The machine's state, once its last came: it is then carried on from
     /// these regions as they are, with this state.
     state: Option<Saved>,
@@ -339,8 +345,22 @@ struct Receiving {
     over: BTreeSet<MemoryLayerName>,
 }
 
+/// Whether the vmm kept for a coming machine was built ahead for it, so that
+/// its carry-on only restores its state into it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Prepared {
+    Ready,
+    /// The machine is taken and started at its carry-on instead, as before.
+    Not(String),
+    /// Building it ahead failed part of the way: the machine is taken and
+    /// started at its carry-on by another vmm.
+    Failed(String),
+}
+
 struct Expected {
     from: NodeName,
+    /// How the machine is built where it runs now, as its vmm there says.
+    built: Option<vmm::AsBuilt>,
     nets: Vec<(String, std::net::Ipv4Addr)>,
     vmm: Option<PathBuf>,
     /// The layers of its memory brought here ahead of it, kept for it.
@@ -1863,7 +1883,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// making its regions first when they are not made yet, and says how many
     /// bytes the call carried.
     async fn take_pages(
-        &self,
+        self: &Arc<Self>,
         first: crate::proto::PageChunk,
         mut rest: tonic::Streaming<crate::proto::PageChunk>,
     ) -> anyhow::Result<u64> {
@@ -1906,10 +1926,77 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         Ok(bytes)
     }
 
+    /// What a vmm is handed with a machine: the machine as the vmm sees it,
+    /// fitted with its taps, its memory, its assets and, carried on, its
+    /// state; and the services the machine is given.
+    fn handed(
+        &self,
+        id: &MachineId,
+        wanted: &Machine,
+        taps: Vec<String>,
+        state: Option<&Saved>,
+    ) -> (vmm::TakeRequest, Vec<(String, PathBuf)>) {
+        let services = self.guests.of(wanted.begin.as_deref());
+        let request = vmm::TakeRequest {
+            machine: Some(machine::Machine {
+                id: id.0.clone(),
+                cpus: wanted.shape.cpus,
+                memory: wanted.shape.memory,
+                most: Some(machine::Most {
+                    cpus: wanted.most().cpus,
+                    memory: wanted.most().memory,
+                }),
+                blocks: wanted
+                    .disks
+                    .iter()
+                    .map(|disk| machine::Block {
+                        name: disk.name.0.clone(),
+                        volume: disk.volume.0.clone(),
+                    })
+                    .collect(),
+                boot: Some(machine::Boot {
+                    by: by(&wanted.boot).into(),
+                    block: wanted.shape.boot.0.clone(),
+                }),
+                nets: wanted
+                    .shape
+                    .nets
+                    .iter()
+                    .map(|net| machine::Net {
+                        name: net.name.0.clone(),
+                        address: net.address.clone(),
+                    })
+                    .collect(),
+            }),
+            fittings: Some(vmm::Fittings {
+                boot: Some(fitted_boot(&wanted.boot)),
+                taps: wanted
+                    .shape
+                    .nets
+                    .iter()
+                    .zip(taps)
+                    .map(|(net, tap)| vmm::Tap {
+                        net: net.name.0.clone(),
+                        tap,
+                        largest: None,
+                    })
+                    .collect(),
+                memory: Some(memory_name(id)),
+                files: Vec::new(),
+                state: state.map(|saved| vmm::Saved {
+                    bytes: saved.0.clone(),
+                }),
+                seen: None,
+                assets: crate::services::guest::with_parts(assets(&wanted.boot), &services),
+            }),
+        };
+        (request, services)
+    }
+
     /// The machine's regions here for its pages, made over the layers of its
     /// memory the pool has and this worker brought, and mapped into its
     /// memory at their places.
-    async fn receive(&self, id: &MachineId) -> anyhow::Result<()> {
+    async fn receive(self: &Arc<Self>, id: &MachineId) -> anyhow::Result<()> {
         let mut receiving = self.receiving.lock().await;
         if receiving.contains_key(id) {
             return Ok(());
@@ -1971,15 +2058,111 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             });
         }
         tracing::info!(%id, regions = made.len(), took_us = started.elapsed().as_micros(), "the regions for a coming machine's pages are made");
+        let (prepared, told) = tokio::sync::watch::channel(None);
         receiving.insert(
             id.clone(),
             Receiving {
                 regions: made,
+                prepared: told,
                 state: None,
                 over: BTreeSet::new(),
             },
         );
+        drop(receiving);
+        let shared = Arc::clone(self);
+        let id = id.clone();
+        tokio::spawn(async move {
+            let done = shared.prepare(&id).await;
+            prepared.send_replace(Some(done));
+        });
         Ok(())
+    }
+
+    /// Builds the vmm kept for a coming machine ahead as its vmm where it
+    /// runs now says it is built, once its memory is made here: all of it
+    /// but its state. Without that told, or with a vmm that cannot, the
+    /// machine is taken and started at its carry-on as before.
+    async fn prepare(&self, id: &MachineId) -> Prepared {
+        let started = Instant::now();
+        let kept = lock(&self.expecting).get(id).map(|expected| {
+            (
+                expected.built.clone(),
+                expected.vmm.clone(),
+                expected
+                    .nets
+                    .iter()
+                    .map(|(tap, _)| tap.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let (built, socket, taps) = match kept {
+            Some((Some(built), Some(socket), taps)) => (built, socket, taps),
+            Some((None, ..)) => {
+                return Prepared::Not(
+                    "the worker it moves from did not say how it is built".into(),
+                );
+            }
+            Some((_, None, _)) | None => {
+                return Prepared::Not("no vmm is kept for it".into());
+            }
+        };
+        let Some(wanted) = self.parts.cluster.state().machines.get(id).cloned() else {
+            return Prepared::Not("the cluster does not know it".into());
+        };
+        let (request, _) = self.handed(id, &wanted, taps, None);
+        let prepared = async {
+            let mut orders = crate::vmm::connect(&socket).await?;
+            orders
+                .prepare(vmm::PrepareRequest {
+                    machine: request.machine,
+                    fittings: request.fittings,
+                    built: Some(built),
+                })
+                .await
+                .map_err(anyhow::Error::from)
+        }
+        .await;
+        match prepared {
+            Ok(_) => {
+                tracing::info!(%id, took_us = started.elapsed().as_micros(), "the vmm kept for a coming machine is built ahead: only its state is lacking");
+                Prepared::Ready
+            }
+            Err(error) => {
+                let unimplemented = error
+                    .downcast_ref::<tonic::Status>()
+                    .is_some_and(|status| status.code() == tonic::Code::Unimplemented);
+                if unimplemented {
+                    tracing::info!(%id, "its vmm cannot be built ahead; it is taken and started at its carry-on");
+                    Prepared::Not("its vmm cannot be built ahead".to_owned())
+                } else {
+                    tracing::warn!(%id, "its vmm is not built ahead; it is taken and started at its carry-on: {error:#}");
+                    Prepared::Failed(format!("its vmm is not built ahead: {error:#}"))
+                }
+            }
+        }
+    }
+
+    /// Ends the vmm kept for a coming machine, which then is taken by
+    /// another: one built ahead, or being built, maps the regions made for
+    /// its pages.
+    async fn end_kept(&self, id: &MachineId) {
+        let kept = lock(&self.expecting)
+            .get_mut(id)
+            .and_then(|expected| expected.vmm.take());
+        if let Some(socket) = kept
+            && let Err(error) = self.parts.processes.end(&socket, crate::vmm::ENDING).await
+        {
+            tracing::warn!(%id, socket = %socket.display(), "the vmm kept for a coming machine does not end: {error:#}");
+        }
+    }
+
+    /// Ends the vmm kept for a coming machine unless it was left as it was,
+    /// so that the regions made for its pages can be let go.
+    async fn unprepare(&self, id: &MachineId, received: &Receiving) {
+        let untouched = matches!(&*received.prepared.borrow(), Some(Prepared::Not(_)));
+        if !untouched {
+            self.end_kept(id).await;
+        }
     }
 
     /// Lets go of what was made here for a coming machine's pages.
@@ -1987,6 +2170,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let Some(received) = self.receiving.lock().await.remove(id) else {
             return;
         };
+        self.unprepare(id, &received).await;
         self.parts.memory.unmap(&memory_name(id));
         for region in &received.regions {
             let region = &region.name;
@@ -2000,7 +2184,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// ran: its last pages written into its regions here, and its state kept
     /// for the carry-on. Says how long that took, in microseconds.
     async fn take_last(
-        &self,
+        self: &Arc<Self>,
         first: crate::proto::LastChunk,
         mut rest: tonic::Streaming<crate::proto::LastChunk>,
     ) -> anyhow::Result<u64> {
@@ -2081,14 +2265,26 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// The regions and the state of a machine whose last came straight, taken
     /// out of what was made for its pages, for its carry-on here.
-    async fn last_here(&self, id: &MachineId) -> Option<(Saved, Vec<HeldRegion>)> {
-        let mut receiving = self.receiving.lock().await;
-        if receiving.get(id).is_none_or(|found| found.state.is_none()) {
-            return None;
-        }
-        let received = receiving.remove(id)?;
+    async fn last_here(&self, id: &MachineId) -> Option<(Saved, Vec<HeldRegion>, Prepared)> {
+        let mut told = {
+            let receiving = self.receiving.lock().await;
+            let found = receiving.get(id)?;
+            found.state.as_ref()?;
+            found.prepared.clone()
+        };
+        let prepared = match tokio::time::timeout(PREPARING, told.wait_for(Option::is_some)).await {
+            Ok(Ok(prepared)) => prepared
+                .clone()
+                .unwrap_or_else(|| Prepared::Not("its vmm was not built ahead".into())),
+            Ok(Err(_)) => Prepared::Not("its vmm was not built ahead".into()),
+            Err(_) => Prepared::Not(format!(
+                "its vmm is not built ahead within {} s",
+                PREPARING.as_secs()
+            )),
+        };
+        let received = self.receiving.lock().await.remove(id)?;
         self.parts.memory.unmap(&memory_name(id));
-        Some((received.state?, received.regions))
+        Some((received.state?, received.regions, prepared))
     }
 
     /// The regions a machine carried on here is made of, with what its pages
@@ -2104,6 +2300,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             return regions.to_vec();
         };
         let started = Instant::now();
+        self.unprepare(id, &received).await;
         self.parts.memory.unmap(&memory_name(id));
         let mut sent: BTreeMap<u64, MemoryLayerName> = BTreeMap::new();
         for HeldRegion {
@@ -2331,7 +2528,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     async fn answer(&mut self, asked: crate::peers::Asked) -> anyhow::Result<()> {
         use crate::peers::Asked;
         match asked {
-            Asked::Expect { machine, from } => self.expect(&machine, from).await,
+            Asked::Expect {
+                machine,
+                from,
+                built,
+            } => self.expect(&machine, from, built).await,
             Asked::Bring(coming) => self.bring_coming(coming).await,
             Asked::Forget { machine, from } => {
                 self.forget_coming(&machine, &from).await;
@@ -2344,7 +2545,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 
-    async fn expect(&mut self, id: &MachineId, from: NodeName) -> anyhow::Result<()> {
+    async fn expect(
+        &mut self,
+        id: &MachineId,
+        from: NodeName,
+        built: Option<vmm::AsBuilt>,
+    ) -> anyhow::Result<()> {
         let state = self.parts.cluster.state();
         let machine = state
             .machines
@@ -2386,6 +2592,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             id.clone(),
             Expected {
                 from,
+                built,
                 nets,
                 vmm: Some(socket),
                 layers: BTreeSet::new(),
@@ -2446,16 +2653,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 
     async fn forget_coming(&mut self, id: &MachineId, from: &NodeName) {
-        self.stop_receiving(id).await;
         let removed = lock(&self.expecting).remove(id);
-        let Some(expected) = removed else {
-            return;
-        };
-        if let Some(socket) = &expected.vmm
+        if let Some(socket) = removed.as_ref().and_then(|expected| expected.vmm.as_ref())
             && let Err(error) = self.parts.processes.end(socket, crate::vmm::ENDING).await
         {
             tracing::warn!(socket = %socket.display(), "the vmm held for a machine that is not coming does not end: {error:#}");
         }
+        self.stop_receiving(id).await;
+        let Some(expected) = removed else {
+            return;
+        };
         let back = self.parts.cluster.worker_at(from);
         for (tap, address) in &expected.nets {
             match &self.parts.network {
@@ -3214,6 +3421,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         wanted: &Machine,
     ) -> anyhow::Result<()> {
         let mut adopted = None;
+        let mut prepared = None;
         let from = match &wanted.from {
             Some(point) => {
                 self.in_view(Some(id), &format!("point {point} to be taken"), |state| {
@@ -3237,9 +3445,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         anyhow!("it starts from point {point}, which has not been taken yet")
                     })?;
                 match self.last_here(id).await {
-                    Some((last, regions)) => {
+                    Some((last, regions, ready)) => {
                         taken.state = last;
                         adopted = Some(self.adopt(id, wanted, regions)?);
+                        prepared = Some(ready);
                     }
                     None if taken.on != self.shared.node() => {
                         taken.state = self.fetch_whole(Some(id), point).await?;
@@ -3252,6 +3461,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         };
         if let Err(error) = self.warm(&wanted.disks).await {
             if adopted.is_some() {
+                self.shared.end_kept(id).await;
                 self.give_up_machine(id, Leaving::Stays).await?;
             }
             return Err(error);
@@ -3269,15 +3479,40 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Some(held) => held,
             None => self.make_or_bring(id, wanted, from.as_ref()).await?,
         };
-        let taken = self
-            .take(
-                id,
-                wanted,
-                from.as_ref()
-                    .zip(wanted.from.as_ref())
-                    .map(|(taken, point)| (point, &taken.state)),
-            )
-            .await;
+        let restored = match (&prepared, &from) {
+            (Some(Prepared::Ready), Some(taken)) => {
+                match self.restore(id, wanted, &taken.state).await {
+                    Ok(running) => Some(running),
+                    Err(error) => {
+                        tracing::warn!(%id, "the vmm built ahead for the machine does not run it; it is taken and started instead: {error:#}");
+                        None
+                    }
+                }
+            }
+            (Some(Prepared::Not(why)), _) => {
+                tracing::info!(%id, "the machine is taken and started: {why}");
+                None
+            }
+            (Some(Prepared::Failed(why)), _) => {
+                tracing::info!(%id, "the machine is taken and started by another vmm: {why}");
+                self.shared.end_kept(id).await;
+                None
+            }
+            _ => None,
+        };
+        let taken = match restored {
+            Some(running) => Ok(running),
+            None => {
+                self.take(
+                    id,
+                    wanted,
+                    from.as_ref()
+                        .zip(wanted.from.as_ref())
+                        .map(|(taken, point)| (point, &taken.state)),
+                )
+                .await
+            }
+        };
         match taken {
             Ok(running) => {
                 if let Ok(mut after) = running.after.lock() {
@@ -3402,6 +3637,67 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         Ok(held)
     }
 
+    /// Runs a moved machine in the vmm built ahead for it: its disks joined,
+    /// its processors and devices set from its state, and let run, or left
+    /// paused as it was wanted. A vmm that does not is ended.
+    async fn restore(
+        &mut self,
+        id: &MachineId,
+        wanted: &Machine,
+        state: &Saved,
+    ) -> anyhow::Result<Running> {
+        let socket = lock(&self.expecting)
+            .get_mut(id)
+            .and_then(|expected| expected.vmm.take())
+            .ok_or_else(|| anyhow!("no vmm was built ahead for it"))?;
+        let started = Instant::now();
+        let restored = async {
+            let mut orders = crate::vmm::connect(&socket).await?;
+            let busy = orders
+                .restore(vmm::RestoreRequest {
+                    state: state.0.clone(),
+                    paused: (wanted.wanted == Phase::Paused).then_some(true),
+                })
+                .await
+                .map_err(refused("restore the machine"))?
+                .into_inner();
+            Ok::<_, anyhow::Error>((orders, busy))
+        }
+        .await;
+        let (orders, busy) = match restored {
+            Ok(restored) => restored,
+            Err(error) => {
+                self.parts
+                    .processes
+                    .end(&socket, crate::vmm::ENDING)
+                    .await?;
+                return Err(error);
+            }
+        };
+        tracing::info!(%id, restored_us = started.elapsed().as_micros(), "the moved machine runs in the vmm built ahead for it");
+        let services = self.shared.guests.of(wanted.begin.as_deref());
+        Ok(Running {
+            socket,
+            orders,
+            phase: phase(busy.phase)?,
+            has: busy
+                .holding
+                .as_ref()
+                .map(alter::Has::from)
+                .unwrap_or_default(),
+            boots: busy.boots,
+            altered: alter::Altered::default(),
+            telling: None,
+            begun: Arc::new(AtomicBool::new(false)),
+            beginning: Arc::new(crate::metered::Beginning::since(None)),
+            given: Arc::new(Mutex::new(
+                services.into_iter().map(|(service, _)| service).collect(),
+            )),
+            after: After::default(),
+            library_checked: Arc::default(),
+        })
+    }
+
     async fn take(
         &mut self,
         id: &MachineId,
@@ -3419,65 +3715,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             None => self.spare().await?,
         };
-        let services = self.shared.guests.of(wanted.begin.as_deref());
         let taps = lock(&self.held)
             .0
             .get(id)
             .map(|held| held.taps.clone())
             .unwrap_or_default();
-        let request = vmm::TakeRequest {
-            machine: Some(machine::Machine {
-                id: id.0.clone(),
-                cpus: wanted.shape.cpus,
-                memory: wanted.shape.memory,
-                most: Some(machine::Most {
-                    cpus: wanted.most().cpus,
-                    memory: wanted.most().memory,
-                }),
-                blocks: wanted
-                    .disks
-                    .iter()
-                    .map(|disk| machine::Block {
-                        name: disk.name.0.clone(),
-                        volume: disk.volume.0.clone(),
-                    })
-                    .collect(),
-                boot: Some(machine::Boot {
-                    by: by(&wanted.boot).into(),
-                    block: wanted.shape.boot.0.clone(),
-                }),
-                nets: wanted
-                    .shape
-                    .nets
-                    .iter()
-                    .map(|net| machine::Net {
-                        name: net.name.0.clone(),
-                        address: net.address.clone(),
-                    })
-                    .collect(),
-            }),
-            fittings: Some(vmm::Fittings {
-                boot: Some(fitted_boot(&wanted.boot)),
-                taps: wanted
-                    .shape
-                    .nets
-                    .iter()
-                    .zip(taps)
-                    .map(|(net, tap)| vmm::Tap {
-                        net: net.name.0.clone(),
-                        tap,
-                        largest: None,
-                    })
-                    .collect(),
-                memory: Some(memory_name(id)),
-                files: Vec::new(),
-                state: state.map(|saved| vmm::Saved {
-                    bytes: saved.0.clone(),
-                }),
-                seen: None,
-                assets: crate::services::guest::with_parts(assets(&wanted.boot), &services),
-            }),
-        };
+        let (request, services) = self.shared.handed(id, wanted, taps, state);
         let machine_kind = match (&wanted.boot, &wanted.begin) {
             (_, Some(_)) => crate::metered::MachineKind::Oci,
             (Boot::Firmware { .. }, None) => crate::metered::MachineKind::Efi,
