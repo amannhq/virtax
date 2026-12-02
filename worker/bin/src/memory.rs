@@ -55,6 +55,25 @@ pub trait Memory: Send + Sync + 'static {
 
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64>;
 
+    /// The pages of `region`, `size` bytes, written since this was last asked:
+    /// runs of (start in the region, bytes).
+    fn written(&self, region: &RegionName, size: u64) -> anyhow::Result<Vec<(u64, u64)>> {
+        let _ = (region, size);
+        Ok(Vec::new())
+    }
+
+    /// The pages `layer` has of its own: runs of (start in the region, bytes).
+    fn holds(&self, layer: &MemoryLayerName) -> anyhow::Result<Vec<(u64, u64)>> {
+        let _ = layer;
+        Ok(Vec::new())
+    }
+
+    /// The whole memory of a machine, to read pages out of while it runs.
+    fn reader(&self, memory: &str) -> anyhow::Result<std::sync::Arc<dyn PagesOut>> {
+        let _ = memory;
+        Ok(std::sync::Arc::new(Zeros))
+    }
+
     /// Writes `data` into the memory named `memory` at `at`, through this
     /// worker's own mapping of it: what is written becomes the own layer of
     /// the region that lies there.
@@ -67,21 +86,107 @@ pub trait Memory: Send + Sync + 'static {
     fn unmap(&self, memory: &str);
 }
 
+/// A machine's memory, read while the machine runs: a page read may be
+/// written meanwhile, which the next round's written pages then carry.
+pub trait PagesOut: Send + Sync {
+    fn read(&self, at: u64, into: &mut [u8]) -> anyhow::Result<()>;
+}
+
+/// Memory that is all zeros, for the module's stand-ins.
+pub struct Zeros;
+
+impl PagesOut for Zeros {
+    fn read(&self, _at: u64, into: &mut [u8]) -> anyhow::Result<()> {
+        into.fill(0);
+        Ok(())
+    }
+}
+
+/// A machine's memory taken from the module and mapped to be read only: a
+/// read fault is served without anything being written.
+pub struct Mapped {
+    _taken: module::Memory,
+    base: std::ptr::NonNull<u8>,
+    size: usize,
+}
+
+// SAFETY: the mapping is read only and lives as long as the struct; reading
+// it from several threads at once is what it is for.
+unsafe impl Send for Mapped {}
+// SAFETY: as above.
+unsafe impl Sync for Mapped {}
+
+impl Mapped {
+    fn take(memory: &str) -> anyhow::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let name = module::MemoryName::try_from(memory)?;
+        let taken = module::Memory::take(&name)?
+            .map_err(|_| anyhow::anyhow!("the host module has no memory named {memory}"))?;
+        let size = usize::try_from(taken.size().0)?;
+        // SAFETY: a fresh read-only shared mapping of the memory file the module handed out, of its size.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                taken.file().as_raw_fd(),
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("the memory {memory} is not mapped to be read"));
+        }
+        let base = std::ptr::NonNull::new(base.cast::<u8>())
+            .ok_or_else(|| anyhow::anyhow!("the memory {memory} is mapped at nothing"))?;
+        Ok(Self {
+            _taken: taken,
+            base,
+            size,
+        })
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        // SAFETY: the mapping made in take, of this size, unmapped once.
+        unsafe { libc::munmap(self.base.as_ptr().cast(), self.size) };
+    }
+}
+
+impl PagesOut for Mapped {
+    fn read(&self, at: u64, into: &mut [u8]) -> anyhow::Result<()> {
+        let at = usize::try_from(at)?;
+        anyhow::ensure!(
+            at.checked_add(into.len())
+                .is_some_and(|end| end <= self.size),
+            "pages at {at} for {} bytes lie past the memory's {} bytes",
+            into.len(),
+            self.size
+        );
+        // SAFETY: the range is inside the read-only mapping, which lives as long as self.
+        let from = unsafe { std::slice::from_raw_parts(self.base.as_ptr().add(at), into.len()) };
+        into.copy_from_slice(from);
+        Ok(())
+    }
+}
+
 /// The host module, and this worker's own mappings of memories it writes
 /// into.
 #[derive(Default)]
 pub struct Module {
-    mapped: std::sync::Mutex<std::collections::HashMap<String, Mapped>>,
+    mapped: std::sync::Mutex<std::collections::HashMap<String, Writable>>,
 }
 
 /// A memory of the host module mapped into this worker, shared and writable.
-struct Mapped {
+struct Writable {
     _memory: module::Memory,
     address: usize,
     size: usize,
 }
 
-impl Mapped {
+impl Writable {
     fn of(memory: module::Memory) -> anyhow::Result<Self> {
         use std::os::fd::AsRawFd;
         let size = usize::try_from(memory.size().0)?;
@@ -121,7 +226,7 @@ impl Mapped {
     }
 }
 
-impl Drop for Mapped {
+impl Drop for Writable {
     fn drop(&mut self) {
         // SAFETY: the address and size are those mmap gave.
         unsafe { libc::munmap(self.address as *mut libc::c_void, self.size) };
@@ -132,14 +237,14 @@ impl Module {
     fn with_mapped<T>(
         &self,
         memory: &str,
-        each: impl FnOnce(&Mapped) -> anyhow::Result<T>,
+        each: impl FnOnce(&Writable) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         let mut mapped = self.mapped.lock().expect("the mappings are not poisoned");
         if !mapped.contains_key(memory) {
             let name = module::MemoryName::try_from(memory)?;
             let taken = module::Memory::take(&name)?
                 .map_err(|_| anyhow::anyhow!("no memory named {memory}"))?;
-            mapped.insert(memory.to_owned(), Mapped::of(taken)?);
+            mapped.insert(memory.to_owned(), Writable::of(taken)?);
         }
         each(&mapped[memory])
     }
@@ -268,5 +373,23 @@ impl Memory for Module {
             .holds(&layer(name)?)?
             .map_err(|_| anyhow::anyhow!("no such layer of memory {name}"))?;
         Ok(runs.iter().map(|run| run.size.0).sum())
+    }
+
+    fn written(&self, region: &RegionName, size: u64) -> anyhow::Result<Vec<(u64, u64)>> {
+        let runs = control()?
+            .written(&region_name(region)?, Bytes(size))?
+            .map_err(|_| anyhow::anyhow!("no such region {region}"))?;
+        Ok(runs.iter().map(|run| (run.from.0, run.size.0)).collect())
+    }
+
+    fn holds(&self, name: &MemoryLayerName) -> anyhow::Result<Vec<(u64, u64)>> {
+        let runs = control()?
+            .holds(&layer(name)?)?
+            .map_err(|_| anyhow::anyhow!("no such layer of memory {name}"))?;
+        Ok(runs.iter().map(|run| (run.from.0, run.size.0)).collect())
+    }
+
+    fn reader(&self, memory: &str) -> anyhow::Result<std::sync::Arc<dyn PagesOut>> {
+        Ok(std::sync::Arc::new(Mapped::take(memory)?))
     }
 }
