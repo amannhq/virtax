@@ -23,8 +23,8 @@ use std::sync::Arc;
 
 pub use cluster::{
     AnyLayer, Asking, Chain, Cluster, DiskUsage, LayerName, LocalLayer, MemoryLayerName,
-    NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName, Segment, Told,
-    Use, Volume, VolumeName,
+    NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName, SeenFile,
+    Segment, Told, Use, Volume, VolumeName,
 };
 pub use disk::{Chunks, Disk};
 pub use engine::{Engine, InUse, Refused};
