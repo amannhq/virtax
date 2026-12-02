@@ -545,7 +545,11 @@ async fn hear<C: Cluster>(
                         |order| matches!(order, Order::Drop(volume) if volume.0 == dropped.volume),
                     );
                     heard.change(|heard| {
-                        heard.dropped.insert(dropped.volume.into());
+                        heard.dropped.insert(dropped.volume.clone().into());
+                    });
+                    cluster.register(Change::Dropped {
+                        volumes: vec![dropped.volume.into()],
+                        by: cluster.node().clone(),
                     });
                 }
                 T::Fetched(fetched) => {

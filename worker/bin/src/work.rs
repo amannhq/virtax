@@ -1393,21 +1393,37 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         warmed
     }
 
-    async fn drop_volumes(&self, volumes: &[VolumeName]) {
+    /// Orders the storage server to let `volumes` go and waits until it
+    /// has: each one's live layer frozen, whole in the pool and given up.
+    async fn drop_volumes(&self, volumes: &[VolumeName]) -> anyhow::Result<()> {
         for volume in volumes {
             self.parts.link.order(Order::Drop(volume.clone()));
         }
-        let dropped = self
-            .until(
-                DROPPING,
-                "its disks to be let go",
-                |order| matches!(order, Order::Drop(volume) if volumes.contains(volume)),
-                |_, heard| volumes.iter().all(|volume| heard.dropped.contains(volume)),
-            )
-            .await;
-        if let Err(error) = dropped {
-            tracing::warn!("{error:#}");
+        self.until(
+            DROPPING,
+            "its disks to be let go",
+            |order| matches!(order, Order::Drop(volume) if volumes.contains(volume)),
+            |_, heard| volumes.iter().all(|volume| heard.dropped.contains(volume)),
+        )
+        .await
+    }
+
+    /// Lets the disks of a machine that stopped go, so that no other worker
+    /// opens them while this one still has them.
+    async fn let_disks_go(&self, id: &MachineId, wanted: &Machine) -> anyhow::Result<()> {
+        let volumes: Vec<VolumeName> = wanted
+            .disks
+            .iter()
+            .map(|disk| disk.volume.clone())
+            .collect();
+        self.drop_volumes(&volumes)
+            .await
+            .context("the machine's disks are not let go yet")?;
+        if let Some(entry) = lock(&self.held).0.get_mut(id) {
+            entry.volumes.clear();
         }
+        self.keep_held();
+        Ok(())
     }
 
     async fn fetch(&self, point: &PointId) -> anyhow::Result<Saved> {
@@ -1850,16 +1866,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     self.give_up_machine(id, Leaving::Stays).await?;
                 }
                 if wanted.phase != Phase::Stopped {
+                    self.let_disks_go(id, wanted).await?;
                     self.report(id, Phase::Stopped);
                 }
             }
             (None, Phase::Hibernated) => {
                 if matches!(wanted.phase, Phase::Running | Phase::Paused) {
-                    self.no_vmm_to_hibernate(state, id).await?;
+                    self.no_vmm_to_hibernate(state, id, wanted).await?;
                 }
             }
             (Some(Phase::Stopped | Phase::Hibernated), _) => {
                 self.give_up_machine(id, Leaving::Stays).await?;
+                self.let_disks_go(id, wanted).await?;
                 self.report(id, Phase::Stopped);
             }
             (Some(phase), Phase::Stopped) => {
@@ -1880,6 +1898,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     };
                     self.order(Steer::Stop { power_button }).await?;
                     self.give_up_machine(id, Leaving::Stays).await?;
+                    self.let_disks_go(id, wanted).await?;
                     self.report(id, Phase::Stopped);
                     Ok::<_, anyhow::Error>(())
                 }
@@ -2796,7 +2815,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// safe. One whose state is not kept yet is waited for. Only a machine
     /// with no hibernation of its own at all has lost its memory, and that is
     /// said, never only reported as a stop.
-    async fn no_vmm_to_hibernate(&mut self, state: &State, id: &MachineId) -> anyhow::Result<()> {
+    async fn no_vmm_to_hibernate(
+        &mut self,
+        state: &State,
+        id: &MachineId,
+        wanted: &Machine,
+    ) -> anyhow::Result<()> {
         let own: Vec<&Point> = state
             .points
             .values()
@@ -2822,6 +2846,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             point: None,
         });
         self.give_up_machine(id, Leaving::Stays).await?;
+        self.let_disks_go(id, wanted).await?;
         self.report(id, Phase::Stopped);
         bail!("{why}")
     }
@@ -3072,7 +3097,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .iter()
             .map(|disk| disk.volume.clone())
             .collect();
-        self.drop_volumes(&volumes).await;
+        self.drop_volumes(&volumes)
+            .await
+            .context("the machine's disks are not let go in time; the move is called off")?;
         let dropped = still.elapsed();
         self.send_ahead(id, wanted, to, &layers, &volumes).await?;
         if dropped > STILL_AFTER {
@@ -3395,7 +3422,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
             Leaving::Leaves => {
-                self.drop_volumes(&held.volumes).await;
+                self.drop_volumes(&held.volumes).await?;
                 lock(&self.held).0.remove(id);
             }
         }

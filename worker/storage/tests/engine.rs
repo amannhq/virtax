@@ -1200,6 +1200,104 @@ fn a_worker_that_restarts_before_it_writes_to_a_layer_it_took_over_goes_on_in_it
 }
 
 #[test]
+fn a_drop_on_a_worker_the_volume_is_no_longer_open_on_touches_none_of_its_layers() {
+    let place = Place::small();
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    pushed_on(&place, "worker-0", &mut model, 0, 31);
+    open_on(&place, "worker-1");
+    let other = place.worker("worker-1");
+    let disk = other
+        .warm(&VolumeName::from("v"))
+        .expect("warm on worker-1");
+    model.check(&disk);
+    model.write(&disk, 2 * MIB, &pattern(32, MIB as usize));
+    disk.flush().expect("a flush");
+    let told_before = place.record.told().len();
+    place.record.put("v", 8 * MIB, &[], Some("v-0"), None);
+    let first = place.worker("worker-0");
+    first
+        .drop_volume(&VolumeName::from("v"))
+        .expect("a drop where the volume is not open");
+    open_on(&place, "worker-1");
+    let told: Vec<Told> = {
+        let state = place.record.state.lock().expect("record");
+        state.told[told_before..]
+            .iter()
+            .filter(|(node, _)| node.as_str() == "worker-0")
+            .map(|(_, told)| told.clone())
+            .collect()
+    };
+    assert_eq!(
+        told,
+        vec![Told::Dropped(VolumeName::from("v"))],
+        "the worker the volume is not open on only says it let the volume go"
+    );
+    assert!(
+        first.log_stats(&LayerName::from("v-0")).is_none(),
+        "it opened nothing"
+    );
+    model.write(&disk, 3 * MIB, &pattern(33, MIB as usize));
+    disk.flush().expect("a flush");
+    settle(&other);
+    model.check(&disk);
+    other
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("freeze");
+    settle(&other);
+    place
+        .record
+        .put("copy", 8 * MIB, &["v-0"], Some("copy-0"), None);
+    let third = place.worker("worker-2");
+    model.check(
+        &third
+            .warm(&VolumeName::from("copy"))
+            .expect("warm the copy"),
+    );
+}
+
+#[test]
+fn a_warm_right_behind_a_drop_on_one_storage_server_opens_the_volume_whole_again() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    let mut model = Model::new(size);
+    open_on(&place, "worker-0");
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    scribble(&mut model, &disk, 41, 200);
+    disk.flush().expect("a flush");
+    place.pool.set_delay(Duration::from_millis(100));
+    let told_before = place.record.told().len();
+    let started = std::time::Instant::now();
+    engine
+        .drop_volume(&VolumeName::from("v"))
+        .expect("the drop");
+    let held = started.elapsed();
+    place.pool.set_delay(Duration::ZERO);
+    let live = place.record.told()[told_before..]
+        .iter()
+        .find_map(|told| match told {
+            Told::Frozen { live, .. } => Some(live.clone()),
+            _ => None,
+        })
+        .expect("the drop froze the live layer under a new one");
+    assert!(
+        place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))),
+        "the frozen layer is whole in the pool once the drop is done"
+    );
+    place
+        .record
+        .put("v", size, &["v-0"], Some(live.as_str()), Some("worker-0"));
+    let disk = engine
+        .warm(&VolumeName::from("v"))
+        .expect("warm right after the drop");
+    model.check(&disk);
+    scribble(&mut model, &disk, 42, 50);
+    model.check(&disk);
+    assert!(held > Duration::from_millis(300), "the drop took {held:?}");
+}
+
+#[test]
 fn a_frozen_layer_left_unfinished_is_finished_after_a_restart() {
     let place = Place::small();
     let size = 32 * MIB;
