@@ -133,6 +133,8 @@ struct Free {
 #[derive(Default)]
 struct Granted {
     places: Places,
+    /// The same places by the layer they were granted to.
+    to: BTreeMap<AnyLayer, Vec<(PoolVolumeName, u64)>>,
     checked: Option<Arc<cluster::State>>,
     /// Only to be fast: how many of `places` are free in the agreed state
     /// checked against, and the position every place below which is taken
@@ -517,6 +519,11 @@ fn checked_against(granted: &mut Granted, free: &Free) {
         return;
     }
     keep_until_agreed(&mut granted.places, &free.held);
+    let places = &granted.places;
+    granted.to.retain(|_, layer| {
+        layer.retain(|(on, at)| places.holds(on, *at));
+        !layer.is_empty()
+    });
     granted.checked = Some(Arc::clone(&free.agreed));
     let places = &granted.places;
     granted.unagreed = places
@@ -746,8 +753,23 @@ impl Cluster for Real {
     }
 
     fn state(&self) -> Arc<State> {
-        let merged = self.cluster.repository().merged();
-        self.view_of(&self.views, merged)
+        let light = self.cluster.repository().merged_light();
+        self.view_of(&self.views, light)
+    }
+
+    fn granted_to(&self, layer: &AnyLayer) -> Vec<Placed> {
+        let granted = self.granted.lock().expect("the grants are not poisoned");
+        granted.to.get(layer).map_or_else(Vec::new, |places| {
+            places
+                .iter()
+                .filter(|(on, at)| granted.places.holds(on, *at))
+                .map(|(on, at)| Placed {
+                    on: on.clone(),
+                    at: *at,
+                    by: self.node.clone(),
+                })
+                .collect()
+        })
     }
 
     fn agreed(&self) -> Arc<State> {
@@ -835,6 +857,11 @@ impl Cluster for Real {
             }
             let ((on, at), position) = found?;
             granted.places.insert(on.clone(), at);
+            granted
+                .to
+                .entry(layer.clone())
+                .or_default()
+                .push((on.clone(), at));
             granted.unagreed += 1;
             granted.from = position + 1;
             Placed {
