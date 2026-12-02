@@ -2990,6 +2990,298 @@ async fn a_machine_shutting_down_holds_up_no_other_machine() {
 }
 
 #[tokio::test]
+async fn a_later_stop_without_a_grace_ends_a_machine_init_does_not_shut_down_at_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let serving = {
+        let (at, stop, storage) = (
+            link_at.clone(),
+            stop.clone(),
+            FakeStorage {
+                cluster: local.clone(),
+                kept: Arc::default(),
+                here: Arc::default(),
+                lives: Arc::default(),
+            },
+        );
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        })
+    };
+    let processes = Arc::new(FakeProcesses::default());
+    want(
+        &local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: eth0("10.64.0.3"),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+        },
+    )
+    .await;
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.begin = Some(begin_of("m", &[]));
+            }
+        })
+        .unwrap();
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(link_at, local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let working = tokio::spawn(worker.work(stop.clone()));
+
+    want(&local, phase_of("m", Phase::Running)).await;
+    *processes.stop_takes.lock().unwrap() = Duration::from_secs(30);
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.gently = Some(Duration::from_secs(30));
+            }
+        })
+        .unwrap();
+    want(
+        &local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    for _ in 0..100 {
+        if !processes.stops.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        processes.stops.lock().unwrap().as_slice(),
+        [30.0],
+        "init is asked to shut m down, and does not"
+    );
+    let asked = Instant::now();
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.gently = None;
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while local.state().machines[&MachineId::from("m")].phase != Phase::Stopped {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("m is ended long before the first grace");
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "it is ended at once: {:?}",
+        asked.elapsed()
+    );
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let _ = serving.await;
+}
+
+#[tokio::test]
+async fn a_later_stop_with_a_shorter_grace_shortens_the_wait_for_init() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let serving = {
+        let (at, stop, storage) = (
+            link_at.clone(),
+            stop.clone(),
+            FakeStorage {
+                cluster: local.clone(),
+                kept: Arc::default(),
+                here: Arc::default(),
+                lives: Arc::default(),
+            },
+        );
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        })
+    };
+    let processes = Arc::new(FakeProcesses::default());
+    want(
+        &local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: eth0("10.64.0.3"),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+        },
+    )
+    .await;
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.begin = Some(begin_of("m", &[]));
+            }
+        })
+        .unwrap();
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(link_at, local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let working = tokio::spawn(worker.work(stop.clone()));
+
+    want(&local, phase_of("m", Phase::Running)).await;
+    *processes.stop_takes.lock().unwrap() = Duration::from_secs(30);
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.gently = Some(Duration::from_secs(30));
+            }
+        })
+        .unwrap();
+    want(
+        &local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    for _ in 0..100 {
+        if !processes.stops.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        processes.stops.lock().unwrap().as_slice(),
+        [30.0],
+        "init is asked to shut m down, and does not"
+    );
+    let asked = Instant::now();
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.gently = Some(Duration::from_secs(2));
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while local.state().machines[&MachineId::from("m")].phase != Phase::Stopped {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("m is ended long before the first grace");
+    assert!(
+        asked.elapsed() >= Duration::from_millis(1500) && asked.elapsed() < Duration::from_secs(5),
+        "it is ended once the shorter grace has passed: {:?}",
+        asked.elapsed()
+    );
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let _ = serving.await;
+}
+
+#[tokio::test]
 async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_move_is_called_off() {
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(

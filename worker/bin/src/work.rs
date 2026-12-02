@@ -1973,14 +1973,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 let started = Instant::now();
                 let res = async {
                     let gently = wanted.gently.filter(|_| phase == Phase::Running);
-                    let power_button = match (gently, &wanted.begin) {
-                        (Some(grace), Some(_)) => {
-                            self.shut_down(id, grace).await;
-                            None
-                        }
-                        (gently, _) => gently,
+                    let stopped = match gently {
+                        Some(grace) => self.stop_gently(id, grace, wanted.begin.is_some()).await,
+                        None => false,
                     };
-                    self.order(Steer::Stop { power_button }).await?;
+                    if !stopped {
+                        self.end_now(id).await?;
+                    }
                     self.give_up_machine(id, Leaving::Stays).await?;
                     self.let_disks_go(id, wanted).await?;
                     self.report(id, Phase::Stopped);
@@ -3777,19 +3776,110 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         Ok(())
     }
 
-    async fn shut_down(&self, id: &MachineId, grace: Duration) {
+    /// Asks `id` to shut down within `grace`, init for an oci machine and
+    /// the power button for an efi one, for as long as the stop still wants
+    /// it: a later stop without a grace ends the wait at once, and one with
+    /// a shorter grace shortens it. Says whether the machine stopped by
+    /// itself; when it did not, it is still to be ended.
+    async fn stop_gently(&mut self, id: &MachineId, grace: Duration, oci: bool) -> bool {
         let Some(running) = &self.running else {
-            return;
+            return false;
         };
         let started = Instant::now();
-        tracing::info!(%id, grace_ms = grace.as_millis(), "init is asked to shut the machine down");
-        match crate::inside::stop(&running.socket, grace).await {
-            Ok(()) => {
-                tracing::info!(%id, took_ms = started.elapsed().as_millis(), "init shut the machine down")
+        let mut deadline: Option<Instant> = None;
+        let mut changes = self.parts.cluster.changes();
+        let socket = running.socket.clone();
+        let mut orders = running.orders.clone();
+        let gentle = async move {
+            match oci {
+                true => crate::inside::stop(&socket, grace).await.map(|()| None),
+                false => orders
+                    .stop(vmm::StopRequest {
+                        grace: Some(grace.as_secs_f64()),
+                    })
+                    .await
+                    .map(|busy| Some(busy.into_inner().phase))
+                    .map_err(|status| anyhow!("the vmm did not stop it: {}", status.message())),
             }
-            Err(error) => {
-                tracing::warn!(%id, "the machine is ended without init having shut it down: {error:#}")
+        };
+        tokio::pin!(gentle);
+        match oci {
+            true => {
+                tracing::info!(%id, grace_ms = grace.as_millis(), "init is asked to shut the machine down")
             }
+            false => {
+                tracing::info!(%id, grace_ms = grace.as_millis(), "the machine's power button is pressed")
+            }
+        }
+        loop {
+            let until = deadline.map(tokio::time::Instant::from_std);
+            tokio::select! {
+                done = &mut gentle => {
+                    return match done {
+                        Ok(None) => {
+                            tracing::info!(%id, took_ms = started.elapsed().as_millis(), "init shut the machine down");
+                            false
+                        }
+                        Ok(Some(now)) => match (phase(now), self.running.as_mut()) {
+                            (Ok(now), Some(running)) => {
+                                running.phase = now;
+                                now == Phase::Stopped
+                            }
+                            _ => false,
+                        },
+                        Err(error) => {
+                            tracing::warn!(%id, "the machine is ended without having shut down: {error:#}");
+                            false
+                        }
+                    };
+                }
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        continue;
+                    }
+                    let now = self.parts.cluster.state().machines.get(id).map(|machine| machine.gently);
+                    match now {
+                        Some(None) => {
+                            tracing::info!(%id, "a later stop ends the machine at once");
+                            return false;
+                        }
+                        Some(Some(shorter)) if shorter < grace => {
+                            let sooner = started + shorter;
+                            if deadline.is_none_or(|was| sooner < was) {
+                                tracing::info!(%id, grace_ms = shorter.as_millis(), "a later stop gives the machine less time to shut down");
+                                deadline = Some(sooner);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                () = async {
+                    match until {
+                        Some(until) => tokio::time::sleep_until(until).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    tracing::info!(%id, "the machine did not shut down within the shorter grace; it is ended");
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// Ends `id` at once; a machine its vmm already holds stopped is ended.
+    async fn end_now(&mut self, id: &MachineId) -> anyhow::Result<()> {
+        let Err(error) = self.order(Steer::Stop { power_button: None }).await else {
+            return Ok(());
+        };
+        let Some(running) = self.running.as_mut() else {
+            return Err(error);
+        };
+        match holding(&mut running.orders).await {
+            Ok(Holding::Machine(held, Phase::Stopped, ..)) if held == *id => {
+                running.phase = Phase::Stopped;
+                Ok(())
+            }
+            _ => Err(error),
         }
     }
 
