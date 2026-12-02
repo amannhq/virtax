@@ -3668,3 +3668,50 @@ fn a_worker_that_took_a_live_layer_over_never_reads_a_cached_chunk_its_writer_pu
         "the frozen layer read where it was once taken over reads the tail its writer pushed later"
     );
 }
+
+#[test]
+fn a_live_layer_whose_push_mark_was_lost_behind_a_checkpoint_pushes_on_from_that_checkpoint() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    let mut model = Model::new(size);
+    let mark = place.dir.path().join("worker-0/layers/v-0/pushed");
+    let lost = {
+        let (engine, disk) = warm_on(&place, "worker-0", size);
+        model.write(&disk, 0, &pattern(5, 9 * MIB as usize));
+        disk.flush().expect("a flush");
+        settle(&engine);
+        engine.stop();
+        std::fs::read(&mark).expect("the push mark")
+    };
+    {
+        let (engine, disk) = warm_on(&place, "worker-0", size);
+        for round in 0..4 {
+            model.write(
+                &disk,
+                round * 6 * MIB,
+                &pattern(6 + round, 6 * MIB as usize),
+            );
+            disk.flush().expect("a flush");
+            settle(&engine);
+        }
+        engine.stop();
+    }
+    std::fs::write(&mark, lost).expect("an old push mark");
+    {
+        let (engine, disk) = warm_on(&place, "worker-0", size);
+        model.check(&disk);
+        model.write(&disk, MIB, &pattern(11, 64 * 1024));
+        disk.flush().expect("a flush");
+        settle(&engine);
+        engine
+            .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+            .expect("freeze");
+        settle(&engine);
+        engine.stop();
+    }
+    let read = read_frozen_on(&place, "worker-1", size);
+    assert!(
+        read.bytes == model.bytes,
+        "the frozen layer reads what was written before and after the lost push mark"
+    );
+}

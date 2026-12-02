@@ -518,6 +518,7 @@ impl Engine {
             .and_then(|record| Pushed::decode(&record).ok())
             .filter(|marker| marker.tag == layer_tag)
             .map_or(pooled, |marker| marker.through.max(pooled))
+            .max(replayed.from)
             .min(end);
         tracing::info!(layer = %name, end, batches = replayed.seq, from = replayed.from, pushed, "a layer's log was read back from this worker's disk");
         let log = Log {
