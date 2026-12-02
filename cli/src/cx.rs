@@ -156,11 +156,7 @@ mod tests {
             serde_json::json!({"person": {"id": "p-1", "email": "a@example.com"}, "with": "k"})
         );
 
-        let mut unproven = reach(&api, None)
-            .await
-            .expect("the API")
-            .services()
-            .clone();
+        let mut unproven = reach(&api, None).await.expect("the API").services().clone();
         let failure = Failure::from(
             unproven
                 .access

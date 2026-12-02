@@ -554,6 +554,18 @@ fn table() -> Vec<Sent> {
         },
         Sent {
             code: Code::Unavailable,
+            sentence: "changing a running machine's processors and memory is not built yet",
+            name: "virtax.control.machine.NotBuilt",
+            detail: api::machine::NotBuilt {
+                what: "changing a running machine's processors and memory is not built yet".into(),
+            }
+            .encode_to_vec(),
+            shown: &[],
+            class: Class::Unavailable,
+            is: |e| matches!(e, Error::Unavailable(Unavailable::NotBuilt { .. })),
+        },
+        Sent {
+            code: Code::Unavailable,
             sentence: "the machine's worker, or init in the machine, does not answer",
             name: "virtax.control.inside.Unreachable",
             detail: api::inside::Unreachable {

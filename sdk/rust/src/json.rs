@@ -369,6 +369,7 @@ impl Serialize for Error {
             )
             | Self::Transport(_) => {}
             Self::Unavailable(Unavailable::OutcomeUnknown { why }) => out.field("why", why)?,
+            Self::Unavailable(Unavailable::NotBuilt { what }) => out.field("what", what)?,
             Self::Unavailable(Unavailable::Unreachable { machine }) => {
                 out.field("machine", machine)?
             }

@@ -710,6 +710,11 @@ pub enum Unavailable {
     },
     /// The control API this SDK talks to does not do this yet: its build is older than the SDK's.
     NotInApi,
+    /// The control API has this operation but does not do this part of it yet.
+    NotBuilt {
+        /// What is not built yet, in the API's own words.
+        what: String,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -732,6 +737,7 @@ impl Unavailable {
                 "the machine's worker, or init in the machine, does not answer"
             }
             Self::NotInApi { .. } => "the API does not do this yet",
+            Self::NotBuilt { what } => what,
             Self::Other { reason, .. } => reason,
         }
     }
@@ -744,6 +750,7 @@ impl fmt::Display for Unavailable {
             Self::OutcomeUnknown { why } => Said::new(self.reason()).field("why", why),
             Self::Unreachable { machine } => Said::new(self.reason()).field("machine", machine),
             Self::NotInApi => Said::new(self.reason()),
+            Self::NotBuilt { .. } => Said::new(self.reason()),
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -1060,6 +1067,10 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
         "virtax.cluster.OutcomeUnknown" => {
             let it: cluster::OutcomeUnknown = decoded(bytes)?;
             Error::Unavailable(Unavailable::OutcomeUnknown { why: it.why })
+        }
+        "virtax.control.machine.NotBuilt" => {
+            let it: api::machine::NotBuilt = decoded(bytes)?;
+            Error::Unavailable(Unavailable::NotBuilt { what: it.what })
         }
         "virtax.control.inside.Unreachable" => {
             let it: api::inside::Unreachable = decoded(bytes)?;
