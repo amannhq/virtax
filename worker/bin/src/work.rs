@@ -2909,6 +2909,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 );
                 let started = Instant::now();
                 let res = async {
+                    self.warm(&wanted.disks)
+                        .await
+                        .context("its disks are not ready to be resumed on")?;
                     self.order(Steer::Resume).await?;
                     self.alter(state, id, wanted).await;
                     self.tell(id, wanted);
@@ -5010,14 +5013,20 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
         }
-        if let Err(error) = self.warm(&wanted.disks).await {
-            tracing::error!(%id, "the volumes of a machine whose move was called off do not warm again: {error:#}");
-        }
-        if wanted.wanted == Phase::Running
-            && self.paused_here(id).await
-            && let Err(error) = self.order(Steer::Resume).await
-        {
-            tracing::error!(%id, "a machine whose move was called off does not resume: {error:#}");
+        let resumed = match self.warm(&wanted.disks).await {
+            Err(error) => Err(error.context("its disks are not ready here again")),
+            Ok(()) if wanted.wanted == Phase::Running && self.paused_here(id).await => {
+                self.order(Steer::Resume).await
+            }
+            Ok(()) => Ok(()),
+        };
+        if let Err(error) = resumed {
+            let why = format!(
+                "its move was called off and it does not run on here yet: {error:#}; it stays paused and is tried again"
+            );
+            tracing::error!(%id, "{why}");
+            waiting::says(id, waiting::Source::Worker, why);
+            self.report(id, Phase::Paused);
         }
         if let Some(mut peer) = self.parts.cluster.peer(to) {
             let (id, to, from) = (id.clone(), to.clone(), self.shared.node().0);
