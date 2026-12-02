@@ -5524,6 +5524,8 @@ version = "0.0.0"
 dependencies = [
  "prost",
  "prost-types",
+ "serde",
+ "serde_json",
  "tokio",
  "tokio-stream",
  "tonic",

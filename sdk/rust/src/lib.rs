@@ -5,6 +5,8 @@ mod client;
 mod disk;
 pub mod error;
 mod ids;
+#[cfg(feature = "serde")]
+mod json;
 mod machine;
 mod machines;
 mod network;
