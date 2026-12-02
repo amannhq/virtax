@@ -3432,6 +3432,9 @@ mod pool;
 #[cfg(test)]
 mod pool_tests;
 pub(crate) mod public;
+pub(crate) mod unchanged;
+#[cfg(test)]
+mod unchanged_tests;
 mod waiting;
 
 pub use public::proof_name;
