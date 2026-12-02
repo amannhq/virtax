@@ -202,7 +202,29 @@ struct FakeVmm(
     PowerButtons,
     Starts,
     Option<Arc<States>>,
+    Arc<FakeAssets>,
 );
+
+/// The assets the stand-in vmms show: the ones this worker makes from its
+/// own files, which a test may change as a new build would, and for each
+/// machine the ones it was saved on, which a vmm carries it on over only
+/// when it has the very same.
+#[derive(Default)]
+struct FakeAssets {
+    own: Mutex<String>,
+    saved_on: Mutex<BTreeMap<String, String>>,
+    shown: Mutex<BTreeMap<String, String>>,
+}
+
+impl FakeAssets {
+    fn own(&self) -> String {
+        let own = self.own.lock().unwrap();
+        match own.is_empty() {
+            true => "a".repeat(64),
+            false => own.clone(),
+        }
+    }
+}
 
 /// The states the stand-in vmms saved, when they are strict as the real one
 /// is: each save of a machine is a state of its own, known bytes that name
@@ -391,6 +413,43 @@ impl Vmm for FakeVmm {
                 .fittings
                 .as_ref()
                 .is_some_and(|fittings| fittings.state.is_some());
+            let machine = request
+                .machine
+                .as_ref()
+                .map(|machine| machine.id.clone())
+                .unwrap_or_default();
+            let own = self.8.own();
+            let taken_on = request
+                .fittings
+                .as_ref()
+                .filter(|fittings| fittings.state.is_some())
+                .and_then(|_| self.8.saved_on.lock().unwrap().get(&machine).cloned());
+            let shown = match taken_on {
+                None => own,
+                Some(taken) => {
+                    let handed = request
+                        .fittings
+                        .as_ref()
+                        .and_then(|fittings| fittings.seen.as_ref())
+                        .map(|seen| seen.assets.clone());
+                    match handed {
+                        Some(handed) if handed == taken => handed,
+                        None if own == taken => own,
+                        handed => {
+                            return Err(virtax_program::failure(
+                                tonic::Code::FailedPrecondition,
+                                "the state was taken on other assets",
+                                "virtax.vmm.OtherAssets",
+                                &vmm::OtherAssets {
+                                    taken,
+                                    handed: Some(handed.unwrap_or(own)),
+                                },
+                            ));
+                        }
+                    }
+                }
+            };
+            self.8.shown.lock().unwrap().insert(machine, shown);
             if let Some(states) = &self.7 {
                 let machine = request
                     .machine
@@ -464,7 +523,47 @@ impl Vmm for FakeVmm {
         self.to(machine::Phase::Running)
     }
 
+    async fn seen(&self, _: Request<vmm::SeenRequest>) -> Result<Response<vmm::Seen>, Status> {
+        let machine = self
+            .0
+            .lock()
+            .unwrap()
+            .holding
+            .as_ref()
+            .map(|(machine, _)| machine.id.clone())
+            .ok_or_else(|| Status::failed_precondition("this vmm has no machine"))?;
+        let assets = self
+            .8
+            .shown
+            .lock()
+            .unwrap()
+            .get(&machine)
+            .cloned()
+            .ok_or_else(|| Status::failed_precondition("the machine was given no assets"))?;
+        let directory = std::env::temp_dir().join("virtax-fake-seen");
+        let file = directory.join(format!("{assets}.assets"));
+        if !file.exists() {
+            std::fs::create_dir_all(&directory)
+                .map_err(|error| Status::internal(error.to_string()))?;
+            std::fs::write(&file, format!("the assets {assets}\n").repeat(100))
+                .map_err(|error| Status::internal(error.to_string()))?;
+        }
+        Ok(Response::new(vmm::Seen {
+            file: file.display().to_string(),
+            assets,
+        }))
+    }
+
     async fn save(&self, _: Request<vmm::SaveRequest>) -> Result<Response<vmm::Saved>, Status> {
+        if let Some((machine, _)) = &self.0.lock().unwrap().holding
+            && let Some(shown) = self.8.shown.lock().unwrap().get(&machine.id)
+        {
+            self.8
+                .saved_on
+                .lock()
+                .unwrap()
+                .insert(machine.id.clone(), shown.clone());
+        }
         let bytes = match &self.7 {
             Some(states) => {
                 let machine = self
@@ -647,6 +746,7 @@ struct FakeProcesses {
     power_buttons: PowerButtons,
     starts: Starts,
     states: Option<Arc<States>>,
+    assets: Arc<FakeAssets>,
     serving: Option<tokio::runtime::Handle>,
     ended_within: Arc<Mutex<Vec<Duration>>>,
     taps: Arc<Mutex<BTreeSet<String>>>,
@@ -731,6 +831,7 @@ impl Processes for FakeProcesses {
             self.power_buttons.clone(),
             self.starts.clone(),
             self.states.clone(),
+            self.assets.clone(),
         );
         self.running
             .lock()
@@ -788,6 +889,8 @@ struct Here {
     refused_keeps: usize,
     unanswered_keeps: usize,
     saves: usize,
+    seen: BTreeMap<String, wire::Seen>,
+    fetched_seen: usize,
 }
 
 type Told = Result<wire::TalkAnswer, Status>;
@@ -876,6 +979,13 @@ impl FakeStorage {
                 }))]
             }
             O::Keep(keep) => {
+                if let Some(seen) = keep.seen.clone() {
+                    self.here
+                        .lock()
+                        .unwrap()
+                        .seen
+                        .insert(keep.point.clone(), seen);
+                }
                 let state = match self.here.lock().unwrap().keeping_nothing {
                     true => Vec::new(),
                     false => keep.state,
@@ -887,11 +997,20 @@ impl FakeStorage {
             }
             O::Fetch(fetch) => {
                 let state = self.kept.lock().unwrap().get(&fetch.point).cloned();
+                let seen = match fetch.seen {
+                    true => {
+                        let mut here = self.here.lock().unwrap();
+                        here.fetched_seen += 1;
+                        here.seen.get(&fetch.point).cloned()
+                    }
+                    false => None,
+                };
                 state
                     .map(|state| {
                         told(wire::told::Told::Fetched(wire::TellFetched {
                             point: fetch.point,
                             state,
+                            seen,
                         }))
                     })
                     .into_iter()
@@ -4393,5 +4512,79 @@ async fn a_machine_that_restarted_itself_is_begun_again() {
     })
     .await
     .expect("a machine that booted again is begun again");
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn a_machine_woken_where_its_assets_come_out_other_is_carried_on_over_its_own_from_the_pool()
+{
+    let bench = Bench::new().await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    let first = bench.processes.assets.own();
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    want(&bench.local, phase_of("m", Phase::Hibernated)).await;
+    {
+        let here = bench.here.lock().unwrap();
+        assert_eq!(
+            here.seen
+                .values()
+                .map(|seen| seen.assets.as_str())
+                .collect::<Vec<_>>(),
+            [first.as_str()],
+            "the hibernation keeps the assets the machine saw beside its state"
+        );
+        assert_eq!(here.fetched_seen, 0);
+    }
+    *bench.processes.assets.own.lock().unwrap() = "b".repeat(64);
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    assert_eq!(bench.here.lock().unwrap().fetched_seen, 1);
+    assert_eq!(
+        bench.processes.assets.shown.lock().unwrap().get("m"),
+        Some(&first),
+        "the machine is carried on over the assets it was hibernated on"
+    );
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn a_machine_woken_where_its_assets_come_out_the_same_fetches_none() {
+    let bench = Bench::new().await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    want(&bench.local, phase_of("m", Phase::Hibernated)).await;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    assert_eq!(bench.here.lock().unwrap().fetched_seen, 0);
     bench.end().await;
 }

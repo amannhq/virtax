@@ -1611,6 +1611,7 @@ fn a_kept_state_is_fetched_whole_on_another_worker_and_kept_only_once() {
     assert!(place.record.told().contains(&Told::Fetched {
         point: point.clone(),
         state: state.clone(),
+        seen: None,
     }));
     assert!(matches!(
         other.fetch_state(&PointId::from("p2")),
