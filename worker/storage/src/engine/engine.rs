@@ -882,6 +882,39 @@ impl Engine {
         pushing.iter().all(|layer| layer.settled(until))
     }
 
+    /// Stops once everything written is in the pool, or `deadline` has
+    /// passed; answers whether everything is in the pool. What is not stays
+    /// on this worker's disk and is pushed when the layer is opened again.
+    pub fn push_then_stop(&self, deadline: Duration) -> bool {
+        let started = Instant::now();
+        let pushed = self.settle(deadline);
+        match pushed {
+            true => {
+                tracing::info!(took = ?started.elapsed(), "everything written is in the pool; the engine stops")
+            }
+            false => {
+                let unpushed: Vec<(LayerName, u64)> = self
+                    .pushing
+                    .lock()
+                    .map(|pushing| {
+                        pushing
+                            .iter()
+                            .map(|layer| (layer.name.clone(), layer.unpushed()))
+                            .filter(|(_, unpushed)| *unpushed > 0)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                tracing::warn!(
+                    ?deadline,
+                    ?unpushed,
+                    "the engine stops with layers not yet in the pool; they are pushed when opened here again"
+                );
+            }
+        }
+        self.stop();
+        pushed
+    }
+
     pub fn stop(&self) {
         self.shared.halt();
         if let Ok(pushing) = self.pushing.lock() {

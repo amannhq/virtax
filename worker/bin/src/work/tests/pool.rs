@@ -156,7 +156,7 @@ fn storage_config(directory: &Path, node: &str) -> PathBuf {
     std::fs::write(
         &path,
         format!(
-            "node = \"{node}\"\nlocal = \"{}\"\nqueues = 2\n\n[pools.p0]\nfile = \"{}\"\nsize = {P0}\n\n[pools.p1]\nfile = \"{}\"\nsize = {P1}\n",
+            "node = \"{node}\"\nlocal = \"{}\"\nqueues = 2\npush_before_stop_seconds = 1\n\n[pools.p0]\nfile = \"{}\"\nsize = {P0}\n\n[pools.p1]\nfile = \"{}\"\nsize = {P1}\n",
             directory.join(node).join("local").display(),
             directory.join("p0").display(),
             directory.join("p1").display(),
