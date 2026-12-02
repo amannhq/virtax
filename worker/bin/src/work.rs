@@ -3443,6 +3443,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             tracing::error!(%id, "the volumes of a machine whose move was called off do not warm again: {error:#}");
         }
         if wanted.wanted == Phase::Running
+            && self.paused_here(id).await
             && let Err(error) = self.order(Steer::Resume).await
         {
             tracing::error!(%id, "a machine whose move was called off does not resume: {error:#}");
@@ -3454,6 +3455,26 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             point: None,
         });
         crate::metered::called_off(crate::metered::CalledOff::Move);
+    }
+
+    /// Whether this worker's vmm holds `id` paused: a machine wanted
+    /// running that is paused here was paused by its move, and only such a
+    /// machine is resumed when the move is called off.
+    async fn paused_here(&mut self, id: &MachineId) -> bool {
+        let Some(running) = self.running.as_mut() else {
+            return false;
+        };
+        match holding(&mut running.orders).await {
+            Ok(Holding::Machine(held, phase, ..)) if held == *id => {
+                running.phase = phase;
+                phase == Phase::Paused
+            }
+            Ok(_) => false,
+            Err(error) => {
+                tracing::warn!(%id, "the vmm does not say whether it holds the machine paused; it is asked to resume: {error:#}");
+                true
+            }
+        }
     }
 
     async fn give_up_machine(&mut self, id: &MachineId, leaving: Leaving) -> anyhow::Result<()> {

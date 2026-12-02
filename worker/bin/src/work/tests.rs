@@ -136,6 +136,7 @@ struct Held {
     held_taps: Vec<String>,
     boots: u64,
     called_not_running: usize,
+    resumed_not_paused: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,6 +411,17 @@ impl Vmm for FakeVmm {
     }
 
     async fn resume(&self, _: Request<vmm::ResumeRequest>) -> Result<Response<vmm::Busy>, Status> {
+        {
+            let mut held = self.0.lock().unwrap();
+            if held
+                .holding
+                .as_ref()
+                .is_some_and(|(_, phase)| *phase != i32::from(machine::Phase::Paused))
+            {
+                held.resumed_not_paused += 1;
+                return Err(Status::failed_precondition("the machine is not paused"));
+            }
+        }
         self.0.lock().unwrap().ran = true;
         self.ran_strictly();
         self.to(machine::Phase::Running)
@@ -604,6 +616,23 @@ struct FakeProcesses {
 }
 
 impl FakeProcesses {
+    /// How many times the vmm of `machine` was asked to resume it while it
+    /// was not paused, which a vmm refuses.
+    fn resumed_not_paused(&self, machine: &str) -> usize {
+        self.running
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, vmm)| vmm.0.lock().unwrap())
+            .filter(|held| {
+                held.holding
+                    .as_ref()
+                    .is_some_and(|(holding, _)| holding.id == machine)
+            })
+            .map(|held| held.resumed_not_paused)
+            .sum()
+    }
+
     /// How many calls into init the vmm of `machine` refused because the
     /// machine did not run.
     fn called_not_running(&self, machine: &str) -> usize {
@@ -718,6 +747,7 @@ struct Here {
     dropping_slowly: bool,
     keeping_fails: bool,
     keeping_nothing: bool,
+    saving_fails: bool,
     refused_keeps: usize,
     unanswered_keeps: usize,
     saves: usize,
@@ -850,6 +880,15 @@ impl FakeStorage {
                 }))];
                 said.extend(old.map(|layer| whole(wire::any_layer::Kind::Disk(layer.0))));
                 said
+            }
+            O::Save(save) if self.here.lock().unwrap().saving_fails => {
+                vec![told(wire::told::Told::Failed(wire::TellFailed {
+                    order: Some(wire::Ordered {
+                        order: Some(O::Save(save)),
+                        trace: None,
+                    }),
+                    why: String::from("the pool has no room"),
+                }))]
             }
             O::Save(save) => vec![whole(wire::any_layer::Kind::Memory(save.layer))],
             O::Bring(bring) => bring
