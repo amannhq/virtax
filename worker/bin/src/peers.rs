@@ -137,6 +137,24 @@ impl Workers for Peers {
             "this worker does not take the last of a moving machine straight yet",
         ))
     }
+
+    async fn run(
+        &self,
+        _request: Request<wire::RunRequest>,
+    ) -> Result<Response<wire::RunAnswer>, Status> {
+        Err(Status::unimplemented(
+            "this worker does not run a moving machine on being told yet",
+        ))
+    }
+
+    async fn pushed(
+        &self,
+        _request: Request<wire::PushedRequest>,
+    ) -> Result<Response<wire::PushedAnswer>, Status> {
+        Err(Status::unimplemented(
+            "this worker does not follow a moving machine's disks yet",
+        ))
+    }
 }
 
 fn address(text: &str) -> Option<std::net::Ipv4Addr> {
