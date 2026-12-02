@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::proto;
 use proto::segment::Use;
@@ -176,6 +176,8 @@ pub fn given_back(state: &mut proto::State, report: &proto::reported::GivenBack)
 }
 
 #[cfg(test)]
+mod collect_oracle_tests;
+#[cfg(test)]
 mod given_back_tests;
 
 pub fn collect(state: &mut proto::State) {
@@ -214,14 +216,20 @@ pub fn collect(state: &mut proto::State) {
     super::images::forget_unmade(state);
     let referenced = Referenced::of(state);
     let members: HashSet<String> = members(state).into_iter().map(String::from).collect();
+    let mut last: Option<(proto::StoredLayerName, bool)> = None;
     for segment in &mut state.segments {
+        let mut unreferenced = |layer: &proto::StoredLayerName| match &last {
+            Some((seen, unheld)) if seen == layer => *unheld,
+            _ => {
+                let unheld = !referenced.holds(layer);
+                last = Some((layer.clone(), unheld));
+                unheld
+            }
+        };
         let free = match &segment.r#use {
-            Some(Use::Sealed(sealed)) => sealed
-                .layer
-                .as_ref()
-                .is_some_and(|layer| !referenced.holds(layer)),
+            Some(Use::Sealed(sealed)) => sealed.layer.as_ref().is_some_and(&mut unreferenced),
             Some(Use::Held(held)) => held.layer.as_ref().is_some_and(|layer| {
-                !referenced.holds(layer) && (!members.contains(&held.by) || named_first(layer))
+                unreferenced(layer) && (!members.contains(&held.by) || named_first(layer))
             }),
             Some(Use::Free(_)) | None => false,
         };
@@ -229,22 +237,50 @@ pub fn collect(state: &mut proto::State) {
             segment.r#use = Some(Use::Free(proto::segment::Free {}));
         }
     }
-    let used: HashSet<proto::StoredLayerName> = state
-        .segments
-        .iter()
-        .filter_map(layer_of)
-        .cloned()
-        .collect();
+    let used = used(state, &referenced);
+    let mut at = 0;
     state.layers.retain_mut(|known| {
+        let used = used.get(at).copied().unwrap_or(false);
+        at += 1;
         let Some(layer) = known.layer.as_ref() else {
             return false;
         };
-        if referenced.holds(layer) || used.contains(layer) {
+        if used || referenced.holds(layer) {
             return true;
         }
         known.whole = false;
         !known.here.is_empty()
     });
+}
+
+/// For each of the state's layers, whether it is named, not referenced, and
+/// still has a segment held or sealed for it; the segments are looked
+/// through only for the layers that are not referenced.
+fn used(state: &proto::State, referenced: &Referenced) -> Vec<bool> {
+    let mut asked: HashMap<&proto::StoredLayerName, bool> = state
+        .layers
+        .iter()
+        .filter_map(|known| known.layer.as_ref())
+        .filter(|layer| !referenced.holds(layer))
+        .map(|layer| (layer, false))
+        .collect();
+    if !asked.is_empty() {
+        for layer in state.segments.iter().filter_map(layer_of) {
+            if let Some(found) = asked.get_mut(layer) {
+                *found = true;
+            }
+        }
+    }
+    state
+        .layers
+        .iter()
+        .map(|known| {
+            known
+                .layer
+                .as_ref()
+                .is_some_and(|layer| asked.get(layer) == Some(&true))
+        })
+        .collect()
 }
 
 pub fn seal(state: &mut proto::State, layer: &proto::StoredLayerName) {
