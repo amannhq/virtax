@@ -105,6 +105,7 @@ pub struct Real {
     overcommit: std::sync::OnceLock<virtax_cluster::Overcommit>,
     flag_ignored: std::sync::atomic::AtomicBool,
     triggers: Option<crate::triggers::Triggers>,
+    sizes: Mutex<BTreeMap<String, u64>>,
 }
 
 /// What a worker tells the control nodes of itself: its usage, its size, how
@@ -114,6 +115,7 @@ fn usage_request(
     usage: &Usage,
     overcommit: virtax_cluster::Overcommit,
     stretches: &[Stretch],
+    sizes: &BTreeMap<String, u64>,
 ) -> cluster::UsageRequest {
     cluster::UsageRequest {
         from: node.0.clone(),
@@ -137,8 +139,9 @@ fn usage_request(
                 })
                 .collect(),
             segment: virtax_storage::engine::SEGMENT,
-            volumes: crate::link::pool_sizes()
-                .into_iter()
+            volumes: sizes
+                .iter()
+                .map(|(pool, size)| (pool.clone(), *size))
                 .map(|(pool, size)| cluster::PoolSeen { pool, size })
                 .collect(),
             disk: usage.disk,
@@ -206,6 +209,7 @@ impl Real {
             usage: Mutex::new(BTreeMap::new()),
             overcommit: std::sync::OnceLock::new(),
             flag_ignored: std::sync::atomic::AtomicBool::new(false),
+            sizes: Mutex::new(BTreeMap::new()),
             proof: proof.clone(),
             triggers,
         });
@@ -454,6 +458,14 @@ impl Cluster for Real {
         self.report_and_wait(reported).await
     }
 
+    fn sizes(&self, told: BTreeMap<String, u64>) {
+        let mut sizes = self.sizes.lock().expect("the sizes are not poisoned");
+        for (pool, size) in told {
+            let known = sizes.entry(pool).or_insert(0);
+            *known = (*known).max(size);
+        }
+    }
+
     async fn room(&self) -> Result<(), String> {
         self.report_now(cluster::Reported {
             reported: Some(cluster::reported::Reported::RoomWanted(
@@ -665,7 +677,18 @@ impl Cluster for Real {
     }
 
     async fn usage(&self, usage: Usage) {
-        let request = usage_request(&self.node, &usage, self.overcommit(), &self.stretches);
+        let sizes = self
+            .sizes
+            .lock()
+            .expect("the sizes are not poisoned")
+            .clone();
+        let request = usage_request(
+            &self.node,
+            &usage,
+            self.overcommit(),
+            &self.stretches,
+            &sizes,
+        );
         let Some(control) = self
             .cluster
             .leader()
@@ -1912,6 +1935,7 @@ mod tests {
                 },
                 overcommit,
                 &[],
+                &BTreeMap::new(),
             )
             .usage
             .and_then(|usage| usage.overcommit)
@@ -1960,6 +1984,7 @@ mod tests {
                 from: 0,
                 to: 4 << 40,
             }],
+            &BTreeMap::from([("storage-2".to_owned(), 8 << 40)]),
         )
         .usage
         .expect("a usage");
@@ -1972,6 +1997,14 @@ mod tests {
             }]
         );
         assert_eq!(usage.segment, virtax_storage::engine::SEGMENT);
+        assert_eq!(
+            usage.volumes,
+            [cluster::PoolSeen {
+                pool: "storage-2".into(),
+                size: 8 << 40,
+            }],
+            "each worker says the sizes its own storage server told it"
+        );
     }
 
     #[tokio::test]
