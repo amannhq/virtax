@@ -73,6 +73,10 @@ pub enum EngineError {
     NoLiveLayer(VolumeName),
     #[error("{0} is not whole in the pool")]
     NotWhole(AnyLayer),
+    #[error(
+        "layer {layer} is whole in the pool, its map written by {by}, but the volume's record has it live: it waits for {by} to tell it frozen"
+    )]
+    FrozenInPool { layer: LayerName, by: String },
     #[error("no pool volume {0} is given to this worker")]
     NoSuchPool(PoolName),
     #[error("{0}")]

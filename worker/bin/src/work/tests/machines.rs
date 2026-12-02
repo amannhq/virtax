@@ -1007,6 +1007,53 @@ fn a_freeze_refused_for_want_of_layers_is_said_in_words_and_any_other_names_the_
 }
 
 #[tokio::test]
+async fn a_machine_with_almost_as_many_layers_as_a_region_may_have_moves_with_no_rounds() {
+    let bench = Bench::new().await;
+    bench.create("m-deep", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-deep", Phase::Running)).await;
+    for capture in 0..62 {
+        let point = format!("p-deep-{capture}");
+        want(
+            &bench.local,
+            Want::Capture {
+                machine: "m-deep".into(),
+                point: point.as_str().into(),
+            },
+        )
+        .await;
+        want(
+            &bench.local,
+            until(Awaited::Ready {
+                point: point.into(),
+            }),
+        )
+        .await;
+    }
+    let id = MachineId::from("m-deep");
+    assert_eq!(
+        bench.local.state().machines[&id].regions[0].layers.len(),
+        63,
+        "the machine's memory has one layer short of the most but one"
+    );
+    bench
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&id) {
+                m.moving = Some("worker-1".into());
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.local.state().machines[&id].on != Some("worker-1".into()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the machine is handed over with the switch alone");
+    bench.end().await;
+}
+
+#[tokio::test]
 async fn a_machine_whose_memory_was_made_short_moves_with_its_merged_layer() {
     let bench = Bench::new().await;
     bench.create("m-merged", "10.64.0.3").await;
