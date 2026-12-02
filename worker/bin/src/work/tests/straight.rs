@@ -269,6 +269,8 @@ async fn a_moving_machines_first_round_names_it_the_round_and_the_layer_its_page
     .unwrap();
     let working = tokio::spawn(worker.work(stop.clone()));
     want(&local, phase_of("m", Phase::Running)).await;
+    memory.0.lock().unwrap().pending = vec![(4 << 20, 4096)];
+    memory.0.lock().unwrap().at_freeze = vec![(8 << 20, 4096)];
 
     local
         .change(|state| {
@@ -284,6 +286,20 @@ async fn a_moving_machines_first_round_names_it_the_round_and_the_layer_its_page
     })
     .await
     .expect("the machine is handed over to worker-1");
+    let carried = |at: u64, rounds: &dyn Fn(u32) -> bool| {
+        sent.lock().unwrap().iter().any(|chunk| {
+            let len = if chunk.data.is_empty() {
+                chunk.zeros
+            } else {
+                chunk.data.len() as u64
+            };
+            chunk.at <= at && at < chunk.at + len && rounds(chunk.round)
+        })
+    };
+    assert!(
+        carried(8 << 20, &|round| round >= 1),
+        "a page written after the rounds' freeze, while the machine is still held still for it, reaches the other worker in a later round or the last"
+    );
     assert!(
         Recorded::stopped(&seen, "m").is_empty(),
         "nothing the source reported while it handed the machine over says it stopped: {:?}",

@@ -150,6 +150,13 @@ struct Module {
     pages: BTreeMap<(String, u64), Vec<u8>>,
     unmapped: Vec<String>,
     in_use: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Runs of pages written since the module was last asked, as (start in
+    /// the region, bytes); and runs written at the next freeze, as a writer
+    /// on the host does while the machine is held still for it.
+    pending: Vec<(u64, u64)>,
+    at_freeze: Vec<(u64, u64)>,
+    /// Runs written just before each ask, the first entry for the first ask.
+    asks: std::collections::VecDeque<Vec<(u64, u64)>>,
 }
 
 #[derive(Default, Clone)]
@@ -187,6 +194,8 @@ impl Memory for FakeMemory {
 
     fn freeze(&self, region: &RegionName, own: &MemoryLayerName) -> anyhow::Result<Made> {
         let mut module = self.0.lock().unwrap();
+        let written = std::mem::take(&mut module.at_freeze);
+        module.pending.extend(written);
         if module
             .regions
             .get(region)
@@ -280,6 +289,13 @@ impl Memory for FakeMemory {
             Some(_) => Outcome::Done,
             None => Outcome::Missing,
         })
+    }
+
+    fn written(&self, _: &RegionName, _: u64) -> anyhow::Result<Vec<(u64, u64)>> {
+        let mut module = self.0.lock().unwrap();
+        let written = module.asks.pop_front().unwrap_or_default();
+        module.pending.extend(written);
+        Ok(std::mem::take(&mut module.pending))
     }
 
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64> {
