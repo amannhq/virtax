@@ -189,6 +189,7 @@ pub struct Heard {
     pub frozen: BTreeMap<VolumeName, LayerName>,
     pub local: Option<Vec<LocalLayer>>,
     pub kept: BTreeSet<PointId>,
+    pub saved: BTreeSet<MemoryLayerName>,
 }
 
 pub struct Hearing {
@@ -650,9 +651,14 @@ async fn hear<C: Cluster>(
                 told => match change(told, cluster.node()) {
                     Some(change) => {
                         match &change {
-                            Change::Whole(AnyLayer::Memory(whole)) => heard.answered(
-                                |order| matches!(order, Order::Save(layer) if layer == whole),
-                            ),
+                            Change::Whole(AnyLayer::Memory(whole)) => {
+                                heard.answered(
+                                    |order| matches!(order, Order::Save(layer) if layer == whole),
+                                );
+                                heard.change(|heard| {
+                                    heard.saved.insert(whole.clone());
+                                });
+                            }
                             Change::Here { layer: here, .. } => {
                                 heard.answered(|order| match order {
                                     Order::Bring(layers) => {

@@ -1764,6 +1764,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .collect()
     }
 
+    /// Orders the storage server to save the layers of `taken` that are not
+    /// whole yet. It is called only once the report that names them is
+    /// registered, so the cluster never agrees one whole while nothing names
+    /// it.
     fn save(&self, taken: &Taken) {
         let state = self.parts.cluster.state();
         for layer in taken.memory.iter().flat_map(|region| &region.layers) {
@@ -3224,6 +3228,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 on: node.clone(),
             });
         }
+        self.save(&taken);
         self.keep(point, &taken, seen).await;
         let regions = lock(&self.held)
             .0
@@ -3235,7 +3240,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 regions,
             });
         }
-        self.save(&taken);
         Ok(taken)
     }
 
@@ -3337,6 +3341,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .iter()
             .flat_map(|region| region.layers.iter().cloned())
             .collect();
+        let ordered = |order: &Order| {
+            matches!(order, Order::Save(layer) if layers.contains(layer))
+                || matches!(order, Order::Keep { point: kept, .. } if *kept == point)
+        };
+        let kept = |state: &State, heard: &Heard| {
+            heard.kept.contains(&point)
+                || state
+                    .points
+                    .get(&point)
+                    .is_some_and(|found| found.kept_in_pool)
+        };
         let shared = Arc::clone(&self.shared);
         let said_layers = layers.clone();
         saying(
@@ -3346,19 +3361,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 self.until(
                     SAVING,
                     "its memory and state to be in the pool",
-                    |order| {
-                        matches!(order, Order::Save(layer) if layers.contains(layer))
-                            || matches!(order, Order::Keep { point: kept, .. } if *kept == point)
-                    },
+                    ordered,
                     |state, heard| {
-                        layers
-                            .iter()
-                            .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
-                            && (heard.kept.contains(&point)
-                                || state
-                                    .points
-                                    .get(&point)
-                                    .is_some_and(|found| found.kept_in_pool))
+                        layers.iter().all(|layer| {
+                            heard.saved.contains(layer)
+                                || state.memory.get(layer).is_some_and(|held| held.whole)
+                        }) && kept(state, heard)
                     },
                 ),
             ),
@@ -3379,9 +3387,33 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         .context(
             "the machine stays held here, paused, until its hibernation is safe in the pool",
         )?;
-        if let Err(error) =
-            unless_stopped(&self.stopping, self.read_back(id, &point, &taken.state)).await
-        {
+        let (agreed, read) = tokio::join!(
+            saying(
+                id,
+                unless_stopped(
+                    &self.stopping,
+                    self.until(
+                        SAVING,
+                        "the cluster to agree that its memory and state are in the pool",
+                        ordered,
+                        |state, heard| {
+                            layers
+                                .iter()
+                                .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
+                                && kept(state, heard)
+                        },
+                    ),
+                ),
+                || String::from(
+                    "it waits for the cluster to agree that its memory and state are in the pool"
+                ),
+            ),
+            unless_stopped(&self.stopping, self.read_back(id, &point, &taken.state)),
+        );
+        agreed.context(
+            "the machine stays held here, paused, until its hibernation is safe in the pool",
+        )?;
+        if let Err(error) = read {
             if self.stopping.is_cancelled() {
                 return Err(error);
             }
