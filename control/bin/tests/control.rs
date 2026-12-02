@@ -131,8 +131,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
         let mut networks = NetworkClient::with_interceptor(api.clone(), proof.clone());
         let network = networks
             .create(network::CreateRequest {
-                described: named("front"),
-            })
+                described: named("front"), range: None, })
             .await
             .unwrap()
             .into_inner();
@@ -351,8 +350,7 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
         let moved = machines
             .r#move(machine::MoveRequest {
                 machine: placed.id.clone(),
-                to: Some("worker-9".to_owned()),
-            })
+                to: Some("worker-9".to_owned()), held_still_at_most: None, })
             .await
             .unwrap_err();
         assert_ne!(moved.code(), Code::Ok);

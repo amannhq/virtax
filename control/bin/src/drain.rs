@@ -70,6 +70,7 @@ pub async fn drain(api: Api, stop: CancellationToken) {
                 .propose::<Placed>(Change::MoveMachine(MoveMachine {
                     machine: machine.clone(),
                     to: String::new(),
+                    held_still_at_most: None,
                 }))
                 .instrument(span)
                 .await

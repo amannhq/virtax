@@ -259,9 +259,23 @@ impl Service for Api {
     async fn r#move(&self, request: Request<MoveRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
         self.machine(&request.machine)?;
+        let held_still_at_most = match request.held_still_at_most {
+            Some(span) if span <= 0 => {
+                return Err(crate::failure::failure(
+                    tonic::Code::InvalidArgument,
+                    "the longest a machine may be held still is more than nothing",
+                    "virtax.control.machine.NotASpan",
+                    &virtax_control_api::machine::NotASpan {
+                        held_still_at_most: span,
+                    },
+                ));
+            }
+            span => span.and_then(|span| u64::try_from(span).ok()),
+        };
         self.propose(Change::MoveMachine(MoveMachine {
             machine: request.machine,
             to: request.to.unwrap_or_default(),
+            held_still_at_most,
         }))
         .await
         .map(Response::new)

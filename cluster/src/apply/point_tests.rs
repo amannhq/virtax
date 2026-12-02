@@ -51,6 +51,7 @@ fn cluster() -> proto::State {
             id: String::from("n1"),
             made: None,
             described: None,
+            range: None,
         })),
     ));
     state

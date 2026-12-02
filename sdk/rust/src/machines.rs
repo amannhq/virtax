@@ -1021,6 +1021,7 @@ impl Move {
         api::MoveRequest {
             machine: self.id.clone().into(),
             to: self.to.clone().map(String::from),
+            held_still_at_most: None,
         }
     }
 

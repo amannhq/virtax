@@ -155,8 +155,7 @@ impl CreateNetwork {
 
 sends!(CreateNetwork => Network, |this| {
     let request = api::CreateRequest {
-        described: this.described.wire(),
-    };
+        described: this.described.wire(), range: None, };
     let network = this.client.services.network.clone().create(request).await?;
     Ok(Network::from_wire(network.into_inner()))
 });

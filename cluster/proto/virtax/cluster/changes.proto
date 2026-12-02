@@ -56,6 +56,8 @@ message CreateNetwork {
   string id = 1;
   google.protobuf.Timestamp made = 2;
   virtax.machine.Described described = 3;
+  // The addresses its nets are given, as an IPv4 block.
+  optional string range = 4;
 }
 
 message UpdateNetwork {
@@ -245,6 +247,9 @@ message CaptureMachine {
 message MoveMachine {
   string machine = 1;
   string to = 2;
+  // The longest the machine may be held still for the switch, in
+  // milliseconds, when the move asks for a span of its own.
+  optional uint64 held_still_at_most = 3;
 }
 
 message ResizeMachine {
@@ -303,11 +308,13 @@ message UpdateStore {
 message SetSecret {
   virtax.machine.SecretRef secret = 1;
   bytes sealed = 2;
+  google.protobuf.Timestamp made = 3;
 }
 
 message SetAllSecrets {
   string store = 1;
   map<string, bytes> sealed = 2;
+  google.protobuf.Timestamp made = 3;
 }
 
 message RemoveSecret {
@@ -545,6 +552,7 @@ message CreateHost {
   virtax.machine.AddressBlocks from = 7;
   optional bool proxy_protocol = 8;
   virtax.machine.Described described = 9;
+  optional bool wakes = 10;
 }
 
 message UpdateHost {
@@ -765,4 +773,24 @@ message Prove {
 
 message Proved {
   string certificate = 1;
+}
+
+// A connection arrived for a host that wakes its machine while the machine is
+// hibernated: the ingress node that holds the host asks that it is woken, as
+// a caller of machine.wake would.
+message WakeForHost {
+  string host = 1;
+  string machine = 2;
+}
+
+// The machine is not hibernated, or it is waking already.
+message NotHibernated {
+  string machine = 1;
+}
+
+// The host does not wake that machine: it does not wake, or it points at
+// another machine or at nothing.
+message HostDoesNotWake {
+  string host = 1;
+  string machine = 2;
 }

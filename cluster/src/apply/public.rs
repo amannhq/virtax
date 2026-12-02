@@ -1246,6 +1246,34 @@ pub(super) fn host_resolved(state: &mut proto::State, change: proto::HostResolve
     Ok(Answer::of(&state.hosts[at]))
 }
 
+/// Whether the ingress node may wake `change.machine` for `change.host`: the
+/// host wakes and points at that machine, and the machine is hibernated and
+/// not waking already. Anything else is refused, so that a node can wake
+/// nothing a host does not name.
+pub(super) fn wakes_for(state: &proto::State, change: &proto::WakeForHost) -> Result<(), Refusal> {
+    let host = &state.hosts[host_at(state, &change.host)?];
+    let points = host.wakes
+        && host
+            .to
+            .as_ref()
+            .is_some_and(|to| to.machine == change.machine);
+    if !points {
+        return Err(proto::HostDoesNotWake {
+            host: change.host.clone(),
+            machine: change.machine.clone(),
+        }
+        .into());
+    }
+    let machine = &state.machines[super::machine_at(state, &change.machine)?];
+    if machine.phase() != super::Phase::Hibernated || machine.wanted() != super::Phase::Hibernated {
+        return Err(proto::NotHibernated {
+            machine: change.machine.clone(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 fn host_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
     state
         .hosts
@@ -1370,6 +1398,7 @@ pub(super) fn create_host(state: &mut proto::State, change: proto::CreateHost) -
         proxy_protocol: change.proxy_protocol,
         dns: Some(dns),
         made: change.made,
+        wakes: change.wakes.unwrap_or(false),
         ..Default::default()
     };
     described(&mut host, by);

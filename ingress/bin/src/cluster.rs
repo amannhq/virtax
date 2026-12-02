@@ -656,6 +656,7 @@ mod tests {
                 ("key".to_owned(), kek::seal(&kek, b"SECRET KEY").unwrap()),
             ]
             .into(),
+            set: Default::default(),
         });
         let view = view(&state, Some(&kek));
         let certificate = view.certificate(&CertificateId::from("c1")).unwrap();

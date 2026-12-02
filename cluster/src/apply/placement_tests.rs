@@ -51,6 +51,7 @@ fn cluster() -> proto::State {
             id: String::from("n1"),
             made: None,
             described: None,
+            range: None,
         })),
     ));
     state
@@ -259,6 +260,7 @@ fn a_worker_a_caller_names_is_checked_and_a_move_goes_where_there_is_room() {
         change(Change::MoveMachine(proto::MoveMachine {
             machine: String::from("m10"),
             to: String::from(to),
+            held_still_at_most: None,
         }))
     };
     let here: proto::Placed = done(apply(&mut state, moving("big")));
