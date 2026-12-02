@@ -130,3 +130,192 @@ async fn a_stopped_machine_or_a_host_that_does_not_wake_is_answered_at_once() {
     }
     ingress.stop().await;
 }
+
+use prost::Message as _;
+use virtax_cluster::apply::{Answer, Outcome, Refusal};
+use virtax_cluster::proto::nodes_server::{Nodes, NodesServer};
+use virtax_cluster::proto::{
+    HostDoesNotWake, NotHibernated, ProposeAnswer, ProposeRequest, WakeForHost, change,
+};
+
+/// What the fake control node answers a wake with.
+#[derive(Clone, Copy)]
+enum Answering {
+    Wanted,
+    NotHibernated,
+    DoesNotWake,
+}
+
+/// A control node's Nodes service that takes wakes and nothing else.
+#[derive(Clone)]
+struct FakeNodes {
+    asked: Arc<std::sync::Mutex<Vec<WakeForHost>>>,
+    answering: Answering,
+}
+
+#[tonic::async_trait]
+impl Nodes for FakeNodes {
+    async fn propose(
+        &self,
+        request: tonic::Request<ProposeRequest>,
+    ) -> Result<tonic::Response<ProposeAnswer>, tonic::Status> {
+        let Some(change::Change::WakeForHost(wake)) =
+            request.into_inner().change.and_then(|change| change.change)
+        else {
+            return Err(tonic::Status::unimplemented("only wakes here"));
+        };
+        self.asked.lock().unwrap().push(wake.clone());
+        let refused = |code: tonic::Code, detail_type: &str, detail: Vec<u8>| {
+            Outcome::Refused(Refusal {
+                code: code as i32,
+                reason: String::from("refused"),
+                detail_type: detail_type.to_owned(),
+                detail,
+            })
+        };
+        let outcome = match self.answering {
+            Answering::Wanted => Outcome::Done(Answer {
+                type_name: String::from("virtax.cluster.Wanted"),
+                bytes: Vec::new(),
+            }),
+            Answering::NotHibernated => refused(
+                tonic::Code::FailedPrecondition,
+                "virtax.cluster.NotHibernated",
+                NotHibernated {
+                    machine: wake.machine,
+                }
+                .encode_to_vec(),
+            ),
+            Answering::DoesNotWake => refused(
+                tonic::Code::PermissionDenied,
+                "virtax.cluster.HostDoesNotWake",
+                HostDoesNotWake {
+                    host: wake.host,
+                    machine: wake.machine,
+                }
+                .encode_to_vec(),
+            ),
+        };
+        Ok(tonic::Response::new(ProposeAnswer {
+            at: 1,
+            outcome: serde_json::to_vec(&outcome).unwrap(),
+        }))
+    }
+}
+
+fn control_node(at: Ipv4Addr, answering: Answering) -> Arc<std::sync::Mutex<Vec<WakeForHost>>> {
+    let asked = Arc::default();
+    let nodes = FakeNodes {
+        asked: Arc::clone(&asked),
+        answering,
+    };
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(NodesServer::new(nodes))
+            .serve(SocketAddr::new(
+                IpAddr::V4(at),
+                virtax_cluster::ports::NODES,
+            )),
+    );
+    asked
+}
+
+fn woken(asked: &std::sync::Mutex<Vec<WakeForHost>>) -> Vec<(String, String)> {
+    asked
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|wake| (wake.host.clone(), wake.machine.clone()))
+        .collect()
+}
+
+/// Several connections for a hibernated machine's host that wakes make one
+/// wake of it, proposed to the control node; each is held and goes on once
+/// the machine runs.
+#[tokio::test]
+async fn several_connections_ask_the_control_node_once_and_go_on_when_the_machine_runs() {
+    let (at, control) = (address(65), address(66));
+    let asked = control_node(control, Answering::Wanted);
+    let made = certificate(&["*.example.test", "a.example.test"]);
+    let echo = echo_http(at, "woken").await;
+    let ingress = Ingress::with_control(
+        at,
+        control,
+        &waking_state(at, &made, Mode::Http, echo, "hibernated"),
+    )
+    .await;
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let mut send = http(tls(at, "a.example.test", &[b"http/1.1"]).await.unwrap()).await;
+        held.push(tokio::spawn(async move {
+            get(&mut send, "a.example.test", "/").await
+        }));
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        woken(&asked),
+        vec![(String::from("w"), String::from("sleeping"))],
+        "one wake for the three connections"
+    );
+    assert!(held.iter().all(|one| !one.is_finished()));
+    ingress.change(&waking_state(at, &made, Mode::Http, echo, "running"));
+    for one in held {
+        let (status, body) = tokio::time::timeout(PATIENCE, one).await.unwrap().unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.starts_with("woken\n"), "{body}");
+    }
+    assert_eq!(woken(&asked).len(), 1);
+    ingress.stop().await;
+}
+
+/// A machine the cluster says is waking already: the connection is held as
+/// for any wake, and goes on once it runs.
+#[tokio::test]
+async fn a_machine_waking_already_holds_the_connection_until_it_runs() {
+    let (at, control) = (address(67), address(68));
+    let asked = control_node(control, Answering::NotHibernated);
+    let made = certificate(&["*.example.test", "a.example.test"]);
+    let echo = echo_http(at, "woken").await;
+    let ingress = Ingress::with_control(
+        at,
+        control,
+        &waking_state(at, &made, Mode::Http, echo, "hibernated"),
+    )
+    .await;
+    let mut send = http(tls(at, "a.example.test", &[b"http/1.1"]).await.unwrap()).await;
+    let one = tokio::spawn(async move { get(&mut send, "a.example.test", "/").await });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(woken(&asked).len(), 1);
+    assert!(!one.is_finished(), "held");
+    ingress.change(&waking_state(at, &made, Mode::Http, echo, "running"));
+    let (status, _) = tokio::time::timeout(PATIENCE, one).await.unwrap().unwrap();
+    assert_eq!(status, StatusCode::OK);
+    ingress.stop().await;
+}
+
+/// A wake the cluster refuses leaves the machine as it is, and the held
+/// connection is answered as for a machine that does not answer, at ten
+/// seconds.
+#[tokio::test]
+async fn a_wake_the_cluster_refuses_is_answered_502_at_ten_seconds() {
+    let (at, control) = (address(69), address(70));
+    let asked = control_node(control, Answering::DoesNotWake);
+    let made = certificate(&["*.example.test", "a.example.test"]);
+    let ingress = Ingress::with_control(
+        at,
+        control,
+        &waking_state(at, &made, Mode::Http, 8080, "hibernated"),
+    )
+    .await;
+    let mut send = http(tls(at, "a.example.test", &[b"http/1.1"]).await.unwrap()).await;
+    let started = Instant::now();
+    let (status, _) = get(&mut send, "a.example.test", "/").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(10) && waited < Duration::from_secs(15),
+        "{waited:?}"
+    );
+    assert_eq!(woken(&asked).len(), 1);
+    ingress.stop().await;
+}

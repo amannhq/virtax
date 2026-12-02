@@ -1,3 +1,4 @@
+mod asking;
 mod control;
 mod forward;
 mod hello;
@@ -19,6 +20,7 @@ use virtax_cluster::NodeName;
 
 use crate::state::{Learned, RangeUse};
 
+pub use asking::Asking;
 pub use control::Controls;
 pub use wake::{Asked, Asker, Wakes};
 
