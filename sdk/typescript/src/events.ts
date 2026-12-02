@@ -17,6 +17,8 @@ export type ClusterEvent = Base &
     | { what: "machine-called-off"; machine: MachineId; doing: "move" | "hibernation"; why: string }
     | { what: "disk-created" | "disk-ready" | "disk-removed"; disk: DiskId }
     | { what: "point-captured" | "point-ready" | "point-removed"; point: PointId; of: MachineId }
+    /** A point can never become ready: `why` says what stopped it from being kept. */
+    | { what: "point-failed"; point: PointId; of: MachineId; why: string }
     | { what: "network-created" | "network-removed"; network: NetworkId }
     | { what: "node-joined" | "node-left"; node: NodeName }
     | { what: "node-membership"; node: NodeName; to: Membership }

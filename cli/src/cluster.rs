@@ -468,6 +468,12 @@ fn told(event: &What) -> String {
             };
             return format!("{} {doing} called off: {}", off.machine, off.why);
         }
+        What::PointFailed(failed) => {
+            return format!(
+                "{} of {} could not be kept: {}",
+                failed.point, failed.of, failed.why
+            );
+        }
         What::MachineCreated(event) => &event.machine,
         What::MachineRemoved(event) => &event.machine,
         What::DiskCreated(event) => &event.disk,
@@ -475,9 +481,6 @@ fn told(event: &What) -> String {
         What::DiskRemoved(event) => &event.disk,
         What::PointCaptured(event) => &event.point,
         What::PointReady(event) => &event.point,
-        What::PointFailed(event) => {
-            return format!("{}: {}", event.point, event.why);
-        }
         What::PointRemoved(event) => &event.point,
         What::NetworkCreated(event) => &event.network,
         What::NetworkRemoved(event) => &event.network,

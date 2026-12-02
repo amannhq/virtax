@@ -27,6 +27,7 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "disk-frozen"; disk: DiskId }
   | { class: "conflict"; code: "disk-held-by-point"; disk: DiskId; point: PointId }
   | { class: "conflict"; code: "not-ready"; disk?: DiskId; point?: PointId }
+  | { class: "conflict"; code: "point-failed"; point: PointId; why: string }
   | { class: "conflict"; code: "wrong-phase"; phase: Phase }
   | { class: "conflict"; code: "devices-do-not-line-up"; device: string }
   | { class: "conflict"; code: "node-not-drained"; node: NodeName }
