@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "cli",
     "client",
+    "sdk/rust",
     "cluster",
     "cluster/protocol",
     "console/bin",

@@ -5519,6 +5519,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-sdk"
+version = "0.0.0"
+dependencies = [
+ "prost",
+ "prost-types",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "virtax-client",
+ "virtax-cluster-proto",
+ "virtax-control-api",
+ "virtax-machine",
+]
+
+[[package]]
 name = "virtax-services-try"
 version = "0.0.0"
 dependencies = [
