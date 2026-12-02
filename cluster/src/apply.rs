@@ -2956,6 +2956,7 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     let at = machine_at(state, &transition.machine)?;
     let to = transition.to();
     let machine = &mut state.machines[at];
+    let woke = machine.phase() == Phase::Hibernated && matches!(to, Phase::Running | Phase::Paused);
     if machine.phase == machine.wanted {
         machine.set_wanted(to);
     }
@@ -3019,10 +3020,22 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
             .taken
             .retain(|known| known.machine != transition.machine || carried.contains(&known.point));
     }
-    if arrived && let Some(point) = carried {
+    if arrived && let Some(point) = &carried {
+        state
+            .taken
+            .retain(|known| known.point != *point || known.machine != transition.machine);
+    }
+    if woke
+        && let Some(point) = carried
+        && !state.carried.values().any(|hidden| *hidden == point)
+    {
         state
             .taken
             .retain(|known| known.point != point || known.machine != transition.machine);
+        let kept = proto::StoredLayerName {
+            name: Some(proto::stored_layer_name::Name::State(point)),
+        };
+        pool::release(state, &[kept], pool::Release::Sealed);
     }
     settle_drains(state);
     Ok(answer)
