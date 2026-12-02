@@ -77,6 +77,7 @@ fn network_item(network: &virtax::Network) -> View {
     let mut fields = vec![
         ("ID", network.id.as_str().into()),
         ("Name", named(&network.name)),
+        ("Range", network.range.clone().into()),
     ];
     fields.extend(about_of(&network.labels, &network.tags));
     View::Item(Item { fields })
@@ -242,6 +243,12 @@ pub struct NetworkId {
 pub struct NetworkCreate {
     #[command(flatten)]
     describe: Describe,
+    #[arg(
+        long,
+        value_parser = words::block,
+        help = "the addresses its nets are given, such as 10.70.4.0/24; picked net by net from the cluster's addresses, unless given"
+    )]
+    range: Option<String>,
 }
 
 #[derive(Args)]
@@ -278,7 +285,11 @@ impl Network {
         let client = cx.client().await?;
         match self {
             Self::Create(command) => {
-                let made = describe!(client.networks().create(), &command.describe).await?;
+                let mut create = client.networks().create();
+                if let Some(range) = command.range {
+                    create = create.range(range);
+                }
+                let made = describe!(create, &command.describe).await?;
                 out.answer(answer(&made), network_item(&made));
             }
             Self::Get(command) => {

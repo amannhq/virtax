@@ -76,10 +76,19 @@ async fn a_host_that_wakes_and_a_network_with_a_range_say_so() {
     assert_eq!(network.range.as_deref(), Some("10.70.4.0/24"));
 }
 
+type Case = (
+    Code,
+    &'static str,
+    &'static str,
+    Vec<u8>,
+    &'static str,
+    fn(&Error) -> bool,
+);
+
 #[tokio::test]
 async fn the_failures_of_spans_and_ranges_come_with_their_fields() {
     let (fake, client) = Fake::start().await;
-    let cases: Vec<(Code, &str, &str, Vec<u8>, &str, fn(&Error) -> bool)> = vec![
+    let cases: Vec<Case> = vec![
         (
             Code::InvalidArgument,
             "the longest a machine may be held still is more than nothing",
