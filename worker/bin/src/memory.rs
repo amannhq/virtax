@@ -561,6 +561,17 @@ impl Drop for Writable {
     }
 }
 
+/// Refuses what is not for use yet: reading a moving machine's memory
+/// through the host module, whose read copies to the worker while it holds a
+/// lock that the worker's own faults on the same memory wait for.
+pub fn usable(reader: MoveReader, check: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        reader == MoveReader::Mapping && !check,
+        "a moving machine's memory read through the host module is not for use yet: leave out move_reader (it reads through a mapping) and move_self_check"
+    );
+    Ok(())
+}
+
 impl Module {
     /// The host module, a moving machine's memory read as `reader` says and,
     /// with `check`, the module's reads checked against a mapping.
@@ -854,6 +865,15 @@ mod tests {
         (0..count)
             .flat_map(|page| vec![byte(page); PAGE as usize])
             .collect()
+    }
+
+    #[test]
+    fn a_worker_refuses_the_modules_read_and_its_check_for_now() {
+        assert!(usable(MoveReader::Mapping, false).is_ok());
+        assert!(usable(MoveReader::default(), false).is_ok());
+        assert!(usable(MoveReader::Module, false).is_err());
+        assert!(usable(MoveReader::Mapping, true).is_err());
+        assert!(usable(MoveReader::Module, true).is_err());
     }
 
     #[test]

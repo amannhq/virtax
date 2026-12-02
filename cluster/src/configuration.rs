@@ -516,15 +516,16 @@ pub struct Own {
     /// How many layers a region of a machine's memory may have before the
     /// worker merges some of them into one; 8 unless given.
     pub longest: Option<u32>,
-    /// How a moving machine's memory is read on this worker: "module", region
-    /// by region through the host module (falling back to a mapping when the
-    /// module cannot), or "mapping", always through a mapping of it; "module"
-    /// unless given. Read at start.
+    /// How a moving machine's memory is read on this worker: "mapping",
+    /// through a mapping of it, or "module", region by region through the
+    /// host module, which the worker refuses for now; "mapping" unless given.
+    /// Read at start.
     #[serde(default)]
     pub move_reader: MoveReader,
     /// Whether reads through the host module are checked against a mapping
     /// of the same memory, a sample of pages each read, counted and logged
-    /// without ever holding a move up; off unless given.
+    /// without ever holding a move up; off unless given, and refused by the
+    /// worker for now.
     #[serde(default)]
     pub move_self_check: bool,
 }
@@ -533,8 +534,8 @@ pub struct Own {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MoveReader {
-    #[default]
     Module,
+    #[default]
     Mapping,
 }
 
@@ -887,20 +888,20 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_reads_a_moving_machines_memory_through_the_module_unless_told_otherwise() {
+    fn a_worker_reads_a_moving_machines_memory_through_a_mapping_unless_told_otherwise() {
         const BASE: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\n\n[own]\nname = \"worker-0\"\nat = \"10.0.0.2\"\n";
         let plain: Configuration = toml::from_str(BASE).unwrap();
         assert_eq!(
             (plain.own.move_reader, plain.own.move_self_check),
-            (MoveReader::Module, false)
+            (MoveReader::Mapping, false)
         );
         let told: Configuration = toml::from_str(&format!(
-            "{BASE}move_reader = \"mapping\"\nmove_self_check = true\n"
+            "{BASE}move_reader = \"module\"\nmove_self_check = true\n"
         ))
         .unwrap();
         assert_eq!(
             (told.own.move_reader, told.own.move_self_check),
-            (MoveReader::Mapping, true)
+            (MoveReader::Module, true)
         );
         assert!(
             toml::from_str::<Configuration>(&format!("{BASE}move_reader = \"vmm\"\n")).is_err(),
