@@ -55,7 +55,82 @@ pub struct Layer {
     throttled: std::sync::atomic::AtomicBool,
     escapes: std::sync::atomic::AtomicU64,
     waiting_since: std::sync::atomic::AtomicU64,
+    queued: Mutex<Vec<Arc<Queued>>>,
 }
+
+/// A guest's writes that wait for the thread that holds the log to append
+/// them with its own, in one batch.
+struct Queued {
+    writes: Vec<Owned>,
+    outcome: Mutex<Option<Outcome>>,
+    ready: Condvar,
+}
+
+enum Owned {
+    Data { sector: u64, data: Vec<u8> },
+    Zero { sector: u64, sectors: u64 },
+}
+
+impl Owned {
+    fn of(write: &Write<'_>) -> Self {
+        match *write {
+            Write::Data { sector, data } => Self::Data {
+                sector,
+                data: data.to_vec(),
+            },
+            Write::Zero { sector, sectors } => Self::Zero { sector, sectors },
+        }
+    }
+
+    fn write(&self) -> Write<'_> {
+        match self {
+            Self::Data { sector, data } => Write::Data {
+                sector: *sector,
+                data,
+            },
+            Self::Zero { sector, sectors } => Write::Zero {
+                sector: *sector,
+                sectors: *sectors,
+            },
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Outcome {
+    Done,
+    Sealed,
+    Failed(String),
+}
+
+impl Outcome {
+    fn of(appended: &Result<(), AppendError>) -> Self {
+        match appended {
+            Ok(()) => Self::Done,
+            Err(AppendError::Sealed) => Self::Sealed,
+            Err(error) => Self::Failed(error.to_string()),
+        }
+    }
+
+    fn result(self) -> Result<(), AppendError> {
+        match self {
+            Self::Done => Ok(()),
+            Self::Sealed => Err(AppendError::Sealed),
+            Self::Failed(why) => Err(AppendError::Store(StoreError::Io {
+                what: "appending writes together with others".to_owned(),
+                source: std::io::Error::other(why),
+            })),
+        }
+    }
+}
+
+/// The most a write's data may hold to be appended by another thread with
+/// its own: a larger one waits for the log itself.
+const QUEUED_MOST: usize = 256 << 10;
+
+/// How long a queued write waits to be appended before it tries for the log
+/// itself.
+const QUEUED_WAIT: Duration = Duration::from_micros(50);
 
 fn now_ms() -> u64 {
     static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -234,6 +309,7 @@ impl Layer {
             throttled: std::sync::atomic::AtomicBool::new(false),
             escapes: std::sync::atomic::AtomicU64::new(0),
             waiting_since: std::sync::atomic::AtomicU64::new(0),
+            queued: Mutex::new(Vec::new()),
         })
     }
 
@@ -333,10 +409,17 @@ impl Layer {
         if writes.is_empty() {
             return Ok(0);
         }
-        self.append_locked(&mut log, &writes)?;
+        let drained = self.drained();
+        writes.extend(
+            drained
+                .iter()
+                .flat_map(|queued| queued.writes.iter().map(Owned::write)),
+        );
+        let appended = self.append_locked(&mut log, &writes);
+        Self::answer(&drained, &appended);
         drop(log);
         self.changed.notify_all();
-        Ok(moved)
+        appended.map(|()| moved)
     }
 
     fn given_back(&self) -> MutexGuard<'_, BTreeSet<u32>> {
@@ -483,8 +566,85 @@ impl Layer {
         self.map.read().map(|map| map.len()).unwrap_or(0)
     }
 
+    /// Appends a guest's writes. When another thread holds the log, small
+    /// writes wait to be appended by it, in the same batch as its own and
+    /// every other that waits: one hold of the log and one write of the local
+    /// segment for all of them.
     pub fn append(&self, writes: &[Write<'_>]) -> Result<(), AppendError> {
-        let mut log = self.log();
+        let bytes: usize = writes
+            .iter()
+            .map(|write| match write {
+                Write::Data { data, .. } => data.len(),
+                Write::Zero { .. } => 0,
+            })
+            .sum();
+        if bytes > QUEUED_MOST {
+            return self.append_leading(self.log(), writes, None);
+        }
+        let mut mine: Option<Arc<Queued>> = None;
+        loop {
+            match self.log.try_lock() {
+                Ok(log) => return self.append_leading(log, writes, mine),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    return self.append_leading(poisoned.into_inner(), writes, mine);
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            let queued = mine.get_or_insert_with(|| {
+                let queued = Arc::new(Queued {
+                    writes: writes.iter().map(Owned::of).collect(),
+                    outcome: Mutex::new(None),
+                    ready: Condvar::new(),
+                });
+                self.queued
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(Arc::clone(&queued));
+                queued
+            });
+            let outcome = queued
+                .outcome
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (mut outcome, _) = queued
+                .ready
+                .wait_timeout_while(outcome, QUEUED_WAIT, |outcome| outcome.is_none())
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(outcome) = outcome.take() {
+                return outcome.result();
+            }
+        }
+    }
+
+    /// Takes every write that waits to be appended by whoever holds the log.
+    fn drained(&self) -> Vec<Arc<Queued>> {
+        std::mem::take(
+            &mut *self
+                .queued
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    /// Tells each write taken from the queue how its append went, while the
+    /// log is still held, so none of them can be appended again.
+    fn answer(drained: &[Arc<Queued>], appended: &Result<(), AppendError>) {
+        let outcome = Outcome::of(appended);
+        for queued in drained {
+            *queued
+                .outcome
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome.clone());
+            queued.ready.notify_all();
+        }
+    }
+
+    fn append_leading(
+        &self,
+        mut log: MutexGuard<'_, Log>,
+        writes: &[Write<'_>],
+        mine: Option<Arc<Queued>>,
+    ) -> Result<(), AppendError> {
         let started = Instant::now();
         let mut waited = false;
         while self.throttled.load(std::sync::atomic::Ordering::Acquire)
@@ -514,18 +674,41 @@ impl Layer {
         }
         self.waiting_since
             .store(0, std::sync::atomic::Ordering::Relaxed);
-        if log.phase != Phase::Live {
-            return Err(AppendError::Sealed);
+        if let Some(mine) = &mine
+            && let Some(outcome) = mine
+                .outcome
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+        {
+            return outcome.result();
         }
-        let before = log.end;
-        self.append_locked(&mut log, writes)?;
-        self.written.fetch_add(
-            log.end.saturating_sub(before),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        let drained = self.drained();
+        let mut all: Vec<Write<'_>> = Vec::new();
+        let queued_mine = mine
+            .as_ref()
+            .is_some_and(|mine| drained.iter().any(|queued| Arc::ptr_eq(queued, mine)));
+        if !queued_mine {
+            all.extend_from_slice(writes);
+        }
+        for queued in &drained {
+            all.extend(queued.writes.iter().map(Owned::write));
+        }
+        let appended = if log.phase == Phase::Live {
+            let before = log.end;
+            let appended = self.append_locked(&mut log, &all);
+            self.written.fetch_add(
+                log.end.saturating_sub(before),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            appended
+        } else {
+            Err(AppendError::Sealed)
+        };
+        Self::answer(&drained, &appended);
         drop(log);
         self.changed.notify_all();
-        Ok(())
+        appended
     }
 
     fn append_locked(&self, log: &mut Log, writes: &[Write<'_>]) -> Result<(), AppendError> {
