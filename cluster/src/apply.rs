@@ -2009,10 +2009,12 @@ fn settled(state: &proto::State, id: &str) -> Result<(), Refusal> {
 /// wanted in: no worker turns a stopped machine into a paused or hibernated
 /// one, nor a hibernated one into a paused one.
 pub fn stranded(machine: &proto::Placed) -> bool {
-    matches!(
-        (machine.phase(), machine.wanted()),
-        (Phase::Stopped, Phase::Paused | Phase::Hibernated) | (Phase::Hibernated, Phase::Paused)
-    )
+    machine.moving.is_none()
+        && matches!(
+            (machine.phase(), machine.wanted()),
+            (Phase::Stopped, Phase::Paused | Phase::Hibernated)
+                | (Phase::Hibernated, Phase::Paused)
+        )
 }
 
 #[cfg(test)]
