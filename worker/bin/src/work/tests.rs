@@ -133,6 +133,7 @@ mod regions;
 mod services;
 mod signed;
 mod stocking;
+mod stood_in;
 mod straight;
 
 const MIB: u64 = 1 << 20;
