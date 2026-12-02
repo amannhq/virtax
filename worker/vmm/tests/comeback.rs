@@ -482,3 +482,44 @@ async fn a_machine_prepared_and_restored_runs_on_with_the_host_s_clock_and_is_to
     assert!(took < Duration::from_millis(50), "restoring took {took:?}");
     tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine with the guest module: needs root, KVM and VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT and VIRTAX_TRY_ASLEEP"]
+async fn a_throttled_machine_runs_a_share_of_the_time_and_its_clock_keeps_time() {
+    virtax_program::logs();
+    let machine = Try::new();
+    let (vm, mut console) = machine.start(None, false).await;
+    loaded(&vm, &mut console).await;
+    let busy = "i=0; end=$(( $(date +%s) + 3 )); while [ $(date +%s) -lt $end ]; do i=$((i + 1)); done; echo $i";
+    let count = |line: String| -> u64 {
+        line.split_whitespace()
+            .nth(2)
+            .and_then(|count| count.parse().ok())
+            .unwrap_or_else(|| panic!("no count in {line:?}"))
+    };
+    let free = count(console.run(&vm, busy, "free").await);
+    vm.throttle(0.25);
+    let before = host_seconds();
+    let throttled = count(console.run(&vm, busy, "throttled").await);
+    let after = host_seconds();
+    vm.throttle(1.0);
+    let again = count(console.run(&vm, busy, "again").await);
+    println!(
+        "virtax-try: busy turns in 3 s: {free} free, {throttled} at a quarter, {again} free again; the throttled run took {} s of the host's",
+        after - before
+    );
+    assert!(
+        throttled * 2 < free,
+        "a quarter share ran {throttled} turns against {free} free"
+    );
+    assert!(
+        again * 3 > free * 2,
+        "free again ran {again} turns against {free}"
+    );
+    assert!(
+        after - before <= 5,
+        "the guest's 3 seconds took {} of the host's: its clock kept time",
+        after - before
+    );
+    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+}

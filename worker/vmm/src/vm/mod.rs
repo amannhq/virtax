@@ -172,9 +172,10 @@ impl Maker {
         block: &Block,
         file: Option<&HostFile>,
         storage: &Storage,
+        pending: Option<u16>,
     ) -> anyhow::Result<(Label, Box<dyn Backend>)> {
-        let device: Box<dyn Backend> = match file {
-            Some(path) => {
+        let device: Box<dyn Backend> = match (file, pending) {
+            (Some(path), _) => {
                 let file = OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -182,7 +183,14 @@ impl Maker {
                     .with_context(|| format!("cannot open {path} for the block {}", block.name))?;
                 Box::new(virtio::block::Block::new(&block.name, file, self.queues())?)
             }
-            None => {
+            (None, Some(queues)) => Box::new(virtio::vhost_user::VhostUserBlock::pending(
+                storage.clone(),
+                block.volume.clone(),
+                block.name.clone(),
+                self.queues(),
+                queues,
+            )),
+            (None, None) => {
                 let lease = storage.attach(&block.volume, &block.name)?;
                 Box::new(
                     virtio::vhost_user::VhostUserBlock::new(lease, self.queues()).with_context(
@@ -375,6 +383,8 @@ pub struct Shape {
     pub room: Room,
     pub present: Vec<bool>,
     pub reporting: bool,
+    /// Each block's name and queue count, by name.
+    pub blocks: Vec<(String, u16)>,
 }
 
 impl Shape {
@@ -391,6 +401,7 @@ impl Shape {
             room,
             present: (0..room.cpus).map(|id| id < queues).collect(),
             reporting: true,
+            blocks: Vec::new(),
         })
     }
 
@@ -416,6 +427,22 @@ impl Shape {
                 .devices
                 .iter()
                 .any(|device| device.kind() == saved::Kind::Balloon),
+            blocks: {
+                let mut blocks = state
+                    .devices
+                    .iter()
+                    .filter(|device| device.kind() == saved::Kind::Block)
+                    .map(|device| {
+                        let queues = device
+                            .transport
+                            .as_ref()
+                            .map_or(0, |transport| transport.queues.len());
+                        Ok((device.name.clone(), u16::try_from(queues)?))
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                blocks.sort();
+                blocks
+            },
         })
     }
 
@@ -477,7 +504,7 @@ struct Built {
 }
 
 impl Built {
-    fn make(setup: Setup<'_>, shape: Shape) -> anyhow::Result<Self> {
+    fn make(setup: Setup<'_>, shape: Shape, defer: bool) -> anyhow::Result<Self> {
         let Setup {
             machine,
             fittings,
@@ -540,7 +567,21 @@ impl Built {
         let mut blocks: Vec<_> = machine.blocks.iter().collect();
         blocks.sort_by_key(|block| block.name != machine.boot.block);
         for block in blocks {
-            let (label, device) = maker.block(block, fittings.files.get(&block.name), storage)?;
+            let pending = match defer {
+                false => None,
+                true => Some(
+                    shape
+                        .blocks
+                        .iter()
+                        .find(|(name, _)| name == block.name.as_str())
+                        .map(|(_, queues)| *queues)
+                        .with_context(|| {
+                            format!("the shape has no queues for the block {}", block.name)
+                        })?,
+                ),
+            };
+            let (label, device) =
+                maker.block(block, fittings.files.get(&block.name), storage, pending)?;
             add(label, device)?;
         }
         steps.mark("disks");
@@ -876,6 +917,16 @@ impl Prepared {
             return Err(NotRestored::NotAsBuilt(self.0.shape.clone()));
         }
         fits_here(state, self.0.shape.room.cpus).map_err(NotRestored::Failed)?;
+        let joined = lock(&self.0.root).join();
+        if let Err(error) = joined {
+            return Err(
+                match error.downcast_ref::<virtio::vhost_user::OtherQueues>() {
+                    Some(_) => NotRestored::NotAsBuilt(self.0.shape.clone()),
+                    None => NotRestored::Failed(error),
+                },
+            );
+        }
+        self.0.steps.mark("joined");
         self.0.set(state).map_err(NotRestored::Failed)?;
         let wanted = match paused {
             true => Wanted::Pause,
@@ -904,7 +955,7 @@ impl Vm {
         match beginning {
             Beginning::Boot => {
                 let shape = Shape::of_machine(setup.machine)?;
-                let mut built = Built::make(setup, shape)?;
+                let mut built = Built::make(setup, shape, false)?;
                 comeback::booted(&built.guest)?;
                 let entry = arch::boot(
                     &built.guest,
@@ -923,7 +974,7 @@ impl Vm {
             Beginning::Carry(state) => {
                 let shape = Shape::of_state(state)?;
                 fits(state, shape.room.cpus, setup.memory)?;
-                let mut built = Built::make(setup, shape)?;
+                let mut built = Built::make(setup, shape, false)?;
                 comeback::carried(&built.guest)?;
                 built.set(state)?;
                 built.finish(wanted, How::Carried)
@@ -938,7 +989,7 @@ impl Vm {
             setup.memory.keeps_contents(),
             "a machine is restored only into memory that holds what was written into it, and plain memory starts empty"
         );
-        let mut built = Built::make(setup, shape)?;
+        let mut built = Built::make(setup, shape, true)?;
         built.steps.log("prepared");
         built.steps = Steps::new();
         Ok(Prepared(built))
@@ -953,6 +1004,11 @@ impl Vm {
             room: self.room,
             present: self.processors.present(),
             reporting: self.reporting,
+            blocks: lock(&self.root)
+                .queues_of(saved::Kind::Block)
+                .into_iter()
+                .map(|(name, queues)| (name, u16::try_from(queues).unwrap_or(u16::MAX)))
+                .collect(),
         }
     }
 
@@ -1033,7 +1089,7 @@ impl Vm {
         file: Option<&HostFile>,
         storage: &Storage,
     ) -> anyhow::Result<()> {
-        let (label, device) = self.maker.block(block, file, storage)?;
+        let (label, device) = self.maker.block(block, file, storage, None)?;
         let slot = self.maker.add(label, device)?;
         self.hotplug.plugged(slot)?;
         Ok(())
@@ -1055,6 +1111,12 @@ impl Vm {
 
     pub fn pause(&self) {
         self.processors.pause();
+    }
+
+    /// Lets the machine's processors run only `share` of the time; 1 lets
+    /// them run freely again.
+    pub fn throttle(&self, share: f64) {
+        self.processors.throttle(share);
     }
 
     pub fn resume(&self) {
