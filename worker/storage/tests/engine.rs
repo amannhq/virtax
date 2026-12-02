@@ -1385,6 +1385,9 @@ fn a_storage_server_told_to_stop_pushes_what_was_written_first() {
     );
 }
 
+/// The kind a segment's header gives a layer's map, at byte 6.
+const MAP_KIND: u8 = 2;
+
 #[test]
 fn a_sealed_segment_that_holds_another_layer_is_said_given_twice_naming_both() {
     let place = Place::small();
@@ -1403,18 +1406,28 @@ fn a_sealed_segment_that_holds_another_layer_is_said_given_twice_naming_both() {
         settle(&engine);
         engine.stop();
     }
-    let at = |layer: &str| {
-        let state = place.record.state.lock().expect("record");
-        state
-            .segments
-            .iter()
-            .find(|segment| {
-                matches!(&segment.usage, Use::Sealed { layer: held } if *held == AnyLayer::Disk(LayerName::from(layer)))
+    let map_at = |layer: &str| {
+        let sealed: Vec<u64> = {
+            let state = place.record.state.lock().expect("record");
+            state
+                .segments
+                .iter()
+                .filter(|segment| {
+                    matches!(&segment.usage, Use::Sealed { layer: held } if *held == AnyLayer::Disk(LayerName::from(layer)))
+                })
+                .map(|segment| segment.at)
+                .collect()
+        };
+        sealed
+            .into_iter()
+            .find(|at| {
+                let mut header = vec![0; 4096];
+                place.pool.read(*at, &mut header).expect("a header");
+                header[..4] == *b"VXSG" && header[6] == MAP_KIND
             })
-            .map(|segment| segment.at)
-            .expect("a sealed segment")
+            .expect("the sealed segment of the layer's map")
     };
-    let (ours, theirs) = (at("v-0"), at("w-0"));
+    let (ours, theirs) = (map_at("v-0"), map_at("w-0"));
     let mut header = vec![0; 4096];
     place.pool.read(theirs, &mut header).expect("w-0's header");
     place
