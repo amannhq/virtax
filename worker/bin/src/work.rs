@@ -239,8 +239,6 @@ impl Default for Silences {
         }
     }
 }
-const ROUNDS: usize = 3;
-const SMALL: u64 = 64 << 20;
 
 pub type Sockets = Arc<RwLock<BTreeMap<MachineId, PathBuf>>>;
 
@@ -3864,109 +3862,170 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         })
     }
 
+    /// The move's rounds: the machine's memory goes straight to `to` while it
+    /// runs. One freeze first, of its memory and disks, so that round 0 can
+    /// send what it had of its own up to then and the switch's last freeze
+    /// holds only what it wrote while the rounds ran; then each round sends
+    /// what it wrote since the one before, until boxd's rule ends them.
     async fn rounds(
         &mut self,
         id: &MachineId,
         wanted: &Machine,
         to: &NodeName,
     ) -> anyhow::Result<()> {
-        for round in 1..=ROUNDS {
-            let deepest = lock(&self.held)
-                .0
-                .get(id)
-                .into_iter()
-                .flat_map(|held| &held.regions)
-                .map(|region| region.under.len() + 1)
-                .max()
-                .unwrap_or(0);
-            if deepest + 2 > MOST_LAYERS {
-                tracing::info!(%id, %to, layers = deepest, "its memory has too many layers for another round: the move goes to the switch");
-                break;
+        let deepest = lock(&self.held)
+            .0
+            .get(id)
+            .into_iter()
+            .flat_map(|held| &held.regions)
+            .map(|region| region.under.len() + 1)
+            .max()
+            .unwrap_or(0);
+        if deepest + 2 > MOST_LAYERS {
+            tracing::info!(%id, %to, layers = deepest, "its memory has too many layers for the rounds' freeze: the move goes to the switch");
+            return Ok(());
+        }
+        let (frozen, frozen_for) = self.freeze_round(id, wanted).await?;
+        for layer in &frozen {
+            if lock(&self.saving).insert(layer.clone()) {
+                self.parts.link.order(Order::Save(layer.clone()));
             }
-            let started = Instant::now();
-            let (frozen, still) = self.freeze_round(id, wanted).await?;
-            let bytes = frozen
-                .iter()
-                .try_fold(0, |sum, layer| {
-                    self.parts.memory.held(layer).map(|held| sum + held)
-                })
-                .context("the host module does not say how much of its memory a round froze")?;
-            for layer in &frozen {
-                if lock(&self.saving).insert(layer.clone()) {
-                    self.parts.link.order(Order::Save(layer.clone()));
+        }
+        let peer = self.parts.cluster.peer(to);
+        let held = lock(&self.held)
+            .0
+            .get(id)
+            .cloned()
+            .ok_or_else(|| anyhow!("it has no memory on this worker"))?;
+        let memory = self.parts.memory.clone();
+        let written =
+            |memory: &Arc<dyn crate::memory::Memory>| -> anyhow::Result<Vec<straight::Run>> {
+                let mut runs = Vec::new();
+                for region in &held.regions {
+                    for (from, len) in memory
+                        .written(&region.name, region.size)
+                        .context("the host module does not say what the machine wrote")?
+                    {
+                        runs.push(straight::Run {
+                            at: region.at + from,
+                            len,
+                        });
+                    }
+                }
+                Ok(runs)
+            };
+        written(&memory)?;
+        let state = self.parts.cluster.state();
+        let mut runs = Vec::new();
+        for region in &held.regions {
+            for layer in &region.under {
+                if state.memory.get(layer).is_some_and(|found| found.whole) {
+                    continue;
+                }
+                for (from, len) in memory.holds(layer).context(
+                    "the host module does not say what a layer of the machine's memory holds",
+                )? {
+                    runs.push(straight::Run {
+                        at: region.at + from,
+                        len,
+                    });
                 }
             }
-            let shared = Arc::clone(&self.shared);
-            saying(
-                id,
-                self.until(
-                    SAVING,
-                    "a round of the machine's memory to be in the pool",
-                    |order| matches!(order, Order::Save(layer) if frozen.contains(layer)),
-                    |state, _| {
-                        frozen
-                            .iter()
-                            .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
-                    },
-                ),
-                || {
-                    let (done, all) = saved(
-                        &shared.parts.cluster.state(),
-                        shared.parts.memory.as_ref(),
-                        &shared.parts.link.heard.read(|heard| heard.saving.clone()),
-                        &frozen,
-                    );
-                    format!(
-                        "its move waits for round {round} of its memory to be saved in the pool: {} of {} GiB",
-                        gib(done),
-                        gib(all)
-                    )
-                },
-            )
-            .await?;
-            let state = self.parts.cluster.state();
-            let whole: Vec<String> = lock(&self.held)
-                .0
-                .get(id)
-                .into_iter()
-                .flat_map(|held| &held.regions)
-                .flat_map(|region| &region.under)
-                .filter(|layer| state.memory.get(*layer).is_some_and(|held| held.whole))
-                .map(|layer| layer.0.clone())
-                .collect();
-            if let Some(mut peer) = self.parts.cluster.peer(to) {
-                peer.bring(crate::proto::Coming {
-                    machine: id.0.clone(),
-                    memory: whole,
-                    volumes: wanted
-                        .disks
-                        .iter()
-                        .map(|disk| disk.volume.0.clone())
-                        .collect(),
-                    connections: None,
-                    left_behind_ms: 0,
-                    from: self.shared.node().0,
-                    point: String::new(),
-                    handed_over: false,
-                })
+        }
+        let reader = memory
+            .reader(&memory_name(id))
+            .context("the machine's memory cannot be read to be sent")?;
+        let Some(peer) = peer else {
+            return self.saved_before_rounds(id, &frozen).await;
+        };
+        let over = frozen
+            .iter()
+            .map(|layer| layer.0.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        tracing::info!(%id, %to, frozen_us = frozen_for.as_micros(), over = %over, "the move's rounds begin: its memory goes straight to the other worker");
+        let mut round = 0;
+        let mut before = None;
+        loop {
+            let units = straight::units(&runs);
+            let sent = straight::send_round(&peer, Arc::clone(&reader), units, &id.0, round, &over)
                 .await
-                .map_err(|status| {
-                    anyhow!("{to} did not bring round {round}: {}", status.message())
+                .with_context(|| {
+                    format!("round {round} of the machine's memory did not reach {to}")
                 })?;
-            }
+            runs = written(&memory)?;
+            let left: u64 = runs.iter().map(|run| run.len).sum();
+            let next = straight::next(
+                round,
+                left,
+                before,
+                sent.rate(),
+                straight::STILL,
+                straight::SWITCH_FIXED,
+                straight::MOST_ROUNDS,
+            );
             tracing::info!(
                 %id,
                 %to,
                 round,
-                bytes,
-                still_ms = still.as_millis(),
-                took_ms = started.elapsed().as_millis(),
-                "a round of the move is in the pool and on the other worker"
+                sent_bytes = sent.data,
+                zero_bytes = sent.zeros,
+                ms = sent.took.as_millis(),
+                mb_per_s = format!("{:.0}", sent.rate() / 1e6),
+                left_bytes = left,
+                "a round of the move went straight to the other worker"
             );
-            if bytes <= SMALL {
-                break;
+            match next {
+                straight::Next::Round => {
+                    before = Some(left);
+                    round += 1;
+                }
+                straight::Next::Switch(why) => {
+                    tracing::info!(%id, %to, rounds = round + 1, left_bytes = left, why, "the move's rounds end");
+                    break;
+                }
             }
         }
+        self.saved_before_rounds(id, &frozen).await
+    }
+
+    /// Waits until what the machine's memory had before the rounds, which the
+    /// one freeze made into layers, is in the pool, so that the switch does
+    /// not save it while the machine is held still.
+    async fn saved_before_rounds(
+        &mut self,
+        id: &MachineId,
+        frozen: &[MemoryLayerName],
+    ) -> anyhow::Result<()> {
+        let frozen = frozen.to_vec();
+        let shared = Arc::clone(&self.shared);
+        saying(
+            id,
+            self.until(
+                SAVING,
+                "what its memory had before the rounds to be in the pool",
+                |order| matches!(order, Order::Save(layer) if frozen.contains(layer)),
+                |state, _| {
+                    frozen
+                        .iter()
+                        .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
+                },
+            ),
+            || {
+                let (done, all) = saved(
+                    &shared.parts.cluster.state(),
+                    shared.parts.memory.as_ref(),
+                    &shared.parts.link.heard.read(|heard| heard.saving.clone()),
+                    &frozen,
+                );
+                format!(
+                    "its move waits for what its memory had before the rounds to be saved in the pool: {} of {} GiB",
+                    gib(done),
+                    gib(all)
+                )
+            },
+        )
+        .await?;
         Ok(())
     }
 
@@ -4502,6 +4561,7 @@ fn assets(boot: &Boot) -> Option<vmm::Assets> {
 mod tests;
 
 mod alter;
+mod straight;
 
 #[cfg(test)]
 mod started {

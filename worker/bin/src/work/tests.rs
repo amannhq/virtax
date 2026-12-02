@@ -22,6 +22,66 @@ use crate::state::{Boot, Net, Shape, Source, Step, Stretch, Wanted};
 
 mod ahead;
 mod alter;
+
+/// A worker's peers as the tests serve them: what `Peers` answers, and a
+/// round of pages taken and counted, since the worker a machine moves to is
+/// not the one under test.
+struct TakesPages(
+    crate::peers::Peers,
+    Arc<Mutex<Vec<crate::proto::PageChunk>>>,
+);
+
+#[tonic::async_trait]
+impl crate::proto::workers_server::Workers for TakesPages {
+    async fn expect(
+        &self,
+        request: Request<crate::proto::ExpectRequest>,
+    ) -> Result<Response<crate::proto::ExpectAnswer>, Status> {
+        self.0.expect(request).await
+    }
+
+    async fn bring(
+        &self,
+        request: Request<crate::proto::Coming>,
+    ) -> Result<Response<crate::proto::BringAnswer>, Status> {
+        self.0.bring(request).await
+    }
+
+    async fn forget(
+        &self,
+        request: Request<crate::proto::ForgetRequest>,
+    ) -> Result<Response<crate::proto::ForgetAnswer>, Status> {
+        self.0.forget(request).await
+    }
+
+    async fn pages(
+        &self,
+        request: Request<Streaming<crate::proto::PageChunk>>,
+    ) -> Result<Response<crate::proto::PagesHeld>, Status> {
+        let mut chunks = request.into_inner();
+        let (mut machine, mut round, mut bytes) = (String::new(), 0, 0);
+        while let Some(chunk) = chunks.message().await? {
+            if !chunk.machine.is_empty() {
+                machine.clone_from(&chunk.machine);
+                round = chunk.round;
+            }
+            bytes += chunk.data.len() as u64 + chunk.zeros;
+            self.1.lock().unwrap().push(chunk);
+        }
+        Ok(Response::new(crate::proto::PagesHeld {
+            machine,
+            round,
+            bytes,
+        }))
+    }
+
+    async fn last(
+        &self,
+        request: Request<Streaming<crate::proto::LastChunk>>,
+    ) -> Result<Response<crate::proto::LastReady>, Status> {
+        self.0.last(request).await
+    }
+}
 mod bounded;
 mod disks;
 mod handover;
@@ -32,6 +92,7 @@ mod pool;
 mod reaching;
 mod services;
 mod stocking;
+mod straight;
 
 const MIB: u64 = 1 << 20;
 
@@ -3958,8 +4019,8 @@ async fn a_machine_that_writes_much_is_moved_in_rounds_until_one_leaves_little()
     );
     assert_eq!(
         state.volumes[&VolumeName::from("m.root")].frozen.len(),
-        3,
-        "a round that left much is followed by another, then the switch"
+        2,
+        "a moving machine is frozen once before its rounds, which send its memory straight, and once at the switch"
     );
     assert!(
         sockets.read().unwrap().contains_key(&MachineId::from("m")),
