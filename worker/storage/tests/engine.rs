@@ -3072,3 +3072,115 @@ fn a_live_layer_whose_local_copies_are_dropped_while_reads_go_on_reads_back_whol
 
 #[path = "engine/stress.rs"]
 mod stress;
+
+struct LosingGivenBack {
+    inner: Arc<View>,
+    losing: Arc<AtomicBool>,
+    lost: Arc<AtomicU64>,
+}
+
+impl Cluster for LosingGivenBack {
+    fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>> {
+        self.inner.volume(volume)
+    }
+
+    fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        self.inner.segment(layer)
+    }
+
+    fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
+        self.inner.layer(layer)
+    }
+
+    fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        self.inner.state(point)
+    }
+
+    fn tell(&self, told: Told) {
+        if matches!(told, Told::GivenBack { .. }) && self.losing.load(Ordering::Acquire) {
+            self.lost.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+        self.inner.tell(told);
+    }
+}
+
+#[test]
+fn a_segment_given_back_whose_tell_was_lost_is_given_back_again_after_a_restart() {
+    let place = Place::new(2048 * MIB, 4 * MIB, 2 * MIB);
+    let size = 32 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let losing = Arc::new(AtomicBool::new(true));
+    let lost = Arc::new(AtomicU64::new(0));
+    let engine_with = |losing: &Arc<AtomicBool>| {
+        Engine::new(EngineConfig {
+            node: NodeName::from("worker-0"),
+            local: place.dir.path().join("worker-0"),
+            pools: HashMap::from([(
+                PoolName::from("pool-a"),
+                Arc::clone(&place.pool) as Arc<dyn PoolIo>,
+            )]),
+            chunk: place.chunk,
+            segment: place.segment,
+            cluster: Arc::new(LosingGivenBack {
+                inner: place.record.view("worker-0"),
+                losing: Arc::clone(losing),
+                lost: Arc::clone(&lost),
+            }),
+            pieces: virtax_storage::engine::PIECES,
+        })
+        .expect("an engine")
+    };
+    let mut model = Model::new(size);
+    let held_before = {
+        let engine = engine_with(&losing);
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        for round in 0..240u64 {
+            model.write(&disk, (round % 4) * MIB, &pattern(round + 1, MIB as usize));
+            if round % 50 == 49 {
+                disk.flush().expect("a flush");
+                settle(&engine);
+            }
+        }
+        disk.flush().expect("a flush");
+        settle(&engine);
+        assert!(
+            lost.load(Ordering::Acquire) > 0,
+            "segments were given back and their tells lost"
+        );
+        engine.stop();
+        held(&place.record, "v-0")
+    };
+    losing.store(false, Ordering::Release);
+    let engine = engine_with(&losing);
+    let disk = engine
+        .warm(&VolumeName::from("v"))
+        .expect("warm after a restart");
+    model.check(&disk);
+    for round in 0..120u64 {
+        model.write(
+            &disk,
+            8 * MIB + (round % 2) * MIB,
+            &pattern(round + 900, MIB as usize),
+        );
+        if round % 30 == 29 {
+            disk.flush().expect("a flush");
+            settle(&engine);
+        }
+    }
+    disk.flush().expect("a flush");
+    settle(&engine);
+    let found = stats(&engine, "v-0");
+    let reached: u64 = found.live.values().sum();
+    let in_the_pool = held(&place.record, "v-0") as u64 * 4 * MIB;
+    assert!(
+        in_the_pool <= reached + reached / 4 + 16 * 4 * MIB,
+        "the pool holds {} MiB of the log after the restart (it held {} MiB before) for {} MiB the map reaches",
+        in_the_pool / MIB,
+        held_before as u64 * 4,
+        reached / MIB
+    );
+    model.check(&disk);
+}
