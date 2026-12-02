@@ -89,6 +89,24 @@ impl Workers for Peers {
         .await?;
         Ok(Response::new(wire::ForgetAnswer { forgotten: machine }))
     }
+
+    async fn pages(
+        &self,
+        _request: Request<tonic::Streaming<wire::PageChunk>>,
+    ) -> Result<Response<wire::PagesHeld>, Status> {
+        Err(Status::unimplemented(
+            "this worker does not take a moving machine's pages straight yet",
+        ))
+    }
+
+    async fn last(
+        &self,
+        _request: Request<tonic::Streaming<wire::LastChunk>>,
+    ) -> Result<Response<wire::LastReady>, Status> {
+        Err(Status::unimplemented(
+            "this worker does not take the last of a moving machine straight yet",
+        ))
+    }
 }
 
 fn address(text: &str) -> Option<std::net::Ipv4Addr> {
