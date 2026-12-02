@@ -166,6 +166,18 @@ fn waited_for(machine: &str) -> Option<Placed> {
             Some("worker-1"),
             Some("worker-2"),
         ),
+        ("m-go-paused", false) => (
+            model::Phase::Paused,
+            model::Phase::Paused,
+            Some("worker-1"),
+            Some("worker-2"),
+        ),
+        ("m-go-paused", true) => (
+            model::Phase::Paused,
+            model::Phase::Paused,
+            Some("worker-2"),
+            None,
+        ),
         ("m-go", true) => (
             model::Phase::Running,
             model::Phase::Running,
@@ -246,7 +258,7 @@ impl c::cluster_server::Cluster for Fake {
                         }),
                     ),
                 ],
-                "m-go" => vec![event(
+                "m-go" | "m-go-paused" => vec![event(
                     7,
                     c::event::What::MachineMoved(c::MachineMoved {
                         machine: machine.clone(),
@@ -1270,4 +1282,15 @@ async fn create_waits_until_the_machine_it_made_runs() {
     let events = order.iter().position(|one| one == "events m-new");
     let asked = order.iter().position(|one| one == "create m-new");
     assert!(events.is_some() && events < asked, "{order:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_machine_moved_with_wait_ends_once_it_is_there_as_it_was() {
+    let api = serve(58).await;
+    let output = vx(api, &["machine", "move", "m-go-paused", "--wait"], b"").await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "The machine m-go-paused is on worker-2.\n"
+    );
 }

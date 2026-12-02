@@ -90,7 +90,9 @@ impl Arrived {
 fn arrived(placed: &Placed, until: Until) -> bool {
     match until {
         Until::Phase(wanted) => placed.phase() == wanted,
-        Until::Moved => placed.moving.is_none() && placed.phase() == Phase::Running,
+        Until::Moved => {
+            placed.moving.is_none() && matches!(placed.phase(), Phase::Running | Phase::Paused)
+        }
     }
 }
 
