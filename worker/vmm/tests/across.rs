@@ -105,9 +105,9 @@ async fn started(
         .create(state.is_none())
         .truncate(false)
         .open(work.join("memory"))
-        .unwrap();
+        .expect("the try goes on");
     if state.is_none() {
-        file.set_len(2 * SIZE).unwrap();
+        file.set_len(2 * SIZE).expect("the try goes on");
     }
     let backing = Backing::File(Arc::new(file));
     let storage = Storage::new(
@@ -122,7 +122,7 @@ async fn started(
             while let Some(bytes) = written.recv().await {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 print!("{text}");
-                seen.lock().unwrap().push_str(&text);
+                seen.lock().expect("not poisoned").push_str(&text);
             }
         });
     }
@@ -146,7 +146,7 @@ async fn started(
         Vm::start(setup, beginning).expect("the machine starts")
     })
     .await
-    .unwrap();
+    .expect("the try goes on");
     (vm, seen)
 }
 
@@ -165,7 +165,12 @@ async fn a_machine_is_carried_on_over_the_assets_it_was_saved_on_and_never_other
     let mut fitted = fittings(&work, &assets, &library);
     if step == "save" {
         let made = Instant::now();
-        let mut shown = fitted.assets.as_ref().unwrap().shown(&cache).unwrap();
+        let mut shown = fitted
+            .assets
+            .as_ref()
+            .expect("the try goes on")
+            .shown(&cache)
+            .expect("the try goes on");
         println!(
             "virtax-try across: the assets are shown in {:?}",
             made.elapsed()
@@ -186,12 +191,12 @@ async fn a_machine_is_carried_on_over_the_assets_it_was_saved_on_and_never_other
         };
         assert_eq!(answered, library);
         vm.pause();
-        let mut state = vm.save().unwrap();
+        let mut state = vm.save().expect("the try goes on");
         let naming = Instant::now();
-        let (name, file) = shown.seen(&cache).unwrap();
+        let (name, file) = shown.seen(&cache).expect("the try goes on");
         println!(
             "virtax-try across: the state names the assets {name} ({} bytes, {} on disk) after {:?}",
-            std::fs::metadata(&file).unwrap().len(),
+            std::fs::metadata(&file).expect("the try goes on").len(),
             std::process::Command::new("du")
                 .arg("-h")
                 .arg(&file)
@@ -201,13 +206,18 @@ async fn a_machine_is_carried_on_over_the_assets_it_was_saved_on_and_never_other
             naming.elapsed()
         );
         state.assets = name.to_string();
-        std::fs::write(work.join("state"), virtax_vmm::saved::encode(&state)).unwrap();
-        std::fs::copy(&file, work.join("pool.assets")).unwrap();
-        tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+        std::fs::write(work.join("state"), virtax_vmm::saved::encode(&state))
+            .expect("the try goes on");
+        std::fs::copy(&file, work.join("pool.assets")).expect("the try goes on");
+        tokio::task::spawn_blocking(move || drop(vm))
+            .await
+            .expect("the try goes on");
         return;
     }
-    let state = virtax_vmm::saved::decode(&std::fs::read(work.join("state")).unwrap()).unwrap();
-    let taken: SeenName = state.assets.parse().unwrap();
+    let state =
+        virtax_vmm::saved::decode(&std::fs::read(work.join("state")).expect("the try goes on"))
+            .expect("the try goes on");
+    let taken: SeenName = state.assets.parse().expect("the try goes on");
     fitted.state = Some(Saved(virtax_vmm::saved::encode(&state)));
     fitted.seen = optional("VIRTAX_TRY_SEEN").map(|file| SeenFile {
         assets: taken.clone(),
@@ -240,7 +250,14 @@ async fn a_machine_is_carried_on_over_the_assets_it_was_saved_on_and_never_other
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
     println!("virtax-try across: carried on; init answers {answers:?}");
-    assert!(!console.lock().unwrap().contains("Kernel panic"));
-    tokio::task::spawn_blocking(move || drop(vm)).await.unwrap();
+    assert!(
+        !console
+            .lock()
+            .expect("not poisoned")
+            .contains("Kernel panic")
+    );
+    tokio::task::spawn_blocking(move || drop(vm))
+        .await
+        .expect("the try goes on");
     assert!(answers.iter().all(Result::is_ok), "{answers:?}");
 }
