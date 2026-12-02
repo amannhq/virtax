@@ -2989,6 +2989,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                                     )
                                 )
                             })?;
+                            tracing::info!(%id, %point, assets = seen.assets, file = %seen.file.display(), "the assets the machine's state was taken on came from the pool; the vmm is handed them");
                             let mut request = request;
                             if let Some(fittings) = request.fittings.as_mut() {
                                 fittings.seen = Some(vmm::Seen {
