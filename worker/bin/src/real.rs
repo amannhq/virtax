@@ -1339,6 +1339,7 @@ mod tests {
                     },
                 ],
                 open: None,
+                held: None,
             }],
             segments: vec![cluster::Segment {
                 on: "storage-1".into(),
@@ -1486,6 +1487,7 @@ mod tests {
                 },
             ],
             open: None,
+            held: None,
         }
     }
 
@@ -1687,6 +1689,7 @@ mod tests {
                 is: chain_layer::Is::Live.into(),
             }],
             open: None,
+            held: None,
         }
     }
 
