@@ -34,10 +34,11 @@ const WARMING: Duration = Duration::from_secs(120);
 const DROPPING: Duration = Duration::from_secs(60);
 const FETCHING: Duration = Duration::from_secs(120);
 const KNOWING: Duration = Duration::from_secs(30);
-/// How long a hibernation waits for its kept state to be read back from the
-/// pool: for the cluster to show it kept, and for the storage server to read
-/// it, before the hibernation is called off.
-const READ_BACK: Duration = Duration::from_secs(30);
+/// How long work waits for this worker's view of the cluster to show what
+/// another worker, or this one a moment ago, put in the pool: a point's state
+/// kept, a layer of memory whole. Below that it is a wait, said in the
+/// machine's reason, not a failure.
+const HANDED: Duration = Duration::from_secs(60);
 #[cfg(not(test))]
 const STATE_AGAIN: Duration = Duration::from_secs(30);
 #[cfg(test)]
@@ -1737,7 +1738,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .map(|layer| MemoryLayerName::from(layer.as_str()))
             .filter(|layer| state.memory.get(layer).is_some_and(|found| found.whole))
             .collect();
-        self.bring(&state, &layers).await?;
+        self.bring(Some(&id), &layers).await?;
         let Some(network) = self.parts.network.clone() else {
             return Ok(());
         };
@@ -2174,7 +2175,86 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         Ok(())
     }
 
-    async fn bring(&mut self, state: &State, layers: &[MemoryLayerName]) -> anyhow::Result<()> {
+    /// Waits, at most [`HANDED`], until this worker's view of the cluster
+    /// shows `done`; the machine `id` says meanwhile that it waits for
+    /// `what`.
+    async fn in_view(
+        &self,
+        id: Option<&MachineId>,
+        what: &str,
+        done: impl Fn(&State) -> bool,
+    ) -> anyhow::Result<()> {
+        if done(&self.parts.cluster.state()) {
+            return Ok(());
+        }
+        if let Some(id) = id {
+            waiting::says(id, waiting::Source::Worker, format!("it waits for {what}"));
+        }
+        self.until(HANDED, what, |_| false, |state, _| done(state))
+            .await
+    }
+
+    /// The state of `point`, once this worker's view shows it kept: a
+    /// storage server that answers that it is not whole yet is asked again,
+    /// for [`HANDED`] at most.
+    async fn fetch_whole(&self, id: Option<&MachineId>, point: &PointId) -> anyhow::Result<Saved> {
+        self.in_view(id, "its point's state to be in the pool", |state| {
+            state
+                .points
+                .get(point)
+                .is_some_and(|found| found.kept_in_pool)
+        })
+        .await?;
+        let since = Instant::now();
+        loop {
+            match self.fetch(point).await {
+                Ok(kept) => return Ok(kept),
+                Err(error)
+                    if error.downcast_ref::<Refused>().is_some() && since.elapsed() < HANDED =>
+                {
+                    tracing::warn!(%point, "the state of the point is not read yet; it is read again: {error:#}");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn bring(
+        &mut self,
+        id: Option<&MachineId>,
+        layers: &[MemoryLayerName],
+    ) -> anyhow::Result<()> {
+        let node = self.node();
+        self.in_view(id, "its memory to be in the pool", |state| {
+            layers.iter().all(|layer| {
+                state
+                    .memory
+                    .get(layer)
+                    .is_some_and(|found| found.here.contains(&node) || found.whole)
+            })
+        })
+        .await?;
+        let since = Instant::now();
+        loop {
+            let brought = self.bring_once(layers).await;
+            match brought {
+                Err(error)
+                    if error.downcast_ref::<Refused>().is_some() && since.elapsed() < HANDED =>
+                {
+                    tracing::warn!(
+                        "a layer of memory is not brought yet; it is ordered again: {error:#}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                brought => return brought,
+            }
+        }
+    }
+
+    async fn bring_once(&mut self, layers: &[MemoryLayerName]) -> anyhow::Result<()> {
+        let state = self.parts.cluster.state();
+        let state = &state;
         let node = self.node();
         let lacking: Vec<(MemoryLayerName, u64)> = layers
             .iter()
@@ -2251,7 +2331,20 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     ) -> anyhow::Result<()> {
         let from = match &wanted.from {
             Some(point) => {
-                let mut taken = state
+                self.in_view(Some(id), &format!("point {point} to be taken"), |state| {
+                    state
+                        .points
+                        .get(point)
+                        .is_some_and(|found| found.taken.is_some())
+                })
+                .await
+                .with_context(|| {
+                    format!("it starts from point {point}, which has not been taken")
+                })?;
+                let mut taken = self
+                    .parts
+                    .cluster
+                    .state()
                     .points
                     .get(point)
                     .and_then(|found| found.taken.clone())
@@ -2259,7 +2352,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         anyhow!("it starts from point {point}, which has not been taken yet")
                     })?;
                 if taken.on != self.shared.node() {
-                    taken.state = self.fetch(point).await?;
+                    taken.state = self.fetch_whole(Some(id), point).await?;
                 }
                 Some(taken)
             }
@@ -2289,7 +2382,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .iter()
                 .flat_map(|region| region.layers.iter().cloned())
                 .collect();
-            self.bring(state, &layers).await?;
+            self.bring(Some(id), &layers).await?;
         }
         let made = self.make(id, wanted, &regions);
         let held = match made {
@@ -2874,43 +2967,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if sent.0.is_empty() {
             bail!("no state was taken for it");
         }
-        let since = Instant::now();
-        let shown = self
-            .parts
-            .cluster
-            .state()
-            .points
-            .get(point)
-            .is_some_and(|found| found.kept_in_pool);
-        if !shown {
-            waiting::says(
-                id,
-                waiting::Source::Worker,
-                "its hibernation waits for its state to be in the pool",
-            );
-            self.until(
-                READ_BACK,
-                "its point's state to be in the pool",
-                |_| false,
-                |state, _| {
-                    state
-                        .points
-                        .get(point)
-                        .is_some_and(|found| found.kept_in_pool)
-                },
-            )
-            .await?;
-        }
-        let kept = loop {
-            match self.fetch(point).await {
-                Ok(kept) => break kept,
-                Err(error) if since.elapsed() < READ_BACK => {
-                    tracing::warn!(%id, %point, "the state of its point is not read back yet; it is read again: {error:#}");
-                    tokio::time::sleep(ASKING / 10).await;
-                }
-                Err(error) => return Err(error),
-            }
-        };
+        let kept = self.fetch_whole(Some(id), point).await?;
         if kept != *sent {
             bail!(
                 "what the pool keeps for its point {point} is {} bytes, not the {} bytes saved",
