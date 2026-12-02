@@ -13,6 +13,12 @@ service Workers {
   // The last of a moving machine, sent while it is held still: its state and
   // the pages it wrote since the last round.
   rpc Last(stream LastChunk) returns (LastReady);
+  // The cluster agreed that a moving machine is on this worker: it runs now,
+  // without waiting for this worker's view of the cluster to show it.
+  rpc Run(RunRequest) returns (RunAnswer);
+  // How far a moving machine's disk is in the pool, as the worker it runs on
+  // pushed it, so that this worker follows the disk's live layer ahead.
+  rpc Pushed(PushedRequest) returns (PushedAnswer);
 }
 
 message ExpectRequest {
@@ -119,4 +125,27 @@ message LastReady {
   // How long the worker took from the first chunk to having the machine ready
   // to run, in microseconds.
   uint64 ready_us = 2;
+}
+
+message RunRequest {
+  string machine = 1;
+  // The position of the agreed change in the cluster's log.
+  uint64 at = 2;
+}
+
+message RunAnswer {
+  string machine = 1;
+  // From the call to the machine running, in microseconds.
+  uint64 ran_us = 2;
+}
+
+message PushedRequest {
+  string machine = 1;
+  string volume = 2;
+  // The end of the disk's live layer log that is in the pool.
+  uint64 through = 3;
+}
+
+message PushedAnswer {
+  string volume = 1;
 }
