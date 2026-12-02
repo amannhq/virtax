@@ -4601,6 +4601,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         point: &PointId,
         still: Instant,
     ) -> anyhow::Result<Handed> {
+        let at_most = wanted.held_still_at_most.unwrap_or(STILL_AFTER);
         let taken = self
             .held_still(id, point, &Kept::ForTheMachineAlone)
             .await?;
@@ -4646,7 +4647,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .context("the machine's memory cannot be read to be sent")?;
             let collected = still.elapsed();
             let (sent, ready_us) = tokio::time::timeout(
-                STILL_AFTER.saturating_sub(still.elapsed()),
+                at_most.saturating_sub(still.elapsed()),
                 straight::send_last(
                     peer,
                     reader,
@@ -4659,12 +4660,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .map_err(|_| {
                 anyhow!(
                     "{to} did not take the last of the machine within {} s; it runs on here",
-                    STILL_AFTER.as_secs()
+                    at_most.as_secs_f64()
                 )
             })??;
             last = Some((collected, sent, ready_us, still.elapsed()));
             self.until(
-                STILL_AFTER.saturating_sub(still.elapsed()),
+                at_most.saturating_sub(still.elapsed()),
                 "its point to be taken in the cluster",
                 |_| false,
                 |state, _| {
@@ -4678,14 +4679,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .with_context(|| {
                 format!(
                     "its point was not taken in the cluster within the {} s a moving machine may be held still; it runs on here",
-                    STILL_AFTER.as_secs()
+                    at_most.as_secs_f64()
                 )
             })?;
         } else {
             saying(
                 id,
                 self.until(
-                    STILL_AFTER.saturating_sub(still.elapsed()),
+                    at_most.saturating_sub(still.elapsed()),
                     "its memory and state to be in the pool",
                     |order| {
                         matches!(order, Order::Save(layer) if layers.contains(layer))
@@ -4704,7 +4705,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .with_context(|| {
                 format!(
                     "its memory and state did not reach the pool within the {} s a moving machine may be held still ({} saved): the pool is too slow for a move now, and the move can be tried again",
-                    STILL_AFTER.as_secs(),
+                    at_most.as_secs_f64(),
                     progress()
                 )
             })?;
@@ -4719,24 +4720,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .await
             .context("the machine's disks are not let go in time; the move is called off")?;
         let dropped = still.elapsed();
-        if dropped > STILL_AFTER {
+        if dropped > at_most {
             bail!(
                 "it would be held still {:.1} s, more than the {} s a moving machine may be: saving its memory and state took {:.1} s and letting its disks go {:.1} s; the pool is too slow for a move now, and the move can be tried again",
                 dropped.as_secs_f64(),
-                STILL_AFTER.as_secs(),
+                at_most.as_secs_f64(),
                 saved.saturating_sub(frozen).as_secs_f64(),
                 dropped.saturating_sub(saved).as_secs_f64()
             );
         }
         tokio::time::timeout(
-            STILL_AFTER.saturating_sub(dropped),
+            at_most.saturating_sub(dropped),
             self.send_ahead(id, wanted, to, &layers, &volumes, point),
         )
         .await
         .map_err(|_| {
             anyhow!(
                 "{to} did not take the machine within {} s; it runs on here (its disks were let go after {:.1} s), and the move can be tried again",
-                STILL_AFTER.as_secs(),
+                at_most.as_secs_f64(),
                 dropped.as_secs_f64()
             )
         })??;
@@ -4900,7 +4901,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 left,
                 before,
                 sent.rate(),
-                straight::STILL,
+                straight::aim(wanted.held_still_at_most),
                 straight::SWITCH_FIXED,
                 straight::MOST_ROUNDS,
             );
