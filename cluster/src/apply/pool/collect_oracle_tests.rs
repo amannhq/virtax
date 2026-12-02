@@ -130,6 +130,7 @@ fn state(dice: &mut Dice) -> proto::State {
             2 => Some(Use::Held(proto::segment::Held {
                 by: String::from(dice.of(&NODES)),
                 layer: layer(dice),
+                ..Default::default()
             })),
             _ => Some(Use::Sealed(proto::segment::Sealed { layer: layer(dice) })),
         };

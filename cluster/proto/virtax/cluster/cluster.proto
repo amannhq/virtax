@@ -437,6 +437,11 @@ message Reported {
   // it started.
   message Local {
     repeated StoredLayerName layers = 1;
+    // The incarnation and sequence of the reporting worker's last report the
+    // cluster had agreed when its storage told these layers: a place granted
+    // by a later report is not judged by this Local.
+    uint64 incarnation = 2;
+    uint64 sequence = 3;
   }
   message RoomWanted {
     string node = 1;

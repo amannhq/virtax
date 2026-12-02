@@ -46,6 +46,7 @@ pub fn granted(segment: &Placed, to: &AnyLayer) -> Reporting {
                     r#use: Some(cluster::segment::Use::Held(cluster::segment::Held {
                         by: segment.by.0.clone(),
                         layer: Some(to.clone()),
+                        ..Default::default()
                     })),
                 }),
                 to: Some(to),
@@ -92,8 +93,10 @@ pub fn reporting(change: &Change) -> Reporting {
             on: on.0.clone(),
         }),
         Change::Kept(point) => R::Kept(point.0.clone()),
-        Change::Local(kept) => R::Local(cluster::reported::Local {
+        Change::Local { kept, agreed } => R::Local(cluster::reported::Local {
             layers: kept.iter().filter_map(layer).collect(),
+            incarnation: agreed.0,
+            sequence: agreed.1,
         }),
         Change::DiskReady { disk, size, says } => R::Ready(cluster::ReadyDisk {
             disk: disk.0.clone(),
@@ -315,5 +318,20 @@ mod tests {
             granted(&segment, &AnyLayer::State("p".into())),
             Reporting::Reported(_)
         ));
+    }
+
+    #[test]
+    fn a_local_report_says_where_its_worker_s_agreed_reports_stood() {
+        let Reporting::Reported(reported) = reporting(&Change::Local {
+            kept: vec![AnyLayer::Memory("m-1".into())],
+            agreed: (3, 7),
+        }) else {
+            panic!("a Local is reported");
+        };
+        let Some(cluster::reported::Reported::Local(local)) = reported.reported else {
+            panic!("a Local report");
+        };
+        assert_eq!((local.incarnation, local.sequence), (3, 7));
+        assert_eq!(local.layers.len(), 1);
     }
 }

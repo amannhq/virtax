@@ -43,6 +43,7 @@ fn held(at: u64, by: &str, layer: proto::StoredLayerName) -> proto::Segment {
         r#use: Some(Use::Held(proto::segment::Held {
             by: String::from(by),
             layer: Some(layer),
+            ..Default::default()
         })),
     }
 }
@@ -98,6 +99,8 @@ fn local(state: &mut proto::State, kept: &[proto::StoredLayerName]) -> Outcome {
             10,
             Reported::Local(proto::reported::Local {
                 layers: kept.to_vec(),
+                incarnation: 1,
+                sequence: 9,
             }),
         ),
     )
@@ -201,10 +204,86 @@ fn a_local_report_names_its_worker() {
         change(Change::Reported(proto::Reported {
             reported: Some(Reported::Local(proto::reported::Local {
                 layers: Vec::new(),
+                ..Default::default()
             })),
             ..Default::default()
         })),
     );
     assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
     assert_eq!(holders(&state), [1, 2, 3, 4, 5]);
+}
+
+fn granted(reporter: &str, sequence: u64, at: u64, to: proto::StoredLayerName) -> proto::Change {
+    report(
+        reporter,
+        sequence,
+        Reported::Granted(proto::reported::Granted {
+            granted: Some(proto::Segment {
+                on: String::from("pool"),
+                at,
+                r#use: None,
+            }),
+            to: Some(to),
+            by: String::from("w1"),
+        }),
+    )
+}
+
+fn local_at(sequence: u64, agreed: u64, kept: &[proto::StoredLayerName]) -> proto::Change {
+    report(
+        "w1",
+        sequence,
+        Reported::Local(proto::reported::Local {
+            layers: kept.to_vec(),
+            incarnation: 1,
+            sequence: agreed,
+        }),
+    )
+}
+
+#[test]
+fn a_grant_keeps_where_it_stands_among_its_worker_s_reports() {
+    let mut state = state();
+    let outcome = apply(&mut state, granted("w1", 20, 6, memory("m-new")));
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    let held = state
+        .segments
+        .iter()
+        .find_map(|segment| match &segment.r#use {
+            Some(Use::Held(held)) if segment.at == 6 => Some(held.clone()),
+            _ => None,
+        })
+        .expect("the place is held");
+    assert_eq!((held.incarnation, held.sequence), (1, 20));
+}
+
+#[test]
+fn a_place_granted_after_the_reports_a_local_was_told_at_stays_held_whatever_the_local_names() {
+    let mut state = state();
+    let outcome = apply(&mut state, granted("w1", 20, 6, memory("m-new")));
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    let outcome = apply(&mut state, local_at(21, 19, &[]));
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    assert_eq!(
+        holders(&state),
+        [4, 5, 6],
+        "the grant agreed after the storage told what it keeps stays held, the older half-saved places of w1 are let go"
+    );
+    let outcome = apply(&mut state, local_at(22, 21, &[]));
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    assert_eq!(
+        holders(&state),
+        [4, 5],
+        "a later Local that does not name the layer lets the place go"
+    );
+}
+
+#[test]
+fn a_grant_another_node_reported_for_a_worker_is_never_let_go_by_its_local() {
+    let mut state = state();
+    let outcome = apply(&mut state, granted("ctl", 1, 6, memory("m-other")));
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    let outcome = apply(&mut state, local_at(30, 29, &[]));
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    assert_eq!(holders(&state), [4, 5, 6]);
 }

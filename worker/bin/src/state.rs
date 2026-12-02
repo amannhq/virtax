@@ -412,8 +412,13 @@ pub enum Change {
     },
     /// The layers this worker's storage keeps, as it tells them after it
     /// started: a memory or state layer it holds places for that nothing
-    /// refers to and it does not keep will never be finished.
-    Local(Vec<AnyLayer>),
+    /// refers to and it does not keep will never be finished. `agreed` is
+    /// where this worker's reports stood, agreed, when its storage told it:
+    /// a place granted after that is not judged by it.
+    Local {
+        kept: Vec<AnyLayer>,
+        agreed: (u64, u64),
+    },
     Dropped {
         volumes: Vec<VolumeName>,
         by: NodeName,
@@ -1135,7 +1140,7 @@ impl State {
                 }
                 Ok(())
             }
-            Change::Local(_) => Ok(()),
+            Change::Local { .. } => Ok(()),
             Change::Pushed { layer, through } => {
                 let found = self
                     .layers

@@ -208,6 +208,9 @@ mod local_tests;
 /// What a worker's storage keeps after it started: a memory or state layer
 /// the worker holds places for, that nothing refers to and that its storage
 /// no longer keeps, will never be finished, and its places are free again.
+/// Only the places granted by the worker's reports the cluster had agreed
+/// when its storage told it are judged: a later grant may be of a layer the
+/// storage began after it told.
 pub fn local(state: &mut proto::State, by: &str, local: &proto::reported::Local) -> super::Applied {
     if by.is_empty() {
         return Err(super::malformed(
@@ -219,6 +222,7 @@ pub fn local(state: &mut proto::State, by: &str, local: &proto::reported::Local)
     for segment in &mut state.segments {
         if let Some(Use::Held(held)) = &segment.r#use
             && held.by == by
+            && (held.incarnation, held.sequence) <= (local.incarnation, local.sequence)
             && let Some(layer) = held.layer.as_ref()
             && matches!(layer.name, Some(Name::Memory(_) | Name::State(_)))
             && !referenced.holds(layer)
