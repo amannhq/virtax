@@ -13,9 +13,25 @@ pub type Client = wire::workers_client::WorkersClient<
 
 #[derive(Debug)]
 pub enum Asked {
-    Expect { machine: MachineId, from: NodeName },
+    Expect {
+        machine: MachineId,
+        from: NodeName,
+    },
     Bring(wire::Coming),
-    Forget { machine: MachineId, from: NodeName },
+    Forget {
+        machine: MachineId,
+        from: NodeName,
+    },
+    /// A round's pages from one sender: written by a task of their own, so
+    /// that several senders write at once, and answered with what they held.
+    Pages(Box<Pages>),
+}
+
+#[derive(Debug)]
+pub struct Pages {
+    pub first: wire::PageChunk,
+    pub rest: tonic::Streaming<wire::PageChunk>,
+    pub held: oneshot::Sender<Result<u64, String>>,
 }
 
 #[derive(Debug)]
@@ -92,11 +108,25 @@ impl Workers for Peers {
 
     async fn pages(
         &self,
-        _request: Request<tonic::Streaming<wire::PageChunk>>,
+        request: Request<tonic::Streaming<wire::PageChunk>>,
     ) -> Result<Response<wire::PagesHeld>, Status> {
-        Err(Status::unimplemented(
-            "this worker does not take a moving machine's pages straight yet",
-        ))
+        let mut rest = request.into_inner();
+        let first = rest.message().await?.ok_or_else(|| {
+            Status::invalid_argument("a call of pages carries at least one chunk")
+        })?;
+        let (machine, round) = (first.machine.clone(), first.round);
+        let (held, written) = oneshot::channel();
+        self.ask(Asked::Pages(Box::new(Pages { first, rest, held })))
+            .await?;
+        let bytes = written
+            .await
+            .map_err(|_| Status::unavailable("this worker stopped before it held the pages"))?
+            .map_err(Status::failed_precondition)?;
+        Ok(Response::new(wire::PagesHeld {
+            machine,
+            round,
+            bytes,
+        }))
     }
 
     async fn last(

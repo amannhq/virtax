@@ -32,6 +32,9 @@ const BRINGING: Duration = Duration::from_secs(600);
 const LETTING_GO: Duration = Duration::from_secs(10);
 const WARMING: Duration = Duration::from_secs(120);
 const DROPPING: Duration = Duration::from_secs(60);
+/// How long a worker a machine's pages come to waits for the layers the
+/// pool has of its memory to be brought before it makes its regions.
+const RECEIVING: Duration = Duration::from_secs(60);
 /// How long a worker a machine is handed over to waits for its view to have
 /// the machine's point kept, to bring its state ahead of the agreed move.
 const FETCHING_AHEAD: Duration = Duration::from_secs(10);
@@ -320,6 +323,17 @@ impl Running {
     }
 }
 
+/// The regions a machine on its way here is given while its pages come
+/// straight from the worker it moves from: made over the layers the pool
+/// brought, mapped into the machine's memory, their own layers holding the
+/// pages the rounds sent.
+struct Receiving {
+    regions: Vec<(RegionName, u64)>,
+    /// The frozen layers of the worker it moves from whose pages round 0
+    /// sent: what the regions' own layers here stand for at the carry-on.
+    over: BTreeSet<MemoryLayerName>,
+}
+
 struct Expected {
     from: NodeName,
     nets: Vec<(String, std::net::Ipv4Addr)>,
@@ -376,6 +390,7 @@ struct Shared<C, P> {
     called_off: Mutex<BTreeMap<MachineId, PointId>>,
     bringing: Mutex<BTreeMap<MemoryLayerName, Instant>>,
     merge_failed: Mutex<BTreeMap<MachineId, Instant>>,
+    receiving: tokio::sync::Mutex<BTreeMap<MachineId, Receiving>>,
     longest: usize,
     silences: Silences,
     sent: Mutex<BTreeMap<PointId, Saved>>,
@@ -576,6 +591,7 @@ fn asked_about(asked: &crate::peers::Asked) -> MachineId {
     match asked {
         Asked::Expect { machine, .. } | Asked::Forget { machine, .. } => machine.clone(),
         Asked::Bring(coming) => MachineId::from(coming.machine.as_str()),
+        Asked::Pages(pages) => MachineId::from(pages.first.machine.as_str()),
     }
 }
 
@@ -681,6 +697,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 called_off: Mutex::default(),
                 bringing: Mutex::default(),
                 merge_failed: Mutex::default(),
+                receiving: tokio::sync::Mutex::default(),
                 longest: LONGEST,
                 silences: Silences::default(),
                 sent: Mutex::default(),
@@ -780,10 +797,29 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 }
             };
             if let Some(asking) = asking {
-                self.asks
-                    .entry(asked_about(&asking.asked))
-                    .or_default()
-                    .push_back(asking);
+                let crate::peers::Asking {
+                    asked,
+                    answer,
+                    since,
+                } = asking;
+                match asked {
+                    crate::peers::Asked::Pages(pages) => {
+                        let _ = answer.send(Ok(()));
+                        let shared = Arc::clone(&self.shared);
+                        let crate::peers::Pages { first, rest, held } = *pages;
+                        tokio::spawn(async move {
+                            let written = shared.take_pages(first, rest).await;
+                            let _ = held.send(written.map_err(|error| format!("{error:#}")));
+                        });
+                    }
+                    asked => self.asks.entry(asked_about(&asked)).or_default().push_back(
+                        crate::peers::Asking {
+                            asked,
+                            answer,
+                            since,
+                        },
+                    ),
+                }
             }
         }
     }
@@ -1799,6 +1835,185 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// whole yet. It is called only once the report that names them is
     /// registered, so the cluster never agrees one whole while nothing names
     /// it.
+    /// Writes one sender's pages of a round into the machine's memory here,
+    /// making its regions first when they are not made yet, and says how many
+    /// bytes the call carried.
+    async fn take_pages(
+        &self,
+        first: crate::proto::PageChunk,
+        mut rest: tonic::Streaming<crate::proto::PageChunk>,
+    ) -> anyhow::Result<u64> {
+        let id = MachineId::from(first.machine.as_str());
+        let round = first.round;
+        let started = Instant::now();
+        self.receive(&id).await?;
+        if round == 0
+            && !first.over.is_empty()
+            && let Some(receiving) = self.receiving.lock().await.get_mut(&id)
+        {
+            receiving
+                .over
+                .insert(MemoryLayerName::from(first.over.as_str()));
+        }
+        let memory = memory_name(&id);
+        let mut bytes = 0;
+        let mut next = Some(first);
+        loop {
+            let chunk = match next.take() {
+                Some(chunk) => chunk,
+                None => match rest.message().await? {
+                    Some(chunk) => chunk,
+                    None => break,
+                },
+            };
+            if chunk.data.is_empty() {
+                self.parts.memory.zero(&memory, chunk.at, chunk.zeros)?;
+                bytes += chunk.zeros;
+            } else {
+                self.parts.memory.write(&memory, chunk.at, &chunk.data)?;
+                bytes += chunk.data.len() as u64;
+            }
+        }
+        tracing::info!(%id, round, bytes, took_us = started.elapsed().as_micros(), "a round's pages from one sender are held");
+        Ok(bytes)
+    }
+
+    /// The machine's regions here for its pages, made over the layers of its
+    /// memory the pool has and this worker brought, and mapped into its
+    /// memory at their places.
+    async fn receive(&self, id: &MachineId) -> anyhow::Result<()> {
+        let mut receiving = self.receiving.lock().await;
+        if receiving.contains_key(id) {
+            return Ok(());
+        }
+        if !lock(&self.expecting).contains_key(id) {
+            bail!("no machine {id} is on its way here");
+        }
+        let started = Instant::now();
+        let regions: Vec<Region> = self
+            .parts
+            .cluster
+            .state()
+            .machines
+            .get(id)
+            .map(|machine| machine.regions.clone())
+            .unwrap_or_default();
+        if regions.is_empty() {
+            bail!("the cluster does not know the regions of machine {id}'s memory");
+        }
+        let under = |region: &Region| -> Vec<MemoryLayerName> {
+            region.layers[..region.layers.len().saturating_sub(1)].to_vec()
+        };
+        let brought = tokio::time::timeout(RECEIVING, async {
+            loop {
+                let lacking = regions
+                    .iter()
+                    .flat_map(under)
+                    .any(|layer| self.parts.memory.held(&layer).is_err());
+                if !lacking {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if brought.is_err() {
+            bail!(
+                "the layers of machine {id}'s memory the pool has are not brought here within {} s",
+                RECEIVING.as_secs()
+            );
+        }
+        let memory = memory_name(id);
+        let mut made = Vec::new();
+        for region in &regions {
+            let own = MemoryLayerName::from(fresh(&id.0));
+            let region_made = self
+                .parts
+                .memory
+                .create(region.size, &under(region), &own)?;
+            self.parts
+                .memory
+                .map(&region_made.name, &memory, region.at)?;
+            made.push((region_made.name, region.at));
+        }
+        tracing::info!(%id, regions = made.len(), took_us = started.elapsed().as_micros(), "the regions for a coming machine's pages are made");
+        receiving.insert(
+            id.clone(),
+            Receiving {
+                regions: made,
+                over: BTreeSet::new(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Lets go of what was made here for a coming machine's pages.
+    async fn stop_receiving(&self, id: &MachineId) {
+        let Some(received) = self.receiving.lock().await.remove(id) else {
+            return;
+        };
+        self.parts.memory.unmap(&memory_name(id));
+        for (region, _) in &received.regions {
+            if let Err(error) = self.parts.memory.remove(region) {
+                tracing::warn!(%id, %region, "a region made for a coming machine's pages is not removed: {error:#}");
+            }
+        }
+    }
+
+    /// The regions a machine carried on here is made of, with what its pages
+    /// sent straight stand for in place: each region made for its pages is
+    /// frozen where it is, so that its own layer, which holds them, becomes a
+    /// layer of its own here, and that layer takes the place in `regions` of
+    /// the frozen layer of the worker it moved from whose pages round 0 sent.
+    /// That layer is then not brought from the pool. Without one named, the
+    /// regions made for its pages are let go, and `regions` stay as they are.
+    async fn carry_rounds(&self, id: &MachineId, regions: &[Region]) -> Vec<Region> {
+        let received = self.receiving.lock().await.remove(id);
+        let Some(received) = received else {
+            return regions.to_vec();
+        };
+        let started = Instant::now();
+        self.parts.memory.unmap(&memory_name(id));
+        let mut sent: BTreeMap<u64, MemoryLayerName> = BTreeMap::new();
+        for (region, at) in &received.regions {
+            if !received.over.is_empty() {
+                match self
+                    .parts
+                    .memory
+                    .freeze(region, &MemoryLayerName::from(fresh(&id.0)))
+                {
+                    Ok(frozen) => {
+                        if let Some(layer) = frozen.under.last() {
+                            sent.insert(*at, layer.clone());
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%id, %region, "the pages sent straight are not kept: {error:#}");
+                    }
+                }
+            }
+            if let Err(error) = self.parts.memory.remove(region) {
+                tracing::warn!(%id, %region, "a region made for a coming machine's pages is not removed: {error:#}");
+            }
+        }
+        let regions: Vec<Region> = regions
+            .iter()
+            .map(|region| {
+                let mut region = region.clone();
+                if let Some(own) = sent.get(&region.at) {
+                    for layer in &mut region.layers {
+                        if received.over.contains(layer) {
+                            *layer = own.clone();
+                        }
+                    }
+                }
+                region
+            })
+            .collect();
+        tracing::info!(%id, layers = sent.len(), took_us = started.elapsed().as_micros(), "the pages sent straight stand in place of the layers they were sent from");
+        regions
+    }
+
     /// Has the storage server bring the state of `point`, which a machine
     /// handed over to this worker is carried on from, as soon as this
     /// worker's view has it kept, while the cluster has yet to agree that the
@@ -1988,6 +2203,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 self.forget_coming(&machine, &from).await;
                 Ok(())
             }
+            Asked::Pages(_) => bail!("a machine's pages are written by a task of their own"),
         }
     }
 
@@ -2093,6 +2309,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 
     async fn forget_coming(&mut self, id: &MachineId, from: &NodeName) {
+        self.stop_receiving(id).await;
         let removed = lock(&self.expecting).remove(id);
         let Some(expected) = removed else {
             return;
@@ -2720,12 +2937,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         layers: &[MemoryLayerName],
     ) -> anyhow::Result<()> {
         let node = self.node();
+        let memory = Arc::clone(&self.parts.memory);
         self.in_view(id, "its memory to be in the pool", |state| {
-            layers.iter().all(|layer| {
-                state
-                    .memory
-                    .get(layer)
-                    .is_some_and(|found| found.here.contains(&node) || found.whole)
+            layers.iter().all(|layer| match state.memory.get(layer) {
+                Some(found) => found.here.contains(&node) || found.whole,
+                None => memory.held(layer).is_ok(),
             })
         })
         .await?;
@@ -2794,6 +3010,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 Some(_) => Some(Err(anyhow!(
                     "its memory is neither on this worker nor in the pool yet"
                 ))),
+                None if self.parts.memory.held(layer).is_ok() => None,
                 None => Some(Err(anyhow!("a part of its memory is known nowhere"))),
             })
             .collect::<anyhow::Result<_>>()?;
@@ -2899,16 +3116,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         }
         let regions: Vec<Region> = match &from {
-            Some(taken) => taken.memory.clone(),
-            None => vec![Region {
-                at: 0,
-                size: wanted.most().memory,
-                layers: Vec::new(),
-            }],
+            Some(taken) => self.carry_rounds(id, &taken.memory).await,
+            None => {
+                self.stop_receiving(id).await;
+                vec![Region {
+                    at: 0,
+                    size: wanted.most().memory,
+                    layers: Vec::new(),
+                }]
+            }
         };
-        if let Some(taken) = &from {
-            let layers: Vec<MemoryLayerName> = taken
-                .memory
+        if from.is_some() {
+            let layers: Vec<MemoryLayerName> = regions
                 .iter()
                 .flat_map(|region| region.layers.iter().cloned())
                 .collect();
