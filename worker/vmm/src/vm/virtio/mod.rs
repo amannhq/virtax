@@ -3,6 +3,7 @@ pub mod block;
 pub mod mem;
 pub mod net;
 pub mod pmem;
+mod ring;
 pub mod tap;
 pub mod vhost_user;
 pub mod vsock;
