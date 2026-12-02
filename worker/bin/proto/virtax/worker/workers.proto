@@ -101,9 +101,9 @@ message PageChunk {
   bytes data = 4;
   // Instead of data: this many bytes from `at` are all zeros, and only named.
   uint64 zeros = 5;
-  // In the first chunk of round 0 only: the source's frozen layer whose pages
-  // round 0 sends, which the pages kept on the worker the machine moves to
-  // stand for.
+  // In the first chunk of round 0 only: the source's frozen layers whose pages
+  // round 0 sends, one per region of the machine's memory, joined by commas,
+  // which the pages kept on the worker the machine moves to stand for.
   string over = 6;
 }
 

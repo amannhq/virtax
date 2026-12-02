@@ -1875,9 +1875,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             && !first.over.is_empty()
             && let Some(receiving) = self.receiving.lock().await.get_mut(&id)
         {
-            receiving
-                .over
-                .insert(MemoryLayerName::from(first.over.as_str()));
+            receiving.over.extend(
+                first
+                    .over
+                    .split(',')
+                    .filter(|name| !name.is_empty())
+                    .map(MemoryLayerName::from),
+            );
         }
         let memory = memory_name(&id);
         let mut bytes = 0;

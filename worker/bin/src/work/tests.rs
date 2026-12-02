@@ -127,6 +127,7 @@ mod machines;
 mod pages;
 mod pool;
 mod reaching;
+mod regions;
 mod services;
 mod stocking;
 mod straight;
