@@ -36,6 +36,8 @@ const DROPPING: Duration = Duration::from_secs(60);
 const RUNNING_HERE: Duration = Duration::from_secs(10);
 /// How long a worker a machine's pages come to waits for the layers the
 /// pool has of its memory to be brought before it makes its regions.
+/// How long a moved machine's carry-on is kept for its run's answer to tell.
+const ARRIVALS: Duration = Duration::from_secs(60);
 /// How long a carry-on waits for the vmm kept for a moved machine to be
 /// built ahead, before it takes and starts the machine instead.
 const PREPARING: Duration = Duration::from_secs(10);
@@ -345,6 +347,23 @@ struct Receiving {
     over: BTreeSet<MemoryLayerName>,
 }
 
+/// A moved machine's carry-on here: when this worker's view showed it moved
+/// here, and when it ran, restored into the vmm built ahead or taken.
+struct Arrival {
+    seen: Instant,
+    ran: Instant,
+    restored: bool,
+}
+
+/// Microseconds from `from` to `to`, below zero when `to` came first.
+fn signed_us(from: Instant, to: Instant) -> i64 {
+    let us = |duration: Duration| i64::try_from(duration.as_micros()).unwrap_or(i64::MAX);
+    match to.checked_duration_since(from) {
+        Some(after) => us(after),
+        None => -us(from.duration_since(to)),
+    }
+}
+
 /// Whether the vmm kept for a coming machine was built ahead for it, so that
 /// its carry-on only restores its state into it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -416,6 +435,10 @@ struct Shared<C, P> {
     bringing: Mutex<BTreeMap<MemoryLayerName, Instant>>,
     merge_failed: Mutex<BTreeMap<MachineId, Instant>>,
     receiving: tokio::sync::Mutex<BTreeMap<MachineId, Receiving>>,
+    /// When this worker's view showed each machine whose last came straight
+    /// as moved here, and when it then ran here, and how: until its run is
+    /// answered.
+    arrivals: Mutex<BTreeMap<MachineId, Arrival>>,
     longest: usize,
     silences: Silences,
     sent: Mutex<BTreeMap<PointId, Saved>>,
@@ -725,6 +748,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 bringing: Mutex::default(),
                 merge_failed: Mutex::default(),
                 receiving: tokio::sync::Mutex::default(),
+                arrivals: Mutex::default(),
                 longest: LONGEST,
                 silences: Silences::default(),
                 sent: Mutex::default(),
@@ -1016,6 +1040,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .map(|(id, _)| id.clone())
             .collect();
         lock(&self.shared.expecting).retain(|id, _| !present.contains(id));
+        lock(&self.shared.arrivals).retain(|_, arrival| arrival.ran.elapsed() < ARRIVALS);
         let here: BTreeSet<MachineId> = state.here(&node).map(|(id, _)| id.clone()).collect();
         self.shared
             .parts
@@ -2259,7 +2284,19 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             );
         }
         let ran = started.elapsed();
-        tracing::info!(%id, ran_us = ran.as_micros(), "a moved machine runs here, as it was told");
+        match lock(&self.arrivals).remove(id) {
+            Some(arrival) => tracing::info!(
+                %id,
+                ran_us = ran.as_micros(),
+                told_to_seen_us = signed_us(started, arrival.seen),
+                seen_to_ran_us = signed_us(arrival.seen, arrival.ran),
+                restored = arrival.restored,
+                "a moved machine runs here, as it was told"
+            ),
+            None => {
+                tracing::info!(%id, ran_us = ran.as_micros(), "a moved machine runs here, as it was told");
+            }
+        }
         Ok(u64::try_from(ran.as_micros()).unwrap_or(u64::MAX))
     }
 
@@ -3420,6 +3457,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         id: &MachineId,
         wanted: &Machine,
     ) -> anyhow::Result<()> {
+        let seen = Instant::now();
         let mut adopted = None;
         let mut prepared = None;
         let from = match &wanted.from {
@@ -3475,6 +3513,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 lock(&self.lives).insert(disk.volume.clone(), live);
             }
         }
+        let straight = adopted.is_some();
         let held = match adopted {
             Some(held) => held,
             None => self.make_or_bring(id, wanted, from.as_ref()).await?,
@@ -3500,6 +3539,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             _ => None,
         };
+        let restored_here = restored.is_some();
         let taken = match restored {
             Some(running) => Ok(running),
             None => {
@@ -3520,6 +3560,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
                 self.sockets_insert(id, &running.socket);
                 self.running = Some(running);
+                if straight {
+                    let ran = Instant::now();
+                    tracing::info!(%id, seen_to_ran_us = signed_us(seen, ran), restored = restored_here, "a machine whose last came straight runs here");
+                    lock(&self.shared.arrivals).insert(
+                        id.clone(),
+                        Arrival {
+                            seen,
+                            ran,
+                            restored: restored_here,
+                        },
+                    );
+                }
                 self.parts.cluster.register(Change::Regions {
                     machine: id.clone(),
                     regions: held.regions.iter().map(HeldRegion::region).collect(),
