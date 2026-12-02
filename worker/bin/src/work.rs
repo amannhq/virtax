@@ -32,6 +32,8 @@ const BRINGING: Duration = Duration::from_secs(600);
 const LETTING_GO: Duration = Duration::from_secs(10);
 const WARMING: Duration = Duration::from_secs(120);
 const DROPPING: Duration = Duration::from_secs(60);
+/// How long a moved machine's run waits for it to run here.
+const RUNNING_HERE: Duration = Duration::from_secs(10);
 /// How long a worker a machine's pages come to waits for the layers the
 /// pool has of its memory to be brought before it makes its regions.
 const RECEIVING: Duration = Duration::from_secs(60);
@@ -328,7 +330,10 @@ impl Running {
 /// brought, mapped into the machine's memory, their own layers holding the
 /// pages the rounds sent.
 struct Receiving {
-    regions: Vec<(RegionName, u64)>,
+    regions: Vec<HeldRegion>,
+    /// The machine's state, once its last came: it is then carried on from
+    /// these regions as they are, with this state.
+    state: Option<Saved>,
     /// The frozen layers of the worker it moves from whose pages round 0
     /// sent: what the regions' own layers here stand for at the carry-on.
     over: BTreeSet<MemoryLayerName>,
@@ -592,6 +597,8 @@ fn asked_about(asked: &crate::peers::Asked) -> MachineId {
         Asked::Expect { machine, .. } | Asked::Forget { machine, .. } => machine.clone(),
         Asked::Bring(coming) => MachineId::from(coming.machine.as_str()),
         Asked::Pages(pages) => MachineId::from(pages.first.machine.as_str()),
+        Asked::Last(last) => MachineId::from(last.first.machine.as_str()),
+        Asked::Run { machine, .. } => machine.clone(),
     }
 }
 
@@ -810,6 +817,23 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         tokio::spawn(async move {
                             let written = shared.take_pages(first, rest).await;
                             let _ = held.send(written.map_err(|error| format!("{error:#}")));
+                        });
+                    }
+                    crate::peers::Asked::Last(last) => {
+                        let _ = answer.send(Ok(()));
+                        let shared = Arc::clone(&self.shared);
+                        let crate::peers::Last { first, rest, ready } = *last;
+                        tokio::spawn(async move {
+                            let readied = shared.take_last(first, rest).await;
+                            let _ = ready.send(readied.map_err(|error| format!("{error:#}")));
+                        });
+                    }
+                    crate::peers::Asked::Run { machine, ran } => {
+                        let _ = answer.send(Ok(()));
+                        let shared = Arc::clone(&self.shared);
+                        tokio::spawn(async move {
+                            let done = shared.runs_here(&machine).await;
+                            let _ = ran.send(done.map_err(|error| format!("{error:#}")));
                         });
                     }
                     asked => self.asks.entry(asked_about(&asked)).or_default().push_back(
@@ -1934,13 +1958,20 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             self.parts
                 .memory
                 .map(&region_made.name, &memory, region.at)?;
-            made.push((region_made.name, region.at));
+            made.push(HeldRegion {
+                name: region_made.name,
+                at: region.at,
+                size: region.size,
+                under: region_made.under,
+                own: region_made.own,
+            });
         }
         tracing::info!(%id, regions = made.len(), took_us = started.elapsed().as_micros(), "the regions for a coming machine's pages are made");
         receiving.insert(
             id.clone(),
             Receiving {
                 regions: made,
+                state: None,
                 over: BTreeSet::new(),
             },
         );
@@ -1953,11 +1984,107 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             return;
         };
         self.parts.memory.unmap(&memory_name(id));
-        for (region, _) in &received.regions {
+        for region in &received.regions {
+            let region = &region.name;
             if let Err(error) = self.parts.memory.remove(region) {
                 tracing::warn!(%id, %region, "a region made for a coming machine's pages is not removed: {error:#}");
             }
         }
+    }
+
+    /// Takes the last of a moving machine while it is held still where it
+    /// ran: its last pages written into its regions here, and its state kept
+    /// for the carry-on. Says how long that took, in microseconds.
+    async fn take_last(
+        &self,
+        first: crate::proto::LastChunk,
+        mut rest: tonic::Streaming<crate::proto::LastChunk>,
+    ) -> anyhow::Result<u64> {
+        let started = Instant::now();
+        let id = MachineId::from(first.machine.as_str());
+        if first.state.is_empty() {
+            bail!("the last of machine {id} carries no state");
+        }
+        self.receive(&id).await?;
+        let made = started.elapsed();
+        let memory = memory_name(&id);
+        let state = Saved(first.state.clone());
+        let mut bytes = 0;
+        let mut next = Some(first);
+        loop {
+            let chunk = match next.take() {
+                Some(chunk) => chunk,
+                None => match rest.message().await? {
+                    Some(chunk) => chunk,
+                    None => break,
+                },
+            };
+            if !chunk.data.is_empty() {
+                self.parts.memory.write(&memory, chunk.at, &chunk.data)?;
+                bytes += chunk.data.len() as u64;
+            } else if chunk.zeros > 0 {
+                self.parts.memory.zero(&memory, chunk.at, chunk.zeros)?;
+                bytes += chunk.zeros;
+            }
+        }
+        let written = started.elapsed();
+        match self.receiving.lock().await.get_mut(&id) {
+            Some(receiving) => receiving.state = Some(state),
+            None => bail!("the move of machine {id} was called off while its last came"),
+        }
+        let ready = started.elapsed();
+        tracing::info!(%id, bytes, regions_us = made.as_micros(), written_us = written.as_micros(), ready_us = ready.as_micros(), "the last of a moving machine is here: it is ready to run");
+        Ok(u64::try_from(ready.as_micros()).unwrap_or(u64::MAX))
+    }
+
+    /// Answers a move's run once the machine runs here, or is paused here as
+    /// it was wanted: in microseconds from being told.
+    async fn runs_here(&self, id: &MachineId) -> anyhow::Result<u64> {
+        let started = Instant::now();
+        let node = self.node();
+        let mut changes = self.parts.cluster.changes();
+        let ran = tokio::time::timeout(RUNNING_HERE, async {
+            loop {
+                let here = self
+                    .parts
+                    .cluster
+                    .state()
+                    .machines
+                    .get(id)
+                    .is_some_and(|machine| {
+                        machine.on.as_ref() == Some(&node)
+                            && matches!(machine.phase, Phase::Running | Phase::Paused)
+                    });
+                if here {
+                    return;
+                }
+                if changes.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await;
+        if ran.is_err() {
+            bail!(
+                "machine {id} does not run here within {} s of being told",
+                RUNNING_HERE.as_secs()
+            );
+        }
+        let ran = started.elapsed();
+        tracing::info!(%id, ran_us = ran.as_micros(), "a moved machine runs here, as it was told");
+        Ok(u64::try_from(ran.as_micros()).unwrap_or(u64::MAX))
+    }
+
+    /// The regions and the state of a machine whose last came straight, taken
+    /// out of what was made for its pages, for its carry-on here.
+    async fn last_here(&self, id: &MachineId) -> Option<(Saved, Vec<HeldRegion>)> {
+        let mut receiving = self.receiving.lock().await;
+        if receiving.get(id).is_none_or(|found| found.state.is_none()) {
+            return None;
+        }
+        let received = receiving.remove(id)?;
+        self.parts.memory.unmap(&memory_name(id));
+        Some((received.state?, received.regions))
     }
 
     /// The regions a machine carried on here is made of, with what its pages
@@ -1975,7 +2102,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let started = Instant::now();
         self.parts.memory.unmap(&memory_name(id));
         let mut sent: BTreeMap<u64, MemoryLayerName> = BTreeMap::new();
-        for (region, at) in &received.regions {
+        for HeldRegion {
+            name: region, at, ..
+        } in &received.regions
+        {
             if !received.over.is_empty() {
                 match self
                     .parts
@@ -2202,6 +2332,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Asked::Forget { machine, from } => {
                 self.forget_coming(&machine, &from).await;
                 Ok(())
+            }
+            Asked::Last(_) | Asked::Run { .. } => {
+                bail!("a moving machine's last and its run are handled by tasks of their own")
             }
             Asked::Pages(_) => bail!("a machine's pages are written by a task of their own"),
         }
@@ -3076,6 +3209,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         id: &MachineId,
         wanted: &Machine,
     ) -> anyhow::Result<()> {
+        let mut adopted = None;
         let from = match &wanted.from {
             Some(point) => {
                 self.in_view(Some(id), &format!("point {point} to be taken"), |state| {
@@ -3098,14 +3232,26 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .ok_or_else(|| {
                         anyhow!("it starts from point {point}, which has not been taken yet")
                     })?;
-                if taken.on != self.shared.node() {
-                    taken.state = self.fetch_whole(Some(id), point).await?;
+                match self.last_here(id).await {
+                    Some((last, regions)) => {
+                        taken.state = last;
+                        adopted = Some(self.adopt(id, wanted, regions)?);
+                    }
+                    None if taken.on != self.shared.node() => {
+                        taken.state = self.fetch_whole(Some(id), point).await?;
+                    }
+                    None => {}
                 }
                 Some(taken)
             }
             None => None,
         };
-        self.warm(&wanted.disks).await?;
+        if let Err(error) = self.warm(&wanted.disks).await {
+            if adopted.is_some() {
+                self.give_up_machine(id, Leaving::Stays).await?;
+            }
+            return Err(error);
+        }
         for disk in &wanted.disks {
             if let Some(live) = state
                 .volumes
@@ -3115,31 +3261,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 lock(&self.lives).insert(disk.volume.clone(), live);
             }
         }
-        let regions: Vec<Region> = match &from {
-            Some(taken) => self.carry_rounds(id, &taken.memory).await,
-            None => {
-                self.stop_receiving(id).await;
-                vec![Region {
-                    at: 0,
-                    size: wanted.most().memory,
-                    layers: Vec::new(),
-                }]
-            }
-        };
-        if from.is_some() {
-            let layers: Vec<MemoryLayerName> = regions
-                .iter()
-                .flat_map(|region| region.layers.iter().cloned())
-                .collect();
-            self.bring(Some(id), &layers).await?;
-        }
-        let made = self.make(id, wanted, &regions);
-        let held = match made {
-            Ok(held) => held,
-            Err(error) => {
-                self.give_up_machine(id, Leaving::Stays).await?;
-                return Err(error);
-            }
+        let held = match adopted {
+            Some(held) => held,
+            None => self.make_or_bring(id, wanted, from.as_ref()).await?,
         };
         let taken = self
             .take(
@@ -3169,6 +3293,69 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 Err(error)
             }
         }
+    }
+
+    /// The machine's regions made here for its start: over the layers of
+    /// the point it starts from, brought from the pool when this worker lacks
+    /// them, with what its pages sent straight stand in place of; or one empty
+    /// region of its memory's size.
+    async fn make_or_bring(
+        &mut self,
+        id: &MachineId,
+        wanted: &Machine,
+        from: Option<&Taken>,
+    ) -> anyhow::Result<HeldMachine> {
+        let regions: Vec<Region> = match from {
+            Some(taken) => self.carry_rounds(id, &taken.memory).await,
+            None => {
+                self.stop_receiving(id).await;
+                vec![Region {
+                    at: 0,
+                    size: wanted.most().memory,
+                    layers: Vec::new(),
+                }]
+            }
+        };
+        if from.is_some() {
+            let layers: Vec<MemoryLayerName> = regions
+                .iter()
+                .flat_map(|region| region.layers.iter().cloned())
+                .collect();
+            self.bring(Some(id), &layers).await?;
+        }
+        match self.make(id, wanted, &regions) {
+            Ok(held) => Ok(held),
+            Err(error) => {
+                self.give_up_machine(id, Leaving::Stays).await?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Takes as the machine's own the regions made here for its pages, which
+    /// hold its memory as its last left it, mapped into its memory already.
+    fn adopt(
+        &mut self,
+        id: &MachineId,
+        wanted: &Machine,
+        regions: Vec<HeldRegion>,
+    ) -> anyhow::Result<HeldMachine> {
+        {
+            let mut held = lock(&self.held);
+            let entry = held.0.entry(id.clone()).or_default();
+            entry.volumes = wanted
+                .disks
+                .iter()
+                .map(|disk| disk.volume.clone())
+                .collect();
+            entry.regions.extend(regions);
+        }
+        for net in &wanted.shape.nets {
+            self.tap(id, net)?;
+        }
+        let held = lock(&self.held).0.get(id).cloned().unwrap_or_default();
+        self.keep_held();
+        Ok(held)
     }
 
     fn make(

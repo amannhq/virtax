@@ -122,6 +122,7 @@ mod disks;
 mod handover;
 mod hibernation;
 mod lacking;
+mod last;
 mod machines;
 mod pages;
 mod pool;
@@ -298,6 +299,7 @@ impl Memory for FakeMemory {
 struct Held {
     holding: Option<(machine::Machine, i32)>,
     taken_with_state: bool,
+    taken_state: Option<Vec<u8>>,
     did: Vec<Did>,
     ran: bool,
     held_taps: Vec<String>,
@@ -543,6 +545,11 @@ impl Vmm for FakeVmm {
                 .fittings
                 .as_ref()
                 .is_some_and(|fittings| fittings.state.is_some());
+            held.taken_state = request
+                .fittings
+                .as_ref()
+                .and_then(|fittings| fittings.state.as_ref())
+                .map(|state| state.bytes.clone());
             let machine = request
                 .machine
                 .as_ref()
@@ -928,6 +935,16 @@ impl FakeProcesses {
             .values()
             .filter(|(_, vmm)| vmm.0.lock().unwrap().ran)
             .count()
+    }
+
+    /// The states the vmms took their machines with.
+    fn taken_states(&self) -> Vec<Vec<u8>> {
+        self.running
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|(_, vmm)| vmm.0.lock().unwrap().taken_state.clone())
+            .collect()
     }
 
     fn taken_with_state(&self) -> usize {
