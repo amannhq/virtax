@@ -4810,8 +4810,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
         }
+        let regions: Vec<(RegionName, u64, u64)> = held
+            .regions
+            .iter()
+            .map(|region| (region.name.clone(), region.at, region.size))
+            .collect();
         let reader = memory
-            .reader(&memory_name(id))
+            .reading(&memory_name(id), &regions)
             .context("the machine's memory cannot be read to be sent")?;
         let Some(peer) = peer else {
             return self.saved_before_rounds(id, &frozen).await;
@@ -4849,6 +4854,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 sent_bytes = sent.data,
                 zero_bytes = sent.zeros,
                 ms = sent.took.as_millis(),
+                read_us = reader.took().as_micros(),
                 mb_per_s = format!("{:.0}", sent.rate() / 1e6),
                 left_bytes = left,
                 "a round of the move went straight to the other worker"
