@@ -131,6 +131,7 @@ async fn machine(
     let network = NetworkClient::with_interceptor(api.clone(), proof.clone())
         .create(network::CreateRequest {
             described: named("front"),
+            range: None,
         })
         .await
         .expect("the machine is made")
@@ -406,6 +407,7 @@ async fn ports_gateways_zones_and_hosts_are_kept_by_the_cluster_and_refused_as_t
             from: None,
             proxy_protocol: None,
             described: named("app"),
+            wakes: None,
         };
         let made = hosts.create(creating()).await.unwrap().into_inner();
         assert_eq!(made.mode, Mode::Http as i32);

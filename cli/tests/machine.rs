@@ -97,6 +97,7 @@ fn placed() -> Placed {
         labels: HashMap::from([("team".to_owned(), "web".to_owned())]),
         tags: Vec::new(),
         made: None,
+        held_still_at_most: None,
     }
 }
 

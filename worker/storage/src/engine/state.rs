@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::mem::DropGuard;
+use std::sync::PoisonError;
 
 use super::EngineError;
 use super::cluster::{AnyLayer, PointId, SeenFile, Told};
@@ -25,6 +27,16 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let started = std::time::Instant::now();
         let any = AnyLayer::State(point.clone());
+        self.keeping
+            .lock()
+            .map_err(|_| EngineError::Stopped)?
+            .insert(point.clone());
+        let _keeping = DropGuard::new(point, |point| {
+            self.keeping
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(point);
+        });
         let len = state.len() as u64;
         if len > MAX_STATE {
             return Err(EngineError::Invalid(format!(
@@ -48,16 +60,42 @@ impl Engine {
         let state_bytes = len.next_multiple_of(BLOCK_U64);
         let assets_bytes = assets.as_ref().map_or(0, |(_, bytes)| bytes.len() as u64);
         let layout = self.state_layout();
+        let mut strays = found.stray_places(&self.shared.pools)?;
         let mut places = found.state;
         for ordinal in 0..layout.segments_for(BLOCK_U64 + state_bytes + assets_bytes) {
             if let Entry::Vacant(vacant) = places.entry(ordinal) {
-                let segment = self.shared.cluster.segment(any.clone())?;
-                vacant.insert(self.shared.pools.take(
-                    segment,
-                    SegmentKind::State,
-                    ordinal,
-                    &any,
-                )?);
+                let place = match strays.pop() {
+                    Some(stray) => {
+                        match self.shared.pools.retake(
+                            stray.clone(),
+                            SegmentKind::State,
+                            ordinal,
+                            &any,
+                        ) {
+                            Ok(place) => place,
+                            Err(error) => {
+                                strays.push(stray);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    None => {
+                        let segment = self.shared.cluster.segment(any.clone())?;
+                        let granted = self.shared.pools.place(&segment)?;
+                        match self
+                            .shared
+                            .pools
+                            .take(segment, SegmentKind::State, ordinal, &any)
+                        {
+                            Ok(place) => place,
+                            Err(error) => {
+                                strays.push(granted);
+                                return Err(error);
+                            }
+                        }
+                    }
+                };
+                vacant.insert(place);
             }
         }
         let mut stream = StateHeader {
@@ -89,6 +127,7 @@ impl Engine {
             }
         }
         tracing::info!(%point, bytes = len, assets = ?seen.map(|seen| &seen.assets), assets_bytes, segments = places.len(), took = ?started.elapsed(), "a point's state is in the pool");
+        self.give_back_unused(&any, &strays);
         self.shared.tell(Told::Kept(point.clone()));
         Ok(())
     }

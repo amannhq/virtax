@@ -33,6 +33,7 @@ message CreateRequest {
   virtax.machine.AddressBlocks from = 5;
   optional bool proxy_protocol = 6;
   virtax.machine.Described described = 7;
+  optional bool wakes = 8;
 }
 
 message GetRequest {

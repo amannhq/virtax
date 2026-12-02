@@ -198,8 +198,11 @@ message TellSaving {
 // Segments of a live layer's log that nothing reads any more: the worker
 // reports them to the cluster, which may hand them out again.
 message TellGivenBack {
-  string layer = 1;
+  // The layer when it is a disk layer, for a reader that does not read
+  // `layer` yet: a reader takes `layer` when it is there.
+  string disk = 1;
   repeated Segment segments = 2;
+  AnyLayer layer = 3;
 }
 
 message VolumeAnswer {

@@ -2,6 +2,7 @@ use super::*;
 
 mod prepared;
 mod unfrozen;
+mod unsaved;
 
 /// A worker a machine is moving to, with the machine expected and its regions
 /// known: what each test of a move's last starts from.
@@ -23,6 +24,13 @@ async fn coming() -> Coming {
 /// As [`coming`], with the worker it moves from telling how the machine is
 /// built there.
 async fn coming_built(built: Option<vmm::AsBuilt>) -> Coming {
+    coming_shaped(built, |_| {}).await
+}
+
+/// As [`coming_built`], with the cluster's state shaped further before the
+/// machine is expected.
+async fn coming_shaped(built: Option<vmm::AsBuilt>, shape: impl FnOnce(&mut State)) -> Coming {
+    let mut shape = Some(shape);
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -147,6 +155,9 @@ async fn coming_built(built: Option<vmm::AsBuilt>) -> Coming {
                     size: 64 * MIB,
                     layers: vec!["m.base".into(), "m.own".into()],
                 }];
+            }
+            if let Some(shape) = shape.take() {
+                shape(state);
             }
         })
         .unwrap();

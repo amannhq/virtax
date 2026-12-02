@@ -61,9 +61,9 @@ impl OneSave {
 
 /// What the pool holds of a layer of memory.
 enum InThePool {
-    Nothing,
-    Whole,
-    Begun(BTreeMap<u32, PoolPlace>),
+    Nothing(Vec<PoolPlace>),
+    Whole(Vec<PoolPlace>),
+    Begun(BTreeMap<u32, PoolPlace>, Vec<PoolPlace>),
 }
 const MAX_INDEX: u64 = 1 << 30;
 
@@ -278,18 +278,20 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let _saving = self.working_on(layer, InUse::Saved)?;
         let begun = match self.in_the_pool(layer)? {
-            InThePool::Whole => {
+            InThePool::Whole(strays) => {
                 tracing::info!(%layer, "a layer of memory is whole in the pool already; it is not saved again");
-                self.shared
-                    .tell(Told::Whole(AnyLayer::Memory(layer.clone())));
+                let any = AnyLayer::Memory(layer.clone());
+                self.give_back_unused(&any, &strays);
+                self.shared.tell(Told::Whole(any));
                 return Ok(());
             }
-            InThePool::Begun(places) => places,
-            InThePool::Nothing => BTreeMap::new(),
+            InThePool::Begun(places, strays) => (places, strays),
+            InThePool::Nothing(strays) => (BTreeMap::new(), strays),
         };
+        let (begun, mut strays) = begun;
         let mut tries = 0;
         loop {
-            match self.save_memory_once(layer, source, &begun) {
+            match self.save_memory_once(layer, source, &begun, &mut strays) {
                 Err(EngineError::Pool(failure)) if tries < 3 => {
                     tracing::warn!(%layer, %failure, "saving a layer of memory failed; carrying on from what is safe");
                     tries += 1;
@@ -302,20 +304,24 @@ impl Engine {
     fn in_the_pool(&self, layer: &MemoryLayerName) -> Result<InThePool, EngineError> {
         let segments = match self.shared.cluster.layer(layer) {
             Ok(segments) => segments,
-            Err(Asking::No(_)) => return Ok(InThePool::Nothing),
+            Err(Asking::No(_)) => return Ok(InThePool::Nothing(Vec::new())),
             Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
         };
-        let places = self
+        let found = self
             .shared
             .pools
-            .find(&AnyLayer::Memory(layer.clone()), &segments)?
-            .memory;
+            .find(&AnyLayer::Memory(layer.clone()), &segments)?;
+        let strays = found.stray_places(&self.shared.pools)?;
+        if !strays.is_empty() {
+            tracing::warn!(%layer, places = ?strays, "places granted to the layer of memory hold no header of it; it writes them as its own");
+        }
+        let places = found.memory;
         if places.is_empty() {
-            return Ok(InThePool::Nothing);
+            return Ok(InThePool::Nothing(strays));
         }
         Ok(match self.whole_index(layer, &places) {
-            Ok(_) => InThePool::Whole,
-            Err(EngineError::NotWhole(_)) => InThePool::Begun(places),
+            Ok(_) => InThePool::Whole(strays),
+            Err(EngineError::NotWhole(_)) => InThePool::Begun(places, strays),
             Err(error) => return Err(error),
         })
     }
@@ -367,6 +373,7 @@ impl Engine {
         layer: &MemoryLayerName,
         source: &dyn PageSource,
         begun: &BTreeMap<u32, PoolPlace>,
+        strays: &mut Vec<PoolPlace>,
     ) -> Result<(), EngineError> {
         let started = Instant::now();
         let pages = source.pages();
@@ -384,13 +391,38 @@ impl Engine {
         done = done.min(runs.total) / PIECE * PIECE;
         for ordinal in 0..layout.segments_for(data_at + runs.total) {
             if let std::collections::btree_map::Entry::Vacant(vacant) = places.entry(ordinal) {
-                let segment = self.shared.cluster.segment(any.clone())?;
-                vacant.insert(self.shared.pools.take(
-                    segment,
-                    SegmentKind::Memory,
-                    ordinal,
-                    &any,
-                )?);
+                let place = match strays.pop() {
+                    Some(stray) => {
+                        match self.shared.pools.retake(
+                            stray.clone(),
+                            SegmentKind::Memory,
+                            ordinal,
+                            &any,
+                        ) {
+                            Ok(place) => place,
+                            Err(error) => {
+                                strays.push(stray);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    None => {
+                        let segment = self.shared.cluster.segment(any.clone())?;
+                        let granted = self.shared.pools.place(&segment)?;
+                        match self
+                            .shared
+                            .pools
+                            .take(segment, SegmentKind::Memory, ordinal, &any)
+                        {
+                            Ok(place) => place,
+                            Err(error) => {
+                                strays.push(granted);
+                                return Err(error);
+                            }
+                        }
+                    }
+                };
+                vacant.insert(place);
                 self.save_saving(layer, sum, done, &places)?;
             }
         }
@@ -521,6 +553,7 @@ impl Engine {
             took = ?started.elapsed(),
             "a layer of memory is whole in the pool"
         );
+        self.give_back_unused(&any, &std::mem::take(strays));
         self.shared.tell(Told::Whole(any));
         Ok(())
     }

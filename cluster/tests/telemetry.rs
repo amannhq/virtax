@@ -124,6 +124,7 @@ fn network(id: &str) -> Change {
             id: id.to_owned(),
             made: None,
             described: None,
+            range: None,
         })),
     }
 }

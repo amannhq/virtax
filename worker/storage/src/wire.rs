@@ -263,7 +263,7 @@ pub fn told(told: &Told) -> crate::Told {
                 layer: layer.as_str().to_owned(),
             }),
             Told::Local(layers) => crate::told::Told::Local(crate::TellLocal {
-                layers: layers.iter().map(local_layer_out).collect(),
+                layers: layers.iter().map(any_layer_out).collect(),
             }),
             Told::Waiting(volumes) => crate::told::Told::Waiting(crate::TellWaiting {
                 volumes: volumes
@@ -284,7 +284,11 @@ pub fn told(told: &Told) -> crate::Told {
             }),
             Told::GivenBack { layer, segments } => {
                 crate::told::Told::GivenBack(crate::TellGivenBack {
-                    layer: layer.as_str().to_owned(),
+                    disk: match layer {
+                        AnyLayer::Disk(name) => name.as_str().to_owned(),
+                        AnyLayer::Memory(_) | AnyLayer::State(_) => String::new(),
+                    },
+                    layer: Some(any_layer_out(layer)),
                     segments: segments
                         .iter()
                         .map(|(on, at)| crate::Segment {
@@ -378,7 +382,8 @@ mod tests {
 
     #[test]
     fn the_local_layers_and_the_orders_about_them_cross_the_wire_whole() {
-        let crate::told::Told::Local(local) = told(&Told::Local(kept())).told.expect("a tell")
+        let kept_here: Vec<AnyLayer> = kept().into_iter().map(AnyLayer::from).collect();
+        let crate::told::Told::Local(local) = told(&Told::Local(kept_here)).told.expect("a tell")
         else {
             panic!("told local");
         };
@@ -401,5 +406,37 @@ mod tests {
             trace: None,
         };
         assert!(order(state).is_err());
+    }
+
+    #[test]
+    fn a_layer_of_any_kind_crosses_the_wire_in_local_and_given_back_and_a_disk_layer_also_as_before()
+     {
+        let point = AnyLayer::State(PointId::from("p1"));
+        let crate::told::Told::Local(local) = told(&Told::Local(vec![point.clone()]))
+            .told
+            .expect("a tell")
+        else {
+            panic!("told local");
+        };
+        assert_eq!(local.layers, vec![any_layer_out(&point)]);
+        let segments = vec![(PoolName::from("pool-a"), 4096)];
+        let given = |layer: AnyLayer| match told(&Told::GivenBack {
+            layer,
+            segments: segments.clone(),
+        })
+        .told
+        {
+            Some(crate::told::Told::GivenBack(given)) => given,
+            _ => panic!("told given back"),
+        };
+        let memory = AnyLayer::Memory(MemoryLayerName::try_from("m-1").expect("a name"));
+        let told_memory = given(memory.clone());
+        assert_eq!(told_memory.disk, "");
+        assert_eq!(told_memory.layer, Some(any_layer_out(&memory)));
+        assert_eq!(told_memory.segments.len(), 1);
+        let disk = AnyLayer::Disk(LayerName::from("v-0"));
+        let told_disk = given(disk.clone());
+        assert_eq!(told_disk.disk, "v-0");
+        assert_eq!(told_disk.layer, Some(any_layer_out(&disk)));
     }
 }

@@ -24,7 +24,7 @@ test("a secret says what refers to it and never its value, and a store lists its
   });
 
   const stripe = await client.secret.get(client.secret.ref(store, "STRIPE_KEY"));
-  expect(stripe).toEqual({ store: store.id, name: "STRIPE_KEY", usedBy: [machine.id] });
+  expect(stripe).toEqual({ store: store.id, name: "STRIPE_KEY", set: expect.any(Date), usedBy: [machine.id] });
   expect(JSON.stringify(stripe)).not.toContain("sk_live_x");
 
   const listed = await client.secret.list(store);

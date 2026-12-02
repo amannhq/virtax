@@ -40,6 +40,7 @@ fn cluster() -> proto::State {
             id: String::from("n1"),
             made: None,
             described: None,
+            range: None,
         })),
     ));
     state
@@ -106,6 +107,7 @@ fn creates_proposed_together_get_addresses_of_their_own() {
             id: String::from("n2"),
             made: None,
             described: None,
+            range: None,
         })),
     ));
     let creates: Vec<proto::Change> = (0..30)

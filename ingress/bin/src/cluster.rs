@@ -312,6 +312,7 @@ fn host(host: &proto::Host) -> Option<Host> {
                 .transpose()?,
             from: from(&host.from).map_err(|error| error.to_string())?,
             proxy_protocol: host.proxy_protocol.unwrap_or(false),
+            wakes: host.wakes,
         })
     })();
     skipped("host", &host.id, read)
@@ -662,6 +663,7 @@ mod tests {
                 ("key".to_owned(), kek::seal(&kek, b"SECRET KEY").unwrap()),
             ]
             .into(),
+            set: Default::default(),
         });
         let view = view(&state, Some(&kek));
         let certificate = view.certificate(&CertificateId::from("c1")).unwrap();

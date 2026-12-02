@@ -110,6 +110,8 @@ message CaptureRequest {
 message MoveRequest {
   string machine = 1;
   optional string to = 2;
+  // Milliseconds.
+  optional int64 held_still_at_most = 3;
 }
 
 message ResizeRequest {
@@ -145,6 +147,10 @@ message ConsoleRequest {
     string machine = 1;
     Chunk typed = 2;
   }
+}
+
+message NotASpan {
+  int64 held_still_at_most = 1;
 }
 
 message MovingRequest {

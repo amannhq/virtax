@@ -202,6 +202,37 @@ pub fn given_back(state: &mut proto::State, report: &proto::reported::GivenBack)
 mod collect_oracle_tests;
 #[cfg(test)]
 mod given_back_tests;
+#[cfg(test)]
+mod local_tests;
+
+/// What a worker's storage keeps after it started: a memory or state layer
+/// the worker holds places for, that nothing refers to and that its storage
+/// no longer keeps, will never be finished, and its places are free again.
+/// Only the places granted by the worker's reports the cluster had agreed
+/// when its storage told it are judged: a later grant may be of a layer the
+/// storage began after it told.
+pub fn local(state: &mut proto::State, by: &str, local: &proto::reported::Local) -> super::Applied {
+    if by.is_empty() {
+        return Err(super::malformed(
+            "the worker whose storage tells what it keeps",
+        ));
+    }
+    let referenced = Referenced::of(state);
+    let kept: HashSet<&proto::StoredLayerName> = local.layers.iter().collect();
+    for segment in &mut state.segments {
+        if let Some(Use::Held(held)) = &segment.r#use
+            && held.by == by
+            && (held.incarnation, held.sequence) <= (local.incarnation, local.sequence)
+            && let Some(layer) = held.layer.as_ref()
+            && matches!(layer.name, Some(Name::Memory(_) | Name::State(_)))
+            && !referenced.holds(layer)
+            && !kept.contains(layer)
+        {
+            segment.r#use = Some(Use::Free(proto::segment::Free {}));
+        }
+    }
+    Ok(super::Answer::of(&proto::Noted {}))
+}
 
 pub fn collect(state: &mut proto::State) {
     let points: HashSet<String> = state

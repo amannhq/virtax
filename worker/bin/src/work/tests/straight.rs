@@ -1,5 +1,5 @@
 use super::super::straight::{self, Next, Piece, Run};
-use super::handover::Peered;
+use super::handover::{Peered, Recorded};
 use super::*;
 
 #[test]
@@ -33,6 +33,34 @@ fn the_rounds_end_by_boxds_rule() {
         straight::next(2, 95 << 20, Some(100 << 20), 1e9, still, fixed, 30),
         Next::Round,
         "before round 3 a round that shrank little is followed by another"
+    );
+}
+
+#[test]
+fn the_rounds_aim_at_the_stillness_a_move_asked_for_when_it_is_shorter_than_the_configured_one() {
+    assert_eq!(straight::aim(None), straight::STILL);
+    assert_eq!(
+        straight::aim(Some(Duration::from_millis(20))),
+        Duration::from_millis(20)
+    );
+    assert_eq!(
+        straight::aim(Some(Duration::from_secs(5))),
+        straight::STILL,
+        "a longer span asked is a bound for the switch, not a longer aim"
+    );
+    let still = straight::aim(Some(Duration::from_millis(35)));
+    assert_eq!(
+        straight::next(
+            1,
+            10 << 20,
+            Some(1 << 30),
+            1e9,
+            still,
+            straight::SWITCH_FIXED,
+            30
+        ),
+        Next::Round,
+        "10 MiB at 1 GB/s takes 10 ms, more than the 5 ms that 35 ms leaves after the switch"
     );
 }
 
@@ -213,10 +241,14 @@ async fn a_moving_machines_first_round_names_it_the_round_and_the_layer_its_page
         },
     )
     .await;
+    let seen: Arc<Mutex<Vec<Change>>> = Arc::default();
     let worker = Worker::new(Parts {
-        cluster: Arc::new(Peered {
-            local: local.clone(),
-            peer: peer_at,
+        cluster: Arc::new(Recorded {
+            inner: Peered {
+                local: local.clone(),
+                peer: peer_at,
+            },
+            seen: seen.clone(),
         }),
         link: Link::open(link_at, local.clone()),
         memory: Arc::new(memory.clone()),
@@ -252,6 +284,11 @@ async fn a_moving_machines_first_round_names_it_the_round_and_the_layer_its_page
     })
     .await
     .expect("the machine is handed over to worker-1");
+    assert!(
+        Recorded::stopped(&seen, "m").is_empty(),
+        "nothing the source reported while it handed the machine over says it stopped: {:?}",
+        seen.lock().unwrap()
+    );
 
     let sent = sent.lock().unwrap().clone();
     let first = sent

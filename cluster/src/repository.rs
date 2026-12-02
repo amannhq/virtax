@@ -435,6 +435,7 @@ mod light_tests {
                                 index % 500
                             ))),
                         }),
+                        ..Default::default()
                     })),
                 })
                 .collect(),

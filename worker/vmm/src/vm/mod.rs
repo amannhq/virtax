@@ -773,6 +773,7 @@ impl Built {
                 )?,
             }
         }
+        lock(&self.root).announce();
         self.steps.mark("set");
         Ok(())
     }

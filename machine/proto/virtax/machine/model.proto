@@ -54,6 +54,25 @@ message Network {
   map<string, string> labels = 3;
   repeated string tags = 4;
   google.protobuf.Timestamp made = 5;
+  // The addresses the nets on this network are given, as an IPv4 block, when
+  // the network was made with a range of its own.
+  optional string range = 6;
+}
+
+message NotOfTheNetwork {
+  string address = 1;
+  string range = 2;
+}
+
+message RangeTaken {
+  string range = 1;
+  optional string network = 2;
+  optional string address = 3;
+}
+
+message NotInAddresses {
+  string range = 1;
+  string addresses = 2;
 }
 
 message ImageSays {

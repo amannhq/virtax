@@ -226,6 +226,7 @@ function hostOut(wire: W): Host {
     ...(present(wire, "certificate") && wire["certificate"] !== "" ? { certificate: outward("certificate", wire["certificate"]) } : {}),
     ...fromOut(wire),
     ...(present(wire, "proxy_protocol") ? { proxyProtocol: Boolean(wire["proxy_protocol"]) } : {}),
+    wakes: Boolean(wire["wakes"]),
     dns: wire["dns"] === "cluster" ? { by: "cluster", zone: outward("zone", wire["cluster"]["zone"]) } : { by: "owner", addresses: list(wire["owner"]?.["addresses"]) },
     ready: Boolean(wire["ready"]),
   };
@@ -247,6 +248,7 @@ export class Hosts$ implements Hosts {
       certificate?: Ref<Certificate> | { issuer: IssuerName };
       from?: readonly string[];
       proxyProtocol?: boolean;
+      wakes?: boolean;
     } & Described,
   ): Promise<Host> {
     return hostOut(
@@ -258,6 +260,7 @@ export class Hosts$ implements Hosts {
         ...(options.certificate !== undefined ? { certificate: certificateChoice(options.certificate) } : {}),
         ...fromIn(options.from),
         ...(options.proxyProtocol !== undefined ? { proxy_protocol: options.proxyProtocol } : {}),
+        ...(options.wakes !== undefined ? { wakes: options.wakes } : {}),
       }),
     );
   }

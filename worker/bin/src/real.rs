@@ -86,7 +86,7 @@ impl Fitted {
             (Ok(model::Kind::Oci), Some(inside), _) => Boot::Kernel {
                 kernel: self.kernel.clone(),
                 command_line: format!(
-                    "console=ttyS0 panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library {}",
+                    "console=ttyS0 quiet panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library {}",
                     inside.library
                 ),
                 assets: Some(inside.assets.clone()),
@@ -1038,6 +1038,15 @@ impl Cluster for Real {
         self.view_of(&self.agreed_views, agreed)
     }
 
+    fn agreed_reports(&self) -> (u64, u64) {
+        let (_, agreed) = self.cluster.repository().agreed();
+        agreed
+            .reported
+            .iter()
+            .find(|known| known.node == self.node.0)
+            .map_or((0, 0), |known| (known.incarnation, known.sequence))
+    }
+
     fn granted(&self) -> Places {
         let mut granted = self.granted.lock().expect("the grants are not poisoned");
         let free = self.free();
@@ -1685,6 +1694,7 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                 from: placed.from.as_deref().map(PointId::from),
                 moving: placed.moving.as_deref().map(NodeName::from),
                 gently: placed.gently.map(Duration::from_secs),
+                held_still_at_most: placed.held_still_at_most.map(Duration::from_millis),
                 begin: begin(placed, &secrets),
                 regions: agreed
                     .regions
@@ -1886,6 +1896,7 @@ mod tests {
             r#use: Some(segment::Use::Held(segment::Held {
                 by: "worker-0".into(),
                 layer: None,
+                ..Default::default()
             })),
         });
         keep_until_agreed(&mut granted, &held_places(&agreed));
@@ -2029,6 +2040,7 @@ mod tests {
                 r#use: Some(segment::Use::Held(segment::Held {
                     by: format!("worker-{}", machine % 2),
                     layer: disk_name(&layer),
+                    ..Default::default()
                 })),
             });
         }
@@ -2283,6 +2295,25 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn an_oci_machine_boots_quietly_from_its_assets_with_its_library() {
+        let with = Fitted {
+            inside: Some(Inside {
+                assets: "/assets".into(),
+                library: "0123abcd".into(),
+            }),
+            ..fitted()
+        };
+        assert_eq!(
+            with.boot(model::Kind::Oci.into()),
+            Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: "console=ttyS0 quiet panic=-1 root=/dev/pmem0 rootfstype=erofs rootflags=dax ro init=/init/root -- --library 0123abcd".into(),
+                assets: Some("/assets".into()),
+            }
+        );
+    }
+
     fn image_volume(name: &str, layer: &str) -> cluster::Volume {
         cluster::Volume {
             name: name.into(),
@@ -2395,6 +2426,7 @@ mod tests {
                 layer: Some(cluster::StoredLayerName {
                     name: Some(stored_layer_name::Name::State(point.into())),
                 }),
+                ..Default::default()
             })),
         };
         let agreed = cluster::State {
@@ -2644,6 +2676,7 @@ mod tests {
             r#use: Some(segment::Use::Held(segment::Held {
                 by: "worker-0".into(),
                 layer: disk_name(layer),
+                ..Default::default()
             })),
         };
         let whole = |layer: &str| cluster::StoredLayer {

@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use super::EngineError;
-use super::cluster::{AnyLayer, LayerName, Told};
+use super::cluster::{AnyLayer, LayerName, Segment, Told};
 use super::extents::{ExtentMap, Piece, Place};
 use super::format::{
     BLOCK, BLOCK_U64, Descriptor, EXTENT_BYTES, Entry, EntryKind, Extent, MAX_ENTRIES, MapHeader,
@@ -914,11 +914,12 @@ fn write_checkpoint(
             continue;
         }
         let segment = shared.segment_waiting(&any)?;
-        let place = shared.pools.take(
+        let place = taken(
+            shared,
+            &layer.name,
             segment,
             SegmentKind::Checkpoint,
             index * 2 + u32::from(slot),
-            &any,
         )?;
         layer.checkpoints().places[usize::from(slot)].insert(index, place);
     }
@@ -1084,7 +1085,31 @@ const CLEAN_FLOOR: u64 = 16;
 /// The most a cleaning pass reads at once.
 const CLEAN_READ: u64 = 4 << 20;
 
-fn referenced(extents: &[Extent], segment: u64) -> BTreeSet<u32> {
+/// A place granted to disk layer `layer` made its `kind` segment `ordinal`:
+/// its header written. A grant whose header is not written is given back at
+/// once, so that it is never sealed for the layer while holding another's.
+fn taken(
+    shared: &Shared,
+    layer: &LayerName,
+    segment: Segment,
+    kind: SegmentKind,
+    ordinal: u32,
+) -> Result<PoolPlace, EngineError> {
+    let (on, at) = (segment.on.clone(), segment.at);
+    let made = shared
+        .pools
+        .take(segment, kind, ordinal, &AnyLayer::Disk(layer.clone()));
+    if let Err(error) = &made {
+        tracing::warn!(%layer, %on, at, %error, "a place granted to the layer was not made its own; it is given back");
+        shared.tell(Told::GivenBack {
+            layer: AnyLayer::Disk(layer.clone()),
+            segments: vec![(on, at)],
+        });
+    }
+    made
+}
+
+pub(super) fn referenced(extents: &[Extent], segment: u64) -> BTreeSet<u32> {
     let mut ordinals = BTreeSet::new();
     for extent in extents {
         if let Some(at) = extent.place {
@@ -1339,7 +1364,7 @@ fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
     }
     tracing::info!(layer = %layer.name, segments = segments.len(), "segments of the log nothing reads any more are given back");
     shared.tell(Told::GivenBack {
-        layer: layer.name.clone(),
+        layer: AnyLayer::Disk(layer.name.clone()),
         segments,
     });
 }
@@ -1357,9 +1382,7 @@ fn push_range(
         None => {
             let any = AnyLayer::Disk(layer.name.clone());
             let segment = shared.segment_waiting(&any)?;
-            let place = shared
-                .pools
-                .take(segment, SegmentKind::Log, ordinal, &any)?;
+            let place = taken(shared, &layer.name, segment, SegmentKind::Log, ordinal)?;
             layer.store.set_place(ordinal, place.clone());
             place
         }
@@ -1416,11 +1439,13 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     for ordinal in 0..layout.segments_for(stream.len() as u64) {
         if let std::collections::btree_map::Entry::Vacant(vacant) = places.entry(ordinal) {
             let segment = shared.segment_waiting(&any)?;
-            vacant.insert(
-                shared
-                    .pools
-                    .take(segment, SegmentKind::Map, ordinal, &any)?,
-            );
+            vacant.insert(taken(
+                shared,
+                &layer.name,
+                segment,
+                SegmentKind::Map,
+                ordinal,
+            )?);
             layer.set_map_places(places.clone());
         }
     }

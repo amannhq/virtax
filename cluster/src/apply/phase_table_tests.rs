@@ -51,6 +51,7 @@ fn cluster() -> proto::State {
             id: String::from("n1"),
             made: None,
             described: None,
+            range: None,
         })),
     ));
     state
@@ -218,6 +219,7 @@ fn ask(state: &mut proto::State, op: Op) -> Outcome {
         Op::Move => Change::MoveMachine(proto::MoveMachine {
             machine,
             to: String::new(),
+            held_still_at_most: None,
         }),
         Op::Resize => Change::ResizeMachine(proto::ResizeMachine {
             machine,

@@ -45,6 +45,8 @@ pub trait Function: Send {
     }
     /// Sets the function going again after the link to what serves it broke.
     fn repair(&mut self) {}
+    /// Tells the driver once of what the function's queues hold.
+    fn announce(&self) {}
 }
 
 pub struct Config {
@@ -268,6 +270,13 @@ impl Root {
             .filter(|function| function.lost())
             .map(|function| function.label().name.clone())
             .collect()
+    }
+
+    /// Tells every function's driver once of what its queues hold.
+    pub fn announce(&self) {
+        for function in self.functions.iter().flatten() {
+            function.announce();
+        }
     }
 
     /// Tries again each function whose backend was lost.

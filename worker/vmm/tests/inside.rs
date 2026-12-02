@@ -582,7 +582,7 @@ async fn reaches_inside_a_machine_through_its_vmm() {
         command(&[
             "sh",
             "-c",
-            "echo kept > /data/note && grep -c ' /data ' /proc/mounts",
+            "echo kept > /data/note && grep -c ' /data ' /proc/mounts && awk '$2 == \"/data\" || $2 == \"/\" { print $1 }' /proc/mounts",
         ]),
         &[],
     )
@@ -590,6 +590,11 @@ async fn reaches_inside_a_machine_through_its_vmm() {
     println!(
         "virtax-try: begin mounted the data disk: {}",
         noted.output.trim()
+    );
+    let sources: Vec<&str> = noted.output.lines().skip(1).collect();
+    assert!(
+        !sources.is_empty() && sources.iter().all(|source| source.starts_with("/dev/")),
+        "the machine reads where its disks are mounted from as paths: {sources:?}"
     );
     let holder = {
         let mut vmm = vmm.clone();

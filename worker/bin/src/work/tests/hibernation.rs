@@ -685,6 +685,7 @@ impl Staged {
                     id: "net-0".into(),
                     made: None,
                     described: None,
+                    range: None,
                 },
             ))
             .await;

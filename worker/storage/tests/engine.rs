@@ -187,12 +187,11 @@ impl Cluster for View {
             }
         }
         if let Told::GivenBack { layer, segments } = &told {
-            let layer = AnyLayer::Disk(layer.clone());
             for segment in &mut state.segments {
                 let named = segments
                     .iter()
                     .any(|(on, at)| *on == segment.on && *at == segment.at);
-                let held = matches!(&segment.usage, Use::Held { by, layer: held } if *by == self.node && *held == layer);
+                let held = matches!(&segment.usage, Use::Held { by, layer: held } if *by == self.node && held == layer);
                 if named && held {
                     segment.usage = Use::Free;
                 }
@@ -3568,4 +3567,569 @@ fn a_volume_whose_frozen_tell_was_lost_warms_again_on_the_worker_that_froze_it_a
     disk.flush().expect("a flush");
     settle(&again);
     model.check(&disk);
+}
+
+struct HeaderCrash {
+    pool: Arc<FilePool>,
+    segment: u64,
+    armed: Arc<AtomicBool>,
+    crashed: Arc<AtomicBool>,
+}
+
+impl PoolIo for HeaderCrash {
+    fn size(&self) -> u64 {
+        self.pool.size()
+    }
+
+    fn block(&self) -> u32 {
+        self.pool.block()
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.pool.read(at, into)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        if at.is_multiple_of(self.segment) && self.armed.swap(false, Ordering::AcqRel) {
+            self.crashed.store(true, Ordering::Release);
+        }
+        match self.crashed.load(Ordering::Acquire) {
+            true => Err(PoolFailure("the worker crashed".to_owned())),
+            false => self.pool.write(at, data),
+        }
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        self.pool.write_zeroes(at, len)
+    }
+
+    fn flush(&self) -> Result<(), PoolFailure> {
+        match self.crashed.load(Ordering::Acquire) {
+            true => Err(PoolFailure("the worker crashed".to_owned())),
+            false => self.pool.flush(),
+        }
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        self.pool.read_then(at, len, done);
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        match self.crashed.load(Ordering::Acquire) {
+            true => done(Err(PoolFailure("the worker crashed".to_owned()))),
+            false => self.pool.write_then(at, data, done),
+        }
+    }
+}
+
+struct SilentAfterCrash {
+    inner: Arc<View>,
+    crashed: Arc<AtomicBool>,
+}
+
+impl Cluster for SilentAfterCrash {
+    fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>> {
+        self.inner.volume(volume)
+    }
+
+    fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        self.inner.segment(layer)
+    }
+
+    fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
+        self.inner.layer(layer)
+    }
+
+    fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        self.inner.state(point)
+    }
+
+    fn tell(&self, told: Told) {
+        if !self.crashed.load(Ordering::Acquire) {
+            self.inner.tell(told);
+        }
+    }
+}
+
+#[test]
+fn a_place_granted_to_a_layer_whose_header_was_never_written_is_given_back_and_never_sealed_for_it()
+{
+    let place = Place::small();
+    let size = 16 * MIB;
+    let image = place.dir.path().join("old.img");
+    std::fs::write(&image, pattern(5, (96 * MIB) as usize)).expect("an image");
+    place
+        .worker("worker-9")
+        .import(&LayerName::from("old"), &image)
+        .expect("an old layer fills places with its headers");
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            segment.usage = Use::Free;
+        }
+    }
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let armed = Arc::new(AtomicBool::new(false));
+    let crashed = Arc::new(AtomicBool::new(false));
+    let engine_on = |node: &str| {
+        Engine::new(EngineConfig {
+            node: NodeName::from(node),
+            local: place.dir.path().join(node),
+            pools: HashMap::from([(
+                PoolName::from("pool-a"),
+                Arc::new(HeaderCrash {
+                    pool: Arc::clone(&place.pool),
+                    segment: place.segment,
+                    armed: Arc::clone(&armed),
+                    crashed: Arc::clone(&crashed),
+                }) as Arc<dyn PoolIo>,
+            )]),
+            chunk: place.chunk,
+            segment: place.segment,
+            cluster: Arc::new(SilentAfterCrash {
+                inner: place.record.view(node),
+                crashed: Arc::clone(&crashed),
+            }),
+            pieces: virtax_storage::engine::PIECES,
+        })
+        .expect("an engine")
+    };
+    let mut model = Model::new(size);
+    {
+        let engine = engine_on("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        scribble(&mut model, &disk, 15, 100);
+        disk.flush().expect("a flush");
+        settle(&engine);
+        armed.store(true, Ordering::Release);
+        scribble(&mut model, &disk, 16, 100);
+        disk.flush().expect("a flush");
+        let started = Instant::now();
+        while !crashed.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            crashed.load(Ordering::Acquire),
+            "a header write met the crash"
+        );
+        drop(disk);
+        engine.stop();
+    }
+    crashed.store(false, Ordering::Release);
+    let engine = engine_on("worker-0");
+    let disk = engine.warm(&volume).expect("warm after the crash");
+    model.check(&disk);
+    let at_freeze = Model {
+        bytes: model.bytes.clone(),
+    };
+    engine
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("freeze");
+    settle(&engine);
+    assert!(place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))));
+    place
+        .record
+        .put("copy", size, &["v-0"], Some("copy-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    at_freeze.check(
+        &other
+            .warm(&VolumeName::from("copy"))
+            .expect("the frozen layer reads on another worker"),
+    );
+}
+
+fn old_headers_everywhere(place: &Place) {
+    let image = place.dir.path().join("old.img");
+    std::fs::write(&image, pattern(5, (96 * MIB) as usize)).expect("an image");
+    place
+        .worker("worker-9")
+        .import(&LayerName::from("old"), &image)
+        .expect("an old layer fills places with its headers");
+    let mut state = place.record.state.lock().expect("record");
+    for segment in &mut state.segments {
+        segment.usage = Use::Free;
+    }
+}
+
+fn crashing_engine(
+    place: &Place,
+    node: &str,
+    armed: &Arc<AtomicBool>,
+    crashed: &Arc<AtomicBool>,
+) -> Arc<Engine> {
+    Engine::new(EngineConfig {
+        node: NodeName::from(node),
+        local: place.dir.path().join(node),
+        pools: HashMap::from([(
+            PoolName::from("pool-a"),
+            Arc::new(HeaderCrash {
+                pool: Arc::clone(&place.pool),
+                segment: place.segment,
+                armed: Arc::clone(armed),
+                crashed: Arc::clone(crashed),
+            }) as Arc<dyn PoolIo>,
+        )]),
+        chunk: place.chunk,
+        segment: place.segment,
+        cluster: Arc::new(SilentAfterCrash {
+            inner: place.record.view(node),
+            crashed: Arc::clone(crashed),
+        }),
+        pieces: virtax_storage::engine::PIECES,
+    })
+    .expect("an engine")
+}
+
+fn held_unsealed(place: &Place, layer: &AnyLayer) -> usize {
+    let state = place.record.state.lock().expect("record");
+    state
+        .segments
+        .iter()
+        .filter(|segment| matches!(&segment.usage, Use::Held { layer: held, .. } if held == layer))
+        .count()
+}
+
+#[test]
+fn a_layer_of_memory_whose_save_crashed_at_a_header_writes_the_place_as_its_own_and_wakes_elsewhere()
+ {
+    let place = Place::small();
+    old_headers_everywhere(&place);
+    let size = 40 * MIB;
+    let memory = pattern(57, size as usize);
+    let pages = vec![Pages {
+        from: Bytes(0),
+        size: Bytes(size),
+    }];
+    let layer = MemoryLayerName::try_from("point-crash").expect("a name");
+    let any = AnyLayer::Memory(layer.clone());
+    let armed = Arc::new(AtomicBool::new(true));
+    let crashed = Arc::new(AtomicBool::new(false));
+    {
+        let engine = crashing_engine(&place, "worker-0", &armed, &crashed);
+        let source = Source {
+            pages: pages.clone(),
+            memory: memory.clone(),
+            fail_after: None,
+            reads: AtomicU64::new(0),
+        };
+        assert!(engine.save_memory(&layer, &source).is_err());
+        assert!(
+            crashed.load(Ordering::Acquire),
+            "a header write met the crash"
+        );
+        engine.stop();
+    }
+    crashed.store(false, Ordering::Release);
+    assert!(
+        held_unsealed(&place, &any) > 0,
+        "the crash left a place held for the layer"
+    );
+    let engine = crashing_engine(&place, "worker-0", &armed, &crashed);
+    let source = Source {
+        pages,
+        memory: memory.clone(),
+        fail_after: None,
+        reads: AtomicU64::new(0),
+    };
+    engine
+        .save_memory(&layer, &source)
+        .expect("the save carries on");
+    assert!(place.record.whole(&any));
+    assert_eq!(
+        held_unsealed(&place, &any),
+        0,
+        "nothing stays held for the layer"
+    );
+    brought_whole(&place.worker("worker-1"), &layer, &memory);
+}
+
+#[test]
+fn a_state_whose_keeping_crashed_at_a_header_writes_the_place_as_its_own_and_is_fetched_elsewhere()
+{
+    let place = Place::small();
+    old_headers_everywhere(&place);
+    let point = PointId::from("p-crash");
+    let any = AnyLayer::State(point.clone());
+    let state = pattern(58, 9 * MIB as usize + 77);
+    let armed = Arc::new(AtomicBool::new(true));
+    let crashed = Arc::new(AtomicBool::new(false));
+    {
+        let engine = crashing_engine(&place, "worker-0", &armed, &crashed);
+        assert!(engine.keep_state(&point, &state).is_err());
+        assert!(
+            crashed.load(Ordering::Acquire),
+            "a header write met the crash"
+        );
+        engine.stop();
+    }
+    crashed.store(false, Ordering::Release);
+    assert!(
+        held_unsealed(&place, &any) > 0,
+        "the crash left a place held for the state"
+    );
+    let engine = crashing_engine(&place, "worker-0", &armed, &crashed);
+    engine
+        .keep_state(&point, &state)
+        .expect("the keeping carries on");
+    assert!(place.record.told().contains(&Told::Kept(point.clone())));
+    assert_eq!(
+        held_unsealed(&place, &any),
+        0,
+        "nothing stays held for the state"
+    );
+    assert_eq!(
+        place.worker("worker-1").fetch_state(&point).expect("fetch"),
+        state
+    );
+}
+
+fn sealed_for(place: &Place, layer: &AnyLayer) -> usize {
+    let state = place.record.state.lock().expect("record");
+    state
+        .segments
+        .iter()
+        .filter(
+            |segment| matches!(&segment.usage, Use::Sealed { layer: sealed } if sealed == layer),
+        )
+        .count()
+}
+
+fn source_of(seed: u64, size: u64) -> Source {
+    Source {
+        pages: vec![Pages {
+            from: Bytes(0),
+            size: Bytes(size),
+        }],
+        memory: pattern(seed, size as usize),
+        fail_after: None,
+        reads: AtomicU64::new(0),
+    }
+}
+
+#[test]
+fn places_granted_to_a_layer_of_memory_or_a_state_that_their_writing_did_not_use_are_given_back() {
+    let place = Place::small();
+    let size = 10 * MIB;
+    let engine = place.worker("worker-0");
+    let alone = MemoryLayerName::try_from("alone").expect("a name");
+    engine
+        .save_memory(&alone, &source_of(61, size))
+        .expect("saved alone");
+    let takes = sealed_for(&place, &AnyLayer::Memory(alone));
+    let layer = MemoryLayerName::try_from("granted-more").expect("a name");
+    let any = AnyLayer::Memory(layer.clone());
+    let view = place.record.view("worker-0");
+    for _ in 0..takes + 2 {
+        view.segment(any.clone()).expect("a grant");
+    }
+    engine
+        .save_memory(&layer, &source_of(62, size))
+        .expect("saved");
+    assert_eq!(
+        held_unsealed(&place, &any),
+        0,
+        "no place stays held for the layer"
+    );
+    assert_eq!(
+        sealed_for(&place, &any),
+        takes,
+        "the layer is sealed in as many places as alone"
+    );
+    let point = PointId::from("p-granted-more");
+    let state = AnyLayer::State(point.clone());
+    for _ in 0..3 {
+        view.segment(state.clone()).expect("a grant");
+    }
+    engine
+        .keep_state(&point, &pattern(63, 64 * 1024))
+        .expect("kept");
+    assert_eq!(
+        held_unsealed(&place, &state),
+        0,
+        "no place stays held for the state"
+    );
+    assert_eq!(
+        sealed_for(&place, &state),
+        1,
+        "the state is sealed in one place"
+    );
+    let given: Vec<AnyLayer> = place
+        .record
+        .told()
+        .into_iter()
+        .filter_map(|told| match told {
+            Told::GivenBack { layer, .. } => Some(layer),
+            _ => None,
+        })
+        .collect();
+    assert!(given.contains(&any) && given.contains(&state));
+    engine.stop();
+}
+
+struct Watching {
+    inner: Arc<View>,
+    engine: std::sync::OnceLock<std::sync::Weak<Engine>>,
+    asked: Mutex<Vec<(AnyLayer, bool)>>,
+}
+
+impl Cluster for Watching {
+    fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>> {
+        self.inner.volume(volume)
+    }
+
+    fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        if let Some(engine) = self.engine.get().and_then(std::sync::Weak::upgrade) {
+            let named = engine
+                .in_hand()
+                .expect("the layers in hand")
+                .contains(&layer);
+            self.asked
+                .lock()
+                .expect("asked")
+                .push((layer.clone(), named));
+        }
+        self.inner.segment(layer)
+    }
+
+    fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
+        self.inner.layer(layer)
+    }
+
+    fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        self.inner.state(point)
+    }
+
+    fn tell(&self, told: Told) {
+        self.inner.tell(told);
+    }
+}
+
+#[test]
+fn a_layer_of_memory_or_a_state_is_named_among_the_layers_in_hand_whenever_a_place_is_asked_for_it()
+{
+    let place = Place::small();
+    let watching = Arc::new(Watching {
+        inner: place.record.view("worker-0"),
+        engine: std::sync::OnceLock::new(),
+        asked: Mutex::new(Vec::new()),
+    });
+    let engine = Engine::new(EngineConfig {
+        node: NodeName::from("worker-0"),
+        local: place.dir.path().join("worker-0"),
+        pools: HashMap::from([(
+            PoolName::from("pool-a"),
+            Arc::clone(&place.pool) as Arc<dyn PoolIo>,
+        )]),
+        chunk: place.chunk,
+        segment: place.segment,
+        cluster: Arc::clone(&watching) as Arc<dyn Cluster>,
+        pieces: virtax_storage::engine::PIECES,
+    })
+    .expect("an engine");
+    let _ = watching.engine.set(Arc::downgrade(&engine));
+    let layer = MemoryLayerName::try_from("in-hand").expect("a name");
+    engine
+        .save_memory(&layer, &source_of(64, 10 * MIB))
+        .expect("saved");
+    let point = PointId::from("p-in-hand");
+    engine
+        .keep_state(&point, &pattern(65, 64 * 1024))
+        .expect("kept");
+    let asked = watching.asked.lock().expect("asked").clone();
+    for kind in [AnyLayer::Memory(layer), AnyLayer::State(point)] {
+        assert!(
+            asked.iter().any(|(layer, _)| *layer == kind),
+            "places were asked for {kind}"
+        );
+    }
+    let unnamed: Vec<&AnyLayer> = asked
+        .iter()
+        .filter(|(_, named)| !named)
+        .map(|(layer, _)| layer)
+        .collect();
+    assert!(
+        unnamed.is_empty(),
+        "places were asked for layers not among those in hand: {unnamed:?}"
+    );
+    engine.stop();
+}
+
+struct Noting {
+    inner: Arc<View>,
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl Cluster for Noting {
+    fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>> {
+        self.inner.volume(volume)
+    }
+
+    fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        self.events
+            .lock()
+            .expect("events")
+            .push(format!("asked for {layer}"));
+        self.inner.segment(layer)
+    }
+
+    fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
+        self.inner.layer(layer)
+    }
+
+    fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        self.inner.state(point)
+    }
+
+    fn tell(&self, told: Told) {
+        self.inner.tell(told);
+    }
+}
+
+#[test]
+fn a_keep_that_begins_while_the_layers_in_hand_are_told_asks_for_its_first_place_after_the_tell() {
+    let place = Place::small();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let engine = Engine::new(EngineConfig {
+        node: NodeName::from("worker-0"),
+        local: place.dir.path().join("worker-0"),
+        pools: HashMap::from([(
+            PoolName::from("pool-a"),
+            Arc::clone(&place.pool) as Arc<dyn PoolIo>,
+        )]),
+        chunk: place.chunk,
+        segment: place.segment,
+        cluster: Arc::new(Noting {
+            inner: place.record.view("worker-0"),
+            events: Arc::clone(&events),
+        }),
+        pieces: virtax_storage::engine::PIECES,
+    })
+    .expect("an engine");
+    let point = PointId::from("p-told");
+    thread::scope(|scope| {
+        let keeping = engine
+            .tell_in_hand(|layers| {
+                let keeping = scope.spawn(|| engine.keep_state(&point, &pattern(66, 64 * 1024)));
+                thread::sleep(Duration::from_millis(200));
+                events
+                    .lock()
+                    .expect("events")
+                    .push(format!("told {} layers", layers.len()));
+                keeping
+            })
+            .expect("told");
+        keeping.join().expect("the keep").expect("kept");
+    });
+    let events = events.lock().expect("events").clone();
+    assert!(
+        events
+            .first()
+            .is_some_and(|first| first.starts_with("told")),
+        "the tell comes before the keep's first ask: {events:?}"
+    );
+    assert!(events.iter().any(|event| event.starts_with("asked")));
+    engine.stop();
 }

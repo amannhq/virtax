@@ -63,6 +63,8 @@ export interface Host extends Described {
   readonly certificate?: CertificateId;
   readonly from?: readonly string[];
   readonly proxyProtocol?: boolean;
+  /** Whether a connection that arrives while its machine is hibernated wakes the machine. */
+  readonly wakes: boolean;
   readonly dns: { readonly by: "cluster"; readonly zone: ZoneId } | { readonly by: "owner"; readonly addresses: readonly string[] };
   readonly ready: boolean;
 }
@@ -76,6 +78,8 @@ export interface Hosts {
       certificate?: Ref<Certificate> | { issuer: IssuerName };
       from?: readonly string[];
       proxyProtocol?: boolean;
+      /** Wake the machine when a connection arrives for the host while the machine is hibernated: that connection, and those that arrive meanwhile, are held and carried to the machine the moment it runs. A stopped or a paused machine is left as it is. */
+      wakes?: boolean;
     } & Described,
   ): Promise<Host>;
   get(host: HostId): Promise<Host>;
