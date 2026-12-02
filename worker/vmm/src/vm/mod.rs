@@ -103,6 +103,7 @@ pub struct Vm {
     told: tokio::sync::watch::Receiver<u64>,
     given: Arc<virtio::balloon::Given>,
     kernel: bool,
+    reporting: bool,
 }
 
 const BAR: u64 = 0x8000;
@@ -266,6 +267,17 @@ fn present(state: &saved::State) -> Vec<usize> {
 }
 
 fn fits(state: &saved::State, most: u8, memory: &Backing) -> anyhow::Result<()> {
+    fits_here(state, most)?;
+    anyhow::ensure!(
+        memory.keeps_contents(),
+        "a machine carries on from a state only in memory that holds what it had then, and plain memory starts empty"
+    );
+    Ok(())
+}
+
+/// Whether `state` can be set into a machine with processors up to `most`
+/// on this worker.
+fn fits_here(state: &saved::State, most: u8) -> anyhow::Result<()> {
     anyhow::ensure!(
         state.architecture() == arch::ARCHITECTURE,
         "the state was taken on {:?}, and this worker is {:?}",
@@ -283,10 +295,6 @@ fn fits(state: &saved::State, most: u8, memory: &Backing) -> anyhow::Result<()> 
         present.iter().all(|id| *id < usize::from(most)),
         "the state is of a machine with processors up to {}, and this one has at most {most}",
         present.iter().max().copied().unwrap_or(0) + 1
-    );
-    anyhow::ensure!(
-        memory.keeps_contents(),
-        "a machine carries on from a state only in memory that holds what it had then, and plain memory starts empty"
     );
     Ok(())
 }
@@ -358,20 +366,118 @@ impl Steps {
     }
 }
 
-impl Vm {
-    pub fn start(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
-        Self::start_as(setup, beginning, Wanted::Run)
+/// What a vmm builds a machine as, from the machine or from a state: a state
+/// is restored only into a machine built the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shape {
+    pub size: u64,
+    pub queues: u8,
+    pub room: Room,
+    pub present: Vec<bool>,
+    pub reporting: bool,
+}
+
+impl Shape {
+    fn of_machine(machine: &Machine) -> anyhow::Result<Self> {
+        let size = machine.memory.0;
+        let queues = u8::try_from(machine.cpus)
+            .ok()
+            .filter(|cpus| *cpus > 0)
+            .context("a machine has 1 to 255 processors")?;
+        let room = room(machine, size)?;
+        Ok(Self {
+            size,
+            queues,
+            room,
+            present: (0..room.cpus).map(|id| id < queues).collect(),
+            reporting: true,
+        })
     }
 
-    pub fn start_paused(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
-        Self::start_as(setup, beginning, Wanted::Pause)
+    pub fn of_state(state: &saved::State) -> anyhow::Result<Self> {
+        let queues = u8::try_from(if state.queues == 0 {
+            state.cpus
+        } else {
+            state.queues
+        })
+        .ok()
+        .filter(|cpus| *cpus > 0)
+        .context("the state's devices have 1 to 255 queues")?;
+        let room = reached(state)?;
+        let present = present(state);
+        Ok(Self {
+            size: state.memory,
+            queues,
+            room,
+            present: (0..usize::from(room.cpus))
+                .map(|id| present.contains(&id))
+                .collect(),
+            reporting: state
+                .devices
+                .iter()
+                .any(|device| device.kind() == saved::Kind::Balloon),
+        })
     }
 
-    fn start_as(
-        setup: Setup<'_>,
-        beginning: Beginning<'_>,
-        wanted: Wanted,
-    ) -> anyhow::Result<Self> {
+    fn cpus(&self) -> anyhow::Result<u8> {
+        Ok(u8::try_from(
+            self.present.iter().filter(|present| **present).count(),
+        )?)
+    }
+}
+
+/// How a machine came to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
+    Booted,
+    Carried,
+    Restored,
+}
+
+impl How {
+    fn said(self) -> &'static str {
+        match self {
+            Self::Booted => "booted",
+            Self::Carried => "carried on",
+            Self::Restored => "restored",
+        }
+    }
+}
+
+/// A machine built with all but its state: its memory mapped, its devices
+/// made and its processors created, none of them running.
+struct Built {
+    shape: Shape,
+    machine: Machine,
+    fittings: Fittings,
+    kvm: Kvm,
+    host: arch::Host,
+    vm: Arc<VmFd>,
+    guest: vm_memory::GuestMemoryMmap,
+    routes: Arc<Routes>,
+    assets: Option<memory::Shown>,
+    serial: Arc<Mutex<serial::Port>>,
+    interrupt: EventFd,
+    out: UnboundedSender<Vec<u8>>,
+    root: Arc<Mutex<pci::Root>>,
+    maker: Arc<Maker>,
+    connector: virtio::vsock::Connector,
+    memory: Option<(usize, Arc<Plugged>)>,
+    told: tokio::sync::watch::Receiver<u64>,
+    given: Arc<virtio::balloon::Given>,
+    hotplug: Arc<Hotplug>,
+    presence: Arc<Presence>,
+    clock: Arc<Mutex<arch::Clock>>,
+    gate: Arc<Gate>,
+    buses: Arc<Buses>,
+    endings: UnboundedSender<Ending>,
+    vcpus: Vec<kvm_ioctls::VcpuFd>,
+    room: Room,
+    steps: Steps,
+}
+
+impl Built {
+    fn make(setup: Setup<'_>, shape: Shape) -> anyhow::Result<Self> {
         let Setup {
             machine,
             fittings,
@@ -381,41 +487,10 @@ impl Vm {
             out,
             endings,
         } = setup;
-        let (size, queues) = match beginning {
-            Beginning::Boot => (
-                machine.memory.0,
-                u8::try_from(machine.cpus)
-                    .ok()
-                    .filter(|cpus| *cpus > 0)
-                    .context("a machine has 1 to 255 processors")?,
-            ),
-            Beginning::Carry(state) => (
-                state.memory,
-                u8::try_from(if state.queues == 0 {
-                    state.cpus
-                } else {
-                    state.queues
-                })
-                .ok()
-                .filter(|cpus| *cpus > 0)
-                .context("the state's devices have 1 to 255 queues")?,
-            ),
-        };
-        let mut room = match beginning {
-            Beginning::Boot => room(machine, size)?,
-            Beginning::Carry(state) => reached(state)?,
-        };
-        let present: Vec<bool> = match beginning {
-            Beginning::Boot => (0..room.cpus).map(|id| id < queues).collect(),
-            Beginning::Carry(state) => {
-                fits(state, room.cpus, backing)?;
-                let present = present(state);
-                (0..usize::from(room.cpus))
-                    .map(|id| present.contains(&id))
-                    .collect()
-            }
-        };
-        let cpus = u8::try_from(present.iter().filter(|present| **present).count())?;
+        let size = shape.size;
+        let queues = shape.queues;
+        let mut room = shape.room;
+        let present = shape.present.clone();
         let mut steps = Steps::new();
         let kvm = Kvm::new().context("cannot open KVM")?;
         let host = arch::Host::new(&kvm)?;
@@ -430,10 +505,6 @@ impl Vm {
         steps.mark("vm");
         memory::register(&vm, &guest)?;
         steps.mark("memory");
-        match beginning {
-            Beginning::Boot => comeback::booted(&guest)?,
-            Beginning::Carry(_) => comeback::carried(&guest)?,
-        }
         let routes = Arc::new(Routes::new(vm.clone())?);
         let assets = match assets {
             Some(mapping) => {
@@ -448,18 +519,7 @@ impl Vm {
 
         let interrupt = EventFd::new(EFD_NONBLOCK)?;
         vm.register_irqfd(&interrupt, arch::SERIAL_INTERRUPT)?;
-        let port = match beginning {
-            Beginning::Boot => serial::Port::new(interrupt, out),
-            Beginning::Carry(state) => serial::Port::restore(
-                state
-                    .legacy
-                    .as_ref()
-                    .and_then(|legacy| legacy.serial.as_ref())
-                    .context("the state has no serial port")?,
-                interrupt,
-                out,
-            )?,
-        };
+        let port = serial::Port::new(interrupt.try_clone()?, out.clone());
         let serial = Arc::new(Mutex::new(port));
 
         let windows = Arc::new(Windows(arch::windows(size, room)));
@@ -533,13 +593,7 @@ impl Vm {
             None => None,
         };
 
-        let reporting = match beginning {
-            Beginning::Boot => true,
-            Beginning::Carry(state) => state
-                .devices
-                .iter()
-                .any(|device| device.kind() == saved::Kind::Balloon),
-        };
+        let reporting = shape.reporting;
         let given = Arc::new(virtio::balloon::Given::default());
         if reporting {
             maker.add(
@@ -556,7 +610,7 @@ impl Vm {
             vm.clone(),
             arch::EVENT_INTERRUPT,
         ));
-        let gate = Arc::new(Gate::new(wanted, present.clone()));
+        let gate = Arc::new(Gate::new(Wanted::Pause, present.clone()));
         let presence = Arc::new(Presence::new(gate.clone(), hotplug.clone(), telling));
         let clock = Arc::new(Mutex::new(arch::Clock::default()));
         let mut ports = Bus::default();
@@ -587,67 +641,140 @@ impl Vm {
         });
 
         steps.mark("devices");
-        let vcpus = match beginning {
-            Beginning::Boot => {
-                let entry = arch::boot(
-                    &guest,
-                    size,
-                    cpus,
-                    room,
-                    &fittings.boot,
-                    machine.id.as_str(),
-                )?;
-                (0..room.cpus)
-                    .map(|id| {
-                        let vcpu = vm.create_vcpu(u64::from(id))?;
-                        arch::processor(&kvm, &vcpu, id, room.cpus, entry)?;
-                        Ok(vcpu)
-                    })
-                    .collect::<anyhow::Result<Vec<_>>>()?
-            }
-            Beginning::Carry(state) => {
-                let legacy = state
-                    .legacy
-                    .as_ref()
-                    .context("the state has no legacy devices")?;
-                {
-                    let mut root = lock(&root);
-                    root.restore(&state.devices)?;
-                    root.set_address(legacy.pci_address);
-                }
-                lock(&clock).set_index(u8::try_from(legacy.clock_index)?);
-                arch::restore_chips(
-                    &vm,
-                    state
-                        .chips
-                        .as_ref()
-                        .context("the state has no interrupt controllers")?,
-                )?;
-                let saved: Vec<_> = self::present(state)
-                    .into_iter()
-                    .zip(&state.processors)
-                    .collect();
-                (0..room.cpus)
-                    .map(|id| {
-                        let vcpu = vm.create_vcpu(u64::from(id))?;
-                        match saved.iter().find(|(at, _)| *at == usize::from(id)) {
-                            Some((_, saved)) => arch::restore_processor(&vcpu, saved, &host)
-                                .with_context(|| format!("processor {id}"))?,
-                            None => {
-                                arch::processor(&kvm, &vcpu, id, room.cpus, arch::Entry::Later)?
-                            }
-                        }
-                        Ok(vcpu)
-                    })
-                    .collect::<anyhow::Result<Vec<_>>>()?
-            }
-        };
+        let vcpus = (0..room.cpus)
+            .map(|id| {
+                vm.create_vcpu(u64::from(id))
+                    .with_context(|| format!("cannot make processor {id}"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
         steps.mark("processors");
+        Ok(Self {
+            shape,
+            machine: machine.clone(),
+            fittings: fittings.clone(),
+            kvm,
+            host,
+            vm,
+            guest,
+            routes,
+            assets,
+            serial,
+            interrupt,
+            out,
+            root,
+            maker,
+            connector,
+            memory,
+            told,
+            given,
+            hotplug,
+            presence,
+            clock,
+            gate,
+            buses,
+            endings,
+            vcpus,
+            room,
+            steps,
+        })
+    }
+
+    /// Sets the machine's devices, interrupt controllers, clock, serial port
+    /// and processors from `state`.
+    fn set(&mut self, state: &saved::State) -> anyhow::Result<()> {
+        let legacy = state
+            .legacy
+            .as_ref()
+            .context("the state has no legacy devices")?;
+        {
+            let mut root = lock(&self.root);
+            root.restore(&state.devices)?;
+            root.set_address(legacy.pci_address);
+        }
+        lock(&self.clock).set_index(u8::try_from(legacy.clock_index)?);
+        arch::restore_chips(
+            &self.vm,
+            state
+                .chips
+                .as_ref()
+                .context("the state has no interrupt controllers")?,
+        )?;
+        let port = serial::Port::restore(
+            legacy
+                .serial
+                .as_ref()
+                .context("the state has no serial port")?,
+            self.interrupt.try_clone()?,
+            self.out.clone(),
+        )?;
+        *lock(&self.serial) = port;
+        let saved: Vec<_> = self::present(state)
+            .into_iter()
+            .zip(&state.processors)
+            .collect();
+        for (id, vcpu) in self.vcpus.iter().enumerate() {
+            match saved.iter().find(|(at, _)| *at == id) {
+                Some((_, saved)) => arch::restore_processor(vcpu, saved, &self.host)
+                    .with_context(|| format!("processor {id}"))?,
+                None => arch::processor(
+                    &self.kvm,
+                    vcpu,
+                    u8::try_from(id)?,
+                    self.room.cpus,
+                    arch::Entry::Later,
+                )?,
+            }
+        }
+        self.steps.mark("set");
+        Ok(())
+    }
+
+    /// Lets the processors run as `wanted`, tells the machine what `how`
+    /// tells it, and hands the running machine over.
+    fn finish(self, wanted: Wanted, how: How) -> anyhow::Result<Vm> {
+        let Built {
+            shape,
+            machine,
+            fittings,
+            kvm: _,
+            host,
+            vm,
+            guest,
+            routes,
+            assets,
+            serial,
+            interrupt: _,
+            out: _,
+            root,
+            maker,
+            connector,
+            memory,
+            told,
+            given,
+            hotplug,
+            presence,
+            clock,
+            gate,
+            buses,
+            endings,
+            vcpus,
+            room,
+            mut steps,
+        } = self;
+        let size = shape.size;
+        let reporting = shape.reporting;
+        let kernel = matches!(fittings.boot, crate::fitting::Boot::Kernel { .. });
+        if how == How::Restored && kernel && comeback::resumed(&guest)? {
+            arch::tell_module(&vm).context("cannot tell the machine it was moved")?;
+        }
+        gate.set(wanted);
         let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
         steps.mark("started");
-        if let Beginning::Carry(_) = beginning {
+        if how == How::Carried {
             arch::tell(&vm, &hotplug, &fittings.boot)
                 .context("cannot tell the machine it was carried on")?;
+        }
+        if how != How::Booted {
             let changed: Vec<usize> = lock(&root)
                 .stale()
                 .into_iter()
@@ -698,11 +825,8 @@ impl Vm {
             }
         }
         steps.mark("told");
-        steps.log(match beginning {
-            Beginning::Boot => "booted",
-            Beginning::Carry(_) => "carried on",
-        });
-        Ok(Self {
+        steps.log(how.said());
+        Ok(Vm {
             processors,
             root,
             serial,
@@ -721,8 +845,115 @@ impl Vm {
             memory,
             told,
             given,
-            kernel: matches!(fittings.boot, crate::fitting::Boot::Kernel { .. }),
+            kernel,
+            reporting,
         })
+    }
+}
+
+/// A machine built with all but its state, held until it is restored: what a
+/// vmm keeps for a machine on its way to it.
+pub struct Prepared(Built);
+
+/// Why a prepared machine was not restored.
+pub enum NotRestored {
+    /// The state is of a machine built otherwise than the one prepared.
+    NotAsBuilt(Shape),
+    Failed(anyhow::Error),
+}
+
+impl Prepared {
+    pub fn shape(&self) -> &Shape {
+        &self.0.shape
+    }
+
+    /// Sets the prepared machine from `state` and lets it run, or holds it
+    /// paused; the machine is told as a resume tells it, and nothing is
+    /// fetched, opened or allocated for it.
+    pub fn restore(mut self, state: &saved::State, paused: bool) -> Result<Vm, NotRestored> {
+        let theirs = Shape::of_state(state).map_err(NotRestored::Failed)?;
+        if theirs != self.0.shape {
+            return Err(NotRestored::NotAsBuilt(self.0.shape.clone()));
+        }
+        fits_here(state, self.0.shape.room.cpus).map_err(NotRestored::Failed)?;
+        self.0.set(state).map_err(NotRestored::Failed)?;
+        let wanted = match paused {
+            true => Wanted::Pause,
+            false => Wanted::Run,
+        };
+        self.0
+            .finish(wanted, How::Restored)
+            .map_err(NotRestored::Failed)
+    }
+}
+
+impl Vm {
+    pub fn start(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
+        Self::start_as(setup, beginning, Wanted::Run)
+    }
+
+    pub fn start_paused(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
+        Self::start_as(setup, beginning, Wanted::Pause)
+    }
+
+    fn start_as(
+        setup: Setup<'_>,
+        beginning: Beginning<'_>,
+        wanted: Wanted,
+    ) -> anyhow::Result<Self> {
+        match beginning {
+            Beginning::Boot => {
+                let shape = Shape::of_machine(setup.machine)?;
+                let mut built = Built::make(setup, shape)?;
+                comeback::booted(&built.guest)?;
+                let entry = arch::boot(
+                    &built.guest,
+                    built.shape.size,
+                    built.shape.cpus()?,
+                    built.room,
+                    &built.fittings.boot,
+                    built.machine.id.as_str(),
+                )?;
+                for (id, vcpu) in built.vcpus.iter().enumerate() {
+                    arch::processor(&built.kvm, vcpu, u8::try_from(id)?, built.room.cpus, entry)?;
+                }
+                built.steps.mark("set");
+                built.finish(wanted, How::Booted)
+            }
+            Beginning::Carry(state) => {
+                let shape = Shape::of_state(state)?;
+                fits(state, shape.room.cpus, setup.memory)?;
+                let mut built = Built::make(setup, shape)?;
+                comeback::carried(&built.guest)?;
+                built.set(state)?;
+                built.finish(wanted, How::Carried)
+            }
+        }
+    }
+
+    /// Builds a machine of `shape` with all but its state, to be restored
+    /// from a state of a machine built the same.
+    pub fn prepare(setup: Setup<'_>, shape: Shape) -> anyhow::Result<Prepared> {
+        anyhow::ensure!(
+            setup.memory.keeps_contents(),
+            "a machine is restored only into memory that holds what was written into it, and plain memory starts empty"
+        );
+        let mut built = Built::make(setup, shape)?;
+        built.steps.log("prepared");
+        built.steps = Steps::new();
+        Ok(Prepared(built))
+    }
+
+    /// What this machine is built as: what a machine prepared to be restored
+    /// from its state must be built as.
+    pub fn shape(&self) -> Shape {
+        Shape {
+            size: self.size,
+            queues: self.maker.cpus,
+            room: self.room,
+            present: self.processors.present(),
+            reporting: self.reporting,
+        }
     }
 
     pub fn size(&self) -> Size {
