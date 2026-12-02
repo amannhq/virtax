@@ -107,7 +107,14 @@ struct Snapshot {
 
 /// How many runs a checkpoint copies of the map while it holds the map's
 /// lock: the longest a write waits for a checkpoint.
-const SNAPSHOT_PIECE: usize = 4096;
+const SNAPSHOT_PIECE: usize = 2048;
+
+/// How many runs the cleaner looks up in the map while it holds the map's
+/// lock.
+const CLEAN_LOOKUP_PIECE: usize = 256;
+
+/// The most the cleaner writes again of a layer under the log's lock at once.
+const RELOCATE_STEP: u64 = 256 << 10;
 
 fn copied(layer: &Layer) -> Vec<Extent> {
     let mut all = Vec::new();
@@ -276,8 +283,25 @@ impl Layer {
     /// Appends again at the log's end each run in `runs`, whose bytes lie in
     /// `data` from its offset, for the sectors whose map still sends them to
     /// the run's place: what was written over since is left as it is. Answers
-    /// how many bytes it moved.
+    /// how many bytes it moved. It goes a step of at most [`RELOCATE_STEP`]
+    /// bytes at a time, so a guest's write waits behind at most one step.
     pub fn relocate(&self, runs: &[Moving], data: &[u8]) -> Result<u64, AppendError> {
+        let mut moved = 0;
+        let mut start = 0;
+        while start < runs.len() {
+            let mut end = start + 1;
+            let mut bytes = runs[start].sectors * 512;
+            while end < runs.len() && bytes + runs[end].sectors * 512 <= RELOCATE_STEP {
+                bytes += runs[end].sectors * 512;
+                end += 1;
+            }
+            moved += self.relocate_step(&runs[start..end], data)?;
+            start = end;
+        }
+        Ok(moved)
+    }
+
+    fn relocate_step(&self, runs: &[Moving], data: &[u8]) -> Result<u64, AppendError> {
         let mut log = self.log();
         if log.phase != Phase::Live {
             return Err(AppendError::Sealed);
@@ -1257,11 +1281,20 @@ fn clean_segment(
 ) -> Result<u64, AppendError> {
     let from = u64::from(ordinal) * shared.segment;
     let to = from + shared.segment;
-    let runs: Vec<Extent> = layer
-        .map
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .extents_placed(from, to);
+    let mut runs: Vec<Extent> = Vec::new();
+    let mut cursor = (from, 0);
+    loop {
+        let (piece, next) = layer
+            .map
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extents_placed_from(cursor, to, CLEAN_LOOKUP_PIECE);
+        runs.extend(piece);
+        match next {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
     let mut moved = 0;
     let mut data = Vec::new();
     let mut moving = Vec::new();
@@ -1271,7 +1304,7 @@ fn clean_segment(
         };
         let mut done = 0;
         while done < run.sectors {
-            let sectors = (run.sectors - done).min(CLEAN_READ / 512);
+            let sectors = (run.sectors - done).min(RELOCATE_STEP / 512);
             let offset = data.len();
             data.resize(offset + (sectors * 512) as usize, 0);
             {
@@ -1319,14 +1352,18 @@ fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
         };
         let before = layer.store.ordinal(newest.at);
         let given_back = layer.given_back().clone();
-        let map = layer
+        let live: BTreeSet<u32> = layer
             .map
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .live()
+            .keys()
+            .copied()
+            .collect();
         (0..before)
             .filter(|ordinal| {
                 !given_back.contains(ordinal)
-                    && !map.live().contains_key(ordinal)
+                    && !live.contains(ordinal)
                     && !newest.ordinals.contains(ordinal)
                     && (layer.store.has_ordinal(*ordinal) || layer.store.place(*ordinal).is_some())
             })

@@ -11,11 +11,11 @@ fn filtered(map: &ExtentMap, from: u64, to: u64) -> Vec<Extent> {
 }
 
 fn indexed_as_it_is(map: &ExtentMap) {
-    let data: BTreeSet<(u64, u64)> = map
+    let data: BTreeMap<(u64, u64), u64> = map
         .runs
         .iter()
         .filter_map(|(&start, run)| match run.place {
-            Place::Data(at) => Some((at, start)),
+            Place::Data(at) => Some(((at, start), run.sectors)),
             Place::Zero => None,
         })
         .collect();

@@ -90,8 +90,15 @@ fn random_writes_while_the_layer_is_cleaned() {
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(20);
-    let size = 1024 * MIB;
-    let place = Place::new(8192 * MIB, 64 * MIB, 2 * MIB);
+    let number = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(default)
+    };
+    let size = number("VIRTAX_MEASURE_MIB", 1024) * MIB;
+    let rate = number("VIRTAX_MEASURE_RATE", 0);
+    let place = Place::new(4 * size + 4096 * MIB, 64 * MIB, 2 * MIB);
     place
         .record
         .put("w", size, &[], Some("w-0"), Some("worker-0"));
@@ -106,6 +113,12 @@ fn random_writes_while_the_layer_is_cleaned() {
     let mut took = Vec::new();
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(seconds) {
+        if rate > 0 {
+            let due = Duration::from_secs_f64(took.len() as f64 / rate as f64);
+            if let Some(early) = due.checked_sub(started.elapsed()) {
+                thread::sleep(early);
+            }
+        }
         seed = next(seed);
         let at = (seed >> 12) % (size / 4096) * 4096;
         let one = Instant::now();
@@ -116,7 +129,7 @@ fn random_writes_while_the_layer_is_cleaned() {
     took.sort();
     let at = |p: f64| took[((count as f64 * p) as usize).min(count - 1)];
     println!(
-        "{count} random 4 KiB writes in {seconds} s ({:.0} a second): p50 {:?} p99 {:?} p99.9 {:?} max {:?}; the log's map has {} runs",
+        "{count} random 4 KiB writes in {seconds} s ({:.0} a second): p50 {:?} p99 {:?} p99.9 {:?} max {:?}; {} segments of the log reached",
         count as f64 / seconds as f64,
         at(0.5),
         at(0.99),

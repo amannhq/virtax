@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use super::format::Extent;
@@ -41,9 +41,9 @@ pub enum Piece {
 pub struct ExtentMap {
     runs: BTreeMap<u64, Run>,
     /// Every run with data, by where its data starts in the log and then by
-    /// its first sector: so the runs whose data lies in one stretch of the log
-    /// are found without walking the whole map.
-    by_place: BTreeSet<(u64, u64)>,
+    /// its first sector, with its length in sectors: so the runs whose data
+    /// lies in one stretch of the log are found without walking the map.
+    by_place: BTreeMap<(u64, u64), u64>,
     live: Live,
 }
 
@@ -113,7 +113,7 @@ impl ExtentMap {
             self.by_place.remove(&(at, start));
         }
         if let Place::Data(at) = run.place {
-            self.by_place.insert((at, start));
+            self.by_place.insert((at, start), run.sectors);
         }
     }
 
@@ -127,18 +127,41 @@ impl ExtentMap {
 
     /// The runs whose data starts at `from` or after it in the log and before
     /// `to`, found without walking the rest of the map.
+    #[cfg(test)]
     pub fn extents_placed(&self, from: u64, to: u64) -> Vec<Extent> {
-        self.by_place
-            .range((from, 0)..(to, 0))
-            .filter_map(|&(at, start)| {
-                let run = self.runs.get(&start)?;
-                Some(Extent {
-                    sector: start,
-                    sectors: run.sectors,
-                    place: Some(at),
-                })
-            })
-            .collect()
+        let mut all = Vec::new();
+        let mut cursor = (from, 0);
+        loop {
+            let (piece, next) = self.extents_placed_from(cursor, to, usize::MAX);
+            all.extend(piece);
+            match next {
+                Some(next) => cursor = next,
+                None => return all,
+            }
+        }
+    }
+
+    /// Up to `most` of the runs whose data lies from `cursor` on and before
+    /// `to` in the log, and where to go on from: a lookup taken a piece at a
+    /// time.
+    pub fn extents_placed_from(
+        &self,
+        cursor: (u64, u64),
+        to: u64,
+        most: usize,
+    ) -> (Vec<Extent>, Option<(u64, u64)>) {
+        let mut out = Vec::new();
+        for (&(at, start), &sectors) in self.by_place.range(cursor..(to, 0)) {
+            if out.len() == most {
+                return (out, Some((at, start)));
+            }
+            out.push(Extent {
+                sector: start,
+                sectors,
+                place: Some(at),
+            });
+        }
+        (out, None)
     }
 
     /// Up to `most` runs from `after` on, in the order of their sectors, and
@@ -254,6 +277,9 @@ impl ExtentMap {
             && joins(run.place, before, sector, place)
         {
             run.sectors += sectors;
+            if let Place::Data(at) = run.place {
+                self.by_place.insert((at, before), run.sectors);
+            }
             return;
         }
         self.put(sector, Run { sectors, place });
