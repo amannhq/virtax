@@ -2046,6 +2046,9 @@ fn dropped(state: &mut proto::State, report: &proto::reported::Dropped) -> Appli
 mod start_tests;
 
 #[cfg(test)]
+mod memory_given_back_tests;
+
+#[cfg(test)]
 mod held_tests;
 
 #[cfg(test)]
