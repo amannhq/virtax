@@ -728,7 +728,7 @@ async fn serve<C: cluster::Cluster>(
     let worker = work::Worker::new(work::Parts {
         cluster: cluster.clone(),
         link,
-        memory: Arc::new(memory::Module),
+        memory: Arc::new(memory::Module::default()),
         processes,
         paths,
         spare: usize::try_from(own.worker().spare)?,

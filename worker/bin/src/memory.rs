@@ -54,9 +54,96 @@ pub trait Memory: Send + Sync + 'static {
     fn forget(&self, layer: &MemoryLayerName) -> anyhow::Result<Outcome>;
 
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64>;
+
+    /// Writes `data` into the memory named `memory` at `at`, through this
+    /// worker's own mapping of it: what is written becomes the own layer of
+    /// the region that lies there.
+    fn write(&self, memory: &str, at: u64, data: &[u8]) -> anyhow::Result<()>;
+
+    /// Writes `len` bytes of zeros into the memory named `memory` at `at`.
+    fn zero(&self, memory: &str, at: u64, len: u64) -> anyhow::Result<()>;
+
+    /// Lets go of this worker's own mapping of the memory named `memory`.
+    fn unmap(&self, memory: &str);
 }
 
-pub struct Module;
+/// The host module, and this worker's own mappings of memories it writes
+/// into.
+#[derive(Default)]
+pub struct Module {
+    mapped: std::sync::Mutex<std::collections::HashMap<String, Mapped>>,
+}
+
+/// A memory of the host module mapped into this worker, shared and writable.
+struct Mapped {
+    _memory: module::Memory,
+    address: usize,
+    size: usize,
+}
+
+impl Mapped {
+    fn of(memory: module::Memory) -> anyhow::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let size = usize::try_from(memory.size().0)?;
+        // SAFETY: a shared mapping of the memory's descriptor, which the mapping keeps open as long as it lives.
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                memory.file().as_raw_fd(),
+                0,
+            )
+        };
+        if address == libc::MAP_FAILED {
+            anyhow::bail!(
+                "the memory is not mapped here: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(Self {
+            _memory: memory,
+            address: address as usize,
+            size,
+        })
+    }
+
+    fn range(&self, at: u64, len: usize) -> anyhow::Result<*mut u8> {
+        let at = usize::try_from(at)?;
+        if at.checked_add(len).is_none_or(|end| end > self.size) {
+            anyhow::bail!(
+                "{len} bytes at {at} lie past the end of the memory ({})",
+                self.size
+            );
+        }
+        Ok((self.address + at) as *mut u8)
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        // SAFETY: the address and size are those mmap gave.
+        unsafe { libc::munmap(self.address as *mut libc::c_void, self.size) };
+    }
+}
+
+impl Module {
+    fn with_mapped<T>(
+        &self,
+        memory: &str,
+        each: impl FnOnce(&Mapped) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let mut mapped = self.mapped.lock().expect("the mappings are not poisoned");
+        if !mapped.contains_key(memory) {
+            let name = module::MemoryName::try_from(memory)?;
+            let taken = module::Memory::take(&name)?
+                .map_err(|_| anyhow::anyhow!("no memory named {memory}"))?;
+            mapped.insert(memory.to_owned(), Mapped::of(taken)?);
+        }
+        each(&mapped[memory])
+    }
+}
 
 fn control() -> anyhow::Result<module::Control> {
     module::Control::open().context("the host module's control device does not open")
@@ -148,6 +235,32 @@ impl Memory for Module {
             Err(module::ForgetFailure::NoSuchLayer(_)) => Outcome::Missing,
             Err(module::ForgetFailure::LayerInUse(_)) => Outcome::InUse,
         })
+    }
+
+    fn write(&self, memory: &str, at: u64, data: &[u8]) -> anyhow::Result<()> {
+        self.with_mapped(memory, |mapped| {
+            let to = mapped.range(at, data.len())?;
+            // SAFETY: the range lies inside the live, writable mapping, and the source is a whole slice.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len()) };
+            Ok(())
+        })
+    }
+
+    fn zero(&self, memory: &str, at: u64, len: u64) -> anyhow::Result<()> {
+        let len = usize::try_from(len)?;
+        self.with_mapped(memory, |mapped| {
+            let to = mapped.range(at, len)?;
+            // SAFETY: the range lies inside the live, writable mapping.
+            unsafe { std::ptr::write_bytes(to, 0, len) };
+            Ok(())
+        })
+    }
+
+    fn unmap(&self, memory: &str) {
+        self.mapped
+            .lock()
+            .expect("the mappings are not poisoned")
+            .remove(memory);
     }
 
     fn held(&self, name: &MemoryLayerName) -> anyhow::Result<u64> {
