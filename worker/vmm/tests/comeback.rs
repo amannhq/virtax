@@ -364,7 +364,7 @@ async fn a_machine_resumed_after_a_pause_has_the_host_s_clock_and_nothing_more()
     println!("\nvirtax-try: paused at {before}; resuming in {asleep:?}");
     tokio::time::sleep(asleep).await;
     let host = host_seconds();
-    vm.resume();
+    vm.resume().expect("the machine resumes");
     let after = seconds(&console.run(&vm, "date +%s", "after").await);
     println!("virtax-try: the clock was {before} before, {after} after, the host's {host}");
     assert!(
@@ -410,7 +410,7 @@ async fn a_machine_carried_on_paused_and_resumed_is_told_once_with_the_host_s_cl
     println!("\nvirtax-try: carried on paused at {before}; resuming in {asleep:?}");
     tokio::time::sleep(asleep).await;
     let host = host_seconds();
-    vm.resume();
+    vm.resume().expect("the machine resumes");
     let told_line = console.wait(TOLD).await;
     println!("\nvirtax-try: init was told: {told_line}");
     let after = seconds(&console.run(&vm, "date +%s", "after").await);

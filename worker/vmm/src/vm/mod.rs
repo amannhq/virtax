@@ -131,18 +131,22 @@ impl Maker {
     }
 
     fn place(&self, slot: usize, label: Label, mut device: Box<dyn Backend>) -> anyhow::Result<()> {
-        device.watch(Changes::new({
+        let on = |act: fn(&mut pci::Root, usize)| {
             let root = Arc::downgrade(&self.root);
             let label = label.clone();
             move || {
                 if let Some(root) = root.upgrade() {
                     let mut root = lock(&root);
                     if let Some(slot) = root.slot_of(label.kind, &label.name) {
-                        root.config_changed(slot);
+                        act(&mut root, slot);
                     }
                 }
             }
-        }));
+        };
+        device.watch(Changes::with_broken(
+            on(pci::Root::config_changed),
+            on(pci::Root::repair),
+        ));
         let bar = arch::bars() + (u64::try_from(slot)? - 1) * BAR;
         let transport = Transport::new(
             label,
@@ -193,14 +197,17 @@ impl Maker {
             (None, None) => {
                 let lease = storage.attach(&block.volume, &block.name)?;
                 Box::new(
-                    virtio::vhost_user::VhostUserBlock::new(lease, self.queues()).with_context(
-                        || {
-                            format!(
-                                "cannot take the block {} from the storage server",
-                                block.name
-                            )
-                        },
-                    )?,
+                    virtio::vhost_user::VhostUserBlock::new(
+                        lease,
+                        block.name.clone(),
+                        self.queues(),
+                    )
+                    .with_context(|| {
+                        format!(
+                            "cannot take the block {} from the storage server",
+                            block.name
+                        )
+                    })?,
                 )
             }
         };
@@ -1119,14 +1126,31 @@ impl Vm {
         self.processors.throttle(share);
     }
 
-    pub fn resume(&self) {
-        lock(&self.root).thaw();
+    /// Lets a paused machine's processors run again, once each block whose
+    /// link went down meanwhile is joined again; the names of those that
+    /// cannot be had back, and the machine stays paused.
+    pub fn resume(&self) -> Result<(), Vec<String>> {
+        let lost = {
+            let mut root = lock(&self.root);
+            root.thaw();
+            root.repair_lost();
+            root.lost()
+        };
+        if !lost.is_empty() {
+            return Err(lost);
+        }
         if self.kernel
             && let Err(error) = self.tell_resumed()
         {
             tracing::warn!("the machine is resumed without its clock put right: {error:#}");
         }
         self.processors.resume();
+        Ok(())
+    }
+
+    /// The blocks whose link went down and that could not be had back.
+    pub fn lost(&self) -> Vec<String> {
+        lock(&self.root).lost()
     }
 
     fn tell_resumed(&self) -> anyhow::Result<()> {
