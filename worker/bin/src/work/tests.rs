@@ -3494,6 +3494,7 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
         tonic::Request::new(crate::proto::ExpectRequest {
             machine: "m".into(),
             from: "worker-0".into(),
+            built: None,
         })
     };
 
