@@ -434,12 +434,14 @@ impl Shared {
             .values()
             .map(|tap| tap.tap.as_str())
             .collect();
+        let began = std::time::Instant::now();
         crate::vm::virtio::tap::keep_only(&named);
         let (endings, mut ended) = mpsc::unbounded_channel();
         let assets = held
             .shown(&self.assets)
             .context("cannot make the machine's assets")?
             .map(|shown| shown.mapping());
+        let shown_us = began.elapsed().as_micros();
         let memory = held
             .fittings
             .memory
@@ -458,8 +460,15 @@ impl Shared {
         let vm = match state {
             None => start(setup, Beginning::Boot)?,
             Some(saved) => {
+                let decoding = std::time::Instant::now();
                 let state = crate::saved::decode(&saved.0)
                     .map_err(|error| anyhow::anyhow!("the state cannot be read: {error}"))?;
+                tracing::info!(
+                    assets_us = shown_us,
+                    decoded_us = decoding.elapsed().as_micros(),
+                    bytes = saved.0.len(),
+                    "the machine's state is read"
+                );
                 start(setup, Beginning::Carry(&state))?
             }
         };
@@ -605,6 +614,7 @@ impl vmm_server::Vmm for Orders {
         &self,
         request: Request<proto::TakeRequest>,
     ) -> Result<Response<proto::Busy>, Status> {
+        let began = std::time::Instant::now();
         let request = request.into_inner();
         let machine = Machine::try_from(request.machine.unwrap_or_default())
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -682,6 +692,10 @@ impl vmm_server::Vmm for Orders {
         let reply = busy(&held);
         *holding = Holding::Busy(Box::new(held));
         self.shared.publish(&holding);
+        tracing::info!(
+            took_us = began.elapsed().as_micros(),
+            "the machine is taken"
+        );
         Ok(Response::new(reply))
     }
 
@@ -689,6 +703,7 @@ impl vmm_server::Vmm for Orders {
         &self,
         request: Request<proto::StartRequest>,
     ) -> Result<Response<proto::Busy>, Status> {
+        let began = std::time::Instant::now();
         let paused = request.into_inner().paused.unwrap_or(false);
         let runtime = tokio::runtime::Handle::current();
         self.blocking(move |shared| {
@@ -712,6 +727,11 @@ impl vmm_server::Vmm for Orders {
             };
             let reply = busy(held);
             shared.publish(&holding);
+            tracing::info!(
+                took_us = began.elapsed().as_micros(),
+                paused,
+                "the machine is started"
+            );
             Ok(Response::new(reply))
         })
         .await

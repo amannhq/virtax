@@ -319,6 +319,45 @@ fn room(machine: &Machine, size: u64) -> anyhow::Result<Room> {
     Ok(Room { cpus, memory })
 }
 
+/// How long each step of making a machine took, said once it is made.
+struct Steps {
+    started: std::time::Instant,
+    last: std::time::Instant,
+    marks: Vec<(&'static str, u128)>,
+}
+
+impl Steps {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            started: now,
+            last: now,
+            marks: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, step: &'static str) {
+        let now = std::time::Instant::now();
+        self.marks
+            .push((step, now.duration_since(self.last).as_micros()));
+        self.last = now;
+    }
+
+    fn log(&self, how: &'static str) {
+        let steps: Vec<String> = self
+            .marks
+            .iter()
+            .map(|(step, us)| format!("{step}={us}"))
+            .collect();
+        tracing::info!(
+            how,
+            total_us = self.started.elapsed().as_micros(),
+            steps_us = steps.join(" "),
+            "the machine is made"
+        );
+    }
+}
+
 impl Vm {
     pub fn start(setup: Setup<'_>, beginning: Beginning<'_>) -> anyhow::Result<Self> {
         Self::start_as(setup, beginning, Wanted::Run)
@@ -377,6 +416,7 @@ impl Vm {
             }
         };
         let cpus = u8::try_from(present.iter().filter(|present| **present).count())?;
+        let mut steps = Steps::new();
         let kvm = Kvm::new().context("cannot open KVM")?;
         let host = arch::Host::new(&kvm)?;
         let vm = Arc::new(kvm.create_vm().context("cannot create a virtual machine")?);
@@ -387,7 +427,9 @@ impl Vm {
             giver,
         } = memory::make(backing, size, room.memory)?;
         room.memory = growth.as_ref().map_or(0, |growth| growth.size);
+        steps.mark("vm");
         memory::register(&vm, &guest)?;
+        steps.mark("memory");
         match beginning {
             Beginning::Boot => comeback::booted(&guest)?,
             Beginning::Carry(_) => comeback::carried(&guest)?,
@@ -441,6 +483,7 @@ impl Vm {
             let (label, device) = maker.block(block, fittings.files.get(&block.name), storage)?;
             add(label, device)?;
         }
+        steps.mark("disks");
         for net in &machine.nets {
             let tap = fittings
                 .taps
@@ -449,6 +492,7 @@ impl Vm {
             let (label, device) = maker.net(net, tap)?;
             add(label, device)?;
         }
+        steps.mark("nets");
         let vsock = virtio::vsock::Vsock::new().context("cannot make the machine's vsock")?;
         let connector = vsock.connector();
         add(
@@ -542,6 +586,7 @@ impl Vm {
             memory: mmio,
         });
 
+        steps.mark("devices");
         let vcpus = match beginning {
             Beginning::Boot => {
                 let entry = arch::boot(
@@ -597,7 +642,9 @@ impl Vm {
                     .collect::<anyhow::Result<Vec<_>>>()?
             }
         };
+        steps.mark("processors");
         let processors = Processors::start(gate, vcpus, buses.clone(), endings)?;
+        steps.mark("started");
         if let Beginning::Carry(_) = beginning {
             arch::tell(&vm, &hotplug, &fittings.boot)
                 .context("cannot tell the machine it was carried on")?;
@@ -650,6 +697,11 @@ impl Vm {
                     })?;
             }
         }
+        steps.mark("told");
+        steps.log(match beginning {
+            Beginning::Boot => "booted",
+            Beginning::Carry(_) => "carried on",
+        });
         Ok(Self {
             processors,
             root,
