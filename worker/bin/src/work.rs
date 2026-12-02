@@ -78,7 +78,6 @@ const SILENCE: Duration = Duration::from_millis(300);
 const SILENCE_SAVING: Duration = Duration::from_millis(300);
 const SILENCES: u32 = 3;
 
-/// The storage server refused an order that work waited on.
 /// How many layers a region of a machine's memory may have before it is
 /// made shorter, when the worker's configuration does not say.
 const LONGEST: usize = 8;
@@ -114,6 +113,77 @@ fn mergeable(state: &State, id: &MachineId, under: &[MemoryLayerName]) -> Vec<Me
         .unwrap_or_default()
 }
 
+/// How long a wait goes on before the machine's waiting reason says how far
+/// it has got.
+#[cfg(not(test))]
+const SAYING_AFTER: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const SAYING_AFTER: Duration = Duration::from_millis(200);
+
+/// What `work` comes to. Once it has taken longer than [`SAYING_AFTER`], the
+/// machine's waiting reason is what `say` gives, refreshed every second, and
+/// it is cleared once the work is done.
+async fn saying<T>(id: &MachineId, work: impl Future<Output = T>, say: impl Fn() -> String) -> T {
+    tokio::pin!(work);
+    let mut said = false;
+    let mut next = tokio::time::Instant::now() + SAYING_AFTER;
+    loop {
+        tokio::select! {
+            done = &mut work => {
+                if said {
+                    waiting::over(id, waiting::Source::Worker);
+                }
+                return done;
+            }
+            () = tokio::time::sleep_until(next) => {
+                waiting::says(id, waiting::Source::Worker, say());
+                said = true;
+                next += Duration::from_secs(1);
+            }
+        }
+    }
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / f64::from(1u32 << 30))
+}
+
+/// How far a save of `layers` into the pool has got, and of how much: of
+/// what the host module holds of each layer, as much as the segments granted
+/// to it hold, and all of it once it is whole.
+fn saved(state: &State, memory: &dyn Memory, layers: &[MemoryLayerName]) -> (u64, u64) {
+    layers.iter().fold((0, 0), |(done, all), layer| {
+        let held = memory.held(layer).unwrap_or(0);
+        let so_far = match state.memory.get(layer) {
+            Some(found) if found.whole => held,
+            Some(found) => (found.segments.len() as u64)
+                .saturating_mul(virtax_storage::engine::SEGMENT)
+                .min(held),
+            None => 0,
+        };
+        (done + so_far, all + held)
+    })
+}
+
+/// How far a bring of `layers` from the pool to `node` has got, and of how
+/// much: what the host module holds of each so far, and all of it once the
+/// layer is here.
+fn brought(
+    state: &State,
+    memory: &dyn Memory,
+    layers: &[MemoryLayerName],
+    node: &NodeName,
+) -> (u64, u64) {
+    layers.iter().fold((0, 0), |(done, all), layer| {
+        let size = state.memory.get(layer).map_or(0, |found| found.size);
+        let so_far = match state.memory.get(layer) {
+            Some(found) if found.here.contains(node) => size,
+            _ => memory.held(layer).unwrap_or(0).min(size),
+        };
+        (done + so_far, all + size)
+    })
+}
+
 /// How many layers the host module lets a region of memory have under it.
 const MOST_LAYERS: usize = 64;
 
@@ -135,6 +205,7 @@ fn freeze_failed(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// The storage server refused an order that work waited on.
 #[derive(Debug, thiserror::Error)]
 #[error("the storage server refused it while waiting for {what}: {why}")]
 struct Refused {
@@ -894,6 +965,20 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .filter(|(_, asks)| !asks.is_empty())
             .map(|(id, _)| id.clone())
             .collect();
+        for slot in self
+            .slots
+            .iter()
+            .filter(|(id, slot)| {
+                slot.busy.is_some()
+                    && state
+                        .machines
+                        .get(*id)
+                        .is_none_or(|machine| machine.wanted == Phase::Stopped)
+            })
+            .map(|(_, slot)| slot)
+        {
+            slot.stopping.cancel();
+        }
         let ids: BTreeSet<MachineId> = here.iter().chain(&gone).chain(&asked).cloned().collect();
         for id in ids {
             if let Some(slot) = self.slots.get(&id)
@@ -1695,6 +1780,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                             waiting::over(id, waiting::Source::Worker);
                         }
                     }
+                    Err(error) if self.stopping.is_cancelled() && self.running.is_none() => {
+                        tracing::info!(%id, "what the machine was waiting for is left: it is wanted stopped ({error:#})");
+                        waiting::over(id, waiting::Source::Worker);
+                    }
                     Err(error) => {
                         tracing::error!(%id, "{error:#}");
                         waiting::says(id, waiting::Source::Worker, format!("{error:#}"));
@@ -1969,8 +2058,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 };
                 let span = machine_span(span_name, wanted.from.as_ref(), None);
                 let started = Instant::now();
+                let stopping = self.stopping.clone();
                 let res = async {
-                    self.start(state, id, wanted).await?;
+                    unless_stopped(&stopping, self.start(state, id, wanted)).await?;
                     if wanted.wanted == Phase::Running {
                         self.tell(id, wanted);
                     }
@@ -2001,7 +2091,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 if holds {
                     self.give_up_machine(id, Leaving::Stays).await?;
                 }
-                if wanted.phase != Phase::Stopped {
+                if wanted.phase != Phase::Stopped || wanted.on.as_ref() == Some(&self.node()) {
                     self.let_disks_go(id, wanted).await?;
                     self.report(id, Phase::Stopped);
                 }
@@ -2516,20 +2606,41 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             })
         })
         .await?;
+        let shared = Arc::clone(&self.shared);
+        let progress = move || {
+            let (done, all) = brought(
+                &shared.parts.cluster.state(),
+                shared.parts.memory.as_ref(),
+                layers,
+                &node,
+            );
+            format!(
+                "its memory is being brought from the pool: {} of {} GiB",
+                gib(done),
+                gib(all)
+            )
+        };
         let since = Instant::now();
-        loop {
-            let brought = self.bring_once(layers).await;
-            match brought {
-                Err(error)
-                    if error.downcast_ref::<Refused>().is_some() && since.elapsed() < HANDED =>
-                {
-                    tracing::warn!(
-                        "a layer of memory is not brought yet; it is ordered again: {error:#}"
-                    );
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+        let bringing = async {
+            loop {
+                let brought = self.bring_once(layers).await;
+                match brought {
+                    Err(error)
+                        if error.downcast_ref::<Refused>().is_some()
+                            && since.elapsed() < HANDED =>
+                    {
+                        tracing::warn!(
+                            "a layer of memory is not brought yet; it is ordered again: {error:#}"
+                        );
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    brought => return brought,
                 }
-                brought => return brought,
             }
+        };
+        match id {
+            Some(id) => saying(id, bringing, progress).await,
+            None => bringing.await,
         }
     }
 
@@ -3198,26 +3309,43 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .iter()
             .flat_map(|region| region.layers.iter().cloned())
             .collect();
-        unless_stopped(
-            &self.stopping,
-            self.until(
-                SAVING,
-                "its memory and state to be in the pool",
-                |order| {
-                    matches!(order, Order::Save(layer) if layers.contains(layer))
-                        || matches!(order, Order::Keep { point: kept, .. } if *kept == point)
-                },
-                |state, heard| {
-                    layers
-                        .iter()
-                        .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
-                        && (heard.kept.contains(&point)
-                            || state
-                                .points
-                                .get(&point)
-                                .is_some_and(|found| found.kept_in_pool))
-                },
+        let shared = Arc::clone(&self.shared);
+        let said_layers = layers.clone();
+        saying(
+            id,
+            unless_stopped(
+                &self.stopping,
+                self.until(
+                    SAVING,
+                    "its memory and state to be in the pool",
+                    |order| {
+                        matches!(order, Order::Save(layer) if layers.contains(layer))
+                            || matches!(order, Order::Keep { point: kept, .. } if *kept == point)
+                    },
+                    |state, heard| {
+                        layers
+                            .iter()
+                            .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
+                            && (heard.kept.contains(&point)
+                                || state
+                                    .points
+                                    .get(&point)
+                                    .is_some_and(|found| found.kept_in_pool))
+                    },
+                ),
             ),
+            || {
+                let (done, all) = saved(
+                    &shared.parts.cluster.state(),
+                    shared.parts.memory.as_ref(),
+                    &said_layers,
+                );
+                format!(
+                    "it waits for its memory to be saved in the pool: {} of {} GiB",
+                    gib(done),
+                    gib(all)
+                )
+            },
         )
         .await
         .context(
@@ -3400,14 +3528,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             if let Err(status) = expected {
                 let why = format!("{to} does not expect the machine: {}", status.message());
                 tracing::warn!(%id, %to, "the move is called off: {why}");
-                self.stay(id, wanted, to, &why).await;
+                self.stay(id, wanted, to, &why, None).await;
                 return Ok(());
             }
         }
         if let Err(why) = self.rounds(id, wanted, to).await {
             let why = format!("{why:#}");
             tracing::warn!(%id, %to, "the move is called off: {why}");
-            self.stay(id, wanted, to, &why).await;
+            self.stay(id, wanted, to, &why, None).await;
             return Ok(());
         }
         let still = Instant::now();
@@ -3416,7 +3544,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Ok(handed) => handed,
             Err(why) => {
                 tracing::warn!(%id, %to, "the move is called off: {why:#}");
-                self.stay(id, wanted, to, &format!("{why:#}")).await;
+                self.stay(id, wanted, to, &format!("{why:#}"), Some(&point))
+                    .await;
                 return Ok(());
             }
         };
@@ -3468,21 +3597,41 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .iter()
             .flat_map(|region| region.layers.iter().cloned())
             .collect();
-        self.until(
-            STILL_AFTER.saturating_sub(still.elapsed()),
-            "its memory and state to be in the pool",
-            |order| {
-                matches!(order, Order::Save(layer) if layers.contains(layer))
-                    || matches!(order, Order::Keep { point: kept, .. } if kept == point)
-            },
-            |state, heard| {
-                layers
-                    .iter()
-                    .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
-                    && heard.kept.contains(point)
-            },
+        let shared = Arc::clone(&self.shared);
+        let progress = || {
+            let (done, all) = saved(
+                &shared.parts.cluster.state(),
+                shared.parts.memory.as_ref(),
+                &layers,
+            );
+            format!("{} of {} GiB", gib(done), gib(all))
+        };
+        saying(
+            id,
+            self.until(
+                STILL_AFTER.saturating_sub(still.elapsed()),
+                "its memory and state to be in the pool",
+                |order| {
+                    matches!(order, Order::Save(layer) if layers.contains(layer))
+                        || matches!(order, Order::Keep { point: kept, .. } if kept == point)
+                },
+                |state, heard| {
+                    layers
+                        .iter()
+                        .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
+                        && heard.kept.contains(point)
+                },
+            ),
+            || format!("it is held still while its memory and state are saved in the pool: {}", progress()),
         )
-        .await?;
+        .await
+        .with_context(|| {
+            format!(
+                "its memory and state did not reach the pool within the {} s a moving machine may be held still ({} saved): the pool is too slow for a move now, and the move can be tried again",
+                STILL_AFTER.as_secs(),
+                progress()
+            )
+        })?;
         let saved = still.elapsed();
         let volumes: Vec<VolumeName> = wanted
             .disks
@@ -3496,9 +3645,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.send_ahead(id, wanted, to, &layers, &volumes).await?;
         if dropped > STILL_AFTER {
             bail!(
-                "the machine would be held still for {} ms, more than {} ms",
-                dropped.as_millis(),
-                STILL_AFTER.as_millis()
+                "it would be held still {:.1} s, more than the {} s a moving machine may be: saving its memory and state took {:.1} s and letting its disks go {:.1} s; the pool is too slow for a move now, and the move can be tried again",
+                dropped.as_secs_f64(),
+                STILL_AFTER.as_secs(),
+                saved.saturating_sub(frozen).as_secs_f64(),
+                dropped.saturating_sub(saved).as_secs_f64()
             );
         }
         self.parts
@@ -3550,14 +3701,27 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     self.parts.link.order(Order::Save(layer.clone()));
                 }
             }
-            self.until(
-                SAVING,
-                "a round of the machine's memory to be in the pool",
-                |order| matches!(order, Order::Save(layer) if frozen.contains(layer)),
-                |state, _| {
-                    frozen
-                        .iter()
-                        .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
+            let shared = Arc::clone(&self.shared);
+            saying(
+                id,
+                self.until(
+                    SAVING,
+                    "a round of the machine's memory to be in the pool",
+                    |order| matches!(order, Order::Save(layer) if frozen.contains(layer)),
+                    |state, _| {
+                        frozen
+                            .iter()
+                            .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
+                    },
+                ),
+                || {
+                    let (done, all) =
+                        saved(&shared.parts.cluster.state(), shared.parts.memory.as_ref(), &frozen);
+                    format!(
+                        "its move waits for round {round} of its memory to be saved in the pool: {} of {} GiB",
+                        gib(done),
+                        gib(all)
+                    )
                 },
             )
             .await?;
@@ -3757,7 +3921,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         Ok(())
     }
 
-    async fn stay(&mut self, id: &MachineId, wanted: &Machine, to: &NodeName, why: &str) {
+    async fn stay(
+        &mut self,
+        id: &MachineId,
+        wanted: &Machine,
+        to: &NodeName,
+        why: &str,
+        point: Option<&PointId>,
+    ) {
         if let Some(mut peer) = self.parts.cluster.peer(to) {
             let forgotten = peer
                 .forget(crate::proto::ForgetRequest {
@@ -3794,7 +3965,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             machine: id.clone(),
             why: why.to_owned(),
             doing: crate::state::Doing::Move,
-            point: None,
+            point: point.cloned(),
         });
         crate::metered::called_off(crate::metered::CalledOff::Move);
     }

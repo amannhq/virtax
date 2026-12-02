@@ -4119,6 +4119,11 @@ struct Bench {
 
 impl Bench {
     async fn new() -> Self {
+        Self::with_silences(Silences::default()).await
+    }
+
+    /// A bench whose worker waits this long on a quiet storage server.
+    async fn with_silences(silences: Silences) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let local = Arc::new(
             Local::open(
@@ -4167,7 +4172,8 @@ impl Bench {
             network: None,
             nets: nets(),
         })
-        .unwrap();
+        .unwrap()
+        .with_silences(silences);
         let working = tokio::spawn(worker.work(stop.clone()));
         Self {
             _directory: directory,
@@ -4256,15 +4262,26 @@ async fn a_start_waiting_for_its_disk_holds_up_no_other_machine_and_what_is_want
         },
     )
     .await;
-    bench.here.lock().unwrap().warming_slowly.clear();
+    want(&bench.local, phase_of("m", Phase::Stopped)).await;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while bench.processes.power_buttons.lock().unwrap().is_empty() {
+        while !bench
+            .here
+            .lock()
+            .unwrap()
+            .dropped
+            .contains(&String::from("m.root"))
+        {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("m is stopped once its start is done, as was wanted meanwhile");
-    want(&bench.local, phase_of("m", Phase::Stopped)).await;
+    .expect("m's start is left as soon as it is wanted stopped, and its disk is let go");
+    assert_eq!(
+        bench.local.state().machines[&MachineId::from("m")].on,
+        None,
+        "m is on no worker"
+    );
+    bench.here.lock().unwrap().warming_slowly.clear();
     assert_eq!(bench.phase("n"), Phase::Running);
     bench.end().await;
 }

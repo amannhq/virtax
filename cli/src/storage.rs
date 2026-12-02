@@ -180,6 +180,7 @@ pub fn point_item(point: &model::Point) -> View {
         ("Name", named(&point.name)),
         ("Machine", point.of.as_str().into()),
         ("Ready", shown::yes(point.ready).into()),
+        ("Failed", point.failed.clone().into()),
         ("Kind", kind(point)),
         (
             "Processors",
@@ -677,6 +678,14 @@ impl Point {
                     return Ok(INTERRUPTED);
                 };
                 let point = waited?.into_inner();
+                if let Some(why) = &point.failed {
+                    return Err(Failure::new(
+                        Class::Conflict,
+                        "the point could not be kept, and never becomes ready",
+                    )
+                    .detail("point", point.id.as_str())
+                    .detail("why", why.as_str()));
+                }
                 out.answer(
                     json::of(&point, POINT),
                     View::Text(format!("The point {} is ready.", point.id)),

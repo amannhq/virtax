@@ -319,3 +319,38 @@ fn a_machine_waiting_to_start_from_a_point_that_is_gone_rests_stopped_and_says_w
     assert_eq!(off.why, "the point it was to carry on from, m1.h1, is gone");
     assert_eq!(state.called_off["m2"].times, 1, "the events say so");
 }
+
+#[test]
+fn the_taking_a_removed_point_rode_on_is_given_back_once_nothing_else_needs_it() {
+    let mut state = captured_while_hibernated();
+    woken(&mut state);
+    assert!(state.taken.iter().any(|taken| taken.point == "m1.h1"));
+    ask(
+        &mut state,
+        Change::RemovePoint(proto::RemovePoint {
+            point: String::from("p1"),
+        }),
+    );
+    assert!(state.carried.is_empty());
+    assert!(
+        state.taken.iter().all(|taken| taken.point != "m1.h1"),
+        "no point rides on it and its machine runs on without it"
+    );
+    assert_eq!(state_at(&state, 0), "free", "its state is given back");
+}
+
+#[test]
+fn the_taking_a_hibernated_machine_wakes_from_stays_when_a_point_on_it_is_removed() {
+    let mut state = captured_while_hibernated();
+    ask(
+        &mut state,
+        Change::RemovePoint(proto::RemovePoint {
+            point: String::from("p1"),
+        }),
+    );
+    assert!(
+        state.taken.iter().any(|taken| taken.point == "m1.h1"),
+        "the machine still wakes from it"
+    );
+    assert_eq!(state_at(&state, 0), "sealed");
+}

@@ -2009,10 +2009,12 @@ fn settled(state: &proto::State, id: &str) -> Result<(), Refusal> {
 /// wanted in: no worker turns a stopped machine into a paused or hibernated
 /// one, nor a hibernated one into a paused one.
 pub fn stranded(machine: &proto::Placed) -> bool {
-    matches!(
-        (machine.phase(), machine.wanted()),
-        (Phase::Stopped, Phase::Paused | Phase::Hibernated) | (Phase::Hibernated, Phase::Paused)
-    )
+    machine.moving.is_none()
+        && matches!(
+            (machine.phase(), machine.wanted()),
+            (Phase::Stopped, Phase::Paused | Phase::Hibernated)
+                | (Phase::Hibernated, Phase::Paused)
+        )
 }
 
 #[cfg(test)]
@@ -2557,7 +2559,15 @@ fn remove_point(state: &mut proto::State, change: proto::RemovePoint) -> Applied
         .volumes
         .retain(|volume| !frozen.contains(volume.name.as_str()));
     state.taken.retain(|taken| taken.point != point.id);
-    state.carried.remove(&point.id);
+    if let Some(hidden) = state.carried.remove(&point.id)
+        && !state.carried.values().any(|other| *other == hidden)
+        && !state
+            .machines
+            .iter()
+            .any(|machine| machine.from.as_deref() == Some(hidden.as_str()))
+    {
+        state.taken.retain(|taken| taken.point != hidden);
+    }
     state.point_on.remove(&point.id);
     pool::release(state, &layers, pool::Release::Sealed);
     Ok(removed(point.id))

@@ -64,3 +64,19 @@ test("a restart and a move are followed as they happen, and leave no stream open
   expect(Date.now() - at).toBeLessThan(200);
   expect(await noStreamLeft()).toBe(0);
 });
+
+test("a point that can never become ready says why, and waiting for it ends with point-failed", async () => {
+  cluster = await control();
+  client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+  const network = await client.network.create({});
+  const machine = await client.machine.create({ cpus: 1, memory: 1024 ** 3, from: await client.image.oci("docker.io/library/alpine:3"), devices: [client.machine.device.net({ network })] });
+  const point = await client.machine.capture(machine);
+  const why = "its machine stopped before all of the point was kept";
+  Object.assign(cluster.state.points.get(point.id), { ready: false, failed: why });
+  expect((await client.point.get(point.id)).failed).toBe(why);
+  const error = await client.waitForReady(point).then(() => undefined, (caught: unknown) => caught);
+  expect((error as { failure: unknown }).failure).toEqual({ class: "conflict", code: "point-failed", point: point.id, why, message: "the point could not be kept, and never becomes ready" });
+  expect((await client.point.get(point.id)).failed).toBe(why);
+  const fine = await client.machine.capture(machine);
+  expect((await client.waitForReady(fine)).failed).toBeUndefined();
+});

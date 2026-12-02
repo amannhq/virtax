@@ -7,6 +7,8 @@ interface PointCommon extends Described {
   readonly shape: Shape;
   readonly disks: Readonly<Record<string, DiskId>>;
   readonly ready: boolean;
+  /** Why the point can never become ready: its machine stopped, was removed, or lost its worker before all of the point was kept. Such a point starts no machine and can only be removed. */
+  readonly failed?: string;
 }
 
 export interface OciPoint extends PointCommon {

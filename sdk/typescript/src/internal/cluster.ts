@@ -187,6 +187,9 @@ export function eventOut(wire: W): ClusterEvent | undefined {
     case "point_removed":
       Object.assign(out, { point: outward("point", body["point"]), of: outward("machine", body["of"]) });
       break;
+    case "point_failed":
+      Object.assign(out, { point: outward("point", body["point"]), of: outward("machine", body["of"]), why: body["why"] ?? "" });
+      break;
     case "network_created":
     case "network_removed":
       out["network"] = outward("network", body["network"]);
