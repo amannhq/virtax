@@ -30,6 +30,20 @@ pub struct Pools {
 }
 
 impl Found {
+    /// The places of [`Found::strays`], to be written as the layer's own.
+    pub fn stray_places(&self, pools: &Pools) -> Result<Vec<PoolPlace>, EngineError> {
+        self.strays
+            .iter()
+            .map(|(on, at)| {
+                pools.place(&Segment {
+                    on: on.clone(),
+                    at: *at,
+                    usage: Use::Free,
+                })
+            })
+            .collect()
+    }
+
     /// Refuses the layer when a place sealed for it holds another layer.
     pub fn refuse_overwritten(&self, layer: &AnyLayer) -> Result<(), EngineError> {
         match self.overwritten.first() {
@@ -180,6 +194,19 @@ impl Pools {
             }
         }
         let place = self.place(&segment)?;
+        self.retake(place, kind, ordinal, layer)
+    }
+
+    /// Makes a place this worker holds for `layer` already, whose header is
+    /// not the layer's, the layer's `kind` segment `ordinal`: its header is
+    /// written anew before anything else is written there.
+    pub fn retake(
+        &self,
+        place: PoolPlace,
+        kind: SegmentKind,
+        ordinal: u32,
+        layer: &AnyLayer,
+    ) -> Result<PoolPlace, EngineError> {
         let header = self.header(kind, ordinal, layer, &place)?;
         let mut tries = 0;
         loop {

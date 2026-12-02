@@ -3741,3 +3741,148 @@ fn a_place_granted_to_a_layer_whose_header_was_never_written_is_given_back_and_n
             .expect("the frozen layer reads on another worker"),
     );
 }
+
+fn old_headers_everywhere(place: &Place) {
+    let image = place.dir.path().join("old.img");
+    std::fs::write(&image, pattern(5, (96 * MIB) as usize)).expect("an image");
+    place
+        .worker("worker-9")
+        .import(&LayerName::from("old"), &image)
+        .expect("an old layer fills places with its headers");
+    let mut state = place.record.state.lock().expect("record");
+    for segment in &mut state.segments {
+        segment.usage = Use::Free;
+    }
+}
+
+fn crashing_engine(
+    place: &Place,
+    node: &str,
+    armed: &Arc<AtomicBool>,
+    crashed: &Arc<AtomicBool>,
+) -> Arc<Engine> {
+    Engine::new(EngineConfig {
+        node: NodeName::from(node),
+        local: place.dir.path().join(node),
+        pools: HashMap::from([(
+            PoolName::from("pool-a"),
+            Arc::new(HeaderCrash {
+                pool: Arc::clone(&place.pool),
+                segment: place.segment,
+                armed: Arc::clone(armed),
+                crashed: Arc::clone(crashed),
+            }) as Arc<dyn PoolIo>,
+        )]),
+        chunk: place.chunk,
+        segment: place.segment,
+        cluster: Arc::new(SilentAfterCrash {
+            inner: place.record.view(node),
+            crashed: Arc::clone(crashed),
+        }),
+        pieces: virtax_storage::engine::PIECES,
+    })
+    .expect("an engine")
+}
+
+fn held_unsealed(place: &Place, layer: &AnyLayer) -> usize {
+    let state = place.record.state.lock().expect("record");
+    state
+        .segments
+        .iter()
+        .filter(|segment| matches!(&segment.usage, Use::Held { layer: held, .. } if held == layer))
+        .count()
+}
+
+#[test]
+fn a_layer_of_memory_whose_save_crashed_at_a_header_writes_the_place_as_its_own_and_wakes_elsewhere()
+ {
+    let place = Place::small();
+    old_headers_everywhere(&place);
+    let size = 40 * MIB;
+    let memory = pattern(57, size as usize);
+    let pages = vec![Pages {
+        from: Bytes(0),
+        size: Bytes(size),
+    }];
+    let layer = MemoryLayerName::try_from("point-crash").expect("a name");
+    let any = AnyLayer::Memory(layer.clone());
+    let armed = Arc::new(AtomicBool::new(true));
+    let crashed = Arc::new(AtomicBool::new(false));
+    {
+        let engine = crashing_engine(&place, "worker-0", &armed, &crashed);
+        let source = Source {
+            pages: pages.clone(),
+            memory: memory.clone(),
+            fail_after: None,
+            reads: AtomicU64::new(0),
+        };
+        assert!(engine.save_memory(&layer, &source).is_err());
+        assert!(
+            crashed.load(Ordering::Acquire),
+            "a header write met the crash"
+        );
+        engine.stop();
+    }
+    crashed.store(false, Ordering::Release);
+    assert!(
+        held_unsealed(&place, &any) > 0,
+        "the crash left a place held for the layer"
+    );
+    let engine = crashing_engine(&place, "worker-0", &armed, &crashed);
+    let source = Source {
+        pages,
+        memory: memory.clone(),
+        fail_after: None,
+        reads: AtomicU64::new(0),
+    };
+    engine
+        .save_memory(&layer, &source)
+        .expect("the save carries on");
+    assert!(place.record.whole(&any));
+    assert_eq!(
+        held_unsealed(&place, &any),
+        0,
+        "nothing stays held for the layer"
+    );
+    brought_whole(&place.worker("worker-1"), &layer, &memory);
+}
+
+#[test]
+fn a_state_whose_keeping_crashed_at_a_header_writes_the_place_as_its_own_and_is_fetched_elsewhere()
+{
+    let place = Place::small();
+    old_headers_everywhere(&place);
+    let point = PointId::from("p-crash");
+    let any = AnyLayer::State(point.clone());
+    let state = pattern(58, 9 * MIB as usize + 77);
+    let armed = Arc::new(AtomicBool::new(true));
+    let crashed = Arc::new(AtomicBool::new(false));
+    {
+        let engine = crashing_engine(&place, "worker-0", &armed, &crashed);
+        assert!(engine.keep_state(&point, &state).is_err());
+        assert!(
+            crashed.load(Ordering::Acquire),
+            "a header write met the crash"
+        );
+        engine.stop();
+    }
+    crashed.store(false, Ordering::Release);
+    assert!(
+        held_unsealed(&place, &any) > 0,
+        "the crash left a place held for the state"
+    );
+    let engine = crashing_engine(&place, "worker-0", &armed, &crashed);
+    engine
+        .keep_state(&point, &state)
+        .expect("the keeping carries on");
+    assert!(place.record.told().contains(&Told::Kept(point.clone())));
+    assert_eq!(
+        held_unsealed(&place, &any),
+        0,
+        "nothing stays held for the state"
+    );
+    assert_eq!(
+        place.worker("worker-1").fetch_state(&point).expect("fetch"),
+        state
+    );
+}
