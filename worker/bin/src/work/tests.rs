@@ -916,6 +916,7 @@ struct Here {
     grown: Vec<(String, u64)>,
     warming_slowly: BTreeSet<String>,
     saving_slowly: bool,
+    brings: Vec<String>,
     fetches: Vec<String>,
     freezes: usize,
     dropping_slowly: bool,
@@ -1085,11 +1086,18 @@ impl FakeStorage {
                 }))]
             }
             O::Save(save) => vec![whole(wire::any_layer::Kind::Memory(save.layer))],
-            O::Bring(bring) => bring
-                .layers
-                .into_iter()
-                .map(|layer| told(wire::told::Told::Here(wire::TellHere { layer })))
-                .collect(),
+            O::Bring(bring) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .brings
+                    .extend(bring.layers.iter().cloned());
+                bring
+                    .layers
+                    .into_iter()
+                    .map(|layer| told(wire::told::Told::Here(wire::TellHere { layer })))
+                    .collect()
+            }
             O::Forget(forget) => {
                 let mut here = self.here.lock().unwrap();
                 here.local.retain(|layer| !forget.layers.contains(layer));
