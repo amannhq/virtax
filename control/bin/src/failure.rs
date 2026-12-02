@@ -60,6 +60,15 @@ pub fn not_proposed(error: &virtax_cluster::NotProposed) -> Status {
     match error {
         virtax_cluster::NotProposed::NoLeader => no_leader(),
         virtax_cluster::NotProposed::Unknown(why) => outcome_unknown(why),
+        virtax_cluster::NotProposed::TooLarge { size, most } => failure(
+            Code::InvalidArgument,
+            "the change is larger than the cluster takes in one change",
+            "virtax.cluster.ChangeTooLarge",
+            &virtax_cluster::proto::ChangeTooLarge {
+                size: u64::try_from(*size).unwrap_or(u64::MAX),
+                most: u64::try_from(*most).unwrap_or(u64::MAX),
+            },
+        ),
     }
 }
 

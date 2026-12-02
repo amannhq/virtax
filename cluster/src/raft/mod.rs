@@ -121,6 +121,7 @@ pub async fn start(
         election_timeout_min: 1000,
         election_timeout_max: ELECTION_TIMEOUT_MAX,
         allow_log_reversion: Some(true),
+        max_payload_entries: crate::sizes::ENTRIES_AT_ONCE,
         ..Default::default()
     }
     .validate()
