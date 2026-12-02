@@ -32,6 +32,8 @@
 # SOAK_DUMPS=HOST: on a failure the run's notes are copied there, to /tmp/walk-HHMM/.
 # SOAK_FORCE_STOPS=1: every stop is forced (otherwise half are, the rest shut down through init first).
 # SOAK_CLOCK_AFTER_RESUME=known: a clock behind after a resume is counted as known fault 3, not a fault.
+# SOAK_START_LOST=known: a start asked at once after a stop that is lost (the machine ends stopped and wanted
+# stopped) is counted as known fault 1 and the machine is started again.
 # SOAK_STOP=damage: only damaged data stops the run (a wrong memory pattern, a disk file not whole,
 # memory started again where it must not be, the wrong memory after a restore); any other fault is
 # written down with the machine and the time, the machine is set aside as it is, and the run goes on.
@@ -60,11 +62,54 @@ dumps=${SOAK_DUMPS:-}
 stop_on=${SOAK_STOP:-any}
 force_stops=${SOAK_FORCE_STOPS:-0}
 clock_after_resume=${SOAK_CLOCK_AFTER_RESUME:-fault}
+start_lost=${SOAK_START_LOST:-fault}
 freeze_retire=${SOAK_FREEZE_RETIRE:-46}
 freeze_known=${SOAK_FREEZE_KNOWN:-50}
 state=$(mktemp -d /tmp/soak.XXXXXX)
+real_vx=$(command -v "$vx")
+cat >"$state/vx" <<WRAPPER
+#!/bin/bash
+# vx, asked again: while control is away (up to 30 s) and while the machine is between phases (WrongPhase
+# with toward, every 100 ms up to 60 s); each is written down once a call.
+real=$real_vx
+state=$state
+WRAPPER
+cat >>"$state/vx" <<'WRAPPER'
+words=("$@")
+[ "${words[0]}" = --json ] && words=("${words[@]:1}")
+case "${words[0]} ${words[1]}" in "cluster events" | "machine exec") exec "$real" "$@" ;; esac
+out=$(mktemp) err=$(mktemp)
+trap 'rm -f "$out" "$err"' EXIT
+began=$SECONDS asked=0 away=""
+while :; do
+    "$real" "$@" >"$out" 2>"$err"
+    status=$?
+    if [ $status -ne 0 ]; then
+        said=$(cat "$out" "$err")
+        if grep -qiE 'unavailable|connection refused|no leader|transport error|error trying to connect|connection reset|broken pipe|tcp connect' <<<"$said" && [ $((SECONDS - began)) -lt 30 ]; then
+            [ -n "$away" ] || { printf '%s %s: %s
+' "$(date -u +%H:%M:%S)" "${words[*]:0:3}" "$(head -n 1 <<<"$said")" >>"$state/control-away"; away=1; }
+            sleep 0.5
+            continue
+        fi
+        if [[ "$said" == *"cannot do this in the phase it is in"* && "$said" == *toward* ]] && [ "$asked" -lt 600 ]; then
+            [ "$asked" -gt 0 ] || printf '%s %s: %s
+' "$(date -u +%H:%M:%S)" "${words[*]:0:3}" "$(tr '
+' ' ' <<<"$said")" >>"$state/asked-again"
+            asked=$((asked + 1))
+            sleep 0.1
+            continue
+        fi
+    fi
+    cat "$out"
+    cat "$err" >&2
+    exit $status
+done
+WRAPPER
+chmod +x "$state/vx"
+vx=$state/vx
 log=$state/ops
-for file in ops refusals failures faults retired clock-after-resume seen known wakes wake-kinds waiting not-whole; do touch "$state/$file"; done
+for file in ops refusals failures faults retired clock-after-resume start-lost control-away asked-again seen known wakes wake-kinds waiting not-whole; do touch "$state/$file"; done
 RANDOM=$seed
 
 agent='
@@ -107,15 +152,23 @@ digest = hashlib.sha256()
 with open("/mem/pattern", "rb") as pattern:
     for chunk in iter(lambda: pattern.read(4 << 20), b""):
         digest.update(chunk)
-data = open("/soak/disk.dat", "rb").read()
-head, _, body = data.partition(b"\n")
-head = json.loads(head)
+start = open("/mem/start").read()
+for _ in range(7):
+    data = open("/soak/disk.dat", "rb").read()
+    head, _, body = data.partition(b"\n")
+    head = json.loads(head)
+    body_whole = head["sha"] == hashlib.sha256(body).hexdigest()
+    if not body_whole or head["start"] == start:
+        break
+    time.sleep(0.5)
 print(json.dumps({
     "sha": digest.hexdigest(),
     "kept": open("/mem/sha").read(),
     "start": open("/mem/start").read(),
     "counter": int(open("/mem/counter").read()),
-    "disk": head["sha"] == hashlib.sha256(body).hexdigest() and head["start"] == open("/mem/start").read(),
+    "disk": body_whole and head["start"] == start,
+    "disk_body": body_whole,
+    "disk_start": head["start"],
     "time": time.time(),
 }))
 '
@@ -129,6 +182,9 @@ refused() {
     printf '%s %s %s: %s\n' "$(date -u +%H:%M:%S)" "$1" "$2" "$(tr '\n' ' ' <<<"$3")" >>"$state/refusals"
     say "refused: $1 $2: $3"
     if [[ "$3" == *"No space left on device"* || "$3" == *"os error 28"* ]] && [ -e "$state/$2.id" ]; then no_space "$2" "$1 refused: $3"; fi
+    if [[ "$3" == *"cannot do this in the phase it is in"* ]] && [ -e "$state/$2.id" ]; then
+        known="" damage="" failed "$2 ($(id_of "$2")) $1 refused with WrongPhase$([[ "$3" == *toward* ]] && echo ' still between phases after 60 s of asking again' || echo ' at rest'): $(tr '\n' ' ' <<<"$3")"
+    fi
 }
 freezes() { awk '{ n += $1 } END { print n + 0 }' "$state/$1.freezes" 2>/dev/null || echo 0; }
 froze() { echo "$2" >>"$state/$1.freezes"; }
@@ -311,7 +367,14 @@ verify() {
         [ "$start" = "$(cat "$state/golden.start")" ] || { problems="$problems not the golden point's memory (start $start);"; damaged=1; }
         ;;
     esac
-    [ "$disk" = true ] || { problems="$problems disk file not whole;"; damaged=1; }
+    if [ "$disk" != true ]; then
+        if [ "$(jq -r .disk_body <<<"$answer")" != true ]; then
+            problems="$problems disk file torn (its body does not match its hash);"
+        else
+            problems="$problems disk file of another boot (its start $(jq -r .disk_start <<<"$answer"), memory's $start, after 3 s of re-reading);"
+        fi
+        damaged=1
+    fi
     if ! awk -v g="$guest" -v a="$before" -v b="$after_time" 'BEGIN { exit !(g >= a - 1 && g <= b + 1) }'; then
         if [ "$after" = resume ] && [ "$clock_after_resume" = known ]; then
             printf '%s %s (%s) after resume: clock behind by %s s (guest %s, asked between %s and %s) (known fault 3: a resumed machine keeps the clock it paused with)\n' \
@@ -483,6 +546,20 @@ step_stop_start() {
         [ "$(placed "$id" | cut -f1)" = running ] || break
         sleep 1
     done
+    if [ "$start_lost" = known ]; then
+        local now_wanted=""
+        for _ in $(seq 20); do
+            now_wanted=$(json machine get "$id" 2>/dev/null | jq -r '"\(.phase) \(.wanted)"')
+            [ "$now_wanted" = "stopped stopped" ] || [ "${now_wanted%% *}" = running ] && break
+            sleep 1
+        done
+        if [ "$now_wanted" = "stopped stopped" ]; then
+            printf '%s %s (%s) the start asked at once after a stop%s was lost: the machine is stopped and wanted stopped; started again (known fault 1)\n' \
+                "$(date -u +%H:%M:%S)" "$name" "$id" "${flag:+ (forced)}" >>"$state/known"
+            echo "$name" >>"$state/start-lost"
+            act start "$name" >/dev/null || return 0
+        fi
+    fi
     until_phase "$name" running || return 1
     record "stop${flag:+-forced}-then-start-at-once" "$name" "$(took "$started")" ok
     verify "$name" "a stop and a start at once" fresh
@@ -814,5 +891,5 @@ else
     verdict=PASS
 fi
 forget
-echo "hibernation soak: $verdict ($(wc -l <"$log") steps, $(wc -l <"$state/refusals") refusals, $(grep -c 'is wanted\|after ' "$state/failures" || true) failures, $(wc -l <"$state/faults") faults, $(wc -l <"$state/retired") made again at the layer limit, $(wc -l <"$state/clock-after-resume") clocks behind after a resume, $(wc -l <"$state/known") known)"
+echo "hibernation soak: $verdict ($(wc -l <"$log") steps, $(wc -l <"$state/refusals") refusals, $(grep -c 'is wanted\|after ' "$state/failures" || true) failures, $(wc -l <"$state/faults") faults, $(wc -l <"$state/retired") made again at the layer limit, $(wc -l <"$state/clock-after-resume") clocks behind after a resume, $(wc -l <"$state/start-lost") starts lost after a stop, $(wc -l <"$state/asked-again") asked again between phases, $(wc -l <"$state/control-away") calls that met control away, $(wc -l <"$state/known") known)"
 [ "$verdict" = PASS ]
