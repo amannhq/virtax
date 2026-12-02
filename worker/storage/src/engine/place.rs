@@ -29,6 +29,22 @@ pub struct Pools {
     read_again_at: HashMap<PoolName, AtomicU64>,
 }
 
+impl Found {
+    /// Refuses the layer when a place sealed for it holds another layer.
+    pub fn refuse_overwritten(&self, layer: &AnyLayer) -> Result<(), EngineError> {
+        match self.overwritten.first() {
+            Some((on, at, other)) => Err(EngineError::Corrupt(
+                layer.clone(),
+                format!(
+                    "its segment at {on}:{at}, sealed for it, holds layer {other}: the place in the pool was given twice ({} such segments)",
+                    self.overwritten.len()
+                ),
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Found {
     pub log: BTreeMap<u32, PoolPlace>,
@@ -43,6 +59,10 @@ pub struct Found {
     /// Segments the cluster sealed for this layer that hold another layer:
     /// where, and which layer.
     pub overwritten: Vec<(PoolName, u64, String)>,
+    /// Places the cluster has held by this worker for the layer that hold no
+    /// header of it: a grant whose header was never written, which still
+    /// carries a former owner's header or none. They are not the layer's.
+    pub strays: Vec<(PoolName, u64)>,
     pub held_here: usize,
     pub held_elsewhere: usize,
     pub sealed: usize,
@@ -179,7 +199,18 @@ impl Pools {
         }
     }
 
+    /// What the pool holds of `layer`, refusing a layer one of whose sealed
+    /// places holds another layer.
     pub fn find(&self, layer: &AnyLayer, segments: &[Segment]) -> Result<Found, EngineError> {
+        let found = self.find_all(layer, segments)?;
+        found.refuse_overwritten(layer)?;
+        Ok(found)
+    }
+
+    /// What the pool holds of `layer`, with any sealed place that holds
+    /// another layer named in `overwritten` rather than refused: a whole
+    /// disk layer refuses only if its map reaches such a place.
+    pub fn find_all(&self, layer: &AnyLayer, segments: &[Segment]) -> Result<Found, EngineError> {
         let mine: Vec<&Segment> = segments
             .iter()
             .filter(|segment| segment.layer() == Some(layer))
@@ -187,6 +218,11 @@ impl Pools {
         let (sender, receiver) = mpsc::channel();
         let mut found = Found::default();
         let mut asked = 0;
+        let held_here: std::collections::BTreeSet<(String, u64)> = mine
+            .iter()
+            .filter(|segment| matches!(&segment.usage, Use::Held { by, .. } if *by == self.node))
+            .map(|segment| (segment.on.to_string(), segment.at))
+            .collect();
         let sealed: std::collections::BTreeSet<(String, u64)> = mine
             .iter()
             .filter(|segment| matches!(segment.usage, Use::Sealed { .. }))
@@ -221,6 +257,9 @@ impl Pools {
                 Ok(header) => header,
                 Err(error) => {
                     tracing::debug!(%layer, ?place, %error, "a segment of the layer has no header of it yet");
+                    if held_here.contains(&(place.name.to_string(), place.at)) {
+                        found.strays.push((place.name.clone(), place.at));
+                    }
                     continue;
                 }
             };
@@ -241,6 +280,9 @@ impl Pools {
                         .push((place.name.clone(), place.at, header.layer.clone()));
                 } else {
                     tracing::debug!(%layer, ?place, other = header.layer, "a segment's header names another layer or place");
+                    if held_here.contains(&(place.name.to_string(), place.at)) {
+                        found.strays.push((place.name.clone(), place.at));
+                    }
                 }
                 continue;
             }
@@ -282,15 +324,6 @@ impl Pools {
                     ),
                 ));
             }
-        }
-        if let Some((on, at, other)) = found.overwritten.first() {
-            return Err(EngineError::Corrupt(
-                layer.clone(),
-                format!(
-                    "its segment at {on}:{at}, sealed for it, holds layer {other}: the place in the pool was given twice ({} such segments)",
-                    found.overwritten.len()
-                ),
-            ));
         }
         Ok(found)
     }

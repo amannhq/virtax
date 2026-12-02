@@ -3569,3 +3569,175 @@ fn a_volume_whose_frozen_tell_was_lost_warms_again_on_the_worker_that_froze_it_a
     settle(&again);
     model.check(&disk);
 }
+
+struct HeaderCrash {
+    pool: Arc<FilePool>,
+    segment: u64,
+    armed: Arc<AtomicBool>,
+    crashed: Arc<AtomicBool>,
+}
+
+impl PoolIo for HeaderCrash {
+    fn size(&self) -> u64 {
+        self.pool.size()
+    }
+
+    fn block(&self) -> u32 {
+        self.pool.block()
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+        self.pool.read(at, into)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+        if at.is_multiple_of(self.segment) && self.armed.swap(false, Ordering::AcqRel) {
+            self.crashed.store(true, Ordering::Release);
+        }
+        match self.crashed.load(Ordering::Acquire) {
+            true => Err(PoolFailure("the worker crashed".to_owned())),
+            false => self.pool.write(at, data),
+        }
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure> {
+        self.pool.write_zeroes(at, len)
+    }
+
+    fn flush(&self) -> Result<(), PoolFailure> {
+        match self.crashed.load(Ordering::Acquire) {
+            true => Err(PoolFailure("the worker crashed".to_owned())),
+            false => self.pool.flush(),
+        }
+    }
+
+    fn read_then(&self, at: u64, len: usize, done: ReadDone) {
+        self.pool.read_then(at, len, done);
+    }
+
+    fn write_then(&self, at: u64, data: Arc<[u8]>, done: WriteDone) {
+        match self.crashed.load(Ordering::Acquire) {
+            true => done(Err(PoolFailure("the worker crashed".to_owned()))),
+            false => self.pool.write_then(at, data, done),
+        }
+    }
+}
+
+struct SilentAfterCrash {
+    inner: Arc<View>,
+    crashed: Arc<AtomicBool>,
+}
+
+impl Cluster for SilentAfterCrash {
+    fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>> {
+        self.inner.volume(volume)
+    }
+
+    fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        self.inner.segment(layer)
+    }
+
+    fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
+        self.inner.layer(layer)
+    }
+
+    fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        self.inner.state(point)
+    }
+
+    fn tell(&self, told: Told) {
+        if !self.crashed.load(Ordering::Acquire) {
+            self.inner.tell(told);
+        }
+    }
+}
+
+#[test]
+fn a_place_granted_to_a_layer_whose_header_was_never_written_is_given_back_and_never_sealed_for_it()
+{
+    let place = Place::small();
+    let size = 16 * MIB;
+    let image = place.dir.path().join("old.img");
+    std::fs::write(&image, pattern(5, (96 * MIB) as usize)).expect("an image");
+    place
+        .worker("worker-9")
+        .import(&LayerName::from("old"), &image)
+        .expect("an old layer fills places with its headers");
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            segment.usage = Use::Free;
+        }
+    }
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let armed = Arc::new(AtomicBool::new(false));
+    let crashed = Arc::new(AtomicBool::new(false));
+    let engine_on = |node: &str| {
+        Engine::new(EngineConfig {
+            node: NodeName::from(node),
+            local: place.dir.path().join(node),
+            pools: HashMap::from([(
+                PoolName::from("pool-a"),
+                Arc::new(HeaderCrash {
+                    pool: Arc::clone(&place.pool),
+                    segment: place.segment,
+                    armed: Arc::clone(&armed),
+                    crashed: Arc::clone(&crashed),
+                }) as Arc<dyn PoolIo>,
+            )]),
+            chunk: place.chunk,
+            segment: place.segment,
+            cluster: Arc::new(SilentAfterCrash {
+                inner: place.record.view(node),
+                crashed: Arc::clone(&crashed),
+            }),
+            pieces: virtax_storage::engine::PIECES,
+        })
+        .expect("an engine")
+    };
+    let mut model = Model::new(size);
+    {
+        let engine = engine_on("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        scribble(&mut model, &disk, 15, 100);
+        disk.flush().expect("a flush");
+        settle(&engine);
+        armed.store(true, Ordering::Release);
+        scribble(&mut model, &disk, 16, 100);
+        disk.flush().expect("a flush");
+        let started = Instant::now();
+        while !crashed.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            crashed.load(Ordering::Acquire),
+            "a header write met the crash"
+        );
+        drop(disk);
+        engine.stop();
+    }
+    crashed.store(false, Ordering::Release);
+    let engine = engine_on("worker-0");
+    let disk = engine.warm(&volume).expect("warm after the crash");
+    model.check(&disk);
+    let at_freeze = Model {
+        bytes: model.bytes.clone(),
+    };
+    engine
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("freeze");
+    settle(&engine);
+    assert!(place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))));
+    place
+        .record
+        .put("copy", size, &["v-0"], Some("copy-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    at_freeze.check(
+        &other
+            .warm(&VolumeName::from("copy"))
+            .expect("the frozen layer reads on another worker"),
+    );
+}
