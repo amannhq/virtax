@@ -26,11 +26,7 @@ pub use repository::{Moves, Repository};
 use crate::proof::NodeProof;
 use crate::raft::Raft;
 
-pub mod proto {
-    tonic::include_proto!("virtax.cluster");
-
-    pub const METHODS: &[(&str, &[&str])] = include!(concat!(env!("OUT_DIR"), "/methods.rs"));
-}
+pub use virtax_cluster_proto as proto;
 
 pub mod ports {
     pub const NODES: u16 = 7401;
