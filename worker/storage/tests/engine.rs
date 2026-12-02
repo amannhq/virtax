@@ -3218,6 +3218,9 @@ mod stress;
 #[path = "engine/priority.rs"]
 mod priority;
 
+#[path = "engine/grouped.rs"]
+mod grouped;
+
 struct LosingGivenBack {
     inner: Arc<View>,
     losing: Arc<AtomicBool>,

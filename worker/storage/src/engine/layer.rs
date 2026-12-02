@@ -55,7 +55,82 @@ pub struct Layer {
     throttled: std::sync::atomic::AtomicBool,
     escapes: std::sync::atomic::AtomicU64,
     waiting_since: std::sync::atomic::AtomicU64,
+    queued: Mutex<Vec<Arc<Queued>>>,
 }
+
+/// A guest's writes that wait for the thread that holds the log to append
+/// them with its own, in one batch.
+struct Queued {
+    writes: Vec<Owned>,
+    outcome: Mutex<Option<Outcome>>,
+    ready: Condvar,
+}
+
+enum Owned {
+    Data { sector: u64, data: Vec<u8> },
+    Zero { sector: u64, sectors: u64 },
+}
+
+impl Owned {
+    fn of(write: &Write<'_>) -> Self {
+        match *write {
+            Write::Data { sector, data } => Self::Data {
+                sector,
+                data: data.to_vec(),
+            },
+            Write::Zero { sector, sectors } => Self::Zero { sector, sectors },
+        }
+    }
+
+    fn write(&self) -> Write<'_> {
+        match self {
+            Self::Data { sector, data } => Write::Data {
+                sector: *sector,
+                data,
+            },
+            Self::Zero { sector, sectors } => Write::Zero {
+                sector: *sector,
+                sectors: *sectors,
+            },
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Outcome {
+    Done,
+    Sealed,
+    Failed(String),
+}
+
+impl Outcome {
+    fn of(appended: &Result<(), AppendError>) -> Self {
+        match appended {
+            Ok(()) => Self::Done,
+            Err(AppendError::Sealed) => Self::Sealed,
+            Err(error) => Self::Failed(error.to_string()),
+        }
+    }
+
+    fn result(self) -> Result<(), AppendError> {
+        match self {
+            Self::Done => Ok(()),
+            Self::Sealed => Err(AppendError::Sealed),
+            Self::Failed(why) => Err(AppendError::Store(StoreError::Io {
+                what: "appending writes together with others".to_owned(),
+                source: std::io::Error::other(why),
+            })),
+        }
+    }
+}
+
+/// The most a write's data may hold to be appended by another thread with
+/// its own: a larger one waits for the log itself.
+const QUEUED_MOST: usize = 256 << 10;
+
+/// How long a queued write waits to be appended before it tries for the log
+/// itself.
+const QUEUED_WAIT: Duration = Duration::from_micros(50);
 
 fn now_ms() -> u64 {
     static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -92,10 +167,45 @@ struct Refs {
 }
 
 #[derive(Debug)]
+/// A copy of the layer's map for a checkpoint. The copy is taken a piece at
+/// a time while writes go on, so it holds the map as it was at `end`, with
+/// some of what was written after `end` and before `safe` already in it:
+/// replaying the log from `end` puts every one of those writes in place
+/// again, in order. It is written only once the pool has the log up to
+/// `safe`, so every place it names is there.
 struct Snapshot {
     extents: Vec<Extent>,
     end: u64,
     seq: u64,
+    safe: u64,
+}
+
+/// How many runs a checkpoint copies of the map while it holds the map's
+/// lock: the longest a write waits for a checkpoint.
+const SNAPSHOT_PIECE: usize = 2048;
+
+/// How many runs the cleaner looks up in the map while it holds the map's
+/// lock.
+const CLEAN_LOOKUP_PIECE: usize = 256;
+
+/// The most the cleaner writes again of a layer under the log's lock at once.
+const RELOCATE_STEP: u64 = 256 << 10;
+
+fn copied(layer: &Layer) -> Vec<Extent> {
+    let mut all = Vec::new();
+    let mut after = 0;
+    loop {
+        let (piece, next) = layer
+            .map
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extents_from(after, SNAPSHOT_PIECE);
+        all.extend(piece);
+        match next {
+            Some(next) => after = next,
+            None => return all,
+        }
+    }
 }
 
 /// What a layer's log holds, and how much of each of its segments a read can
@@ -199,6 +309,7 @@ impl Layer {
             throttled: std::sync::atomic::AtomicBool::new(false),
             escapes: std::sync::atomic::AtomicU64::new(0),
             waiting_since: std::sync::atomic::AtomicU64::new(0),
+            queued: Mutex::new(Vec::new()),
         })
     }
 
@@ -248,8 +359,25 @@ impl Layer {
     /// Appends again at the log's end each run in `runs`, whose bytes lie in
     /// `data` from its offset, for the sectors whose map still sends them to
     /// the run's place: what was written over since is left as it is. Answers
-    /// how many bytes it moved.
+    /// how many bytes it moved. It goes a step of at most [`RELOCATE_STEP`]
+    /// bytes at a time, so a guest's write waits behind at most one step.
     pub fn relocate(&self, runs: &[Moving], data: &[u8]) -> Result<u64, AppendError> {
+        let mut moved = 0;
+        let mut start = 0;
+        while start < runs.len() {
+            let mut end = start + 1;
+            let mut bytes = runs[start].sectors * 512;
+            while end < runs.len() && bytes + runs[end].sectors * 512 <= RELOCATE_STEP {
+                bytes += runs[end].sectors * 512;
+                end += 1;
+            }
+            moved += self.relocate_step(&runs[start..end], data)?;
+            start = end;
+        }
+        Ok(moved)
+    }
+
+    fn relocate_step(&self, runs: &[Moving], data: &[u8]) -> Result<u64, AppendError> {
         let mut log = self.log();
         if log.phase != Phase::Live {
             return Err(AppendError::Sealed);
@@ -281,10 +409,17 @@ impl Layer {
         if writes.is_empty() {
             return Ok(0);
         }
-        self.append_locked(&mut log, &writes)?;
+        let drained = self.drained();
+        writes.extend(
+            drained
+                .iter()
+                .flat_map(|queued| queued.writes.iter().map(Owned::write)),
+        );
+        let appended = self.append_locked(&mut log, &writes);
+        Self::answer(&drained, &appended);
         drop(log);
         self.changed.notify_all();
-        Ok(moved)
+        appended.map(|()| moved)
     }
 
     fn given_back(&self) -> MutexGuard<'_, BTreeSet<u32>> {
@@ -431,8 +566,85 @@ impl Layer {
         self.map.read().map(|map| map.len()).unwrap_or(0)
     }
 
+    /// Appends a guest's writes. When another thread holds the log, small
+    /// writes wait to be appended by it, in the same batch as its own and
+    /// every other that waits: one hold of the log and one write of the local
+    /// segment for all of them.
     pub fn append(&self, writes: &[Write<'_>]) -> Result<(), AppendError> {
-        let mut log = self.log();
+        let bytes: usize = writes
+            .iter()
+            .map(|write| match write {
+                Write::Data { data, .. } => data.len(),
+                Write::Zero { .. } => 0,
+            })
+            .sum();
+        if bytes > QUEUED_MOST {
+            return self.append_leading(self.log(), writes, None);
+        }
+        let mut mine: Option<Arc<Queued>> = None;
+        loop {
+            match self.log.try_lock() {
+                Ok(log) => return self.append_leading(log, writes, mine),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    return self.append_leading(poisoned.into_inner(), writes, mine);
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            let queued = mine.get_or_insert_with(|| {
+                let queued = Arc::new(Queued {
+                    writes: writes.iter().map(Owned::of).collect(),
+                    outcome: Mutex::new(None),
+                    ready: Condvar::new(),
+                });
+                self.queued
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(Arc::clone(&queued));
+                queued
+            });
+            let outcome = queued
+                .outcome
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (mut outcome, _) = queued
+                .ready
+                .wait_timeout_while(outcome, QUEUED_WAIT, |outcome| outcome.is_none())
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(outcome) = outcome.take() {
+                return outcome.result();
+            }
+        }
+    }
+
+    /// Takes every write that waits to be appended by whoever holds the log.
+    fn drained(&self) -> Vec<Arc<Queued>> {
+        std::mem::take(
+            &mut *self
+                .queued
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    /// Tells each write taken from the queue how its append went, while the
+    /// log is still held, so none of them can be appended again.
+    fn answer(drained: &[Arc<Queued>], appended: &Result<(), AppendError>) {
+        let outcome = Outcome::of(appended);
+        for queued in drained {
+            *queued
+                .outcome
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome.clone());
+            queued.ready.notify_all();
+        }
+    }
+
+    fn append_leading(
+        &self,
+        mut log: MutexGuard<'_, Log>,
+        writes: &[Write<'_>],
+        mine: Option<Arc<Queued>>,
+    ) -> Result<(), AppendError> {
         let started = Instant::now();
         let mut waited = false;
         while self.throttled.load(std::sync::atomic::Ordering::Acquire)
@@ -462,18 +674,41 @@ impl Layer {
         }
         self.waiting_since
             .store(0, std::sync::atomic::Ordering::Relaxed);
-        if log.phase != Phase::Live {
-            return Err(AppendError::Sealed);
+        if let Some(mine) = &mine
+            && let Some(outcome) = mine
+                .outcome
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+        {
+            return outcome.result();
         }
-        let before = log.end;
-        self.append_locked(&mut log, writes)?;
-        self.written.fetch_add(
-            log.end.saturating_sub(before),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        let drained = self.drained();
+        let mut all: Vec<Write<'_>> = Vec::new();
+        let queued_mine = mine
+            .as_ref()
+            .is_some_and(|mine| drained.iter().any(|queued| Arc::ptr_eq(queued, mine)));
+        if !queued_mine {
+            all.extend_from_slice(writes);
+        }
+        for queued in &drained {
+            all.extend(queued.writes.iter().map(Owned::write));
+        }
+        let appended = if log.phase == Phase::Live {
+            let before = log.end;
+            let appended = self.append_locked(&mut log, &all);
+            self.written.fetch_add(
+                log.end.saturating_sub(before),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            appended
+        } else {
+            Err(AppendError::Sealed)
+        };
+        Self::answer(&drained, &appended);
         drop(log);
         self.changed.notify_all();
-        Ok(())
+        appended
     }
 
     fn append_locked(&self, log: &mut Log, writes: &[Write<'_>]) -> Result<(), AppendError> {
@@ -835,30 +1070,37 @@ pub fn newest_checkpoint(
 /// its end: with the log on this worker's disk synced through that end
 /// first, then into the pool, then onto this worker's disk.
 fn checkpoint(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
-    let due = {
+    let begun = {
         let log = layer.log();
         if log.phase != Phase::Live || log.dropped {
             return;
         }
+        let held = layer.checkpoints();
+        let runs = layer
+            .map
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        let stream = BLOCK_U64 + runs as u64 * EXTENT_BYTES as u64;
+        let gap = shared.segment.max(4 * stream);
+        let throttled = layer.throttled.load(std::sync::atomic::Ordering::Acquire);
+        let due = log.end.saturating_sub(held.at) >= gap || (throttled && log.end > held.at);
+        (held.pending.is_none() && due).then_some((log.end, log.seq))
+    };
+    if let Some((end, seq)) = begun {
+        let extents = copied(layer);
+        let safe = layer.log().end;
+        layer.checkpoints().pending = Some(Snapshot {
+            extents,
+            end,
+            seq,
+            safe,
+        });
+    }
+    let due = {
         let mut held = layer.checkpoints();
-        if held.pending.is_none() {
-            let map = layer
-                .map
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let stream = BLOCK_U64 + map.len() as u64 * EXTENT_BYTES as u64;
-            let gap = shared.segment.max(4 * stream);
-            let throttled = layer.throttled.load(std::sync::atomic::Ordering::Acquire);
-            if log.end.saturating_sub(held.at) >= gap || (throttled && log.end > held.at) {
-                held.pending = Some(Snapshot {
-                    extents: map.extents(),
-                    end: log.end,
-                    seq: log.seq,
-                });
-            }
-        }
         match &held.pending {
-            Some(snapshot) if snapshot.end <= pushed => held.pending.take(),
+            Some(snapshot) if snapshot.safe <= pushed => held.pending.take(),
             Some(_) | None => None,
         }
     };
@@ -891,7 +1133,7 @@ fn write_checkpoint(
 ) -> Result<u8, EngineError> {
     let since = layer.checkpoints().at.max(layer.store.local_from());
     let first = layer.store.ordinal(since);
-    let last = layer.store.ordinal(snapshot.end.saturating_sub(1));
+    let last = layer.store.ordinal(snapshot.safe.saturating_sub(1));
     for ordinal in first..=last {
         if u64::from(ordinal + 1) * shared.segment > layer.store.local_from()
             && layer.store.has_ordinal(ordinal)
@@ -1247,14 +1489,20 @@ fn clean_segment(
 ) -> Result<u64, AppendError> {
     let from = u64::from(ordinal) * shared.segment;
     let to = from + shared.segment;
-    let runs: Vec<Extent> = layer
-        .map
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .extents()
-        .into_iter()
-        .filter(|extent| extent.place.is_some_and(|at| at >= from && at < to))
-        .collect();
+    let mut runs: Vec<Extent> = Vec::new();
+    let mut cursor = (from, 0);
+    loop {
+        let (piece, next) = layer
+            .map
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extents_placed_from(cursor, to, CLEAN_LOOKUP_PIECE);
+        runs.extend(piece);
+        match next {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
     let mut moved = 0;
     let mut data = Vec::new();
     let mut moving = Vec::new();
@@ -1264,7 +1512,7 @@ fn clean_segment(
         };
         let mut done = 0;
         while done < run.sectors {
-            let sectors = (run.sectors - done).min(CLEAN_READ / 512);
+            let sectors = (run.sectors - done).min(RELOCATE_STEP / 512);
             let offset = data.len();
             data.resize(offset + (sectors * 512) as usize, 0);
             {
@@ -1312,14 +1560,18 @@ fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
         };
         let before = layer.store.ordinal(newest.at);
         let given_back = layer.given_back().clone();
-        let map = layer
+        let live: BTreeSet<u32> = layer
             .map
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .live()
+            .keys()
+            .copied()
+            .collect();
         (0..before)
             .filter(|ordinal| {
                 !given_back.contains(ordinal)
-                    && !map.live().contains_key(ordinal)
+                    && !live.contains(ordinal)
                     && !newest.ordinals.contains(ordinal)
                     && (layer.store.has_ordinal(*ordinal) || layer.store.place(*ordinal).is_some())
             })

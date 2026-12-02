@@ -40,6 +40,10 @@ pub enum Piece {
 #[derive(Debug, Default, Clone)]
 pub struct ExtentMap {
     runs: BTreeMap<u64, Run>,
+    /// Every run with data, by where its data starts in the log and then by
+    /// its first sector, with its length in sectors: so the runs whose data
+    /// lies in one stretch of the log are found without walking the map.
+    by_place: BTreeMap<(u64, u64), u64>,
     live: Live,
 }
 
@@ -89,23 +93,97 @@ impl Live {
 
 impl ExtentMap {
     pub fn from_extents(extents: &[Extent]) -> Self {
-        let runs = extents
-            .iter()
-            .map(|extent| {
-                let place = extent.place.map_or(Place::Zero, Place::Data);
-                (
-                    extent.sector,
-                    Run {
-                        sectors: extent.sectors,
-                        place,
-                    },
-                )
-            })
-            .collect();
-        Self {
-            runs,
-            live: Live::default(),
+        let mut map = Self::default();
+        for extent in extents {
+            map.put(
+                extent.sector,
+                Run {
+                    sectors: extent.sectors,
+                    place: extent.place.map_or(Place::Zero, Place::Data),
+                },
+            );
         }
+        map
+    }
+
+    fn put(&mut self, start: u64, run: Run) {
+        if let Some(old) = self.runs.insert(start, run)
+            && let Place::Data(at) = old.place
+        {
+            self.by_place.remove(&(at, start));
+        }
+        if let Place::Data(at) = run.place {
+            self.by_place.insert((at, start), run.sectors);
+        }
+    }
+
+    fn take(&mut self, start: u64) -> Option<Run> {
+        let run = self.runs.remove(&start)?;
+        if let Place::Data(at) = run.place {
+            self.by_place.remove(&(at, start));
+        }
+        Some(run)
+    }
+
+    /// The runs whose data starts at `from` or after it in the log and before
+    /// `to`, found without walking the rest of the map.
+    #[cfg(test)]
+    pub fn extents_placed(&self, from: u64, to: u64) -> Vec<Extent> {
+        let mut all = Vec::new();
+        let mut cursor = (from, 0);
+        loop {
+            let (piece, next) = self.extents_placed_from(cursor, to, usize::MAX);
+            all.extend(piece);
+            match next {
+                Some(next) => cursor = next,
+                None => return all,
+            }
+        }
+    }
+
+    /// Up to `most` of the runs whose data lies from `cursor` on and before
+    /// `to` in the log, and where to go on from: a lookup taken a piece at a
+    /// time.
+    pub fn extents_placed_from(
+        &self,
+        cursor: (u64, u64),
+        to: u64,
+        most: usize,
+    ) -> (Vec<Extent>, Option<(u64, u64)>) {
+        let mut out = Vec::new();
+        for (&(at, start), &sectors) in self.by_place.range(cursor..(to, 0)) {
+            if out.len() == most {
+                return (out, Some((at, start)));
+            }
+            out.push(Extent {
+                sector: start,
+                sectors,
+                place: Some(at),
+            });
+        }
+        (out, None)
+    }
+
+    /// Up to `most` runs from `after` on, in the order of their sectors, and
+    /// the sector to go on from: a copy of the map taken a piece at a time.
+    pub fn extents_from(&self, after: u64, most: usize) -> (Vec<Extent>, Option<u64>) {
+        let mut out = Vec::with_capacity(most.min(self.runs.len()));
+        let mut next = None;
+        for (&sector, run) in self.runs.range(after..) {
+            if out.len() == most {
+                next = Some(sector);
+                break;
+            }
+            out.push(Extent {
+                sector,
+                sectors: run.sectors,
+                place: match run.place {
+                    Place::Data(at) => Some(at),
+                    Place::Zero => None,
+                },
+            });
+        }
+        (out, next)
     }
 
     /// Counts from now on how many bytes of the map's data lie in each
@@ -155,7 +233,7 @@ impl ExtentMap {
             let covered = (start + run.sectors).min(end) - sector;
             self.live
                 .remove(run.place.advanced(sector - start), covered);
-            self.runs.insert(
+            self.put(
                 start,
                 Run {
                     sectors: sector - start,
@@ -163,7 +241,7 @@ impl ExtentMap {
                 },
             );
             if start + run.sectors > end {
-                self.runs.insert(
+                self.put(
                     end,
                     Run {
                         sectors: start + run.sectors - end,
@@ -178,13 +256,13 @@ impl ExtentMap {
             .map(|(&start, _)| start)
             .collect();
         for start in inside {
-            let Some(run) = self.runs.remove(&start) else {
+            let Some(run) = self.take(start) else {
                 continue;
             };
             self.live
                 .remove(run.place, (start + run.sectors).min(end) - start);
             if start + run.sectors > end {
-                self.runs.insert(
+                self.put(
                     end,
                     Run {
                         sectors: start + run.sectors - end,
@@ -199,9 +277,12 @@ impl ExtentMap {
             && joins(run.place, before, sector, place)
         {
             run.sectors += sectors;
+            if let Place::Data(at) = run.place {
+                self.by_place.insert((at, before), run.sectors);
+            }
             return;
         }
-        self.runs.insert(sector, Run { sectors, place });
+        self.put(sector, Run { sectors, place });
     }
 
     pub fn pieces(&self, sector: u64, sectors: u64, out: &mut Vec<Piece>) {
@@ -253,6 +334,10 @@ fn joins(before: Place, start: u64, sector: u64, place: Place) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+#[path = "extents_placed_tests.rs"]
+mod placed_tests;
 
 #[cfg(test)]
 mod tests {
