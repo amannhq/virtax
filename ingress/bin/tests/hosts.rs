@@ -23,6 +23,9 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use virtax_program::testing::{Running, loopback};
 
+#[path = "hosts/waking.rs"]
+mod waking;
+
 const PATIENCE: Duration = Duration::from_secs(20);
 const PAUSE: Duration = Duration::from_millis(50);
 

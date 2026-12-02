@@ -5,6 +5,7 @@ mod machine;
 mod plain;
 mod preface;
 mod secure;
+mod wake;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -19,6 +20,7 @@ use virtax_cluster::NodeName;
 use crate::state::{Learned, RangeUse};
 
 pub use control::Controls;
+pub use wake::{Asked, Asker, Wakes};
 
 /// How much one direction of a connection passed through as it is carries
 /// at a time.
@@ -49,6 +51,7 @@ pub async fn serve(
     own: NodeName,
     mut learned: Learned,
     controls: Controls,
+    wakes: Wakes,
     stop: CancellationToken,
 ) {
     let mut held: HashMap<IpAddr, CancellationToken> = HashMap::new();
@@ -76,6 +79,7 @@ pub async fn serve(
                         port,
                         learned.clone(),
                         controls.clone(),
+                        wakes.clone(),
                         listening.clone(),
                     ));
                 }
@@ -99,6 +103,7 @@ async fn listen(
     port: Port,
     learned: Learned,
     controls: Controls,
+    wakes: Wakes,
     stop: CancellationToken,
 ) {
     let listener = loop {
@@ -127,6 +132,7 @@ async fn listen(
                     port,
                     learned.clone(),
                     controls.clone(),
+                    wakes.clone(),
                 ));
             }
             Err(error) => {
@@ -143,6 +149,7 @@ async fn handle(
     port: Port,
     learned: Learned,
     controls: Controls,
+    wakes: Wakes,
 ) {
     let local = match stream.local_addr() {
         Ok(local) => local,
@@ -153,7 +160,7 @@ async fn handle(
     };
     let ends = Ends { caller, local };
     match port {
-        Port::Https => secure::connection(stream, ends, learned, controls).await,
+        Port::Https => secure::connection(stream, ends, learned, controls, wakes).await,
         Port::Http => plain::connection(stream, ends, learned).await,
     }
 }

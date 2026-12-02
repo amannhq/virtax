@@ -309,6 +309,7 @@ fn host(host: &proto::Host) -> Option<Host> {
             },
             from: from(&host.from).map_err(|error| error.to_string())?,
             proxy_protocol: host.proxy_protocol.unwrap_or(false),
+            wakes: false,
         })
     })();
     skipped("host", &host.id, read)

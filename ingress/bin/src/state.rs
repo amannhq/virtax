@@ -311,6 +311,9 @@ pub struct Host {
     pub to: HostTarget,
     pub from: Option<Vec<AddressBlock>>,
     pub proxy_protocol: bool,
+    /// Whether a connection that arrives while its machine is hibernated
+    /// wakes the machine.
+    pub wakes: bool,
 }
 
 #[derive(Deserialize)]
@@ -332,6 +335,8 @@ struct WrittenHost {
     from: Option<Vec<AddressBlock>>,
     #[serde(default)]
     proxy_protocol: bool,
+    #[serde(default)]
+    wakes: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -362,6 +367,7 @@ impl TryFrom<WrittenHost> for Host {
             to: written.to,
             from: written.from,
             proxy_protocol: written.proxy_protocol,
+            wakes: written.wakes,
         })
     }
 }

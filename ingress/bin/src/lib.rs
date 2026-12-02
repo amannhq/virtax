@@ -90,6 +90,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         own.name.clone(),
         learned,
         proxy::Controls::new(cluster.controls().to_vec(), cluster.leading()),
+        proxy::Wakes::new(std::sync::Arc::new(NoWaking)),
         stop.clone(),
     ));
     tokio::spawn(report::report(
@@ -114,4 +115,14 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
     cluster.stop().await;
     served?;
     Ok(())
+}
+
+/// Until the cluster takes a wake from an ingress node, no host's machine
+/// is woken by one: the state says no host wakes.
+struct NoWaking;
+
+impl proxy::Asker for NoWaking {
+    fn wake(&self, _: &virtax_machine::MachineId, _: &crate::state::HostId) -> proxy::Asked {
+        Box::pin(async { Err(String::from("this build does not ask the cluster to wake")) })
+    }
 }
