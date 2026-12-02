@@ -39,11 +39,13 @@ pub struct State {
     pub always: Mutex<HashMap<String, fn() -> Status>>,
     pub behaviour: Mutex<Behaviour>,
     pub disks: Mutex<HashMap<String, model::Disk>>,
+    pub networks: Mutex<HashMap<String, model::Network>>,
+    pub points: Mutex<HashMap<String, model::Point>>,
     at: AtomicU64,
     events: Mutex<Option<broadcast::Sender<c::Event>>>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -219,13 +221,22 @@ pub fn placed(id: &str, phase: model::Phase) -> cluster::Placed {
                         name: "main".to_owned(),
                         network: "net_1".to_owned(),
                         address: Some("10.0.0.2".to_owned()),
-                        egress: None,
+                        egress: Some(model::Egress {
+                            egress: Some(model::egress::Egress::Everything(true)),
+                        }),
                         names: Vec::new(),
                     })),
                 },
             ],
         }),
-        inside: Some(model::Inside::default()),
+        inside: Some(model::Inside {
+            run: Some(model::Run {
+                command: vec!["nginx".to_owned()],
+                ..Default::default()
+            }),
+            environment: Some(model::Environment::default()),
+            services: Vec::new(),
+        }),
         phase: phase.into(),
         wanted: phase.into(),
         on: (phase == model::Phase::Running).then(|| "worker-1".to_owned()),
@@ -725,7 +736,9 @@ impl d::disk_server::Disk for Fake {
 
     async fn get(&self, request: Request<d::GetRequest>) -> Result<Response<model::Disk>, Status> {
         self.state.asked("Disk.Get", request.get_ref())?;
-        Ok(Response::new(disk(&request.into_inner().disk)))
+        let id = request.into_inner().disk;
+        let kept = lock(&self.state.disks).get(&id).cloned();
+        Ok(Response::new(kept.unwrap_or_else(|| disk(&id))))
     }
 
     async fn list(
@@ -787,7 +800,9 @@ impl n::network_server::Network for Fake {
         request: Request<n::GetRequest>,
     ) -> Result<Response<model::Network>, Status> {
         self.state.asked("Network.Get", request.get_ref())?;
-        Ok(Response::new(network(&request.into_inner().network)))
+        let id = request.into_inner().network;
+        let kept = lock(&self.state.networks).get(&id).cloned();
+        Ok(Response::new(kept.unwrap_or_else(|| network(&id))))
     }
 
     async fn list(
@@ -832,7 +847,9 @@ fn point(id: &str) -> model::Point {
 impl p::point_server::Point for Fake {
     async fn get(&self, request: Request<p::GetRequest>) -> Result<Response<model::Point>, Status> {
         self.state.asked("Point.Get", request.get_ref())?;
-        Ok(Response::new(point(&request.into_inner().point)))
+        let id = request.into_inner().point;
+        let kept = lock(&self.state.points).get(&id).cloned();
+        Ok(Response::new(kept.unwrap_or_else(|| point(&id))))
     }
 
     async fn list(

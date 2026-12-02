@@ -110,6 +110,22 @@ impl Error {
     }
 }
 
+impl Error {
+    /// The API's own sentence for the failure, without its fields; for [`Error::Transport`], what went wrong.
+    #[must_use]
+    pub fn reason(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Invalid(failure) => failure.reason().into(),
+            Self::Missing(failure) => failure.reason().into(),
+            Self::Conflict(failure) => failure.reason().into(),
+            Self::Exhausted(failure) => failure.reason().into(),
+            Self::Forbidden(failure) => failure.reason().into(),
+            Self::Unavailable(failure) => failure.reason().into(),
+            Self::Transport(failure) => failure.to_string().into(),
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -268,48 +284,57 @@ pub enum Invalid {
     },
 }
 
+impl Invalid {
+    /// The API's own sentence for the failure, without its fields.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::NameTwice { .. } => "two devices of a machine have the same name",
+            Self::NothingToRun { .. } => {
+                "no command was given, and the boot disk was not made from an image that says what to run"
+            }
+            Self::NotSmaller { .. } => "a disk can be made larger, never smaller",
+            Self::NotASignal { .. } => "this is not the name of a signal",
+            Self::OverLimit { .. } => {
+                "a name, a label or a tag is longer than it may be, or there are too many of something"
+            }
+            Self::NotAName { .. } => {
+                "a name of a net is not one DNS allows: letters, digits, hyphens and dots, labels of at most 63 and 253 in all"
+            }
+            Self::OverMost { .. } => "more than the machine can be grown to",
+            Self::NotAStep { .. } => {
+                "a running machine's memory changes in steps of 128 MiB from what it started with"
+            }
+            Self::OtherRegistry { .. } => "the credential is for another registry than the image's",
+            Self::NotWorker { .. } => "the node is not a worker",
+            Self::Other { reason, .. } => reason,
+        }
+    }
+}
+
 impl fmt::Display for Invalid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NameTwice { name } => {
-                Said::new("two devices of a machine have the same name").field("name", name)
-            }
-            Self::NothingToRun { disk } => Said::new(
-                "no command was given, and the boot disk was not made from an image that says what to run",
-            )
-            .field("disk", disk),
-            Self::NotSmaller { size } => {
-                Said::new("a disk can be made larger, never smaller").field("size", size)
-            }
-            Self::NotASignal { signal } => {
-                Said::new("this is not the name of a signal").field("signal", signal)
-            }
-            Self::OverLimit { what } => Said::new(
-                "a name, a label or a tag is longer than it may be, or there are too many of something",
-            )
-            .field("what", what),
-            Self::NotAName { name } => Said::new(
-                "a name of a net is not one DNS allows: letters, digits, hyphens and dots, labels of at most 63 and 253 in all",
-            )
-            .field("name", name),
-            Self::OverMost { most } => {
-                Said::new("more than the machine can be grown to").field("most", most)
-            }
-            Self::NotAStep { below, above } => Said::new(
-                "a running machine's memory changes in steps of 128 MiB from what it started with",
-            )
-            .field("below", below)
-            .maybe("above", above.as_ref()),
+            Self::NameTwice { name } => Said::new(self.reason()).field("name", name),
+            Self::NothingToRun { disk } => Said::new(self.reason()).field("disk", disk),
+            Self::NotSmaller { size } => Said::new(self.reason()).field("size", size),
+            Self::NotASignal { signal } => Said::new(self.reason()).field("signal", signal),
+            Self::OverLimit { what } => Said::new(self.reason()).field("what", what),
+            Self::NotAName { name } => Said::new(self.reason()).field("name", name),
+            Self::OverMost { most } => Said::new(self.reason()).field("most", most),
+            Self::NotAStep { below, above } => Said::new(self.reason())
+                .field("below", below)
+                .maybe("above", above.as_ref()),
             Self::OtherRegistry {
                 credential,
                 registry,
                 image,
-            } => Said::new("the credential is for another registry than the image's")
+            } => Said::new(self.reason())
                 .field("credential", credential)
                 .field("registry", registry)
                 .field("image", image),
-            Self::NotWorker { node } => Said::new("the node is not a worker").field("node", node),
-            Self::Other { reason, .. } => Said::new(reason),
+            Self::NotWorker { node } => Said::new(self.reason()).field("node", node),
+            Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
     }
@@ -373,27 +398,40 @@ pub enum Missing {
     },
 }
 
+impl Missing {
+    /// The API's own sentence for the failure, without its fields.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::NoSuchMachine { .. } => "no such machine",
+            Self::NoSuchDisk { .. } => "no such disk",
+            Self::NoSuchNetwork { .. } => "no such network",
+            Self::NoSuchPoint { .. } => "no such point",
+            Self::NoSuchDevice { .. } => "the machine has no block or net of this name",
+            Self::NoSuchStore { .. } => "no such secret store",
+            Self::NoSuchSecret { .. } => "no such secret",
+            Self::NoSuchCredential { .. } => "no such registry credential",
+            Self::NoSuchNode { .. } => "no such node",
+            Self::Other { reason, .. } => reason,
+        }
+    }
+}
+
 impl fmt::Display for Missing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoSuchMachine { machine } => {
-                Said::new("no such machine").field("machine", machine)
-            }
-            Self::NoSuchDisk { disk } => Said::new("no such disk").field("disk", disk),
-            Self::NoSuchNetwork { network } => {
-                Said::new("no such network").field("network", network)
-            }
-            Self::NoSuchPoint { point } => Said::new("no such point").field("point", point),
-            Self::NoSuchDevice { name } => {
-                Said::new("the machine has no block or net of this name").field("name", name)
-            }
-            Self::NoSuchStore { store } => Said::new("no such secret store").field("store", store),
-            Self::NoSuchSecret { secret } => Said::new("no such secret").field("secret", secret),
+            Self::NoSuchMachine { machine } => Said::new(self.reason()).field("machine", machine),
+            Self::NoSuchDisk { disk } => Said::new(self.reason()).field("disk", disk),
+            Self::NoSuchNetwork { network } => Said::new(self.reason()).field("network", network),
+            Self::NoSuchPoint { point } => Said::new(self.reason()).field("point", point),
+            Self::NoSuchDevice { name } => Said::new(self.reason()).field("name", name),
+            Self::NoSuchStore { store } => Said::new(self.reason()).field("store", store),
+            Self::NoSuchSecret { secret } => Said::new(self.reason()).field("secret", secret),
             Self::NoSuchCredential { credential } => {
-                Said::new("no such registry credential").field("credential", credential)
+                Said::new(self.reason()).field("credential", credential)
             }
-            Self::NoSuchNode { node } => Said::new("no such node").field("node", node),
-            Self::Other { reason, .. } => Said::new(reason),
+            Self::NoSuchNode { node } => Said::new(self.reason()).field("node", node),
+            Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
     }
@@ -503,62 +541,65 @@ pub enum Unready {
     Point(PointId),
 }
 
+impl Conflict {
+    /// The API's own sentence for the failure, without its fields.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::WrongPhase { .. } => "the machine cannot do this in the phase it is in",
+            Self::NameInUse { .. } => "the machine has a block or a net of this name already",
+            Self::DiskInUse { .. } => "a machine has the disk as a block",
+            Self::DiskFrozen { .. } => {
+                "a frozen disk can be copied, and no machine can have it as a block"
+            }
+            Self::DiskHeld { .. } => "a point still has the disk",
+            Self::NotReady { .. } => "it is still being made",
+            Self::NeverReady { .. } => "the disk could not be made, and never becomes ready",
+            Self::PointFailed { .. } => "the point could not be kept, and never becomes ready",
+            Self::Mismatch { .. } => {
+                "the devices do not line up with the point the machine is to start from"
+            }
+            Self::AddressTaken { .. } => "another net in the cluster has the address",
+            Self::NetworkInUse { .. } => "machines still have nets on the network",
+            Self::NoInit { .. } => "nothing of virtax runs inside an efi machine",
+            Self::BootBlockStays { .. } => "a machine cannot lose the block it starts from",
+            Self::NotDrained { .. } => "the worker still has machines on it",
+            Self::Other { reason, .. } => reason,
+        }
+    }
+}
+
 impl fmt::Display for Conflict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::WrongPhase { phase, toward } => {
-                Said::new("the machine cannot do this in the phase it is in")
-                    .field("phase", phase)
-                    .maybe("toward", toward.as_ref())
-            }
-            Self::NameInUse { name } => {
-                Said::new("the machine has a block or a net of this name already")
-                    .field("name", name)
-            }
-            Self::DiskInUse { disk, machine } => Said::new("a machine has the disk as a block")
+            Self::WrongPhase { phase, toward } => Said::new(self.reason())
+                .field("phase", phase)
+                .maybe("toward", toward.as_ref()),
+            Self::NameInUse { name } => Said::new(self.reason()).field("name", name),
+            Self::DiskInUse { disk, machine } => Said::new(self.reason())
                 .field("disk", disk)
                 .field("machine", machine),
-            Self::DiskFrozen { disk } => {
-                Said::new("a frozen disk can be copied, and no machine can have it as a block")
-                    .field("disk", disk)
-            }
-            Self::DiskHeld { disk, point } => Said::new("a point still has the disk")
+            Self::DiskFrozen { disk } => Said::new(self.reason()).field("disk", disk),
+            Self::DiskHeld { disk, point } => Said::new(self.reason())
                 .field("disk", disk)
                 .field("point", point),
             Self::NotReady { what } => match what {
-                Unready::Disk(disk) => Said::new("it is still being made").field("disk", disk),
-                Unready::Point(point) => Said::new("it is still being made").field("point", point),
+                Unready::Disk(disk) => Said::new(self.reason()).field("disk", disk),
+                Unready::Point(point) => Said::new(self.reason()).field("point", point),
             },
-            Self::NeverReady { disk, why } => {
-                Said::new("the disk could not be made, and never becomes ready")
-                    .field("disk", disk)
-                    .field("why", why)
-            }
-            Self::PointFailed { point, why } => {
-                Said::new("the point could not be kept, and never becomes ready")
-                    .field("point", point)
-                    .field("why", why)
-            }
-            Self::Mismatch { device } => {
-                Said::new("the devices do not line up with the point the machine is to start from")
-                    .field("device", device)
-            }
-            Self::AddressTaken { address } => {
-                Said::new("another net in the cluster has the address").field("address", address)
-            }
-            Self::NetworkInUse { network } => {
-                Said::new("machines still have nets on the network").field("network", network)
-            }
-            Self::NoInit { machine } => {
-                Said::new("nothing of virtax runs inside an efi machine").field("machine", machine)
-            }
-            Self::BootBlockStays { block } => {
-                Said::new("a machine cannot lose the block it starts from").field("block", block)
-            }
-            Self::NotDrained { node } => {
-                Said::new("the worker still has machines on it").field("node", node)
-            }
-            Self::Other { reason, .. } => Said::new(reason),
+            Self::NeverReady { disk, why } => Said::new(self.reason())
+                .field("disk", disk)
+                .field("why", why),
+            Self::PointFailed { point, why } => Said::new(self.reason())
+                .field("point", point)
+                .field("why", why),
+            Self::Mismatch { device } => Said::new(self.reason()).field("device", device),
+            Self::AddressTaken { address } => Said::new(self.reason()).field("address", address),
+            Self::NetworkInUse { network } => Said::new(self.reason()).field("network", network),
+            Self::NoInit { machine } => Said::new(self.reason()).field("machine", machine),
+            Self::BootBlockStays { block } => Said::new(self.reason()).field("block", block),
+            Self::NotDrained { node } => Said::new(self.reason()).field("node", node),
+            Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
     }
@@ -583,13 +624,26 @@ pub enum Exhausted {
     },
 }
 
+impl Exhausted {
+    /// The API's own sentence for the failure, without its fields.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::NoRoom { .. } => "no worker has room for the machine",
+            Self::NoAddressFree { .. } => "every address machines can be given is taken",
+            Self::PoolFull { .. } => "the pool has no room left to hand out",
+            Self::Other { reason, .. } => reason,
+        }
+    }
+}
+
 impl fmt::Display for Exhausted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoRoom => Said::new("no worker has room for the machine"),
-            Self::NoAddressFree => Said::new("every address machines can be given is taken"),
-            Self::PoolFull => Said::new("the pool has no room left to hand out"),
-            Self::Other { reason, .. } => Said::new(reason),
+            Self::NoRoom => Said::new(self.reason()),
+            Self::NoAddressFree => Said::new(self.reason()),
+            Self::PoolFull => Said::new(self.reason()),
+            Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
     }
@@ -612,14 +666,26 @@ pub enum Forbidden {
     },
 }
 
+impl Forbidden {
+    /// The API's own sentence for the failure, without its fields.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Unproven { .. } => "the call does not prove who is calling",
+            Self::NeedsPerson { .. } => {
+                "only a person who is signed in can do this, not an API key"
+            }
+            Self::Other { reason, .. } => reason,
+        }
+    }
+}
+
 impl fmt::Display for Forbidden {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unproven => Said::new("the call does not prove who is calling"),
-            Self::NeedsPerson => {
-                Said::new("only a person who is signed in can do this, not an API key")
-            }
-            Self::Other { reason, .. } => Said::new(reason),
+            Self::Unproven => Said::new(self.reason()),
+            Self::NeedsPerson => Said::new(self.reason()),
+            Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
     }
@@ -644,6 +710,11 @@ pub enum Unavailable {
     },
     /// The control API this SDK talks to does not do this yet: its build is older than the SDK's.
     NotInApi,
+    /// The control API has this operation but does not do this part of it yet.
+    NotBuilt {
+        /// What is not built yet, in the API's own words.
+        what: String,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -653,20 +724,34 @@ pub enum Unavailable {
     },
 }
 
+impl Unavailable {
+    /// The API's own sentence for the failure, without its fields.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::NoLeader { .. } => "no control node is leading right now",
+            Self::OutcomeUnknown { .. } => {
+                "the change may or may not have been made: ask again before trying again"
+            }
+            Self::Unreachable { .. } => {
+                "the machine's worker, or init in the machine, does not answer"
+            }
+            Self::NotInApi { .. } => "the API does not do this yet",
+            Self::NotBuilt { what } => what,
+            Self::Other { reason, .. } => reason,
+        }
+    }
+}
+
 impl fmt::Display for Unavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoLeader => Said::new("no control node is leading right now"),
-            Self::OutcomeUnknown { why } => {
-                Said::new("the change may or may not have been made: ask again before trying again")
-                    .field("why", why)
-            }
-            Self::Unreachable { machine } => {
-                Said::new("the machine's worker, or init in the machine, does not answer")
-                    .field("machine", machine)
-            }
-            Self::NotInApi => Said::new("the API does not do this yet"),
-            Self::Other { reason, .. } => Said::new(reason),
+            Self::NoLeader => Said::new(self.reason()),
+            Self::OutcomeUnknown { why } => Said::new(self.reason()).field("why", why),
+            Self::Unreachable { machine } => Said::new(self.reason()).field("machine", machine),
+            Self::NotInApi => Said::new(self.reason()),
+            Self::NotBuilt { .. } => Said::new(self.reason()),
+            Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
     }
@@ -982,6 +1067,10 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
         "virtax.cluster.OutcomeUnknown" => {
             let it: cluster::OutcomeUnknown = decoded(bytes)?;
             Error::Unavailable(Unavailable::OutcomeUnknown { why: it.why })
+        }
+        "virtax.control.machine.NotBuilt" => {
+            let it: api::machine::NotBuilt = decoded(bytes)?;
+            Error::Unavailable(Unavailable::NotBuilt { what: it.what })
         }
         "virtax.control.inside.Unreachable" => {
             let it: api::inside::Unreachable = decoded(bytes)?;
