@@ -946,3 +946,41 @@ async fn a_wake_waits_for_its_memory_and_state_to_be_in_the_pool_as_this_worker_
     want(&bench.local, phase_of("m-lag", Phase::Running)).await;
     bench.end().await;
 }
+
+#[tokio::test]
+async fn a_move_called_off_before_it_paused_the_machine_does_not_ask_its_vmm_to_resume_it() {
+    let bench = Bench::new().await;
+    bench.create("m-stays", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-stays", Phase::Running)).await;
+    bench.here.lock().unwrap().saving_fails = true;
+    bench
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m-stays")) {
+                m.moving = Some("worker-1".into());
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.local.state().machines[&MachineId::from("m-stays")]
+            .moving
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the move is called off");
+    assert_eq!(bench.phase("m-stays"), Phase::Running);
+    assert_eq!(
+        vmm_phase(&bench.processes, "m-stays"),
+        Some(machine::Phase::Running.into()),
+        "the machine runs on"
+    );
+    assert_eq!(
+        bench.processes.resumed_not_paused("m-stays"),
+        0,
+        "a machine its move did not leave paused is not resumed"
+    );
+    bench.end().await;
+}
