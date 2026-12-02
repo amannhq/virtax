@@ -11,7 +11,7 @@
 #               from its own point, destroy and make it again from the image or the golden point
 #   hibernated: wake, capture, three at once (hibernate three, wake them)
 #   paused:     resume, move while paused, hibernate, capture, stop
-#   stopped:    start, make it again from the image or the golden point
+#   stopped:    start, start and stop at once (it must end stopped), make it again from the image or the golden point
 # and SOAK_DRAIN_EVERY minutes (0: never) a worker is drained and served again.
 # After every step that leaves a machine running it is checked: the pattern's sha256, the start and
 # the counter as the step must leave them (the same and going on after a wake, a resume or a move;
@@ -24,10 +24,10 @@
 #
 # usage: hibernation-soak [WORKER_A] [WORKER_B]     (worker-1 and worker-0 unless given)
 # needs: vx (or VX=...), jq, VIRTAX_API and VIRTAX_API_KEY.
-# SOAK_MACHINES (8), SOAK_MINUTES (10), SOAK_ACTORS (machines / 3, at least 3), SOAK_WAIT (60),
+# SOAK_MACHINES (8), SOAK_MINUTES (10), SOAK_ACTORS (machines / 3, at least 3), SOAK_WAIT (60), SOAK_SLOW (60: a step that takes longer but less than SOAK_WAIT is counted slow under load),
 # SOAK_SEED (1), SOAK_SIZE_MIN (256), SOAK_SIZE_MAX (1024), SOAK_DRAIN_EVERY (0),
 # SOAK_IMAGE (docker.io/library/python:3.12-alpine), SOAK_KEEP=1 leaves what was made.
-# SOAK_STEPS: the steps a machine may take, of hibernate wake pause resume stop start stop_start
+# SOAK_STEPS: the steps a machine may take, of hibernate wake pause resume stop start stop_start start_stop
 # capture_running capture_hibernated capture_paused restore move move_paused recreate_image recreate_golden (all).
 # SOAK_DUMPS=HOST: on a failure the run's notes are copied there, to /tmp/walk-HHMM/.
 # SOAK_FORCE_STOPS=1: every stop is forced (otherwise half are, the rest shut down through init first).
@@ -52,12 +52,13 @@ machines=${SOAK_MACHINES:-8}
 minutes=${SOAK_MINUTES:-10}
 actors=${SOAK_ACTORS:-$(((machines + 2) / 3 > 3 ? (machines + 2) / 3 : 3))}
 wait_for=${SOAK_WAIT:-60}
+slow_after=${SOAK_SLOW:-60}
 seed=${SOAK_SEED:-1}
 size_min=${SOAK_SIZE_MIN:-256}
 size_max=${SOAK_SIZE_MAX:-1024}
 drain_every=${SOAK_DRAIN_EVERY:-0}
 image=${SOAK_IMAGE:-docker.io/library/python:3.12-alpine}
-allowed=" ${SOAK_STEPS:-hibernate wake pause resume stop start stop_start capture_running capture_hibernated capture_paused restore move move_paused recreate_image recreate_golden} "
+allowed=" ${SOAK_STEPS:-hibernate wake pause resume stop start stop_start start_stop capture_running capture_hibernated capture_paused restore move move_paused recreate_image recreate_golden} "
 dumps=${SOAK_DUMPS:-}
 stop_on=${SOAK_STOP:-any}
 force_stops=${SOAK_FORCE_STOPS:-0}
@@ -109,7 +110,7 @@ WRAPPER
 chmod +x "$state/vx"
 vx=$state/vx
 log=$state/ops
-for file in ops refusals failures faults retired clock-after-resume start-lost control-away asked-again seen known wakes wake-kinds waiting not-whole; do touch "$state/$file"; done
+for file in ops refusals failures faults slow retired clock-after-resume start-lost control-away asked-again seen known wakes wake-kinds waiting not-whole; do touch "$state/$file"; done
 RANDOM=$seed
 
 agent='
@@ -259,9 +260,10 @@ stop_the_run() {
 
 until_phase() {
     local name=$1 wanted=$2 where=${3:-} settled=${4:-yes} id got phase place moving waiting called_at called_why since worker down
-    local limit=$wait_for not_whole_since="" asked_again=0
+    local limit=$wait_for not_whole_since="" asked_again=0 began
     id=$(id_of "$name")
     since=$(date +%s)
+    began=$since
     while :; do
         got=$(placed "$id")
         IFS=$'\t' read -r phase place moving waiting called_at called_why <<<"$got"
@@ -274,6 +276,9 @@ until_phase() {
         fi
         if [ "$phase" = "$wanted" ] && { [ "$settled" = no ] || [ "$moving" = - ]; } && { [ -z "$where" ] || [ "$place" = "$where" ]; }; then
             [ -n "$not_whole_since" ] && printf 'wait\t%s\t%s\t%s\n' "${step_now:-$wanted}" "$name" "$(($(date +%s) - not_whole_since))" >>"$state/not-whole"
+            if [ $(($(date +%s) - began)) -gt "$slow_after" ]; then
+                printf '%s %s (%s) %s: %s%s after %s s (slow under load)\n' "$(date -u +%H:%M:%S)" "$name" "$id" "${step_now:-$wanted}" "$wanted" "${where:+ on $where}" "$(($(date +%s) - began))" >>"$state/slow"
+            fi
             return 0
         fi
         if [ "$wanted" = hibernated ] && [ "$phase" = running ] && [ "$called_at" != - ] &&
@@ -565,6 +570,17 @@ step_stop_start() {
     verify "$name" "a stop and a start at once" fresh
 }
 
+step_start_stop() {
+    local name=$1 id started answer flag=()
+    if [ "$force_stops" = 1 ] || ((RANDOM % 2)); then flag=(--force); fi
+    id=$(id_of "$name")
+    started=$(now)
+    answer=$("$vx" machine start "$id" 2>&1) || { refused start "$name" "$answer"; return 0; }
+    answer=$("$vx" machine stop "$id" "${flag[@]}" 2>&1) || { refused stop-at-once "$name" "$answer"; return 0; }
+    until_phase "$name" stopped || return 1
+    record "start-then-stop${flag:+-forced}-at-once" "$name" "$(took "$started")" ok
+}
+
 step_capture_running() {
     local name=$1 answer started
     answer=$(checked "$(id_of "$name")") || { refused capture "$name" "the check did not answer before the capture"; return 0; }
@@ -696,7 +712,7 @@ choose() {
         steps=(resume resume resume stop hibernate capture_paused)
         [ ${#workers[@]} -gt 1 ] && steps+=(move_paused)
         ;;
-    stopped) steps=(start start start start recreate_image recreate_golden) ;;
+    stopped) steps=(start start start start start_stop recreate_image recreate_golden) ;;
     *) return 1 ;;
     esac
     local allowed_steps=() one
@@ -753,7 +769,11 @@ drainer() {
     local end=$1 round=0 worker started answer
     [ "$drain_every" -gt 0 ] && [ ${#workers[@]} -gt 1 ] || return 0
     while :; do
-        sleep $((drain_every * 60))
+        local slept
+        for slept in $(seq $((drain_every * 12))); do
+            [ ! -e "$state/stop" ] || return 0
+            sleep 5
+        done
         [ "$(date +%s)" -lt "$end" ] && [ ! -e "$state/stop" ] || return 0
         worker=${workers[$((round % ${#workers[@]}))]}
         round=$((round + 1))
@@ -860,7 +880,7 @@ drainer "$end" &
         sleep 5
         [ "$(date +%s)" -ge "$next" ] || continue
         next=$((next + 1200))
-        say "progress after $((($(date +%s) - first) / 60)) min: $(wc -l <"$log") steps, $(wc -l <"$state/faults") faults, $(wc -l <"$state/failures" | tr -d ' ') failure lines, $(wc -l <"$state/refusals") refusals, $(ls "$state"/*.aside 2>/dev/null | wc -l) machines set aside"
+        say "progress after $((($(date +%s) - first) / 60)) min: $(wc -l <"$log") steps, $(wc -l <"$state/faults") faults, $(wc -l <"$state/slow") slow under load, $(wc -l <"$state/failures" | tr -d ' ') failure lines, $(wc -l <"$state/refusals") refusals, $(ls "$state"/*.aside 2>/dev/null | wc -l) machines set aside"
     done
 ) &
 wait
@@ -900,5 +920,5 @@ else
     verdict=PASS
 fi
 forget
-echo "hibernation soak: $verdict ($(wc -l <"$log") steps, $(wc -l <"$state/refusals") refusals, $(grep -c 'is wanted\|after ' "$state/failures" || true) failures, $(wc -l <"$state/faults") faults, $(wc -l <"$state/retired") made again at the layer limit, $(wc -l <"$state/clock-after-resume") clocks behind after a resume, $(wc -l <"$state/start-lost") starts lost after a stop, $(wc -l <"$state/asked-again") asked again between phases, $(wc -l <"$state/control-away") calls that met control away, $(wc -l <"$state/known") known)"
+echo "hibernation soak: $verdict ($(wc -l <"$log") steps, $(wc -l <"$state/refusals") refusals, $(grep -c 'is wanted\|after ' "$state/failures" || true) failures, $(wc -l <"$state/faults") faults, $(wc -l <"$state/retired") made again at the layer limit, $(wc -l <"$state/clock-after-resume") clocks behind after a resume, $(wc -l <"$state/start-lost") starts lost after a stop, $(wc -l <"$state/slow") slow under load, $(wc -l <"$state/asked-again") asked again between phases, $(wc -l <"$state/control-away") calls that met control away, $(wc -l <"$state/known") known)"
 [ "$verdict" = PASS ]
