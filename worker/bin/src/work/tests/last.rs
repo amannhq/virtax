@@ -148,6 +148,7 @@ async fn coming() -> Coming {
         .expect(crate::proto::ExpectRequest {
             machine: "m".into(),
             from: "worker-0".into(),
+            built: None,
         })
         .await
         .expect("a machine moving here is expected");

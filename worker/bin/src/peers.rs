@@ -90,7 +90,7 @@ impl Workers for Peers {
         &self,
         request: Request<wire::ExpectRequest>,
     ) -> Result<Response<wire::ExpectAnswer>, Status> {
-        let wire::ExpectRequest { machine, from } = request.into_inner();
+        let wire::ExpectRequest { machine, from, .. } = request.into_inner();
         self.ask(Asked::Expect {
             machine: machine.as_str().into(),
             from: from.as_str().into(),

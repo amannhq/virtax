@@ -4103,6 +4103,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .expect(crate::proto::ExpectRequest {
                         machine: id.0.clone(),
                         from: self.shared.node().0,
+                        built: None,
                     })
                     .await;
                 match expected {

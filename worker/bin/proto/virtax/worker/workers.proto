@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package virtax.worker;
 
+import "virtax/vmm/vmm.proto";
+
 service Workers {
   rpc Expect(ExpectRequest) returns (ExpectAnswer);
   rpc Bring(Coming) returns (BringAnswer);
@@ -24,6 +26,10 @@ service Workers {
 message ExpectRequest {
   string machine = 1;
   string from = 2;
+  // How the machine is built where it runs now, as its vmm there says: what
+  // the vmm kept for it here is prepared as. Without it the machine is taken
+  // and started at the carry-on, as before.
+  virtax.vmm.AsBuilt built = 3;
 }
 
 message ExpectAnswer {

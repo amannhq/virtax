@@ -155,6 +155,7 @@ async fn each_regions_pages_stand_in_place_of_its_own_round_0_layer_on_a_machine
         .expect(crate::proto::ExpectRequest {
             machine: "m".into(),
             from: "worker-0".into(),
+            built: None,
         })
         .await
         .expect("a machine moving here is expected");
