@@ -189,10 +189,10 @@ impl Host {
     }
 }
 
+/// The blocks, or none when there are none: everyone may connect.
 fn blocks<B: Into<String>>(blocks: impl IntoIterator<Item = B>) -> Option<model::AddressBlocks> {
-    Some(model::AddressBlocks {
-        blocks: blocks.into_iter().map(Into::into).collect(),
-    })
+    let blocks: Vec<String> = blocks.into_iter().map(Into::into).collect();
+    (!blocks.is_empty()).then_some(model::AddressBlocks { blocks })
 }
 
 impl Client {

@@ -39,7 +39,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!("point {} of {}", point.id, point.of);
 
     match tokio::time::timeout(Duration::from_secs(300), sleeper.wake().wait()).await? {
-        Ok(Arrival::Arrived(now)) => println!("awake on {:?}", now.on),
+        Ok(Arrival::Arrived(now)) => {
+            println!("awake on {}", now.on.map(String::from).unwrap_or_default())
+        }
         Ok(other) => println!("not woken: {other:?}"),
         Err(Failed::Exhausted(Exhausted::NoRoom)) => println!("no worker has room for it now"),
         Err(other) => return Err(other.into()),

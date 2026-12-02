@@ -35,11 +35,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let port = client
         .ports()
-        .allocate(
-            &for_ports.name,
-            PortProtocol::Tcp,
-            Target::new(&machine.id, "main", 80),
-        )
+        .allocate(&for_ports.name, PortProtocol::Tcp)
+        .to(Target::new(&machine.id, "main", 80))
         .name("example port")
         .await?;
     println!(

@@ -178,6 +178,7 @@ message Change {
     RemoveCredential remove_credential = 110;
     NodeHeld node_held = 111;
     CertificateOrdered certificate_ordered = 112;
+    Switch switch = 113;
     WakeForHost wake_for_host = 114;
     SetOwnNames set_own_names = 97;
     GivenCertificate given_certificate = 84;

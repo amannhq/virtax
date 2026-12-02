@@ -670,16 +670,10 @@ fn host_seen(host: &cluster::Host) -> HostSeen {
             cluster::Mode::Pass => "pass",
         }
         .to_owned(),
-        to: host.to.as_ref().map_or_else(
-            || HostTarget {
-                machine: String::new(),
-                port: 0,
-            },
-            |to| HostTarget {
-                machine: to.machine.clone(),
-                port: about::port(to.port),
-            },
-        ),
+        to: host.to.as_ref().map(|to| HostTarget {
+            machine: to.machine.clone(),
+            port: about::port(to.port),
+        }),
         certificate: host.certificate.clone(),
         from: host.from.clone(),
         proxy_protocol: host.proxy_protocol.unwrap_or(false),
@@ -737,7 +731,7 @@ pub struct HostSeen {
     pub hostname: String,
     pub name: Option<String>,
     pub mode: String,
-    pub to: HostTarget,
+    pub to: Option<HostTarget>,
     pub certificate: Option<String>,
     pub from: Vec<String>,
     pub proxy_protocol: bool,
@@ -761,7 +755,7 @@ pub fn host_item(host: &HostSeen) -> View {
             ("Hostname", host.hostname.clone().into()),
             ("Name", host.name.clone().into()),
             ("Mode", host.mode.clone().into()),
-            ("To", shown::host_target(&host.to).into()),
+            ("To", shown::host_target(host.to.as_ref()).into()),
             ("Certificate", host.certificate.clone().into()),
             ("From", shown::allowed(&host.from).into()),
             ("PROXY protocol", shown::yes(host.proxy_protocol).into()),
@@ -783,7 +777,7 @@ pub fn host_table(hosts: &[HostSeen]) -> View {
                     host.id.clone().into(),
                     host.hostname.clone().into(),
                     host.mode.clone().into(),
-                    shown::host_target(&host.to).into(),
+                    shown::host_target(host.to.as_ref()).into(),
                     shown::yes(host.ready).into(),
                     host.name.clone().into(),
                 ]
@@ -797,7 +791,7 @@ pub fn routed(host: &HostSeen) -> View {
     View::Text(format!(
         "The host {} sends to {}.",
         host.hostname,
-        shown::host_target(&host.to)
+        shown::host_target(host.to.as_ref())
     ))
 }
 

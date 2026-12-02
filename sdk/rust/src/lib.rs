@@ -30,7 +30,7 @@ pub use certificates::{
 pub use client::{Api, ApiKey, Client, InvalidApi, NotASecret, Proof, SessionToken};
 pub use disk::{
     CopyDisk, CreateDisk, Disk, DiskHandle, DiskState, Disks, FromImage, FromUrl, ImageSays,
-    ListDisks, Password, UpdateDisk,
+    ListDisks, Password, ReadyDisk, UpdateDisk,
 };
 pub use error::{
     Class, Conflict, Error, Exhausted, Forbidden, Invalid, Limited, Missing, Transport,

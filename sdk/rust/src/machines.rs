@@ -347,10 +347,10 @@ impl MachineHandle {
         Ok(Machine::from_wire(placed.into_inner()))
     }
 
-    /// The machine as it is now, then again each time the cluster's events speak of it, until it is removed.
+    /// The machine as it is now, then again each time something of it has changed, until it is removed.
     ///
-    /// It reads the machine once, then once more for each event about it, so phases the machine passed through
-    /// between two reads are not seen.
+    /// It reads the machine once, then once more for each event about it, and gives it only when it differs from the
+    /// last one given; phases the machine passed through between two reads are not seen.
     ///
     /// ```no_run
     /// # async fn example(client: virtax::Client, id: virtax::MachineId) {
