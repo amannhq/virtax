@@ -452,6 +452,7 @@ function seedWorld(): World {
   const grafanaHost = host({ hostname: "grafana.acme.internal", mode: "http", to: { machine: machine("worker-queue").id, port: 3000 }, certificate: grafana.id, from: ["198.51.100.0/24"], dns: { by: "cluster", zone: zones[1].id }, resolves: true, ready: true, age: 86400 * 8 });
   host({ name: "database", hostname: "db.acme.dev", mode: "pass", to: { machine: postgres.id, port: 5432 }, proxyProtocol: true, dns: { by: "owner", addresses: hostAddresses }, resolves: true, ready: true, labels: { team: "storage" }, age: 86400 * 25 });
   host({ hostname: "shop.acme.dev", mode: "http", to: { machine: machine("web-2").id, port: 80 }, certificate: shop.id, dns: { by: "owner", addresses: hostAddresses }, resolves: false, ready: false, age: 3600 * 20 });
+  host({ name: "old demo", hostname: "demo.acme.dev", mode: "http", dns: { by: "owner", addresses: hostAddresses }, resolves: true, ready: true, tags: ["demo"], age: 86400 * 40 });
   host({ name: "legacy", hostname: "legacy.acme.dev", mode: "tls", to: { machine: machine("api-2").id, port: 8443 }, certificate: legacy.id, dns: { by: "owner", addresses: hostAddresses }, resolves: true, ready: true, age: 86400 * 100 });
   for (const [each, zone] of [[apiHost, zones[0]], [previewHost, zones[2]], [grafanaHost, zones[1]]] as const) {
     zone.records.push({ name: each.hostname, kind: "a", values: hostAddresses, ttl: 60, by: "cluster" });

@@ -15,8 +15,8 @@ use virtax_control_api::cluster::cluster_server::Cluster as Service;
 use virtax_control_api::cluster::{
     DrainRequest, Event, EventsRequest, ExcludeRequest, IncludeRequest, JoinRequest,
     LeadershipAnswer, LeadershipRequest, LeaveAnswer, LeaveRequest, NoSuchNode, NodeAnswer,
-    NodeRequest, NodesAnswer, NodesRequest, PoolAnswer, PoolRequest, UndrainRequest, VersionAnswer,
-    VersionRequest, changed, event, node_answer,
+    NodeRequest, NodesAnswer, NodesRequest, PoolAnswer, PoolRequest, Totals, TotalsRequest,
+    UndrainRequest, VersionAnswer, VersionRequest, changed, event, node_answer,
 };
 
 use crate::api::Api;
@@ -41,7 +41,7 @@ fn member_name(member: &Member) -> &str {
     }
 }
 
-fn given(state: State) -> Vec<Member> {
+fn given(state: &State) -> Vec<Member> {
     let members = state.members.clone();
     members
         .into_iter()
@@ -51,8 +51,8 @@ fn given(state: State) -> Vec<Member> {
                 Some(learner::Kind::Worker(_))
             ) {
                 let name = member_name(&member).to_owned();
-                member.memory_given = Some(virtax_cluster::apply::memory_given(&state, &name));
-                if let Some((pool, free)) = virtax_cluster::apply::pool_of(&state, &name) {
+                member.memory_given = Some(virtax_cluster::apply::memory_given(state, &name));
+                if let Some((pool, free)) = virtax_cluster::apply::pool_of(state, &name) {
                     member.pool = Some(pool);
                     member.pool_free = Some(free);
                 }
@@ -63,7 +63,7 @@ fn given(state: State) -> Vec<Member> {
 }
 
 fn controls(api: &Api) -> Vec<Control> {
-    let builds = api.state().control_builds;
+    let builds = api.state().control_builds.clone();
     api.cluster
         .controls()
         .iter()
@@ -151,6 +151,10 @@ impl Service for Api {
         Ok(Response::new(pool::seen(&self.state())))
     }
 
+    async fn totals(&self, _request: Request<TotalsRequest>) -> Result<Response<Totals>, Status> {
+        Ok(Response::new(totals(&self.state())))
+    }
+
     async fn version(
         &self,
         _request: Request<VersionRequest>,
@@ -186,7 +190,7 @@ impl Service for Api {
     ) -> Result<Response<NodesAnswer>, Status> {
         Ok(Response::new(NodesAnswer {
             controls: controls(self),
-            members: given(self.state()),
+            members: given(&self.state()),
             leader: self.cluster.leader().map(|leader| leader.name.to_string()),
         }))
     }
@@ -201,7 +205,7 @@ impl Service for Api {
                 node: Some(node_answer::Node::Control(control)),
             }));
         }
-        given(self.state())
+        given(&self.state())
             .into_iter()
             .find(|member| member_name(member) == name)
             .map(|member| {
@@ -643,3 +647,41 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
     );
     events
 }
+
+/// What the cluster as a whole has and uses: the workers' processors and
+/// memory as they told them, and the pool as [`pool::seen`] gives it.
+pub fn totals(state: &State) -> Totals {
+    let workers: Vec<&virtax_cluster::proto::Member> = state
+        .members
+        .iter()
+        .filter(|member| {
+            matches!(
+                member.node.as_ref().and_then(|node| node.kind.as_ref()),
+                Some(virtax_cluster::proto::learner::Kind::Worker(_))
+            )
+        })
+        .collect();
+    let pool = pool::seen(state);
+    Totals {
+        workers: u32::try_from(workers.len()).unwrap_or(u32::MAX),
+        machines: u32::try_from(state.machines.len()).unwrap_or(u32::MAX),
+        cpus: workers
+            .iter()
+            .filter_map(|member| member.cpus)
+            .map(u64::from)
+            .sum(),
+        memory: workers
+            .iter()
+            .filter_map(|member| member.memory_total)
+            .sum(),
+        memory_used: workers
+            .iter()
+            .filter_map(|member| member.memory_in_use)
+            .sum(),
+        pool: pool.volumes.iter().map(|volume| volume.size).sum(),
+        pool_used: pool.volumes.iter().map(|volume| volume.used).sum(),
+    }
+}
+
+#[cfg(test)]
+mod totals_tests;
