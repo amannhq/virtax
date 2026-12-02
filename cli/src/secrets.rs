@@ -27,6 +27,12 @@ pub enum Secret {
     Set(Set),
     #[command(about = "Make a store hold exactly these secrets; any other secret in it goes")]
     SetAll(SetAll),
+    #[command(about = "Show when a secret was set and what refers to it; never its value")]
+    Get(Get),
+    #[command(
+        about = "List the secrets of a store, with when each was set and how many things refer to it"
+    )]
+    List(List),
     #[command(about = "Remove a secret that nothing refers to")]
     Remove(Remove),
     #[command(about = "Stores of secrets", subcommand)]
@@ -38,6 +44,8 @@ impl Secret {
         match self {
             Self::Set(command) => command.run(cx).await,
             Self::SetAll(command) => command.run(cx).await,
+            Self::Get(command) => command.run(cx).await,
+            Self::List(command) => command.run(cx).await,
             Self::Remove(command) => command.run(cx).await,
             Self::Store(command) => command.run(cx).await,
         }
@@ -289,6 +297,81 @@ impl Remove {
         let store = control.secret.remove(request).await?.into_inner();
         cx.out
             .answer(json::of(&store, STORE), holds(&store_seen(&store)));
+        Ok(0)
+    }
+}
+
+#[derive(Args)]
+pub struct Get {
+    #[arg(
+        value_name = "REF",
+        value_parser = words::secret,
+        add = completion::secret_word(),
+        help = "the secret, STORE/NAME"
+    )]
+    secret: SecretRef,
+}
+
+fn set_when(seen: &api::SecretSeen) -> Option<String> {
+    crate::cluster::moment(seen.set.as_ref()).map(shown::when)
+}
+
+fn secret_item(seen: &api::SecretSeen) -> View {
+    View::Item(Item {
+        fields: vec![
+            ("Store", seen.store.as_str().into()),
+            ("Name", seen.name.as_str().into()),
+            ("Set", set_when(seen).into()),
+            ("Used by", seen.used_by.clone().into()),
+        ],
+    })
+}
+
+impl Get {
+    async fn run(self, cx: &mut Cx) -> Ran {
+        let request = api::GetRequest {
+            secret: Some(about::secret_ref(&self.secret)),
+        };
+        let seen = cx.control().await?.secret.get(request).await?.into_inner();
+        cx.out.answer(
+            json::of(&seen, "virtax.control.secret.SecretSeen"),
+            secret_item(&seen),
+        );
+        Ok(0)
+    }
+}
+
+#[derive(Args)]
+pub struct List {
+    #[arg(help = "the store", add = completion::thing(Thing::Store))]
+    store: String,
+}
+
+fn secret_table(secrets: &[api::SecretSeen]) -> View {
+    View::Table(Table {
+        headings: vec!["NAME", "SET", "USED BY"],
+        rows: secrets
+            .iter()
+            .map(|seen| {
+                vec![
+                    seen.name.as_str().into(),
+                    set_when(seen).into(),
+                    seen.used_by.len().to_string().into(),
+                ]
+            })
+            .collect(),
+        empty: "The store holds no secrets.",
+    })
+}
+
+impl List {
+    async fn run(self, cx: &mut Cx) -> Ran {
+        let request = api::ListRequest { store: self.store };
+        let answer = cx.control().await?.secret.list(request).await?.into_inner();
+        cx.out.answer(
+            json::of(&answer, "virtax.control.secret.ListAnswer"),
+            secret_table(&answer.secrets),
+        );
         Ok(0)
     }
 }
