@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -6,13 +6,16 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use super::cluster::{
-    AnyLayer, Asking, LayerName, LocalLayer, MemoryLayerName, Segment, Told, VolumeName,
+    AnyLayer, Asking, LayerName, LocalLayer, MemoryLayerName, PointId, PoolName, Segment, Told,
+    VolumeName,
 };
 use super::disk::{Chain, Disk};
 use super::extents::ExtentMap;
 use super::format::{BLOCK, BLOCK_U64, LayerState, MapHeader, Pushed, decode_extents, tag};
-use super::layer::{Layer, Log, LogStats, Phase, keep_clean, newest_checkpoint, push, replay};
-use super::place::{Found, Stream};
+use super::layer::{
+    Layer, Log, LogStats, Phase, keep_clean, newest_checkpoint, push, referenced, replay,
+};
+use super::place::{Found, PoolPlace, Stream};
 use super::shared::Shared;
 use super::store::{LayerStore, Opening, StoreError, escaped, unescaped};
 use super::{EngineConfig, EngineError};
@@ -53,6 +56,7 @@ pub struct Engine {
     pushing: Mutex<Vec<Arc<Layer>>>,
     forgetting: RwLock<()>,
     pub(super) memory_work: Mutex<HashMap<MemoryLayerName, InUse>>,
+    pub(super) keeping: Mutex<BTreeSet<PointId>>,
     pub(super) saves: Mutex<HashMap<MemoryLayerName, Arc<super::memory::OneSave>>>,
     pub(super) tight: Arc<std::sync::atomic::AtomicBool>,
     pub(super) wanted: Arc<(Mutex<u64>, std::sync::Condvar)>,
@@ -122,6 +126,7 @@ impl Engine {
             pushing: Mutex::new(Vec::new()),
             forgetting: RwLock::new(()),
             memory_work: Mutex::new(HashMap::new()),
+            keeping: Mutex::new(BTreeSet::new()),
             saves: Mutex::new(HashMap::new()),
             tight,
             wanted: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
@@ -382,7 +387,8 @@ impl Engine {
             return Ok(layer);
         }
         let any = AnyLayer::Disk(name.clone());
-        let found = self.shared.pools.find(&any, segments)?;
+        let found = self.shared.pools.find_all(&any, segments)?;
+        self.give_back_strays(name, &found);
         let end = found
             .log
             .keys()
@@ -394,6 +400,7 @@ impl Engine {
             self.remember(&layer);
             return Ok(layer);
         }
+        found.refuse_overwritten(&any)?;
         let mine = self.holds_all(&found);
         if self.set_aside_unless_fits(name, &found, true)? {
             let layer = self.recovered(name, &found, Phase::Sealed)?;
@@ -408,6 +415,39 @@ impl Engine {
             return Ok(layer);
         }
         Err(EngineError::NotWhole(any))
+    }
+
+    /// Gives back the places the cluster holds by this worker for layer
+    /// `name` that hold no header of it: grants whose header was never
+    /// written, before a crash or because the write failed. Were they kept,
+    /// sealing the layer would seal them for it, and a reader would find a
+    /// place sealed for the layer that holds another.
+    fn give_back_strays(&self, name: &LayerName, found: &Found) {
+        if found.strays.is_empty() {
+            return;
+        }
+        tracing::warn!(layer = %name, places = ?found.strays, "places granted to the layer hold no header of it; they are given back");
+        self.shared.tell(Told::GivenBack {
+            layer: AnyLayer::Disk(name.clone()),
+            segments: found.strays.clone(),
+        });
+    }
+
+    /// Gives back the places granted to a memory or state layer that its
+    /// writing, now done, did not use.
+    pub(super) fn give_back_unused(&self, layer: &AnyLayer, places: &[PoolPlace]) {
+        if places.is_empty() {
+            return;
+        }
+        let segments: Vec<(PoolName, u64)> = places
+            .iter()
+            .map(|place| (place.name.clone(), place.at))
+            .collect();
+        tracing::warn!(%layer, places = ?segments, "places granted to the layer that it did not use are given back");
+        self.shared.tell(Told::GivenBack {
+            layer: layer.clone(),
+            segments,
+        });
     }
 
     fn whole_layer(
@@ -443,6 +483,17 @@ impl Engine {
             }
             Err(error) => return Err(error),
         };
+        if !found.overwritten.is_empty() {
+            let missing: Vec<u32> = referenced(&extents, self.shared.segment)
+                .into_iter()
+                .filter(|ordinal| !found.log.contains_key(ordinal))
+                .collect();
+            if !missing.is_empty() {
+                tracing::error!(layer = %name, overwritten = ?found.overwritten, ?missing, "a place sealed for the layer holds another layer, and the layer's map needs segments it does not find");
+                found.refuse_overwritten(&AnyLayer::Disk(name.clone()))?;
+            }
+            tracing::error!(layer = %name, overwritten = ?found.overwritten, "places sealed for the layer hold another layer; the layer's map reaches none of them, so they are passed over");
+        }
         self.set_aside_unless_fits(name, found, false)?;
         let store = LayerStore::open(
             &self.shared.layers_root,
@@ -597,6 +648,7 @@ impl Engine {
         }
         let any = AnyLayer::Disk(name.clone());
         let found = self.shared.pools.find(&any, segments)?;
+        self.give_back_strays(name, &found);
         if let Some(by) = found.map_writers.values().next() {
             tracing::error!(layer = %name, by, "a layer the volume's record has live is whole in the pool; it is not opened");
             return Err(EngineError::FrozenInPool {
@@ -849,6 +901,27 @@ impl Engine {
         remove_layer_dir(layer)?;
         tracing::info!(layer = %layer.name, took = ?started.elapsed(), "a layer is in the pool and given up here");
         Ok(())
+    }
+
+    /// Every layer this worker keeps or is putting into the pool. The saves
+    /// and keeps under way are read before what is on this worker's disk, so
+    /// a layer whose first place was asked for before the call is among them.
+    pub fn in_hand(&self) -> Result<Vec<AnyLayer>, EngineError> {
+        self.tell_in_hand(|layers| layers)
+    }
+
+    /// Hands [`Engine::in_hand`] to `tell` while no save or keep can begin,
+    /// so that a layer missing from it asks for its first place only after
+    /// `tell` has returned.
+    pub fn tell_in_hand<T>(&self, tell: impl FnOnce(Vec<AnyLayer>) -> T) -> Result<T, EngineError> {
+        let work = self.memory_work.lock().map_err(|_| EngineError::Stopped)?;
+        let keeping = self.keeping.lock().map_err(|_| EngineError::Stopped)?;
+        let mut layers: Vec<AnyLayer> = work.keys().cloned().map(AnyLayer::Memory).collect();
+        layers.extend(keeping.iter().cloned().map(AnyLayer::State));
+        layers.extend(self.local_layers()?.into_iter().map(AnyLayer::from));
+        let mut seen = HashSet::new();
+        layers.retain(|layer| seen.insert(layer.clone()));
+        Ok(tell(layers))
     }
 
     pub fn local_layers(&self) -> Result<Vec<LocalLayer>, EngineError> {

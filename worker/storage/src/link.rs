@@ -36,7 +36,7 @@ struct Said {
     whole: HashSet<AnyLayer>,
     here: HashSet<MemoryLayerName>,
     saving: HashMap<MemoryLayerName, (u64, u64)>,
-    given_back: BTreeMap<LayerName, BTreeSet<(PoolName, u64)>>,
+    given_back: HashMap<AnyLayer, BTreeSet<(PoolName, u64)>>,
     failed: Vec<crate::TellFailed>,
     sizes: Option<crate::TellSizes>,
 }
