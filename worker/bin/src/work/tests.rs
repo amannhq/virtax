@@ -28,6 +28,7 @@ mod hibernation;
 mod machines;
 mod pool;
 mod services;
+mod stocking;
 
 const MIB: u64 = 1 << 20;
 

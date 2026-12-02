@@ -49,6 +49,7 @@ const STATE_AGAIN: Duration = Duration::from_secs(3);
 const LOCAL_EVERY: Duration = Duration::from_secs(60);
 const STILL_AFTER: Duration = Duration::from_secs(10);
 const MOVING_ON: Duration = Duration::from_secs(120);
+const ASK_WAITED: Duration = Duration::from_millis(250);
 const LEFT_BEHIND: Duration = Duration::from_secs(3600);
 /// How long a machine whose work failed waits before it is tried again,
 /// after its first, second and later failures in a row. A machine with no
@@ -364,6 +365,7 @@ struct Shared<C, P> {
     parts: Parts<C, P>,
     held: Mutex<Held>,
     spares: Mutex<Vec<PathBuf>>,
+    stocking: AtomicBool,
     saving: Mutex<BTreeSet<MemoryLayerName>>,
     lives: Mutex<BTreeMap<VolumeName, LayerName>>,
     expecting: Mutex<BTreeMap<MachineId, Expected>>,
@@ -668,6 +670,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 parts,
                 held: Mutex::new(held),
                 spares: Mutex::default(),
+                stocking: AtomicBool::new(false),
                 saving: Mutex::default(),
                 lives: Mutex::default(),
                 expecting: Mutex::default(),
@@ -1056,7 +1059,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             tracing::error!("{error:#}");
         }
         self.forget_layers(&state);
-        if let Err(error) = self.stock().await {
+        if let Err(error) = self.stock() {
             tracing::error!("{error:#}");
         }
         record_machine_counts(&state, &node);
@@ -1462,26 +1465,39 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         });
     }
 
-    async fn stock(&self) -> anyhow::Result<()> {
+    /// Spare vmms are started away from the loop that takes the workers'
+    /// requests, so that a hand-over never waits for a vmm to start.
+    fn stock(&self) -> anyhow::Result<()> {
         lock(&self.shared.spares).retain(|socket| socket.exists());
-        while lock(&self.shared.spares).len() < self.shared.parts.spare {
-            let socket = self
-                .shared
-                .parts
-                .paths
-                .vmms
-                .join(format!("{}.sock", fresh("vmm")));
-            self.shared.parts.processes.spawn(&socket)?;
-            let orders = crate::vmm::connect(&socket).await?;
-            self.shared.attach_vmm_telemetry(&socket, orders);
-            tracing::info!(socket = %socket.display(), "a spare vmm is started");
-            lock(&self.shared.spares).push(socket);
+        if lock(&self.shared.spares).len() >= self.shared.parts.spare
+            || self.shared.stocking.swap(true, Ordering::SeqCst)
+        {
+            return Ok(());
         }
+        let shared = Arc::clone(&self.shared);
+        tokio::spawn(async move {
+            if let Err(error) = shared.stock().await {
+                tracing::error!("{error:#}");
+            }
+            shared.stocking.store(false, Ordering::SeqCst);
+        });
         Ok(())
     }
 }
 
 impl<C: Cluster, P: Processes> Shared<C, P> {
+    async fn stock(&self) -> anyhow::Result<()> {
+        while lock(&self.spares).len() < self.parts.spare {
+            let socket = self.parts.paths.vmms.join(format!("{}.sock", fresh("vmm")));
+            self.parts.processes.spawn(&socket)?;
+            let orders = crate::vmm::connect(&socket).await?;
+            self.attach_vmm_telemetry(&socket, orders);
+            tracing::info!(socket = %socket.display(), "a spare vmm is started");
+            lock(&self.spares).push(socket);
+        }
+        Ok(())
+    }
+
     fn node(&self) -> NodeName {
         self.parts.cluster.node().clone()
     }
@@ -1845,6 +1861,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let mut failed = false;
         match job {
             Job::Ask(asking) => {
+                let waited = asking.since.elapsed();
+                if waited > ASK_WAITED {
+                    tracing::warn!(%id, waited_ms = waited.as_millis(), "a worker's request about the machine waited before it was taken up");
+                }
                 let answer = self.answer(asking.asked).await;
                 let _ = asking
                     .answer

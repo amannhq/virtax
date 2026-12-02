@@ -22,6 +22,7 @@ pub enum Asked {
 pub struct Asking {
     pub asked: Asked,
     pub answer: oneshot::Sender<Result<(), String>>,
+    pub since: std::time::Instant,
 }
 
 pub struct Peers {
@@ -37,7 +38,11 @@ impl Peers {
     async fn ask(&self, asked: Asked) -> Result<(), Status> {
         let (answer, answered) = oneshot::channel();
         self.asking
-            .send(Asking { asked, answer })
+            .send(Asking {
+                asked,
+                answer,
+                since: std::time::Instant::now(),
+            })
             .await
             .map_err(|_| Status::unavailable("this worker does not take machines now"))?;
         answered
