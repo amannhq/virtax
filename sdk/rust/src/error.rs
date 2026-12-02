@@ -1,0 +1,1059 @@
+//! Every failure of the control API, as one [`Error`].
+//!
+//! A failure is one of six classes, and inside each class the API's own failure with its fields, read from what the
+//! API sent and never from its words. Match on what you can act on and pass the rest on with `?`:
+//!
+//! ```no_run
+//! # async fn example(client: virtax::Client, id: virtax::MachineId) -> Result<(), virtax::Error> {
+//! use virtax::{Conflict, Error, Missing};
+//!
+//! match client.machine(&id).hibernate().await {
+//!     Ok(wanted) => println!("{} is on its way to {}", wanted.machine, wanted.wanted),
+//!     Err(Error::Conflict(Conflict::WrongPhase { phase, toward })) => {
+//!         println!("it is {phase} and on its way to {toward:?}: ask again once it is there")
+//!     }
+//!     Err(Error::Missing(Missing::NoSuchMachine { machine })) => println!("{machine} is gone"),
+//!     Err(other) => return Err(other),
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`Display`](std::fmt::Display) gives the API's own sentence with the failure's fields, fit to show a person;
+//! [`Debug`] prints it whole, with its class, the API's name for it and every field.
+
+use std::fmt;
+
+use prost::Message;
+use tonic::Code;
+use virtax_cluster_proto as cluster;
+use virtax_control_api as api;
+use virtax_machine::proto as model;
+
+use crate::ids::{CredentialId, DiskId, MachineId, NetworkId, NodeName, PointId, StoreId};
+use crate::machine::{Most, Phase, SecretRef};
+use crate::units::Bytes;
+use crate::words::words;
+
+/// A call that did not do what it was asked: one of the six classes of the control API's failures, or the
+/// connection to the API itself.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// The request itself is wrong: fix it before asking again.
+    Invalid(Invalid),
+    /// Something the request names does not exist.
+    Missing(Missing),
+    /// The request is fine, but the state of what it names does not allow it now.
+    Conflict(Conflict),
+    /// The cluster has no room or nothing free for it.
+    Exhausted(Exhausted),
+    /// The caller is not allowed to do this.
+    Forbidden(Forbidden),
+    /// The control API could not do it now; asking again later may work.
+    Unavailable(Unavailable),
+    /// No answer came back from the control API: it could not be reached, or the connection broke.
+    Transport(Transport),
+}
+
+/// The six classes a failure of the control API is one of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Class {
+    /// The request itself is wrong.
+    Invalid,
+    /// Something the request names does not exist.
+    Missing,
+    /// The state of what the request names does not allow it now.
+    Conflict,
+    /// The cluster has no room or nothing free for it.
+    Exhausted,
+    /// The caller is not allowed to do this.
+    Forbidden,
+    /// The control API could not do it now.
+    Unavailable,
+}
+
+impl Class {
+    /// The class's name, as vx and the API's JSON write it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Invalid => "invalid",
+            Self::Missing => "missing",
+            Self::Conflict => "conflict",
+            Self::Exhausted => "exhausted",
+            Self::Forbidden => "forbidden",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+impl fmt::Display for Class {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Error {
+    /// The failure's class; none for [`Error::Transport`], where the API gave no answer.
+    #[must_use]
+    pub const fn class(&self) -> Option<Class> {
+        match self {
+            Self::Invalid(_) => Some(Class::Invalid),
+            Self::Missing(_) => Some(Class::Missing),
+            Self::Conflict(_) => Some(Class::Conflict),
+            Self::Exhausted(_) => Some(Class::Exhausted),
+            Self::Forbidden(_) => Some(Class::Forbidden),
+            Self::Unavailable(_) => Some(Class::Unavailable),
+            Self::Transport(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(failure) => failure.fmt(f),
+            Self::Missing(failure) => failure.fmt(f),
+            Self::Conflict(failure) => failure.fmt(f),
+            Self::Exhausted(failure) => failure.fmt(f),
+            Self::Forbidden(failure) => failure.fmt(f),
+            Self::Unavailable(failure) => failure.fmt(f),
+            Self::Transport(failure) => failure.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Transport(transport) => transport.source(),
+            _ => None,
+        }
+    }
+}
+
+/// Writes the API's sentence, then the fields that were given, as `sentence (name value, name value)`.
+struct Said<'a> {
+    sentence: &'a str,
+    fields: Vec<(&'static str, String)>,
+}
+
+impl<'a> Said<'a> {
+    fn new(sentence: &'a str) -> Self {
+        Self {
+            sentence,
+            fields: Vec::new(),
+        }
+    }
+
+    fn field(mut self, name: &'static str, value: impl fmt::Display) -> Self {
+        self.fields.push((name, value.to_string()));
+        self
+    }
+
+    fn maybe(self, name: &'static str, value: Option<impl fmt::Display>) -> Self {
+        match value {
+            Some(value) => self.field(name, value),
+            None => self,
+        }
+    }
+}
+
+impl fmt::Display for Said<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.sentence)?;
+        for (index, (name, value)) in self.fields.iter().enumerate() {
+            let open = if index == 0 { " (" } else { ", " };
+            write!(f, "{open}{name} {value}")?;
+        }
+        if !self.fields.is_empty() {
+            f.write_str(")")?;
+        }
+        Ok(())
+    }
+}
+
+words! {
+    /// What is longer than it may be, or of which there are too many.
+    Limited, "limit" {
+        /// A thing's name.
+        Name => "name",
+        /// A thing's labels: there are too many.
+        Labels => "labels",
+        /// A label's key.
+        Key => "key",
+        /// A label's value.
+        Value => "value",
+        /// A thing's tags: there are too many.
+        Tags => "tags",
+        /// One tag.
+        Tag => "tag",
+        /// A net's egress rules: there are too many.
+        Rules => "rules",
+        /// Where a public port is reached from.
+        From => "from",
+        /// The names a net is found by.
+        Names => "names",
+    }
+}
+
+/// The request is wrong in itself: the same request fails again until it is changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Invalid {
+    /// Two devices of a machine have the same name: give each its own.
+    NameTwice {
+        /// The name given twice.
+        name: String,
+    },
+    /// No command was given, and the boot disk was not made from an image that says what to run: give a command.
+    NothingToRun {
+        /// The boot disk.
+        disk: DiskId,
+    },
+    /// A disk can be made larger, never smaller.
+    NotSmaller {
+        /// The disk's size now.
+        size: Bytes,
+    },
+    /// This is not the name of a signal, such as `TERM` or `RTMIN+3`.
+    NotASignal {
+        /// What was given.
+        signal: String,
+    },
+    /// A name, a label or a tag is longer than it may be, or there are too many of something.
+    OverLimit {
+        /// What is too long or too many.
+        what: Limited,
+    },
+    /// A name of a net is not one DNS allows: letters, digits, hyphens and dots.
+    NotAName {
+        /// What was given.
+        name: String,
+    },
+    /// More than the machine can be grown to: its own limit says how far.
+    OverMost {
+        /// The machine's limit.
+        most: Most,
+    },
+    /// A running machine's memory changes in steps of 128 MiB from what it started with: ask for one of the two
+    /// sizes around what was asked.
+    NotAStep {
+        /// The step below what was asked.
+        below: Bytes,
+        /// The step above, when there is one.
+        above: Option<Bytes>,
+    },
+    /// The registry credential is for another registry than the image's.
+    OtherRegistry {
+        /// The credential given.
+        credential: CredentialId,
+        /// The registry it is for.
+        registry: String,
+        /// The image asked for.
+        image: String,
+    },
+    /// The node is not a worker.
+    NotWorker {
+        /// The node named.
+        node: NodeName,
+    },
+    /// A failure of this class that this SDK does not know by name, with the API's own words.
+    Other {
+        /// The API's name for the failure, such as `virtax.machine.Something`; empty when it sent none.
+        name: String,
+        /// The API's sentence.
+        reason: String,
+    },
+}
+
+impl fmt::Display for Invalid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NameTwice { name } => {
+                Said::new("two devices of a machine have the same name").field("name", name)
+            }
+            Self::NothingToRun { disk } => Said::new(
+                "no command was given, and the boot disk was not made from an image that says what to run",
+            )
+            .field("disk", disk),
+            Self::NotSmaller { size } => {
+                Said::new("a disk can be made larger, never smaller").field("size", size)
+            }
+            Self::NotASignal { signal } => {
+                Said::new("this is not the name of a signal").field("signal", signal)
+            }
+            Self::OverLimit { what } => Said::new(
+                "a name, a label or a tag is longer than it may be, or there are too many of something",
+            )
+            .field("what", what),
+            Self::NotAName { name } => Said::new(
+                "a name of a net is not one DNS allows: letters, digits, hyphens and dots, labels of at most 63 and 253 in all",
+            )
+            .field("name", name),
+            Self::OverMost { most } => {
+                Said::new("more than the machine can be grown to").field("most", most)
+            }
+            Self::NotAStep { below, above } => Said::new(
+                "a running machine's memory changes in steps of 128 MiB from what it started with",
+            )
+            .field("below", below)
+            .maybe("above", above.as_ref()),
+            Self::OtherRegistry {
+                credential,
+                registry,
+                image,
+            } => Said::new("the credential is for another registry than the image's")
+                .field("credential", credential)
+                .field("registry", registry)
+                .field("image", image),
+            Self::NotWorker { node } => Said::new("the node is not a worker").field("node", node),
+            Self::Other { reason, .. } => Said::new(reason),
+        }
+        .fmt(f)
+    }
+}
+
+/// Something the request names does not exist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Missing {
+    /// No such machine: it was never made, or it was removed.
+    NoSuchMachine {
+        /// The id given.
+        machine: MachineId,
+    },
+    /// No such disk.
+    NoSuchDisk {
+        /// The id given.
+        disk: DiskId,
+    },
+    /// No such network.
+    NoSuchNetwork {
+        /// The id given.
+        network: NetworkId,
+    },
+    /// No such point.
+    NoSuchPoint {
+        /// The id given.
+        point: PointId,
+    },
+    /// The machine has no block or net of this name.
+    NoSuchDevice {
+        /// The name given.
+        name: String,
+    },
+    /// No such secret store.
+    NoSuchStore {
+        /// The id given.
+        store: StoreId,
+    },
+    /// No such secret.
+    NoSuchSecret {
+        /// The secret named.
+        secret: SecretRef,
+    },
+    /// No such registry credential.
+    NoSuchCredential {
+        /// The id given.
+        credential: CredentialId,
+    },
+    /// No such node.
+    NoSuchNode {
+        /// The name given.
+        node: NodeName,
+    },
+    /// A failure of this class that this SDK does not know by name, with the API's own words.
+    Other {
+        /// The API's name for the failure; empty when it sent none.
+        name: String,
+        /// The API's sentence.
+        reason: String,
+    },
+}
+
+impl fmt::Display for Missing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSuchMachine { machine } => {
+                Said::new("no such machine").field("machine", machine)
+            }
+            Self::NoSuchDisk { disk } => Said::new("no such disk").field("disk", disk),
+            Self::NoSuchNetwork { network } => {
+                Said::new("no such network").field("network", network)
+            }
+            Self::NoSuchPoint { point } => Said::new("no such point").field("point", point),
+            Self::NoSuchDevice { name } => {
+                Said::new("the machine has no block or net of this name").field("name", name)
+            }
+            Self::NoSuchStore { store } => Said::new("no such secret store").field("store", store),
+            Self::NoSuchSecret { secret } => Said::new("no such secret").field("secret", secret),
+            Self::NoSuchCredential { credential } => {
+                Said::new("no such registry credential").field("credential", credential)
+            }
+            Self::NoSuchNode { node } => Said::new("no such node").field("node", node),
+            Self::Other { reason, .. } => Said::new(reason),
+        }
+        .fmt(f)
+    }
+}
+
+/// What the request asks for and what it names is in a state that does not allow it now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Conflict {
+    /// The machine cannot do this in the phase it is in. When it is between phases, ask again once it has arrived:
+    /// a `wait()` on the call that moved it there does that.
+    WrongPhase {
+        /// The phase it is in.
+        phase: Phase,
+        /// The phase it is on its way to, when it is between phases.
+        toward: Option<Phase>,
+    },
+    /// The machine has a block or a net of this name already.
+    NameInUse {
+        /// The name given.
+        name: String,
+    },
+    /// A machine has the disk as a block.
+    DiskInUse {
+        /// The disk.
+        disk: DiskId,
+        /// The machine that has it.
+        machine: MachineId,
+    },
+    /// A frozen disk can be copied, and no machine can have it as a block: copy it and use the copy.
+    DiskFrozen {
+        /// The disk.
+        disk: DiskId,
+    },
+    /// A point still has the disk: remove the point first.
+    DiskHeld {
+        /// The disk.
+        disk: DiskId,
+        /// The point that has it.
+        point: PointId,
+    },
+    /// It is still being made: wait with `ready()` on it, then ask again.
+    NotReady {
+        /// The disk or the point that is not ready yet.
+        what: Unready,
+    },
+    /// The disk could not be made, and never becomes ready.
+    NeverReady {
+        /// The disk.
+        disk: DiskId,
+        /// Why, in words.
+        why: String,
+    },
+    /// The point could not be kept, and never becomes ready: remove it.
+    PointFailed {
+        /// The point.
+        point: PointId,
+        /// Why, in words.
+        why: String,
+    },
+    /// The devices do not line up with the point the machine is to start from: give a device of the same name for
+    /// each of the point's.
+    Mismatch {
+        /// The device that does not line up.
+        device: String,
+    },
+    /// Another net in the cluster has the address.
+    AddressTaken {
+        /// The address.
+        address: String,
+    },
+    /// Machines still have nets on the network.
+    NetworkInUse {
+        /// The network.
+        network: NetworkId,
+    },
+    /// Nothing of virtax runs inside an efi machine.
+    NoInit {
+        /// The machine.
+        machine: MachineId,
+    },
+    /// A machine cannot lose the block it starts from.
+    BootBlockStays {
+        /// The block.
+        block: String,
+    },
+    /// The worker still has machines on it.
+    NotDrained {
+        /// The worker.
+        node: NodeName,
+    },
+    /// A failure of this class that this SDK does not know by name, with the API's own words.
+    Other {
+        /// The API's name for the failure; empty when it sent none.
+        name: String,
+        /// The API's sentence.
+        reason: String,
+    },
+}
+
+/// A disk or a point that is still being made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unready {
+    /// A disk.
+    Disk(DiskId),
+    /// A point.
+    Point(PointId),
+}
+
+impl fmt::Display for Conflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongPhase { phase, toward } => {
+                Said::new("the machine cannot do this in the phase it is in")
+                    .field("phase", phase)
+                    .maybe("toward", toward.as_ref())
+            }
+            Self::NameInUse { name } => {
+                Said::new("the machine has a block or a net of this name already")
+                    .field("name", name)
+            }
+            Self::DiskInUse { disk, machine } => Said::new("a machine has the disk as a block")
+                .field("disk", disk)
+                .field("machine", machine),
+            Self::DiskFrozen { disk } => {
+                Said::new("a frozen disk can be copied, and no machine can have it as a block")
+                    .field("disk", disk)
+            }
+            Self::DiskHeld { disk, point } => Said::new("a point still has the disk")
+                .field("disk", disk)
+                .field("point", point),
+            Self::NotReady { what } => match what {
+                Unready::Disk(disk) => Said::new("it is still being made").field("disk", disk),
+                Unready::Point(point) => Said::new("it is still being made").field("point", point),
+            },
+            Self::NeverReady { disk, why } => {
+                Said::new("the disk could not be made, and never becomes ready")
+                    .field("disk", disk)
+                    .field("why", why)
+            }
+            Self::PointFailed { point, why } => {
+                Said::new("the point could not be kept, and never becomes ready")
+                    .field("point", point)
+                    .field("why", why)
+            }
+            Self::Mismatch { device } => {
+                Said::new("the devices do not line up with the point the machine is to start from")
+                    .field("device", device)
+            }
+            Self::AddressTaken { address } => {
+                Said::new("another net in the cluster has the address").field("address", address)
+            }
+            Self::NetworkInUse { network } => {
+                Said::new("machines still have nets on the network").field("network", network)
+            }
+            Self::NoInit { machine } => {
+                Said::new("nothing of virtax runs inside an efi machine").field("machine", machine)
+            }
+            Self::BootBlockStays { block } => {
+                Said::new("a machine cannot lose the block it starts from").field("block", block)
+            }
+            Self::NotDrained { node } => {
+                Said::new("the worker still has machines on it").field("node", node)
+            }
+            Self::Other { reason, .. } => Said::new(reason),
+        }
+        .fmt(f)
+    }
+}
+
+/// The cluster has no room, or nothing free, for what was asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Exhausted {
+    /// No worker has room for the machine: the machine's `waiting` says what every worker lacks.
+    NoRoom,
+    /// Every address machines can be given is taken.
+    NoAddressFree,
+    /// The pool has no room left to hand out.
+    PoolFull,
+    /// A failure of this class that this SDK does not know by name, with the API's own words.
+    Other {
+        /// The API's name for the failure; empty when it sent none.
+        name: String,
+        /// The API's sentence.
+        reason: String,
+    },
+}
+
+impl fmt::Display for Exhausted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoRoom => Said::new("no worker has room for the machine"),
+            Self::NoAddressFree => Said::new("every address machines can be given is taken"),
+            Self::PoolFull => Said::new("the pool has no room left to hand out"),
+            Self::Other { reason, .. } => Said::new(reason),
+        }
+        .fmt(f)
+    }
+}
+
+/// The caller may not do this.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Forbidden {
+    /// The call does not prove who is calling: connect with an API key, or sign in.
+    Unproven,
+    /// Only a person who is signed in can do this, not an API key.
+    NeedsPerson,
+    /// A failure of this class that this SDK does not know by name, with the API's own words.
+    Other {
+        /// The API's name for the failure; empty when it sent none.
+        name: String,
+        /// The API's sentence.
+        reason: String,
+    },
+}
+
+impl fmt::Display for Forbidden {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unproven => Said::new("the call does not prove who is calling"),
+            Self::NeedsPerson => {
+                Said::new("only a person who is signed in can do this, not an API key")
+            }
+            Self::Other { reason, .. } => Said::new(reason),
+        }
+        .fmt(f)
+    }
+}
+
+/// The control API could not do it now; asking again later may work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Unavailable {
+    /// No control node is leading right now. The SDK has already waited up to ten seconds for a new leader before
+    /// giving this.
+    NoLeader,
+    /// The change may or may not have been made: read the thing before asking for it again.
+    OutcomeUnknown {
+        /// Why it is not known, in words.
+        why: String,
+    },
+    /// The machine's worker, or init in the machine, does not answer.
+    Unreachable {
+        /// The machine.
+        machine: MachineId,
+    },
+    /// The control API this SDK talks to does not do this yet: its build is older than the SDK's.
+    NotInApi,
+    /// A failure of this class that this SDK does not know by name, with the API's own words.
+    Other {
+        /// The API's name for the failure; empty when it sent none.
+        name: String,
+        /// The API's sentence.
+        reason: String,
+    },
+}
+
+impl fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoLeader => Said::new("no control node is leading right now"),
+            Self::OutcomeUnknown { why } => {
+                Said::new("the change may or may not have been made: ask again before trying again")
+                    .field("why", why)
+            }
+            Self::Unreachable { machine } => {
+                Said::new("the machine's worker, or init in the machine, does not answer")
+                    .field("machine", machine)
+            }
+            Self::NotInApi => Said::new("the API does not do this yet"),
+            Self::Other { reason, .. } => Said::new(reason),
+        }
+        .fmt(f)
+    }
+}
+
+/// No answer came from the control API.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Transport {
+    /// The API cannot be reached: its name is not in DNS, or TLS to it cannot be set up.
+    Unreachable {
+        /// The API as it was given.
+        api: String,
+        /// What went wrong underneath.
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    /// No control node answered, or the connection broke before the answer came. Whether a change was made is not
+    /// known: read the thing before asking for it again.
+    Broken {
+        /// What went wrong underneath.
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+}
+
+impl Transport {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Unreachable { source, .. } | Self::Broken { source } => Some(source.as_ref()),
+        }
+    }
+}
+
+impl fmt::Display for Transport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreachable { api, source } => {
+                write!(f, "the control API at {api} cannot be reached: {source}")
+            }
+            Self::Broken { source } => {
+                write!(f, "no answer came from the control API: {source}")
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Any {
+    #[prost(string, tag = "1")]
+    type_url: String,
+    #[prost(bytes = "vec", tag = "2")]
+    value: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct RpcStatus {
+    #[prost(int32, tag = "1")]
+    code: i32,
+    #[prost(string, tag = "2")]
+    message: String,
+    #[prost(message, repeated, tag = "3")]
+    details: Vec<Any>,
+}
+
+fn decoded<M: Message + Default>(bytes: &[u8]) -> Option<M> {
+    M::decode(bytes).ok()
+}
+
+fn phase(value: i32) -> Phase {
+    model::Phase::try_from(value)
+        .map(Phase::from_wire)
+        .unwrap_or(Phase::Stopped)
+}
+
+fn secret(secret: Option<model::SecretRef>) -> SecretRef {
+    let secret = secret.unwrap_or_default();
+    SecretRef::new(secret.store, secret.name)
+}
+
+fn limited(value: i32) -> Limited {
+    match model::over_limit::What::try_from(value) {
+        Ok(model::over_limit::What::Name) | Err(_) => Limited::Name,
+        Ok(model::over_limit::What::Labels) => Limited::Labels,
+        Ok(model::over_limit::What::Key) => Limited::Key,
+        Ok(model::over_limit::What::Value) => Limited::Value,
+        Ok(model::over_limit::What::Tags) => Limited::Tags,
+        Ok(model::over_limit::What::Tag) => Limited::Tag,
+        Ok(model::over_limit::What::Rules) => Limited::Rules,
+        Ok(model::over_limit::What::From) => Limited::From,
+        Ok(model::over_limit::What::Names) => Limited::Names,
+    }
+}
+
+fn known(name: &str, bytes: &[u8]) -> Option<Error> {
+    let failure = match name {
+        "virtax.machine.NameTwice" => {
+            let it: model::NameTwice = decoded(bytes)?;
+            Error::Invalid(Invalid::NameTwice { name: it.name })
+        }
+        "virtax.machine.NothingToRun" => {
+            let it: model::NothingToRun = decoded(bytes)?;
+            Error::Invalid(Invalid::NothingToRun {
+                disk: it.disk.into(),
+            })
+        }
+        "virtax.machine.NotSmaller" => {
+            let it: model::NotSmaller = decoded(bytes)?;
+            Error::Invalid(Invalid::NotSmaller {
+                size: Bytes::new(it.size),
+            })
+        }
+        "virtax.machine.NotASignal" => {
+            let it: model::NotASignal = decoded(bytes)?;
+            Error::Invalid(Invalid::NotASignal { signal: it.signal })
+        }
+        "virtax.machine.OverLimit" => {
+            let it: model::OverLimit = decoded(bytes)?;
+            Error::Invalid(Invalid::OverLimit {
+                what: limited(it.what),
+            })
+        }
+        "virtax.machine.NotAName" => {
+            let it: model::NotAName = decoded(bytes)?;
+            Error::Invalid(Invalid::NotAName { name: it.name })
+        }
+        "virtax.machine.OverMost" => {
+            let it: model::OverMost = decoded(bytes)?;
+            Error::Invalid(Invalid::OverMost {
+                most: Most::from_wire(it.most.unwrap_or_default()),
+            })
+        }
+        "virtax.machine.NotAStep" => {
+            let it: model::NotAStep = decoded(bytes)?;
+            Error::Invalid(Invalid::NotAStep {
+                below: Bytes::new(it.below),
+                above: it.above.map(Bytes::new),
+            })
+        }
+        "virtax.machine.OtherRegistry" => {
+            let it: model::OtherRegistry = decoded(bytes)?;
+            Error::Invalid(Invalid::OtherRegistry {
+                credential: it.credential.into(),
+                registry: it.registry,
+                image: it.image,
+            })
+        }
+        "virtax.cluster.NotWorker" => {
+            let it: cluster::NotWorker = decoded(bytes)?;
+            Error::Invalid(Invalid::NotWorker {
+                node: it.node.into(),
+            })
+        }
+        "virtax.control.cluster.NotWorker" => {
+            let it: api::cluster::NotWorker = decoded(bytes)?;
+            Error::Invalid(Invalid::NotWorker {
+                node: it.node.into(),
+            })
+        }
+        "virtax.machine.NoSuchMachine" => {
+            let it: model::NoSuchMachine = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchMachine {
+                machine: it.machine.into(),
+            })
+        }
+        "virtax.machine.NoSuchDisk" => {
+            let it: model::NoSuchDisk = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchDisk {
+                disk: it.disk.into(),
+            })
+        }
+        "virtax.machine.NoSuchNetwork" => {
+            let it: model::NoSuchNetwork = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchNetwork {
+                network: it.network.into(),
+            })
+        }
+        "virtax.machine.NoSuchPoint" => {
+            let it: model::NoSuchPoint = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchPoint {
+                point: it.point.into(),
+            })
+        }
+        "virtax.machine.NoSuchDevice" => {
+            let it: model::NoSuchDevice = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchDevice { name: it.name })
+        }
+        "virtax.machine.NoSuchStore" => {
+            let it: model::NoSuchStore = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchStore {
+                store: it.store.into(),
+            })
+        }
+        "virtax.machine.NoSuchSecret" => {
+            let it: model::NoSuchSecret = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchSecret {
+                secret: secret(it.secret),
+            })
+        }
+        "virtax.machine.NoSuchCredential" => {
+            let it: model::NoSuchCredential = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchCredential {
+                credential: it.credential.into(),
+            })
+        }
+        "virtax.cluster.NoSuchNode" => {
+            let it: cluster::NoSuchNode = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchNode {
+                node: it.node.into(),
+            })
+        }
+        "virtax.control.cluster.NoSuchNode" => {
+            let it: api::cluster::NoSuchNode = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchNode {
+                node: it.node.into(),
+            })
+        }
+        "virtax.machine.WrongPhase" => {
+            let it: model::WrongPhase = decoded(bytes)?;
+            Error::Conflict(Conflict::WrongPhase {
+                phase: phase(it.phase),
+                toward: it.toward.map(phase),
+            })
+        }
+        "virtax.machine.NameInUse" => {
+            let it: model::NameInUse = decoded(bytes)?;
+            Error::Conflict(Conflict::NameInUse { name: it.name })
+        }
+        "virtax.machine.DiskInUse" => {
+            let it: model::DiskInUse = decoded(bytes)?;
+            Error::Conflict(Conflict::DiskInUse {
+                disk: it.disk.into(),
+                machine: it.machine.into(),
+            })
+        }
+        "virtax.machine.DiskFrozen" => {
+            let it: model::DiskFrozen = decoded(bytes)?;
+            Error::Conflict(Conflict::DiskFrozen {
+                disk: it.disk.into(),
+            })
+        }
+        "virtax.machine.DiskHeld" => {
+            let it: model::DiskHeld = decoded(bytes)?;
+            Error::Conflict(Conflict::DiskHeld {
+                disk: it.disk.into(),
+                point: it.point.into(),
+            })
+        }
+        "virtax.machine.NotReady" => {
+            let it: model::NotReady = decoded(bytes)?;
+            let what = match it.what? {
+                model::not_ready::What::Disk(disk) => Unready::Disk(disk.into()),
+                model::not_ready::What::Point(point) => Unready::Point(point.into()),
+            };
+            Error::Conflict(Conflict::NotReady { what })
+        }
+        "virtax.machine.NeverReady" => {
+            let it: model::NeverReady = decoded(bytes)?;
+            Error::Conflict(Conflict::NeverReady {
+                disk: it.disk.into(),
+                why: it.why,
+            })
+        }
+        "virtax.machine.PointFailed" => {
+            let it: model::PointFailed = decoded(bytes)?;
+            Error::Conflict(Conflict::PointFailed {
+                point: it.point.into(),
+                why: it.why,
+            })
+        }
+        "virtax.machine.Mismatch" => {
+            let it: model::Mismatch = decoded(bytes)?;
+            Error::Conflict(Conflict::Mismatch { device: it.device })
+        }
+        "virtax.machine.AddressTaken" => {
+            let it: model::AddressTaken = decoded(bytes)?;
+            Error::Conflict(Conflict::AddressTaken {
+                address: it.address,
+            })
+        }
+        "virtax.machine.NetworkInUse" => {
+            let it: model::NetworkInUse = decoded(bytes)?;
+            Error::Conflict(Conflict::NetworkInUse {
+                network: it.network.into(),
+            })
+        }
+        "virtax.machine.NoInit" => {
+            let it: model::NoInit = decoded(bytes)?;
+            Error::Conflict(Conflict::NoInit {
+                machine: it.machine.into(),
+            })
+        }
+        "virtax.machine.BootBlockStays" => {
+            let it: model::BootBlockStays = decoded(bytes)?;
+            Error::Conflict(Conflict::BootBlockStays { block: it.block })
+        }
+        "virtax.cluster.NotDrained" => {
+            let it: cluster::NotDrained = decoded(bytes)?;
+            Error::Conflict(Conflict::NotDrained {
+                node: it.node.into(),
+            })
+        }
+        "virtax.control.cluster.NotDrained" => {
+            let it: api::cluster::NotDrained = decoded(bytes)?;
+            Error::Conflict(Conflict::NotDrained {
+                node: it.node.into(),
+            })
+        }
+        "virtax.machine.NoRoom" => Error::Exhausted(Exhausted::NoRoom),
+        "virtax.cluster.NoAddressFree" => Error::Exhausted(Exhausted::NoAddressFree),
+        "virtax.cluster.PoolFull" => Error::Exhausted(Exhausted::PoolFull),
+        "virtax.control.access.Unproven" => Error::Forbidden(Forbidden::Unproven),
+        "virtax.control.access.NeedsPerson" => Error::Forbidden(Forbidden::NeedsPerson),
+        "virtax.cluster.NoLeader" => Error::Unavailable(Unavailable::NoLeader),
+        "virtax.cluster.OutcomeUnknown" => {
+            let it: cluster::OutcomeUnknown = decoded(bytes)?;
+            Error::Unavailable(Unavailable::OutcomeUnknown { why: it.why })
+        }
+        "virtax.control.inside.Unreachable" => {
+            let it: api::inside::Unreachable = decoded(bytes)?;
+            Error::Unavailable(Unavailable::Unreachable {
+                machine: it.machine.into(),
+            })
+        }
+        _ => return None,
+    };
+    Some(failure)
+}
+
+fn other(class: Class, name: String, reason: String) -> Error {
+    match class {
+        Class::Invalid => Error::Invalid(Invalid::Other { name, reason }),
+        Class::Missing => Error::Missing(Missing::Other { name, reason }),
+        Class::Conflict => Error::Conflict(Conflict::Other { name, reason }),
+        Class::Exhausted => Error::Exhausted(Exhausted::Other { name, reason }),
+        Class::Forbidden => Error::Forbidden(Forbidden::Other { name, reason }),
+        Class::Unavailable => Error::Unavailable(Unavailable::Other { name, reason }),
+    }
+}
+
+impl From<tonic::Status> for Error {
+    fn from(status: tonic::Status) -> Self {
+        let class = match status.code() {
+            Code::InvalidArgument | Code::OutOfRange => Class::Invalid,
+            Code::NotFound => Class::Missing,
+            Code::FailedPrecondition | Code::AlreadyExists | Code::Aborted => Class::Conflict,
+            Code::ResourceExhausted => Class::Exhausted,
+            Code::PermissionDenied | Code::Unauthenticated => Class::Forbidden,
+            Code::Unimplemented => return Self::Unavailable(Unavailable::NotInApi),
+            Code::Ok
+            | Code::Cancelled
+            | Code::Unknown
+            | Code::DeadlineExceeded
+            | Code::Internal
+            | Code::Unavailable
+            | Code::DataLoss => Class::Unavailable,
+        };
+        let detail = RpcStatus::decode(status.details())
+            .ok()
+            .and_then(|status| status.details.into_iter().next());
+        let Some(detail) = detail else {
+            return match class {
+                Class::Unavailable => Self::Transport(Transport::Broken {
+                    source: Box::new(status),
+                }),
+                _ => other(class, String::new(), status.message().to_owned()),
+            };
+        };
+        let name = detail
+            .type_url
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        known(&name, &detail.value)
+            .unwrap_or_else(|| other(class, name, status.message().to_owned()))
+    }
+}
+
+impl From<virtax_client::Unreachable> for Error {
+    fn from(unreachable: virtax_client::Unreachable) -> Self {
+        let api = match &unreachable {
+            virtax_client::Unreachable::Lookup { api, .. }
+            | virtax_client::Unreachable::NoAddresses { api }
+            | virtax_client::Unreachable::Tls { api, .. } => api.to_string(),
+        };
+        Self::Transport(Transport::Unreachable {
+            api,
+            source: Box::new(unreachable),
+        })
+    }
+}
