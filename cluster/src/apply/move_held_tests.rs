@@ -123,10 +123,14 @@ fn grant(state: &mut proto::State, at: u64, layer: &str, by: &str) {
 }
 
 fn holder(state: &proto::State, at: u64) -> Option<String> {
-    state.segments.iter().find(|segment| segment.at == at).and_then(|segment| match &segment.r#use {
-        Some(proto::segment::Use::Held(held)) => Some(held.by.clone()),
-        _ => None,
-    })
+    state
+        .segments
+        .iter()
+        .find(|segment| segment.at == at)
+        .and_then(|segment| match &segment.r#use {
+            Some(proto::segment::Use::Held(held)) => Some(held.by.clone()),
+            _ => None,
+        })
 }
 
 #[test]
@@ -141,10 +145,11 @@ fn the_segments_the_old_worker_holds_for_a_moved_machines_disks_go_to_the_worker
         })),
     ));
     disk(&mut state, "d1");
+    disk(&mut state, "d2");
     done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     grant(&mut state, 0, "d1-live", "w1");
-    grant(&mut state, 1 << 26, "another-layer", "w1");
+    grant(&mut state, 1 << 26, "d2-live", "w1");
     done::<proto::Placed>(apply(
         &mut state,
         change(Change::MoveMachine(proto::MoveMachine {
@@ -168,8 +173,16 @@ fn the_segments_the_old_worker_holds_for_a_moved_machines_disks_go_to_the_worker
             from: String::from("m1.move.1"),
         }),
     ));
-    assert_eq!(holder(&state, 0).as_deref(), Some("w2"), "the live layer's room goes with the machine");
-    assert_eq!(holder(&state, 1 << 26).as_deref(), Some("w1"), "what the old worker holds for anything else stays its");
+    assert_eq!(
+        holder(&state, 0).as_deref(),
+        Some("w2"),
+        "the live layer's room goes with the machine"
+    );
+    assert_eq!(
+        holder(&state, 1 << 26).as_deref(),
+        Some("w1"),
+        "what the old worker holds for another disk stays its"
+    );
     done::<proto::Noted>(report(
         &mut state,
         Reported::GivenBack(proto::reported::GivenBack {
@@ -183,7 +196,11 @@ fn the_segments_the_old_worker_holds_for_a_moved_machines_disks_go_to_the_worker
     ));
     assert!(
         matches!(
-            state.segments.iter().find(|segment| segment.at == 0).and_then(|segment| segment.r#use.as_ref()),
+            state
+                .segments
+                .iter()
+                .find(|segment| segment.at == 0)
+                .and_then(|segment| segment.r#use.as_ref()),
             Some(proto::segment::Use::Free(_))
         ),
         "the new holder can give it back"

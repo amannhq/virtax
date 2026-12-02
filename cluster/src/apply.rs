@@ -2075,7 +2075,10 @@ fn moved(state: &mut proto::State, moved: proto::reported::Moved) -> Applied {
         for segment in &mut state.segments {
             if let Some(proto::segment::Use::Held(held)) = &mut segment.r#use
                 && held.by == left
-                && held.layer.as_ref().is_some_and(|layer| layers.contains(layer))
+                && held
+                    .layer
+                    .as_ref()
+                    .is_some_and(|layer| layers.contains(layer))
             {
                 held.by.clone_from(&moved.to);
             }
