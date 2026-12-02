@@ -124,10 +124,6 @@ async fn tell_disk(engine: Arc<engine::Engine>, link: Arc<link::Link>, stop: Can
     }
 }
 
-/// How long a storage server told to stop goes on pushing what is written to
-/// the pool first; under the time its unit is given to stop.
-const PUSH_BEFORE_STOP: std::time::Duration = std::time::Duration::from_secs(100);
-
 pub async fn serve(
     config: Config,
     module: Arc<dyn memory::Module>,
@@ -279,9 +275,10 @@ pub async fn serve(
     }
     link.stop();
     let stopping = blocks.clone();
+    let push_before_stop = config.push_before_stop;
     let _ = tokio::task::spawn_blocking(move || {
         stopping.stop();
-        engine.push_then_stop(PUSH_BEFORE_STOP);
+        engine.push_then_stop(push_before_stop);
     })
     .await;
     served?;

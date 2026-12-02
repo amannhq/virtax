@@ -528,7 +528,7 @@ impl Staged {
         std::fs::write(
             &pools,
             format!(
-                "node = \"worker-0\"\nlocal = \"{}\"\nqueues = 2\n\n[pools.p0]\nfile = \"{}\"\nsize = {POOL}\n",
+                "node = \"worker-0\"\nlocal = \"{}\"\nqueues = 2\npush_before_stop_seconds = 1\n\n[pools.p0]\nfile = \"{}\"\nsize = {POOL}\n",
                 directory.path().join("local").display(),
                 directory.path().join("pool").display(),
             ),
