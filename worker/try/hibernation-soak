@@ -33,6 +33,11 @@
 # SOAK_STOP=damage: only damaged data stops the run (a wrong memory pattern, a disk file not whole,
 # memory started again where it must not be, the wrong memory after a restore); any other fault is
 # written down with the machine and the time, the machine is set aside as it is, and the run goes on.
+# SOAK_FREEZE_RETIRE (46): a region's memory holds at most 64 layers and nothing merges them yet, so a
+# machine is removed and made again from the image once its freezes reach this many (a known limit, not a
+# fault). Freezes are counted on the high side: a hibernation (asked again included) and a wake one each,
+# a capture one, a move or a drain's move of it four (three rounds and the switch); a machine from a point
+# starts with the point's count. "No space left on device" is a fault only below SOAK_FREEZE_KNOWN (50).
 # A machine that fails is left in place, with its disks and points; the rest is removed.
 set -uo pipefail
 
@@ -51,9 +56,11 @@ image=${SOAK_IMAGE:-docker.io/library/python:3.12-alpine}
 allowed=" ${SOAK_STEPS:-hibernate wake pause resume stop start stop_start capture_running capture_hibernated restore move move_paused recreate_image recreate_golden} "
 dumps=${SOAK_DUMPS:-}
 stop_on=${SOAK_STOP:-any}
+freeze_retire=${SOAK_FREEZE_RETIRE:-46}
+freeze_known=${SOAK_FREEZE_KNOWN:-50}
 state=$(mktemp -d /tmp/soak.XXXXXX)
 log=$state/ops
-for file in ops refusals failures faults seen known wakes wake-kinds waiting not-whole; do touch "$state/$file"; done
+for file in ops refusals failures faults retired seen known wakes wake-kinds waiting not-whole; do touch "$state/$file"; done
 RANDOM=$seed
 
 agent='
@@ -114,7 +121,25 @@ json() { "$vx" --json "$@"; }
 now() { date +%s.%N; }
 took() { awk -v from="$1" -v to="$(now)" 'BEGIN { printf "%.2f", to - from }'; }
 record() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >>"$log"; }
-refused() { printf '%s %s %s: %s\n' "$(date -u +%H:%M:%S)" "$1" "$2" "$(tr '\n' ' ' <<<"$3")" >>"$state/refusals"; say "refused: $1 $2: $3"; }
+refused() {
+    printf '%s %s %s: %s\n' "$(date -u +%H:%M:%S)" "$1" "$2" "$(tr '\n' ' ' <<<"$3")" >>"$state/refusals"
+    say "refused: $1 $2: $3"
+    if [[ "$3" == *"No space left on device"* || "$3" == *"os error 28"* ]] && [ -e "$state/$2.id" ]; then no_space "$2" "$1 refused: $3"; fi
+}
+freezes() { awk '{ n += $1 } END { print n + 0 }' "$state/$1.freezes" 2>/dev/null || echo 0; }
+froze() { echo "$2" >>"$state/$1.freezes"; }
+no_space() {
+    local name=$1 why=$2 n
+    n=$(freezes "$name")
+    if [ "$n" -ge "$freeze_known" ]; then
+        printf '%s %s (%s) out of layers at %s freezes: %s (known limit: 64 layers a region)\n' "$(date -u +%H:%M:%S)" "$name" "$(id_of "$name")" "$n" "$(tr '\n' ' ' <<<"$why")" >>"$state/known"
+        say "known limit: $name out of layers at $n freezes"
+        return
+    fi
+    echo "$name" >>"$state/kept"
+    touch "$state/$name.aside"
+    known="" damage="" failed "$name ($(id_of "$name")) out of layers at $n freezes, below $freeze_known: $(tr '\n' ' ' <<<"$why")"
+}
 seen() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >>"$state/seen"; say "seen: $*"; }
 failed() {
     if [ "$stop_on" = damage ] && [ -z "${damage:-}" ] && [ -z "${known:-}" ]; then
@@ -198,9 +223,15 @@ until_phase() {
             printf 'called-off\t%s\t%s\t0\n' "${step_now:-hibernate}" "$name" >>"$state/not-whole"
             asked_again=$((asked_again + 1))
             say "known fault: $name's hibernation was called off (not whole in the pool): asked again"
-            "$vx" machine hibernate "$id" >/dev/null 2>&1 || true
+            "$vx" machine hibernate "$id" >/dev/null 2>&1 && froze "$name" 1
             since=$(date +%s)
             continue
+        fi
+        if [ "$called_at" != - ] && [ -n "$called_at" ] && [ "$called_at" != "$(cat "$state/$name.calledoff" 2>/dev/null)" ] &&
+            [[ "$called_why" == *"No space left on device"* || "$called_why" == *"os error 28"* ]]; then
+            echo "$called_at" >"$state/$name.calledoff"
+            no_space "$name" "${step_now:-$wanted} called off: $called_why"
+            return 1
         fi
         [ -e "$state/stop" ] && return 1
         if [ $(($(date +%s) - since)) -ge "$limit" ]; then
@@ -298,14 +329,13 @@ act() {
     shift 2
     id=$(id_of "$name")
     started=$(now)
-    if [ "$op" = hibernate ]; then
-        placed "$id" | awk -F'\t' '{ print $2 }' >"$state/$name.saved"
-        placed "$id" | awk -F'\t' '{ print $5 }' >"$state/$name.calledoff"
-    fi
+    [ "$op" = hibernate ] && placed "$id" | awk -F'\t' '{ print $2 }' >"$state/$name.saved"
+    placed "$id" | awk -F'\t' '{ print $5 }' >"$state/$name.calledoff"
     if ! answer=$("$vx" machine "$op" "$id" "$@" 2>&1); then
         refused "$op" "$name" "$answer"
         return 1
     fi
+    case "$op" in hibernate | wake) froze "$name" 1 ;; move) froze "$name" 4 ;; esac
     echo "$started"
 }
 
@@ -335,16 +365,18 @@ create() {
     jq -e .id <<<"$made" >/dev/null 2>&1 || { refused create "$name" "$made"; return 1; }
     jq -r .id <<<"$made" >"$state/$name.id"
     echo "machine $(cat "$state/$name.id") $name" >>"$state/made"
+    echo 0 >"$state/$name.freezes"
 }
 
 from_point() {
-    local name=$1 point=$2 boot disk made
+    local name=$1 point=$2 carried=${3:-0} boot disk made
     boot=$(json point get "$point" | jq -r '.disks[]? | select(.name == "boot") | .disk')
     disk=$(disk_copy "$boot" "$name-$RANDOM") || { refused from-point "$name" "no copy of $point's boot disk"; return 1; }
     made=$(json machine create --name "$name" --point "$point" "$disk" 2>&1)
     jq -e .id <<<"$made" >/dev/null 2>&1 || { refused from-point "$name" "$made"; return 1; }
     jq -r .id <<<"$made" >"$state/$name.id"
     echo "machine $(cat "$state/$name.id") $name" >>"$state/made"
+    echo "$carried" >"$state/$name.freezes"
 }
 
 destroy() {
@@ -365,6 +397,8 @@ captured() {
     answer=$(json machine capture "$(id_of "$name")" --name "$name-point" 2>&1)
     point=$(jq -r '.id // empty' <<<"$answer" 2>/dev/null)
     [ -n "$point" ] || { refused capture "$name" "$answer"; return 1; }
+    froze "$name" 1
+    freezes "$name" >"$state/$name.point_freezes"
     echo "point $point $name-point" >>"$state/made"
     "$vx" point wait "$point" >/dev/null 2>&1 || { failed "$name's point $point is not ready"; return 1; }
     echo "$point" >"$state/$name.point"
@@ -483,7 +517,7 @@ step_restore() {
     point=$(cat "$state/$name.point")
     started=$(now)
     destroy "$name" || return 0
-    from_point "$name" "$point" || return 0
+    from_point "$name" "$point" "$(cat "$state/$name.point_freezes" 2>/dev/null || echo 0)" || return 0
     until_phase "$name" running || return 1
     record destroy-and-restore-from-its-point "$name" "$(took "$started")" ok
     verify "$name" "a restore from its point $point" restored
@@ -505,7 +539,7 @@ step_recreate_golden() {
     local name=$1 started
     started=$(now)
     destroy "$name" || return 0
-    from_point "$name" "$golden" || return 0
+    from_point "$name" "$golden" "$(cat "$state/soak-golden.point_freezes")" || return 0
     cp "$state/golden.sha" "$state/$name.sha"
     rm -f "$state/$name.point"
     until_phase "$name" running || return 1
@@ -519,6 +553,7 @@ three_at_once() {
         [ ${#names[@]} -ge 3 ] && break
         name=soak-$((RANDOM % machines + 1))
         [ -e "$state/$name.aside" ] && continue
+        [ "$(freezes "$name")" -lt "$freeze_retire" ] || continue
         lock "$name" || continue
         if [ "$(placed "$(id_of "$name")" | awk -F'\t' '{ print $1 " " $3 }')" = "running -" ]; then
             names+=("$name")
@@ -576,6 +611,17 @@ walk() {
     got=$(placed "$(id_of "$name")")
     IFS=$'\t' read -r phase place moving _ <<<"$got"
     [ "$moving" = - ] || return 0
+    local n
+    n=$(freezes "$name")
+    if [ "$n" -ge "$freeze_retire" ]; then
+        printf '%s %s (%s) %s at %s freezes: removed and made again from the image (known limit: 64 layers a region, nothing merges them)\n' \
+            "$(date -u +%H:%M:%S)" "$name" "$(id_of "$name")" "$phase" "$n" >>"$state/known"
+        echo "$name" >>"$state/retired"
+        say "known limit: $name at $n freezes is made again from the image"
+        step_now=retire
+        step_recreate_image "$name"
+        return
+    fi
     [ -s "$state/$name.point" ] && has_point=yes
     step=$(choose "$phase" "$has_point") || return 0
     step_now=$step
@@ -611,6 +657,10 @@ drainer() {
         worker=${workers[$((round % ${#workers[@]}))]}
         round=$((round + 1))
         started=$(now)
+        local name
+        for name in $(seq -f soak-%g "$machines"); do
+            [ -e "$state/$name.id" ] && [ "$(placed "$(id_of "$name")" | cut -f2)" = "$worker" ] && froze "$name" 4
+        done
         answer=$("$vx" node drain "$worker" 2>&1) || { refused drain "$worker" "$answer"; continue; }
         for _ in $(seq 900); do [ "$(json node list | jq -r --arg w "$worker" '.members[] | select(.name == $w) | .membership')" = drained ] && break; sleep 1; done
         record drain "$worker" "$(took "$started")" ok
@@ -749,5 +799,5 @@ else
     verdict=PASS
 fi
 forget
-echo "hibernation soak: $verdict ($(wc -l <"$log") steps, $(wc -l <"$state/refusals") refusals, $(grep -c 'is wanted\|after ' "$state/failures" || true) failures, $(wc -l <"$state/faults") faults, $(wc -l <"$state/known") known)"
+echo "hibernation soak: $verdict ($(wc -l <"$log") steps, $(wc -l <"$state/refusals") refusals, $(grep -c 'is wanted\|after ' "$state/failures" || true) failures, $(wc -l <"$state/faults") faults, $(wc -l <"$state/retired") made again at the layer limit, $(wc -l <"$state/known") known)"
 [ "$verdict" = PASS ]
