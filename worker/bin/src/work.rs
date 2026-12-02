@@ -13,7 +13,7 @@ use virtax_vmm as vmm;
 
 use crate::cluster::Cluster;
 use crate::config::Paths;
-use crate::link::{Heard, Link, LocalLayer, Order};
+use crate::link::{Heard, Link, LocalLayer, Order, SeenFile};
 use crate::maker::{ClusterHooks, Maker, Readability};
 use crate::memory::{Memory, Outcome, Received};
 use crate::names::*;
@@ -522,6 +522,34 @@ fn phase(value: i32) -> anyhow::Result<Phase> {
         machine::Phase::Hibernated => Phase::Hibernated,
     })
 }
+
+/// The assets of the machine this worker runs, as it sees them now: none
+/// for a machine that has none, and none, said loudly, when its vmm
+/// cannot tell.
+async fn seen_now(running: Option<&Running>) -> Option<SeenFile> {
+    let mut orders = running?.orders.clone();
+    match orders.seen(vmm::SeenRequest {}).await {
+        Ok(seen) => {
+            let seen = seen.into_inner();
+            Some(SeenFile {
+                assets: seen.assets,
+                file: seen.file.into(),
+            })
+        }
+        Err(status)
+            if virtax_program::failure_detail::<vmm::NoAssets>(&status, NO_ASSETS).is_some() =>
+        {
+            None
+        }
+        Err(status) => {
+            tracing::error!(status = %status.message(), "the vmm does not say what assets its machine sees; its point is kept without them");
+            None
+        }
+    }
+}
+
+const NO_ASSETS: &str = "virtax.vmm.NoAssets";
+const OTHER_ASSETS: &str = "virtax.vmm.OtherAssets";
 
 fn refused(what: &'static str) -> impl FnOnce(tonic::Status) -> anyhow::Error {
     move |status| anyhow!("the vmm refused to {what}: {}", status.message())
@@ -1511,11 +1539,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     }
 
     async fn fetch(&self, point: &PointId) -> anyhow::Result<Saved> {
-        self.parts.link.order(Order::Fetch(point.clone()));
+        self.parts.link.order(Order::Fetch {
+            point: point.clone(),
+            seen: false,
+        });
         self.until(
             FETCHING,
             "the state of its point to come from the pool",
-            |order| matches!(order, Order::Fetch(fetched) if fetched == point),
+            |order| matches!(order, Order::Fetch { point: fetched, .. } if fetched == point),
             |_, heard| heard.fetched.contains_key(point),
         )
         .await?;
@@ -1524,6 +1555,27 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .heard
             .read(|heard| heard.fetched.get(point).cloned())
             .ok_or_else(|| anyhow!("the state of {point} was fetched and is gone"))
+    }
+
+    /// Brings from the pool the assets `point`'s state was taken on, as a
+    /// file on this worker.
+    async fn fetch_seen(&self, point: &PointId) -> anyhow::Result<SeenFile> {
+        self.parts.link.order(Order::Fetch {
+            point: point.clone(),
+            seen: true,
+        });
+        self.until(
+            FETCHING,
+            "the assets of its point to come from the pool",
+            |order| matches!(order, Order::Fetch { point: fetched, .. } if fetched == point),
+            |_, heard| heard.fetched.contains_key(point),
+        )
+        .await?;
+        self.parts
+            .link
+            .heard
+            .read(|heard| heard.seen.get(point).cloned())
+            .ok_or_else(|| anyhow!("the pool keeps no assets beside the state of {point}"))
     }
 
     async fn find_unreadable(&self, volumes: &[VolumeName]) {
@@ -2622,7 +2674,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         };
         let taken = self
-            .take(id, wanted, from.as_ref().map(|taken| &taken.state))
+            .take(
+                id,
+                wanted,
+                from.as_ref()
+                    .zip(wanted.from.as_ref())
+                    .map(|(taken, point)| (point, &taken.state)),
+            )
             .await;
         match taken {
             Ok(running) => {
@@ -2689,8 +2747,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         &mut self,
         id: &MachineId,
         wanted: &Machine,
-        state: Option<&Saved>,
+        from: Option<(&PointId, &Saved)>,
     ) -> anyhow::Result<Running> {
+        let state = from.map(|(_, state)| state);
         let held_for_it = lock(&self.expecting)
             .get_mut(id)
             .and_then(|expected| expected.vmm.take());
@@ -2756,6 +2815,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 state: state.map(|saved| vmm::Saved {
                     bytes: saved.0.clone(),
                 }),
+                seen: None,
                 assets: crate::services::guest::with_parts(assets(&wanted.boot), &services),
             }),
         };
@@ -2766,10 +2826,37 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         };
         let mut begin_started_at = None;
         let started = async {
-            orders
-                .take(request)
-                .await
-                .map_err(refused("take the machine"))?;
+            let took = orders.take(request.clone()).await;
+            let took = match (took, from) {
+                (Err(status), Some((point, _))) => {
+                    match virtax_program::failure_detail::<vmm::OtherAssets>(&status, OTHER_ASSETS) {
+                        Some(other) => {
+                            tracing::info!(%id, %point, taken = other.taken, handed = ?other.handed, "this worker cannot show the machine the assets its state was taken on; they are brought from the pool");
+                            let seen = self.fetch_seen(point).await.with_context(|| {
+                                format!(
+                                    "the machine's state was taken on the assets {}, which this worker does not have ({})",
+                                    other.taken,
+                                    other.handed.as_deref().map_or_else(
+                                        || "it has none".to_owned(),
+                                        |handed| format!("its own are {handed}")
+                                    )
+                                )
+                            })?;
+                            let mut request = request;
+                            if let Some(fittings) = request.fittings.as_mut() {
+                                fittings.seen = Some(vmm::Seen {
+                                    assets: seen.assets,
+                                    file: seen.file.display().to_string(),
+                                });
+                            }
+                            orders.take(request).await
+                        }
+                        None => Err(status),
+                    }
+                }
+                (took, _) => took,
+            };
+            took.map_err(refused("take the machine"))?;
             let vmm_start_at = Instant::now();
             if wanted.begin.is_some() {
                 begin_started_at = Some(vmm_start_at);
@@ -2891,16 +2978,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .await
                 .map_err(refused("save"))?
                 .into_inner();
+            let seen = seen_now(Some(&*running)).await;
             let mut frozen = Vec::new();
             for region in &held.regions {
                 let own = MemoryLayerName::from(fresh(&id.0));
                 frozen.push(memory.freeze(&region.name, &own).map_err(freeze_failed)?);
             }
-            anyhow::Ok((saved, frozen))
+            anyhow::Ok((saved, frozen, seen))
         }
         .await;
         let resume = |kept: &Kept| was == Phase::Running && *kept == Kept::ForCallers;
-        let (saved, frozen) = match still {
+        let (saved, frozen, seen) = match still {
             Ok(still) => still,
             Err(error) => {
                 if was == Phase::Running {
@@ -2997,7 +3085,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 on: node.clone(),
             });
         }
-        self.keep(point, &taken).await;
+        self.keep(point, &taken, seen).await;
         let regions = lock(&self.held)
             .0
             .get(id)
@@ -3020,7 +3108,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// has agreed that the point was taken, so that the worker can answer
     /// for it when the storage server asks: this worker's own report of the
     /// taking, still on its way, is not enough.
-    async fn keep(&self, point: &PointId, taken: &Taken) {
+    async fn keep(&self, point: &PointId, taken: &Taken, seen: Option<SeenFile>) {
         if taken.state.0.is_empty() {
             tracing::error!(%point, "a point's state is not kept without its bytes");
             return;
@@ -3048,6 +3136,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.parts.link.order(Order::Keep {
             point: point.clone(),
             state: taken.state.clone(),
+            seen,
         });
     }
 
@@ -3094,7 +3183,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
                 if !kept {
                     tracing::info!(%id, %point, "the hibernation's state is not kept yet; the storage server is ordered to keep it");
-                    self.keep(&point, &taken).await;
+                    let seen = seen_now(self.running.as_ref()).await;
+                    self.keep(&point, &taken, seen).await;
                 }
                 taken
             }
