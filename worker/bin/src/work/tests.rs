@@ -169,7 +169,8 @@ struct FakeVmm(
 /// The states the stand-in vmms saved, when they are strict as the real one
 /// is: each save of a machine is a state of its own, known bytes that name
 /// the machine and the save, and a vmm takes a machine from a state only when
-/// it is the last one saved of that machine.
+/// it is the last one saved of that machine, or, for a machine never saved,
+/// one saved of another that it starts from a point of.
 #[derive(Default)]
 struct States {
     saved: Mutex<BTreeMap<String, Vec<Vec<u8>>>>,
@@ -221,7 +222,14 @@ impl States {
             .unwrap()
             .get(machine)
             .and_then(|saved| saved.last().cloned());
-        if last.as_deref() != Some(state) {
+        let started_from_a_point = last.is_none()
+            && self
+                .saved
+                .lock()
+                .unwrap()
+                .values()
+                .any(|saved| saved.iter().any(|one| one == state));
+        if last.as_deref() != Some(state) && !started_from_a_point {
             return Err(Status::failed_precondition(format!(
                 "the state cannot be read: it is not a state a vmm saved ({} bytes for {machine})",
                 state.len()

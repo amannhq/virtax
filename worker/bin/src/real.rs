@@ -1266,8 +1266,15 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
             })
             .collect(),
     };
+    let carrier = |point: &str| -> String {
+        agreed
+            .carried
+            .get(point)
+            .cloned()
+            .unwrap_or_else(|| point.to_owned())
+    };
     for point in &agreed.points {
-        let found = taken.get(point.id.as_str());
+        let found = taken.get(carrier(&point.id).as_str());
         let (shape, _) = shape(point.shape.as_ref());
         state.points.insert(
             point.id.as_str().into(),
@@ -1333,8 +1340,15 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
         );
     }
     for (point, placed) in states {
-        if let Some(found) = state.points.get_mut(&point) {
-            found.segments.push(placed);
+        let carrying = agreed
+            .carried
+            .iter()
+            .filter(|(_, hidden)| PointId::from(hidden.as_str()) == point)
+            .map(|(carried, _)| PointId::from(carried.as_str()));
+        for each in std::iter::once(point.clone()).chain(carrying) {
+            if let Some(found) = state.points.get_mut(&each) {
+                found.segments.push(placed.clone());
+            }
         }
     }
     state.images = agreed
