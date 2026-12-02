@@ -246,7 +246,9 @@ impl Service for Api {
                 }
             }
         });
-        Ok(Response::new(Box::pin(ReceiverStream::new(receive))))
+        Ok(Response::new(Box::pin(
+            self.ending(ReceiverStream::new(receive)),
+        )))
     }
 
     async fn events(
@@ -277,7 +279,9 @@ impl Service for Api {
                 }
             }
         });
-        Ok(Response::new(Box::pin(ReceiverStream::new(receive))))
+        Ok(Response::new(Box::pin(
+            self.ending(ReceiverStream::new(receive)),
+        )))
     }
 }
 
