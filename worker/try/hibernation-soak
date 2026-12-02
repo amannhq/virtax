@@ -3,8 +3,9 @@
 # workers only to read their logs when a machine is not where it is wanted).
 #
 # SOAK_MACHINES oci machines (python:3.12-alpine) are spread over the workers given. Each holds, from
-# a seed of its own, a pattern of SOAK_SIZE_MIN to SOAK_SIZE_MAX MiB in a tmpfs, a start nonce and a
-# counter in memory, and a file on its disk that a loop rewrites and fsyncs twice a second. A golden
+# a seed of its own, a page-unique pattern (each 4 KiB page its index and the seed) of SOAK_SIZE_MIN to
+# SOAK_SIZE_MAX MiB in a tmpfs (soak-1 SOAK_BIG_GIB (5) GiB, so that its memory is more than one region),
+# a start nonce and a counter in memory, and a file on its disk that a loop rewrites and fsyncs twice a second. A golden
 # machine is captured once as a golden point. For SOAK_MINUTES, SOAK_ACTORS loops each take a free
 # machine and walk it one step at random from where it is:
 #   running:    hibernate, pause, stop, stop and start at once, capture, move, destroy and restore
@@ -14,7 +15,8 @@
 #   paused:     resume, move while paused, hibernate, capture, stop
 #   stopped:    start, start and stop at once (it must end stopped), make it again from the image or the golden point
 # and SOAK_DRAIN_EVERY minutes (0: never) a worker is drained and served again.
-# After every step that leaves a machine running it is checked: the pattern's sha256, the start and
+# After every step that leaves a machine running, and after every drain, it is checked: the pattern page by
+# page (a page that differs is damage, named with the first such page and how many), its sha256, the start and
 # the counter as the step must leave them (the same and going on after a wake, a resume or a move;
 # new after a start; the point's after a restore; the golden point's after it), the disk file
 # whole, and the guest's clock within a second. Every refusal and every reason a machine is waiting
@@ -48,7 +50,8 @@
 # checked: its counter goes on (its loop writes and syncs the disk between counts) and a write and sync of a
 # file on its disk ends within SOAK_DISK_BOUND (10) s. A disk that answers nothing is damage. So is every
 # "a device cannot go on" in a worker's vmm logs and every "cannot be had back from the storage server" in its
-# worker log since the run began, looked for every 30 s; each is written to disk-damage with its machine.
+# worker log since the run began, looked for every 30 s, and every WARN of a worker's move reader that its pages
+# differ from the source's mapping; each is written to disk-damage with its machine.
 set -uo pipefail
 
 workers=("${1:-worker-1}")
@@ -64,6 +67,7 @@ size_min=${SOAK_SIZE_MIN:-256}
 size_max=${SOAK_SIZE_MAX:-1024}
 drain_every=${SOAK_DRAIN_EVERY:-0}
 disk_bound=${SOAK_DISK_BOUND:-10}
+big_gib=${SOAK_BIG_GIB:-5}
 image=${SOAK_IMAGE:-docker.io/library/python:3.12-alpine}
 allowed=" ${SOAK_STEPS:-hibernate wake pause resume stop start stop_start start_stop capture_running capture_hibernated capture_paused point_after_hibernating_again restore move move_paused recreate_image recreate_golden} "
 dumps=${SOAK_DUMPS:-}
@@ -121,19 +125,21 @@ for file in disk-checks disk-damage devices-seen ops refusals failures faults sl
 RANDOM=$seed
 
 agent='
-import hashlib, json, os, random, time
-size = int(os.environ["SOAK_SIZE"])
+import hashlib, json, os, struct, time
+size = int(os.environ["SOAK_SIZE"]) // 4096 * 4096
+seed = int(os.environ["SOAK_SEED"])
 os.makedirs("/mem", exist_ok=True)
 os.system("mount -t tmpfs -o size=%d tmpfs /mem" % (size + (64 << 20)))
-generator = random.Random(int(os.environ["SOAK_SEED"]))
+open("/mem/seed", "w").write(str(seed))
 digest = hashlib.sha256()
 with open("/mem/pattern", "wb") as pattern:
-    left = size
-    while left:
-        chunk = generator.randbytes(min(left, 4 << 20))
+    pages, index = size // 4096, 0
+    while index < pages:
+        count = min(1024, pages - index)
+        chunk = b"".join(struct.pack("<QQ", index + page, seed) * 256 for page in range(count))
         pattern.write(chunk)
         digest.update(chunk)
-        left -= len(chunk)
+        index += count
 start = os.urandom(8).hex()
 open("/mem/start", "w").write(start)
 open("/mem/sha", "w").write(digest.hexdigest())
@@ -155,11 +161,21 @@ while True:
 '
 
 check='
-import hashlib, json, os, time
+import hashlib, json, os, struct, time
 digest = hashlib.sha256()
+seed = int(open("/mem/seed").read())
+bad, first_bad, index = 0, -1, 0
 with open("/mem/pattern", "rb") as pattern:
     for chunk in iter(lambda: pattern.read(4 << 20), b""):
         digest.update(chunk)
+        count = len(chunk) // 4096
+        want = b"".join(struct.pack("<QQ", index + page, seed) * 256 for page in range(count))
+        if chunk != want:
+            for page in range(count):
+                if chunk[page * 4096:(page + 1) * 4096] != want[page * 4096:(page + 1) * 4096]:
+                    bad += 1
+                    first_bad = index + page if first_bad < 0 else first_bad
+        index += count
 start = open("/mem/start").read()
 for _ in range(7):
     data = open("/soak/disk.dat", "rb").read()
@@ -174,6 +190,9 @@ print(json.dumps({
     "kept": open("/mem/sha").read(),
     "start": open("/mem/start").read(),
     "counter": int(open("/mem/counter").read()),
+    "bad_pages": bad,
+    "first_bad_page": first_bad,
+    "pages": index,
     "disk": body_whole and head["start"] == start,
     "disk_body": body_whole,
     "disk_start": head["start"],
@@ -382,7 +401,7 @@ for f in $(sudo -n find "$dir/vmm" -name "*.log" -newermt "$since" 2>/dev/null);
     ids=$(sudo -n sed -E "s/\x1b\[[0-9;]*m//g" "$f" | grep -ao "machine=mch_[a-z0-9]*" | sort -u | sed "s/machine=//" | tr "\n" " ")
     while IFS= read -r line; do printf "%s\t%s\t%s\n" "vmm/$(basename "$f")" "${ids:-?}" "$line"; done <<<"$lines"
 done
-sudo -n grep -a "cannot be had back from the storage server" "$dir/worker.log" | sed -E "s/\x1b\[[0-9;]*m//g" | awk -v s="$since" "\$1 >= s" |
+sudo -n grep -a -e "cannot be had back from the storage server" -e "WARN.*differ" "$dir/worker.log" | sed -E "s/\x1b\[[0-9;]*m//g" | awk -v s="$since" "\$1 >= s" |
     while IFS= read -r line; do printf "%s\t%s\t%s\n" worker.log "$(grep -o "id=mch_[a-z0-9]*" <<<"$line" | head -1 | sed "s/id=//")" "$line"; done
 '
 
@@ -440,6 +459,10 @@ verify() {
     guest=$(jq -r .time <<<"$answer")
     local damaged=""
     [ "$sha" = "$(cat "$state/$name.sha")" ] && [ "$kept" = "$sha" ] || { problems="$problems memory pattern ($sha) is not the one kept;"; damaged=1; }
+    if [ "$(jq -r '.bad_pages // 0' <<<"$answer")" != 0 ]; then
+        problems="$problems $(jq -r .bad_pages <<<"$answer") of $(jq -r .pages <<<"$answer") pages of its page-unique pattern differ, the first page $(jq -r .first_bad_page <<<"$answer") (byte $(($(jq -r .first_bad_page <<<"$answer") * 4096)) of the pattern);"
+        damaged=1
+    fi
     case "$mode" in
     same)
         [ "$start" = "$(cat "$state/$name.start")" ] || { problems="$problems started again (start $start): its memory is gone;"; damaged=1; }
@@ -918,6 +941,9 @@ drainer() {
         record drain "$worker" "$(took "$started")" ok
         for name in $(seq -f soak-%g "$machines"); do
             [ -e "$state/$name.id" ] && lock "$name" || continue
+            if [ "$(placed "$(id_of "$name")" | cut -f1)" = running ]; then
+                verify "$name" "the drain of $worker" same
+            fi
             disk_alive "$name" "the drain of $worker"
             unlock "$name"
         done
@@ -985,7 +1011,11 @@ fi
 
 for n in $(seq "$machines"); do
     name=soak-$n
-    echo $(((size_min + RANDOM % (size_max - size_min + 1)) << 20)) >"$state/$name.size"
+    if [ "$n" = 1 ] && [ "$big_gib" -gt 0 ]; then
+        echo $((big_gib << 30)) >"$state/$name.size"
+    else
+        echo $(((size_min + RANDOM % (size_max - size_min + 1)) << 20)) >"$state/$name.size"
+    fi
     echo $((seed * 1000 + n)) >"$state/$name.seed"
     worker=${workers[$((n % ${#workers[@]}))]}
     create "$name" "$worker" "$(cat "$state/$name.size")" "$(cat "$state/$name.seed")" || { forget; exit 1; }
