@@ -483,6 +483,8 @@ pub struct Create {
     pub services: Services,
     #[command(flatten)]
     pub describe: Describe,
+    #[command(flatten)]
+    pub waits: Waits,
 }
 
 impl Create {
@@ -496,14 +498,25 @@ impl Create {
             devices: self.making.devices()?,
             on: self.making.on.clone(),
         };
-        let made = cx
-            .control()
-            .await?
-            .machine
-            .create(request)
-            .await?
-            .into_inner();
-        placed_answer(cx, &made, machine_item(&made))
+        let out = cx.out;
+        let control = cx.control().await?;
+        let following = match self.waits.wait {
+            true => Some(arrive::follow_all(control).await?),
+            false => None,
+        };
+        let made = control.machine.create(request).await?.into_inner();
+        let Some(following) = following else {
+            return placed_answer(cx, &made, machine_item(&made));
+        };
+        let saying = format!("Creating machine {}", made.id);
+        let until = arrive::Until::Phase(ProtoPhase::Running);
+        match interruptible(following.of(&made.id).until(control, out, &saying, until)).await {
+            Some(arrived) => {
+                let running = arrived?.0;
+                placed_answer(cx, &running, machine_item(&running))
+            }
+            None => Ok(INTERRUPTED),
+        }
     }
 }
 

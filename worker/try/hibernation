@@ -196,9 +196,13 @@ make_machines 1 capture && source=${made[0]} && {
     copy=$(json disk copy "$boot" --name "$tag-from-point" | jq -r .id) && disks+=("$copy")
     vx disk wait "$copy" >/dev/null || fail "the copy of the point's boot disk is not ready"
     started=$(date +%s.%N)
-    carried=$(json machine create "$copy" --point "$point" --name "$tag-from-point" --net "eth0=$network" | jq -r .id) || fail "no machine from $point"
-    machines+=("$carried")
-    until_phase "$carried" running && say "from the point: $carried running in $(since "$started") s"
+    carried=$(timeout "$patience" "$VX" --json machine create "$copy" --point "$point" --name "$tag-from-point" --net "eth0=$network" --wait | jq -r .id)
+    if [ -n "$carried" ] && [ "$carried" != null ]; then
+        machines+=("$carried")
+        say "from the point: $carried running in $(since "$started") s"
+    else
+        fail "no running machine from $point"
+    fi
     token[$carried]=${token[$source]}
     expect_marker "$carried" "${token[$source]}" "from the point"
     expect_marker "$source" "${token[$source]}" "captured"
