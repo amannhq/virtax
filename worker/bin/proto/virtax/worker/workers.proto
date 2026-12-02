@@ -55,6 +55,9 @@ message Coming {
   uint64 left_behind_ms = 5;
   string from = 6;
   bool handed_over = 7;
+  // The point the machine is carried on from, once it is handed over: its
+  // state is in the pool, so the worker it comes to may bring it ahead.
+  string point = 8;
 }
 
 message BringAnswer {

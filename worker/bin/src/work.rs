@@ -32,6 +32,9 @@ const BRINGING: Duration = Duration::from_secs(600);
 const LETTING_GO: Duration = Duration::from_secs(10);
 const WARMING: Duration = Duration::from_secs(120);
 const DROPPING: Duration = Duration::from_secs(60);
+/// How long a worker a machine is handed over to waits for its view to have
+/// the machine's point kept, to bring its state ahead of the agreed move.
+const FETCHING_AHEAD: Duration = Duration::from_secs(10);
 const FETCHING: Duration = Duration::from_secs(120);
 const KNOWING: Duration = Duration::from_secs(30);
 /// How long work waits for this worker's view of the cluster to show what
@@ -1599,7 +1602,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     async fn warm(&self, disks: &[Disk]) -> anyhow::Result<()> {
         let volumes: Vec<VolumeName> = disks.iter().map(|disk| disk.volume.clone()).collect();
-        for volume in &volumes {
+        let warm = self.parts.link.heard.read(|heard| heard.warm.clone());
+        for volume in volumes.iter().filter(|volume| !warm.contains(*volume)) {
             self.parts.link.order(Order::Warm(volume.clone()));
         }
         let warmed = self
@@ -1650,6 +1654,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     }
 
     async fn fetch(&self, point: &PointId) -> anyhow::Result<Saved> {
+        if let Some(fetched) = self
+            .parts
+            .link
+            .heard
+            .read(|heard| heard.fetched.get(point).cloned())
+        {
+            return Ok(fetched);
+        }
         self.parts.link.order(Order::Fetch {
             point: point.clone(),
             seen: false,
@@ -1770,6 +1782,52 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// whole yet. It is called only once the report that names them is
     /// registered, so the cluster never agrees one whole while nothing names
     /// it.
+    /// Has the storage server bring the state of `point`, which a machine
+    /// handed over to this worker is carried on from, as soon as this
+    /// worker's view has it kept, while the cluster has yet to agree that the
+    /// machine is here. It only reads: the machine is taken and started once
+    /// the move is agreed, and the start finds the state here already.
+    async fn fetch_ahead(&self, id: &MachineId, point: &PointId) {
+        let node = self.node();
+        let mut changes = self.parts.cluster.changes();
+        let ahead = tokio::time::timeout(FETCHING_AHEAD, async {
+            loop {
+                let state = self.parts.cluster.state();
+                if state
+                    .machines
+                    .get(id)
+                    .is_some_and(|machine| machine.on.as_ref() == Some(&node))
+                {
+                    return false;
+                }
+                if state
+                    .points
+                    .get(point)
+                    .is_some_and(|found| found.kept_in_pool)
+                {
+                    return true;
+                }
+                if changes.changed().await.is_err() {
+                    return false;
+                }
+            }
+        })
+        .await;
+        if ahead == Ok(true)
+            && self
+                .parts
+                .link
+                .heard
+                .read(|heard| !heard.fetched.contains_key(point))
+        {
+            tracing::info!(%id, %point, "the state of a machine handed over here is brought ahead of the agreed move");
+            self.parts.link.order(Order::Fetch {
+                point: point.clone(),
+                seen: false,
+            });
+        }
+    }
+
     fn save(&self, taken: &Taken) {
         let state = self.parts.cluster.state();
         for layer in taken.memory.iter().flat_map(|region| &region.layers) {
@@ -1984,6 +2042,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if !coming.handed_over {
             tracing::info!(%id, layers = layers.len(), from = %coming.from, "a round of a coming machine is here; its packets still go where it runs");
             return Ok(());
+        }
+        if !coming.point.is_empty() {
+            let shared = Arc::clone(&self.shared);
+            let point = PointId::from(coming.point.as_str());
+            let coming_id = id.clone();
+            tokio::spawn(async move { shared.fetch_ahead(&coming_id, &point).await });
         }
         let Some(network) = self.parts.network.clone() else {
             return Ok(());
@@ -3711,7 +3775,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .await
             .context("the machine's disks are not let go in time; the move is called off")?;
         let dropped = still.elapsed();
-        self.send_ahead(id, wanted, to, &layers, &volumes).await?;
+        self.send_ahead(id, wanted, to, &layers, &volumes, point)
+            .await?;
         if dropped > STILL_AFTER {
             bail!(
                 "it would be held still {:.1} s, more than the {} s a moving machine may be: saving its memory and state took {:.1} s and letting its disks go {:.1} s; the pool is too slow for a move now, and the move can be tried again",
@@ -3820,6 +3885,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     connections: None,
                     left_behind_ms: 0,
                     from: self.shared.node().0,
+                    point: String::new(),
                     handed_over: false,
                 })
                 .await
@@ -3947,6 +4013,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         to: &NodeName,
         layers: &[MemoryLayerName],
         volumes: &[VolumeName],
+        point: &PointId,
     ) -> anyhow::Result<()> {
         let nets = self.nets_of(id, wanted);
         let connections = match &self.parts.network {
@@ -3973,6 +4040,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 left_behind_ms: u64::try_from(LEFT_BEHIND.as_millis()).unwrap_or(u64::MAX),
                 from: self.shared.node().0,
                 handed_over: true,
+                point: point.0.clone(),
             })
             .await
             .map_err(|status| {
