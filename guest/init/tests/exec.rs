@@ -62,6 +62,7 @@ async fn run(
             written::Written::Output(bytes) => seen.output += &String::from_utf8_lossy(&bytes),
             written::Written::Errors(bytes) => seen.errors += &String::from_utf8_lossy(&bytes),
             written::Written::Exited(exited) => seen.exited = exited.exited,
+            written::Written::Taken(_) => {}
         }
     }
     drop(send);

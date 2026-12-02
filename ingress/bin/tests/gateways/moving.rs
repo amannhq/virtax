@@ -1,0 +1,162 @@
+use super::*;
+
+const HERE: &str =
+    "id = \"m1\"\n                on = \"worker-0\"\n                phase = \"running\"";
+
+impl Gateways {
+    /// m1 as the cluster's state has it: on `worker`, in `phase`, wanted
+    /// running.
+    fn m1(&self, worker: &str, phase: &str) {
+        let state = std::fs::read_to_string(&self.state).unwrap();
+        let start = state.find("id = \"m1\"").unwrap();
+        let end = start + state[start..].find("\n\n").unwrap();
+        let moved = format!(
+            "id = \"m1\"\n                on = \"{worker}\"\n                phase = \"{phase}\"\n                wanted = \"running\""
+        );
+        let changed = format!("{}{}{}", &state[..start], moved, &state[end..]);
+        let fresh = self.state.with_extension("new");
+        std::fs::write(&fresh, changed).unwrap();
+        std::fs::rename(fresh, &self.state).unwrap();
+    }
+}
+
+/// What a channel brings: what the command wrote, and its exit status.
+async fn heard(
+    channel: &mut russh::Channel<client::Msg>,
+    until: &str,
+    output: &mut Vec<u8>,
+) -> Option<u32> {
+    let mut status = None;
+    while !String::from_utf8_lossy(output).contains(until) {
+        match tokio::time::timeout(Duration::from_secs(20), channel.wait())
+            .await
+            .expect("the channel says something within 20 s")
+        {
+            Some(ChannelMsg::Data { data }) => output.extend_from_slice(&data),
+            Some(ChannelMsg::ExtendedData { data, .. }) => output.extend_from_slice(&data),
+            Some(ChannelMsg::ExitStatus { exit_status }) => status = Some(exit_status),
+            Some(_) => {}
+            None => break,
+        }
+    }
+    status
+}
+
+/// A command a client started goes on through a move of its machine: the
+/// connection stays, what the command wrote while it moved arrives when the
+/// gateway has joined it again where the machine landed, and what is typed
+/// then reaches it.
+#[tokio::test]
+async fn a_command_goes_on_through_a_move_and_the_connection_stays() {
+    let gateways = Gateways::start().await;
+    assert!(
+        std::fs::read_to_string(&gateways.state)
+            .unwrap()
+            .contains(HERE)
+    );
+    let (handle, mut told) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .unwrap();
+    let mut channel = handle.channel_open_session().await.unwrap();
+    channel
+        .exec(
+            true,
+            "echo one; sleep 2; echo two; read typed; echo typed:$typed; exit 3",
+        )
+        .await
+        .unwrap();
+    let mut output = Vec::new();
+    heard(&mut channel, "one\n", &mut output).await;
+    gateways.m1("worker-1", "stopped");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        String::from_utf8_lossy(&output),
+        "one\n",
+        "nothing arrives while the machine is between workers"
+    );
+    gateways.m1("worker-1", "running");
+    heard(&mut channel, "two\n", &mut output).await;
+    channel.data(&b"hello\n"[..]).await.unwrap();
+    let mut status = heard(&mut channel, "typed:hello\n", &mut output).await;
+    if status.is_none() {
+        status = heard(&mut channel, "\u{0}never", &mut output).await;
+    }
+    assert_eq!(String::from_utf8_lossy(&output), "one\ntwo\ntyped:hello\n");
+    assert_eq!(status, Some(3));
+    assert!(
+        told.disconnected.try_recv().is_err(),
+        "the connection is not ended by the move"
+    );
+    drop(handle);
+    gateways.stop().await;
+}
+
+/// A command that ends while its machine moves tells how it ended once the
+/// gateway has joined it again.
+#[tokio::test]
+async fn a_command_that_ended_during_a_move_says_how_it_ended() {
+    let gateways = Gateways::start().await;
+    let (handle, _told) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .unwrap();
+    let mut channel = handle.channel_open_session().await.unwrap();
+    channel
+        .exec(true, "echo one; sleep 1; echo two; exit 7")
+        .await
+        .unwrap();
+    let mut output = Vec::new();
+    heard(&mut channel, "one\n", &mut output).await;
+    gateways.m1("worker-1", "stopped");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    gateways.m1("worker-1", "running");
+    let mut status = heard(&mut channel, "two\n", &mut output).await;
+    if status.is_none() {
+        status = heard(&mut channel, "\u{0}never", &mut output).await;
+    }
+    assert_eq!(String::from_utf8_lossy(&output), "one\ntwo\n");
+    assert_eq!(status, Some(7));
+    drop(handle);
+    gateways.stop().await;
+}
+
+/// The instant between the two workers of a move is not a stop: a client
+/// that signs in then is not told the machine is stopped, and goes on once
+/// the machine runs where it lands.
+#[tokio::test]
+async fn a_sign_in_while_the_machine_moves_waits_for_it_to_land() {
+    let gateways = Gateways::start().await;
+    gateways.m1("worker-1", "stopped");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let signing = {
+        let (port, key) = (gateways.open, gateways.known.clone());
+        let address = gateways.address;
+        let host = gateways.host.public_key().clone();
+        tokio::spawn(async move {
+            let (client, told) = Client::new(host);
+            let mut handle = client::connect(
+                Arc::new(client::Config::default()),
+                SocketAddr::new(address, port),
+                client,
+            )
+            .await
+            .unwrap();
+            let signed = handle
+                .authenticate_publickey("anyone", PrivateKeyWithHashAlg::new(Arc::new(key), None))
+                .await
+                .unwrap();
+            assert!(signed.success());
+            (handle, told)
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    gateways.m1("worker-1", "running");
+    let (handle, mut told) = signing.await.unwrap();
+    let (output, status) = run(&handle, "echo landed").await;
+    assert_eq!(output, b"landed\n");
+    assert_eq!(status, Some(0));
+    assert!(told.disconnected.try_recv().is_err(), "not turned away");
+    drop(handle);
+    gateways.stop().await;
+}

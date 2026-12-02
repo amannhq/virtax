@@ -241,6 +241,7 @@ impl wire::init_server::Init for FakeInit {
             }),
             timeout: first.timeout.map(std::time::Duration::from_secs_f64),
             keep: first.keep.unwrap_or(false),
+            name: first.name,
         };
         let (typing, typed) = mpsc::channel(WAITING);
         tokio::spawn(async move {
@@ -280,6 +281,7 @@ impl wire::init_server::Init for FakeInit {
                             Exited::Signal(signal) => wire::exited::Exited::Signal(signal),
                         }),
                     }),
+                    Written::Taken => wire::written::Written::Taken(wire::Taken {}),
                 }),
             })
         });

@@ -33,6 +33,7 @@ fn view(phase: Phase) -> Arc<View> {
             address: Some(AT),
             on: None,
             phase,
+            wanted: None,
             nets: Vec::new(),
         }],
         ..Default::default()

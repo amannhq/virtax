@@ -264,6 +264,12 @@ fn machine(placed: &proto::Placed) -> Machine {
             virtax_machine::proto::Phase::Paused => Phase::Paused,
             virtax_machine::proto::Phase::Hibernated => Phase::Hibernated,
         },
+        wanted: Some(match placed.wanted() {
+            virtax_machine::proto::Phase::Stopped => Phase::Stopped,
+            virtax_machine::proto::Phase::Running => Phase::Running,
+            virtax_machine::proto::Phase::Paused => Phase::Paused,
+            virtax_machine::proto::Phase::Hibernated => Phase::Hibernated,
+        }),
         nets: nets
             .iter()
             .map(|net| Net {
