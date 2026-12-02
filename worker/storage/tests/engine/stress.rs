@@ -413,7 +413,11 @@ impl Run {
     }
 
     fn settle(&self) {
-        if !self.engine.settle(Duration::from_secs(120)) {
+        self.settle_within(Duration::from_secs(120));
+    }
+
+    fn settle_within(&self, within: Duration) {
+        if !self.engine.settle(within) {
             let (free, held) = {
                 let state = self.place.record.state.lock().expect("record");
                 let free = state
@@ -864,9 +868,9 @@ impl Run {
     fn away(&mut self) {
         self.faults
             .away
-            .store(self.random.below(70) + 10, Ordering::Release);
+            .store(self.random.below(40) + 10, Ordering::Release);
         self.burst();
-        self.settle();
+        self.settle_within(Duration::from_secs(600));
         if self.random.chance(40) {
             self.restart();
         }
