@@ -409,14 +409,13 @@ fn lossy(typed: &OsStr) -> String {
     typed.to_string_lossy().into_owned()
 }
 
-async fn connect() -> Option<Control> {
+async fn connect() -> Option<virtax::Client> {
     let api = crate::api::api().ok()?;
     let proof = crate::api::proof(&api).ok()?;
-    let client = virtax::Client::connect(&api, proof).await.ok()?;
-    Some(client.services().clone())
+    virtax::Client::connect(&api, proof).await.ok()
 }
 
-fn ask<T>(question: impl AsyncFnOnce(&mut Control) -> Result<T, Failure>) -> Option<T> {
+fn ask<T>(question: impl AsyncFnOnce(&virtax::Client) -> Result<T, Failure>) -> Option<T> {
     let deadline = *STARTED.get_or_init(Instant::now) + PATIENCE;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -424,8 +423,8 @@ fn ask<T>(question: impl AsyncFnOnce(&mut Control) -> Result<T, Failure>) -> Opt
         .ok()?;
     let answer = runtime.block_on(async {
         tokio::time::timeout_at(deadline.into(), async {
-            let mut control = connect().await?;
-            question(&mut control).await.ok()
+            let client = connect().await?;
+            question(&client).await.ok()
         })
         .await
         .ok()
@@ -436,7 +435,7 @@ fn ask<T>(question: impl AsyncFnOnce(&mut Control) -> Result<T, Failure>) -> Opt
 }
 
 fn known(thing: Thing) -> Vec<Known> {
-    ask(async |control: &mut Control| list(thing, control).await).unwrap_or_default()
+    ask(async |client: &virtax::Client| list(thing, client).await).unwrap_or_default()
 }
 
 fn described_by(
@@ -471,70 +470,77 @@ fn word(enumerated: &str, prefix: &str) -> String {
         .replace('_', "-")
 }
 
-async fn list(thing: Thing, control: &mut Control) -> Result<Vec<Known>, Failure> {
+fn labelled(labels: std::collections::BTreeMap<String, String>) -> HashMap<String, String> {
+    labels.into_iter().collect()
+}
+
+async fn list(thing: Thing, client: &virtax::Client) -> Result<Vec<Known>, Failure> {
     use virtax_control_api as api;
+    let control = &mut client.services().clone();
     Ok(match thing {
-        Thing::Machine => control
-            .machine
-            .list(api::machine::ListRequest::default())
+        Thing::Machine => client
+            .machines()
+            .list()
             .await?
-            .into_inner()
-            .machines
             .into_iter()
             .map(|machine| {
-                let kind = machine
-                    .shape
-                    .as_ref()
-                    .map(|shape| word(shape.kind().as_str_name(), "KIND_"))
-                    .unwrap_or_default();
-                let phase = word(machine.phase().as_str_name(), "PHASE_");
-                let beside = vec![machine.name.clone(), kind, phase];
+                let beside = vec![
+                    machine.name.clone(),
+                    machine.shape.kind.to_string(),
+                    machine.phase.to_string(),
+                ];
                 described_by(
-                    machine.id,
+                    machine.id.into(),
                     machine.name,
-                    machine.labels,
+                    labelled(machine.labels),
                     machine.tags,
                     beside,
                 )
             })
             .collect(),
-        Thing::Disk => control
-            .disk
-            .list(api::disk::ListRequest::default())
+        Thing::Disk => client
+            .disks()
+            .list()
             .await?
-            .into_inner()
-            .disks
             .into_iter()
             .map(|disk| {
-                let beside = vec![disk.name.clone(), crate::shown::bytes(disk.size)];
-                described_by(disk.id, disk.name, disk.labels, disk.tags, beside)
+                let beside = vec![disk.name.clone(), crate::shown::bytes(disk.size.get())];
+                described_by(
+                    disk.id.into(),
+                    disk.name,
+                    labelled(disk.labels),
+                    disk.tags,
+                    beside,
+                )
             })
             .collect(),
-        Thing::Point => control
-            .point
-            .list(api::point::ListRequest::default())
+        Thing::Point => client
+            .points()
+            .list()
             .await?
-            .into_inner()
-            .points
             .into_iter()
             .map(|point| {
-                let beside = vec![point.name.clone(), point.of];
-                described_by(point.id, point.name, point.labels, point.tags, beside)
+                let beside = vec![point.name.clone(), point.of.into()];
+                described_by(
+                    point.id.into(),
+                    point.name,
+                    labelled(point.labels),
+                    point.tags,
+                    beside,
+                )
             })
             .collect(),
-        Thing::Network => control
-            .network
-            .list(api::network::ListRequest::default())
+        Thing::Network => client
+            .networks()
+            .list()
             .await?
-            .into_inner()
-            .networks
             .into_iter()
             .map(|network| {
                 let beside = vec![network.name.clone()];
                 described_by(
-                    network.id,
+                    network.id.into(),
                     network.name,
-                    network.labels,
+                    labelled(network.labels),
                     network.tags,
                     beside,
                 )
@@ -736,37 +742,27 @@ async fn secrets_of(store: &str, control: &mut Control) -> Result<Vec<String>, F
     Ok(store.secrets)
 }
 
-async fn devices_of(machine: &str, control: &mut Control) -> Result<Vec<Device>, Failure> {
-    use virtax_machine::proto::device::Kind;
-    let placed = control
-        .machine
-        .get(virtax_control_api::machine::GetRequest {
-            machine: machine.to_owned(),
-        })
-        .await?
-        .into_inner();
-    Ok(placed
+async fn devices_of(machine: &str, client: &virtax::Client) -> Result<Vec<Device>, Failure> {
+    let machine = client.machines().get(machine).await?;
+    Ok(machine
         .shape
-        .map(|shape| shape.devices)
-        .unwrap_or_default()
+        .devices
         .into_iter()
-        .filter_map(|device| {
-            Some(match device.kind? {
-                Kind::Block(block) => Device {
-                    name: block.name,
-                    kind: DeviceKind::Block,
-                },
-                Kind::Net(net) => Device {
-                    name: net.name,
-                    kind: DeviceKind::Net,
-                },
-            })
+        .map(|device| match device {
+            virtax::Device::Block(block) => Device {
+                name: block.name,
+                kind: DeviceKind::Block,
+            },
+            virtax::Device::Net(net) => Device {
+                name: net.name,
+                kind: DeviceKind::Net,
+            },
         })
         .collect())
 }
 
 fn devices(machine: &str) -> Vec<Device> {
-    ask(async |control: &mut Control| devices_of(machine, control).await).unwrap_or_default()
+    ask(async |client: &virtax::Client| devices_of(machine, client).await).unwrap_or_default()
 }
 
 fn offered(thing: Thing, typed: &str, before: &str, after: &str) -> Vec<CompletionCandidate> {
@@ -831,10 +827,12 @@ pub fn secret_word() -> ArgValueCompleter {
         match typed.split_once('/') {
             None => offered(Thing::Store, &typed, "", "/"),
             Some((store, name)) => {
-                let secrets = ask(async |control: &mut Control| secrets_of(store, control).await)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect();
+                let secrets = ask(async |client: &virtax::Client| {
+                    secrets_of(store, &mut client.services().clone()).await
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
                 plain(secrets, name, &format!("{store}/"))
             }
         }
