@@ -442,6 +442,33 @@ fn stamped(
 
 /// How many queued reports go to the cluster in one proposal.
 const BATCH: usize = 64;
+/// The most bytes of reports one cluster change carries: well under what a
+/// node takes in one message (4 MiB), so that every learner can be sent it.
+const BATCH_BYTES: usize = 1 << 20;
+const _: () = assert!(BATCH_BYTES < virtax_cluster::LARGEST_CHANGE);
+/// The most segments one report of segments given back names: a give-back
+/// of more goes as several reports.
+const GIVEN_BACK_PIECE: usize = 4096;
+
+#[cfg(test)]
+#[path = "real_batch_tests.rs"]
+mod report_batch_tests;
+
+/// The next reports to send as one change, in their order: at most [`BATCH`]
+/// of them and [`BATCH_BYTES`] together, and always the first however large.
+fn batch_of(pending: &mut std::collections::VecDeque<Queued>) -> Vec<Queued> {
+    let mut bytes = 0;
+    let mut taken = 0;
+    for report in pending.iter().take(BATCH) {
+        let size = prost::Message::encoded_len(&report.reported);
+        if taken > 0 && bytes + size > BATCH_BYTES {
+            break;
+        }
+        bytes += size;
+        taken += 1;
+    }
+    pending.drain(..taken).collect()
+}
 
 /// How many places one set of grants carries at most.
 const SET: usize = 64;
@@ -514,12 +541,20 @@ fn split(set: Queued) -> Vec<Queued> {
 /// Proposes `reports`, stamped in order: one alone as it is, several as one
 /// change the cluster applies one after another. Answers what each came to,
 /// in the same order.
+/// The cluster refused a change for its size: it is never proposed again as
+/// it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TooLarge {
+    size: usize,
+    most: usize,
+}
+
 async fn propose_in_order(
     proposer: &virtax_cluster::proposer::Proposer,
     repository: &virtax_cluster::repository::Repository,
     stamped: Vec<cluster::Reported>,
     trace: Option<virtax_program::TraceContext>,
-) -> Vec<Option<virtax_cluster::apply::Outcome>> {
+) -> Result<Vec<Option<virtax_cluster::apply::Outcome>>, TooLarge> {
     let count = stamped.len();
     let change = match <[cluster::Reported; 1]>::try_from(stamped) {
         Ok([one]) => cluster::change::Change::Reported(one),
@@ -534,6 +569,9 @@ async fn propose_in_order(
                 repository.reached(at).await;
                 break outcome;
             }
+            Err(virtax_cluster::NotProposed::TooLarge { size, most }) => {
+                return Err(TooLarge { size, most });
+            }
             Err(error) => {
                 tracing::debug!(%error, count, "proposing again");
                 tokio::time::sleep(AGAIN).await;
@@ -541,9 +579,72 @@ async fn propose_in_order(
         }
     };
     if count == 1 {
-        return vec![outcome];
+        return Ok(vec![outcome]);
     }
-    each_outcome(outcome.as_ref(), count)
+    Ok(each_outcome(outcome.as_ref(), count))
+}
+
+/// What goes again of a change the cluster refused for its size: a batch as
+/// its two halves, one report of segments given back as its two halves; any
+/// other single report is said and dropped, since it can never be sent.
+fn smaller(mut batch: Vec<Queued>, refused: TooLarge) -> Vec<Queued> {
+    if batch.len() > 1 {
+        let rest = batch.split_off(batch.len() / 2);
+        tracing::warn!(
+            reports = batch.len() + rest.len(),
+            size = refused.size,
+            most = refused.most,
+            "the cluster refused a change of reports for its size: it goes again as two"
+        );
+        batch.extend(rest);
+        return batch;
+    }
+    let Some(report) = batch.pop() else {
+        return Vec::new();
+    };
+    match &report.reported.reported {
+        Some(cluster::reported::Reported::GivenBack(given)) if given.segments.len() > 1 => {
+            tracing::warn!(
+                segments = given.segments.len(),
+                size = refused.size,
+                most = refused.most,
+                "the cluster refused a report of segments given back for its size: it goes again in two parts"
+            );
+            let half = given.segments.len() / 2;
+            [
+                given.segments[..half].to_vec(),
+                given.segments[half..].to_vec(),
+            ]
+            .into_iter()
+            .map(|segments| {
+                let mut part = given.clone();
+                part.segments = segments;
+                let reported = cluster::Reported {
+                    reported: Some(cluster::reported::Reported::GivenBack(part)),
+                    ..report.reported.clone()
+                };
+                Queued {
+                    registered: vec![cluster::Change {
+                        change: Some(cluster::change::Change::Reported(reported.clone())),
+                    }],
+                    reported,
+                    done: None,
+                    trace: report.trace.clone(),
+                }
+            })
+            .collect()
+        }
+        _ => {
+            tracing::error!(report = ?report.reported, size = refused.size, most = refused.most, "the cluster refused a report for its size, and it cannot be said in parts: it is dropped");
+            if let Some(done) = report.done {
+                let _ = done.send(Err(format!(
+                    "the report is {} bytes, over the {} a change may be",
+                    refused.size, refused.most
+                )));
+            }
+            Vec::new()
+        }
+    }
 }
 
 /// What each report of a batch came to, from the batch's own answer.
@@ -613,7 +714,7 @@ async fn report_in_order(
         while held_back.load(std::sync::atomic::Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let batch: Vec<Queued> = pending.drain(..pending.len().min(BATCH)).collect();
+        let batch = batch_of(&mut pending);
         let stamped: Vec<cluster::Reported> = batch
             .iter()
             .map(|report| {
@@ -625,7 +726,15 @@ async fn report_in_order(
             })
             .collect();
         let trace = batch.first().and_then(|report| report.trace.clone());
-        let outcomes = propose_in_order(&proposer, &repository, stamped, trace).await;
+        let outcomes = match propose_in_order(&proposer, &repository, stamped, trace).await {
+            Ok(outcomes) => outcomes,
+            Err(refused) => {
+                for again in smaller(batch, refused).into_iter().rev() {
+                    pending.push_front(again);
+                }
+                continue;
+            }
+        };
         let mut follows = Vec::new();
         for (report, outcome) in batch.into_iter().zip(outcomes) {
             if matches!(outcome, Some(virtax_cluster::apply::Outcome::Refused(_)))
@@ -1067,6 +1176,22 @@ impl Cluster for Real {
     }
 
     fn register(&self, change: Change) {
+        if let Change::GivenBack {
+            layer,
+            segments,
+            by,
+        } = &change
+            && segments.len() > GIVEN_BACK_PIECE
+        {
+            for piece in segments.chunks(GIVEN_BACK_PIECE) {
+                self.register(Change::GivenBack {
+                    layer: layer.clone(),
+                    segments: piece.to_vec(),
+                    by: by.clone(),
+                });
+            }
+            return;
+        }
         match reported::reporting(&change) {
             Reporting::Reported(reported) => self.propose(reported),
             Reporting::Lacking(what) => {

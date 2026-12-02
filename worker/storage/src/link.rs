@@ -20,15 +20,16 @@ struct Waiting {
     answer: SyncSender<crate::answered::To>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Served {
-    Warm,
-    Dropped,
-}
-
+/// What the storage server has told the worker that a worker opening the
+/// link again must hear again. A volume dropped here is forgotten: nothing of
+/// an earlier holding of it is told again, so that a worker restarted after
+/// the volume moved away, or moved away and came back, never reports that
+/// holding's freezes as the volume's present. A drop told while no worker
+/// listened is told once more, to the next worker that opens the link.
 #[derive(Default)]
 struct Said {
-    served: BTreeMap<VolumeName, Served>,
+    warm: BTreeSet<VolumeName>,
+    unheard_drops: BTreeSet<VolumeName>,
     kept: BTreeSet<PointId>,
     fetched: BTreeMap<PointId, (Vec<u8>, Option<SeenFile>)>,
     frozen: BTreeMap<VolumeName, LayerName>,
@@ -42,13 +43,19 @@ struct Said {
 }
 
 impl Said {
-    fn remember(&mut self, told: &Told) {
+    /// Keeps what a worker opening the link again must hear of `told`. Of
+    /// what only the cluster is told (how far a layer is pushed, a disk
+    /// layer whole, segments given back), only what no worker `heard` is
+    /// kept: what was heard is in the cluster already.
+    fn remember(&mut self, told: &Told, heard: bool) {
         match told {
             Told::Warm(volume) => {
-                self.served.insert(volume.clone(), Served::Warm);
+                self.warm.insert(volume.clone());
+                self.unheard_drops.remove(volume);
             }
             Told::Dropped(volume) => {
-                self.served.insert(volume.clone(), Served::Dropped);
+                self.warm.remove(volume);
+                self.frozen.remove(volume);
             }
             Told::Kept(point) => {
                 self.kept.insert(point.clone());
@@ -60,6 +67,9 @@ impl Said {
             Told::Frozen { volume, live } => {
                 self.frozen.insert(volume.clone(), live.clone());
             }
+            Told::Pushed { layer, .. } if heard => {
+                self.pushed.remove(layer);
+            }
             Told::Pushed { layer, through } => {
                 let kept = self.pushed.entry(layer.clone()).or_insert(*through);
                 *kept = (*kept).max(*through);
@@ -67,15 +77,20 @@ impl Said {
             Told::Saving { layer, saved, of } => {
                 self.saving.insert(layer.clone(), (*saved, *of));
             }
+            Told::Whole(AnyLayer::Memory(memory)) => {
+                self.saving.remove(memory);
+                self.whole.insert(AnyLayer::Memory(memory.clone()));
+            }
+            Told::Whole(layer) if heard => {
+                self.whole.remove(layer);
+            }
             Told::Whole(layer) => {
-                if let AnyLayer::Memory(memory) = layer {
-                    self.saving.remove(memory);
-                }
                 self.whole.insert(layer.clone());
             }
             Told::Here(layer) => {
                 self.here.insert(layer.clone());
             }
+            Told::GivenBack { .. } if heard => {}
             Told::GivenBack { layer, segments } => {
                 self.given_back
                     .entry(layer.clone())
@@ -102,10 +117,12 @@ impl Said {
             saved: *saved,
             of: *of,
         });
-        let served = self.served.iter().map(|(volume, served)| match served {
-            Served::Warm => Told::Warm(volume.clone()),
-            Served::Dropped => Told::Dropped(volume.clone()),
-        });
+        let served = self
+            .warm
+            .iter()
+            .cloned()
+            .map(Told::Warm)
+            .chain(self.unheard_drops.iter().cloned().map(Told::Dropped));
         let kept = self.kept.iter().cloned().map(Told::Kept);
         let fetched = self
             .fetched
@@ -215,10 +232,15 @@ impl Link {
             .iter()
             .map(|(question, waiting)| asked(*question, waiting.ask.clone()))
             .chain(state.said.all().map(telling));
+        let mut sent = true;
         for message in repeated {
             if out.send(Ok(message)).is_err() {
+                sent = false;
                 break;
             }
+        }
+        if sent {
+            state.said.unheard_drops.clear();
         }
         if state.talk.replace(Talk { id, out }).is_some() {
             tracing::info!("the worker opened the link again; the earlier conversation is over");
@@ -322,11 +344,27 @@ impl Link {
         }
     }
 
+    /// Forgets what was told of layers this worker no longer keeps, so that a
+    /// worker opening the link again is not told they are here.
+    pub fn forgot(&self, layers: &[crate::engine::LocalLayer]) {
+        let mut state = self.state();
+        for layer in layers {
+            if let crate::engine::LocalLayer::Memory(memory) = layer {
+                state.said.here.remove(memory);
+            }
+            state.said.whole.remove(&AnyLayer::from(layer.clone()));
+        }
+    }
+
     pub fn tell(&self, told: Told) {
         let mut state = self.state();
-        state.said.remember(&told);
-        if let Some(talk) = &state.talk {
-            let _ = talk.out.send(Ok(telling(wire::told(&told))));
+        let heard = state
+            .talk
+            .as_ref()
+            .is_some_and(|talk| talk.out.send(Ok(telling(wire::told(&told)))).is_ok());
+        state.said.remember(&told, heard);
+        if let (Told::Dropped(volume), false) = (&told, heard) {
+            state.said.unheard_drops.insert(volume.clone());
         }
         tracing::debug!(?told, "told the worker");
     }
@@ -374,13 +412,15 @@ impl Link {
             why,
         };
         let mut state = self.state();
-        if remembered == Remembered::Yes {
-            state.said.failed.push(failed.clone());
-        }
-        if let Some(talk) = &state.talk {
-            let _ = talk.out.send(Ok(telling(crate::Told {
-                told: Some(crate::told::Told::Failed(failed)),
-            })));
+        let heard = state.talk.as_ref().is_some_and(|talk| {
+            talk.out
+                .send(Ok(telling(crate::Told {
+                    told: Some(crate::told::Told::Failed(failed.clone())),
+                })))
+                .is_ok()
+        });
+        if remembered == Remembered::Yes && !heard {
+            state.said.failed.push(failed);
         }
     }
 }
@@ -480,3 +520,7 @@ impl crate::storage_link_server::StorageLink for LinkService {
         Ok(Response::new(Box::pin(UnboundedReceiverStream::new(said))))
     }
 }
+
+#[cfg(test)]
+#[path = "link_tests.rs"]
+mod tests;

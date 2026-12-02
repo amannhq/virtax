@@ -792,7 +792,6 @@ async fn a_dropped_volume_is_no_longer_served_and_is_told_dropped() {
     drop(worker);
 
     let mut again = server.talk().await;
-    assert_eq!(again.told().await, dropped);
     again.order(ordered::Order::Drop(virtax_storage::OrderDrop {
         volume: "never-here".to_owned(),
     }));
@@ -1431,7 +1430,7 @@ async fn a_layer_of_memory_and_a_frozen_layer_of_a_disk_go_into_the_pool_and_mem
 }
 
 #[tokio::test]
-async fn an_order_that_cannot_be_carried_out_is_told_failed_and_told_again_on_a_new_link() {
+async fn an_order_that_cannot_be_carried_out_is_told_failed_and_not_again_on_a_new_link() {
     let server = Server::start().await;
     let mut worker = server.talk().await;
     let freeze = Ordered {
@@ -1462,14 +1461,14 @@ async fn an_order_that_cannot_be_carried_out_is_told_failed_and_told_again_on_a_
     drop(worker);
 
     let mut again = server.talk().await;
-    let mut repeated = Vec::new();
-    for _ in 0..2 {
-        let told::Told::Failed(failed) = again.told().await else {
-            panic!("a failure is told again");
-        };
-        repeated.push(failed.order.expect("a failed order"));
+    while let Ok(next) =
+        tokio::time::timeout(std::time::Duration::from_millis(500), again.told()).await
+    {
+        assert!(
+            !matches!(next, told::Told::Failed(_)),
+            "a failure a worker heard is not told to the next one: {next:?}"
+        );
     }
-    assert_eq!(repeated, vec![freeze, unreadable]);
     drop(again);
     server.stop().await;
 }

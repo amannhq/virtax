@@ -135,6 +135,7 @@ mod overtaken;
 mod pages;
 mod pool;
 mod reaching;
+mod refused;
 mod regions;
 mod services;
 mod signed;
@@ -1202,6 +1203,8 @@ struct Here {
     keeping_fails: bool,
     keeping_nothing: bool,
     saving_fails: bool,
+    freezing_fails: bool,
+    refused_freezes: usize,
     refused_keeps: usize,
     unanswered_keeps: usize,
     saves: usize,
@@ -1333,6 +1336,16 @@ impl FakeStorage {
                     })
                     .into_iter()
                     .collect()
+            }
+            O::Freeze(freeze) if self.here.lock().unwrap().freezing_fails => {
+                self.here.lock().unwrap().refused_freezes += 1;
+                vec![told(wire::told::Told::Failed(wire::TellFailed {
+                    order: Some(wire::Ordered {
+                        order: Some(O::Freeze(freeze)),
+                        trace: None,
+                    }),
+                    why: String::from("the layer is already a layer on this worker"),
+                }))]
             }
             O::Freeze(freeze) => {
                 self.here.lock().unwrap().freezes += 1;
