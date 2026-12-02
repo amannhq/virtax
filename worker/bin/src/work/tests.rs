@@ -129,6 +129,7 @@ mod pool;
 mod reaching;
 mod regions;
 mod services;
+mod signed;
 mod stocking;
 mod straight;
 
@@ -307,6 +308,10 @@ struct Held {
     boots: u64,
     called_not_running: usize,
     resumed_not_paused: usize,
+    /// How the machine was built ahead in this vmm, with its memory.
+    prepared: Option<(vmm::AsBuilt, Option<String>)>,
+    /// The state the machine built ahead was given.
+    restored: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -460,6 +465,11 @@ impl States {
 struct StartsOf {
     refusing: std::sync::atomic::AtomicBool,
     asked: std::sync::atomic::AtomicUsize,
+    /// The vmms are of a build that cannot be built ahead for a machine.
+    old: std::sync::atomic::AtomicBool,
+    /// A vmm built ahead refuses the state it is given as one of a machine
+    /// built otherwise.
+    unfit: std::sync::atomic::AtomicBool,
 }
 
 type Starts = Arc<StartsOf>;
@@ -609,6 +619,68 @@ impl Vmm for FakeVmm {
             ));
         }
         self.busy()
+    }
+
+    async fn prepare(
+        &self,
+        request: Request<vmm::PrepareRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        if self.6.old.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Status::unimplemented("this vmm builds no machine ahead"));
+        }
+        let request = request.into_inner();
+        {
+            let mut held = self.0.lock().unwrap();
+            if held.holding.is_some() {
+                return Err(Status::failed_precondition(
+                    "this vmm already has a machine",
+                ));
+            }
+            held.prepared = Some((
+                request.built.unwrap_or_default(),
+                request
+                    .fittings
+                    .as_ref()
+                    .and_then(|fittings| fittings.memory.clone()),
+            ));
+            held.holding = Some((
+                request.machine.unwrap_or_default(),
+                machine::Phase::Stopped.into(),
+            ));
+        }
+        self.busy()
+    }
+
+    async fn restore(
+        &self,
+        request: Request<vmm::RestoreRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        let request = request.into_inner();
+        {
+            let mut held = self.0.lock().unwrap();
+            let Some((built, _)) = held.prepared.clone() else {
+                return Err(Status::failed_precondition("this vmm has no machine"));
+            };
+            if self.6.unfit.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(virtax_program::failure(
+                    tonic::Code::FailedPrecondition,
+                    "the state is of a machine built otherwise than the one prepared",
+                    "virtax.vmm.NotAsBuilt",
+                    &vmm::NotAsBuilt {
+                        prepared: Some(built),
+                    },
+                ));
+            }
+            held.restored = Some(request.state);
+        }
+        match request.paused {
+            Some(true) => self.to(machine::Phase::Paused),
+            Some(false) | None => {
+                self.0.lock().unwrap().ran = true;
+                self.ran_strictly();
+                self.to(machine::Phase::Running)
+            }
+        }
     }
 
     async fn start(
