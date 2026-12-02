@@ -1,5 +1,5 @@
 use serde_json::json;
-use virtax::{Client, Machine, Phase};
+use virtax::{Client, Doing, Machine, Phase};
 use virtax_client::api::cluster::{self as cluster_api, event::What, machine_called_off};
 
 use crate::failure::{Class, Failure};
@@ -122,6 +122,17 @@ impl Arrived {
     }
 }
 
+impl Until {
+    fn called_off_by(self) -> Option<Doing> {
+        match self {
+            Self::Moved => Some(Doing::Move),
+            Self::Phase(Phase::Hibernated) => Some(Doing::Hibernation),
+            Self::Phase(Phase::Running) => Some(Doing::Start),
+            Self::Phase(_) => None,
+        }
+    }
+}
+
 fn arrived(machine: &Machine, until: Until) -> bool {
     match until {
         Until::Phase(wanted) => machine.phase == wanted,
@@ -133,14 +144,18 @@ fn arrived(machine: &Machine, until: Until) -> bool {
 
 fn called_off(machine: &str, off: &cluster_api::MachineCalledOff) -> Failure {
     let doing = match off.doing() {
-        machine_called_off::Doing::Move => "move",
-        machine_called_off::Doing::Hibernation => "hibernation",
-        machine_called_off::Doing::Start => "start",
+        machine_called_off::Doing::Move => Doing::Move,
+        machine_called_off::Doing::Hibernation => Doing::Hibernation,
+        machine_called_off::Doing::Start => Doing::Start,
     };
+    called_off_as(machine, doing, off.why.clone())
+}
+
+fn called_off_as(machine: &str, doing: Doing, why: String) -> Failure {
     Failure::new(Class::Conflict, "the operation was called off")
         .detail("machine", machine)
-        .detail("doing", doing)
-        .detail("why", off.why.clone())
+        .detail("doing", doing.as_str())
+        .detail("why", why)
 }
 
 fn about(what: &What, machine: &str) -> bool {
@@ -170,6 +185,11 @@ impl Following {
         let mut said: Option<String> = None;
         loop {
             let machine = self.client.machines().get(self.machine.as_str()).await?;
+            if let Some(off) = &machine.called_off
+                && until.called_off_by() == Some(off.doing)
+            {
+                return Err(called_off_as(&self.machine, off.doing, off.why.clone()));
+            }
             if arrived(&machine, until) {
                 return Ok(Arrived(machine));
             }

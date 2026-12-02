@@ -29,6 +29,8 @@ pub struct Behaviour {
     pub stuck: bool,
     /// A hibernation, a move or a start is called off with these words.
     pub call_off: Option<String>,
+    /// A move is answered and nothing more: the test changes the machine and tells of it itself.
+    pub quiet: bool,
 }
 
 #[derive(Default)]
@@ -566,6 +568,9 @@ impl m::machine_server::Machine for Fake {
         let behaviour = lock(&self.state.behaviour).clone();
         let state = self.state.clone();
         tokio::spawn(async move {
+            if behaviour.quiet {
+                return;
+            }
             tokio::time::sleep(Duration::from_millis(30)).await;
             if let Some(why) = behaviour.call_off {
                 state.change(&id, |placed| {
