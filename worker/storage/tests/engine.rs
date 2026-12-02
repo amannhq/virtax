@@ -4056,3 +4056,80 @@ fn a_layer_of_memory_or_a_state_is_named_among_the_layers_in_hand_whenever_a_pla
     );
     engine.stop();
 }
+
+struct Noting {
+    inner: Arc<View>,
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl Cluster for Noting {
+    fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>> {
+        self.inner.volume(volume)
+    }
+
+    fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        self.events
+            .lock()
+            .expect("events")
+            .push(format!("asked for {layer}"));
+        self.inner.segment(layer)
+    }
+
+    fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
+        self.inner.layer(layer)
+    }
+
+    fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        self.inner.state(point)
+    }
+
+    fn tell(&self, told: Told) {
+        self.inner.tell(told);
+    }
+}
+
+#[test]
+fn a_keep_that_begins_while_the_layers_in_hand_are_told_asks_for_its_first_place_after_the_tell() {
+    let place = Place::small();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let engine = Engine::new(EngineConfig {
+        node: NodeName::from("worker-0"),
+        local: place.dir.path().join("worker-0"),
+        pools: HashMap::from([(
+            PoolName::from("pool-a"),
+            Arc::clone(&place.pool) as Arc<dyn PoolIo>,
+        )]),
+        chunk: place.chunk,
+        segment: place.segment,
+        cluster: Arc::new(Noting {
+            inner: place.record.view("worker-0"),
+            events: Arc::clone(&events),
+        }),
+        pieces: virtax_storage::engine::PIECES,
+    })
+    .expect("an engine");
+    let point = PointId::from("p-told");
+    thread::scope(|scope| {
+        let keeping = engine
+            .tell_in_hand(|layers| {
+                let keeping = scope.spawn(|| engine.keep_state(&point, &pattern(66, 64 * 1024)));
+                thread::sleep(Duration::from_millis(200));
+                events
+                    .lock()
+                    .expect("events")
+                    .push(format!("told {} layers", layers.len()));
+                keeping
+            })
+            .expect("told");
+        keeping.join().expect("the keep").expect("kept");
+    });
+    let events = events.lock().expect("events").clone();
+    assert!(
+        events
+            .first()
+            .is_some_and(|first| first.starts_with("told")),
+        "the tell comes before the keep's first ask: {events:?}"
+    );
+    assert!(events.iter().any(|event| event.starts_with("asked")));
+    engine.stop();
+}

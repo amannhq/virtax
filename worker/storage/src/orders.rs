@@ -286,7 +286,8 @@ impl Orders {
                 tracing::info!(%layer, "saved");
             }
             Job::Local => {
-                self.link.tell(Told::Local(self.engine.in_hand()?));
+                self.engine
+                    .tell_in_hand(|layers| self.link.tell(Told::Local(layers)))?;
             }
             Job::Forget(layers) => {
                 let refused = self.engine.forget(layers)?;

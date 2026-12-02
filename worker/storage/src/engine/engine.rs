@@ -907,26 +907,21 @@ impl Engine {
     /// and keeps under way are read before what is on this worker's disk, so
     /// a layer whose first place was asked for before the call is among them.
     pub fn in_hand(&self) -> Result<Vec<AnyLayer>, EngineError> {
-        let mut layers: Vec<AnyLayer> = self
-            .memory_work
-            .lock()
-            .map_err(|_| EngineError::Stopped)?
-            .keys()
-            .cloned()
-            .map(AnyLayer::Memory)
-            .collect();
-        layers.extend(
-            self.keeping
-                .lock()
-                .map_err(|_| EngineError::Stopped)?
-                .iter()
-                .cloned()
-                .map(AnyLayer::State),
-        );
+        self.tell_in_hand(|layers| layers)
+    }
+
+    /// Hands [`Engine::in_hand`] to `tell` while no save or keep can begin,
+    /// so that a layer missing from it asks for its first place only after
+    /// `tell` has returned.
+    pub fn tell_in_hand<T>(&self, tell: impl FnOnce(Vec<AnyLayer>) -> T) -> Result<T, EngineError> {
+        let work = self.memory_work.lock().map_err(|_| EngineError::Stopped)?;
+        let keeping = self.keeping.lock().map_err(|_| EngineError::Stopped)?;
+        let mut layers: Vec<AnyLayer> = work.keys().cloned().map(AnyLayer::Memory).collect();
+        layers.extend(keeping.iter().cloned().map(AnyLayer::State));
         layers.extend(self.local_layers()?.into_iter().map(AnyLayer::from));
         let mut seen = HashSet::new();
         layers.retain(|layer| seen.insert(layer.clone()));
-        Ok(layers)
+        Ok(tell(layers))
     }
 
     pub fn local_layers(&self) -> Result<Vec<LocalLayer>, EngineError> {
