@@ -391,6 +391,7 @@ struct Handed {
     saved: Duration,
     dropped: Duration,
     agreed: Duration,
+    held: Duration,
 }
 
 struct Telling {
@@ -1936,18 +1937,21 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let id = MachineId::from(first.machine.as_str());
         let round = first.round;
         let started = Instant::now();
-        self.receive(&id).await?;
-        if round == 0
-            && !first.over.is_empty()
+        let over: BTreeSet<MemoryLayerName> = if round == 0 {
+            first
+                .over
+                .split(',')
+                .filter(|name| !name.is_empty())
+                .map(MemoryLayerName::from)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        self.receive(&id, &over).await?;
+        if !over.is_empty()
             && let Some(receiving) = self.receiving.lock().await.get_mut(&id)
         {
-            receiving.over.extend(
-                first
-                    .over
-                    .split(',')
-                    .filter(|name| !name.is_empty())
-                    .map(MemoryLayerName::from),
-            );
+            receiving.over.extend(over);
         }
         let memory = memory_name(&id);
         let mut bytes = 0;
@@ -2042,7 +2046,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// The machine's regions here for its pages, made over the layers of its
     /// memory the pool has and this worker brought, and mapped into its
     /// memory at their places.
-    async fn receive(self: &Arc<Self>, id: &MachineId) -> anyhow::Result<()> {
+    async fn receive(
+        self: &Arc<Self>,
+        id: &MachineId,
+        over: &BTreeSet<MemoryLayerName>,
+    ) -> anyhow::Result<()> {
         let mut receiving = self.receiving.lock().await;
         if receiving.contains_key(id) {
             return Ok(());
@@ -2063,7 +2071,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             bail!("the cluster does not know the regions of machine {id}'s memory");
         }
         let under = |region: &Region| -> Vec<MemoryLayerName> {
-            region.layers[..region.layers.len().saturating_sub(1)].to_vec()
+            region.layers[..region.layers.len().saturating_sub(1)]
+                .iter()
+                .filter(|layer| !over.contains(*layer))
+                .cloned()
+                .collect()
         };
         let brought = tokio::time::timeout(RECEIVING, async {
             loop {
@@ -2239,7 +2251,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if first.state.is_empty() {
             bail!("the last of machine {id} carries no state");
         }
-        self.receive(&id).await?;
+        self.receive(&id, &BTreeSet::new()).await?;
         let made = started.elapsed();
         let memory = memory_name(&id);
         let state = Saved(first.state.clone());
@@ -2647,6 +2659,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             bail!("a vmm does not hold the taps of {id}: {}", status.message());
         }
         tracing::info!(%id, %from, "a machine is expected here: a vmm holds its taps");
+        let under: Vec<MemoryLayerName> = machine
+            .regions
+            .iter()
+            .flat_map(|region| region.layers[..region.layers.len().saturating_sub(1)].iter())
+            .filter(|layer| self.parts.memory.held(layer).is_err())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         lock(&self.expecting).insert(
             id.clone(),
             Expected {
@@ -2657,6 +2678,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 layers: BTreeSet::new(),
             },
         );
+        if !under.is_empty() {
+            let started = Instant::now();
+            self.bring(Some(id), &under)
+                .await
+                .context("the layers of its memory the pool has are not brought here")?;
+            tracing::info!(%id, layers = under.len(), took_ms = started.elapsed().as_millis(), "the layers of an expected machine's memory the pool has are brought here ahead of its rounds");
+            if let Some(expected) = lock(&self.expecting).get_mut(id) {
+                expected.layers.extend(under);
+            }
+        }
         Ok(())
     }
 
@@ -4416,6 +4447,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         to: &NodeName,
     ) -> anyhow::Result<()> {
         let point = PointId::from(fresh(&id.0));
+        self.progress(id, to, crate::progress::Step::Preparing);
+        let built = self.as_built().await;
         if let Some(mut peer) = self.parts.cluster.peer(to) {
             let since = Instant::now();
             let expected = loop {
@@ -4423,7 +4456,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     .expect(crate::proto::ExpectRequest {
                         machine: id.0.clone(),
                         from: self.shared.node().0,
-                        built: None,
+                        built: built.clone(),
                     })
                     .await;
                 match expected {
@@ -4451,6 +4484,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             return Ok(());
         }
         let still = Instant::now();
+        self.progress(id, to, crate::progress::Step::SwitchingOver);
         tracing::info!(%id, %to, "moving the machine: it is held still");
         let handed = match self.hand_over(id, wanted, to, &point, still).await {
             Ok(handed) => handed,
@@ -4474,6 +4508,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             )
             .await;
         let held = still.elapsed();
+        self.progress(
+            id,
+            to,
+            match &moved_on {
+                Ok(()) => crate::progress::Step::Done {
+                    held_still_ms: u64::try_from(handed.held.as_millis()).unwrap_or(u64::MAX),
+                },
+                Err(error) => crate::progress::Step::Failed {
+                    why: format!("the machine moved but does not run there yet: {error:#}"),
+                },
+            },
+        );
         match &moved_on {
             Ok(()) => tracing::info!(
                 %id,
@@ -4690,6 +4736,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             saved,
             dropped,
             agreed,
+            held: told,
         })
     }
 
@@ -4763,8 +4810,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
         }
+        let regions: Vec<(RegionName, u64, u64)> = held
+            .regions
+            .iter()
+            .map(|region| (region.name.clone(), region.at, region.size))
+            .collect();
         let reader = memory
-            .reader(&memory_name(id))
+            .reading(&memory_name(id), &regions)
             .context("the machine's memory cannot be read to be sent")?;
         let Some(peer) = peer else {
             return self.saved_before_rounds(id, &frozen).await;
@@ -4802,9 +4854,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 sent_bytes = sent.data,
                 zero_bytes = sent.zeros,
                 ms = sent.took.as_millis(),
+                read_us = reader.took().as_micros(),
                 mb_per_s = format!("{:.0}", sent.rate() / 1e6),
                 left_bytes = left,
                 "a round of the move went straight to the other worker"
+            );
+            self.progress(
+                id,
+                to,
+                crate::progress::Step::CopyingMemory {
+                    round,
+                    remaining: left,
+                },
             );
             match next {
                 straight::Next::Round => {
@@ -5015,6 +5076,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         Ok(())
     }
 
+    /// Tells whoever follows the move of `id` to `to` where it stands.
+    fn progress(&self, id: &MachineId, to: &NodeName, step: crate::progress::Step) {
+        crate::progress::told(crate::progress::Moving {
+            machine: id.clone(),
+            from: self.node(),
+            to: to.clone(),
+            step,
+        });
+    }
+
     async fn stay(
         &mut self,
         id: &MachineId,
@@ -5023,6 +5094,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         why: &str,
         point: Option<&PointId>,
     ) {
+        self.progress(
+            id,
+            to,
+            crate::progress::Step::Failed {
+                why: why.to_owned(),
+            },
+        );
         if let Some(network) = &self.parts.network {
             let at = virtax_network::Position(self.parts.cluster.position());
             let mut network = network.lock().expect("the network is not poisoned");
@@ -5398,6 +5476,7 @@ fn assets(boot: &Boot) -> Option<vmm::Assets> {
 mod tests;
 
 mod alter;
+mod built;
 mod straight;
 
 #[cfg(test)]

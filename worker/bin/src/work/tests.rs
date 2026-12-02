@@ -118,6 +118,7 @@ impl crate::proto::workers_server::Workers for TakesPages {
     }
 }
 mod bounded;
+mod brought;
 mod calledoff;
 mod disks;
 mod handover;
@@ -1116,6 +1117,7 @@ struct Here {
     dropped: Vec<String>,
     grown: Vec<(String, u64)>,
     warming_slowly: BTreeSet<String>,
+    bringing_slowly: bool,
     saving_slowly: bool,
     brings: Vec<String>,
     fetches: Vec<String>,
@@ -1156,6 +1158,7 @@ impl FakeStorage {
             O::Warm(warm) => here.warming_slowly.contains(&warm.volume),
             O::Save(_) => here.saving_slowly,
             O::Drop(_) => here.dropping_slowly,
+            O::Bring(_) => here.bringing_slowly,
             _ => false,
         }
     }
