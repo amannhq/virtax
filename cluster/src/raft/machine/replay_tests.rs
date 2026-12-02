@@ -44,6 +44,7 @@ fn entry(index: u64) -> EntryOf<Types> {
             id: format!("n{index}"),
             made: None,
             described: None,
+            range: None,
         }),
         _ => Kind::Drain(proto::DrainNode {
             node: format!("w{}", index - 2),

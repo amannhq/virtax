@@ -51,6 +51,7 @@ fn cluster() -> proto::State {
             id: String::from("n1"),
             made: None,
             described: None,
+            range: None,
         })),
     ));
     state
@@ -155,6 +156,7 @@ fn the_segments_the_old_worker_holds_for_a_moved_machines_disks_go_to_the_worker
         change(Change::MoveMachine(proto::MoveMachine {
             machine: String::from("m1"),
             to: String::from("w2"),
+            held_still_at_most: None,
         })),
     ));
     done::<proto::Noted>(report(

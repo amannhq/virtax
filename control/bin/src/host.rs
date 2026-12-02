@@ -75,6 +75,7 @@ impl Service for Api {
             from: request.from,
             proxy_protocol: request.proxy_protocol,
             described: request.described,
+            wakes: request.wakes,
         }))
         .await
         .map(Response::new)

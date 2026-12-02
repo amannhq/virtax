@@ -254,6 +254,11 @@ impl Serialize for Machine {
         out.maybe("from", self.from.as_ref())?;
         out.maybe("waiting", self.waiting.as_ref())?;
         out.maybe("moving", self.moving.as_ref())?;
+        out.maybe(
+            "heldStillAtMost",
+            self.held_still_at_most
+                .map(|span| u64::try_from(span.as_millis()).unwrap_or(u64::MAX)),
+        )?;
         out.maybe("gently", self.gently.map(Seconds))?;
         out.maybe("calledOff", self.called_off.as_ref())?;
         out.end()
@@ -315,6 +320,7 @@ impl Serialize for Network {
         out.field("labels", &self.labels)?;
         out.field("tags", &self.tags)?;
         out.maybe("made", self.made.map(Time))?;
+        out.maybe("range", self.range.as_ref())?;
         out.end()
     }
 }
@@ -436,6 +442,17 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
             out.field("key", key)
         }
         Invalid::NotIssued { certificate } => out.field("certificate", certificate),
+        Invalid::NotASpan { held_still_at_most } => {
+            out.field("heldStillAtMost", held_still_at_most)
+        }
+        Invalid::NotInAddresses { range, addresses } => {
+            out.field("range", range)?;
+            out.field("addresses", addresses)
+        }
+        Invalid::NotOfTheNetwork { address, range } => {
+            out.field("address", address)?;
+            out.field("range", range)
+        }
         Invalid::Other { .. } => Ok(()),
     }
 }
@@ -512,6 +529,15 @@ fn conflict<M: SerializeMap>(failure: &Conflict, out: &mut Object<M>) -> Result<
         Conflict::CertificateInUse { certificate } => out.field("certificate", certificate),
         Conflict::SecretInUse { secret } => out.field("secret", secret),
         Conflict::StoreInUse { store } => out.field("store", store),
+        Conflict::RangeTaken {
+            range,
+            network,
+            address,
+        } => {
+            out.field("range", range)?;
+            out.maybe("network", network.as_ref())?;
+            out.maybe("address", address.as_ref())
+        }
         Conflict::Other { .. } => Ok(()),
     }
 }
@@ -607,6 +633,7 @@ impl Serialize for Host {
         out.maybe("certificate", self.certificate.as_ref())?;
         out.field("from", &self.from)?;
         out.maybe("proxyProtocol", self.proxy_protocol)?;
+        out.field("wakes", &self.wakes)?;
         out.maybe("dns", self.dns.as_ref())?;
         out.field("resolves", &self.resolves)?;
         out.field("ready", &self.ready)?;

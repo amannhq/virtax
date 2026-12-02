@@ -110,6 +110,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     points: new Map<string, W>(),
     stores: new Map<string, W>(),
     values: new Map<string, Uint8Array>(),
+    set: new Map<string, { seconds: number; nanos: number }>(),
     ports: new Map<string, W>(),
     gateways: new Map<string, W>(),
     hosts: new Map<string, W>(),
@@ -181,6 +182,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
   const seen = (storeId: string, name: string): W => ({
     store: storeId,
     name,
+    ...(state.set.has(`${storeId}/${name}`) ? { set: state.set.get(`${storeId}/${name}`) } : {}),
     used_by: [
       ...[...state.machines.values()]
         .filter((m) => Object.values(m["inside"]?.["environment"]?.["env"] ?? {}).some((value: any) => value?.["secret"]?.["store"] === storeId && value["secret"]["name"] === name))
@@ -491,7 +493,12 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       }),
 
     "Network.Create": ({ request }) => {
-      const network = { id: newId("net"), ...describedOf(request), made: now() };
+      const range: string | undefined = request["range"] ?? undefined;
+      if (range !== undefined) {
+        const taken = [...state.networks.values()].find((other) => other["range"] !== undefined && overlap(other["range"], range));
+        if (taken !== undefined) throw new Failed("conflict", "the range shares addresses with another network's range, or holds an address a net already has", { range, network: taken["id"] });
+      }
+      const network = { id: newId("net"), ...describedOf(request), made: now(), ...(range !== undefined ? { range } : {}) };
       state.networks.set(network.id, network);
       happen({ network_created: { network: network.id } });
       return network;
@@ -662,6 +669,8 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return point;
     },
     "Machine.Move": ({ request }) => {
+      const span = request["held_still_at_most"];
+      if (span !== undefined && span !== null && Number(span) <= 0) throw new Failed("invalid", "the longest a machine may be held still is more than nothing", { held_still_at_most: Number(span) });
       const m = machine(request["machine"]);
       running(m, "PHASE_RUNNING");
       const to = request["to"] ?? (m["on"] === "worker-1" ? "worker-2" : "worker-1");
@@ -739,7 +748,10 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
 
     "Secret.CreateStore": ({ request }) => {
       const made = { id: newId("sto"), secrets: Object.keys(request["secrets"] ?? {}), ...describedOf(request), made: now() };
-      for (const [name, value] of Object.entries(request["secrets"] ?? {})) state.values.set(`${made.id}/${name}`, value as Uint8Array);
+      for (const [name, value] of Object.entries(request["secrets"] ?? {})) {
+        state.values.set(`${made.id}/${name}`, value as Uint8Array);
+        state.set.set(`${made.id}/${name}`, now());
+      }
       state.stores.set(made.id, made);
       return made;
     },
@@ -750,11 +762,13 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       const s = store(request["secret"]["store"]);
       if (!s["secrets"].includes(request["secret"]["name"])) s["secrets"].push(request["secret"]["name"]);
       state.values.set(`${s["id"]}/${request["secret"]["name"]}`, request["value"]);
+      state.set.set(`${s["id"]}/${request["secret"]["name"]}`, now());
       return s;
     },
     "Secret.SetAll": ({ request }) => {
       const s = store(request["store"]);
       s["secrets"] = Object.keys(request["secrets"] ?? {});
+      for (const name of s["secrets"]) state.set.set(`${s["id"]}/${name}`, now());
       return s;
     },
     "Secret.Remove": ({ request }) => {
@@ -1046,6 +1060,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
         ...(certificate ? { certificate } : {}),
         from: request["from"]?.["blocks"] ?? [],
         ...(request["proxy_protocol"] !== undefined ? { proxy_protocol: request["proxy_protocol"] } : {}),
+        wakes: Boolean(request["wakes"]),
         ...hostDns(request["hostname"]),
         resolves: true,
         ready: true,
@@ -1217,4 +1232,18 @@ function entryOf(path: string, entry: W): W {
     uid: 1000,
     gid: 1000,
   };
+}
+
+function block(range: string): [number, number] {
+  const [address = "", bits = "32"] = range.split("/");
+  const start = address.split(".").reduce((all, part) => all * 256 + Number(part), 0);
+  const size = 2 ** (32 - Number(bits));
+  const first = start - (start % size);
+  return [first, first + size - 1];
+}
+
+function overlap(one: string, other: string): boolean {
+  const [a, b] = block(one);
+  const [c, d] = block(other);
+  return a <= d && c <= b;
 }

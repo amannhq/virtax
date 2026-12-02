@@ -163,6 +163,8 @@ failures! {
     model::NotSmaller => "virtax.machine.NotSmaller", Invalid, "a disk can be made larger, never smaller";
     model::Mismatch => "virtax.machine.Mismatch", Conflict, "the devices do not line up with the point the machine is to start from";
     model::AddressTaken => "virtax.machine.AddressTaken", Conflict, "another net in the cluster has the address";
+    model::NotOfTheNetwork => "virtax.machine.NotOfTheNetwork", Invalid, "the address is not one of the network's range";
+    model::RangeTaken => "virtax.machine.RangeTaken", Conflict, "the range shares addresses with another network's range, or holds an address a net already has";
     model::NoInit => "virtax.machine.NoInit", Conflict, "nothing of virtax runs inside an efi machine";
     model::NoSuchStore => "virtax.machine.NoSuchStore", Missing, "no such secret store";
     model::NoSuchSecret => "virtax.machine.NoSuchSecret", Missing, "no such secret";
@@ -201,6 +203,8 @@ failures! {
     proto::NotAKey => "virtax.cluster.NotAKey", Invalid, "this is not a public key in OpenSSH's form";
     proto::KeyTwice => "virtax.cluster.KeyTwice", Conflict, "the gateway has this key already";
     proto::NoSuchHost => "virtax.cluster.NoSuchHost", Missing, "no such host";
+    proto::NotHibernated => "virtax.cluster.NotHibernated", Conflict, "the machine is not hibernated, or it is waking already";
+    proto::HostDoesNotWake => "virtax.cluster.HostDoesNotWake", Forbidden, "the host does not wake that machine";
     proto::HostNameTaken => "virtax.cluster.HostNameTaken", Conflict, "another host has this name in DNS";
     proto::Unneeded => "virtax.cluster.Unneeded", Invalid, "a host that passes TLS through has no certificate";
     proto::NoSuchZone => "virtax.cluster.NoSuchZone", Missing, "no such zone";
@@ -522,6 +526,16 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
             Ok(answer)
         }),
         Change::WakeMachine(change) => wake(state, change),
+        Change::WakeForHost(change) => {
+            public::wakes_for(state, &change)?;
+            wake(
+                state,
+                proto::WakeMachine {
+                    machine: change.machine,
+                    on: String::new(),
+                },
+            )
+        }
         Change::CaptureMachine(change) => capture(state, change),
         Change::MoveMachine(change) => move_machine(state, change),
         Change::Switch(change) => switch::switch(state, change),
@@ -876,9 +890,13 @@ fn create_network(state: &mut proto::State, change: proto::CreateNetwork) -> App
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
+    if let Some(range) = &change.range {
+        range_free(state, range)?;
+    }
     let mut network = model::Network {
         id: change.id,
         made: change.made,
+        range: change.range,
         ..Default::default()
     };
     described(&mut network, by);
@@ -1431,6 +1449,103 @@ fn usable_disk(
 
 #[cfg(test)]
 mod address_tests;
+#[cfg(test)]
+mod range_tests;
+#[cfg(test)]
+mod secret_set_tests;
+#[cfg(test)]
+mod wake_for_host_tests;
+
+/// An IPv4 block as its first address and its size.
+fn block_of(block: &str) -> Option<(u32, u32)> {
+    let (address, prefix) = block.split_once('/')?;
+    let address: std::net::Ipv4Addr = address.parse().ok()?;
+    let prefix: u32 = prefix.parse().ok()?;
+    if !(1..=32).contains(&prefix) {
+        return None;
+    }
+    let size = 1u32.checked_shl(32 - prefix).unwrap_or(0);
+    let size = if prefix == 32 { 1 } else { size };
+    Some((u32::from(address) & !(size - 1), size))
+}
+
+fn holds(block: (u32, u32), address: &str) -> bool {
+    address.parse::<std::net::Ipv4Addr>().is_ok_and(|address| {
+        (block.0..block.0.saturating_add(block.1)).contains(&u32::from(address))
+    })
+}
+
+/// The ranges of the networks that have one.
+fn ranges(state: &proto::State) -> Vec<(u32, u32)> {
+    state
+        .networks
+        .iter()
+        .filter_map(|network| block_of(network.range.as_deref()?))
+        .collect()
+}
+
+/// A network may take `range`: it shares no address with another network's
+/// range and holds no address a net already has.
+fn range_free(state: &proto::State, range: &str) -> Result<(), Refusal> {
+    let block =
+        block_of(range).ok_or_else(|| malformed("an IPv4 block for the network's range"))?;
+    let taken = |network: Option<String>, address: Option<String>| -> Refusal {
+        model::RangeTaken {
+            range: String::from(range),
+            network,
+            address,
+        }
+        .into()
+    };
+    for network in &state.networks {
+        if let Some(other) = network.range.as_deref().and_then(block_of)
+            && block.0 < other.0.saturating_add(other.1)
+            && other.0 < block.0.saturating_add(block.1)
+        {
+            return Err(taken(Some(network.id.clone()), None));
+        }
+    }
+    if let Some(address) = state
+        .machines
+        .iter()
+        .flat_map(|machine| nets(machine.shape.as_ref()))
+        .filter_map(|net| net.address.as_deref())
+        .find(|address| holds(block, address))
+    {
+        return Err(taken(None, Some(String::from(address))));
+    }
+    Ok(())
+}
+
+/// A free address of a network's own range.
+fn free_in_range(
+    state: &proto::State,
+    range: &str,
+    claimed: &HashSet<String>,
+    kept: &[String],
+) -> Result<String, Refusal> {
+    let (first, size) =
+        block_of(range).ok_or_else(|| malformed("an IPv4 block for the network's range"))?;
+    let taken: HashSet<&str> = state
+        .machines
+        .iter()
+        .flat_map(|machine| nets(machine.shape.as_ref()))
+        .filter_map(|net| net.address.as_deref())
+        .collect();
+    (0..size)
+        .map(|offset| std::net::Ipv4Addr::from(first + offset).to_string())
+        .find(|candidate| {
+            !taken.contains(candidate.as_str())
+                && !claimed.contains(candidate)
+                && !kept.contains(candidate)
+        })
+        .ok_or_else(|| {
+            proto::NoAddressFree {
+                block: String::from(range),
+            }
+            .into()
+        })
+}
 
 fn free_address(
     state: &proto::State,
@@ -1453,12 +1568,14 @@ fn free_address(
         .flat_map(|machine| nets(machine.shape.as_ref()))
         .filter_map(|net| net.address.as_deref())
         .collect();
+    let ranges = ranges(state);
     (0..size - 3)
         .map(|offset| std::net::Ipv4Addr::from(first + offset).to_string())
         .find(|candidate| {
             !taken.contains(candidate.as_str())
                 && !claimed.contains(candidate)
                 && !kept.contains(candidate)
+                && !ranges.iter().any(|range| holds(*range, candidate))
         })
         .ok_or_else(|| {
             proto::NoAddressFree {
@@ -1501,10 +1618,31 @@ fn placed_device(
             Ok(model::device::Kind::Block(block))
         }
         Some(proto::new_device::Kind::Net(net)) => {
-            network_at(state, &net.network)?;
-            let address = match net.address.as_str() {
-                "" => free_address(state, &net.pick_from, addresses, &net.kept)?,
-                given => String::from(given),
+            let range = state.networks[network_at(state, &net.network)?]
+                .range
+                .clone();
+            let address = match (net.address.as_str(), range) {
+                ("", Some(range)) => free_in_range(state, &range, addresses, &net.kept)?,
+                ("", None) => free_address(state, &net.pick_from, addresses, &net.kept)?,
+                (given, Some(range)) => {
+                    if !block_of(&range).is_some_and(|block| holds(block, given)) {
+                        return Err(model::NotOfTheNetwork {
+                            address: String::from(given),
+                            range,
+                        }
+                        .into());
+                    }
+                    String::from(given)
+                }
+                (given, None) => {
+                    if ranges(state).iter().any(|range| holds(*range, given)) {
+                        return Err(model::AddressTaken {
+                            address: String::from(given),
+                        }
+                        .into());
+                    }
+                    String::from(given)
+                }
             };
             usable_address(state, &address, addresses, &net.kept)?;
             Ok(model::device::Kind::Net(model::NetDevice {
@@ -2177,6 +2315,7 @@ fn move_machine(state: &mut proto::State, change: proto::MoveMachine) -> Applied
     let need = place::Need::of(state.machines[at].shape.as_ref());
     let to = place::on(state, &change.to, need, from.as_deref())?;
     state.machines[at].moving = Some(to);
+    state.machines[at].held_still_at_most = change.held_still_at_most;
     state.machines[at].called_off = None;
     Ok(Answer::of(&state.machines[at]))
 }
@@ -2612,6 +2751,14 @@ fn refers_to_secret(state: &proto::State, secret: &model::SecretRef) -> bool {
             matches!(&value.env_value, Some(model::env_value::EnvValue::Secret(named)) if named == secret)
         }) || environment.files.iter().any(|file| file.secret.as_ref() == Some(secret))
     }) || registries::refers_to(state, secret)
+        || state
+            .certificates
+            .iter()
+            .filter_map(|kept| kept.certificate.as_ref())
+            .any(|certificate| {
+                matches!(&certificate.source, Some(proto::certificate::Source::Secrets(from))
+                    if from.certificate.as_ref() == Some(secret) || from.key.as_ref() == Some(secret))
+            })
 }
 
 fn refers_to_store(state: &proto::State, store: &model::SecretStore) -> bool {
@@ -2662,9 +2809,20 @@ fn create_store(state: &mut proto::State, change: proto::CreateStore) -> Applied
     };
     described(&mut store, by);
     let answer = Answer::of(&store);
+    let set = change
+        .made
+        .map(|made| {
+            change
+                .sealed
+                .keys()
+                .map(|name| (name.clone(), made))
+                .collect()
+        })
+        .unwrap_or_default();
     state.stores.push(proto::KeptStore {
         store: Some(store),
         sealed: change.sealed,
+        set,
     });
     Ok(answer)
 }
@@ -2677,6 +2835,10 @@ fn set_secret(state: &mut proto::State, change: proto::SetSecret) -> Applied {
     let at = store_at(state, &secret.store)?;
     let kept = &mut state.stores[at];
     kept.sealed.insert(secret.name.clone(), change.sealed);
+    match change.made {
+        Some(made) => kept.set.insert(secret.name.clone(), made),
+        None => kept.set.remove(&secret.name),
+    };
     let store = store_mut(kept);
     if !store.secrets.contains(&secret.name) {
         store.secrets.push(secret.name);
@@ -2712,6 +2874,16 @@ fn set_all_secrets(state: &mut proto::State, change: proto::SetAllSecrets) -> Ap
         .into());
     }
     let store = &mut state.stores[at];
+    store.set = change
+        .made
+        .map(|made| {
+            change
+                .sealed
+                .keys()
+                .map(|name| (name.clone(), made))
+                .collect()
+        })
+        .unwrap_or_default();
     store.sealed = change.sealed;
     let store = store_mut(store);
     store.secrets = kept;
@@ -2732,6 +2904,7 @@ fn remove_secret(state: &mut proto::State, change: proto::RemoveSecret) -> Appli
     let at = store_at(state, &secret.store)?;
     let kept = &mut state.stores[at];
     kept.sealed.remove(&secret.name);
+    kept.set.remove(&secret.name);
     let store = store_mut(kept);
     store.secrets.retain(|name| *name != secret.name);
     Ok(Answer::of(store))
@@ -3522,6 +3695,7 @@ mod tests {
                 id: String::from("n1"),
                 made: None,
                 described: named("lan"),
+                range: None,
             })),
         ));
         done::<model::Disk>(apply(
@@ -4503,6 +4677,7 @@ mod tests {
             change(Change::MoveMachine(proto::MoveMachine {
                 machine: String::from("m1"),
                 to: String::from(to),
+                held_still_at_most: None,
             }))
         };
         let here: proto::Placed = done(apply(&mut state, move_to(&on)));
@@ -4705,6 +4880,7 @@ mod tests {
                 id: String::from("n1"),
                 made: None,
                 described: named(&"x".repeat(LIMITS.name + 1)),
+                range: None,
             })),
         ));
         assert_eq!(refusal.code(), tonic::Code::InvalidArgument);

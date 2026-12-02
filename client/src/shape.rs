@@ -1122,6 +1122,7 @@ mod tests {
             labels: HashMap::from([("team".into(), "web".into())]),
             tags: Vec::new(),
             made: Some(at()),
+            held_still_at_most: None,
         }
     }
 
@@ -1870,6 +1871,7 @@ mod tests {
             labels: HashMap::new(),
             tags: Vec::new(),
             made: None,
+            wakes: false,
         };
         let shaped = answer(&host, "virtax.cluster.Host");
         assert_eq!(

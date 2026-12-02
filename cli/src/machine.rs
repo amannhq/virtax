@@ -776,6 +776,12 @@ pub struct Move {
         add = completion::thing(Thing::Node)
     )]
     pub to: Option<String>,
+    #[arg(
+        long,
+        value_parser = words::brief,
+        help = "the longest the machine may be held still for the switch, such as 50ms; what the cluster is set to, unless given"
+    )]
+    pub held_still_at_most: Option<std::time::Duration>,
     #[command(flatten)]
     pub waits: Waits,
 }
@@ -791,6 +797,9 @@ impl Move {
         let mut moving = client.machine(self.machine).move_();
         if let Some(to) = self.to {
             moving = moving.to(to);
+        }
+        if let Some(span) = self.held_still_at_most {
+            moving = moving.held_still_at_most(span);
         }
         let machine = moving.await?;
         let Some(following) = following else {

@@ -179,6 +179,7 @@ message Change {
     NodeHeld node_held = 111;
     CertificateOrdered certificate_ordered = 112;
     Switch switch = 113;
+    WakeForHost wake_for_host = 114;
     SetOwnNames set_own_names = 97;
     GivenCertificate given_certificate = 84;
     IssueCertificate issue_certificate = 85;
@@ -227,6 +228,9 @@ message Placed {
   optional string moving = 15;
   optional uint64 gently = 16;
   optional LastCalledOff called_off = 18;
+  // The longest the machine may be held still for the switch of the move
+  // under way, in milliseconds, when the move asked for a span of its own.
+  optional uint64 held_still_at_most = 19;
 }
 
 // The last move or hibernation of a machine that was called off, why and
@@ -328,6 +332,9 @@ message ImageLayer {
 message KeptStore {
   virtax.machine.SecretStore store = 1;
   map<string, bytes> sealed = 2;
+  // When each secret's value was last set; a secret set before this was kept
+  // has none.
+  map<string, google.protobuf.Timestamp> set = 3;
 }
 
 message KeptKey {

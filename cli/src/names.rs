@@ -154,6 +154,11 @@ pub struct Create {
         help = "start each connection to the machine with the PROXY protocol's header"
     )]
     proxy_protocol: bool,
+    #[arg(
+        long,
+        help = "wake the machine when a connection arrives for the host while it is hibernated"
+    )]
+    wakes: bool,
 }
 
 impl Create {
@@ -176,6 +181,9 @@ impl Create {
         }
         if self.proxy_protocol {
             create = create.proxy_protocol();
+        }
+        if self.wakes {
+            create = create.wakes();
         }
         let host = described!(create, &self.describe).await?;
         cx.out.answer(answer(&host), host_item(&host_seen(&host)));
@@ -604,6 +612,7 @@ fn host_seen(host: &virtax::Host) -> HostSeen {
         certificate: host.certificate.as_ref().map(ToString::to_string),
         from: host.from.clone(),
         proxy_protocol: host.proxy_protocol.unwrap_or(false),
+        wakes: host.wakes,
         dns: match &host.dns {
             Some(virtax::HostDns::Cluster { zone }) => Dns::Cluster {
                 zone: zone.to_string(),
@@ -662,6 +671,7 @@ pub struct HostSeen {
     pub certificate: Option<String>,
     pub from: Vec<String>,
     pub proxy_protocol: bool,
+    pub wakes: bool,
     pub dns: Dns,
     pub ready: bool,
     pub labels: BTreeMap<String, String>,
@@ -686,6 +696,7 @@ pub fn host_item(host: &HostSeen) -> View {
             ("Certificate", host.certificate.clone().into()),
             ("From", shown::allowed(&host.from).into()),
             ("PROXY protocol", shown::yes(host.proxy_protocol).into()),
+            ("Wakes", shown::yes(host.wakes).into()),
             ("DNS", dns(host).into()),
             ("Ready", shown::yes(host.ready).into()),
             ("Labels", shown::labelled(&host.labels).into()),
