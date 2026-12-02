@@ -17,6 +17,14 @@ use crate::state::{
     Volume,
 };
 
+/// How many of this worker's reports may be on their way before the writes of
+/// disks that exist already wait for more room: at tonight's peak a worker
+/// granted 44 places a second while the cluster agreed reports at about 25 a
+/// second, so 500 is some 20 seconds behind. Beyond it, more of a disk's
+/// pushes only make the pile longer; what a machine waits on (memory, a
+/// point's state, a disk being made) never waits for it.
+pub(crate) const PILE: usize = 500;
+
 /// How often a report proposed at once is tried before it is given up.
 const NOW_TRIES: u32 = 20;
 const AGAIN: Duration = Duration::from_secs(1);
@@ -315,6 +323,23 @@ impl Real {
     pub fn hold_reports_back(&self, held: bool) {
         self.held_back
             .store(held, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Waits while more than [`PILE`] of this worker's reports are on their
+    /// way, before a disk that exists already is granted one more place.
+    async fn while_reports_pile_up(&self, layer: &AnyLayer) {
+        let repository = self.cluster.repository();
+        if repository.pending() <= PILE {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let pending = repository.pending();
+        tracing::info!(%layer, pending, "a disk's writes wait while this worker's reports pile up");
+        let mut changes = self.changed.subscribe();
+        while repository.pending() > PILE {
+            let _ = tokio::time::timeout(Duration::from_millis(100), changes.changed()).await;
+        }
+        tracing::info!(%layer, waited_ms = started.elapsed().as_millis(), "a disk's writes go on");
     }
 
     /// What a grant needs of the agreed state as it is now, made once for
@@ -811,6 +836,9 @@ impl Cluster for Real {
     }
 
     async fn grant(&self, layer: &AnyLayer) -> Result<Placed, Refused> {
+        if self.agreed().writes_of_an_existing_disk(layer) {
+            self.while_reports_pile_up(layer).await;
+        }
         let _turn = self.granting.lock().await;
         // A place is free for a grant only if the AGREED state does not hold
         // it and this worker has not granted it. A place this worker granted
