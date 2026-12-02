@@ -89,6 +89,52 @@ fn kind(dev: BorrowedFd<'_>, device: &str) -> io::Result<Kind> {
 }
 
 fn fresh(device: &str, dev: BorrowedFd<'_>, kind: Kind) -> io::Result<OwnedFd> {
+    match by_path(device, kind) {
+        Ok(mounted) => Ok(mounted),
+        Err(error) => {
+            tracing::warn!(device, %error, "cannot mount the disk by its path; mounting it by its name");
+            by_name(device, dev, kind)
+        }
+    }
+}
+
+fn done(result: libc::c_int) -> io::Result<()> {
+    match result {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Mounts `device` from `/dev/{device}`, so that the machine reads where its
+/// disk is mounted from as a path it can open. The machine's own /dev may not
+/// be there yet, so it is mounted from a thread whose root is a small tree of
+/// its own with the devices at /dev.
+fn by_path(device: &str, kind: Kind) -> io::Result<OwnedFd> {
+    let source = format!("/dev/{device}");
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                // SAFETY: unshare(CLONE_FS) gives this thread alone its own root and working directory.
+                done(unsafe { libc::unshare(libc::CLONE_FS) })?;
+                let root = mount::detached("tmpfs")?;
+                // SAFETY: fchdir to the open tmpfs, which only this thread's lookups start from.
+                done(unsafe { libc::fchdir(root.as_raw_fd()) })?;
+                // SAFETY: mkdir with a C string, in the tmpfs.
+                done(unsafe { libc::mkdir(c"dev".as_ptr(), 0o755) })?;
+                let devices = mount::detached("devtmpfs")?;
+                mount::attach(devices.as_fd(), c"dev")?;
+                // SAFETY: chroot into the working directory, the tmpfs, for this thread alone.
+                done(unsafe { libc::chroot(c".".as_ptr()) })?;
+                let context = mount::Context::open(kind.name())?;
+                context.set("source", &source)?;
+                context.mount(0)
+            })
+            .join()
+            .unwrap_or_else(|_| Err(other("mounting the disk by its path panicked".into())))
+    })
+}
+
+fn by_name(device: &str, dev: BorrowedFd<'_>, kind: Kind) -> io::Result<OwnedFd> {
     // SAFETY: fchdir to an open directory, so that the device's name is found relative to it.
     if unsafe { libc::fchdir(dev.as_raw_fd()) } < 0 {
         return Err(io::Error::last_os_error());
