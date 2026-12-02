@@ -528,6 +528,21 @@ pub struct Own {
     /// worker for now.
     #[serde(default)]
     pub move_self_check: bool,
+    /// How a machine moves away from this worker: "straight", its memory sent
+    /// to the other worker in rounds while it runs, or "pool", held still and
+    /// handed over through the pool with no rounds; "straight" unless given.
+    /// Read at start.
+    #[serde(default)]
+    pub move_way: MoveWay,
+}
+
+/// How a machine moves away from a worker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MoveWay {
+    #[default]
+    Straight,
+    Pool,
 }
 
 /// How a moving machine's memory is read.
@@ -906,6 +921,22 @@ mod tests {
         assert!(
             toml::from_str::<Configuration>(&format!("{BASE}move_reader = \"vmm\"\n")).is_err(),
             "a reader the worker does not know is refused"
+        );
+    }
+
+    #[test]
+    fn a_worker_moves_machines_straight_unless_told_to_move_them_through_the_pool() {
+        const BASE: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\n\n[own]\nname = \"worker-0\"\nat = \"10.0.0.2\"\n";
+        let plain: Configuration = toml::from_str(BASE).unwrap();
+        assert_eq!(plain.own.move_way, MoveWay::Straight);
+        let pool: Configuration = toml::from_str(&format!("{BASE}move_way = \"pool\"\n")).unwrap();
+        assert_eq!(pool.own.move_way, MoveWay::Pool);
+        let straight: Configuration =
+            toml::from_str(&format!("{BASE}move_way = \"straight\"\n")).unwrap();
+        assert_eq!(straight.own.move_way, MoveWay::Straight);
+        assert!(
+            toml::from_str::<Configuration>(&format!("{BASE}move_way = \"rounds\"\n")).is_err(),
+            "a way the worker does not know is refused"
         );
     }
 
