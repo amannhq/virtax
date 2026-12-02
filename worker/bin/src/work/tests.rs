@@ -28,6 +28,7 @@ mod handover;
 mod hibernation;
 mod lacking;
 mod machines;
+mod pages;
 mod pool;
 mod reaching;
 mod services;
@@ -41,6 +42,8 @@ struct Module {
     layers: BTreeSet<MemoryLayerName>,
     counter: u64,
     written: Vec<u64>,
+    pages: BTreeMap<(String, u64), Vec<u8>>,
+    unmapped: Vec<String>,
 }
 
 #[derive(Default, Clone)]
@@ -129,6 +132,28 @@ impl Memory for FakeMemory {
             under: merged,
             own,
         })
+    }
+
+    fn write(&self, memory: &str, at: u64, data: &[u8]) -> anyhow::Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .pages
+            .insert((memory.to_owned(), at), data.to_vec());
+        Ok(())
+    }
+
+    fn zero(&self, memory: &str, at: u64, len: u64) -> anyhow::Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .pages
+            .insert((memory.to_owned(), at), vec![0; usize::try_from(len)?]);
+        Ok(())
+    }
+
+    fn unmap(&self, memory: &str) {
+        self.0.lock().unwrap().unmapped.push(memory.to_owned());
     }
 
     fn receive(&self, layer: &MemoryLayerName, _: u64) -> anyhow::Result<crate::memory::Received> {
