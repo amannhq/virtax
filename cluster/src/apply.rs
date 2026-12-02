@@ -2765,11 +2765,13 @@ fn noted() -> Applied {
 }
 
 fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
+    let by = reported.by;
     match reported.reported {
         Some(Reported::DiskWaiting(report)) => disk_waiting(state, report),
         Some(Reported::RoomWanted(report)) => room::wanted(state, report),
         Some(Reported::RoomGiven(report)) => room::given_back(state, report),
         Some(Reported::GivenBack(report)) => pool::given_back(state, &report),
+        Some(Reported::Local(local)) => pool::local(state, &by, &local),
         Some(Reported::Dropped(report)) => dropped(state, &report),
         Some(Reported::Transition(transition)) => transitioned(state, transition),
         Some(Reported::Granted(granted)) => {

@@ -284,7 +284,10 @@ pub fn told(told: &Told) -> crate::Told {
             }),
             Told::GivenBack { layer, segments } => {
                 crate::told::Told::GivenBack(crate::TellGivenBack {
-                    layer: layer.as_str().to_owned(),
+                    disk: layer.as_str().to_owned(),
+                    layer: Some(crate::AnyLayer {
+                        kind: Some(crate::any_layer::Kind::Disk(layer.as_str().to_owned())),
+                    }),
                     segments: segments
                         .iter()
                         .map(|(on, at)| crate::Segment {

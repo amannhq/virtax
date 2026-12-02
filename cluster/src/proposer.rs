@@ -365,6 +365,7 @@ fn report_kind(change: &Change) -> Option<&'static str> {
         Some(Reported::RoomGiven(_)) => "RoomGiven",
         Some(Reported::GivenBack(_)) => "GivenBack",
         Some(Reported::Dropped(_)) => "Dropped",
+        Some(Reported::Local(_)) => "Local",
     })
 }
 

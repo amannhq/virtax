@@ -659,6 +659,14 @@ async fn hear<C: Cluster>(
                     cached: disk.cached,
                 }),
                 T::Local(local) => {
+                    cluster.register(Change::Local(
+                        local
+                            .layers
+                            .iter()
+                            .cloned()
+                            .filter_map(|kept| layer(Some(kept)))
+                            .collect(),
+                    ));
                     let layers: Vec<LocalLayer> = local
                         .layers
                         .into_iter()
@@ -754,7 +762,7 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         },
         T::Kept(kept) => Change::Kept(kept.point.into()),
         T::GivenBack(given) => Change::GivenBack {
-            layer: given.layer.into(),
+            layer: layer(given.layer).unwrap_or_else(|| AnyLayer::Disk(given.disk.into())),
             segments: given
                 .segments
                 .into_iter()
@@ -934,6 +942,8 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
 mod answer_tests;
 #[cfg(test)]
 mod dropped_tests;
+#[cfg(test)]
+mod given_back_tests;
 
 #[cfg(test)]
 mod tests {
