@@ -268,6 +268,7 @@ impl From<&Unreachable> for Gone {
         match unreachable {
             Unreachable::NotRunning { .. } => Self::Stopped,
             Unreachable::Unknown(_) | Unreachable::NoAddress(_) => Self::Nowhere,
+            Unreachable::Nothing => Self::Silent,
         }
     }
 }

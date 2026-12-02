@@ -55,6 +55,10 @@ export type Failure = { readonly message: string } & (
   | { class: "invalid"; code: "unneeded-certificate" }
   | { class: "invalid"; code: "over-most"; most: { cpus: number; memory: number } }
   | { class: "invalid"; code: "other-registry"; credential: CredentialId; registry: string; image: string }
+  | { class: "invalid"; code: "not-a-span"; heldStillAtMost: number }
+  | { class: "invalid"; code: "not-in-addresses"; range: string; addresses: string }
+  | { class: "invalid"; code: "not-of-the-network"; address: string; range: string }
+  | { class: "conflict"; code: "range-taken"; range: string; network?: NetworkId; address?: string }
   | { class: "exhausted"; code: "no-room" }
   | { class: "exhausted"; code: "no-free-port"; address?: string }
   | { class: "forbidden"; code: "unproven" }

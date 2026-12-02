@@ -43,20 +43,23 @@ impl Wakes {
     /// at most [`WAKING`]; anything else is answered as this node's view has
     /// it now.
     pub async fn reach(&self, learned: &Learned, host: &Host) -> Result<SocketAddr, Unreachable> {
-        let first = machine::reach(&learned.borrow(), &host.to);
-        match first {
-            Err(Unreachable::NotRunning {
-                phase: Phase::Hibernated,
-                ..
-            }) if host.wakes => {}
-            other => return other,
-        }
-        self.ask(&host.to.machine, &host.id);
+        let first = machine::reach(&learned.borrow(), host.to.as_ref());
+        let to = match (&first, &host.to) {
+            (
+                Err(Unreachable::NotRunning {
+                    phase: Phase::Hibernated,
+                    ..
+                }),
+                Some(to),
+            ) if host.wakes => to,
+            _ => return first,
+        };
+        self.ask(&to.machine, &host.id);
         let mut learned = learned.clone();
         let started = Instant::now();
         let woken = tokio::time::timeout(WAKING, async {
             loop {
-                if let Ok(at) = machine::reach(&learned.borrow_and_update(), &host.to) {
+                if let Ok(at) = machine::reach(&learned.borrow_and_update(), Some(to)) {
                     return Some(at);
                 }
                 if learned.changed().await.is_err() {
@@ -67,11 +70,11 @@ impl Wakes {
         .await;
         match woken {
             Ok(Some(at)) => {
-                tracing::info!(machine = %host.to.machine, host = %host.id, waited_ms = started.elapsed().as_millis(), "a woken machine runs: its held connection goes on");
+                tracing::info!(machine = %to.machine, host = %host.id, waited_ms = started.elapsed().as_millis(), "a woken machine runs: its held connection goes on");
                 Ok(at)
             }
             Ok(None) | Err(_) => {
-                tracing::info!(machine = %host.to.machine, host = %host.id, "the machine did not run within the time a woken machine is waited for");
+                tracing::info!(machine = %to.machine, host = %host.id, "the machine did not run within the time a woken machine is waited for");
                 first
             }
         }

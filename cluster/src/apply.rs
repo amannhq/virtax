@@ -186,6 +186,7 @@ failures! {
     proto::NotWorker => "virtax.cluster.NotWorker", Invalid, "the node is not a worker";
     proto::PoolFull => "virtax.cluster.PoolFull", Exhausted, "the pool has no room left to hand out";
     proto::NotItsWorker => "virtax.cluster.NotItsWorker", Forbidden, "only the worker the machine is on, or is moving to, reports of it";
+    proto::NotSwitched => "virtax.cluster.NotSwitched", Conflict, "the cluster is not as the switch expects it: the machine stays where it is";
     proto::NoSuchKey => "virtax.cluster.NoSuchKey", Missing, "no such API key";
     proto::Malformed => "virtax.cluster.Malformed", Invalid, "the change does not carry what applying it needs";
     proto::NotWaiting => "virtax.cluster.NotWaiting", Missing, "nothing of that is waiting; it may have taken too long";
@@ -537,6 +538,7 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         }
         Change::CaptureMachine(change) => capture(state, change),
         Change::MoveMachine(change) => move_machine(state, change),
+        Change::Switch(change) => switch::switch(state, change),
         Change::ResizeMachine(change) => resize(state, change),
         Change::PlugDevice(change) => plug(state, change),
         Change::UnplugDevice(change) => unplug(state, change),
@@ -1008,6 +1010,7 @@ fn new_disk(
         chain,
         open: None,
         held: None,
+        left: None,
     });
     let answer = Answer::of(&disk);
     state.disks.push(disk);
@@ -1450,6 +1453,8 @@ mod address_tests;
 mod range_tests;
 #[cfg(test)]
 mod secret_set_tests;
+#[cfg(test)]
+mod wake_for_host_tests;
 
 /// An IPv4 block as its first address and its size.
 fn block_of(block: &str) -> Option<(u32, u32)> {
@@ -2257,6 +2262,9 @@ mod move_held_tests;
 
 #[cfg(test)]
 mod stop_tests;
+
+#[cfg(test)]
+mod stuck_move_tests;
 
 fn wake(state: &mut proto::State, change: proto::WakeMachine) -> Applied {
     let at = machine_at(state, &change.machine)?;
@@ -3314,6 +3322,7 @@ fn stop_unstartable(state: &mut proto::State) {
         let machine = &mut state.machines[at];
         machine.set_wanted(Phase::Stopped);
         machine.on = None;
+        machine.moving = None;
         machine.from = None;
         machine.waiting = None;
         machine.called_off = Some(proto::LastCalledOff {
@@ -3462,7 +3471,7 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
             at: None,
         });
     }
-    if to == Phase::Hibernated {
+    if matches!(to, Phase::Hibernated | Phase::Stopped) {
         machine.moving = None;
     }
     if matches!(to, Phase::Hibernated | Phase::Stopped)
@@ -3571,6 +3580,9 @@ mod registries;
 mod room;
 #[cfg(test)]
 mod room_tests;
+mod switch;
+#[cfg(test)]
+mod switch_tests;
 pub use registries::{registry, registry_of};
 #[cfg(test)]
 mod registries_tests;

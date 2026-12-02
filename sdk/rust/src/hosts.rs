@@ -138,6 +138,8 @@ pub struct Host {
     pub from: Vec<String>,
     /// Whether each connection to the machine starts with the PROXY protocol's header, version 2.
     pub proxy_protocol: Option<bool>,
+    /// Whether a connection that arrives while its machine is hibernated wakes the machine.
+    pub wakes: bool,
     /// Who keeps its name in DNS.
     pub dns: Option<HostDns>,
     /// Whether the name resolves, from the outside, to the addresses for hosts.
@@ -164,6 +166,7 @@ impl Host {
             mode: HostMode::from_wire(host.mode()),
             id: host.id.into(),
             hostname: host.hostname,
+            wakes: host.wakes,
             to: host.to.map(|to| HostTarget {
                 machine: to.machine.into(),
                 port: port(to.port),
@@ -189,10 +192,10 @@ impl Host {
     }
 }
 
+/// The blocks, or none when there are none: everyone may connect.
 fn blocks<B: Into<String>>(blocks: impl IntoIterator<Item = B>) -> Option<model::AddressBlocks> {
-    Some(model::AddressBlocks {
-        blocks: blocks.into_iter().map(Into::into).collect(),
-    })
+    let blocks: Vec<String> = blocks.into_iter().map(Into::into).collect();
+    (!blocks.is_empty()).then_some(model::AddressBlocks { blocks })
 }
 
 impl Client {
@@ -417,6 +420,14 @@ impl CreateHost {
     /// address. A machine that does not expect it cannot read the connection.
     pub fn proxy_protocol(mut self) -> Self {
         self.request.proxy_protocol = Some(true);
+        self
+    }
+
+    /// Wakes the machine when a connection arrives for the host while the machine is hibernated: that connection, and
+    /// those that arrive meanwhile, are held and carried to the machine the moment it runs. A stopped or a paused
+    /// machine is left as it is.
+    pub fn wakes(mut self) -> Self {
+        self.request.wakes = Some(true);
         self
     }
 

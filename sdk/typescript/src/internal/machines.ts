@@ -247,6 +247,7 @@ export function machineOut(wire: W): Machine {
     devices,
     on: wire["on"] ?? "",
     ...(present(wire, "moving") && wire["moving"] ? { moving: wire["moving"] } : {}),
+    ...(present(wire, "held_still_at_most") ? { heldStillAtMost: Number(wire["held_still_at_most"]) } : {}),
     phase: phaseOut(wire["phase"]),
     wanted: phaseOut(wire["wanted"]),
     ...(present(wire, "waiting") && wire["waiting"] ? { waiting: wire["waiting"] } : {}),
@@ -383,10 +384,14 @@ export class Machines$ implements Machines {
   async *watch(machine: Ref<Machine>, options: Cancel = {}): AsyncIterable<Machine> {
     const id = ref(machine);
     const events = await this.wire.follow("Cluster", "Events", { machine: inward("machine", id), follow: true }, options);
-    yield await this.get(id);
+    let given = await this.get(id);
+    yield given;
     for await (const event of events) {
       if (event["what"] === "machine_removed" || (event["what"] === "changed" && event["changed"]?.["gone"])) return;
-      yield await this.get(id);
+      const now = await this.get(id);
+      if (JSON.stringify(now) === JSON.stringify(given)) continue;
+      given = now;
+      yield now;
     }
   }
 
@@ -525,9 +530,13 @@ export class Machines$ implements Machines {
   }
 
   move(machine: any, options?: any): Promise<any>;
-  async move(machine: Ref<Machine>, options: { to?: NodeName } & Cancel & Partial<Waiting> = {}): Promise<Machine | Arrival> {
+  async move(machine: Ref<Machine>, options: { to?: NodeName; heldStillAtMost?: number } & Cancel & Partial<Waiting> = {}): Promise<Machine | Arrival> {
     const id = ref(machine);
-    const request = { machine: inward("machine", id), ...(options.to !== undefined ? { to: options.to } : {}) };
+    const request = {
+      machine: inward("machine", id),
+      ...(options.to !== undefined ? { to: options.to } : {}),
+      ...(options.heldStillAtMost !== undefined ? { held_still_at_most: options.heldStillAtMost } : {}),
+    };
     if (options.wait) return this.#arrive(id, () => this.wire.unary("Machine", "Move", request), "moved", "move", options.signal);
     return this.out(await this.wire.unary("Machine", "Move", request, options));
   }

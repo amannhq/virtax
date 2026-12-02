@@ -44,10 +44,10 @@ fn host(wakes: bool) -> Host {
         id: HostId::from("hst_one"),
         hostname: HostName::try_from(String::from("app.example.test")).unwrap(),
         mode: Mode::Pass,
-        to: HostTarget {
+        to: Some(HostTarget {
             machine: MachineId::from("m"),
             port: 80,
-        },
+        }),
         from: None,
         proxy_protocol: false,
         wakes,

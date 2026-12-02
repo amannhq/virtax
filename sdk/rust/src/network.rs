@@ -19,6 +19,9 @@ pub struct Network {
     pub id: NetworkId,
     /// Its name; empty when it was given none.
     pub name: String,
+    /// The addresses its nets are given, as an IPv4 block, when it was made with a range of its own; otherwise each
+    /// net is given one of the cluster's addresses.
+    pub range: Option<String>,
     /// Its labels.
     pub labels: BTreeMap<String, String>,
     /// Its tags.
@@ -32,6 +35,7 @@ impl Network {
         Self {
             id: network.id.into(),
             name: network.name,
+            range: network.range,
             labels: wire::labels(network.labels),
             tags: network.tags,
             made: wire::time(network.made.as_ref()),
@@ -69,6 +73,7 @@ impl Networks {
     pub fn create(&self) -> CreateNetwork {
         CreateNetwork {
             client: self.client.clone(),
+            range: None,
             described: Describing::default(),
         }
     }
@@ -146,16 +151,26 @@ impl NetworkHandle {
 #[must_use = "a network is made only when this is awaited"]
 pub struct CreateNetwork {
     client: Client,
+    range: Option<String>,
     described: Describing,
 }
 
 impl CreateNetwork {
+    /// Gives its nets addresses from this IPv4 block, such as `10.70.4.0/24`, within the addresses the cluster gives
+    /// machines; it may share none with another network's range.
+    pub fn range(mut self, block: impl Into<String>) -> Self {
+        self.range = Some(block.into());
+        self
+    }
+
     describing!();
 }
 
 sends!(CreateNetwork => Network, |this| {
     let request = api::CreateRequest {
-        described: this.described.wire(), range: None, };
+        described: this.described.wire(),
+        range: this.range,
+    };
     let network = this.client.services.network.clone().create(request).await?;
     Ok(Network::from_wire(network.into_inner()))
 });

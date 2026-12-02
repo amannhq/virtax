@@ -259,19 +259,7 @@ impl Service for Api {
     async fn r#move(&self, request: Request<MoveRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
         self.machine(&request.machine)?;
-        let held_still_at_most = match request.held_still_at_most {
-            Some(span) if span <= 0 => {
-                return Err(crate::failure::failure(
-                    tonic::Code::InvalidArgument,
-                    "the longest a machine may be held still is more than nothing",
-                    "virtax.control.machine.NotASpan",
-                    &virtax_control_api::machine::NotASpan {
-                        held_still_at_most: span,
-                    },
-                ));
-            }
-            span => span.and_then(|span| u64::try_from(span).ok()),
-        };
+        let held_still_at_most = held_still(request.held_still_at_most)?;
         self.propose(Change::MoveMachine(MoveMachine {
             machine: request.machine,
             to: request.to.unwrap_or_default(),
@@ -375,3 +363,28 @@ impl Service for Api {
         ))))
     }
 }
+
+/// The longest a move may hold its machine still, as the cluster keeps it:
+/// a span of more than nothing, or none when not asked for.
+pub fn held_still(span: Option<i64>) -> Result<Option<u64>, Status> {
+    match span {
+        None => Ok(None),
+        Some(span) => u64::try_from(span)
+            .ok()
+            .filter(|span| *span > 0)
+            .map(Some)
+            .ok_or_else(|| {
+                crate::failure::failure(
+                    tonic::Code::InvalidArgument,
+                    "the longest a machine may be held still is more than nothing",
+                    "virtax.control.machine.NotASpan",
+                    &virtax_control_api::machine::NotASpan {
+                        held_still_at_most: span,
+                    },
+                )
+            }),
+    }
+}
+
+#[cfg(test)]
+mod held_still_tests;

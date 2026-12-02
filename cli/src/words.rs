@@ -1,4 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
 
 use clap::Args;
 
@@ -156,6 +157,20 @@ pub fn size(word: &str) -> Result<u64, String> {
     amount
         .checked_mul(KIB.pow(power))
         .ok_or_else(|| format!("'{word}' is too large a size"))
+}
+
+pub fn brief(word: &str) -> Result<Duration, String> {
+    let wrong = || format!("'{word}' is not a short span of time, such as 50ms, 250ms or 1s");
+    let (digits, unit) = split_number(word);
+    let amount = number(digits).ok_or_else(wrong)?;
+    match unit {
+        "ms" => Ok(Duration::from_millis(amount)),
+        "s" => amount
+            .checked_mul(1000)
+            .map(Duration::from_millis)
+            .ok_or_else(wrong),
+        _ => Err(wrong()),
+    }
 }
 
 pub fn span(word: &str) -> Result<u64, String> {
@@ -583,3 +598,6 @@ mod tests {
         assert!(bits("").is_err());
     }
 }
+
+#[cfg(test)]
+mod brief_tests;

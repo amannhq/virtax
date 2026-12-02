@@ -102,6 +102,8 @@ interface MachineCommon extends Described {
   /** The last move, hibernation or start of the machine that was called off, why and when. A start is called off when nothing can ever make it happen, as when the point the machine was to carry on from has failed: the machine then rests stopped. It goes as soon as a later move, hibernation or start is asked for. */
   readonly calledOff?: { readonly doing: "move" | "hibernation" | "start"; readonly why: string; readonly at: Date };
   readonly moving?: NodeName;
+  /** While it is moving, when the move asked for a span of its own: the longest it may be held still for the switch, in milliseconds. */
+  readonly heldStillAtMost?: number;
 }
 
 export interface OciMachine extends MachineCommon {
@@ -223,6 +225,7 @@ export interface Machines {
   get(machine: MachineId): Promise<Machine>;
   list(options?: { on?: NodeName; phase?: Phase; kind?: Kind; network?: NetworkId; disk?: DiskId } & Matching): Promise<Machine[]>;
   update: Update<Machine>;
+  /** The machine as it is now, then again each time something of it changes, until it is removed. An event that changes nothing of the machine gives nothing. */
   watch(machine: Ref<Machine>, options?: Cancel): AsyncIterable<Machine>;
   net(machine: Ref<Machine>, name: string): Promise<NetState>;
   block(machine: Ref<Machine>, name: string): Promise<BlockState>;
@@ -252,9 +255,10 @@ export interface Machines {
   capture(machine: EfiMachine, options?: Described): Promise<EfiPoint>;
   capture(machine: Machine | MachineId, options?: Described): Promise<Point>;
 
-  move(machine: Ref<Machine>, options?: { to?: NodeName } & Cancel): Promise<Machine>;
+  /** Moves a running or a paused machine to another worker without stopping it. `heldStillAtMost`, in milliseconds, such as 50, is the longest the machine may be held still for the switch rather than what the cluster is set to: the rounds of the move aim at it, and a switch that cannot be done within it is called off, leaving the machine running where it was. */
+  move(machine: Ref<Machine>, options?: { to?: NodeName; heldStillAtMost?: number } & Cancel): Promise<Machine>;
   /** Moves the machine and waits until it runs, or is paused, where it went ({@link Waiting}). */
-  move(machine: Ref<Machine>, options: { to?: NodeName } & Waiting): Promise<Arrival>;
+  move(machine: Ref<Machine>, options: { to?: NodeName; heldStillAtMost?: number } & Waiting): Promise<Arrival>;
   moving(machine: Ref<Machine>, options?: Cancel): AsyncIterable<MoveProgress>;
 
   /** Gives the machine one more block or net, under the name it has: one call. */

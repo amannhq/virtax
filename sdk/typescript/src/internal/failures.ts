@@ -94,6 +94,10 @@ export const byReason: Record<string, string> = {
   "a machine made from a point takes its kind, its size and what it runs from the point": "not-from-point",
   "the address is not one of the range's": "not-in-range",
   "the name is not in the zone": "not-in-zone",
+  "the longest a machine may be held still is more than nothing": "not-a-span",
+  "the range is not within the addresses the cluster gives machines, or holds the gateway's address": "not-in-addresses",
+  "the address is not one of the network's range": "not-of-the-network",
+  "the range shares addresses with another network's range, or holds an address a net already has": "range-taken",
   "only a certificate from an issuer can be got anew": "not-issued",
   "it is still being made": "not-ready",
   "the point could not be kept, and never becomes ready": "point-failed",
@@ -193,6 +197,10 @@ const known = new Set([
   "needs-person",
   "no-leader",
   "no-provider",
+  "not-a-span",
+  "not-in-addresses",
+  "not-of-the-network",
+  "range-taken",
 ]);
 
 export function kebab(name: string): string {
@@ -209,7 +217,7 @@ function fieldsOf(raw: Record<string, unknown>): Record<string, unknown> {
     } else if (name === "path" && value instanceof Uint8Array) {
       fields[name] = new TextDecoder().decode(value);
     } else if (value !== "" && value !== null && value !== undefined) {
-      fields[name] = value;
+      fields[name.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase())] = value;
     }
   }
   return fields;

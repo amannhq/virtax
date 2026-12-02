@@ -1,19 +1,20 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal, Read};
 use std::path::Path;
 
 use clap::{Args, Subcommand, ValueHint};
 use nix::sys::termios::{self, LocalFlags, SetArg};
 
-use virtax_control_api::secret as api;
-use virtax_machine::proto as model;
+use serde_json::json;
 
 use crate::Ran;
 use crate::about;
 use crate::completion::{self, Thing};
 use crate::cx::Cx;
 use crate::failure::Failure;
-use crate::json;
+use crate::json::Json;
+use crate::machine::answer;
+use crate::making::{described, filtered, redescribed};
 use crate::out::{Item, Status, Table, View};
 use crate::shown;
 use crate::words::{self, Describe, Filter, Redescribe, SecretRef};
@@ -243,14 +244,13 @@ impl Set {
             },
             _ => whole(DASH)?,
         };
-        let request = api::SetRequest {
-            secret: Some(about::secret_ref(&self.secret)),
-            value,
-        };
-        let control = cx.control().await?;
-        let store = control.secret.set(request).await?.into_inner();
-        cx.out
-            .answer(json::of(&store, STORE), holds(&store_seen(&store)));
+        let store = cx
+            .client()
+            .await?
+            .store(self.secret.store.clone())
+            .set(self.secret.name.clone(), value)
+            .await?;
+        cx.out.answer(answer(&store), holds(&store_seen(&store)));
         Ok(0)
     }
 }
@@ -265,14 +265,9 @@ pub struct SetAll {
 
 impl SetAll {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::SetAllRequest {
-            store: self.store,
-            secrets: unordered(self.values.read()?),
-        };
-        let control = cx.control().await?;
-        let store = control.secret.set_all(request).await?.into_inner();
-        cx.out
-            .answer(json::of(&store, STORE), holds(&store_seen(&store)));
+        let values = self.values.read()?;
+        let store = cx.client().await?.store(self.store).set_all(values).await?;
+        cx.out.answer(answer(&store), holds(&store_seen(&store)));
         Ok(0)
     }
 }
@@ -290,13 +285,13 @@ pub struct Remove {
 
 impl Remove {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::RemoveRequest {
-            secret: Some(about::secret_ref(&self.secret)),
-        };
-        let control = cx.control().await?;
-        let store = control.secret.remove(request).await?.into_inner();
-        cx.out
-            .answer(json::of(&store, STORE), holds(&store_seen(&store)));
+        let store = cx
+            .client()
+            .await?
+            .store(self.secret.store.clone())
+            .remove(self.secret.name.clone())
+            .await?;
+        cx.out.answer(answer(&store), holds(&store_seen(&store)));
         Ok(0)
     }
 }
@@ -312,11 +307,11 @@ pub struct Get {
     secret: SecretRef,
 }
 
-fn set_when(seen: &api::SecretSeen) -> Option<String> {
-    crate::cluster::moment(seen.set.as_ref()).map(shown::when)
+fn set_when(seen: &virtax::Secret) -> Option<String> {
+    crate::machine::moment(seen.set).map(shown::when)
 }
 
-fn secret_item(seen: &api::SecretSeen) -> View {
+fn secret_item(seen: &virtax::Secret) -> View {
     View::Item(Item {
         fields: vec![
             ("Store", seen.store.as_str().into()),
@@ -329,14 +324,9 @@ fn secret_item(seen: &api::SecretSeen) -> View {
 
 impl Get {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::GetRequest {
-            secret: Some(about::secret_ref(&self.secret)),
-        };
-        let seen = cx.control().await?.secret.get(request).await?.into_inner();
-        cx.out.answer(
-            json::of(&seen, "virtax.control.secret.SecretSeen"),
-            secret_item(&seen),
-        );
+        let secret = virtax::SecretRef::new(self.secret.store.clone(), self.secret.name.clone());
+        let seen = cx.client().await?.secrets().get(&secret).await?;
+        cx.out.answer(answer(&seen), secret_item(&seen));
         Ok(0)
     }
 }
@@ -347,7 +337,7 @@ pub struct List {
     store: String,
 }
 
-fn secret_table(secrets: &[api::SecretSeen]) -> View {
+fn secret_table(secrets: &[virtax::Secret]) -> View {
     View::Table(Table {
         headings: vec!["NAME", "SET", "USED BY"],
         rows: secrets
@@ -366,11 +356,10 @@ fn secret_table(secrets: &[api::SecretSeen]) -> View {
 
 impl List {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::ListRequest { store: self.store };
-        let answer = cx.control().await?.secret.list(request).await?.into_inner();
+        let secrets = cx.client().await?.secrets().list(self.store).await?;
         cx.out.answer(
-            json::of(&answer, "virtax.control.secret.ListAnswer"),
-            secret_table(&answer.secrets),
+            Json::from(json!({ "secrets": answer(&secrets).value() })),
+            secret_table(&secrets),
         );
         Ok(0)
     }
@@ -386,14 +375,14 @@ pub struct StoreCreate {
 
 impl StoreCreate {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::CreateStoreRequest {
-            secrets: unordered(self.values.read()?),
-            described: Some(about::described(&self.describe)),
-        };
-        let control = cx.control().await?;
-        let store = control.secret.create_store(request).await?.into_inner();
+        let values = self.values.read()?;
+        let mut create = cx.client().await?.secrets().create_store();
+        for (name, value) in values {
+            create = create.secret(name, value);
+        }
+        let store = described!(create, &self.describe).await?;
         cx.out
-            .answer(json::of(&store, STORE), store_item(&store_seen(&store)));
+            .answer(answer(&store), store_item(&store_seen(&store)));
         Ok(0)
     }
 }
@@ -406,14 +395,9 @@ pub struct StoreGet {
 
 impl StoreGet {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let control = cx.control().await?;
-        let store = control
-            .secret
-            .get_store(api::GetStoreRequest { store: self.id })
-            .await?
-            .into_inner();
+        let store = cx.client().await?.secrets().get_store(self.id).await?;
         cx.out
-            .answer(json::of(&store, STORE), store_item(&store_seen(&store)));
+            .answer(answer(&store), store_item(&store_seen(&store)));
         Ok(0)
     }
 }
@@ -426,14 +410,11 @@ pub struct StoreList {
 
 impl StoreList {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::ListStoresRequest {
-            matching: Some(about::matching(&self.filter)),
-        };
-        let control = cx.control().await?;
-        let answer = control.secret.list_stores(request).await?.into_inner();
-        let seen: Vec<StoreSeen> = answer.stores.iter().map(store_seen).collect();
+        let list = filtered!(cx.client().await?.secrets().list_stores(), &self.filter);
+        let stores = list.await?;
+        let seen: Vec<StoreSeen> = stores.iter().map(store_seen).collect();
         cx.out.answer(
-            json::of(&answer, "virtax.control.secret.ListStoresAnswer"),
+            Json::from(json!({ "stores": answer(&stores).value() })),
             store_table(&seen),
         );
         Ok(0)
@@ -450,14 +431,10 @@ pub struct StoreUpdate {
 
 impl StoreUpdate {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let request = api::UpdateStoreRequest {
-            store: self.id,
-            described: Some(about::redescribed(&self.redescribe)),
-        };
-        let control = cx.control().await?;
-        let store = control.secret.update_store(request).await?.into_inner();
+        let update = cx.client().await?.store(self.id).update();
+        let store = redescribed!(update, &self.redescribe).await?;
         cx.out
-            .answer(json::of(&store, STORE), store_item(&store_seen(&store)));
+            .answer(answer(&store), store_item(&store_seen(&store)));
         Ok(0)
     }
 }
@@ -470,32 +447,21 @@ pub struct StoreRemove {
 
 impl StoreRemove {
     async fn run(self, cx: &mut Cx) -> Ran {
-        let control = cx.control().await?;
-        let answer = control
-            .secret
-            .remove_store(api::RemoveStoreRequest { store: self.id })
-            .await?
-            .into_inner();
+        let gone = cx.client().await?.store(self.id).remove_store().await?;
         cx.out.answer(
-            json::of(&answer, "virtax.control.secret.RemoveStoreAnswer"),
-            store_removed(&answer.removed),
+            Json::from(json!({ "removed": gone.as_str() })),
+            store_removed(gone.as_str()),
         );
         Ok(0)
     }
 }
 
-const STORE: &str = "virtax.machine.SecretStore";
-
-fn unordered(values: BTreeMap<String, Vec<u8>>) -> HashMap<String, Vec<u8>> {
-    values.into_iter().collect()
-}
-
-fn store_seen(store: &model::SecretStore) -> StoreSeen {
+fn store_seen(store: &virtax::SecretStore) -> StoreSeen {
     StoreSeen {
-        id: store.id.clone(),
+        id: store.id.to_string(),
         name: about::named(&store.name),
         secrets: store.secrets.clone(),
-        labels: about::sorted(&store.labels),
+        labels: store.labels.clone(),
         tags: store.tags.clone(),
     }
 }

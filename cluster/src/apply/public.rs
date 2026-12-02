@@ -1237,6 +1237,8 @@ mod resolves_tests;
 mod either_tests;
 
 #[cfg(test)]
+mod host_removed_tests;
+#[cfg(test)]
 mod ordered_tests;
 
 pub(super) fn host_resolved(state: &mut proto::State, change: proto::HostResolved) -> Applied {
@@ -1710,6 +1712,11 @@ pub(super) fn forget_machine(state: &mut proto::State, machine: &str) {
     for port in &mut state.ports {
         if port.to.as_ref().is_some_and(|to| to.machine == machine) {
             port.to = None;
+        }
+    }
+    for host in &mut state.hosts {
+        if host.to.as_ref().is_some_and(|to| to.machine == machine) {
+            host.to = None;
         }
     }
     for kept in &mut state.gateways {

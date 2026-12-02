@@ -34,6 +34,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!("{} processors, {}", grown.shape.cpus, grown.shape.memory);
 
     let scratch = client.disks().create(Bytes::gib(5)).name("scratch").await?;
+    client.disk(&scratch.id).ready().await?;
     let with_scratch = operated.add_block(&scratch.id).mount_at("/scratch").await?;
     let name = with_scratch
         .shape
@@ -47,11 +48,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut changes = operated.watch();
     let watching = tokio::spawn(async move {
         while let Some(Ok(now)) = changes.next().await {
-            println!("{} on {:?}, moving to {:?}", now.phase, now.on, now.moving);
+            let on = now
+                .on
+                .map(String::from)
+                .unwrap_or_else(|| "no worker".into());
+            let moving = now
+                .moving
+                .map(|to| format!(", moving to {to}"))
+                .unwrap_or_default();
+            println!("{} on {on}{moving}", now.phase);
         }
     });
     match operated.move_().wait().await? {
-        Arrival::Arrived(now) => println!("moved to {:?}", now.on),
+        Arrival::Arrived(now) => {
+            println!("moved to {}", now.on.map(String::from).unwrap_or_default())
+        }
         Arrival::CalledOff { why, .. } => println!("the move was called off: {why}"),
         Arrival::Overtaken(now) => println!("someone wanted it {} meanwhile", now.wanted),
     }
