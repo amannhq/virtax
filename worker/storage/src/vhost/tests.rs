@@ -880,3 +880,6 @@ fn a_vmm_seen_gone_before_its_connection_ends_has_its_machine_s_memory_let_go_at
     drop(ring.frontend);
     ring.serving.join().unwrap().unwrap();
 }
+
+#[path = "broken.rs"]
+mod broken;
