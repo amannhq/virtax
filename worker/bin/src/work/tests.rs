@@ -882,6 +882,7 @@ struct Here {
     grown: Vec<(String, u64)>,
     warming_slowly: BTreeSet<String>,
     saving_slowly: bool,
+    freezes: usize,
     dropping_slowly: bool,
     keeping_fails: bool,
     keeping_nothing: bool,
@@ -1017,6 +1018,7 @@ impl FakeStorage {
                     .collect()
             }
             O::Freeze(freeze) => {
+                self.here.lock().unwrap().freezes += 1;
                 let old = self
                     .lives
                     .lock()

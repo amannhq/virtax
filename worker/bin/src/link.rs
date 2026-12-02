@@ -800,7 +800,7 @@ pub async fn answer<C: Cluster>(cluster: &C, asked: wire::Asked) -> wire::Answer
                     })
                 }
                 Err(refused) => {
-                    tracing::warn!(question, %refused, "asked for a layer of memory");
+                    tracing::info!(question, %refused, "asked for a layer of memory no segment is granted to yet");
                     To::MissingLayer(wire::NoSuchLayer { layer: name.0 })
                 }
             }
