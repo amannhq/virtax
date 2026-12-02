@@ -46,7 +46,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Arrival::Arrived(fork) => fork,
         other => return Err(format!("the fork did not start: {other:?}").into()),
     };
-    println!("{} carries on from {} on {:?}", fork.id, point.id, fork.on);
+    let on = fork.on.map(String::from).unwrap_or_default();
+    println!("{} carries on from {} on {on}", fork.id, point.id);
 
     for machine in [&fork.id, &source.id] {
         client.machine(machine).stop().force().wait().await?;
