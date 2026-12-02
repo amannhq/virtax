@@ -20,9 +20,9 @@ const READY: RetryPolicy = RetryPolicy::new()
     .backoff(1.5)
     .timeout(Duration::from_secs(300));
 const ISSUED: RetryPolicy = RetryPolicy::new()
-    .initial_delay(Duration::from_secs(1))
-    .backoff(1.5)
-    .timeout(Duration::from_secs(120));
+    .initial_delay(Duration::from_secs(5))
+    .backoff(1.0)
+    .timeout(Duration::from_secs(30 * 60));
 
 pub struct Got {
     pub chain: String,
@@ -93,18 +93,31 @@ fn binding(issuer: &Acme) -> Result<Option<ExternalAccountKey>, String> {
     let Some(account) = &issuer.account else {
         return Ok(None);
     };
-    let text = account.key.as_str().trim();
-    let key = base64::engine::general_purpose::URL_SAFE_NO_PAD
+    let account = account.binding()?;
+    let key = binding_key(account.key.expose()).ok_or_else(|| {
+        format!(
+            "the account binding of issuer {} is not a key in base64",
+            issuer.name.as_str()
+        )
+    })?;
+    Ok(Some(ExternalAccountKey::new(
+        account.key_id.expose().to_owned(),
+        &key,
+    )))
+}
+
+/// The binding's key as the authority wrote it: base64url, padded or not,
+/// as ZeroSSL writes it, or standard base64.
+fn binding_key(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(text.trim_end_matches('='))
         .or_else(|_| base64::engine::general_purpose::STANDARD.decode(text))
-        .map_err(|_| {
-            format!(
-                "the account binding of issuer {} is not a key in base64",
-                issuer.name.as_str()
-            )
-        })?;
-    Ok(Some(ExternalAccountKey::new(account.key_id.clone(), &key)))
+        .ok()
 }
+
+#[cfg(test)]
+mod binding_tests;
 
 static ACCOUNTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
