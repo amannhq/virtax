@@ -1412,7 +1412,7 @@ impl Cluster for Recorded {
         self.local.node()
     }
 
-    fn state(&self) -> State {
+    fn state(&self) -> Arc<State> {
         self.local.state()
     }
 
@@ -1575,7 +1575,7 @@ async fn a_disk_that_waits_for_another_to_make_its_layer_is_neither_resolved_nor
     let cluster = recorded(directory.path());
     let maker = Arc::new(CountingMaker::default());
     let mut worker = maker_worker(directory.path(), cluster.clone(), maker.clone());
-    let mut state = cluster.state();
+    let mut state = State::clone(&cluster.state());
     state.making.insert(
         "dsk_b".into(),
         crate::state::Making {
@@ -1598,7 +1598,7 @@ async fn a_layer_left_half_made_or_whole_without_a_size_fails_its_disk_and_is_no
     let cluster = recorded(directory.path());
     let maker = Arc::new(CountingMaker::default());
     let mut worker = maker_worker(directory.path(), cluster.clone(), maker.clone());
-    let mut state = cluster.state();
+    let mut state = State::clone(&cluster.state());
     for (disk, before) in [("dsk_half", Before::Half), ("dsk_whole", Before::Unsized)] {
         state.making.insert(
             disk.into(),

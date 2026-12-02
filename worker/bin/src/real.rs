@@ -106,6 +106,31 @@ pub struct Real {
     flag_ignored: std::sync::atomic::AtomicBool,
     triggers: Option<crate::triggers::Triggers>,
     sizes: Mutex<BTreeMap<String, u64>>,
+    views: Views,
+    agreed_views: Views,
+}
+
+/// The worker's view last made, and the state of the cluster it was made of.
+type Views = Mutex<Option<(Arc<cluster::State>, Arc<State>)>>;
+
+/// The view of `of`: made by `build` the first time this state of the cluster
+/// is looked at, and shared by every later look until the state moves on.
+fn shared_view(
+    made: &Views,
+    of: Arc<cluster::State>,
+    build: impl FnOnce(&cluster::State) -> State,
+) -> Arc<State> {
+    let mut made = made
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((from, view)) = made.as_ref()
+        && Arc::ptr_eq(from, &of)
+    {
+        return Arc::clone(view);
+    }
+    let view = Arc::new(build(&of));
+    *made = Some((of, Arc::clone(&view)));
+    view
 }
 
 /// What a worker tells the control nodes of itself: its usage, its size, how
@@ -210,6 +235,8 @@ impl Real {
             overcommit: std::sync::OnceLock::new(),
             flag_ignored: std::sync::atomic::AtomicBool::new(false),
             sizes: Mutex::new(BTreeMap::new()),
+            views: Mutex::new(None),
+            agreed_views: Mutex::new(None),
             proof: proof.clone(),
             triggers,
         });
@@ -226,6 +253,12 @@ impl Real {
 
     pub fn cluster(&self) -> &virtax_cluster::Cluster {
         &self.cluster
+    }
+
+    /// The worker's view of `of`, made once for each state of the cluster and
+    /// shared by every caller until the state moves on.
+    fn view_of(&self, made: &Views, of: Arc<cluster::State>) -> Arc<State> {
+        shared_view(made, of, |state| self.view(state))
     }
 
     /// The worker's view of `agreed`, a state of the cluster.
@@ -607,12 +640,14 @@ impl Cluster for Real {
         &self.node
     }
 
-    fn state(&self) -> State {
-        self.view(&self.cluster.repository().state())
+    fn state(&self) -> Arc<State> {
+        let merged = self.cluster.repository().merged();
+        self.view_of(&self.views, merged)
     }
 
-    fn agreed(&self) -> State {
-        self.view(&self.cluster.repository().agreed().1)
+    fn agreed(&self) -> Arc<State> {
+        let (_, agreed) = self.cluster.repository().agreed();
+        self.view_of(&self.agreed_views, agreed)
     }
 
     fn changes(&self) -> watch::Receiver<u64> {
@@ -643,7 +678,7 @@ impl Cluster for Real {
 
     async fn grant(&self, layer: &AnyLayer) -> Result<Placed, Refused> {
         let _turn = self.granting.lock().await;
-        let mut state = self.state();
+        let mut state = State::clone(&self.state());
         let mut granted = self
             .granted
             .lock()
@@ -1474,6 +1509,183 @@ mod tests {
             recorded.pieces_of(&worker_a),
             [started[1].clone()],
             "once the cluster records its pieces, they are what it uses"
+        );
+    }
+
+    /// A cluster as large as a busy worker sees: `machines` machines with a
+    /// disk of three layers each, and `segments` segments spread over them.
+    pub(crate) fn busy_cluster(machines: usize, segments: usize) -> cluster::State {
+        let mut state = cluster::State::default();
+        for index in 0..machines {
+            let disk = format!("dsk_{index:04}");
+            let layers = [
+                format!("img_{index:04}"),
+                format!("lyr_{index:04}_a"),
+                format!("lyr_{index:04}_b"),
+            ];
+            state.volumes.push(cluster::Volume {
+                name: disk.clone(),
+                size: 10 << 30,
+                chain: vec![
+                    ChainLayer {
+                        layer: layers[0].clone(),
+                        is: chain_layer::Is::Frozen.into(),
+                    },
+                    ChainLayer {
+                        layer: layers[1].clone(),
+                        is: chain_layer::Is::Frozen.into(),
+                    },
+                    ChainLayer {
+                        layer: layers[2].clone(),
+                        is: chain_layer::Is::Live.into(),
+                    },
+                ],
+                open: Some(format!("worker-{}", index % 2)),
+                ..Default::default()
+            });
+            for layer in &layers[..2] {
+                state.layers.push(cluster::StoredLayer {
+                    layer: disk_name(layer),
+                    whole: true,
+                    here: Vec::new(),
+                });
+            }
+            state.machines.push(cluster::Placed {
+                id: format!("mch_{index:04}"),
+                on: Some(format!("worker-{}", index % 2)),
+                phase: model::Phase::Running.into(),
+                wanted: model::Phase::Running.into(),
+                shape: Some(model::Shape {
+                    cpus: 2,
+                    memory: 2 << 30,
+                    kind: model::Kind::Oci.into(),
+                    devices: vec![model::Device {
+                        kind: Some(device::Kind::Block(model::BlockDevice {
+                            name: "root".into(),
+                            disk: disk.clone(),
+                            mount_at: None,
+                        })),
+                    }],
+                    ..Default::default()
+                }),
+                inside: Some(model::Inside {
+                    run: Some(model::Run {
+                        command: vec!["/bin/true".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        for index in 0..segments {
+            let machine = index % machines.max(1);
+            let layer = format!("lyr_{machine:04}_{}", ["a", "b"][index % 2]);
+            state.segments.push(cluster::Segment {
+                on: format!("storage-{}", index % 2),
+                at: (index as u64) << 26,
+                r#use: Some(segment::Use::Held(segment::Held {
+                    by: format!("worker-{}", machine % 2),
+                    layer: disk_name(&layer),
+                })),
+            });
+        }
+        state
+    }
+
+    #[test]
+    fn a_busy_cluster_s_view_is_made_once_for_each_change_however_many_machines_look() {
+        const MACHINES: usize = 50;
+        const CHANGES: usize = 10;
+        let fitted = fitted();
+        let mut agreed = busy_cluster(MACHINES, 5000);
+        let made = Mutex::new(None);
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        let once = std::time::Instant::now();
+        drop(from_cluster(&agreed, &fitted));
+        let one_build = once.elapsed();
+        let started = std::time::Instant::now();
+        for change in 0..CHANGES {
+            agreed.segments[change].at += 1 << 40;
+            let state = Arc::new(agreed.clone());
+            let looked = std::time::Instant::now();
+            for _ in 0..MACHINES {
+                let view = shared_view(&made, Arc::clone(&state), |state| {
+                    builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    from_cluster(state, &fitted)
+                });
+                assert_eq!(view.machines.len(), MACHINES);
+            }
+            let pass = looked.elapsed();
+            assert!(
+                pass < one_build * 3 / 2 + Duration::from_millis(2),
+                "{MACHINES} machines looking at change {change} took {pass:?}, one build takes {one_build:?}"
+            );
+        }
+        assert_eq!(
+            builds.load(std::sync::atomic::Ordering::SeqCst),
+            CHANGES,
+            "one view for each change"
+        );
+        println!(
+            "virtax-try: {CHANGES} changes, {MACHINES} machines looking at each: {:?} a change; one build of the view {one_build:?}",
+            started.elapsed() / CHANGES as u32
+        );
+    }
+
+    #[test]
+    #[ignore = "prints how long each part of building a worker's view takes"]
+    fn what_a_worker_s_view_of_a_busy_cluster_costs() {
+        let agreed = busy_cluster(50, 5000);
+        let fitted = fitted();
+        let time = |what: &str, mut work: Box<dyn FnMut()>| {
+            let started = std::time::Instant::now();
+            for _ in 0..20 {
+                work();
+            }
+            println!("virtax-try: {what}: {:?} each", started.elapsed() / 20);
+        };
+        time(
+            "the cluster state cloned",
+            Box::new(|| drop(std::hint::black_box(agreed.clone()))),
+        );
+        time(
+            "the worker's view built",
+            Box::new(|| drop(std::hint::black_box(from_cluster(&agreed, &fitted)))),
+        );
+        let view = from_cluster(&agreed, &fitted);
+        time(
+            "the worker's view cloned",
+            Box::new(|| drop(std::hint::black_box(view.clone()))),
+        );
+        let granted = |at: u64| cluster::Change {
+            change: Some(cluster::change::Change::Reported(cluster::Reported {
+                reported: Some(cluster::reported::Reported::Granted(
+                    cluster::reported::Granted {
+                        granted: Some(cluster::Segment {
+                            on: "storage-0".into(),
+                            at,
+                            r#use: None,
+                        }),
+                        to: disk_name("lyr_0000_b"),
+                        by: "worker-0".into(),
+                    },
+                )),
+                ..Default::default()
+            })),
+        };
+        let pending: Vec<cluster::Change> = (0..100)
+            .map(|index| granted((1 << 40) + (index << 26)))
+            .collect();
+        time(
+            "100 pending reports applied",
+            Box::new(|| {
+                let mut state = agreed.clone();
+                for change in &pending {
+                    let _ = virtax_cluster::apply::apply(&mut state, change.clone());
+                }
+                drop(std::hint::black_box(state));
+            }),
         );
     }
 
