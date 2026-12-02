@@ -2098,6 +2098,9 @@ fn dropped(state: &mut proto::State, report: &proto::reported::Dropped) -> Appli
 mod start_tests;
 
 #[cfg(test)]
+mod move_called_off_tests;
+
+#[cfg(test)]
 mod point_carried_tests;
 
 #[cfg(test)]
@@ -2245,6 +2248,26 @@ fn stayed(state: &mut proto::State, stayed: proto::reported::Stayed) -> Applied 
     if !told {
         return Ok(Answer::of(&*machine));
     }
+    if doing == proto::Doing::Move && !stayed.point.is_empty() {
+        let point = stayed.point.clone();
+        let named = state.points.iter().any(|known| known.id == point)
+            || state.carried.values().any(|hidden| *hidden == point)
+            || state
+                .machines
+                .iter()
+                .any(|machine| machine.from.as_deref() == Some(point.as_str()));
+        if !named {
+            state.taken.retain(|taken| taken.point != point);
+            pool::free(
+                state,
+                &proto::StoredLayerName {
+                    name: Some(proto::stored_layer_name::Name::State(point)),
+                },
+                pool::Release::HeldToo,
+            );
+        }
+    }
+    let machine = &mut state.machines[at];
     let hibernating = doing == proto::Doing::Hibernation && machine.wanted() == Phase::Hibernated;
     if hibernating {
         let phase = machine.phase();
