@@ -72,6 +72,13 @@ impl Memory for FakeMemory {
 
     fn freeze(&self, region: &RegionName, own: &MemoryLayerName) -> anyhow::Result<Made> {
         let mut module = self.0.lock().unwrap();
+        if module
+            .regions
+            .get(region)
+            .is_some_and(|(under, _)| under.len() + 1 >= super::MOST_LAYERS)
+        {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into());
+        }
         let (mut under, old) = module
             .regions
             .remove(region)

@@ -3227,6 +3227,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         to: &NodeName,
     ) -> anyhow::Result<()> {
         for round in 1..=ROUNDS {
+            let deepest = lock(&self.held)
+                .0
+                .get(id)
+                .into_iter()
+                .flat_map(|held| &held.regions)
+                .map(|region| region.under.len() + 1)
+                .max()
+                .unwrap_or(0);
+            if deepest + 2 > MOST_LAYERS {
+                tracing::info!(%id, %to, layers = deepest, "its memory has too many layers for another round: the move goes to the switch");
+                break;
+            }
             let started = Instant::now();
             let (frozen, still) = self.freeze_round(id, wanted).await?;
             let bytes = frozen
