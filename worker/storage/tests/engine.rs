@@ -187,12 +187,11 @@ impl Cluster for View {
             }
         }
         if let Told::GivenBack { layer, segments } = &told {
-            let layer = AnyLayer::Disk(layer.clone());
             for segment in &mut state.segments {
                 let named = segments
                     .iter()
                     .any(|(on, at)| *on == segment.on && *at == segment.at);
-                let held = matches!(&segment.usage, Use::Held { by, layer: held } if *by == self.node && *held == layer);
+                let held = matches!(&segment.usage, Use::Held { by, layer: held } if *by == self.node && held == layer);
                 if named && held {
                     segment.usage = Use::Free;
                 }
@@ -3885,4 +3884,175 @@ fn a_state_whose_keeping_crashed_at_a_header_writes_the_place_as_its_own_and_is_
         place.worker("worker-1").fetch_state(&point).expect("fetch"),
         state
     );
+}
+
+fn sealed_for(place: &Place, layer: &AnyLayer) -> usize {
+    let state = place.record.state.lock().expect("record");
+    state
+        .segments
+        .iter()
+        .filter(
+            |segment| matches!(&segment.usage, Use::Sealed { layer: sealed } if sealed == layer),
+        )
+        .count()
+}
+
+fn source_of(seed: u64, size: u64) -> Source {
+    Source {
+        pages: vec![Pages {
+            from: Bytes(0),
+            size: Bytes(size),
+        }],
+        memory: pattern(seed, size as usize),
+        fail_after: None,
+        reads: AtomicU64::new(0),
+    }
+}
+
+#[test]
+fn places_granted_to_a_layer_of_memory_or_a_state_that_their_writing_did_not_use_are_given_back() {
+    let place = Place::small();
+    let size = 10 * MIB;
+    let engine = place.worker("worker-0");
+    let alone = MemoryLayerName::try_from("alone").expect("a name");
+    engine
+        .save_memory(&alone, &source_of(61, size))
+        .expect("saved alone");
+    let takes = sealed_for(&place, &AnyLayer::Memory(alone));
+    let layer = MemoryLayerName::try_from("granted-more").expect("a name");
+    let any = AnyLayer::Memory(layer.clone());
+    let view = place.record.view("worker-0");
+    for _ in 0..takes + 2 {
+        view.segment(any.clone()).expect("a grant");
+    }
+    engine
+        .save_memory(&layer, &source_of(62, size))
+        .expect("saved");
+    assert_eq!(
+        held_unsealed(&place, &any),
+        0,
+        "no place stays held for the layer"
+    );
+    assert_eq!(
+        sealed_for(&place, &any),
+        takes,
+        "the layer is sealed in as many places as alone"
+    );
+    let point = PointId::from("p-granted-more");
+    let state = AnyLayer::State(point.clone());
+    for _ in 0..3 {
+        view.segment(state.clone()).expect("a grant");
+    }
+    engine
+        .keep_state(&point, &pattern(63, 64 * 1024))
+        .expect("kept");
+    assert_eq!(
+        held_unsealed(&place, &state),
+        0,
+        "no place stays held for the state"
+    );
+    assert_eq!(
+        sealed_for(&place, &state),
+        1,
+        "the state is sealed in one place"
+    );
+    let given: Vec<AnyLayer> = place
+        .record
+        .told()
+        .into_iter()
+        .filter_map(|told| match told {
+            Told::GivenBack { layer, .. } => Some(layer),
+            _ => None,
+        })
+        .collect();
+    assert!(given.contains(&any) && given.contains(&state));
+    engine.stop();
+}
+
+struct Watching {
+    inner: Arc<View>,
+    engine: std::sync::OnceLock<std::sync::Weak<Engine>>,
+    asked: Mutex<Vec<(AnyLayer, bool)>>,
+}
+
+impl Cluster for Watching {
+    fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>> {
+        self.inner.volume(volume)
+    }
+
+    fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        if let Some(engine) = self.engine.get().and_then(std::sync::Weak::upgrade) {
+            let named = engine
+                .in_hand()
+                .expect("the layers in hand")
+                .contains(&layer);
+            self.asked
+                .lock()
+                .expect("asked")
+                .push((layer.clone(), named));
+        }
+        self.inner.segment(layer)
+    }
+
+    fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
+        self.inner.layer(layer)
+    }
+
+    fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        self.inner.state(point)
+    }
+
+    fn tell(&self, told: Told) {
+        self.inner.tell(told);
+    }
+}
+
+#[test]
+fn a_layer_of_memory_or_a_state_is_named_among_the_layers_in_hand_whenever_a_place_is_asked_for_it()
+{
+    let place = Place::small();
+    let watching = Arc::new(Watching {
+        inner: place.record.view("worker-0"),
+        engine: std::sync::OnceLock::new(),
+        asked: Mutex::new(Vec::new()),
+    });
+    let engine = Engine::new(EngineConfig {
+        node: NodeName::from("worker-0"),
+        local: place.dir.path().join("worker-0"),
+        pools: HashMap::from([(
+            PoolName::from("pool-a"),
+            Arc::clone(&place.pool) as Arc<dyn PoolIo>,
+        )]),
+        chunk: place.chunk,
+        segment: place.segment,
+        cluster: Arc::clone(&watching) as Arc<dyn Cluster>,
+        pieces: virtax_storage::engine::PIECES,
+    })
+    .expect("an engine");
+    let _ = watching.engine.set(Arc::downgrade(&engine));
+    let layer = MemoryLayerName::try_from("in-hand").expect("a name");
+    engine
+        .save_memory(&layer, &source_of(64, 10 * MIB))
+        .expect("saved");
+    let point = PointId::from("p-in-hand");
+    engine
+        .keep_state(&point, &pattern(65, 64 * 1024))
+        .expect("kept");
+    let asked = watching.asked.lock().expect("asked").clone();
+    for kind in [AnyLayer::Memory(layer), AnyLayer::State(point)] {
+        assert!(
+            asked.iter().any(|(layer, _)| *layer == kind),
+            "places were asked for {kind}"
+        );
+    }
+    let unnamed: Vec<&AnyLayer> = asked
+        .iter()
+        .filter(|(_, named)| !named)
+        .map(|(layer, _)| layer)
+        .collect();
+    assert!(
+        unnamed.is_empty(),
+        "places were asked for layers not among those in hand: {unnamed:?}"
+    );
+    engine.stop();
 }

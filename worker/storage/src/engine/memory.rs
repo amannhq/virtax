@@ -62,7 +62,7 @@ impl OneSave {
 /// What the pool holds of a layer of memory.
 enum InThePool {
     Nothing(Vec<PoolPlace>),
-    Whole,
+    Whole(Vec<PoolPlace>),
     Begun(BTreeMap<u32, PoolPlace>, Vec<PoolPlace>),
 }
 const MAX_INDEX: u64 = 1 << 30;
@@ -278,10 +278,11 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let _saving = self.working_on(layer, InUse::Saved)?;
         let begun = match self.in_the_pool(layer)? {
-            InThePool::Whole => {
+            InThePool::Whole(strays) => {
                 tracing::info!(%layer, "a layer of memory is whole in the pool already; it is not saved again");
-                self.shared
-                    .tell(Told::Whole(AnyLayer::Memory(layer.clone())));
+                let any = AnyLayer::Memory(layer.clone());
+                self.give_back_unused(&any, &strays);
+                self.shared.tell(Told::Whole(any));
                 return Ok(());
             }
             InThePool::Begun(places, strays) => (places, strays),
@@ -319,7 +320,7 @@ impl Engine {
             return Ok(InThePool::Nothing(strays));
         }
         Ok(match self.whole_index(layer, &places) {
-            Ok(_) => InThePool::Whole,
+            Ok(_) => InThePool::Whole(strays),
             Err(EngineError::NotWhole(_)) => InThePool::Begun(places, strays),
             Err(error) => return Err(error),
         })
@@ -552,6 +553,7 @@ impl Engine {
             took = ?started.elapsed(),
             "a layer of memory is whole in the pool"
         );
+        self.give_back_unused(&any, &std::mem::take(strays));
         self.shared.tell(Told::Whole(any));
         Ok(())
     }
