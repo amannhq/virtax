@@ -230,12 +230,13 @@ function words(type: protobuf.Type, value: Record<string, unknown>): Record<stri
 function detailOf(bytes: string | Buffer | undefined): Detail | undefined {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) return undefined;
   try {
-    const status = statusType.toObject(statusType.decode(bytes)) as { details?: { type_url: string; value: Uint8Array }[] };
+    const status = statusType.toObject(statusType.decode(bytes)) as { details?: { type_url: string; value?: Uint8Array }[] };
     const { root } = protos();
     for (const any of status.details ?? []) {
       const name = any.type_url.slice(any.type_url.lastIndexOf("/") + 1);
       const type = root.lookupType(name);
-      return { type: name, fields: words(type, type.toObject(type.decode(any.value), { longs: Number, enums: String, defaults: true, oneofs: false })) };
+      const value = any.value ?? new Uint8Array();
+      return { type: name, fields: words(type, type.toObject(type.decode(value), { longs: Number, enums: String, defaults: true, oneofs: false })) };
     }
   } catch {}
   return undefined;
