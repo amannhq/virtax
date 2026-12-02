@@ -4,15 +4,21 @@ use std::time::{Duration, SystemTime};
 
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
+use crate::certificates::{Certificate, CertificateSource, Issuer, IssuerFound, IssuerList};
 use crate::disk::{Disk, DiskState, ImageSays};
 use crate::error::{Conflict, Error, Exhausted, Forbidden, Invalid, Missing, Unavailable, Unready};
+use crate::hosts::{Host, HostDns, HostTarget};
 use crate::machine::{
     Block, CalledOff, Device, Egress, Ended, EnvValue, Inside, Machine, Most, Net, Ports, Rule,
     SecretFile, SecretRef, Shape, UsesService, Wanted,
 };
 use crate::network::Network;
 use crate::point::{Point, PointDisk, PointState};
+use crate::ports::{Held, PublicPort, Range, Target};
+use crate::registry::RegistryCredential;
+use crate::secrets::{Secret, SecretStore};
 use crate::units::Bytes;
+use crate::zones::{DnsRecord, Zone};
 
 struct Time(SystemTime);
 
@@ -368,6 +374,9 @@ impl Serialize for Error {
                 Unavailable::NoLeader | Unavailable::NotInApi | Unavailable::Other { .. },
             )
             | Self::Transport(_) => {}
+            Self::Exhausted(Exhausted::NoFreePort { address }) => {
+                out.maybe("address", address.as_ref())?
+            }
             Self::Unavailable(Unavailable::OutcomeUnknown { why }) => out.field("why", why)?,
             Self::Unavailable(Unavailable::NotBuilt { what }) => out.field("what", what)?,
             Self::Unavailable(Unavailable::Unreachable { machine }) => {
@@ -400,6 +409,33 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
             out.field("image", image)
         }
         Invalid::NotWorker { node } => out.field("node", node),
+        Invalid::NotInRange { address } => out.field("address", address),
+        Invalid::NotForPorts { range } => out.field("range", range),
+        Invalid::PortNotGiven { range, port } => {
+            out.field("range", range)?;
+            out.field("port", port)
+        }
+        Invalid::Unneeded { host } => out.maybe("host", host.as_ref()),
+        Invalid::NotInZone { name, zone } => {
+            out.field("name", name)?;
+            out.field("zone", zone)
+        }
+        Invalid::NoIssuer => Ok(()),
+        Invalid::OutsideZones { hostname } | Invalid::CannotProveWildcard { hostname } => {
+            out.field("hostname", hostname)
+        }
+        Invalid::NotCovered {
+            certificate,
+            hostname,
+        } => {
+            out.field("certificate", certificate)?;
+            out.field("hostname", hostname)
+        }
+        Invalid::NotACertificate { certificate, key } => {
+            out.field("certificate", certificate)?;
+            out.field("key", key)
+        }
+        Invalid::NotIssued { certificate } => out.field("certificate", certificate),
         Invalid::Other { .. } => Ok(()),
     }
 }
@@ -415,6 +451,16 @@ fn missing<M: SerializeMap>(failure: &Missing, out: &mut Object<M>) -> Result<()
         Missing::NoSuchSecret { secret } => out.field("secret", secret),
         Missing::NoSuchCredential { credential } => out.field("credential", credential),
         Missing::NoSuchNode { node } => out.field("node", node),
+        Missing::NoSuchRange { range } => out.field("range", range),
+        Missing::NoSuchPort { port } => out.field("port", port),
+        Missing::NoSuchHost { host } => out.field("host", host),
+        Missing::NoSuchZone { zone } => out.field("zone", zone),
+        Missing::NoSuchRecord { name, kind } => {
+            out.field("name", name)?;
+            out.field("kind", kind)
+        }
+        Missing::NoSuchIssuer { issuer } => out.field("issuer", issuer),
+        Missing::NoSuchCertificate { certificate } => out.field("certificate", certificate),
         Missing::Other { .. } => Ok(()),
     }
 }
@@ -453,6 +499,265 @@ fn conflict<M: SerializeMap>(failure: &Conflict, out: &mut Object<M>) -> Result<
         Conflict::NoInit { machine } => out.field("machine", machine),
         Conflict::BootBlockStays { block } => out.field("block", block),
         Conflict::NotDrained { node } => out.field("node", node),
+        Conflict::PortTaken { port, address } => {
+            out.field("port", port)?;
+            out.maybe("address", address.as_ref())
+        }
+        Conflict::HostNameTaken { hostname } => out.field("hostname", hostname),
+        Conflict::ZoneTaken { zone } | Conflict::ZoneInUse { zone } => out.field("zone", zone),
+        Conflict::MadeByCluster { name, kind } => {
+            out.field("name", name)?;
+            out.field("kind", kind)
+        }
+        Conflict::CertificateInUse { certificate } => out.field("certificate", certificate),
+        Conflict::SecretInUse { secret } => out.field("secret", secret),
+        Conflict::StoreInUse { store } => out.field("store", store),
         Conflict::Other { .. } => Ok(()),
+    }
+}
+
+macro_rules! described_fields {
+    ($out:ident, $thing:expr) => {
+        $out.field("name", &$thing.name)?;
+        $out.field("labels", &$thing.labels)?;
+        $out.field("tags", &$thing.tags)?;
+        $out.maybe("made", $thing.made.map(Time))?;
+    };
+}
+
+impl Serialize for Held {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("address", &self.address)?;
+        out.field("by", &self.by)?;
+        out.end()
+    }
+}
+
+impl Serialize for Range {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("name", &self.name)?;
+        out.field("use", &self.used_for)?;
+        out.field("blocks", &self.blocks)?;
+        out.field("held", &self.held)?;
+        out.field("only", &self.only)?;
+        out.end()
+    }
+}
+
+impl Serialize for Target {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("machine", &self.machine)?;
+        out.field("net", &self.net)?;
+        out.field("port", &self.port)?;
+        out.end()
+    }
+}
+
+impl Serialize for PublicPort {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("id", &self.id)?;
+        out.field("range", &self.range)?;
+        out.field("address", &self.address)?;
+        out.field("port", &self.port)?;
+        out.field("protocol", &self.protocol)?;
+        out.maybe("to", self.to.as_ref())?;
+        out.field("from", &self.from)?;
+        described_fields!(out, self);
+        out.end()
+    }
+}
+
+impl Serialize for HostTarget {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("machine", &self.machine)?;
+        out.field("port", &self.port)?;
+        out.end()
+    }
+}
+
+impl Serialize for HostDns {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        match self {
+            Self::Cluster { zone } => {
+                out.field("by", "cluster")?;
+                out.field("zone", zone)?;
+            }
+            Self::Owner { addresses } => {
+                out.field("by", "owner")?;
+                out.field("addresses", addresses)?;
+            }
+        }
+        out.end()
+    }
+}
+
+impl Serialize for Host {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("id", &self.id)?;
+        out.field("hostname", &self.hostname)?;
+        out.field("mode", &self.mode)?;
+        out.maybe("to", self.to.as_ref())?;
+        out.maybe("certificate", self.certificate.as_ref())?;
+        out.field("from", &self.from)?;
+        out.maybe("proxyProtocol", self.proxy_protocol)?;
+        out.maybe("dns", self.dns.as_ref())?;
+        out.field("resolves", &self.resolves)?;
+        out.field("ready", &self.ready)?;
+        described_fields!(out, self);
+        out.end()
+    }
+}
+
+impl Serialize for DnsRecord {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("name", &self.name)?;
+        out.field("kind", &self.kind)?;
+        out.field("values", &self.values)?;
+        out.field("ttl", &Seconds(self.ttl))?;
+        out.field("by", &self.by)?;
+        out.end()
+    }
+}
+
+impl Serialize for Zone {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("id", &self.id)?;
+        out.field("domain", &self.domain)?;
+        out.field("nameServers", &self.name_servers)?;
+        out.field("delegated", &self.delegated)?;
+        out.field("records", &self.records)?;
+        described_fields!(out, self);
+        out.end()
+    }
+}
+
+impl Serialize for Issuer {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        issuer_fields(self, &mut out)?;
+        out.end()
+    }
+}
+
+fn issuer_fields<M: SerializeMap>(issuer: &Issuer, out: &mut Object<M>) -> Result<(), M::Error> {
+    match issuer {
+        Issuer::Ca(ca) => {
+            out.field("kind", "ca")?;
+            out.field("name", &ca.name)?;
+            out.field("certificate", &ca.certificate)?;
+            out.maybe("days", ca.days)
+        }
+        Issuer::Acme(acme) => {
+            out.field("kind", "acme")?;
+            out.field("name", &acme.name)?;
+            out.field("directory", &acme.directory)?;
+            out.maybe("email", acme.email.as_ref())?;
+            if let Some(key_id) = &acme.key_id {
+                out.field("account", &KeyId(key_id))?;
+            }
+            out.field("challenges", &acme.challenges)
+        }
+    }
+}
+
+struct KeyId<'a>(&'a str);
+
+impl Serialize for KeyId<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("keyId", self.0)?;
+        out.end()
+    }
+}
+
+impl Serialize for IssuerFound {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        issuer_fields(&self.issuer, &mut out)?;
+        out.field("default", &self.default)?;
+        out.end()
+    }
+}
+
+impl Serialize for IssuerList {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("issuers", &self.issuers)?;
+        out.maybe("default", self.default.as_ref())?;
+        out.end()
+    }
+}
+
+impl Serialize for CertificateSource {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        match self {
+            Self::Secrets { certificate, key } => {
+                out.field("kind", "secrets")?;
+                out.field("certificate", certificate)?;
+                out.field("key", key)?;
+            }
+            Self::Issuer { issuer } => {
+                out.field("kind", "issuer")?;
+                out.field("issuer", issuer)?;
+            }
+        }
+        out.end()
+    }
+}
+
+impl Serialize for Certificate {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("id", &self.id)?;
+        out.field("hostnames", &self.hostnames)?;
+        out.maybe("source", self.source.as_ref())?;
+        out.field("state", &self.state)?;
+        out.maybe("why", self.why.as_ref())?;
+        out.maybe("expires", self.expires.map(Time))?;
+        described_fields!(out, self);
+        out.end()
+    }
+}
+
+impl Serialize for SecretStore {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("id", &self.id)?;
+        out.field("secrets", &self.secrets)?;
+        described_fields!(out, self);
+        out.end()
+    }
+}
+
+impl Serialize for Secret {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("store", &self.store)?;
+        out.field("name", &self.name)?;
+        out.maybe("set", self.set.map(Time))?;
+        out.field("usedBy", &self.used_by)?;
+        out.end()
+    }
+}
+
+impl Serialize for RegistryCredential {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("id", &self.id)?;
+        out.field("registry", &self.registry)?;
+        out.field("username", &self.username)?;
+        out.maybe("secret", self.secret.as_ref())?;
+        described_fields!(out, self);
+        out.end()
     }
 }

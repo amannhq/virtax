@@ -30,10 +30,14 @@ use virtax_cluster_proto as cluster;
 use virtax_control_api as api;
 use virtax_machine::proto as model;
 
-use crate::ids::{CredentialId, DiskId, MachineId, NetworkId, NodeName, PointId, StoreId};
+use crate::ids::{
+    CertificateId, CredentialId, DiskId, HostId, IssuerName, MachineId, NetworkId, NodeName,
+    PointId, PortId, RangeName, StoreId, ZoneId,
+};
 use crate::machine::{Most, Phase, SecretRef};
 use crate::units::Bytes;
 use crate::words::words;
+use crate::zones::RecordKind;
 
 /// A call that did not do what it was asked: one of the six classes of the control API's failures, or the
 /// connection to the API itself.
@@ -275,6 +279,66 @@ pub enum Invalid {
         /// The node named.
         node: NodeName,
     },
+    /// The address is not one of the range's.
+    NotInRange {
+        /// The address given.
+        address: String,
+    },
+    /// The range's addresses are for hosts, and none of their ports is given out: allocate in a range for ports.
+    NotForPorts {
+        /// The range.
+        range: RangeName,
+    },
+    /// The range never gives out this port.
+    PortNotGiven {
+        /// The range.
+        range: RangeName,
+        /// The port asked for.
+        port: u16,
+    },
+    /// A host that passes TLS through has no certificate.
+    Unneeded {
+        /// The host, when it exists already.
+        host: Option<HostId>,
+    },
+    /// The name is not in the zone.
+    NotInZone {
+        /// The name given.
+        name: String,
+        /// The zone.
+        zone: ZoneId,
+    },
+    /// No certificate and no issuer were given, and the configuration names no default issuer.
+    NoIssuer,
+    /// An issuer that proves over DNS can only get names in the cluster's zones.
+    OutsideZones {
+        /// The name outside them.
+        hostname: String,
+    },
+    /// The certificate does not cover the host's name in DNS.
+    NotCovered {
+        /// The certificate.
+        certificate: CertificateId,
+        /// The host's name.
+        hostname: String,
+    },
+    /// An ACME issuer proving over HTTP cannot get a certificate for a wildcard.
+    CannotProveWildcard {
+        /// The wildcard.
+        hostname: String,
+    },
+    /// The secrets do not hold a certificate and the key that goes with it.
+    NotACertificate {
+        /// The secret meant to hold the certificate.
+        certificate: SecretRef,
+        /// The secret meant to hold its key.
+        key: SecretRef,
+    },
+    /// Only a certificate from an issuer can be got anew.
+    NotIssued {
+        /// The certificate.
+        certificate: CertificateId,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure, such as `virtax.machine.Something`; empty when it sent none.
@@ -307,6 +371,27 @@ impl Invalid {
             }
             Self::OtherRegistry { .. } => "the credential is for another registry than the image's",
             Self::NotWorker { .. } => "the node is not a worker",
+            Self::NotInRange { .. } => "the address is not one of the range's",
+            Self::NotForPorts { .. } => {
+                "the range's addresses are for hosts, and none of their ports is given out"
+            }
+            Self::PortNotGiven { .. } => "the range never gives out this port",
+            Self::Unneeded { .. } => "a host that passes TLS through has no certificate",
+            Self::NotInZone { .. } => "the name is not in the zone",
+            Self::NoIssuer => {
+                "no certificate and no issuer were given, and the configuration names no default issuer"
+            }
+            Self::OutsideZones { .. } => {
+                "an issuer that proves over DNS can only get names in the cluster's zones"
+            }
+            Self::NotCovered { .. } => "the certificate does not cover the host's name in DNS",
+            Self::CannotProveWildcard { .. } => {
+                "an ACME issuer proving over HTTP cannot get a certificate for a wildcard"
+            }
+            Self::NotACertificate { .. } => {
+                "the secrets do not hold a certificate and the key that goes with it"
+            }
+            Self::NotIssued { .. } => "only a certificate from an issuer can be got anew",
             Self::Other { reason, .. } => reason,
         }
     }
@@ -334,6 +419,31 @@ impl fmt::Display for Invalid {
                 .field("registry", registry)
                 .field("image", image),
             Self::NotWorker { node } => Said::new(self.reason()).field("node", node),
+            Self::NotInRange { address } => Said::new(self.reason()).field("address", address),
+            Self::NotForPorts { range } => Said::new(self.reason()).field("range", range),
+            Self::PortNotGiven { range, port } => Said::new(self.reason())
+                .field("range", range)
+                .field("port", port),
+            Self::Unneeded { host } => Said::new(self.reason()).maybe("host", host.as_ref()),
+            Self::NotInZone { name, zone } => Said::new(self.reason())
+                .field("name", name)
+                .field("zone", zone),
+            Self::NoIssuer => Said::new(self.reason()),
+            Self::OutsideZones { hostname } | Self::CannotProveWildcard { hostname } => {
+                Said::new(self.reason()).field("hostname", hostname)
+            }
+            Self::NotCovered {
+                certificate,
+                hostname,
+            } => Said::new(self.reason())
+                .field("certificate", certificate)
+                .field("hostname", hostname),
+            Self::NotACertificate { certificate, key } => Said::new(self.reason())
+                .field("certificate", certificate)
+                .field("key", key),
+            Self::NotIssued { certificate } => {
+                Said::new(self.reason()).field("certificate", certificate)
+            }
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -389,6 +499,43 @@ pub enum Missing {
         /// The name given.
         node: NodeName,
     },
+    /// No such range.
+    NoSuchRange {
+        /// The name given.
+        range: RangeName,
+    },
+    /// No such public port.
+    NoSuchPort {
+        /// The id given.
+        port: PortId,
+    },
+    /// No such host.
+    NoSuchHost {
+        /// The id given.
+        host: HostId,
+    },
+    /// No such zone.
+    NoSuchZone {
+        /// The id given.
+        zone: ZoneId,
+    },
+    /// The zone has no such record.
+    NoSuchRecord {
+        /// The record's name.
+        name: String,
+        /// Its kind.
+        kind: RecordKind,
+    },
+    /// The configuration has no such issuer.
+    NoSuchIssuer {
+        /// The name given.
+        issuer: IssuerName,
+    },
+    /// No such certificate.
+    NoSuchCertificate {
+        /// The id given.
+        certificate: CertificateId,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -412,6 +559,13 @@ impl Missing {
             Self::NoSuchSecret { .. } => "no such secret",
             Self::NoSuchCredential { .. } => "no such registry credential",
             Self::NoSuchNode { .. } => "no such node",
+            Self::NoSuchRange { .. } => "no such range",
+            Self::NoSuchPort { .. } => "no such public port",
+            Self::NoSuchHost { .. } => "no such host",
+            Self::NoSuchZone { .. } => "no such zone",
+            Self::NoSuchRecord { .. } => "the zone has no such record",
+            Self::NoSuchIssuer { .. } => "the configuration has no such issuer",
+            Self::NoSuchCertificate { .. } => "no such certificate",
             Self::Other { reason, .. } => reason,
         }
     }
@@ -431,6 +585,17 @@ impl fmt::Display for Missing {
                 Said::new(self.reason()).field("credential", credential)
             }
             Self::NoSuchNode { node } => Said::new(self.reason()).field("node", node),
+            Self::NoSuchRange { range } => Said::new(self.reason()).field("range", range),
+            Self::NoSuchPort { port } => Said::new(self.reason()).field("port", port),
+            Self::NoSuchHost { host } => Said::new(self.reason()).field("host", host),
+            Self::NoSuchZone { zone } => Said::new(self.reason()).field("zone", zone),
+            Self::NoSuchRecord { name, kind } => Said::new(self.reason())
+                .field("name", name)
+                .field("kind", kind),
+            Self::NoSuchIssuer { issuer } => Said::new(self.reason()).field("issuer", issuer),
+            Self::NoSuchCertificate { certificate } => {
+                Said::new(self.reason()).field("certificate", certificate)
+            }
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -523,6 +688,50 @@ pub enum Conflict {
         /// The worker.
         node: NodeName,
     },
+    /// The port is taken.
+    PortTaken {
+        /// The port.
+        port: u16,
+        /// The address it is taken on, when one was asked for.
+        address: Option<String>,
+    },
+    /// Another host has this name in DNS.
+    HostNameTaken {
+        /// The name.
+        hostname: String,
+    },
+    /// Another zone already covers this name, or a name under it.
+    ZoneTaken {
+        /// The zone that covers it.
+        zone: ZoneId,
+    },
+    /// The cluster made this record, and only the cluster changes it.
+    MadeByCluster {
+        /// The record's name.
+        name: String,
+        /// Its kind.
+        kind: RecordKind,
+    },
+    /// Hosts or certificates still use names in the zone.
+    ZoneInUse {
+        /// The zone.
+        zone: ZoneId,
+    },
+    /// Hosts still show the certificate.
+    CertificateInUse {
+        /// The certificate.
+        certificate: CertificateId,
+    },
+    /// Something still refers to the secret: `secrets().get(…)` says what.
+    SecretInUse {
+        /// The secret.
+        secret: SecretRef,
+    },
+    /// Something still refers to a secret in the store.
+    StoreInUse {
+        /// The store.
+        store: StoreId,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -564,6 +773,16 @@ impl Conflict {
             Self::NoInit { .. } => "nothing of virtax runs inside an efi machine",
             Self::BootBlockStays { .. } => "a machine cannot lose the block it starts from",
             Self::NotDrained { .. } => "the worker still has machines on it",
+            Self::PortTaken { .. } => "the port is taken",
+            Self::HostNameTaken { .. } => "another host has this name in DNS",
+            Self::ZoneTaken { .. } => "another zone already covers this name, or a name under it",
+            Self::MadeByCluster { .. } => {
+                "the cluster made this record, and only the cluster changes it"
+            }
+            Self::ZoneInUse { .. } => "hosts or certificates still use names in the zone",
+            Self::CertificateInUse { .. } => "hosts still show the certificate",
+            Self::SecretInUse { .. } => "something still refers to the secret",
+            Self::StoreInUse { .. } => "something still refers to a secret in the store",
             Self::Other { reason, .. } => reason,
         }
     }
@@ -599,6 +818,23 @@ impl fmt::Display for Conflict {
             Self::NoInit { machine } => Said::new(self.reason()).field("machine", machine),
             Self::BootBlockStays { block } => Said::new(self.reason()).field("block", block),
             Self::NotDrained { node } => Said::new(self.reason()).field("node", node),
+            Self::PortTaken { port, address } => Said::new(self.reason())
+                .field("port", port)
+                .maybe("address", address.as_ref()),
+            Self::HostNameTaken { hostname } => {
+                Said::new(self.reason()).field("hostname", hostname)
+            }
+            Self::ZoneTaken { zone } | Self::ZoneInUse { zone } => {
+                Said::new(self.reason()).field("zone", zone)
+            }
+            Self::MadeByCluster { name, kind } => Said::new(self.reason())
+                .field("name", name)
+                .field("kind", kind),
+            Self::CertificateInUse { certificate } => {
+                Said::new(self.reason()).field("certificate", certificate)
+            }
+            Self::SecretInUse { secret } => Said::new(self.reason()).field("secret", secret),
+            Self::StoreInUse { store } => Said::new(self.reason()).field("store", store),
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -615,6 +851,11 @@ pub enum Exhausted {
     NoAddressFree,
     /// The pool has no room left to hand out.
     PoolFull,
+    /// No port is free.
+    NoFreePort {
+        /// The address on which none is, when one was asked for.
+        address: Option<String>,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -632,6 +873,7 @@ impl Exhausted {
             Self::NoRoom { .. } => "no worker has room for the machine",
             Self::NoAddressFree { .. } => "every address machines can be given is taken",
             Self::PoolFull { .. } => "the pool has no room left to hand out",
+            Self::NoFreePort { .. } => "no port is free",
             Self::Other { reason, .. } => reason,
         }
     }
@@ -643,6 +885,9 @@ impl fmt::Display for Exhausted {
             Self::NoRoom => Said::new(self.reason()),
             Self::NoAddressFree => Said::new(self.reason()),
             Self::PoolFull => Said::new(self.reason()),
+            Self::NoFreePort { address } => {
+                Said::new(self.reason()).maybe("address", address.as_ref())
+            }
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -828,6 +1073,10 @@ fn phase(value: i32) -> Phase {
 fn secret(secret: Option<model::SecretRef>) -> SecretRef {
     let secret = secret.unwrap_or_default();
     SecretRef::new(secret.store, secret.name)
+}
+
+fn port(value: u32) -> u16 {
+    u16::try_from(value).unwrap_or(u16::MAX)
 }
 
 fn limited(value: i32) -> Limited {
@@ -1076,6 +1325,170 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             let it: api::inside::Unreachable = decoded(bytes)?;
             Error::Unavailable(Unavailable::Unreachable {
                 machine: it.machine.into(),
+            })
+        }
+        "virtax.cluster.NotInRange" => {
+            let it: cluster::NotInRange = decoded(bytes)?;
+            Error::Invalid(Invalid::NotInRange {
+                address: it.address,
+            })
+        }
+        "virtax.cluster.NotForPorts" => {
+            let it: cluster::NotForPorts = decoded(bytes)?;
+            Error::Invalid(Invalid::NotForPorts {
+                range: it.range.into(),
+            })
+        }
+        "virtax.cluster.PortNotGiven" => {
+            let it: cluster::PortNotGiven = decoded(bytes)?;
+            Error::Invalid(Invalid::PortNotGiven {
+                range: it.range.into(),
+                port: port(it.port),
+            })
+        }
+        "virtax.cluster.Unneeded" => {
+            let it: cluster::Unneeded = decoded(bytes)?;
+            Error::Invalid(Invalid::Unneeded {
+                host: it.host.map(HostId::from),
+            })
+        }
+        "virtax.cluster.NotInZone" => {
+            let it: cluster::NotInZone = decoded(bytes)?;
+            Error::Invalid(Invalid::NotInZone {
+                name: it.name,
+                zone: it.zone.into(),
+            })
+        }
+        "virtax.cluster.NoIssuer" => Error::Invalid(Invalid::NoIssuer),
+        "virtax.cluster.OutsideZones" => {
+            let it: cluster::OutsideZones = decoded(bytes)?;
+            Error::Invalid(Invalid::OutsideZones {
+                hostname: it.hostname,
+            })
+        }
+        "virtax.cluster.NotCovered" => {
+            let it: cluster::NotCovered = decoded(bytes)?;
+            Error::Invalid(Invalid::NotCovered {
+                certificate: it.certificate.into(),
+                hostname: it.hostname,
+            })
+        }
+        "virtax.cluster.CannotProveWildcard" => {
+            let it: cluster::CannotProveWildcard = decoded(bytes)?;
+            Error::Invalid(Invalid::CannotProveWildcard {
+                hostname: it.hostname,
+            })
+        }
+        "virtax.cluster.NotACertificate" => {
+            let it: cluster::NotACertificate = decoded(bytes)?;
+            Error::Invalid(Invalid::NotACertificate {
+                certificate: secret(it.certificate),
+                key: secret(it.key),
+            })
+        }
+        "virtax.cluster.NotIssued" => {
+            let it: cluster::NotIssued = decoded(bytes)?;
+            Error::Invalid(Invalid::NotIssued {
+                certificate: it.certificate.into(),
+            })
+        }
+        "virtax.cluster.NoSuchRange" => {
+            let it: cluster::NoSuchRange = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchRange {
+                range: it.range.into(),
+            })
+        }
+        "virtax.cluster.NoSuchPort" => {
+            let it: cluster::NoSuchPort = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchPort {
+                port: it.port.into(),
+            })
+        }
+        "virtax.cluster.NoSuchHost" => {
+            let it: cluster::NoSuchHost = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchHost {
+                host: it.host.into(),
+            })
+        }
+        "virtax.cluster.NoSuchZone" => {
+            let it: cluster::NoSuchZone = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchZone {
+                zone: it.zone.into(),
+            })
+        }
+        "virtax.cluster.NoSuchRecord" => {
+            let it: cluster::NoSuchRecord = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchRecord {
+                kind: RecordKind::from_wire(it.kind()),
+                name: it.name,
+            })
+        }
+        "virtax.cluster.NoSuchIssuer" => {
+            let it: cluster::NoSuchIssuer = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchIssuer {
+                issuer: it.issuer.into(),
+            })
+        }
+        "virtax.cluster.NoSuchCertificate" => {
+            let it: cluster::NoSuchCertificate = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchCertificate {
+                certificate: it.certificate.into(),
+            })
+        }
+        "virtax.cluster.PortTaken" => {
+            let it: cluster::PortTaken = decoded(bytes)?;
+            Error::Conflict(Conflict::PortTaken {
+                port: port(it.port),
+                address: it.address,
+            })
+        }
+        "virtax.cluster.HostNameTaken" => {
+            let it: cluster::HostNameTaken = decoded(bytes)?;
+            Error::Conflict(Conflict::HostNameTaken {
+                hostname: it.hostname,
+            })
+        }
+        "virtax.cluster.ZoneTaken" => {
+            let it: cluster::ZoneTaken = decoded(bytes)?;
+            Error::Conflict(Conflict::ZoneTaken {
+                zone: it.zone.into(),
+            })
+        }
+        "virtax.cluster.MadeByCluster" => {
+            let it: cluster::MadeByCluster = decoded(bytes)?;
+            Error::Conflict(Conflict::MadeByCluster {
+                kind: RecordKind::from_wire(it.kind()),
+                name: it.name,
+            })
+        }
+        "virtax.cluster.ZoneInUse" => {
+            let it: cluster::ZoneInUse = decoded(bytes)?;
+            Error::Conflict(Conflict::ZoneInUse {
+                zone: it.zone.into(),
+            })
+        }
+        "virtax.cluster.CertificateInUse" => {
+            let it: cluster::CertificateInUse = decoded(bytes)?;
+            Error::Conflict(Conflict::CertificateInUse {
+                certificate: it.certificate.into(),
+            })
+        }
+        "virtax.machine.SecretInUse" => {
+            let it: model::SecretInUse = decoded(bytes)?;
+            Error::Conflict(Conflict::SecretInUse {
+                secret: secret(it.secret),
+            })
+        }
+        "virtax.machine.StoreInUse" => {
+            let it: model::StoreInUse = decoded(bytes)?;
+            Error::Conflict(Conflict::StoreInUse {
+                store: it.store.into(),
+            })
+        }
+        "virtax.cluster.NoFreePort" => {
+            let it: cluster::NoFreePort = decoded(bytes)?;
+            Error::Exhausted(Exhausted::NoFreePort {
+                address: it.address,
             })
         }
         _ => return None,

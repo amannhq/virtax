@@ -55,8 +55,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - [`Client`] connects, with an API key or a person's session token ([`Proof`]).
 - One accessor per service, in the plural, makes and finds things: [`Client::machines`], [`Client::disks`],
-  [`Client::networks`], [`Client::points`]. One thing is a handle, in the singular, with a method for each
-  operation on it: [`Client::machine`], [`Client::disk`], [`Client::network`], [`Client::point`].
+  [`Client::networks`], [`Client::points`], [`Client::ranges`], [`Client::ports`], [`Client::hosts`],
+  [`Client::zones`], [`Client::issuers`], [`Client::certificates`], [`Client::secrets`] and
+  [`Client::registry_credentials`]. One thing is a handle, in the singular, with a method for each operation on it:
+  [`Client::machine`], [`Client::disk`], [`Client::network`], [`Client::point`], [`Client::port`], [`Client::host`],
+  [`Client::zone`], [`Client::certificate`], [`Client::store`] and [`Client::registry_credential`].
 - Ids are their own types ([`MachineId`], [`DiskId`], …) that parse from and print as the cluster's own ids. Every
   choice of the API is an enum ([`Phase`], [`Kind`], [`WhenItEnds`], …), written in kebab-case by `Display` and
   `FromStr`.
