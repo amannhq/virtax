@@ -1,16 +1,19 @@
+use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use nix::pty::Winsize;
 use tokio::io::unix::AsyncFd;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
+use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::BoxStream;
 use tonic::{Code, Status, Streaming};
 use virtax_init_proto::init::{
-    ExecRequest, Exited, NoSuchUser, Signal, Terminal, Typed, Written, exited, typed, written,
+    ExecNameTaken, ExecRequest, Exited, JoinRequest, NoSuchExec, NoSuchUser, Signal, Taken,
+    Terminal, Typed, Written, exited, typed, written,
 };
 
 use crate::channel;
@@ -21,8 +24,283 @@ use crate::users;
 const DRAIN: Duration = Duration::from_millis(20);
 const END_OF_TEXT: u8 = 0x04;
 const CHUNK: usize = 128 * 1024;
+/// The most a kept command's output is kept while nobody has it.
+const KEPT_MOST: usize = 1 << 20;
+/// How long a kept command that ended while nobody had it is remembered.
+const FORGOTTEN_AFTER: Duration = Duration::from_secs(60 * 60);
 
 type Answers = mpsc::Sender<Result<Written, Status>>;
+type Typing = std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Option<Typed>> + Send>>;
+
+/// What reaches a command's input: what its caller types, or that the caller
+/// that had it went away.
+enum Input {
+    Typed(Typed),
+    Gone,
+}
+
+/// The caller that has a command now: where what it writes goes, and the
+/// task that passes on what it types.
+struct Holder {
+    id: u64,
+    send: Answers,
+    typing: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct Held {
+    holder: Option<Holder>,
+    aside: VecDeque<Written>,
+    aside_bytes: usize,
+    ended: Option<Written>,
+    next: u64,
+}
+
+/// A command run inside, and who has it.
+struct Command {
+    name: Option<String>,
+    held: Mutex<Held>,
+    changed: Notify,
+    input: mpsc::Sender<Input>,
+}
+
+/// The kept commands that have a name, by it.
+static KEPT: LazyLock<Mutex<HashMap<String, Arc<Command>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn kept() -> std::sync::MutexGuard<'static, HashMap<String, Arc<Command>>> {
+    KEPT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn size_of(said: &Written) -> usize {
+    match &said.written {
+        Some(written::Written::Output(bytes) | written::Written::Errors(bytes)) => bytes.len(),
+        _ => 0,
+    }
+}
+
+impl Command {
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps what the command wrote while nobody had it, the last
+    /// [`KEPT_MOST`] of it; a command without a name keeps nothing.
+    fn set_aside(&self, held: &mut Held, said: Written) {
+        if self.name.is_none() {
+            return;
+        }
+        held.aside_bytes += size_of(&said);
+        held.aside.push_back(said);
+        while held.aside_bytes > KEPT_MOST {
+            let over = held.aside_bytes - KEPT_MOST;
+            let Some(front) = held.aside.front_mut() else {
+                break;
+            };
+            match &mut front.written {
+                Some(written::Written::Output(bytes) | written::Written::Errors(bytes))
+                    if bytes.len() > over =>
+                {
+                    bytes.drain(..over);
+                    held.aside_bytes -= over;
+                }
+                _ => {
+                    held.aside_bytes -= size_of(front);
+                    held.aside.pop_front();
+                }
+            }
+        }
+    }
+
+    /// The caller `id` went away: nobody has the command until a join.
+    fn lost(&self, id: u64) {
+        let mut held = self.held();
+        if held.holder.as_ref().is_some_and(|holder| holder.id == id) {
+            if let Some(holder) = held.holder.take() {
+                holder.typing.abort();
+            }
+            drop(held);
+            self.changed.notify_waiters();
+        }
+    }
+
+    /// Gives the command to a caller: what it writes goes to `send` from now
+    /// on, and what arrives in `typing` is its input. A caller that had it is
+    /// told it was taken, and its call ends.
+    fn hold(
+        self: &Arc<Self>,
+        held: &mut Held,
+        send: Answers,
+        first: Option<Typed>,
+        typing: Typing,
+    ) {
+        held.next += 1;
+        let id = held.next;
+        let command = Arc::clone(self);
+        let typing = tokio::spawn(async move {
+            let mut typing = typing;
+            if let Some(first) = first
+                && command.input.send(Input::Typed(first)).await.is_err()
+            {
+                return;
+            }
+            while let Some(typed) = typing.next().await {
+                if let Some(typed) = typed
+                    && command.input.send(Input::Typed(typed)).await.is_err()
+                {
+                    return;
+                }
+            }
+            let holds = command
+                .held()
+                .holder
+                .as_ref()
+                .is_some_and(|holder| holder.id == id);
+            if holds {
+                let _ = command.input.send(Input::Gone).await;
+            }
+        });
+        if let Some(earlier) = held.holder.replace(Holder { id, send, typing }) {
+            earlier.typing.abort();
+            tokio::spawn(async move {
+                let taken = written::Written::Taken(Taken {});
+                let _ = earlier.send.send(Ok(written(taken))).await;
+            });
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Passes on what the command wrote to whoever has it, or keeps it aside
+    /// while nobody does; false when nobody had it.
+    async fn deliver(&self, said: Written) -> bool {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let target = {
+                let mut held = self.held();
+                match held.holder.as_ref() {
+                    Some(holder) => (holder.id, holder.send.clone()),
+                    None => {
+                        self.set_aside(&mut held, said);
+                        return false;
+                    }
+                }
+            };
+            let (id, send) = target;
+            tokio::select! {
+                sent = send.send(Ok(said.clone())) => match sent {
+                    Ok(()) => return true,
+                    Err(_) => self.lost(id),
+                },
+                () = &mut changed => {}
+            }
+        }
+    }
+
+    /// Resolves once the caller that has the command has gone away.
+    async fn caller_gone(&self) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let target = self
+                .held()
+                .holder
+                .as_ref()
+                .map(|holder| (holder.id, holder.send.clone()));
+            let Some((id, send)) = target else {
+                return;
+            };
+            tokio::select! {
+                () = send.closed() => {
+                    self.lost(id);
+                    return;
+                }
+                () = &mut changed => {}
+            }
+        }
+    }
+
+    /// Says how the command ended to whoever has it; with nobody to tell, a
+    /// kept command remembers it for the first join, or for an hour.
+    async fn finish(self: &Arc<Self>, ending: Written) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let target = {
+                let mut held = self.held();
+                match held.holder.as_ref() {
+                    Some(holder) => (holder.id, holder.send.clone()),
+                    None => {
+                        if self.name.is_some() {
+                            held.ended = Some(ending);
+                            let command = Arc::clone(self);
+                            tokio::spawn(async move {
+                                tokio::time::sleep(FORGOTTEN_AFTER).await;
+                                command.forget();
+                            });
+                        }
+                        return;
+                    }
+                }
+            };
+            let (id, send) = target;
+            tokio::select! {
+                sent = send.send(Ok(ending.clone())) => match sent {
+                    Ok(()) => {
+                        if let Some(holder) = self.held().holder.take() {
+                            holder.typing.abort();
+                        }
+                        self.forget();
+                        return;
+                    }
+                    Err(_) => self.lost(id),
+                },
+                () = &mut changed => {}
+            }
+        }
+    }
+
+    /// Takes the command out of the kept ones, when it is still the one kept
+    /// under its name.
+    fn forget(self: &Arc<Self>) {
+        let Some(name) = &self.name else {
+            return;
+        };
+        let mut kept = kept();
+        if kept.get(name).is_some_and(|found| Arc::ptr_eq(found, self)) {
+            kept.remove(name);
+        }
+    }
+}
+
+fn exec_name_taken(exec: String) -> Status {
+    virtax_program::failure(
+        Code::FailedPrecondition,
+        "a command of that name runs in the machine already",
+        "virtax.init.ExecNameTaken",
+        &ExecNameTaken { exec },
+    )
+}
+
+fn no_such_exec(exec: String) -> Status {
+    virtax_program::failure(
+        Code::NotFound,
+        "no command of that name is kept in the machine",
+        "virtax.init.NoSuchExec",
+        &NoSuchExec { exec },
+    )
+}
+
+fn typing_of_exec(requests: Streaming<ExecRequest>) -> Typing {
+    Box::pin(requests.map_while(Result::ok).map(|request| request.typed))
+}
+
+fn typing_of_join(requests: Streaming<JoinRequest>) -> Typing {
+    Box::pin(requests.map_while(Result::ok).map(|request| request.typed))
+}
 
 enum Io {
     Pipes {
@@ -151,8 +429,32 @@ pub async fn exec(
             )
         }
     };
-    let plan = machine::plan(&first.command, &variables, &cwd, user, stdio)
-        .map_err(|error| Status::internal(error.to_string()))?;
+    let keep = first.keep.unwrap_or(false);
+    let name = first.name.clone().filter(|name| keep && !name.is_empty());
+    let (input, typed) = mpsc::channel(64);
+    let command = Arc::new(Command {
+        name: name.clone(),
+        held: Mutex::new(Held::default()),
+        changed: Notify::new(),
+        input,
+    });
+    if let Some(name) = &name {
+        let mut kept = kept();
+        let runs = kept
+            .get(name)
+            .is_some_and(|found| found.held().ended.is_none());
+        if runs {
+            return Err(exec_name_taken(name.clone()));
+        }
+        kept.insert(name.clone(), Arc::clone(&command));
+    }
+    let plan = match machine::plan(&first.command, &variables, &cwd, user, stdio) {
+        Ok(plan) => plan,
+        Err(error) => {
+            command.forget();
+            return Err(Status::internal(error.to_string()));
+        }
+    };
     let world = machine.world();
     let joined = tokio::task::spawn_blocking(move || {
         let joined = spawn::join(&plan, world.as_ref().map(AsFd::as_fd));
@@ -160,25 +462,23 @@ pub async fn exec(
         joined
     })
     .await
-    .map_err(|error| Status::internal(error.to_string()))?;
+    .map_err(|error| Status::internal(error.to_string()));
     let (send, receive) = mpsc::channel(64);
     let timeout = first
         .timeout
         .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
     match joined {
-        Ok(joined) => {
-            let keep = first.keep.unwrap_or(false);
-            tokio::spawn(session(
-                io,
-                joined,
-                first.typed,
-                requests,
-                timeout,
+        Ok(Ok(joined)) => {
+            command.hold(
+                &mut command.held(),
                 send,
-                keep,
-            ));
+                first.typed,
+                typing_of_exec(requests),
+            );
+            tokio::spawn(session(io, joined, typed, timeout, command, keep));
         }
-        Err(error) => {
+        Ok(Err(error)) => {
+            command.forget();
             let said = format!("cannot run {}: {error}\n", first.command.join(" ")).into_bytes();
             let said = match terminal {
                 Some(_) => written::Written::Output(said),
@@ -186,6 +486,41 @@ pub async fn exec(
             };
             let _ = send.send(Ok(written(said))).await;
             let _ = send.send(Ok(ending(Ending::Code(127)))).await;
+        }
+        Err(status) => {
+            command.forget();
+            return Err(status);
+        }
+    }
+    Ok(Box::pin(ReceiverStream::new(receive)))
+}
+
+/// Takes up a kept command by its name: first what it wrote while nobody had
+/// it, then what it writes; what arrives in `requests` is its input from now
+/// on.
+pub async fn join(mut requests: Streaming<JoinRequest>) -> Result<BoxStream<Written>, Status> {
+    let first = requests
+        .message()
+        .await?
+        .ok_or_else(|| Status::invalid_argument("a join needs its request"))?;
+    let Some(command) = kept().get(&first.exec).cloned() else {
+        return Err(no_such_exec(first.exec));
+    };
+    let mut held = command.held();
+    let aside: Vec<Written> = held.aside.drain(..).collect();
+    held.aside_bytes = 0;
+    let (send, receive) = mpsc::channel(aside.len() + 64);
+    for said in aside {
+        let _ = send.try_send(Ok(said));
+    }
+    match held.ended.take() {
+        Some(ending) => {
+            let _ = send.try_send(Ok(ending));
+            drop(held);
+            command.forget();
+        }
+        None => {
+            command.hold(&mut held, send, first.typed, typing_of_join(requests));
         }
     }
     Ok(Box::pin(ReceiverStream::new(receive)))
@@ -195,32 +530,26 @@ async fn type_in(
     pid: i32,
     input: Option<AsyncFd<OwnedFd>>,
     terminal: Option<Arc<AsyncFd<OwnedFd>>>,
-    first: Option<Typed>,
-    mut requests: Streaming<ExecRequest>,
+    mut typed: mpsc::Receiver<Input>,
     keep: bool,
+    named: bool,
 ) {
     let mut input = input;
-    let mut pending = first;
     loop {
-        let typed = match pending.take() {
-            Some(typed) => typed,
-            None => match requests.message().await {
-                Ok(Some(request)) => match request.typed {
-                    Some(typed) => typed,
-                    None => continue,
-                },
-                _ => {
-                    match &terminal {
-                        Some(_) if keep => {}
-                        Some(terminal) => {
-                            let _ = channel::write_all(terminal, &[END_OF_TEXT]).await;
-                        }
-                        None => input = None,
+        let typed = match typed.recv().await {
+            Some(Input::Typed(typed)) => typed,
+            Some(Input::Gone) if named => continue,
+            Some(Input::Gone) | None => {
+                match &terminal {
+                    Some(_) if keep => {}
+                    Some(terminal) => {
+                        let _ = channel::write_all(terminal, &[END_OF_TEXT]).await;
                     }
-                    drop(input);
-                    return;
+                    None => input = None,
                 }
-            },
+                drop(input);
+                return;
+            }
         };
         match typed.typed {
             Some(typed::Typed::Chunk(chunk)) => {
@@ -261,10 +590,9 @@ async fn read_some(from: &AsyncFd<OwnedFd>, buffer: &mut [u8]) -> usize {
 async fn session(
     io: Io,
     joined: spawn::Joined,
-    first: Option<Typed>,
-    requests: Streaming<ExecRequest>,
+    typed: mpsc::Receiver<Input>,
     timeout: Option<Duration>,
-    send: Answers,
+    command: Arc<Command>,
     keep: bool,
 ) {
     const GONE_GRACE: Duration = Duration::from_secs(3);
@@ -284,7 +612,8 @@ async fn session(
         } => (Some(input), Arc::new(output), Some(errors), None),
         Io::Terminal(terminal) => (None, Arc::clone(&terminal), None, Some(terminal)),
     };
-    let typing = tokio::spawn(type_in(pid, input, terminal, first, requests, keep));
+    let named = command.name.is_some();
+    let typing = tokio::spawn(type_in(pid, input, terminal, typed, keep, named));
     let deadline = async {
         match timeout {
             Some(timeout) => tokio::time::sleep(timeout).await,
@@ -300,7 +629,7 @@ async fn session(
     let mut gone: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
     let ended = loop {
         tokio::select! {
-            () = send.closed(), if gone.is_none() && !keep => {
+            () = command.caller_gone(), if gone.is_none() && !keep => {
                 tracing::info!(pid, "the caller of a command run inside went away; it is asked to end");
                 signal(pid, Signal::Term);
                 gone = Some(Box::pin(tokio::time::sleep(GONE_GRACE)));
@@ -313,7 +642,7 @@ async fn session(
                 0 => output_open = false,
                 read => {
                     let bytes = output_buffer.get(..read).unwrap_or_default().to_vec();
-                    if send.send(Ok(written(written::Written::Output(bytes)))).await.is_err() && !keep {
+                    if !command.deliver(written(written::Written::Output(bytes))).await && !keep {
                         signal(pid, Signal::Kill);
                     }
                 }
@@ -322,7 +651,7 @@ async fn session(
                 0 => errors_open = false,
                 read => {
                     let bytes = errors_buffer.get(..read).unwrap_or_default().to_vec();
-                    if send.send(Ok(written(written::Written::Errors(bytes)))).await.is_err() && !keep {
+                    if !command.deliver(written(written::Written::Errors(bytes))).await && !keep {
                         signal(pid, Signal::Kill);
                     }
                 }
@@ -355,11 +684,11 @@ async fn session(
                 true => written::Written::Output(bytes),
                 false => written::Written::Errors(bytes),
             };
-            if send.send(Ok(written(said))).await.is_err() {
+            if !command.deliver(written(said)).await && !named {
                 break;
             }
         }
     }
     typing.abort();
-    let _ = send.send(Ok(ending(ended))).await;
+    command.finish(ending(ended)).await;
 }
