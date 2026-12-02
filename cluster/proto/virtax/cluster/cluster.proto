@@ -431,6 +431,11 @@ message Reported {
     repeated SegmentAt segments = 2;
     string node = 3;
   }
+  // The layers the reporting worker's storage keeps, as it tells them after
+  // it started.
+  message Local {
+    repeated StoredLayerName layers = 1;
+  }
   message RoomWanted {
     string node = 1;
   }
@@ -470,6 +475,7 @@ message Reported {
     RoomGiven room_given = 21;
     GivenBack given_back = 22;
     Dropped dropped = 23;
+    Local local = 24;
   }
   string by = 100;
   uint64 incarnation = 101;

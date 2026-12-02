@@ -92,6 +92,9 @@ pub fn reporting(change: &Change) -> Reporting {
             on: on.0.clone(),
         }),
         Change::Kept(point) => R::Kept(point.0.clone()),
+        Change::Local(kept) => R::Local(cluster::reported::Local {
+            layers: kept.iter().filter_map(layer).collect(),
+        }),
         Change::DiskReady { disk, size, says } => R::Ready(cluster::ReadyDisk {
             disk: disk.0.clone(),
             size: *size,
@@ -169,7 +172,7 @@ pub fn reporting(change: &Change) -> Reporting {
             segments,
             by,
         } => R::GivenBack(cluster::reported::GivenBack {
-            layer: layer(&AnyLayer::Disk(given.clone())),
+            layer: layer(given),
             segments: segments
                 .iter()
                 .map(|(on, at)| cluster::SegmentAt {
@@ -221,7 +224,7 @@ mod tests {
     #[test]
     fn segments_given_back_are_reported_with_the_node_that_held_them() {
         let Reporting::Reported(reported) = reporting(&Change::GivenBack {
-            layer: "v-0".into(),
+            layer: AnyLayer::Disk("v-0".into()),
             segments: vec![("storage-1".into(), 64 << 20)],
             by: "worker-0".into(),
         }) else {

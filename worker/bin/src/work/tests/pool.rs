@@ -704,7 +704,7 @@ async fn a_worker_whose_segments_come_and_go_grants_again_where_they_were_given_
         given_back.clone_from(&placed);
         writer
             .decide(crate::state::Change::GivenBack {
-                layer: live.clone(),
+                layer: crate::state::AnyLayer::Disk(live.clone()),
                 segments: placed,
                 by: crate::names::NodeName::from("worker-1"),
             })
