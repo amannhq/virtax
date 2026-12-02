@@ -263,7 +263,7 @@ struct Slot {
     seen: Option<Seen>,
     busy: Option<tokio::task::JoinHandle<Back>>,
     quiet: Option<u64>,
-    trying: Option<Box<Machine>>,
+    trying: Option<Box<Asked>>,
     failing: Option<Failing>,
     stopping: CancellationToken,
 }
@@ -271,7 +271,7 @@ struct Slot {
 /// The work for a machine failed, `tries` times in a row, for what was
 /// `asked` of it; it is not tried again before `next`.
 struct Failing {
-    asked: Box<Machine>,
+    asked: Box<Asked>,
     tries: u32,
     next: Instant,
 }
@@ -283,12 +283,28 @@ impl Failing {
 }
 
 /// What is asked of a machine, without what its work reports of it.
-fn asked(wanted: &Machine) -> Machine {
-    Machine {
-        on: None,
-        phase: Phase::Stopped,
-        regions: Vec::new(),
-        ..wanted.clone()
+/// What is asked of a machine, without what its work reports of it, and
+/// with what init is to begin with read rather than as bytes: the bytes of
+/// the same begin differ from one reading of the state to the next, as its
+/// maps are encoded in no set order.
+#[derive(Debug, Clone, PartialEq)]
+struct Asked {
+    machine: Machine,
+    begin: Option<virtax_init_proto::init::BeginRequest>,
+}
+
+fn asked(wanted: &Machine) -> Asked {
+    Asked {
+        machine: Machine {
+            on: None,
+            phase: Phase::Stopped,
+            regions: Vec::new(),
+            begin: None,
+            ..wanted.clone()
+        },
+        begin: wanted.begin.as_deref().and_then(|begin| {
+            <virtax_init_proto::init::BeginRequest as prost::Message>::decode(begin).ok()
+        }),
     }
 }
 
@@ -3431,7 +3447,7 @@ async fn unless_stopped<T>(
 fn failed_again(
     id: &MachineId,
     before: Option<Failing>,
-    asked: Box<Machine>,
+    asked: Box<Asked>,
     has_vmm: bool,
 ) -> Failing {
     let tries = before
