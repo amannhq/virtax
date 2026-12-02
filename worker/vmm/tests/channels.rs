@@ -328,7 +328,7 @@ async fn gains_files_into_the_assets_of_a_machine_not_yet_started() {
         let detail: AlreadyThere = failure_detail(&status, "virtax.vmm.AlreadyThere").unwrap();
         assert_eq!(detail.at, taken);
     }
-    let images: Vec<_> = std::fs::read_dir(&cache)
+    let images: Vec<_> = std::fs::read_dir(cache.join("seen"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
