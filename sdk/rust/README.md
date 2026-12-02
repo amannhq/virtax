@@ -78,6 +78,13 @@ These are beyond the control API's own operations. Each says what it calls:
   [`MachineHandle::add_net`]. Each reads the machine and then asks for the result, so two callers changing the same
   machine at once can undo one another; each names the plain call to use where that matters.
 
+## Features
+
+- `serde`: every answer and failure serialises as the API's own JSON, the same as vx's `--json` prints and the
+  API's JSON endpoints give.
+- `tool`: for a tool that talks to a person, such as vx: whether calls are waiting for a leader just now, and a
+  connection that trusts a private certificate authority.
+
 ## Examples
 
 `examples/` has programs that run against a cluster with only `VIRTAX_API` and `VIRTAX_API_KEY` set:
