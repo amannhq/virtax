@@ -817,6 +817,7 @@ impl FakeStorage {
                         told(wire::told::Told::Fetched(wire::TellFetched {
                             point: fetch.point,
                             state,
+                            seen: None,
                         }))
                     })
                     .into_iter()
