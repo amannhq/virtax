@@ -10,7 +10,7 @@
 #   running:    hibernate, pause, stop, stop and start at once, capture, move, destroy and restore
 #               from its own point, destroy and make it again from the image or the golden point
 #   hibernated: wake, capture, three at once (hibernate three, wake them)
-#   paused:     resume, move while paused (a known fault, outside the verdict), stop
+#   paused:     resume, move while paused, hibernate, capture, stop
 #   stopped:    start, make it again from the image or the golden point
 # and SOAK_DRAIN_EVERY minutes (0: never) a worker is drained and served again.
 # After every step that leaves a machine running it is checked: the pattern's sha256, the start and
@@ -28,7 +28,7 @@
 # SOAK_SEED (1), SOAK_SIZE_MIN (256), SOAK_SIZE_MAX (1024), SOAK_DRAIN_EVERY (0),
 # SOAK_IMAGE (docker.io/library/python:3.12-alpine), SOAK_KEEP=1 leaves what was made.
 # SOAK_STEPS: the steps a machine may take, of hibernate wake pause resume stop start stop_start
-# capture_running capture_hibernated restore move move_paused recreate_image recreate_golden (all).
+# capture_running capture_hibernated capture_paused restore move move_paused recreate_image recreate_golden (all).
 # SOAK_DUMPS=HOST: on a failure the run's notes are copied there, to /tmp/walk-HHMM/.
 # SOAK_FORCE_STOPS=1: every stop is forced (otherwise half are, the rest shut down through init first).
 # SOAK_CLOCK_AFTER_RESUME=known: a clock behind after a resume is counted as known fault 3, not a fault.
@@ -57,7 +57,7 @@ size_min=${SOAK_SIZE_MIN:-256}
 size_max=${SOAK_SIZE_MAX:-1024}
 drain_every=${SOAK_DRAIN_EVERY:-0}
 image=${SOAK_IMAGE:-docker.io/library/python:3.12-alpine}
-allowed=" ${SOAK_STEPS:-hibernate wake pause resume stop start stop_start capture_running capture_hibernated restore move move_paused recreate_image recreate_golden} "
+allowed=" ${SOAK_STEPS:-hibernate wake pause resume stop start stop_start capture_running capture_hibernated capture_paused restore move move_paused recreate_image recreate_golden} "
 dumps=${SOAK_DUMPS:-}
 stop_on=${SOAK_STOP:-any}
 force_stops=${SOAK_FORCE_STOPS:-0}
@@ -587,6 +587,15 @@ step_capture_hibernated() {
     until_phase "$name" hibernated
 }
 
+step_capture_paused() {
+    local name=$1 started
+    started=$(captured "$name") || return 0
+    cp "$state/$name.start" "$state/$name.point_start"
+    cp "$state/$name.counter" "$state/$name.point_counter"
+    record capture-paused "$name" "$(took "$started")" ok
+    until_phase "$name" paused
+}
+
 step_move() {
     local name=$1 from=$2 to started
     to=$(other_worker "$from")
@@ -684,7 +693,7 @@ choose() {
         ;;
     hibernated) steps=(wake wake wake wake capture_hibernated) ;;
     paused)
-        steps=(resume resume resume stop)
+        steps=(resume resume resume stop hibernate capture_paused)
         [ ${#workers[@]} -gt 1 ] && steps+=(move_paused)
         ;;
     stopped) steps=(start start start start recreate_image recreate_golden) ;;
