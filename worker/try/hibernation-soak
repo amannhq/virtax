@@ -30,6 +30,8 @@
 # SOAK_STEPS: the steps a machine may take, of hibernate wake pause resume stop start stop_start
 # capture_running capture_hibernated restore move move_paused recreate_image recreate_golden (all).
 # SOAK_DUMPS=HOST: on a failure the run's notes are copied there, to /tmp/walk-HHMM/.
+# SOAK_FORCE_STOPS=1: every stop is forced (otherwise half are, the rest shut down through init first).
+# SOAK_CLOCK_AFTER_RESUME=known: a clock behind after a resume is counted as known fault 3, not a fault.
 # SOAK_STOP=damage: only damaged data stops the run (a wrong memory pattern, a disk file not whole,
 # memory started again where it must not be, the wrong memory after a restore); any other fault is
 # written down with the machine and the time, the machine is set aside as it is, and the run goes on.
@@ -56,11 +58,13 @@ image=${SOAK_IMAGE:-docker.io/library/python:3.12-alpine}
 allowed=" ${SOAK_STEPS:-hibernate wake pause resume stop start stop_start capture_running capture_hibernated restore move move_paused recreate_image recreate_golden} "
 dumps=${SOAK_DUMPS:-}
 stop_on=${SOAK_STOP:-any}
+force_stops=${SOAK_FORCE_STOPS:-0}
+clock_after_resume=${SOAK_CLOCK_AFTER_RESUME:-fault}
 freeze_retire=${SOAK_FREEZE_RETIRE:-46}
 freeze_known=${SOAK_FREEZE_KNOWN:-50}
 state=$(mktemp -d /tmp/soak.XXXXXX)
 log=$state/ops
-for file in ops refusals failures faults retired seen known wakes wake-kinds waiting not-whole; do touch "$state/$file"; done
+for file in ops refusals failures faults retired clock-after-resume seen known wakes wake-kinds waiting not-whole; do touch "$state/$file"; done
 RANDOM=$seed
 
 agent='
@@ -308,8 +312,15 @@ verify() {
         ;;
     esac
     [ "$disk" = true ] || { problems="$problems disk file not whole;"; damaged=1; }
-    awk -v g="$guest" -v a="$before" -v b="$after_time" 'BEGIN { exit !(g >= a - 1 && g <= b + 1) }' ||
-        problems="$problems clock off (guest $guest, asked between $before and $after_time);"
+    if ! awk -v g="$guest" -v a="$before" -v b="$after_time" 'BEGIN { exit !(g >= a - 1 && g <= b + 1) }'; then
+        if [ "$after" = resume ] && [ "$clock_after_resume" = known ]; then
+            printf '%s %s (%s) after resume: clock behind by %s s (guest %s, asked between %s and %s) (known fault 3: a resumed machine keeps the clock it paused with)\n' \
+                "$(date -u +%H:%M:%S)" "$name" "$id" "$(awk -v g="$guest" -v a="$before" 'BEGIN { printf "%.1f", a - g }')" "$guest" "$before" "$after_time" >>"$state/known"
+            echo "$name" >>"$state/clock-after-resume"
+        else
+            problems="$problems clock off (guest $guest, asked between $before and $after_time);"
+        fi
+    fi
     echo "$start" >"$state/$name.start"
     echo "$counter" >"$state/$name.counter"
     if [ -n "$problems" ]; then
@@ -443,7 +454,7 @@ step_resume() {
 
 step_stop() {
     local name=$1 started flag=()
-    ((RANDOM % 2)) && flag=(--force)
+    if [ "$force_stops" = 1 ] || ((RANDOM % 2)); then flag=(--force); fi
     started=$(act stop "$name" "${flag[@]}") || return 0
     until_phase "$name" stopped || return 1
     record "stop${flag:+-forced}" "$name" "$(took "$started")" ok
@@ -459,7 +470,7 @@ step_start() {
 
 step_stop_start() {
     local name=$1 id started answer flag=()
-    ((RANDOM % 2)) && flag=(--force)
+    if [ "$force_stops" = 1 ] || ((RANDOM % 2)); then flag=(--force); fi
     id=$(id_of "$name")
     started=$(now)
     answer=$("$vx" machine stop "$id" "${flag[@]}" 2>&1) || { refused stop "$name" "$answer"; return 0; }
@@ -468,9 +479,13 @@ step_stop_start() {
         until_phase "$name" stopped || return 1
         return 0
     fi
+    for _ in $(seq 15); do
+        [ "$(placed "$id" | cut -f1)" = running ] || break
+        sleep 1
+    done
     until_phase "$name" running || return 1
     record "stop${flag:+-forced}-then-start-at-once" "$name" "$(took "$started")" ok
-    verify "$name" "a stop and a start at once" either
+    verify "$name" "a stop and a start at once" fresh
 }
 
 step_capture_running() {
@@ -799,5 +814,5 @@ else
     verdict=PASS
 fi
 forget
-echo "hibernation soak: $verdict ($(wc -l <"$log") steps, $(wc -l <"$state/refusals") refusals, $(grep -c 'is wanted\|after ' "$state/failures" || true) failures, $(wc -l <"$state/faults") faults, $(wc -l <"$state/retired") made again at the layer limit, $(wc -l <"$state/known") known)"
+echo "hibernation soak: $verdict ($(wc -l <"$log") steps, $(wc -l <"$state/refusals") refusals, $(grep -c 'is wanted\|after ' "$state/failures" || true) failures, $(wc -l <"$state/faults") faults, $(wc -l <"$state/retired") made again at the layer limit, $(wc -l <"$state/clock-after-resume") clocks behind after a resume, $(wc -l <"$state/known") known)"
 [ "$verdict" = PASS ]
