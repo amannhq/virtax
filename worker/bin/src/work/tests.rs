@@ -60,11 +60,12 @@ impl crate::proto::workers_server::Workers for TakesPages {
     ) -> Result<Response<crate::proto::PagesHeld>, Status> {
         let mut chunks = request.into_inner();
         let (mut machine, mut round, mut bytes) = (String::new(), 0, 0);
-        while let Some(chunk) = chunks.message().await? {
+        while let Some(mut chunk) = chunks.message().await? {
             if !chunk.machine.is_empty() {
                 machine.clone_from(&chunk.machine);
                 round = chunk.round;
             }
+            chunk.round = round;
             bytes += chunk.data.len() as u64 + chunk.zeros;
             self.1.lock().unwrap().push(chunk);
         }
@@ -157,10 +158,27 @@ struct Module {
     at_freeze: Vec<(u64, u64)>,
     /// Runs written just before each ask, the first entry for the first ask.
     asks: std::collections::VecDeque<Vec<(u64, u64)>>,
+    /// A run written while a round reads the machine's memory: the first read
+    /// writes it, once.
+    during_read: Vec<(u64, u64)>,
 }
 
 #[derive(Default, Clone)]
 struct FakeMemory(Arc<Mutex<Module>>);
+
+/// The machine's memory read as zeros, where the first read also writes what
+/// the module was told to write during a read.
+struct WritesWhileRead(Arc<Mutex<Module>>);
+
+impl crate::memory::PagesOut for WritesWhileRead {
+    fn read(&self, _: u64, into: &mut [u8]) -> anyhow::Result<()> {
+        into.fill(0);
+        let mut module = self.0.lock().unwrap();
+        let written = std::mem::take(&mut module.during_read);
+        module.pending.extend(written);
+        Ok(())
+    }
+}
 
 impl Memory for FakeMemory {
     fn create(
@@ -289,6 +307,10 @@ impl Memory for FakeMemory {
             Some(_) => Outcome::Done,
             None => Outcome::Missing,
         })
+    }
+
+    fn reader(&self, _: &str) -> anyhow::Result<Arc<dyn crate::memory::PagesOut>> {
+        Ok(Arc::new(WritesWhileRead(Arc::clone(&self.0))))
     }
 
     fn written(&self, _: &RegionName, _: u64) -> anyhow::Result<Vec<(u64, u64)>> {
