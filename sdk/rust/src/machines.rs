@@ -228,6 +228,7 @@ impl MachineHandle {
             client: self.client.clone(),
             id: self.id.clone(),
             to: None,
+            held_still_at_most: None,
         }
     }
 
@@ -1008,6 +1009,7 @@ pub struct Move {
     client: Client,
     id: MachineId,
     to: Option<NodeName>,
+    held_still_at_most: Option<Duration>,
 }
 
 impl Move {
@@ -1017,11 +1019,21 @@ impl Move {
         self
     }
 
+    /// Holds the machine still for the switch for no longer than this, such as 50 ms, rather than what the cluster
+    /// is set to. The rounds of the move aim at it, or at the cluster's aim when that is shorter, and a switch that
+    /// cannot be done within it is called off: the machine runs on where it was. Whole milliseconds count.
+    pub fn held_still_at_most(mut self, span: Duration) -> Self {
+        self.held_still_at_most = Some(span);
+        self
+    }
+
     fn request(&self) -> api::MoveRequest {
         api::MoveRequest {
             machine: self.id.clone().into(),
             to: self.to.clone().map(String::from),
-            held_still_at_most: None,
+            held_still_at_most: self
+                .held_still_at_most
+                .map(|span| i64::try_from(span.as_millis()).unwrap_or(i64::MAX)),
         }
     }
 
