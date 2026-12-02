@@ -1298,6 +1298,37 @@ fn a_warm_right_behind_a_drop_on_one_storage_server_opens_the_volume_whole_again
 }
 
 #[test]
+fn a_storage_server_told_to_stop_pushes_what_was_written_first() {
+    let place = Place::small();
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        place.pool.set_delay(Duration::from_millis(50));
+        scribble(&mut model, &disk, 51, 300);
+        disk.flush().expect("a flush");
+        assert!(
+            stats(&engine, "v-0").pushed < stats(&engine, "v-0").end,
+            "something is still to be pushed when the stop comes"
+        );
+        assert!(
+            engine.push_then_stop(Duration::from_secs(60)),
+            "everything is pushed before it stops"
+        );
+        place.pool.set_delay(Duration::ZERO);
+    }
+    std::fs::remove_dir_all(place.dir.path().join("worker-0")).expect("worker-0's disk is gone");
+    open_on(&place, "worker-1");
+    let other = place.worker("worker-1");
+    model.check(
+        &other
+            .warm(&VolumeName::from("v"))
+            .expect("warm on worker-1"),
+    );
+}
+
+#[test]
 fn a_frozen_layer_left_unfinished_is_finished_after_a_restart() {
     let place = Place::small();
     let size = 32 * MIB;
