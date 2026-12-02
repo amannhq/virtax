@@ -23,24 +23,24 @@ async fn agreed_until_settled(
                     panic!("the control node stopped")
                 }
             };
-            let Some(cluster::change::Change::Reported(cluster::Reported {
-                reported: Some(reported),
-                ..
-            })) = change.change
-            else {
-                continue;
+            let reports = match change.change {
+                Some(cluster::change::Change::Reported(reported)) => vec![reported],
+                Some(cluster::change::Change::ReportedMany(many)) => many.reports,
+                _ => Vec::new(),
             };
-            let settled = match &reported {
-                R::Transition(transition) => {
-                    transition.machine == machine
-                        && transition.to == model::Phase::Hibernated as i32
+            for reported in reports.into_iter().filter_map(|reported| reported.reported) {
+                let settled = match &reported {
+                    R::Transition(transition) => {
+                        transition.machine == machine
+                            && transition.to == model::Phase::Hibernated as i32
+                    }
+                    R::Stayed(stayed) => stayed.machine == machine,
+                    _ => false,
+                };
+                seen.push(reported);
+                if settled {
+                    return seen;
                 }
-                R::Stayed(stayed) => stayed.machine == machine,
-                _ => false,
-            };
-            seen.push(reported);
-            if settled {
-                return seen;
             }
         }
     })
