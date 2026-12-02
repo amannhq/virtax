@@ -659,14 +659,15 @@ async fn hear<C: Cluster>(
                     cached: disk.cached,
                 }),
                 T::Local(local) => {
-                    cluster.register(Change::Local(
-                        local
+                    cluster.register(Change::Local {
+                        kept: local
                             .layers
                             .iter()
                             .cloned()
                             .filter_map(|kept| layer(Some(kept)))
                             .collect(),
-                    ));
+                        agreed: cluster.agreed_reports(),
+                    });
                     let layers: Vec<LocalLayer> = local
                         .layers
                         .into_iter()

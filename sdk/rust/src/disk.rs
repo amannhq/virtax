@@ -295,13 +295,23 @@ sends!(CreateDisk => Disk, |this| {
     Ok(Disk::from_wire(disk.into_inner()))
 });
 
-/// The password a disk from a private image signs in to its registry with.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The password a disk from a private image signs in to its registry with. Its [`Debug`] never shows a written-out
+/// password.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Password {
     /// Written out.
     Text(String),
     /// A secret the cluster keeps.
     Secret(SecretRef),
+}
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text(_) => f.write_str("Text(…)"),
+            Self::Secret(secret) => f.debug_tuple("Secret").field(secret).finish(),
+        }
+    }
 }
 
 impl From<SecretRef> for Password {

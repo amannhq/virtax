@@ -36,6 +36,12 @@ pub trait Cluster: Send + Sync + 'static {
         self.state()
     }
 
+    /// The incarnation and sequence of this worker's last report the cluster
+    /// has agreed; nothing before it has agreed one.
+    fn agreed_reports(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
     fn changes(&self) -> watch::Receiver<u64>;
 
     fn position(&self) -> u64;

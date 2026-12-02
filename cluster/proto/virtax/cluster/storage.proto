@@ -27,6 +27,16 @@ message Volume {
   // The worker that still has the volume: from when a worker opens it until
   // that worker says it let it go, whatever its machine's phase.
   optional string held = 5;
+  // Where the live layer was left when the volume was last handed to
+  // another worker at a switch: the worker it was handed to carries it on
+  // from there.
+  optional LiveLeft left = 6;
+}
+
+message LiveLeft {
+  string layer = 1;
+  uint64 end = 2;
+  uint64 sequence = 3;
 }
 
 message Segment {
@@ -34,6 +44,11 @@ message Segment {
   message Held {
     string by = 1;
     StoredLayerName layer = 2;
+    // Where the grant stands among the holding worker's reports: the
+    // incarnation and sequence of the report that granted the place. A grant
+    // reported by another node, which is not comparable, has the greatest.
+    uint64 incarnation = 3;
+    uint64 sequence = 4;
   }
   message Sealed {
     StoredLayerName layer = 1;
