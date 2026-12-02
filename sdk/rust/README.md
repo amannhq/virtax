@@ -81,6 +81,13 @@ These are beyond the control API's own operations. Each says what it calls:
   [`MachineHandle::add_net`]. Each reads the machine and then asks for the result, so two callers changing the same
   machine at once can undo one another; each names the plain call to use where that matters.
 
+## Good to know
+
+- Every disk is made in the background, an empty one from `disks().create(…)` too: wait for it with
+  `client.disk(&id).ready()` before a machine has it, or the call fails with `Conflict::NotReady`.
+- A `main` that returns `Result<(), Box<dyn Error>>` prints a failure with `Debug`, which is the whole failure for
+  someone looking for a fault. To show a person the API's sentence, print it with `Display`: `eprintln!("{error}")`.
+
 ## Features
 
 - `serde`: every answer and failure serialises as the API's own JSON, the same as vx's `--json` prints and the

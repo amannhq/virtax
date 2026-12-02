@@ -23,6 +23,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .create(Bytes::gib(1))
         .name("example data")
         .await?;
+    client.disk(&data.id).ready().await?;
 
     let arrival = client
         .machines()
