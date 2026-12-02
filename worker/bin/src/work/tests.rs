@@ -22,16 +22,115 @@ use crate::state::{Boot, Net, Shape, Source, Step, Stretch, Wanted};
 
 mod ahead;
 mod alter;
+
+/// A worker's peers as the tests serve them: what `Peers` answers, and a
+/// round of pages taken and counted, since the worker a machine moves to is
+/// not the one under test.
+struct TakesPages(
+    crate::peers::Peers,
+    Arc<Mutex<Vec<crate::proto::PageChunk>>>,
+);
+
+#[tonic::async_trait]
+impl crate::proto::workers_server::Workers for TakesPages {
+    async fn expect(
+        &self,
+        request: Request<crate::proto::ExpectRequest>,
+    ) -> Result<Response<crate::proto::ExpectAnswer>, Status> {
+        self.0.expect(request).await
+    }
+
+    async fn bring(
+        &self,
+        request: Request<crate::proto::Coming>,
+    ) -> Result<Response<crate::proto::BringAnswer>, Status> {
+        self.0.bring(request).await
+    }
+
+    async fn forget(
+        &self,
+        request: Request<crate::proto::ForgetRequest>,
+    ) -> Result<Response<crate::proto::ForgetAnswer>, Status> {
+        self.0.forget(request).await
+    }
+
+    async fn pages(
+        &self,
+        request: Request<Streaming<crate::proto::PageChunk>>,
+    ) -> Result<Response<crate::proto::PagesHeld>, Status> {
+        let mut chunks = request.into_inner();
+        let (mut machine, mut round, mut bytes) = (String::new(), 0, 0);
+        while let Some(chunk) = chunks.message().await? {
+            if !chunk.machine.is_empty() {
+                machine.clone_from(&chunk.machine);
+                round = chunk.round;
+            }
+            bytes += chunk.data.len() as u64 + chunk.zeros;
+            self.1.lock().unwrap().push(chunk);
+        }
+        Ok(Response::new(crate::proto::PagesHeld {
+            machine,
+            round,
+            bytes,
+        }))
+    }
+
+    async fn last(
+        &self,
+        request: Request<Streaming<crate::proto::LastChunk>>,
+    ) -> Result<Response<crate::proto::LastReady>, Status> {
+        let mut chunks = request.into_inner();
+        let mut machine = String::new();
+        while let Some(chunk) = chunks.message().await? {
+            if !chunk.machine.is_empty() {
+                machine.clone_from(&chunk.machine);
+            }
+            self.1.lock().unwrap().push(crate::proto::PageChunk {
+                machine: chunk.machine,
+                round: u32::MAX,
+                at: chunk.at,
+                data: chunk.data,
+                zeros: chunk.zeros,
+                over: String::new(),
+            });
+        }
+        Ok(Response::new(crate::proto::LastReady {
+            machine,
+            ready_us: 1,
+        }))
+    }
+
+    async fn run(
+        &self,
+        request: Request<crate::proto::RunRequest>,
+    ) -> Result<Response<crate::proto::RunAnswer>, Status> {
+        Ok(Response::new(crate::proto::RunAnswer {
+            machine: request.into_inner().machine,
+            ran_us: 1,
+        }))
+    }
+
+    async fn pushed(
+        &self,
+        request: Request<crate::proto::PushedRequest>,
+    ) -> Result<Response<crate::proto::PushedAnswer>, Status> {
+        self.0.pushed(request).await
+    }
+}
 mod bounded;
 mod disks;
 mod handover;
 mod hibernation;
 mod lacking;
+mod last;
 mod machines;
+mod pages;
 mod pool;
 mod reaching;
+mod regions;
 mod services;
 mod stocking;
+mod straight;
 
 const MIB: u64 = 1 << 20;
 
@@ -41,6 +140,8 @@ struct Module {
     layers: BTreeSet<MemoryLayerName>,
     counter: u64,
     written: Vec<u64>,
+    pages: BTreeMap<(String, u64), Vec<u8>>,
+    unmapped: Vec<String>,
 }
 
 #[derive(Default, Clone)]
@@ -131,6 +232,28 @@ impl Memory for FakeMemory {
         })
     }
 
+    fn write(&self, memory: &str, at: u64, data: &[u8]) -> anyhow::Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .pages
+            .insert((memory.to_owned(), at), data.to_vec());
+        Ok(())
+    }
+
+    fn zero(&self, memory: &str, at: u64, len: u64) -> anyhow::Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .pages
+            .insert((memory.to_owned(), at), vec![0; usize::try_from(len)?]);
+        Ok(())
+    }
+
+    fn unmap(&self, memory: &str) {
+        self.0.lock().unwrap().unmapped.push(memory.to_owned());
+    }
+
     fn receive(&self, layer: &MemoryLayerName, _: u64) -> anyhow::Result<crate::memory::Received> {
         Ok(match self.0.lock().unwrap().layers.insert(layer.clone()) {
             true => crate::memory::Received::Made,
@@ -177,6 +300,7 @@ impl Memory for FakeMemory {
 struct Held {
     holding: Option<(machine::Machine, i32)>,
     taken_with_state: bool,
+    taken_state: Option<Vec<u8>>,
     did: Vec<Did>,
     ran: bool,
     held_taps: Vec<String>,
@@ -423,6 +547,11 @@ impl Vmm for FakeVmm {
                 .fittings
                 .as_ref()
                 .is_some_and(|fittings| fittings.state.is_some());
+            held.taken_state = request
+                .fittings
+                .as_ref()
+                .and_then(|fittings| fittings.state.as_ref())
+                .map(|state| state.bytes.clone());
             let machine = request
                 .machine
                 .as_ref()
@@ -810,6 +939,16 @@ impl FakeProcesses {
             .count()
     }
 
+    /// The states the vmms took their machines with.
+    fn taken_states(&self) -> Vec<Vec<u8>> {
+        self.running
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|(_, vmm)| vmm.0.lock().unwrap().taken_state.clone())
+            .collect()
+    }
+
     fn taken_with_state(&self) -> usize {
         self.running
             .lock()
@@ -892,6 +1031,7 @@ struct Here {
     grown: Vec<(String, u64)>,
     warming_slowly: BTreeSet<String>,
     saving_slowly: bool,
+    brings: Vec<String>,
     fetches: Vec<String>,
     freezes: usize,
     dropping_slowly: bool,
@@ -1061,11 +1201,18 @@ impl FakeStorage {
                 }))]
             }
             O::Save(save) => vec![whole(wire::any_layer::Kind::Memory(save.layer))],
-            O::Bring(bring) => bring
-                .layers
-                .into_iter()
-                .map(|layer| told(wire::told::Told::Here(wire::TellHere { layer })))
-                .collect(),
+            O::Bring(bring) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .brings
+                    .extend(bring.layers.iter().cloned());
+                bring
+                    .layers
+                    .into_iter()
+                    .map(|layer| told(wire::told::Told::Here(wire::TellHere { layer })))
+                    .collect()
+            }
             O::Forget(forget) => {
                 let mut here = self.here.lock().unwrap();
                 here.local.retain(|layer| !forget.layers.contains(layer));
@@ -3960,8 +4107,8 @@ async fn a_machine_that_writes_much_is_moved_in_rounds_until_one_leaves_little()
     );
     assert_eq!(
         state.volumes[&VolumeName::from("m.root")].frozen.len(),
-        3,
-        "a round that left much is followed by another, then the switch"
+        2,
+        "a moving machine is frozen once before its rounds, which send its memory straight, and once at the switch"
     );
     assert!(
         sockets.read().unwrap().contains_key(&MachineId::from("m")),
