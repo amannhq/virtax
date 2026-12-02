@@ -430,6 +430,7 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::NodeHeld(_) => Err(malformed("a change this build does not apply yet")),
         Change::CertificateIssued(issued) => public::certificate_issued(state, issued),
         Change::CertificateFailed(failed) => public::certificate_failed(state, failed),
+        Change::CertificateOrdered(ordered) => public::certificate_ordered(state, ordered),
         Change::AcmeAccount(account) => public::acme_account(state, account),
         Change::Prove(prove) => public::prove(state, prove),
         Change::Proved(proved) => public::proved(state, &proved.certificate),
