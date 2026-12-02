@@ -1984,6 +1984,9 @@ fn start(state: &mut proto::State, change: proto::StartMachine) -> Applied {
 mod start_tests;
 
 #[cfg(test)]
+mod move_held_tests;
+
+#[cfg(test)]
 mod stop_tests;
 
 fn wake(state: &mut proto::State, change: proto::WakeMachine) -> Applied {
@@ -2053,16 +2056,28 @@ fn moved(state: &mut proto::State, moved: proto::reported::Moved) -> Applied {
         return Err(model::NoSuchPoint { point: moved.from }.into());
     }
     let machine = &mut state.machines[at];
-    machine.on = Some(moved.to.clone());
+    let left = machine.on.replace(moved.to.clone());
     machine.from = Some(moved.from.clone());
     machine.set_phase(Phase::Stopped);
     let disks: HashSet<String> = blocks(machine.shape.as_ref())
         .map(|block| block.disk.clone())
         .collect();
     let answer = Answer::of(&*machine);
+    let mut layers = HashSet::new();
     for volume in &mut state.volumes {
         if disks.contains(&volume.name) {
             volume.open = Some(moved.to.clone());
+            layers.extend(volume.chain.iter().map(|layer| disk_layer(&layer.layer)));
+        }
+    }
+    if let Some(left) = left.filter(|left| *left != moved.to) {
+        for segment in &mut state.segments {
+            if let Some(proto::segment::Use::Held(held)) = &mut segment.r#use
+                && held.by == left
+                && held.layer.as_ref().is_some_and(|layer| layers.contains(layer))
+            {
+                held.by.clone_from(&moved.to);
+            }
         }
     }
     if let Some(taken) = state
