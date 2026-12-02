@@ -2968,11 +2968,14 @@ fn noted() -> Applied {
 }
 
 fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
+    let by = reported.by;
+    let at = (reported.incarnation, reported.sequence);
     match reported.reported {
         Some(Reported::DiskWaiting(report)) => disk_waiting(state, report),
         Some(Reported::RoomWanted(report)) => room::wanted(state, report),
         Some(Reported::RoomGiven(report)) => room::given_back(state, report),
         Some(Reported::GivenBack(report)) => pool::given_back(state, &report),
+        Some(Reported::Local(local)) => pool::local(state, &by, &local),
         Some(Reported::Dropped(report)) => dropped(state, &report),
         Some(Reported::Transition(transition)) => transitioned(state, transition),
         Some(Reported::Granted(granted)) => {
@@ -2996,9 +2999,15 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
                 }
                 .into());
             }
+            let (incarnation, sequence) = match by == granted.by {
+                true => at,
+                false => (u64::MAX, u64::MAX),
+            };
             let held = proto::segment::Use::Held(proto::segment::Held {
                 by: granted.by,
                 layer: Some(layer.clone()),
+                incarnation,
+                sequence,
             });
             if point_state(&layer).is_none() {
                 stored(state, layer);

@@ -13,6 +13,7 @@ fn held(at: u64, by: &str, name: Name) -> proto::Segment {
         r#use: Some(Use::Held(proto::segment::Held {
             by: String::from(by),
             layer: Some(layer(name)),
+            ..Default::default()
         })),
     }
 }

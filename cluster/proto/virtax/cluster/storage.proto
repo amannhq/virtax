@@ -44,6 +44,11 @@ message Segment {
   message Held {
     string by = 1;
     StoredLayerName layer = 2;
+    // Where the grant stands among the holding worker's reports: the
+    // incarnation and sequence of the report that granted the place. A grant
+    // reported by another node, which is not comparable, has the greatest.
+    uint64 incarnation = 3;
+    uint64 sequence = 4;
   }
   message Sealed {
     StoredLayerName layer = 1;

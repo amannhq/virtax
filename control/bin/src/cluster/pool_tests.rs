@@ -51,6 +51,7 @@ fn each_volume_says_its_size_what_is_used_and_handed_and_to_which_worker() {
         segment::Use::Held(segment::Held {
             by: String::from("worker-0"),
             layer: None,
+            ..Default::default()
         })
     };
     let sealed = || segment::Use::Sealed(segment::Sealed { layer: None });

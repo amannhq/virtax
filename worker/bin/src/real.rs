@@ -883,6 +883,15 @@ impl Cluster for Real {
         self.view_of(&self.agreed_views, agreed)
     }
 
+    fn agreed_reports(&self) -> (u64, u64) {
+        let (_, agreed) = self.cluster.repository().agreed();
+        agreed
+            .reported
+            .iter()
+            .find(|known| known.node == self.node.0)
+            .map_or((0, 0), |known| (known.incarnation, known.sequence))
+    }
+
     fn granted(&self) -> Places {
         let mut granted = self.granted.lock().expect("the grants are not poisoned");
         let free = self.free();
@@ -1729,6 +1738,7 @@ mod tests {
             r#use: Some(segment::Use::Held(segment::Held {
                 by: "worker-0".into(),
                 layer: None,
+                ..Default::default()
             })),
         });
         keep_until_agreed(&mut granted, &held_places(&agreed));
@@ -1872,6 +1882,7 @@ mod tests {
                 r#use: Some(segment::Use::Held(segment::Held {
                     by: format!("worker-{}", machine % 2),
                     layer: disk_name(&layer),
+                    ..Default::default()
                 })),
             });
         }
@@ -2256,6 +2267,7 @@ mod tests {
                 layer: Some(cluster::StoredLayerName {
                     name: Some(stored_layer_name::Name::State(point.into())),
                 }),
+                ..Default::default()
             })),
         };
         let agreed = cluster::State {
@@ -2505,6 +2517,7 @@ mod tests {
             r#use: Some(segment::Use::Held(segment::Held {
                 by: "worker-0".into(),
                 layer: disk_name(layer),
+                ..Default::default()
             })),
         };
         let whole = |layer: &str| cluster::StoredLayer {

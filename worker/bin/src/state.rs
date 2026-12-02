@@ -410,9 +410,18 @@ pub enum Change {
         through: u64,
     },
     GivenBack {
-        layer: LayerName,
+        layer: AnyLayer,
         segments: Vec<(PoolVolumeName, u64)>,
         by: NodeName,
+    },
+    /// The layers this worker's storage keeps, as it tells them after it
+    /// started: a memory or state layer it holds places for that nothing
+    /// refers to and it does not keep will never be finished. `agreed` is
+    /// where this worker's reports stood, agreed, when its storage told it:
+    /// a place granted after that is not judged by it.
+    Local {
+        kept: Vec<AnyLayer>,
+        agreed: (u64, u64),
     },
     Dropped {
         volumes: Vec<VolumeName>,
@@ -1114,8 +1123,19 @@ impl State {
                 segments,
                 by,
             } => {
-                if let Some(found) = self.layers.get_mut(layer) {
-                    found.segments.retain(|placed| {
+                let found = match layer {
+                    AnyLayer::Disk(name) => {
+                        self.layers.get_mut(name).map(|found| &mut found.segments)
+                    }
+                    AnyLayer::Memory(name) => {
+                        self.memory.get_mut(name).map(|found| &mut found.segments)
+                    }
+                    AnyLayer::State(point) => {
+                        self.points.get_mut(point).map(|found| &mut found.segments)
+                    }
+                };
+                if let Some(found) = found {
+                    found.retain(|placed| {
                         placed.by != *by
                             || !segments
                                 .iter()
@@ -1124,6 +1144,7 @@ impl State {
                 }
                 Ok(())
             }
+            Change::Local { .. } => Ok(()),
             Change::Pushed { layer, through } => {
                 let found = self
                     .layers
@@ -1845,7 +1866,7 @@ mod tests {
         let first = state.grant(&layer, &node()).unwrap();
         let second = state.grant(&layer, &node()).unwrap();
         let given = Change::GivenBack {
-            layer: "base".into(),
+            layer: AnyLayer::Disk("base".into()),
             segments: vec![(first.on.clone(), first.at)],
             by: node(),
         };
@@ -1853,7 +1874,7 @@ mod tests {
         state.apply(&given).unwrap();
         state
             .apply(&Change::GivenBack {
-                layer: "base".into(),
+                layer: AnyLayer::Disk("base".into()),
                 segments: vec![(second.on.clone(), second.at)],
                 by: "another-worker".into(),
             })
