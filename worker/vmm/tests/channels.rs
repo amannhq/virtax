@@ -31,6 +31,7 @@ fn a_machine() -> machine::Machine {
 
 fn its_fittings() -> Fittings {
     Fittings {
+        seen: None,
         boot: Some(fittings::Boot::Kernel(KernelBoot {
             kernel: "/nowhere/kernel".into(),
             command_line: "console=ttyS0".into(),

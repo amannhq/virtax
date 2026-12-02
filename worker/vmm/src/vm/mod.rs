@@ -818,6 +818,7 @@ impl Vm {
                 pci_address,
             }),
             devices,
+            assets: String::new(),
         })
     }
 

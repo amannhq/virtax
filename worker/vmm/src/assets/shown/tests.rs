@@ -65,8 +65,8 @@ impl Made {
         path
     }
 
-    fn image(&self) -> PathBuf {
-        self.assets.image(self.cache.path()).expect("made")
+    fn image(&self) -> Vec<u8> {
+        crate::assets::seen::plain(&self.assets.image(self.cache.path()).expect("made"))
     }
 }
 
@@ -79,7 +79,7 @@ fn a_gained_file_is_seen_in_that_machines_mapping_only() {
     let made = made();
     let mut first = made.assets.shown(made.cache.path()).expect("shown");
     let second = made.assets.shown(made.cache.path()).expect("shown");
-    let cached = fs::read(made.image()).expect("read");
+    let cached = made.image();
     let library = b"a newer library\n".repeat(1000);
     first
         .gain(&made.file("library", &library), &at("init/0123abcd"))
@@ -100,7 +100,7 @@ fn a_gained_file_is_seen_in_that_machines_mapping_only() {
     let theirs = seen(&second.mapping());
     assert_eq!(theirs, cached);
     assert_eq!(extracted(&theirs, Path::new("init/0123abcd")), None);
-    assert_eq!(fs::read(made.image()).expect("read"), cached);
+    assert_eq!(made.image(), cached);
 }
 
 #[test]
