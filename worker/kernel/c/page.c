@@ -46,6 +46,15 @@ vm_fault_t virtax_insert(struct vm_fault *vmf, struct page *page, bool write)
 }
 #endif
 
+int virtax_page_from_user(struct page *page, u64 from)
+{
+	void *address = kmap_local_page(page);
+	unsigned long left = copy_from_user(address, (const void __user *)(uintptr_t)from, PAGE_SIZE);
+
+	kunmap_local(address);
+	return left ? -EFAULT : 0;
+}
+
 int virtax_page_to_user(u64 to, struct page *page)
 {
 	void *address = kmap_local_page(page);
