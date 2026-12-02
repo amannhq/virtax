@@ -15,7 +15,7 @@ use tonic::codegen::BoxStream;
 use tonic::{Code, Request, Response, Status, async_trait};
 use virtax::{Api, ApiKey, Client};
 use virtax_client::api::{
-    cluster as c, disk as d, inside as i, machine as m, network as n, point as p,
+    self as api, cluster as c, disk as d, inside as i, machine as m, network as n, point as p,
 };
 use virtax_cluster_proto as cluster;
 use virtax_machine::proto as model;
@@ -37,6 +37,7 @@ pub struct State {
     pub machines: Mutex<HashMap<String, cluster::Placed>>,
     pub failures: Mutex<HashMap<String, Status>>,
     pub always: Mutex<HashMap<String, fn() -> Status>>,
+    pub canned: Mutex<HashMap<String, Vec<u8>>>,
     pub behaviour: Mutex<Behaviour>,
     pub disks: Mutex<HashMap<String, model::Disk>>,
     pub networks: Mutex<HashMap<String, model::Network>>,
@@ -122,6 +123,20 @@ impl Fake {
                 .add_service(n::network_server::NetworkServer::new(fake.clone()))
                 .add_service(p::point_server::PointServer::new(fake.clone()))
                 .add_service(i::inside_server::InsideServer::new(fake.clone()))
+                .add_service(api::range::range_server::RangeServer::new(fake.clone()))
+                .add_service(api::port::port_server::PortServer::new(fake.clone()))
+                .add_service(api::host::host_server::HostServer::new(fake.clone()))
+                .add_service(api::zone::zone_server::ZoneServer::new(fake.clone()))
+                .add_service(api::issuer::issuer_server::IssuerServer::new(fake.clone()))
+                .add_service(
+                    api::certificate::certificate_server::CertificateServer::new(fake.clone()),
+                )
+                .add_service(api::secret::secret_server::SecretServer::new(fake.clone()))
+                .add_service(
+                    api::registry::registry_credential_server::RegistryCredentialServer::new(
+                        fake.clone(),
+                    ),
+                )
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         );
         let api: Api = at.to_string().parse().expect("an address is an API");
@@ -156,6 +171,18 @@ impl Fake {
     }
 
     /// Every call of this method from now on fails with what `status` makes.
+    /// Every call of this method from now on answers with this message.
+    pub fn answer(&self, method: &str, message: &impl Message) {
+        lock(&self.state.canned).insert(method.to_owned(), message.encode_to_vec());
+    }
+
+    fn canned<T: Message + Default>(&self, method: &str) -> T {
+        lock(&self.state.canned)
+            .get(method)
+            .and_then(|bytes| T::decode(bytes.as_slice()).ok())
+            .unwrap_or_default()
+    }
+
     pub fn fail_always(&self, method: &str, status: fn() -> Status) {
         lock(&self.state.always).insert(method.to_owned(), status);
     }
@@ -888,3 +915,92 @@ impl p::point_server::Point for Fake {
         }))
     }
 }
+
+macro_rules! canned {
+    ($service:path, $name:literal => { $($method:ident($request:ty) -> $answer:ty, $wire:literal;)* }) => {
+        #[async_trait]
+        impl $service for Fake {
+            $(
+                async fn $method(&self, request: Request<$request>) -> Result<Response<$answer>, Status> {
+                    self.state.asked(concat!($name, ".", $wire), request.get_ref())?;
+                    Ok(Response::new(self.canned(concat!($name, ".", $wire))))
+                }
+            )*
+        }
+    };
+}
+
+canned!(api::range::range_server::Range, "Range" => {
+    get(api::range::GetRequest) -> cluster::Range, "Get";
+    list(api::range::ListRequest) -> api::range::ListAnswer, "List";
+});
+
+canned!(api::port::port_server::Port, "Port" => {
+    allocate(api::port::AllocateRequest) -> cluster::PublicPort, "Allocate";
+    get(api::port::GetRequest) -> cluster::PublicPort, "Get";
+    list(api::port::ListRequest) -> api::port::ListAnswer, "List";
+    update(api::port::UpdateRequest) -> cluster::PublicPort, "Update";
+    point(api::port::PointRequest) -> cluster::PublicPort, "Point";
+    allow(api::port::AllowRequest) -> cluster::PublicPort, "Allow";
+    release(api::port::ReleaseRequest) -> api::port::ReleaseAnswer, "Release";
+});
+
+canned!(api::host::host_server::Host, "Host" => {
+    create(api::host::CreateRequest) -> cluster::Host, "Create";
+    get(api::host::GetRequest) -> cluster::Host, "Get";
+    list(api::host::ListRequest) -> api::host::ListAnswer, "List";
+    update(api::host::UpdateRequest) -> cluster::Host, "Update";
+    point(api::host::PointRequest) -> cluster::Host, "Point";
+    certify(api::host::CertifyRequest) -> cluster::Host, "Certify";
+    allow(api::host::AllowRequest) -> cluster::Host, "Allow";
+    proxy_protocol(api::host::ProxyProtocolRequest) -> cluster::Host, "ProxyProtocol";
+    ready(api::host::ReadyRequest) -> cluster::Host, "Ready";
+    remove(api::host::RemoveRequest) -> api::host::RemoveAnswer, "Remove";
+});
+
+canned!(api::zone::zone_server::Zone, "Zone" => {
+    create(api::zone::CreateRequest) -> cluster::Zone, "Create";
+    get(api::zone::GetRequest) -> cluster::Zone, "Get";
+    list(api::zone::ListRequest) -> api::zone::ListAnswer, "List";
+    update(api::zone::UpdateRequest) -> cluster::Zone, "Update";
+    set(api::zone::SetRequest) -> cluster::Zone, "Set";
+    unset(api::zone::UnsetRequest) -> cluster::Zone, "Unset";
+    remove(api::zone::RemoveRequest) -> api::zone::RemoveAnswer, "Remove";
+});
+
+canned!(api::issuer::issuer_server::Issuer, "Issuer" => {
+    get(api::issuer::GetRequest) -> api::issuer::GetAnswer, "Get";
+    list(api::issuer::ListRequest) -> api::issuer::ListAnswer, "List";
+});
+
+canned!(api::certificate::certificate_server::Certificate, "Certificate" => {
+    given(api::certificate::GivenRequest) -> cluster::Certificate, "Given";
+    issue(api::certificate::IssueRequest) -> cluster::Certificate, "Issue";
+    get(api::certificate::GetRequest) -> cluster::Certificate, "Get";
+    list(api::certificate::ListRequest) -> api::certificate::ListAnswer, "List";
+    update(api::certificate::UpdateRequest) -> cluster::Certificate, "Update";
+    ready(api::certificate::ReadyRequest) -> cluster::Certificate, "Ready";
+    renew(api::certificate::RenewRequest) -> cluster::Certificate, "Renew";
+    remove(api::certificate::RemoveRequest) -> api::certificate::RemoveAnswer, "Remove";
+});
+
+canned!(api::secret::secret_server::Secret, "Secret" => {
+    create_store(api::secret::CreateStoreRequest) -> model::SecretStore, "CreateStore";
+    get_store(api::secret::GetStoreRequest) -> model::SecretStore, "GetStore";
+    list_stores(api::secret::ListStoresRequest) -> api::secret::ListStoresAnswer, "ListStores";
+    update_store(api::secret::UpdateStoreRequest) -> model::SecretStore, "UpdateStore";
+    set(api::secret::SetRequest) -> model::SecretStore, "Set";
+    set_all(api::secret::SetAllRequest) -> model::SecretStore, "SetAll";
+    remove(api::secret::RemoveRequest) -> model::SecretStore, "Remove";
+    remove_store(api::secret::RemoveStoreRequest) -> api::secret::RemoveStoreAnswer, "RemoveStore";
+    get(api::secret::GetRequest) -> api::secret::SecretSeen, "Get";
+    list(api::secret::ListRequest) -> api::secret::ListAnswer, "List";
+});
+
+canned!(api::registry::registry_credential_server::RegistryCredential, "RegistryCredential" => {
+    create(api::registry::CreateRequest) -> model::RegistryCredential, "Create";
+    get(api::registry::GetRequest) -> model::RegistryCredential, "Get";
+    list(api::registry::ListRequest) -> api::registry::ListAnswer, "List";
+    update(api::registry::UpdateRequest) -> model::RegistryCredential, "Update";
+    remove(api::registry::RemoveRequest) -> api::registry::RemoveAnswer, "Remove";
+});

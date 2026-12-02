@@ -90,4 +90,16 @@ ids! {
     StoreId;
     /// A registry credential's id: what a disk from a private image signs in to its registry with.
     CredentialId;
+    /// A range's name: outside addresses the cluster gives out, for public ports or for hosts.
+    RangeName;
+    /// A public port's id.
+    PortId;
+    /// A host's id: a name in DNS the outside reaches a machine by.
+    HostId;
+    /// A zone's id: a domain the cluster answers DNS for.
+    ZoneId;
+    /// An issuer's name, as the cluster's configuration gives it, such as `zerossl`.
+    IssuerName;
+    /// A certificate's id.
+    CertificateId;
 }
