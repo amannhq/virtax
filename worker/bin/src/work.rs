@@ -2816,7 +2816,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                             }
                             self.report(id, Phase::Paused);
                         }
-                        _ if wanted.begin.is_none() => self.report(id, wanted.wanted),
+                        _ if self.reached(wanted) => self.report(id, wanted.wanted),
                         _ => {}
                     }
                     Ok::<_, anyhow::Error>(())
@@ -3765,7 +3765,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             boots: busy.boots,
             altered: alter::Altered::default(),
             telling: None,
-            begun: Arc::new(AtomicBool::new(false)),
+            begun: Arc::new(AtomicBool::new(true)),
             beginning: Arc::new(crate::metered::Beginning::since(None)),
             given: Arc::new(Mutex::new(
                 services.into_iter().map(|(service, _)| service).collect(),
@@ -3782,6 +3782,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         from: Option<(&PointId, &Saved)>,
     ) -> anyhow::Result<Running> {
         let state = from.map(|(_, state)| state);
+        let carried_on = state.is_some();
         let held_for_it = lock(&self.expecting)
             .get_mut(id)
             .and_then(|expected| expected.vmm.take());
@@ -3873,7 +3874,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 boots,
                 altered: alter::Altered::default(),
                 telling: None,
-                begun: Arc::new(AtomicBool::new(false)),
+                begun: Arc::new(AtomicBool::new(carried_on)),
                 beginning: Arc::new(crate::metered::Beginning::since(begin_started_at)),
                 given: Arc::new(Mutex::new(
                     services.into_iter().map(|(service, _)| service).collect(),
