@@ -6,7 +6,10 @@ pub mod memory;
 mod metered;
 mod orders;
 mod pools;
-mod vhost;
+/// The vhost-user block server, for the vmm's tests to serve a volume as the
+/// storage server does.
+#[doc(hidden)]
+pub mod vhost;
 mod wire;
 
 /// Reads what the cluster says of a volume as the engine knows it, for a program
