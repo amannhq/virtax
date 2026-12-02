@@ -122,6 +122,10 @@ pub trait Backend: Send {
     fn quiesce(&mut self) -> anyhow::Result<Positions>;
     fn reset(&mut self);
     fn watch(&mut self, _changes: Changes) {}
+    /// Joins a device made before its backend could be had to that backend.
+    fn join(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn adopt(&mut self, _saved: &[u8]) -> bool {
         false
     }
@@ -662,6 +666,14 @@ fn vendor(kind: u8, offset: u64, size: u64, multiplier: Option<u32>) -> Vec<u8> 
 }
 
 impl Function for Transport {
+    fn join(&mut self) -> anyhow::Result<()> {
+        self.backend.join()
+    }
+
+    fn queues(&self) -> usize {
+        self.settings.len()
+    }
+
     fn label(&self) -> &Label {
         &self.label
     }

@@ -483,6 +483,7 @@ impl FakeVmm {
             holding: Some(machine),
             phase,
             boots: held.boots,
+            ..Default::default()
         }))
     }
 

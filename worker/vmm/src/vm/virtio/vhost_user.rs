@@ -302,26 +302,79 @@ impl Drop for Link {
     }
 }
 
+/// A block made before the storage server could serve it: what it is joined
+/// to, and as how many queues it was made.
+pub struct Pending {
+    storage: crate::storage::Storage,
+    volume: VolumeName,
+    block: virtax_machine::BlockName,
+    cpus: u16,
+    queues: u16,
+}
+
+/// A block served with a different count of queues than the machine was
+/// built with: its state cannot be set into this machine.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the storage server serves {volume} with {served} queues, and the machine was built with {built}"
+)]
+pub struct OtherQueues {
+    pub volume: VolumeName,
+    pub served: u16,
+    pub built: u16,
+}
+
 pub struct VhostUserBlock {
-    link: Link,
+    link: Option<Link>,
     started: Vec<usize>,
-    lease: Lease,
+    lease: Option<Lease>,
+    pending: Option<Pending>,
+    volume: VolumeName,
 }
 
 impl VhostUserBlock {
     pub fn new(lease: Lease, cpus: u16) -> anyhow::Result<Self> {
         let stream = connect(lease.socket())?;
         Ok(Self {
-            link: Link::open(stream, lease.volume().clone(), cpus)?,
+            link: Some(Link::open(stream, lease.volume().clone(), cpus)?),
             started: Vec::new(),
-            lease,
+            volume: lease.volume().clone(),
+            lease: Some(lease),
+            pending: None,
         })
     }
 
+    /// A block made as the machine will see it, with `queues` queues, and
+    /// joined to the storage server only by [`Backend::join`].
+    pub fn pending(
+        storage: crate::storage::Storage,
+        volume: VolumeName,
+        block: virtax_machine::BlockName,
+        cpus: u16,
+        queues: u16,
+    ) -> Self {
+        Self {
+            link: None,
+            started: Vec::new(),
+            lease: None,
+            volume: volume.clone(),
+            pending: Some(Pending {
+                storage,
+                volume,
+                block,
+                cpus,
+                queues,
+            }),
+        }
+    }
+
     fn stop(&mut self) -> anyhow::Result<Positions> {
-        let mut positions = vec![None; usize::from(self.link.queues)];
+        let Some(link) = self.link.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let mut positions = vec![None; usize::from(link.queues)];
         for index in std::mem::take(&mut self.started) {
-            let next = self.link.frontend.get_vring_base(index)?;
+            let next = link.frontend.get_vring_base(index)?;
             if let Some(position) = positions.get_mut(index) {
                 *position = Some(Position::settled(u16::try_from(next)?));
             }
@@ -336,13 +389,13 @@ impl Backend for VhostUserBlock {
     }
 
     fn adopt(&mut self, saved: &[u8]) -> bool {
-        let Some(sectors) = saved.first_chunk::<8>() else {
+        let (Some(sectors), Some(link)) = (saved.first_chunk::<8>(), self.link.as_ref()) else {
             return false;
         };
         let was = u64::from_le_bytes(*sectors);
-        let now = self.link.shown.capacity();
+        let now = link.shown.capacity();
         if was != now {
-            tracing::info!(volume = %self.link.volume, was, now, "the block's size changed while its machine was saved");
+            tracing::info!(volume = %link.volume, was, now, "the block's size changed while its machine was saved");
         }
         was != now
     }
@@ -352,11 +405,15 @@ impl Backend for VhostUserBlock {
     }
 
     fn features(&self) -> u64 {
-        self.link.features
+        self.link.as_ref().map_or(0, |link| link.features)
     }
 
     fn queues(&self) -> u16 {
-        self.link.queues
+        match (&self.link, &self.pending) {
+            (Some(link), _) => link.queues,
+            (None, Some(pending)) => pending.queues,
+            (None, None) => 1,
+        }
     }
 
     fn queue_size(&self) -> u16 {
@@ -364,33 +421,36 @@ impl Backend for VhostUserBlock {
     }
 
     fn read_config(&self, offset: u64, data: &mut [u8]) {
-        self.link.shown.read(offset, data);
+        match &self.link {
+            Some(link) => link.shown.read(offset, data),
+            None => data.fill(0),
+        }
     }
 
     fn activate(&mut self, activation: Activation) -> anyhow::Result<()> {
         self.stop()?;
+        let volume = self.volume.clone();
+        let link = self
+            .link
+            .as_mut()
+            .with_context(|| format!("the block {volume} is not joined to the storage server"))?;
         let memory = &activation.memory;
-        self.link
-            .frontend
+        link.frontend
             .set_features(activation.features | PROTOCOL_FEATURES)?;
-        self.link.frontend.set_mem_table(&memory::shared(memory))?;
+        link.frontend.set_mem_table(&memory::shared(memory))?;
         for (index, active) in activation.queues.iter().enumerate() {
             let Some(active) = active else {
                 continue;
             };
             let queue = &active.queue;
-            self.link.frontend.set_vring_num(index, queue.size())?;
-            self.link
-                .frontend
-                .set_vring_addr(index, &ring(memory, queue)?)?;
-            self.link
-                .frontend
-                .set_vring_base(index, queue.next_avail())?;
+            link.frontend.set_vring_num(index, queue.size())?;
+            link.frontend.set_vring_addr(index, &ring(memory, queue)?)?;
+            link.frontend.set_vring_base(index, queue.next_avail())?;
             if let Some(event) = active.interrupt.event() {
-                self.link.frontend.set_vring_call(index, event)?;
+                link.frontend.set_vring_call(index, event)?;
             }
-            self.link.frontend.set_vring_kick(index, &active.kick)?;
-            self.link.frontend.set_vring_enable(index, true)?;
+            link.frontend.set_vring_kick(index, &active.kick)?;
+            link.frontend.set_vring_enable(index, true)?;
             self.started.push(index);
             active.kick.write(1)?;
         }
@@ -402,15 +462,40 @@ impl Backend for VhostUserBlock {
     }
 
     fn watch(&mut self, changes: Changes) {
-        if let Err(error) = self.link.watch(changes) {
-            tracing::warn!(volume = %self.lease.volume(), error = format!("{error:#}"), "cannot listen for the block's changes");
+        let Some(link) = self.link.as_mut() else {
+            return;
+        };
+        if let Err(error) = link.watch(changes) {
+            tracing::warn!(volume = %self.volume, error = format!("{error:#}"), "cannot listen for the block's changes");
         }
     }
 
     fn reset(&mut self) {
         if let Err(error) = self.stop() {
-            tracing::warn!(volume = %self.lease.volume(), error = format!("{error:#}"), "cannot stop a block's queues");
+            tracing::warn!(volume = %self.volume, error = format!("{error:#}"), "cannot stop a block's queues");
         }
+    }
+
+    fn join(&mut self) -> anyhow::Result<()> {
+        let Some(pending) = self.pending.take() else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let lease = pending.storage.attach(&pending.volume, &pending.block)?;
+        let stream = connect(lease.socket())?;
+        let link = Link::open(stream, pending.volume.clone(), pending.cpus)?;
+        if link.queues != pending.queues {
+            return Err(OtherQueues {
+                volume: pending.volume,
+                served: link.queues,
+                built: pending.queues,
+            }
+            .into());
+        }
+        tracing::info!(volume = %pending.volume, took_us = started.elapsed().as_micros(), "a block is joined to the storage server");
+        self.link = Some(link);
+        self.lease = Some(lease);
+        Ok(())
     }
 }
 
