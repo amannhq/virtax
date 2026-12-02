@@ -242,19 +242,7 @@ impl Real {
                 "the cluster records this worker's pieces of the pool; the stretches it was started with are not used"
             );
         }
-        let maker = agreed
-            .members
-            .iter()
-            .filter(|member| {
-                member.health() == cluster::Health::Alive
-                    && member.membership() == cluster::Membership::Serving
-            })
-            .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-                cluster::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
-                cluster::learner::Kind::Ingress(_) => None,
-            })
-            .min();
-        match maker == Some(self.node.0.as_str()) {
+        match maker(&agreed.members) == Some(self.node.0.as_str()) {
             true => state
                 .making
                 .values_mut()
@@ -374,6 +362,21 @@ async fn report_in_order(
             }
         }
     }
+}
+
+/// The worker that makes the disks still to be made: the one with the
+/// lowest name among the workers that are members of the cluster, whatever
+/// their health. A worker called dead keeps making what it began; the making
+/// passes to another worker only once it has left the cluster, so that no
+/// two workers ever make the same disk.
+fn maker(members: &[cluster::Member]) -> Option<&str> {
+    members
+        .iter()
+        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+            cluster::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
+            cluster::learner::Kind::Ingress(_) => None,
+        })
+        .min()
 }
 
 /// Drops from `granted` every place the agreed state holds, and only those:
@@ -1861,6 +1864,59 @@ mod tests {
             size: 0,
             credentials: None,
         }
+    }
+
+    fn worker_member(
+        name: &str,
+        health: cluster::Health,
+        membership: cluster::Membership,
+    ) -> cluster::Member {
+        cluster::Member {
+            node: Some(cluster::Learner {
+                kind: Some(cluster::learner::Kind::Worker(cluster::Worker {
+                    name: name.to_owned(),
+                    at: String::new(),
+                })),
+            }),
+            membership: membership.into(),
+            health: health.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_maker_stays_the_maker_when_it_is_called_dead_and_changes_only_once_it_has_left() {
+        use cluster::{Health, Membership};
+        let mut members = vec![
+            worker_member("worker-1", Health::Alive, Membership::Serving),
+            worker_member("worker-0", Health::Alive, Membership::Serving),
+        ];
+        assert_eq!(maker(&members), Some("worker-0"));
+        members[1].health = Health::Dead.into();
+        assert_eq!(
+            maker(&members),
+            Some("worker-0"),
+            "a worker called dead keeps the making it began"
+        );
+        members[1].membership = Membership::Draining.into();
+        assert_eq!(maker(&members), Some("worker-0"), "so does one draining");
+        members.remove(1);
+        assert_eq!(
+            maker(&members),
+            Some("worker-1"),
+            "the making passes on once the maker has left"
+        );
+        members.push(cluster::Member {
+            node: Some(cluster::Learner {
+                kind: Some(cluster::learner::Kind::Ingress(Default::default())),
+            }),
+            ..Default::default()
+        });
+        assert_eq!(
+            maker(&members),
+            Some("worker-1"),
+            "an ingress node never makes"
+        );
     }
 
     #[test]
