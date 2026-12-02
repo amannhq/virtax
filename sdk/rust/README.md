@@ -22,9 +22,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let network = client.networks().create().name("tour").await?;
 
-    // A disk from an image answers at once; ready() answers when the image has been turned into a disk.
-    let boot = client.disks().from_image("docker.io/library/nginx:1.29").name("tour").await?;
-    client.disk(&boot.id).ready().await?;
+    // A disk is made in the background; wait() makes it and answers once it is ready.
+    let boot = client.disks().from_image("docker.io/library/nginx:1.29").name("tour").wait().await?;
 
     // Required things are arguments, optional ones are methods; awaiting the builder sends it.
     // wait() makes the machine, then waits until it runs.
@@ -72,10 +71,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 These are beyond the control API's own operations. Each says what it calls:
 
+- `wait()` on a call that makes a disk: it makes the disk, then asks the API's own `ready`, two calls.
 - `wait()` on a call that starts, stops, pauses, resumes, hibernates, wakes, moves or makes a machine: it follows the
   cluster's events from before the call and reads the machine until it is there, and ends with an [`Arrival`]. It
   has no time limit of its own; dropping it gives up the wait, never what was asked.
-- [`MachineHandle::watch`]: the machine as it changes, until it is removed.
+- [`MachineHandle::watch`]: the machine each time something of it changes, until it is removed.
 - Changes by how much: [`MachineHandle::add_cpus`], [`MachineHandle::add_memory`], [`MachineHandle::set_env`],
   [`MachineHandle::add_service`], [`MachineHandle::remove_service`], [`MachineHandle::add_block`] and
   [`MachineHandle::add_net`]. Each reads the machine and then asks for the result, so two callers changing the same

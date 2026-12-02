@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::time::SystemTime;
 
+use std::future::IntoFuture;
+
 use virtax_client::api::disk as api;
 use virtax_machine::proto as model;
 
@@ -135,7 +137,17 @@ pub struct Disks {
 }
 
 impl Disks {
-    /// A new disk of this size with an empty ext4 file system; it is ready once the file system is made.
+    /// A new disk of this size, made in the background: an empty ext4 file system that is ready once it is made.
+    /// `.wait()` on the builder, or [`DiskHandle::ready`], waits for it; a machine given a disk that is not ready yet
+    /// is refused with [`Conflict::NotReady`](crate::Conflict::NotReady).
+    ///
+    /// ```no_run
+    /// # async fn example(client: virtax::Client) -> Result<(), virtax::Error> {
+    /// let data = client.disks().create(virtax::Bytes::gib(20)).name("data").wait().await?;
+    /// println!("{} is {:?}", data.id, data.state);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn create(&self, size: Bytes) -> CreateDisk {
         CreateDisk {
             client: self.client.clone(),
@@ -144,8 +156,9 @@ impl Disks {
         }
     }
 
-    /// A new disk with an OCI image's files, such as `docker.io/library/postgres:17`, to boot an oci machine from. It
-    /// answers at once; wait for it with [`DiskHandle::ready`].
+    /// A new disk with an OCI image's files, such as `docker.io/library/postgres:17`, made in the background: it
+    /// answers at once, and `.wait()` on the builder, or [`DiskHandle::ready`], waits until the image is a disk. It
+    /// boots an oci machine.
     pub fn from_image(&self, image: impl Into<String>) -> FromImage {
         FromImage {
             client: self.client.clone(),
@@ -155,8 +168,9 @@ impl Disks {
         }
     }
 
-    /// A new disk that holds, byte for byte, the raw disk image a URL serves, such as a system that boots through
-    /// firmware. It answers at once; wait for it with [`DiskHandle::ready`].
+    /// A new disk that holds, byte for byte, the raw disk image a URL serves, made in the background: it answers at
+    /// once, and `.wait()` on the builder, or [`DiskHandle::ready`], waits until all of it has arrived. It boots an efi
+    /// machine.
     pub fn from_url(&self, url: impl Into<String>) -> FromUrl {
         FromUrl {
             client: self.client.clone(),
@@ -240,7 +254,8 @@ impl DiskHandle {
     }
 
     /// A new disk that shares everything this one holds at this instant, and from then on writes to a layer of its
-    /// own. Nothing is copied.
+    /// own. Nothing is copied, yet it is made in the background like any disk: `.wait()` on the builder, or
+    /// [`DiskHandle::ready`], waits for it.
     pub fn copy(&self) -> CopyDisk {
         CopyDisk {
             client: self.client.clone(),
@@ -283,6 +298,11 @@ pub struct CreateDisk {
 }
 
 impl CreateDisk {
+    /// Makes the disk, then waits until it is ready or could not be made: [`ReadyDisk`].
+    pub fn wait(self) -> ReadyDisk {
+        ReadyDisk::after(self.client.clone(), self.into_future())
+    }
+
     describing!();
 }
 
@@ -294,6 +314,43 @@ sends!(CreateDisk => Disk, |this| {
     let disk = this.client.services.disk.clone().create(request).await?;
     Ok(Disk::from_wire(disk.into_inner()))
 });
+
+/// Makes a disk and waits until it is ready or could not be made: the disk-making builders' `.wait()`. It is the call
+/// that makes the disk and then [`DiskHandle::ready`], two calls. A disk that could not be made comes back with
+/// [`DiskState::Failed`] and the reason.
+#[must_use = "nothing is made until this is awaited"]
+pub struct ReadyDisk(
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Disk, Error>> + Send>>,
+);
+
+impl std::fmt::Debug for ReadyDisk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadyDisk")
+    }
+}
+
+impl ReadyDisk {
+    fn after(
+        client: Client,
+        made: impl std::future::Future<Output = Result<Disk, Error>> + Send + 'static,
+    ) -> Self {
+        Self(Box::pin(async move {
+            let disk = made.await?;
+            client.disk(&disk.id).ready().await
+        }))
+    }
+}
+
+impl std::future::Future for ReadyDisk {
+    type Output = Result<Disk, Error>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        self.0.as_mut().poll(cx)
+    }
+}
 
 /// The password a disk from a private image signs in to its registry with. Its [`Debug`] never shows a written-out
 /// password.
@@ -352,6 +409,11 @@ pub struct FromImage {
 }
 
 impl FromImage {
+    /// Makes the disk, then waits until it is ready or could not be made: [`ReadyDisk`].
+    pub fn wait(self) -> ReadyDisk {
+        ReadyDisk::after(self.client.clone(), self.into_future())
+    }
+
     /// Fetches the image signed in as this registry credential, which has to be for the image's registry.
     pub fn credential(mut self, credential: impl Into<CredentialId>) -> Self {
         self.signed_in = Some(SignedIn::Credential(credential.into()));
@@ -405,6 +467,11 @@ pub struct FromUrl {
 }
 
 impl FromUrl {
+    /// Makes the disk, then waits until it is ready or could not be made: [`ReadyDisk`].
+    pub fn wait(self) -> ReadyDisk {
+        ReadyDisk::after(self.client.clone(), self.into_future())
+    }
+
     describing!();
 }
 
@@ -427,6 +494,11 @@ pub struct CopyDisk {
 }
 
 impl CopyDisk {
+    /// Makes the disk, then waits until it is ready or could not be made: [`ReadyDisk`].
+    pub fn wait(self) -> ReadyDisk {
+        ReadyDisk::after(self.client.clone(), self.into_future())
+    }
+
     describing!();
 }
 

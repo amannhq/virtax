@@ -289,14 +289,24 @@ impl Watch {
                     return;
                 }
             };
+            let mut given: Option<Machine> = None;
             loop {
                 let read = match client.machines().get(&machine).await {
                     Err(Error::Missing(Missing::NoSuchMachine { .. })) => return,
                     read => read,
                 };
-                let failed = read.is_err();
-                if tell.send(read).await.is_err() || failed {
-                    return;
+                match read {
+                    Ok(now) if given.as_ref() == Some(&now) => {}
+                    Ok(now) => {
+                        given = Some(now.clone());
+                        if tell.send(Ok(now)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(failed) => {
+                        let _ = tell.send(Err(failed)).await;
+                        return;
+                    }
                 }
                 match events.next(&client).await {
                     Ok(Next::About) => {}
@@ -311,8 +321,8 @@ impl Watch {
         Self { changes }
     }
 
-    /// The machine as it is the next time it changes; none once it has been removed. A failure ends the watch
-    /// after it is given.
+    /// The machine as it is the next time something of it changes; none once it has been removed. An event that
+    /// changes nothing of the machine gives nothing. A failure ends the watch after it is given.
     pub async fn next(&mut self) -> Option<Result<Machine, Error>> {
         self.changes.recv().await
     }
