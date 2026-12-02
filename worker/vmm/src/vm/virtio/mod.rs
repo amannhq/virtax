@@ -559,7 +559,12 @@ impl Transport {
             return;
         };
         match self.activate(Activated::AfterPause, &positions) {
-            Ok(()) => self.lost = false,
+            Ok(()) => {
+                self.lost = false;
+                if self.label.kind == saved::Kind::Block {
+                    self.announce();
+                }
+            }
             Err(error) => {
                 tracing::error!(error = format!("{error:#}"), device = %self.label.name, "a device cannot go on; it is lost until it can be had back");
                 self.held = Some(positions);
@@ -585,6 +590,7 @@ impl Transport {
         match self.activate(Activated::AfterPause, &[]) {
             Ok(()) => {
                 self.lost = false;
+                self.announce();
                 tracing::info!(device = %self.label.name, "a device whose link broke goes on");
             }
             Err(error) => {
@@ -596,6 +602,22 @@ impl Transport {
 
     pub fn lost(&self) -> bool {
         self.lost
+    }
+
+    /// Raises each running queue's interrupt once, so the driver looks at
+    /// what its queues hold: what was answered and not yet told is told.
+    pub fn announce(&self) {
+        let enabled = self.config.get16(self.msix_at + 2) & (1 << 15) != 0;
+        if !self.running() || !enabled {
+            return;
+        }
+        let mut raised = Vec::with_capacity(self.settings.len());
+        for setting in &self.settings {
+            if setting.enabled && setting.vector != NO_VECTOR && !raised.contains(&setting.vector) {
+                raised.push(setting.vector);
+                self.msix.trigger(setting.vector);
+            }
+        }
     }
 
     pub fn save(&mut self) -> anyhow::Result<saved::Device> {
@@ -770,6 +792,10 @@ impl Function for Transport {
 
     fn repair(&mut self) {
         Transport::repair(self);
+    }
+
+    fn announce(&self) {
+        Transport::announce(self);
     }
 
     fn label(&self) -> &Label {

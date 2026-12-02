@@ -33,9 +33,7 @@ use workers::Workers;
 pub use channel::Channel;
 pub use mapped::Mapped;
 use room::Gate;
-pub use room::{BUDGET, FileSystem, Watcher};
-#[cfg(test)]
-pub use room::{Free, Room};
+pub use room::{BUDGET, FileSystem, Free, Room, Watcher};
 
 type Result<T> = std::result::Result<T, Error>;
 

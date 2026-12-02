@@ -2,10 +2,13 @@
 //! its machine's processors next run, and goes on from where its requests
 //! stood; one that cannot be had back is never left silent.
 
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::fs::File;
+use std::net::Shutdown;
+use std::os::unix::fs::FileExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -16,6 +19,7 @@ use virtax_machine::{
     Block, BlockName, Blocks, Boot, By, Bytes, Machine, MachineId, Most, VolumeName,
 };
 use virtax_storage::storage_server::{self, StorageServer};
+use virtax_storage::vhost;
 use virtax_storage::{AttachAnswer, AttachRequest, DetachAnswer, DetachRequest};
 use virtax_vmm::fitting::{self, Fittings};
 use virtax_vmm::proto::saved;
@@ -26,65 +30,206 @@ const BOOT: Duration = Duration::from_secs(60);
 const UP: &str = "virtax-guest: up";
 const VOLUME: &str = "virtax-try-rejoin";
 const NEEDS_RESET: u32 = 0x40;
-const WRITER: &str = "(i=0; while true; do dd if=/dev/urandom of=/w.$i bs=64k count=8 conv=fsync 2>/dev/null && sha256sum /w.$i >> /sums; i=$((i + 1)); done) &";
+const RING_EVENT_IDX: u64 = 1 << 29;
+/// The machine writes only when its programs ask it to: no periodic
+/// writeback and no periodic journal commit, so that nothing but what it was
+/// told can wake a machine waiting on its disk.
+const QUIET: &str = "console=ttyS0 root=/dev/vda rw rootflags=commit=600 sysctl.vm.dirty_writeback_centisecs=0 init=/init panic=-1";
+/// How far ahead of the used ring the machine is made to ask for its next
+/// interrupt, so that what is answered meanwhile is not told.
+const UNTOLD: u16 = 0x4000;
+const WRITER: &str = "(i=0; while true; do dd if=/dev/urandom of=/w.$i bs=64k count=8 conv=fsync 2>/dev/null && sha256sum /w.$i >> /sums; i=$((i + 1)); done) & echo $! > /writer";
 
 fn wanted(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
 }
 
-struct Daemon(Child);
+/// Whether the storage server's answers are held back.
+#[derive(Default)]
+struct Gate {
+    held: Mutex<bool>,
+    freed: Condvar,
+}
 
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+impl Gate {
+    fn pass(&self) {
+        let mut held = self.held.lock().expect("the lock is not poisoned");
+        while *held {
+            held = self.freed.wait(held).expect("the lock is not poisoned");
+        }
+    }
+
+    fn hold(&self, held: bool) {
+        *self.held.lock().expect("the lock is not poisoned") = held;
+        self.freed.notify_all();
     }
 }
 
-fn serve_volume(disk: &Path, socket: &Path) -> Daemon {
-    let _ = std::fs::remove_file(socket);
-    let child = Command::new("qemu-storage-daemon")
-        .arg("--blockdev")
-        .arg(format!("driver=file,node-name=disk,filename={}", disk.display()))
-        .arg("--export")
-        .arg(format!(
-            "type=vhost-user-blk,id=export,node-name=disk,addr.type=unix,addr.path={},writable=on,num-queues=2",
-            socket.display()
-        ))
-        .spawn()
-        .expect("qemu-storage-daemon starts");
-    let started = Instant::now();
-    while !socket.exists() {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "qemu-storage-daemon never listened"
-        );
-        std::thread::sleep(Duration::from_millis(20));
+/// The volume's blocks in a file, as one link of the storage server serves
+/// them: a request it takes is answered once its gate lets it pass.
+struct FileBlock {
+    file: Arc<File>,
+    size: u64,
+    gate: Arc<Gate>,
+}
+
+impl vhost::Block for FileBlock {
+    type Error = std::io::Error;
+
+    fn size(&self) -> u64 {
+        self.size
     }
-    Daemon(child)
+
+    fn read(&self, at: u64, into: &mut [u8]) -> std::io::Result<()> {
+        self.gate.pass();
+        self.file.read_exact_at(into, at)
+    }
+
+    fn write(&self, at: u64, data: &[u8]) -> std::io::Result<()> {
+        self.gate.pass();
+        self.file.write_all_at(data, at)
+    }
+
+    fn write_zeroes(&self, at: u64, len: u64) -> std::io::Result<()> {
+        self.gate.pass();
+        let zeroes = vec![0u8; usize::try_from(len).map_err(std::io::Error::other)?];
+        self.file.write_all_at(&zeroes, at)
+    }
+
+    fn discard(&self, _at: u64, _len: u64) -> std::io::Result<()> {
+        self.gate.pass();
+        Ok(())
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        self.gate.pass();
+        self.file.sync_data()
+    }
+}
+
+/// Room enough for every write the try makes, whatever the disk under it
+/// holds.
+struct Plenty;
+
+impl vhost::Room for Plenty {
+    fn free(&self) -> std::io::Result<vhost::Free> {
+        Ok(vhost::Free {
+            free: 1 << 40,
+            total: 1 << 40,
+        })
+    }
+}
+
+/// One link the volume is served on: its end of the vmm's connection and the
+/// gate of its answers.
+struct Serving {
+    stream: Option<UnixStream>,
+    gate: Arc<Gate>,
 }
 
 /// The storage server as the vmm sees it: it serves the volume again
-/// whenever it is attached, and can be told to refuse it.
+/// whenever it is attached, with the storage server's own vhost-user server,
+/// and can be told to refuse it.
 #[derive(Clone)]
 struct StandIn {
-    disk: PathBuf,
+    disk: Arc<File>,
     socket: PathBuf,
-    serving: Arc<Mutex<Option<Daemon>>>,
+    watcher: Arc<vhost::Watcher>,
+    serving: Arc<Mutex<Option<Arc<Mutex<Serving>>>>>,
     refusing: Arc<AtomicBool>,
     attached: Arc<Mutex<usize>>,
 }
 
 impl StandIn {
+    fn serving(&self) -> Arc<Mutex<Serving>> {
+        self.serving
+            .lock()
+            .expect("the lock is not poisoned")
+            .clone()
+            .expect("the volume is served")
+    }
+
+    /// Holds back the answers to what the link takes from now on, or lets
+    /// them go.
+    fn hold(&self, held: bool) {
+        let gate = self
+            .serving()
+            .lock()
+            .expect("the lock is not poisoned")
+            .gate
+            .clone();
+        gate.hold(held);
+    }
+
     /// Lets the volume go, as the storage server does when its worker lets a
-    /// moving machine's disks go: the link to the vmm is closed.
+    /// moving machine's disks go: the link to the vmm is closed, and what it
+    /// held back is never answered.
     fn let_go(&self) {
-        drop(
-            self.serving
-                .lock()
-                .expect("the lock is not poisoned")
-                .take(),
-        );
+        let Some(serving) = self
+            .serving
+            .lock()
+            .expect("the lock is not poisoned")
+            .take()
+        else {
+            return;
+        };
+        let stream = serving
+            .lock()
+            .expect("the lock is not poisoned")
+            .stream
+            .take();
+        if let Some(stream) = stream {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Listens for the vmm on the volume's socket and serves each connection
+    /// in turn on a link of its own, until the volume is let go.
+    fn listen(&self) -> Arc<Mutex<Serving>> {
+        let _ = std::fs::remove_file(&self.socket);
+        let listener = UnixListener::bind(&self.socket).expect("the stand-in listens");
+        let gate = Arc::new(Gate::default());
+        let serving = Arc::new(Mutex::new(Serving {
+            stream: None,
+            gate: gate.clone(),
+        }));
+        let block = Arc::new(FileBlock {
+            size: self.disk.metadata().expect("the disk is there").len(),
+            file: self.disk.clone(),
+            gate,
+        });
+        let (watcher, kept) = (self.watcher.clone(), serving.clone());
+        std::thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                let block = {
+                    let mut kept = kept.lock().expect("the lock is not poisoned");
+                    kept.stream = Some(stream.try_clone().expect("the stream is kept"));
+                    kept.gate = Arc::new(Gate::default());
+                    Arc::new(FileBlock {
+                        file: block.file.clone(),
+                        size: block.size,
+                        gate: kept.gate.clone(),
+                    })
+                };
+                let mapped = Arc::new(vhost::Mapped::default());
+                let around = vhost::Around {
+                    channel: &vhost::Channel::default(),
+                    watcher: &watcher,
+                    volume: VOLUME,
+                    mapped: &mapped,
+                };
+                let _ = vhost::serve(stream, block, [7; vhost::ID_BYTES], 2, around);
+                if kept
+                    .lock()
+                    .expect("the lock is not poisoned")
+                    .stream
+                    .is_none()
+                {
+                    return;
+                }
+            }
+        });
+        serving
     }
 }
 
@@ -101,15 +246,11 @@ impl storage_server::Storage for StandIn {
         if self.refusing.load(Ordering::SeqCst) {
             return Err(Status::unavailable("the volume is held by another worker"));
         }
-        let (disk, socket, serving) =
-            (self.disk.clone(), self.socket.clone(), self.serving.clone());
+        let stand_in = self.clone();
         tokio::task::spawn_blocking(move || {
-            let mut serving = serving.lock().expect("the lock is not poisoned");
-            let alive = serving
-                .as_mut()
-                .is_some_and(|daemon| daemon.0.try_wait().ok().flatten().is_none());
-            if !alive {
-                *serving = Some(serve_volume(&disk, &socket));
+            let mut serving = stand_in.serving.lock().expect("the lock is not poisoned");
+            if serving.is_none() {
+                *serving = Some(stand_in.listen());
             }
         })
         .await
@@ -223,7 +364,15 @@ impl Try {
         std::fs::create_dir(&vhost).expect("the try is set up");
         let stand_in = StandIn {
             socket: virtax_vmm::storage::socket(&vhost, &VolumeName::from(VOLUME)),
-            disk,
+            disk: Arc::new(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&disk)
+                    .expect("the try is set up"),
+            ),
+            watcher: vhost::Watcher::start(Arc::new(Plenty), vhost::BUDGET)
+                .expect("the try is set up"),
             serving: Arc::default(),
             refusing: Arc::default(),
             attached: Arc::default(),
@@ -265,7 +414,7 @@ impl Try {
             seen: None,
             boot: fitting::Boot::Kernel {
                 kernel: wanted("VIRTAX_TRY_KERNEL").into(),
-                command_line: "console=ttyS0 root=/dev/vda rw init=/init panic=-1".into(),
+                command_line: QUIET.into(),
                 initramfs: None,
             },
             taps: Default::default(),
@@ -314,12 +463,181 @@ impl Try {
         Ok((vm, console))
     }
 
+    fn memory(&self) -> &File {
+        match &self.backing {
+            Backing::File(file) => file,
+            _ => unreachable!("the try's memory is a file"),
+        }
+    }
+
+    fn read16(&self, at: u64) -> u16 {
+        let mut bytes = [0u8; 2];
+        self.memory()
+            .read_exact_at(&mut bytes, at)
+            .expect("the machine's memory reads");
+        u16::from_le_bytes(bytes)
+    }
+
+    fn write16(&self, at: u64, value: u16) {
+        self.memory()
+            .write_all_at(&value.to_le_bytes(), at)
+            .expect("the machine's memory is written");
+    }
+
     async fn booted_and_writing(&self) -> (Vm, Console) {
         let (vm, mut console) = self.start(None).await.expect("the machine boots");
         console.wait(UP).await;
         type_line(&vm, WRITER).await;
         tokio::time::sleep(Duration::from_millis(1500)).await;
         (vm, console)
+    }
+}
+
+/// One of the block's queues, where it lies in the machine's memory.
+#[derive(Debug, Clone, Copy)]
+struct Ring {
+    avail: u64,
+    used: u64,
+    size: u64,
+    /// How many of its answers the machine was not told of.
+    untold: u16,
+}
+
+impl Ring {
+    fn asked(self, machine: &Try) -> u16 {
+        machine.read16(self.avail + 2)
+    }
+
+    fn answered(self, machine: &Try) -> u16 {
+        machine.read16(self.used + 2)
+    }
+
+    /// Where the machine says after which answer it wants its next interrupt.
+    fn wanted_at(self) -> u64 {
+        self.avail + 4 + 2 * self.size
+    }
+}
+
+fn rings(state: &saved::State) -> Vec<Ring> {
+    let transport = state
+        .devices
+        .iter()
+        .find(|device| device.kind() == saved::Kind::Block)
+        .and_then(|block| block.transport.as_ref())
+        .expect("the state has the block");
+    assert_ne!(
+        transport.driver_features & RING_EVENT_IDX,
+        0,
+        "the machine asks for interrupts by the used ring's index"
+    );
+    transport
+        .queues
+        .iter()
+        .filter(|queue| queue.enabled)
+        .map(|queue| Ring {
+            avail: queue.avail,
+            used: queue.used,
+            size: u64::from(queue.size),
+            untold: 0,
+        })
+        .collect()
+}
+
+/// Leaves the machine paused with requests the storage server answered and
+/// the machine was never told of, as a link that dies between an answer and
+/// its interrupt leaves it: the machine waits on them. A ring that took no
+/// answer meanwhile is left asking as the machine asked.
+async fn answered_untold(machine: &Try, vm: &Vm) -> Vec<Ring> {
+    vm.pause();
+    let mut rings = rings(&saved(vm));
+    vm.resume().expect("the machine resumes");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    machine.stand_in.hold(true);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    vm.pause();
+    let before: Vec<u16> = rings.iter().map(|ring| ring.answered(machine)).collect();
+    let wanted: Vec<u16> = rings
+        .iter()
+        .map(|ring| machine.read16(ring.wanted_at()))
+        .collect();
+    for (ring, answered) in rings.iter().zip(&before) {
+        machine.write16(ring.wanted_at(), answered.wrapping_add(UNTOLD));
+    }
+    machine.stand_in.hold(false);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut untold = 0;
+    for (ring, before) in rings.iter_mut().zip(&before) {
+        assert_eq!(
+            ring.asked(machine),
+            ring.answered(machine),
+            "the storage server answers all that was asked"
+        );
+        ring.untold = ring.answered(machine).wrapping_sub(*before);
+        untold += ring.untold;
+    }
+    for (ring, wanted) in rings.iter().zip(&wanted) {
+        if ring.untold == 0 {
+            machine.write16(ring.wanted_at(), *wanted);
+        }
+    }
+    assert!(
+        untold > 0,
+        "no request was answered while the machine waited"
+    );
+    println!("\nvirtax-try: {untold} requests answered and not told");
+    rings
+}
+
+/// That the machine has not been told of the answers since `answered_untold`.
+fn still_untold(machine: &Try, rings: &[Ring]) {
+    for ring in rings.iter().filter(|ring| ring.untold > 0) {
+        assert_ne!(
+            machine.read16(ring.wanted_at()),
+            ring.answered(machine),
+            "the machine was told of its answers before its block was joined again"
+        );
+    }
+}
+
+/// What each ring had answered when the block came back.
+fn answered_now(machine: &Try, rings: &[Ring]) -> Vec<u16> {
+    rings.iter().map(|ring| ring.answered(machine)).collect()
+}
+
+/// That the machine is told, within moments of its block coming back, of
+/// every answer it had been left waiting on: nothing else would tell it.
+async fn told_at_once(machine: &Try, rings: &[Ring], answered: &[u16]) {
+    let started = Instant::now();
+    loop {
+        let told = rings
+            .iter()
+            .zip(answered)
+            .filter(|(ring, _)| ring.untold > 0)
+            .all(|(ring, answered)| {
+                machine.read16(ring.wanted_at()).wrapping_sub(*answered) < 0x1000
+            });
+        if told {
+            println!(
+                "virtax-try: the machine is told of its answers {} ms after its block came back",
+                started.elapsed().as_millis()
+            );
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the machine is not told of the answers it waits on: {:?}",
+            rings
+                .iter()
+                .zip(answered)
+                .map(|(ring, answered)| (
+                    *answered,
+                    ring.asked(machine),
+                    ring.answered(machine),
+                    machine.read16(ring.wanted_at())
+                ))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -334,7 +652,7 @@ async fn read_back(vm: &Vm, console: &mut Console) -> (u64, u64) {
     console
         .run(
             vm,
-            "kill %1; wait; sync; echo 3 > /proc/sys/vm/drop_caches; echo",
+            "kill $(cat /writer); sleep 1; sync; echo 3 > /proc/sys/vm/drop_caches; echo",
             "stopped",
         )
         .await;
@@ -399,7 +717,7 @@ fn saved(vm: &Vm) -> saved::State {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM, qemu-storage-daemon and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
+#[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
 async fn a_block_let_go_while_its_machine_is_paused_is_joined_again_on_resume() {
     virtax_program::logs();
     let machine = Try::new().await;
@@ -417,7 +735,7 @@ async fn a_block_let_go_while_its_machine_is_paused_is_joined_again_on_resume() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM, qemu-storage-daemon and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
+#[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
 async fn a_block_let_go_before_its_machine_is_saved_goes_on_where_it_is_carried_on() {
     virtax_program::logs();
     let machine = Try::new().await;
@@ -437,13 +755,13 @@ async fn a_block_let_go_before_its_machine_is_saved_goes_on_where_it_is_carried_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM, qemu-storage-daemon and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
+#[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
 async fn a_state_saved_with_its_block_needing_a_reset_goes_on_where_the_requests_stood() {
     virtax_program::logs();
     let machine = Try::new().await;
     let (vm, mut console) = machine.booted_and_writing().await;
     let before = written(&vm, &mut console, "before").await;
-    vm.pause();
+    let rings = answered_untold(&machine, &vm).await;
     let mut state = saved(&vm);
     drop_vm(vm).await;
     machine.stand_in.let_go();
@@ -458,19 +776,21 @@ async fn a_state_saved_with_its_block_needing_a_reset_goes_on_where_the_requests
         queue.position = None;
     }
     println!(
-        "\nvirtax-try: the state says the block needs a reset and holds no positions, as earlier builds saved it"
+        "virtax-try: the state says the block needs a reset, holds no positions, and holds answers the machine was not told of"
     );
+    let answered = answered_now(&machine, &rings);
     let (vm, mut console) = machine
         .start(Some(state))
         .await
         .expect("the machine carries on");
+    told_at_once(&machine, &rings, &answered).await;
     goes_on(&vm, &mut console, before).await;
     drop_vm(vm).await;
     machine.stop.cancel();
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM, qemu-storage-daemon and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
+#[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
 async fn a_block_whose_link_breaks_while_its_machine_runs_is_joined_again() {
     virtax_program::logs();
     let machine = Try::new().await;
@@ -502,7 +822,7 @@ async fn a_block_whose_link_breaks_while_its_machine_runs_is_joined_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM, qemu-storage-daemon and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
+#[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
 async fn a_block_that_cannot_be_had_back_is_named_and_its_machine_does_not_run_on() {
     virtax_program::logs();
     let machine = Try::new().await;
@@ -511,6 +831,7 @@ async fn a_block_that_cannot_be_had_back_is_named_and_its_machine_does_not_run_o
     vm.pause();
     machine.stand_in.refusing.store(true, Ordering::SeqCst);
     machine.stand_in.let_go();
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let lost = vm
         .resume()
         .expect_err("a block that cannot be had back stops the resume");
@@ -525,3 +846,6 @@ async fn a_block_that_cannot_be_had_back_is_named_and_its_machine_does_not_run_o
     drop_vm(vm).await;
     machine.stop.cancel();
 }
+
+#[path = "rejoin/untold.rs"]
+mod untold;
