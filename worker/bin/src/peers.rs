@@ -16,6 +16,9 @@ pub enum Asked {
     Expect {
         machine: MachineId,
         from: NodeName,
+        /// How the machine is built where it runs now, as its vmm there
+        /// says: what the vmm kept for it here is built ahead as.
+        built: Option<virtax_vmm::AsBuilt>,
     },
     Bring(wire::Coming),
     Forget {
@@ -90,10 +93,15 @@ impl Workers for Peers {
         &self,
         request: Request<wire::ExpectRequest>,
     ) -> Result<Response<wire::ExpectAnswer>, Status> {
-        let wire::ExpectRequest { machine, from, .. } = request.into_inner();
+        let wire::ExpectRequest {
+            machine,
+            from,
+            built,
+        } = request.into_inner();
         self.ask(Asked::Expect {
             machine: machine.as_str().into(),
             from: from.as_str().into(),
+            built,
         })
         .await?;
         Ok(Response::new(wire::ExpectAnswer { expecting: machine }))

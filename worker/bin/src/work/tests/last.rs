@@ -1,5 +1,7 @@
 use super::*;
 
+mod prepared;
+
 /// A worker a machine is moving to, with the machine expected and its regions
 /// known: what each test of a move's last starts from.
 struct Coming {
@@ -14,6 +16,12 @@ struct Coming {
 }
 
 async fn coming() -> Coming {
+    coming_built(None).await
+}
+
+/// As [`coming`], with the worker it moves from telling how the machine is
+/// built there.
+async fn coming_built(built: Option<vmm::AsBuilt>) -> Coming {
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -148,7 +156,7 @@ async fn coming() -> Coming {
         .expect(crate::proto::ExpectRequest {
             machine: "m".into(),
             from: "worker-0".into(),
-            built: None,
+            built,
         })
         .await
         .expect("a machine moving here is expected");
