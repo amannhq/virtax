@@ -48,6 +48,9 @@ const STATE_AGAIN: Duration = Duration::from_secs(30);
 const STATE_AGAIN: Duration = Duration::from_secs(3);
 const LOCAL_EVERY: Duration = Duration::from_secs(60);
 const STILL_AFTER: Duration = Duration::from_secs(10);
+/// How long a move asks again a worker it moves to that cannot be reached,
+/// as one that is starting up, before the move is called off.
+const REACHING: Duration = Duration::from_secs(5);
 const MOVING_ON: Duration = Duration::from_secs(120);
 const LEFT_BEHIND: Duration = Duration::from_secs(3600);
 /// How long a machine whose work failed waits before it is tried again,
@@ -3651,12 +3654,25 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     ) -> anyhow::Result<()> {
         let point = PointId::from(fresh(&id.0));
         if let Some(mut peer) = self.parts.cluster.peer(to) {
-            let expected = peer
-                .expect(crate::proto::ExpectRequest {
-                    machine: id.0.clone(),
-                    from: self.shared.node().0,
-                })
-                .await;
+            let since = Instant::now();
+            let expected = loop {
+                let expected = peer
+                    .expect(crate::proto::ExpectRequest {
+                        machine: id.0.clone(),
+                        from: self.shared.node().0,
+                    })
+                    .await;
+                match expected {
+                    Err(status)
+                        if status.code() == tonic::Code::Unavailable
+                            && since.elapsed() < REACHING =>
+                    {
+                        tracing::info!(%id, %to, "the worker it moves to does not answer yet; it is asked again: {}", status.message());
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    expected => break expected,
+                }
+            };
             if let Err(status) = expected {
                 let why = format!("{to} does not expect the machine: {}", status.message());
                 tracing::warn!(%id, %to, "the move is called off: {why}");
