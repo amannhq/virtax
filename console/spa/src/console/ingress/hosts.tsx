@@ -40,7 +40,7 @@ const columns: Column<Host>[] = [
   { heading: "Name in DNS", shows: (host) => <CopyText value={host.hostname} />, sorts: (host) => host.hostname, waits: "id", mono: true },
   { heading: "State", shows: (host) => <HostMark host={host} />, sorts: (host) => (host.ready ? 1 : 0), waits: "mark" },
   { heading: "Mode", shows: (host) => modes[modeOf(host.mode)].label, sorts: (host) => host.mode, waits: "word" },
-  { heading: "Points at", shows: (host) => `${machineCalled(host.to.machine)} · port ${host.to.port}`, waits: "line" },
+  { heading: "Points at", shows: (host) => (host.to ? `${machineCalled(host.to.machine)} · port ${host.to.port}` : "Nothing: its machine was removed"), waits: "line" },
   { heading: "Name", shows: (host) => host.name, sorts: (host) => host.name ?? "", waits: "word" },
   { heading: "Made", shows: (host) => <Moment at={new Date(host.made)} form="ago" />, sorts: (host) => new Date(host.made), waits: "word" },
   { heading: "Labels", shows: (host) => <Labels labels={host.labels} tags={host.tags} />, waits: "chips" },
