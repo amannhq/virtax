@@ -383,3 +383,29 @@ async fn a_disk_says_what_it_waits_for() {
         "{shown}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_point_says_why_and_its_wait_ends() {
+    let fake = serve("127.41.0.10").await;
+    let output = fake.vx(&["point", "get", "p-failed"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains(
+            "     Ready: no\n    Failed: its machine stopped before all of the point was kept\n"
+        ),
+        "{}",
+        text(&output.stdout)
+    );
+    let output = fake.vx(&["point", "wait", "p-failed"]).await;
+    assert_eq!(output.status.code(), Some(4));
+    assert!(output.stdout.is_empty());
+    assert!(
+        text(&output.stderr).ends_with(
+            "error: the point could not be kept, and never becomes ready\n  point: p-failed\n  why: its machine stopped before all of the point was kept\n"
+        ),
+        "{}",
+        text(&output.stderr)
+    );
+    let output = fake.vx(&["point", "get", "p-1"]).await;
+    assert!(!text(&output.stdout).contains("Failed"));
+}

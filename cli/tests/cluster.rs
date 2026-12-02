@@ -95,18 +95,18 @@ async fn drain_says_the_worker_is_draining() {
 async fn events_are_lines_as_they_arrive() {
     let fake = serve("127.42.0.3").await;
     let shown = fake
-        .vx_lines(&["cluster", "events", "--after", "10"], 3)
+        .vx_lines(&["cluster", "events", "--after", "10"], 4)
         .await;
     assert_eq!(
         shown,
-        "2027-01-01 00:00:00Z  11  machine-phase  m-1 stopped → running\n2027-01-01 00:00:01Z  12  disk-ready  d-1\n2027-01-01 00:00:02Z  13  machine-called-off  m-1 hibernation called off: the pool has no room for its memory\n"
+        "2027-01-01 00:00:00Z  11  machine-phase  m-1 stopped → running\n2027-01-01 00:00:01Z  12  disk-ready  d-1\n2027-01-01 00:00:02Z  13  machine-called-off  m-1 hibernation called off: the pool has no room for its memory\n2027-01-01 00:00:03Z  14  point-failed  p-1 of m-1 could not be kept: its machine stopped before all of the point was kept\n"
     );
-    let shown = fake.vx_lines(&["cluster", "events", "--json"], 3).await;
+    let shown = fake.vx_lines(&["cluster", "events", "--json"], 4).await;
     let lines: Vec<serde_json::Value> = shown
         .lines()
         .map(|line| serde_json::from_str(line).expect("a line of JSON"))
         .collect();
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.len(), 4);
     assert_eq!(lines[2]["doing"], "hibernation");
     assert_eq!(lines[0]["what"], "machine-phase");
     assert_eq!(lines[0]["from"], "stopped");

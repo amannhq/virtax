@@ -27,9 +27,9 @@ use virtax_control_api::access::{
 use virtax_control_api::cluster::cluster_server::{Cluster, ClusterServer};
 use virtax_control_api::cluster::{
     DiskReady, DrainRequest, Event, EventsRequest, LeadershipAnswer, LeadershipRequest,
-    MachineCalledOff, MachinePhase, NodeAnswer, NodeRequest, NodesAnswer, NodesRequest, PoolAnswer,
-    PoolHandedTo, PoolRequest, PoolVolumeSeen, VersionAnswer, VersionRequest, event,
-    machine_called_off, node_answer,
+    MachineCalledOff, MachinePhase, NodeAnswer, NodeRequest, NodesAnswer, NodesRequest,
+    PointFailed, PoolAnswer, PoolHandedTo, PoolRequest, PoolVolumeSeen, VersionAnswer,
+    VersionRequest, event, machine_called_off, node_answer,
 };
 use virtax_control_api::disk::disk_server::{Disk, DiskServer};
 use virtax_control_api::disk::{
@@ -269,6 +269,15 @@ impl Cluster for Answers {
                     why: "the pool has no room for its memory".to_owned(),
                 })),
             }),
+            Ok(Event {
+                at: after + 4,
+                time: Some(moment(SECOND + 3)),
+                what: Some(event::What::PointFailed(PointFailed {
+                    point: "p-1".to_owned(),
+                    of: "m-1".to_owned(),
+                    why: "its machine stopped before all of the point was kept".to_owned(),
+                })),
+            }),
         ];
         let (send, receive) = tokio::sync::mpsc::channel(8);
         tokio::spawn(async move {
@@ -387,8 +396,24 @@ impl Point for Answers {
         &self,
         request: Request<virtax_control_api::point::GetRequest>,
     ) -> Result<Response<model::Point>, Status> {
-        Ok(Response::new(model::Point {
-            id: request.into_inner().point,
+        Ok(Response::new(a_point(request.into_inner().point)))
+    }
+
+    async fn ready(
+        &self,
+        request: Request<virtax_control_api::point::ReadyRequest>,
+    ) -> Result<Response<model::Point>, Status> {
+        Ok(Response::new(a_point(request.into_inner().point)))
+    }
+}
+
+fn a_point(id: String) -> model::Point {
+    let failed = (id == "p-failed")
+        .then(|| "its machine stopped before all of the point was kept".to_owned());
+    {
+        model::Point {
+            failed,
+            id,
             of: "m-1".to_owned(),
             shape: Some(Shape {
                 cpus: 2,
@@ -407,7 +432,7 @@ impl Point for Answers {
             tags: vec!["nightly".to_owned()],
             made: Some(moment(SECOND)),
             ..Default::default()
-        }))
+        }
     }
 }
 
