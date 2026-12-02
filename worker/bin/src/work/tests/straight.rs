@@ -271,6 +271,7 @@ async fn a_moving_machines_first_round_names_it_the_round_and_the_layer_its_page
     want(&local, phase_of("m", Phase::Running)).await;
     memory.0.lock().unwrap().pending = vec![(4 << 20, 4096)];
     memory.0.lock().unwrap().at_freeze = vec![(8 << 20, 4096)];
+    memory.0.lock().unwrap().during_read = vec![(12 << 20, 4096)];
 
     local
         .change(|state| {
@@ -297,8 +298,12 @@ async fn a_moving_machines_first_round_names_it_the_round_and_the_layer_its_page
         })
     };
     assert!(
-        carried(8 << 20, &|round| round >= 1),
-        "a page written after the rounds' freeze, while the machine is still held still for it, reaches the other worker in a later round or the last"
+        carried(8 << 20, &|round| round >= 1) && !carried(8 << 20, &|round| round == 0),
+        "a page written after the rounds' freeze, while the machine is still held still for it, reaches the other worker in a round after round 0 or the last"
+    );
+    assert!(
+        carried(12 << 20, &|round| round == u32::MAX),
+        "a page written while the final round read the machine's memory, and never again, reaches the other worker with the last"
     );
     assert!(
         Recorded::stopped(&seen, "m").is_empty(),
