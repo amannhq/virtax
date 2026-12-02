@@ -137,6 +137,7 @@ mod signed;
 mod stocking;
 mod stood_in;
 mod straight;
+mod way;
 
 const MIB: u64 = 1 << 20;
 

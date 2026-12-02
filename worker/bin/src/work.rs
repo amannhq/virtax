@@ -441,6 +441,7 @@ struct Shared<C, P> {
     /// answered.
     arrivals: Mutex<BTreeMap<MachineId, Arrival>>,
     longest: usize,
+    move_way: virtax_cluster::configuration::MoveWay,
     silences: Silences,
     sent: Mutex<BTreeMap<PointId, Saved>>,
     guests: crate::services::Guests,
@@ -772,6 +773,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 receiving: tokio::sync::Mutex::default(),
                 arrivals: Mutex::default(),
                 longest: LONGEST,
+                move_way: virtax_cluster::configuration::MoveWay::default(),
                 silences: Silences::default(),
                 sent: Mutex::default(),
                 guests: crate::services::Guests::default(),
@@ -803,6 +805,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// made shorter.
     pub fn with_longest(mut self, longest: usize) -> Self {
         self.shared_mut().longest = longest;
+        self
+    }
+
+    /// How machines move away from this worker: straight, in rounds, unless
+    /// given.
+    pub fn with_move_way(mut self, way: virtax_cluster::configuration::MoveWay) -> Self {
+        self.shared_mut().move_way = way;
         self
     }
 
@@ -4554,7 +4563,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 return Ok(());
             }
         }
-        if let Err(why) = self.rounds(id, wanted, to).await {
+        let rounds = match self.move_way {
+            virtax_cluster::configuration::MoveWay::Straight => self.rounds(id, wanted, to).await,
+            virtax_cluster::configuration::MoveWay::Pool => {
+                tracing::info!(%id, %to, way = "pool", "the machine moves through the pool, with no rounds, as this worker's configuration says: the move goes to the switch");
+                Ok(())
+            }
+        };
+        if let Err(why) = rounds {
             let why = format!("{why:#}");
             tracing::warn!(%id, %to, "the move is called off: {why}");
             self.stay(id, wanted, to, &why, None).await;
