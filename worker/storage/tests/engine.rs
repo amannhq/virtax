@@ -1164,6 +1164,7 @@ fn a_live_layer_that_comes_back_to_a_worker_is_not_read_from_what_that_worker_ke
             .warm(&VolumeName::from("v"))
             .expect("warm on worker-0 after a restart"),
     );
+    settle(&engine);
     engine.stop();
     open_on(&place, "worker-2");
     let third = place.worker("worker-2");
