@@ -2747,9 +2747,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 
     async fn bring_once(&mut self, layers: &[MemoryLayerName]) -> anyhow::Result<()> {
+        let node = self.node();
+        self.uses(layers.iter().cloned());
+        let listed = self.parts.cluster.state();
+        for layer in layers.iter().filter(|layer| {
+            listed
+                .memory
+                .get(*layer)
+                .is_some_and(|found| found.here.contains(&node))
+                && self.parts.memory.held(layer).is_err()
+        }) {
+            tracing::info!(%layer, "a layer of memory the cluster lists here is not in the host module: it is brought again");
+            self.parts.cluster.register(Change::Gone {
+                layer: layer.clone(),
+                on: node.clone(),
+            });
+        }
         let state = self.parts.cluster.state();
         let state = &state;
-        let node = self.node();
         let lacking: Vec<(MemoryLayerName, u64)> = layers
             .iter()
             .filter_map(|layer| match state.memory.get(layer) {

@@ -25,6 +25,7 @@ mod alter;
 mod disks;
 mod handover;
 mod hibernation;
+mod lacking;
 mod machines;
 mod pool;
 mod services;
@@ -141,8 +142,11 @@ impl Memory for FakeMemory {
         })
     }
 
-    fn held(&self, _: &MemoryLayerName) -> anyhow::Result<u64> {
+    fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64> {
         let mut module = self.0.lock().unwrap();
+        if !module.layers.contains(layer) && !module.regions.values().any(|(_, own)| own == layer) {
+            bail!("no such layer of memory {layer}");
+        }
         Ok(match module.written.is_empty() {
             true => 0,
             false => module.written.remove(0),
