@@ -2775,12 +2775,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             bail!("no machine {id} is on its way here");
         };
         let state = self.parts.cluster.state();
+        let carried_from_last = coming.handed_over
+            && self
+                .receiving
+                .lock()
+                .await
+                .get(&id)
+                .is_some_and(|received| received.state.is_some());
         let layers: Vec<MemoryLayerName> = coming
             .memory
             .iter()
             .map(|layer| MemoryLayerName::from(layer.as_str()))
-            .filter(|layer| state.memory.get(layer).is_some_and(|found| found.whole))
+            .filter(|layer| {
+                !carried_from_last && state.memory.get(layer).is_some_and(|found| found.whole)
+            })
             .collect();
+        if carried_from_last && !coming.memory.is_empty() {
+            tracing::info!(%id, layers = coming.memory.len(), "a machine whose last came straight is carried on from the pages sent: the layers of its point are not brought");
+        }
         self.bring(Some(&id), &layers).await?;
         if let Some(expected) = lock(&self.expecting).get_mut(&id) {
             expected.layers.extend(layers.iter().cloned());
@@ -4567,19 +4579,22 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             virtax_cluster::configuration::MoveWay::Straight => self.rounds(id, wanted, to).await,
             virtax_cluster::configuration::MoveWay::Pool => {
                 tracing::info!(%id, %to, way = "pool", "the machine moves through the pool, with no rounds, as this worker's configuration says: the move goes to the switch");
-                Ok(())
+                Ok(Vec::new())
             }
         };
-        if let Err(why) = rounds {
-            let why = format!("{why:#}");
-            tracing::warn!(%id, %to, "the move is called off: {why}");
-            self.stay(id, wanted, to, &why, None).await;
-            return Ok(());
-        }
+        let left = match rounds {
+            Ok(left) => left,
+            Err(why) => {
+                let why = format!("{why:#}");
+                tracing::warn!(%id, %to, "the move is called off: {why}");
+                self.stay(id, wanted, to, &why, None).await;
+                return Ok(());
+            }
+        };
         let still = Instant::now();
         self.progress(id, to, crate::progress::Step::SwitchingOver);
         tracing::info!(%id, %to, "moving the machine: it is held still");
-        let handed = match self.hand_over(id, wanted, to, &point, still).await {
+        let handed = match self.hand_over(id, wanted, to, &point, still, left).await {
             Ok(handed) => handed,
             Err(why) => {
                 tracing::warn!(%id, %to, "the move is called off: {why:#}");
@@ -4638,6 +4653,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         to: &NodeName,
         point: &PointId,
         still: Instant,
+        left: Vec<straight::Run>,
     ) -> anyhow::Result<Handed> {
         let at_most = wanted.held_still_at_most.unwrap_or(STILL_AFTER);
         let taken = self
@@ -4668,18 +4684,22 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .cloned()
                 .ok_or_else(|| anyhow!("it has no memory on this worker"))?;
             let memory = self.parts.memory.clone();
-            let mut runs = Vec::new();
+            let carried: u64 = left.iter().map(|run| run.len).sum();
+            let mut runs = left;
+            let mut written_since = 0;
             for region in &held.regions {
                 for (from, len) in memory
                     .written(&region.name, region.size)
                     .context("the host module does not say what the machine wrote last")?
                 {
+                    written_since += len;
                     runs.push(straight::Run {
                         at: region.at + from,
                         len,
                     });
                 }
             }
+            tracing::info!(%id, %to, carried_bytes = carried, written_bytes = written_since, "the last carries what the rounds left and what was written since");
             let reader = memory
                 .reader(&memory_name(id))
                 .context("the machine's memory cannot be read to be sent")?;
@@ -4844,7 +4864,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         id: &MachineId,
         wanted: &Machine,
         to: &NodeName,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Vec<straight::Run>> {
         let deepest = lock(&self.held)
             .0
             .get(id)
@@ -4855,7 +4875,20 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .unwrap_or(0);
         if deepest + 2 > MOST_LAYERS {
             tracing::info!(%id, %to, layers = deepest, "its memory has too many layers for the rounds' freeze: the move goes to the switch");
-            return Ok(());
+            return Ok(Vec::new());
+        }
+        let memory = self.parts.memory.clone();
+        let regions_before: Vec<(RegionName, u64)> = lock(&self.held)
+            .0
+            .get(id)
+            .into_iter()
+            .flat_map(|held| &held.regions)
+            .map(|region| (region.name.clone(), region.size))
+            .collect();
+        for (region, size) in &regions_before {
+            memory
+                .written(region, *size)
+                .context("the host module does not say what the machine wrote")?;
         }
         let (frozen, frozen_for) = self.freeze_round(id, wanted).await?;
         for layer in &frozen {
@@ -4869,7 +4902,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow!("it has no memory on this worker"))?;
-        let memory = self.parts.memory.clone();
         let written =
             |memory: &Arc<dyn crate::memory::Memory>| -> anyhow::Result<Vec<straight::Run>> {
                 let mut runs = Vec::new();
@@ -4886,7 +4918,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
                 Ok(runs)
             };
-        written(&memory)?;
         let state = self.parts.cluster.state();
         let mut runs = Vec::new();
         let mut sent: BTreeSet<MemoryLayerName> = frozen.iter().cloned().collect();
@@ -4915,7 +4946,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .reading(&memory_name(id), &regions)
             .context("the machine's memory cannot be read to be sent")?;
         let Some(peer) = peer else {
-            return self.saved_before_rounds(id, &frozen).await;
+            self.saved_before_rounds(id, &frozen).await?;
+            return Ok(runs);
         };
         let over = sent
             .iter()
@@ -4974,7 +5006,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
         }
-        self.saved_before_rounds(id, &frozen).await
+        self.saved_before_rounds(id, &frozen).await?;
+        Ok(runs)
     }
 
     /// Waits until what the machine's memory had before the rounds, which the
