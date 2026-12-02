@@ -5,6 +5,7 @@ mod freeze;
 mod handing;
 mod holds;
 mod layers;
+mod laying;
 mod mapping;
 mod merge;
 mod moving;
