@@ -187,6 +187,7 @@ failures! {
     proto::NotWorker => "virtax.cluster.NotWorker", Invalid, "the node is not a worker";
     proto::PoolFull => "virtax.cluster.PoolFull", Exhausted, "the pool has no room left to hand out";
     proto::NotItsWorker => "virtax.cluster.NotItsWorker", Forbidden, "only the worker the machine is on, or is moving to, reports of it";
+    proto::NotItsVolume => "virtax.cluster.NotItsVolume", Forbidden, "only the worker that has a volume reports what is written to it";
     proto::NotSwitched => "virtax.cluster.NotSwitched", Conflict, "the cluster is not as the switch expects it: the machine stays where it is";
     proto::NoSuchKey => "virtax.cluster.NoSuchKey", Missing, "no such API key";
     proto::Malformed => "virtax.cluster.Malformed", Invalid, "the change does not carry what applying it needs";
@@ -2291,6 +2292,8 @@ mod move_held_tests;
 mod stop_tests;
 
 #[cfg(test)]
+mod frozen_from_holder_tests;
+#[cfg(test)]
 mod stuck_move_tests;
 
 fn wake(state: &mut proto::State, change: proto::WakeMachine) -> Applied {
@@ -3113,6 +3116,19 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
                 }
                 .into());
             };
+            if state.volumes[at]
+                .chain
+                .iter()
+                .any(|known| known.layer == frozen.live)
+            {
+                tracing::info!(
+                    volume = frozen.frozen,
+                    live = frozen.live,
+                    by,
+                    "a freeze whose live layer the volume has already is ignored"
+                );
+                return noted();
+            }
             freeze(&mut state.volumes[at], &frozen.live);
             stored(state, disk_layer(&frozen.live));
             noted()

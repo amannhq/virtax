@@ -22,7 +22,47 @@ pub fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied 
         }),
     }
     its_worker(state, &reported)?;
+    its_volume(state, &reported)?;
     super::reported(state, reported)
+}
+
+/// A freeze is taken only from the worker that has the volume: the one that
+/// holds it, or opens it, or the one its machine is moving to. A volume no
+/// worker has takes a freeze from any.
+fn its_volume(state: &proto::State, reported: &proto::Reported) -> Result<(), Refusal> {
+    let Some(Reported::Frozen(frozen)) = &reported.reported else {
+        return Ok(());
+    };
+    let Some(volume) = state
+        .volumes
+        .iter()
+        .find(|volume| volume.name == frozen.frozen)
+    else {
+        return Ok(());
+    };
+    let Some(holder) = volume.held.as_deref().or(volume.open.as_deref()) else {
+        return Ok(());
+    };
+    let by = reported.by.as_str();
+    let moving_here = state.machines.iter().any(|machine| {
+        machine.moving.as_deref() == Some(by)
+            && super::blocks(machine.shape.as_ref()).any(|block| block.disk == volume.name)
+    });
+    if holder == by || volume.open.as_deref() == Some(by) || moving_here {
+        return Ok(());
+    }
+    tracing::warn!(
+        volume = volume.name,
+        by,
+        holder,
+        live = frozen.live,
+        "a freeze from a worker that does not have the volume is refused"
+    );
+    Err(proto::NotItsVolume {
+        volume: volume.name.clone(),
+        node: reported.by.clone(),
+    }
+    .into())
 }
 
 pub(super) fn its_worker(state: &proto::State, reported: &proto::Reported) -> Result<(), Refusal> {
