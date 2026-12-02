@@ -88,6 +88,36 @@ impl Memory for FakeMemory {
         })
     }
 
+    fn merge(
+        &self,
+        region: &RegionName,
+        layers: &[MemoryLayerName],
+        as_: &MemoryLayerName,
+    ) -> anyhow::Result<Made> {
+        let mut module = self.0.lock().unwrap();
+        let (under, own) = module
+            .regions
+            .get(region)
+            .cloned()
+            .ok_or_else(|| anyhow!("no such region {region}"))?;
+        let at = under
+            .windows(layers.len())
+            .position(|window| window == layers)
+            .ok_or_else(|| anyhow!("the layers do not lie one on the other in {region}"))?;
+        let mut merged = under[..at].to_vec();
+        merged.push(as_.clone());
+        merged.extend_from_slice(&under[at + layers.len()..]);
+        module.layers.insert(as_.clone());
+        module
+            .regions
+            .insert(region.clone(), (merged.clone(), own.clone()));
+        Ok(Made {
+            name: region.clone(),
+            under: merged,
+            own,
+        })
+    }
+
     fn receive(&self, layer: &MemoryLayerName, _: u64) -> anyhow::Result<crate::memory::Received> {
         Ok(match self.0.lock().unwrap().layers.insert(layer.clone()) {
             true => crate::memory::Received::Made,

@@ -1005,3 +1005,70 @@ fn a_freeze_refused_for_want_of_layers_is_said_in_words_and_any_other_names_the_
         )
     );
 }
+
+#[tokio::test]
+async fn a_machine_whose_memory_was_made_short_moves_with_its_merged_layer() {
+    let bench = Bench::new().await;
+    bench.create("m-merged", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-merged", Phase::Running)).await;
+    let id = MachineId::from("m-merged");
+    let depth = |bench: &Bench| bench.local.state().machines[&id].regions[0].layers.len();
+    for _ in 0..12 {
+        want(
+            &bench.local,
+            Want::Want {
+                machine: "m-merged".into(),
+                phase: Phase::Hibernated,
+            },
+        )
+        .await;
+        want(&bench.local, phase_of("m-merged", Phase::Hibernated)).await;
+        want(
+            &bench.local,
+            Want::Want {
+                machine: "m-merged".into(),
+                phase: Phase::Running,
+            },
+        )
+        .await;
+        want(&bench.local, phase_of("m-merged", Phase::Running)).await;
+    }
+    assert!(
+        depth(&bench) <= super::super::LONGEST,
+        "12 hibernations left the machine's memory short: {} layers",
+        depth(&bench)
+    );
+    bench
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&id) {
+                m.moving = Some("worker-1".into());
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.local.state().machines[&id].on != Some("worker-1".into()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the machine moves with its merged layer");
+    let state = bench.local.state();
+    let point = state.machines[&id]
+        .from
+        .clone()
+        .expect("it is carried on from its point");
+    let taken = state.points[&point]
+        .taken
+        .clone()
+        .expect("the point was taken");
+    assert!(
+        taken
+            .memory
+            .iter()
+            .flat_map(|region| &region.layers)
+            .all(|layer| state.memory[layer].whole),
+        "every layer it moves with, the merged one too, is in the pool"
+    );
+    bench.end().await;
+}
