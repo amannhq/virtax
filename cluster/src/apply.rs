@@ -372,6 +372,18 @@ pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
             public::settle_hosts(state);
             settle_copies(state);
             settle_unplaced(state);
+            let waiting: HashSet<String> = state
+                .machines
+                .iter()
+                .filter(|machine| {
+                    machine.on.is_none()
+                        && matches!(machine.wanted(), Phase::Running | Phase::Paused)
+                })
+                .map(|machine| machine.id.clone())
+                .collect();
+            state
+                .asked_on
+                .retain(|machine, _| waiting.contains(machine));
             let machines: HashSet<&str> = state
                 .machines
                 .iter()
@@ -760,6 +772,11 @@ fn leave(state: &mut proto::State, change: proto::LeaveNode) -> Applied {
     }
     state.members.remove(at);
     state.pools.remove(&change.node);
+    for volume in &mut state.volumes {
+        if volume.held.as_deref() == Some(change.node.as_str()) {
+            volume.held = None;
+        }
+    }
     state.reported.retain(|known| known.node != change.node);
     if state
         .listeners
@@ -1923,17 +1940,20 @@ fn settle_unplaced(state: &mut proto::State) {
             continue;
         }
         let need = place::Need::of(machine.shape.as_ref());
-        let open = place::where_open(
-            state,
-            blocks(machine.shape.as_ref()).map(|block| block.disk.as_str()),
-        );
-        match place::near(state, "", need, open) {
-            Ok(on) => {
-                state.machines[at].on = Some(on);
-                state.machines[at].waiting = None;
+        let id = machine.id.clone();
+        let named = state.asked_on.get(&id).cloned().unwrap_or_default();
+        match place::to_start(state, &named, need, &disks_of(machine)) {
+            Ok(placing) => {
+                if matches!(placing, place::Placing::On(_)) {
+                    state.asked_on.remove(&id);
+                }
+                placed(&mut state.machines[at], placing);
+            }
+            Err(_) if named.is_empty() => {
+                state.machines[at].waiting = Some(String::from("no worker has room for it"));
             }
             Err(_) => {
-                state.machines[at].waiting = Some(String::from("no worker has room for it"));
+                state.machines[at].waiting = Some(format!("{named} has no room for it"));
             }
         }
     }
@@ -1967,22 +1987,66 @@ fn start(state: &mut proto::State, change: proto::StartMachine) -> Applied {
         return Err(wrong_phase(state.machines[at].wanted()));
     }
     let need = place::Need::of(state.machines[at].shape.as_ref());
-    let open = place::where_open(
-        state,
-        blocks(state.machines[at].shape.as_ref()).map(|block| block.disk.as_str()),
-    );
-    let on = match (&state.machines[at].on, change.on.is_empty()) {
-        (Some(on), true) => on.clone(),
-        _ => place::near(state, &change.on, need, open)?,
+    let placing = match (&state.machines[at].on, change.on.is_empty()) {
+        (Some(on), true) => place::Placing::On(on.clone()),
+        _ => place::to_start(state, &change.on, need, &disks_of(&state.machines[at]))?,
     };
+    asked(state, &change.machine, &change.on, &placing);
     let machine = &mut state.machines[at];
     machine.set_wanted(Phase::Running);
-    machine.on = Some(on);
+    placed(machine, placing);
     Ok(wanted(machine))
+}
+
+fn asked(state: &mut proto::State, machine: &str, on: &str, placing: &place::Placing) {
+    match placing {
+        place::Placing::Waits(_) if !on.is_empty() => {
+            state
+                .asked_on
+                .insert(String::from(machine), String::from(on));
+        }
+        _ => {
+            state.asked_on.remove(machine);
+        }
+    }
+}
+
+fn disks_of(machine: &proto::Placed) -> Vec<String> {
+    blocks(machine.shape.as_ref())
+        .map(|block| block.disk.clone())
+        .collect()
+}
+
+fn placed(machine: &mut proto::Placed, placing: place::Placing) {
+    match placing {
+        place::Placing::On(on) => {
+            machine.on = Some(on);
+            machine.waiting = None;
+        }
+        place::Placing::Waits(why) => {
+            machine.on = None;
+            machine.waiting = Some(why);
+        }
+    }
+}
+
+fn dropped(state: &mut proto::State, report: &proto::reported::Dropped) -> Applied {
+    given(&report.node, "the worker that let the volumes go")?;
+    for volume in &mut state.volumes {
+        if report.volumes.contains(&volume.name)
+            && volume.held.as_deref() == Some(report.node.as_str())
+        {
+            volume.held = None;
+        }
+    }
+    noted()
 }
 
 #[cfg(test)]
 mod start_tests;
+
+#[cfg(test)]
+mod held_tests;
 
 #[cfg(test)]
 mod stop_tests;
@@ -1994,14 +2058,11 @@ fn wake(state: &mut proto::State, change: proto::WakeMachine) -> Applied {
     }
     settled(state, &change.machine)?;
     let need = place::Need::of(state.machines[at].shape.as_ref());
-    let open = place::where_open(
-        state,
-        blocks(state.machines[at].shape.as_ref()).map(|block| block.disk.as_str()),
-    );
-    let on = place::near(state, &change.on, need, open)?;
+    let placing = place::to_start(state, &change.on, need, &disks_of(&state.machines[at]))?;
+    asked(state, &change.machine, &change.on, &placing);
     let machine = &mut state.machines[at];
     machine.set_wanted(Phase::Running);
-    machine.on = Some(on);
+    placed(machine, placing);
     Ok(wanted(machine))
 }
 
@@ -2064,6 +2125,7 @@ fn moved(state: &mut proto::State, moved: proto::reported::Moved) -> Applied {
     for volume in &mut state.volumes {
         if disks.contains(&volume.name) {
             volume.open = Some(moved.to.clone());
+            volume.held = Some(moved.to.clone());
         }
     }
     if let Some(taken) = state
@@ -2613,7 +2675,7 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
         Some(Reported::RoomWanted(report)) => room::wanted(state, report),
         Some(Reported::RoomGiven(report)) => room::given_back(state, report),
         Some(Reported::GivenBack(report)) => pool::given_back(state, &report),
-        Some(Reported::Dropped(_)) => noted(),
+        Some(Reported::Dropped(report)) => dropped(state, &report),
         Some(Reported::Transition(transition)) => transitioned(state, transition),
         Some(Reported::Granted(granted)) => {
             let (Some(segment), Some(layer)) = (granted.granted, granted.to) else {
@@ -3006,6 +3068,9 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     for volume in &mut state.volumes {
         if disks.contains(&volume.name) {
             volume.open.clone_from(&open);
+            if open.is_some() {
+                volume.held.clone_from(&open);
+            }
         }
     }
     if through {
