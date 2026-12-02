@@ -1891,7 +1891,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 break;
             };
             let mut orders = crate::vmm::orders(&socket);
-            match holding(&mut orders).await {
+            let popped = guard::Taken::new(socket, Arc::clone(&self.parts.processes));
+            let held = holding(&mut orders).await;
+            let socket = popped.handed();
+            match held {
                 Ok(Holding::Nothing) => {
                     self.attach_vmm_telemetry(&socket, orders.clone());
                     return Ok((socket, orders));
@@ -1903,7 +1906,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
         let socket = self.parts.paths.vmms.join(format!("{}.sock", fresh("vmm")));
         self.parts.processes.spawn(&socket)?;
-        let orders = crate::vmm::connect(&socket).await?;
+        let spawned = guard::Taken::new(socket, Arc::clone(&self.parts.processes));
+        let orders = crate::vmm::connect(spawned.socket()).await?;
+        let socket = spawned.handed();
         self.attach_vmm_telemetry(&socket, orders.clone());
         Ok((socket, orders))
     }
@@ -3812,9 +3817,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .get_mut(id)
             .and_then(|expected| expected.vmm.take())
             .ok_or_else(|| anyhow!("no vmm was built ahead for it"))?;
+        let socket = guard::Taken::new(socket, Arc::clone(&self.parts.processes));
         let started = Instant::now();
         let restored = async {
-            let mut orders = crate::vmm::connect(&socket).await?;
+            let mut orders = crate::vmm::connect(socket.socket()).await?;
             let busy = orders
                 .restore(vmm::RestoreRequest {
                     state: state.0.clone(),
@@ -3829,19 +3835,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let (orders, busy) = match restored {
             Ok(restored) => restored,
             Err(error) => {
-                self.parts
-                    .processes
-                    .end(&socket, crate::vmm::ENDING)
-                    .await?;
+                socket.end().await?;
                 return Err(error);
             }
         };
+        let phase = phase(busy.phase)?;
+        let socket = socket.handed();
         tracing::info!(%id, restored_us = started.elapsed().as_micros(), "the moved machine runs in the vmm built ahead for it");
         let services = self.shared.guests.of(wanted.begin.as_deref());
         Ok(Running {
             socket,
             orders,
-            phase: phase(busy.phase)?,
+            phase,
             has: busy
                 .holding
                 .as_ref()
@@ -3873,10 +3878,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .and_then(|expected| expected.vmm.take());
         let (socket, mut orders) = match held_for_it {
             Some(socket) => {
-                let orders = crate::vmm::connect(&socket).await?;
+                let socket = guard::Taken::new(socket, Arc::clone(&self.parts.processes));
+                let orders = crate::vmm::connect(socket.socket()).await?;
                 (socket, orders)
             }
-            None => self.spare().await?,
+            None => {
+                let (socket, orders) = self.spare().await?;
+                (
+                    guard::Taken::new(socket, Arc::clone(&self.parts.processes)),
+                    orders,
+                )
+            }
         };
         let taps = lock(&self.held)
             .0
@@ -3952,7 +3964,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         .await;
         match started {
             Ok((phase, has, boots)) => Ok(Running {
-                socket,
+                socket: socket.handed(),
                 orders,
                 phase,
                 has,
@@ -3968,10 +3980,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 library_checked: Arc::default(),
             }),
             Err(error) => {
-                self.parts
-                    .processes
-                    .end(&socket, crate::vmm::ENDING)
-                    .await?;
+                socket.end().await?;
                 Err(error)
             }
         }
@@ -5252,6 +5261,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 outcome = self.parts.memory.remove(&region.name)?;
             }
+            if outcome == Outcome::InUse && self.end_forgotten(id).await > 0 {
+                outcome = self.parts.memory.remove(&region.name)?;
+            }
             if outcome == Outcome::InUse {
                 bail!("its memory on this worker is still in use");
             }
@@ -5556,6 +5568,8 @@ mod tests;
 
 mod alter;
 mod built;
+mod forgotten;
+mod guard;
 mod straight;
 
 #[cfg(test)]
