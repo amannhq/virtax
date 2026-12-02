@@ -20,6 +20,7 @@ use crate::maker::{Hooks, Made as MadeDisk, Maker};
 use crate::memory::Made;
 use crate::state::{Boot, Net, Shape, Source, Step, Stretch, Wanted};
 
+mod ahead;
 mod alter;
 mod disks;
 mod handover;
@@ -883,6 +884,7 @@ struct Here {
     grown: Vec<(String, u64)>,
     warming_slowly: BTreeSet<String>,
     saving_slowly: bool,
+    fetches: Vec<String>,
     freezes: usize,
     dropping_slowly: bool,
     keeping_fails: bool,
@@ -998,6 +1000,7 @@ impl FakeStorage {
                 }))]
             }
             O::Fetch(fetch) => {
+                self.here.lock().unwrap().fetches.push(fetch.point.clone());
                 let state = self.kept.lock().unwrap().get(&fetch.point).cloned();
                 let seen = match fetch.seen {
                     true => {
