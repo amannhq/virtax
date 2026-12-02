@@ -151,6 +151,7 @@ fn moving() -> proto::State {
                 ))),
             }),
             by: String::from("w1"),
+            also: Vec::new(),
         }),
     ));
     state
