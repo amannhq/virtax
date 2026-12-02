@@ -158,6 +158,18 @@ fn table() -> Vec<Sent> {
             is: |e| matches!(e, Error::Invalid(Invalid::NotWorker { node }) if node.as_str() == "ctl-0"),
         },
         Sent {
+            code: Code::InvalidArgument,
+            sentence: "the node is not a worker",
+            name: "virtax.control.cluster.NotWorker",
+            detail: api::cluster::NotWorker {
+                node: "ctl-0".into(),
+            }
+            .encode_to_vec(),
+            shown: &["node ctl-0"],
+            class: Class::Invalid,
+            is: |e| matches!(e, Error::Invalid(Invalid::NotWorker { .. })),
+        },
+        Sent {
             code: Code::NotFound,
             sentence: "no such machine",
             name: "virtax.machine.NoSuchMachine",
@@ -461,6 +473,18 @@ fn table() -> Vec<Sent> {
             sentence: "the worker still has machines on it",
             name: "virtax.cluster.NotDrained",
             detail: cluster::NotDrained {
+                node: "worker-1".into(),
+            }
+            .encode_to_vec(),
+            shown: &["node worker-1"],
+            class: Class::Conflict,
+            is: |e| matches!(e, Error::Conflict(Conflict::NotDrained { .. })),
+        },
+        Sent {
+            code: Code::FailedPrecondition,
+            sentence: "the worker still has machines on it",
+            name: "virtax.control.cluster.NotDrained",
+            detail: api::cluster::NotDrained {
                 node: "worker-1".into(),
             }
             .encode_to_vec(),
