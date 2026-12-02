@@ -225,6 +225,7 @@ fn granted(reporter: &str, sequence: u64, at: u64, to: proto::StoredLayerName) -
             }),
             to: Some(to),
             by: String::from("w1"),
+            also: Vec::new(),
         }),
     )
 }
