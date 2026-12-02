@@ -184,6 +184,7 @@ failures! {
     proto::NotWorker => "virtax.cluster.NotWorker", Invalid, "the node is not a worker";
     proto::PoolFull => "virtax.cluster.PoolFull", Exhausted, "the pool has no room left to hand out";
     proto::NotItsWorker => "virtax.cluster.NotItsWorker", Forbidden, "only the worker the machine is on, or is moving to, reports of it";
+    proto::NotSwitched => "virtax.cluster.NotSwitched", Conflict, "the cluster is not as the switch expects it: the machine stays where it is";
     proto::NoSuchKey => "virtax.cluster.NoSuchKey", Missing, "no such API key";
     proto::Malformed => "virtax.cluster.Malformed", Invalid, "the change does not carry what applying it needs";
     proto::NotWaiting => "virtax.cluster.NotWaiting", Missing, "nothing of that is waiting; it may have taken too long";
@@ -522,6 +523,7 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::WakeMachine(change) => wake(state, change),
         Change::CaptureMachine(change) => capture(state, change),
         Change::MoveMachine(change) => move_machine(state, change),
+        Change::Switch(change) => switch::switch(state, change),
         Change::ResizeMachine(change) => resize(state, change),
         Change::PlugDevice(change) => plug(state, change),
         Change::UnplugDevice(change) => unplug(state, change),
@@ -989,6 +991,7 @@ fn new_disk(
         chain,
         open: None,
         held: None,
+        left: None,
     });
     let answer = Answer::of(&disk);
     state.disks.push(disk);
@@ -3376,6 +3379,9 @@ mod registries;
 mod room;
 #[cfg(test)]
 mod room_tests;
+mod switch;
+#[cfg(test)]
+mod switch_tests;
 pub use registries::{registry, registry_of};
 #[cfg(test)]
 mod registries_tests;

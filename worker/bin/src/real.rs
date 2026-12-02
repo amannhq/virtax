@@ -1882,6 +1882,7 @@ mod tests {
                 ],
                 open: None,
                 held: None,
+                left: None,
             }],
             segments: vec![cluster::Segment {
                 on: "storage-1".into(),
@@ -2030,6 +2031,7 @@ mod tests {
             ],
             open: None,
             held: None,
+            left: None,
         }
     }
 
@@ -2232,6 +2234,7 @@ mod tests {
             }],
             open: None,
             held: None,
+            left: None,
         }
     }
 

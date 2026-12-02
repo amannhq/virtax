@@ -177,6 +177,7 @@ message Change {
     UpdateCredential update_credential = 109;
     RemoveCredential remove_credential = 110;
     NodeHeld node_held = 111;
+    Switch switch = 112;
     SetOwnNames set_own_names = 97;
     GivenCertificate given_certificate = 84;
     IssueCertificate issue_certificate = 85;
