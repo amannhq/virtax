@@ -1233,7 +1233,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// a volume whose live layer the state names otherwise than the storage
     /// server last said. The state is read after what was heard, and the link
     /// puts what it hears in the state before it marks it heard, so a freeze
-    /// of this worker's own is never taken for one it is behind on.
+    /// of this worker's own is never taken for one it is behind on. A freeze
+    /// the storage server refused is not ordered again for the same live
+    /// layer: a refusal changes what was heard, and ordering it again would
+    /// go round at full speed.
     fn freeze_what_the_state_froze(&self, state: &State) {
         let node = self.shared.node();
         let open: BTreeSet<VolumeName> = self
@@ -1251,12 +1254,17 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .collect();
         let mut lives = lock(&self.shared.lives);
         lives.retain(|volume, _| open.contains(volume));
-        let heard = self
-            .shared
-            .parts
-            .link
-            .heard
-            .read(|heard| heard.frozen.clone());
+        let (heard, refused) = self.shared.parts.link.heard.read(|heard| {
+            let refused: BTreeSet<(VolumeName, LayerName)> = heard
+                .failed
+                .iter()
+                .filter_map(|(order, _)| match order {
+                    Order::Freeze { volume, live } => Some((volume.clone(), live.clone())),
+                    _ => None,
+                })
+                .collect();
+            (heard.frozen.clone(), refused)
+        });
         for (volume, live) in heard {
             if open.contains(&volume) {
                 lives.insert(volume, live);
@@ -1271,6 +1279,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             })
             .collect();
         for (volume, live) in behind {
+            if refused.contains(&(volume.clone(), live.clone())) {
+                continue;
+            }
             tracing::info!(%volume, %live, "the state names a new live layer for a volume open here: it is frozen here too");
             self.shared.parts.link.order(Order::Freeze {
                 volume: volume.clone(),

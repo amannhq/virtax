@@ -291,6 +291,13 @@ impl Orders {
             }
             Job::Forget(layers) => {
                 let refused = self.engine.forget(layers)?;
+                let kept = refused_layers(&refused);
+                let forgotten: Vec<_> = layers
+                    .iter()
+                    .filter(|layer| !kept.contains(layer))
+                    .cloned()
+                    .collect();
+                self.link.forgot(&forgotten);
                 if !refused.is_empty() {
                     self.link.refused(
                         Job::Forget(refused_layers(&refused)).ordered(),
