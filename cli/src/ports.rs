@@ -41,7 +41,8 @@ pub struct RangeGet {
 impl RangeGet {
     async fn run(self, cx: &mut Cx) -> Ran {
         let range = cx.client().await?.ranges().get(self.name).await?;
-        cx.out.answer(answer(&range), range_item(&range_seen(&range)));
+        cx.out
+            .answer(answer(&range), range_item(&range_seen(&range)));
         Ok(0)
     }
 }

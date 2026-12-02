@@ -36,10 +36,7 @@ fn a_range_shows_the_ports_it_gives_out() {
 #[test]
 fn the_list_of_ranges_has_a_column_for_the_ports_given_out() {
     assert_eq!(
-        render(
-            &range_table(&[public(), web()]),
-            Stream::plain()
-        ),
+        render(&range_table(&[public(), web()]), Stream::plain()),
         "NAME    USE    BLOCKS           PORTS                     HELD\npublic  ports  109.94.97.83/32  20000-29999, 61000-65535  1\nweb     hosts  109.94.97.83/32                            0\n"
     );
 }
