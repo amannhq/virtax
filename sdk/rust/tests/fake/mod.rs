@@ -36,6 +36,7 @@ pub struct State {
     pub calls: Mutex<Vec<(String, Vec<u8>)>>,
     pub machines: Mutex<HashMap<String, cluster::Placed>>,
     pub failures: Mutex<HashMap<String, Status>>,
+    pub always: Mutex<HashMap<String, fn() -> Status>>,
     pub behaviour: Mutex<Behaviour>,
     pub disks: Mutex<HashMap<String, model::Disk>>,
     at: AtomicU64,
@@ -55,8 +56,11 @@ impl State {
 
     fn asked(&self, method: &str, request: &impl Message) -> Result<(), Status> {
         lock(&self.calls).push((method.to_owned(), request.encode_to_vec()));
-        match lock(&self.failures).remove(method) {
-            Some(status) => Err(status),
+        if let Some(status) = lock(&self.failures).remove(method) {
+            return Err(status);
+        }
+        match lock(&self.always).get(method) {
+            Some(status) => Err(status()),
             None => Ok(()),
         }
     }
@@ -147,6 +151,11 @@ impl Fake {
     /// The next call of this method fails with this status.
     pub fn fail(&self, method: &str, status: Status) {
         lock(&self.state.failures).insert(method.to_owned(), status);
+    }
+
+    /// Every call of this method from now on fails with what `status` makes.
+    pub fn fail_always(&self, method: &str, status: fn() -> Status) {
+        lock(&self.state.always).insert(method.to_owned(), status);
     }
 
     pub fn behave(&self, behaviour: Behaviour) {

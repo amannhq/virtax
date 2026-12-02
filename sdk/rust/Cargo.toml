@@ -24,7 +24,7 @@ virtax-control-api.workspace = true
 virtax-machine.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "sync", "time", "test-util"] }
 tokio-stream = { workspace = true, features = ["net", "sync"] }
 
 [lints]
