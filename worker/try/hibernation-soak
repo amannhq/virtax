@@ -9,7 +9,8 @@
 # machine and walk it one step at random from where it is:
 #   running:    hibernate, pause, stop, stop and start at once, capture, move, destroy and restore
 #               from its own point, destroy and make it again from the image or the golden point
-#   hibernated: wake, capture, three at once (hibernate three, wake them)
+#   hibernated: wake, capture, three at once (hibernate three, wake them), capture then wake, hibernate
+#               again, wake, remove and start from that point
 #   paused:     resume, move while paused, hibernate, capture, stop
 #   stopped:    start, start and stop at once (it must end stopped), make it again from the image or the golden point
 # and SOAK_DRAIN_EVERY minutes (0: never) a worker is drained and served again.
@@ -28,7 +29,7 @@
 # SOAK_SEED (1), SOAK_SIZE_MIN (256), SOAK_SIZE_MAX (1024), SOAK_DRAIN_EVERY (0),
 # SOAK_IMAGE (docker.io/library/python:3.12-alpine), SOAK_KEEP=1 leaves what was made.
 # SOAK_STEPS: the steps a machine may take, of hibernate wake pause resume stop start stop_start start_stop
-# capture_running capture_hibernated capture_paused restore move move_paused recreate_image recreate_golden (all).
+# capture_running capture_hibernated capture_paused point_after_hibernating_again restore move move_paused recreate_image recreate_golden (all).
 # SOAK_DUMPS=HOST: on a failure the run's notes are copied there, to /tmp/walk-HHMM/.
 # SOAK_FORCE_STOPS=1: every stop is forced (otherwise half are, the rest shut down through init first).
 # SOAK_CLOCK_AFTER_RESUME=known: a clock behind after a resume is counted as known fault 3, not a fault.
@@ -58,7 +59,7 @@ size_min=${SOAK_SIZE_MIN:-256}
 size_max=${SOAK_SIZE_MAX:-1024}
 drain_every=${SOAK_DRAIN_EVERY:-0}
 image=${SOAK_IMAGE:-docker.io/library/python:3.12-alpine}
-allowed=" ${SOAK_STEPS:-hibernate wake pause resume stop start stop_start start_stop capture_running capture_hibernated capture_paused restore move move_paused recreate_image recreate_golden} "
+allowed=" ${SOAK_STEPS:-hibernate wake pause resume stop start stop_start start_stop capture_running capture_hibernated capture_paused point_after_hibernating_again restore move move_paused recreate_image recreate_golden} "
 dumps=${SOAK_DUMPS:-}
 stop_on=${SOAK_STOP:-any}
 force_stops=${SOAK_FORCE_STOPS:-0}
@@ -612,6 +613,27 @@ step_capture_paused() {
     until_phase "$name" paused
 }
 
+step_point_after_hibernating_again() {
+    local name=$1 point started
+    started=$(captured "$name") || return 0
+    point=$(cat "$state/$name.point")
+    cp "$state/$name.start" "$state/$name.point_start"
+    cp "$state/$name.counter" "$state/$name.point_counter"
+    act wake "$name" >/dev/null || return 0
+    until_phase "$name" running || return 1
+    verify "$name" "a wake after a capture while hibernated" same || return 1
+    act hibernate "$name" >/dev/null || return 0
+    until_phase "$name" hibernated || return 1
+    act wake "$name" >/dev/null || return 0
+    until_phase "$name" running || return 1
+    verify "$name" "a second wake" same || return 1
+    destroy "$name" || return 0
+    from_point "$name" "$point" "$(cat "$state/$name.point_freezes" 2>/dev/null || echo 0)" || return 0
+    until_phase "$name" running || return 1
+    record point-captured-hibernated-then-hibernated-again-and-started "$name" "$(took "$started")" ok
+    verify "$name" "a start from the point $point captured while it was hibernated, after it woke and hibernated again" restored
+}
+
 step_move() {
     local name=$1 from=$2 to started
     to=$(other_worker "$from")
@@ -707,7 +729,7 @@ choose() {
         [ ${#workers[@]} -gt 1 ] && steps+=(move move)
         [ "$has_point" = yes ] && steps+=(restore)
         ;;
-    hibernated) steps=(wake wake wake wake capture_hibernated) ;;
+    hibernated) steps=(wake wake wake wake capture_hibernated point_after_hibernating_again) ;;
     paused)
         steps=(resume resume resume stop hibernate capture_paused)
         [ ${#workers[@]} -gt 1 ] && steps+=(move_paused)
