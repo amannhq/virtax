@@ -3034,6 +3034,8 @@ mod images;
 mod order;
 #[cfg(test)]
 mod order_tests;
+#[cfg(test)]
+mod overlap_tests;
 mod place;
 mod registries;
 mod room;
