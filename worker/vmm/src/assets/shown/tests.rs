@@ -414,3 +414,24 @@ fn only_a_path_inside_the_assets_is_a_place() {
         assert!(bad.parse::<Within>().is_err(), "{bad:?}");
     }
 }
+
+#[test]
+fn assets_opened_again_from_their_file_gain_as_the_made_ones_do() {
+    let made = made();
+    let mut shown = made.assets.shown(made.cache.path()).expect("shown");
+    let (name, file) = shown.seen(made.cache.path()).expect("seen");
+    let mut again = Shown::open_as(&file, &name).expect("opened again");
+    let library = b"a library gained after a carry-on\n".repeat(300);
+    let file = made.file("library", &library);
+    again.gain(&file, &at("init/4567ef01")).expect("gained");
+    shown.gain(&file, &at("init/4567ef01")).expect("gained");
+    let carried = seen(&again.mapping());
+    assert_eq!(
+        extracted(&carried, Path::new("init/4567ef01")),
+        Some(library)
+    );
+    assert!(
+        carried == seen(&shown.mapping()),
+        "the same gain makes the same bytes"
+    );
+}

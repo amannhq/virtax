@@ -2649,16 +2649,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .await
                 .map_err(refused("save"))?
                 .into_inner();
+            let seen = seen_now(Some(&*running)).await;
             let mut frozen = Vec::new();
             for region in &held.regions {
                 let own = MemoryLayerName::from(fresh(&id.0));
                 frozen.push(memory.freeze(&region.name, &own)?);
             }
-            anyhow::Ok((saved, frozen))
+            anyhow::Ok((saved, frozen, seen))
         }
         .await;
         let resume = |kept: &Kept| was == Phase::Running && *kept == Kept::ForCallers;
-        let (saved, frozen) = match still {
+        let (saved, frozen, seen) = match still {
             Ok(still) => still,
             Err(error) => {
                 if was == Phase::Running {
@@ -2755,7 +2756,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 on: node.clone(),
             });
         }
-        self.keep(point, &taken).await;
+        self.keep(point, &taken, seen).await;
         let regions = lock(&self.held)
             .0
             .get(id)
@@ -2778,7 +2779,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// has agreed that the point was taken, so that the worker can answer
     /// for it when the storage server asks: this worker's own report of the
     /// taking, still on its way, is not enough.
-    async fn keep(&self, point: &PointId, taken: &Taken) {
+    async fn keep(&self, point: &PointId, taken: &Taken, seen: Option<SeenFile>) {
         if taken.state.0.is_empty() {
             tracing::error!(%point, "a point's state is not kept without its bytes");
             return;
@@ -2803,7 +2804,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             return;
         }
         lock(&self.sent).insert(point.clone(), taken.state.clone());
-        let seen = seen_now(self.running.as_ref()).await;
         self.parts.link.order(Order::Keep {
             point: point.clone(),
             state: taken.state.clone(),
@@ -2854,7 +2854,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
                 if !kept {
                     tracing::info!(%id, %point, "the hibernation's state is not kept yet; the storage server is ordered to keep it");
-                    self.keep(&point, &taken).await;
+                    let seen = seen_now(self.running.as_ref()).await;
+                    self.keep(&point, &taken, seen).await;
                 }
                 taken
             }

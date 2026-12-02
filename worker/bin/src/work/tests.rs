@@ -4160,9 +4160,9 @@ async fn a_machine_woken_where_its_assets_come_out_other_is_carried_on_over_its_
         assert_eq!(
             here.seen
                 .values()
-                .map(|seen| seen.assets.clone())
+                .map(|seen| seen.assets.as_str())
                 .collect::<Vec<_>>(),
-            [first.clone()],
+            [first.as_str()],
             "the hibernation keeps the assets the machine saw beside its state"
         );
         assert_eq!(here.fetched_seen, 0);

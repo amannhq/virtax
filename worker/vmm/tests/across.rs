@@ -46,6 +46,65 @@ async fn which(vm: &Vm) -> Result<String, String> {
         .map_err(|_| "no answer in 5 s".to_owned())?
 }
 
+async fn replace(vm: &Vm, library: &str) -> Result<String, String> {
+    let channel = virtax_vmm::call::channel(vm.connector());
+    let mut grpc = tonic::client::Grpc::new(channel);
+    let asked = async {
+        grpc.ready()
+            .await
+            .map_err(|error| format!("not ready: {error}"))?;
+        grpc.unary(
+            tonic::Request::new(virtax_init_proto::init::ReplaceRequest {
+                library: library.to_owned(),
+            }),
+            tonic::codegen::http::uri::PathAndQuery::from_static("/virtax.init.Root/Replace"),
+            tonic_prost::ProstCodec::<
+                virtax_init_proto::init::ReplaceRequest,
+                virtax_init_proto::init::ReplaceAnswer,
+            >::default(),
+        )
+        .await
+        .map(|answer| answer.into_inner().library)
+        .map_err(|status| format!("{status:?}"))
+    };
+    tokio::time::timeout(Duration::from_secs(30), asked)
+        .await
+        .map_err(|_| "no answer in 30 s".to_owned())?
+}
+
+async fn begin(vm: &Vm) -> Result<String, String> {
+    let channel = virtax_vmm::call::channel(vm.connector());
+    let mut grpc = tonic::client::Grpc::new(channel);
+    let asked = async {
+        grpc.ready()
+            .await
+            .map_err(|error| format!("not ready: {error}"))?;
+        grpc.unary(
+            tonic::Request::new(virtax_init_proto::init::BeginRequest {
+                run: Some(virtax_init_proto::init::Run {
+                    command: vec!["/bin/sh".into(), "-c".into()],
+                    args: vec!["while true; do sleep 1; done".into()],
+                    ..Default::default()
+                }),
+                machine: "virtax-across".into(),
+                name: Some("virtax-across".into()),
+                ..Default::default()
+            }),
+            tonic::codegen::http::uri::PathAndQuery::from_static("/virtax.init.Init/Begin"),
+            tonic_prost::ProstCodec::<
+                virtax_init_proto::init::BeginRequest,
+                virtax_init_proto::init::BeginAnswer,
+            >::default(),
+        )
+        .await
+        .map(|answer| answer.into_inner().began)
+        .map_err(|status| format!("{status:?}"))
+    };
+    tokio::time::timeout(Duration::from_secs(60), asked)
+        .await
+        .map_err(|_| "no answer in 60 s".to_owned())?
+}
+
 fn machine() -> Machine {
     Machine {
         id: MachineId::from("virtax-across"),
@@ -190,6 +249,11 @@ async fn a_machine_is_carried_on_over_the_assets_it_was_saved_on_and_never_other
             }
         };
         assert_eq!(answered, library);
+        if optional("VIRTAX_TRY_BEGIN").is_some() {
+            let began = begin(&vm).await;
+            println!("virtax-try across: began {began:?}");
+            assert!(began.is_ok(), "{began:?}");
+        }
         vm.pause();
         let mut state = vm.save().expect("the try goes on");
         let naming = Instant::now();
@@ -250,6 +314,39 @@ async fn a_machine_is_carried_on_over_the_assets_it_was_saved_on_and_never_other
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
     println!("virtax-try across: carried on; init answers {answers:?}");
+    let mut shown = shown;
+    if let Some(next) = optional("VIRTAX_TRY_NEXT_LIBRARY") {
+        let name = std::path::Path::new(&next)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("the library is named by its digest")
+            .to_owned();
+        shown
+            .gain(
+                std::path::Path::new(&next),
+                &format!("init/{name}")
+                    .parse()
+                    .expect("a place in the assets"),
+            )
+            .expect("the carried machine gains this worker's library");
+        let replaced = replace(&vm, &name).await;
+        println!("virtax-try across: init replaced its library: {replaced:?}");
+        let asked = Instant::now();
+        let now = loop {
+            match which(&vm).await {
+                Ok(now) => break Ok(now),
+                Err(_) if asked.elapsed() < Duration::from_secs(30) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(error) => break Err(error),
+            }
+        };
+        println!("virtax-try across: init answers {now:?} after the replace");
+        assert_eq!(now.as_deref(), Ok(name.as_str()));
+        let (gained, _) = shown.seen(&cache).expect("the gained assets are kept");
+        assert_ne!(gained, taken);
+        println!("virtax-try across: the machine sees the assets {gained} now");
+    }
     assert!(
         !console
             .lock()
