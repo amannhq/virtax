@@ -54,6 +54,7 @@ message Coming {
   optional Connections connections = 4;
   uint64 left_behind_ms = 5;
   string from = 6;
+  bool handed_over = 7;
 }
 
 message BringAnswer {

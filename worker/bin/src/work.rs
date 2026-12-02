@@ -1979,6 +1979,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if let Some(expected) = lock(&self.expecting).get_mut(&id) {
             expected.layers.extend(layers.iter().cloned());
         }
+        if !coming.handed_over {
+            tracing::info!(%id, layers = layers.len(), from = %coming.from, "a round of a coming machine is here; its packets still go where it runs");
+            return Ok(());
+        }
         let Some(network) = self.parts.network.clone() else {
             return Ok(());
         };
@@ -3807,6 +3811,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     connections: None,
                     left_behind_ms: 0,
                     from: self.shared.node().0,
+                    handed_over: false,
                 })
                 .await
                 .map_err(|status| {
@@ -3958,6 +3963,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 connections,
                 left_behind_ms: u64::try_from(LEFT_BEHIND.as_millis()).unwrap_or(u64::MAX),
                 from: self.shared.node().0,
+                handed_over: true,
             })
             .await
             .map_err(|status| {
