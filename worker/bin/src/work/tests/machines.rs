@@ -887,3 +887,62 @@ fn the_same_begin_encoded_in_another_order_is_the_same_thing_asked() {
         "a start that fails is backed off however the begin's maps were encoded"
     );
 }
+
+#[tokio::test]
+async fn a_wake_waits_for_its_memory_and_state_to_be_in_the_pool_as_this_worker_sees_it() {
+    let bench = Bench::new().await;
+    bench.create("m-lag", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-lag", Phase::Running)).await;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-lag".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    want(&bench.local, phase_of("m-lag", Phase::Hibernated)).await;
+    let point = hibernation_of(&bench.local, "m-lag");
+    let layers: Vec<MemoryLayerName> = bench.local.state().points[&point]
+        .taken
+        .iter()
+        .flat_map(|taken| &taken.memory)
+        .flat_map(|region| region.layers.clone())
+        .collect();
+    let seen = |whole: bool| {
+        let (point, layers) = (point.clone(), layers.clone());
+        move |state: &mut State| {
+            if let Some(found) = state.points.get_mut(&point) {
+                found.kept_in_pool = whole;
+            }
+            for layer in &layers {
+                if let Some(found) = state.memory.get_mut(layer) {
+                    found.whole = whole;
+                    if !whole {
+                        found.here.clear();
+                    }
+                }
+            }
+        }
+    };
+    bench.local.change(seen(false)).unwrap();
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-lag".into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+    let why = reason_once(&MachineId::from("m-lag"), |why| why.contains("waits for")).await;
+    assert!(
+        why == "it waits for its memory to be in the pool"
+            || why == "it waits for its point's state to be in the pool",
+        "{why}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(bench.phase("m-lag"), Phase::Hibernated);
+    bench.local.change(seen(true)).unwrap();
+    want(&bench.local, phase_of("m-lag", Phase::Running)).await;
+    bench.end().await;
+}

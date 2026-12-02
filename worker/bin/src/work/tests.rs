@@ -3946,7 +3946,7 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         at: 0,
         triggered: None,
     };
-    hand.bring(&local.state(), std::slice::from_ref(&layer))
+    hand.bring(None, std::slice::from_ref(&layer))
         .await
         .expect("a layer the module holds already counts as received, and is brought again");
     assert!(
