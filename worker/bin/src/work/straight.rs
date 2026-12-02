@@ -275,3 +275,70 @@ pub async fn send_round(
         took: started.elapsed(),
     })
 }
+
+/// Sends the last of a machine held still: its state in the first chunk, then
+/// `units` read out of `memory`, on one call of `peer.last`. Answers what it
+/// sent and how long the other worker says it took to have the machine ready.
+pub async fn send_last(
+    peer: &crate::peers::Client,
+    memory: Arc<dyn PagesOut>,
+    units: Vec<Run>,
+    machine: &str,
+    state: Vec<u8>,
+) -> anyhow::Result<(Sent, u64)> {
+    let started = Instant::now();
+    let (sending, chunks) = tokio::sync::mpsc::channel::<crate::proto::LastChunk>(8);
+    let mut peer = peer.clone();
+    let call = tokio::spawn(async move {
+        peer.last(tokio_stream::wrappers::ReceiverStream::new(chunks))
+            .await
+            .map(tonic::Response::into_inner)
+    });
+    let mut sent = Sent::default();
+    let first = crate::proto::LastChunk {
+        machine: machine.to_owned(),
+        state,
+        ..Default::default()
+    };
+    sending
+        .send(first)
+        .await
+        .map_err(|_| anyhow!("the call that carries the last of the machine ended early"))?;
+    let mut buffer = vec![0u8; UNIT as usize];
+    for unit in units {
+        let bytes = &mut buffer[..unit.len as usize];
+        memory.read(unit.at, bytes)?;
+        for piece in pieces(unit.at, bytes) {
+            let chunk = match piece {
+                Piece::Data { at, data } => {
+                    sent.data += data.len() as u64;
+                    crate::proto::LastChunk {
+                        at,
+                        data,
+                        ..Default::default()
+                    }
+                }
+                Piece::Zeros { at, len } => {
+                    sent.zeros += len;
+                    crate::proto::LastChunk {
+                        at,
+                        zeros: len,
+                        ..Default::default()
+                    }
+                }
+            };
+            sending.send(chunk).await.map_err(|_| {
+                anyhow!("the call that carries the last of the machine ended early")
+            })?;
+        }
+    }
+    drop(sending);
+    let ready = call.await?.map_err(|status| {
+        anyhow!(
+            "the other worker did not take the last of the machine: {}",
+            status.message()
+        )
+    })?;
+    sent.took = started.elapsed();
+    Ok((sent, ready.ready_us))
+}

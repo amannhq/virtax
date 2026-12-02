@@ -3788,32 +3788,95 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             );
             format!("{} of {} GiB", gib(done), gib(all))
         };
-        saying(
-            id,
+        let peer = self.parts.cluster.peer(to);
+        let mut last = None;
+        if let Some(peer) = &peer {
+            let held = lock(&self.held)
+                .0
+                .get(id)
+                .cloned()
+                .ok_or_else(|| anyhow!("it has no memory on this worker"))?;
+            let memory = self.parts.memory.clone();
+            let mut runs = Vec::new();
+            for region in &held.regions {
+                for (from, len) in memory
+                    .written(&region.name, region.size)
+                    .context("the host module does not say what the machine wrote last")?
+                {
+                    runs.push(straight::Run {
+                        at: region.at + from,
+                        len,
+                    });
+                }
+            }
+            let reader = memory
+                .reader(&memory_name(id))
+                .context("the machine's memory cannot be read to be sent")?;
+            let collected = still.elapsed();
+            let (sent, ready_us) = tokio::time::timeout(
+                STILL_AFTER.saturating_sub(still.elapsed()),
+                straight::send_last(
+                    peer,
+                    reader,
+                    straight::units(&runs),
+                    &id.0,
+                    taken.state.0.clone(),
+                ),
+            )
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "{to} did not take the last of the machine within {} s; it runs on here",
+                    STILL_AFTER.as_secs()
+                )
+            })??;
+            last = Some((collected, sent, ready_us, still.elapsed()));
             self.until(
                 STILL_AFTER.saturating_sub(still.elapsed()),
-                "its memory and state to be in the pool",
-                |order| {
-                    matches!(order, Order::Save(layer) if layers.contains(layer))
-                        || matches!(order, Order::Keep { point: kept, .. } if kept == point)
+                "its point to be taken in the cluster",
+                |_| false,
+                |state, _| {
+                    state
+                        .points
+                        .get(point)
+                        .is_some_and(|found| found.taken.is_some())
                 },
-                |state, heard| {
-                    layers
-                        .iter()
-                        .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
-                        && heard.kept.contains(point)
-                },
-            ),
-            || format!("it is held still while its memory and state are saved in the pool: {}", progress()),
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "its memory and state did not reach the pool within the {} s a moving machine may be held still ({} saved): the pool is too slow for a move now, and the move can be tried again",
-                STILL_AFTER.as_secs(),
-                progress()
             )
-        })?;
+            .await
+            .with_context(|| {
+                format!(
+                    "its point was not taken in the cluster within the {} s a moving machine may be held still; it runs on here",
+                    STILL_AFTER.as_secs()
+                )
+            })?;
+        } else {
+            saying(
+                id,
+                self.until(
+                    STILL_AFTER.saturating_sub(still.elapsed()),
+                    "its memory and state to be in the pool",
+                    |order| {
+                        matches!(order, Order::Save(layer) if layers.contains(layer))
+                            || matches!(order, Order::Keep { point: kept, .. } if kept == point)
+                    },
+                    |state, heard| {
+                        layers
+                            .iter()
+                            .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
+                            && heard.kept.contains(point)
+                    },
+                ),
+                || format!("it is held still while its memory and state are saved in the pool: {}", progress()),
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "its memory and state did not reach the pool within the {} s a moving machine may be held still ({} saved): the pool is too slow for a move now, and the move can be tried again",
+                    STILL_AFTER.as_secs(),
+                    progress()
+                )
+            })?;
+        }
         let saved = still.elapsed();
         let volumes: Vec<VolumeName> = wanted
             .disks
@@ -3854,11 +3917,48 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             })
             .await
             .map_err(|refused| anyhow!("the cluster refused the move: {refused}"))?;
+        let agreed = still.elapsed();
+        let mut ran_us = 0;
+        if let Some(mut peer) = peer {
+            let at = self.parts.cluster.position();
+            match peer
+                .run(crate::proto::RunRequest {
+                    machine: id.0.clone(),
+                    at,
+                })
+                .await
+            {
+                Ok(answer) => ran_us = answer.into_inner().ran_us,
+                Err(status) => {
+                    tracing::warn!(%id, %to, "the worker it moved to was not told to run it; it runs it once its view shows the move: {}", status.message())
+                }
+            }
+        }
+        let told = still.elapsed();
+        if let Some((collected, sent, ready_us, lasted)) = last {
+            tracing::info!(
+                %id,
+                %to,
+                pause_save_freeze_us = frozen.as_micros(),
+                collect_us = collected.saturating_sub(frozen).as_micros(),
+                last_us = sent.took.as_micros(),
+                last_bytes = sent.data,
+                last_zero_bytes = sent.zeros,
+                ready_us,
+                taken_us = saved.saturating_sub(lasted).as_micros(),
+                disks_us = dropped.saturating_sub(saved).as_micros(),
+                handed_over_and_agreed_us = agreed.saturating_sub(dropped).as_micros(),
+                run_us = told.saturating_sub(agreed).as_micros(),
+                ran_us,
+                held_us = told.as_micros(),
+                "the move's switch, step by step"
+            );
+        }
         Ok(Handed {
             frozen,
             saved,
             dropped,
-            agreed: still.elapsed(),
+            agreed,
         })
     }
 

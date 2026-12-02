@@ -260,6 +260,11 @@ async fn a_moving_machines_first_round_names_it_the_round_and_the_layer_its_page
         .expect("a round of the machine's memory went straight to worker-1");
     assert_eq!(first.machine, "m");
     assert_eq!(first.round, 0, "the first round sent is round 0");
+    assert!(
+        sent.iter()
+            .any(|chunk| chunk.round == u32::MAX && chunk.machine == "m"),
+        "the switch sends the last of the machine straight, its state first"
+    );
     let state = local.state();
     let point = state.machines[&MachineId::from("m")]
         .from

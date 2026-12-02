@@ -79,7 +79,42 @@ impl crate::proto::workers_server::Workers for TakesPages {
         &self,
         request: Request<Streaming<crate::proto::LastChunk>>,
     ) -> Result<Response<crate::proto::LastReady>, Status> {
-        self.0.last(request).await
+        let mut chunks = request.into_inner();
+        let mut machine = String::new();
+        while let Some(chunk) = chunks.message().await? {
+            if !chunk.machine.is_empty() {
+                machine.clone_from(&chunk.machine);
+            }
+            self.1.lock().unwrap().push(crate::proto::PageChunk {
+                machine: chunk.machine,
+                round: u32::MAX,
+                at: chunk.at,
+                data: chunk.data,
+                zeros: chunk.zeros,
+                over: String::new(),
+            });
+        }
+        Ok(Response::new(crate::proto::LastReady {
+            machine,
+            ready_us: 1,
+        }))
+    }
+
+    async fn run(
+        &self,
+        request: Request<crate::proto::RunRequest>,
+    ) -> Result<Response<crate::proto::RunAnswer>, Status> {
+        Ok(Response::new(crate::proto::RunAnswer {
+            machine: request.into_inner().machine,
+            ran_us: 1,
+        }))
+    }
+
+    async fn pushed(
+        &self,
+        request: Request<crate::proto::PushedRequest>,
+    ) -> Result<Response<crate::proto::PushedAnswer>, Status> {
+        self.0.pushed(request).await
     }
 }
 mod bounded;
