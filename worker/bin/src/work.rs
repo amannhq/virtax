@@ -246,6 +246,8 @@ struct Expected {
     from: NodeName,
     nets: Vec<(String, std::net::Ipv4Addr)>,
     vmm: Option<PathBuf>,
+    /// The layers of its memory brought here ahead of it, kept for it.
+    layers: BTreeSet<MemoryLayerName>,
 }
 
 struct Handed {
@@ -291,6 +293,7 @@ struct Shared<C, P> {
     expecting: Mutex<BTreeMap<MachineId, Expected>>,
     using: Mutex<BTreeMap<MemoryLayerName, usize>>,
     routed: Mutex<Option<virtax_network::Routes>>,
+    untapped: Mutex<Option<virtax_network::TapName>>,
     called_off: Mutex<BTreeMap<MachineId, PointId>>,
     bringing: Mutex<BTreeMap<MemoryLayerName, Instant>>,
     merge_failed: Mutex<BTreeMap<MachineId, Instant>>,
@@ -594,6 +597,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 expecting: Mutex::default(),
                 using: Mutex::default(),
                 routed: Mutex::default(),
+                untapped: Mutex::default(),
                 called_off: Mutex::default(),
                 bringing: Mutex::default(),
                 merge_failed: Mutex::default(),
@@ -868,6 +872,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let kept: BTreeSet<MachineId> = self
             .slots
             .iter()
+            .filter(|(_, slot)| slot.busy.is_none())
             .filter_map(|(id, slot)| Some((id, slot.seen.as_ref()?.phase)))
             .filter(|(id, phase)| {
                 !here.contains(*id) && runs_elsewhere_by_mistake(&state, id, *phase)
@@ -1005,12 +1010,19 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// puts what it hears in the state before it marks it heard, so a freeze
     /// of this worker's own is never taken for one it is behind on.
     fn freeze_what_the_state_froze(&self, state: &State) {
+        let node = self.shared.node();
         let open: BTreeSet<VolumeName> = self
             .slots
             .iter()
             .filter(|(_, slot)| slot.busy.is_some() || slot.seen.is_some())
             .filter_map(|(id, _)| state.machines.get(id))
             .flat_map(|machine| machine.disks.iter().map(|disk| disk.volume.clone()))
+            .filter(|volume| {
+                state
+                    .volumes
+                    .get(volume)
+                    .is_some_and(|found| found.open.as_ref() == Some(&node))
+            })
             .collect();
         let mut lives = lock(&self.shared.lives);
         lives.retain(|volume, _| open.contains(volume));
@@ -1080,6 +1092,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .apply(&routes)
         {
             Ok(()) => *lock(&self.shared.routed) = Some(routes),
+            Err(virtax_network::Error::NoTap(tap)) => {
+                let mut untapped = lock(&self.shared.untapped);
+                if untapped.as_ref() != Some(&tap) {
+                    tracing::info!(%tap, "every net is routed but one whose tap is not made yet; it is routed once its machine's vmm has made it");
+                    *untapped = Some(tap);
+                }
+            }
             Err(error) => tracing::error!("the routes are not applied: {error:#}"),
         }
     }
@@ -1284,6 +1303,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .flat_map(|region| region.under.iter().cloned())
             .collect();
         used.extend(lock(&self.shared.using).keys().cloned());
+        used.extend(
+            lock(&self.shared.expecting)
+                .values()
+                .flat_map(|expected| expected.layers.iter().cloned()),
+        );
         let forgettable: Vec<MemoryLayerName> = state
             .memory
             .iter()
@@ -1855,6 +1879,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 from,
                 nets,
                 vmm: Some(socket),
+                layers: BTreeSet::new(),
             },
         );
         Ok(())
@@ -1876,6 +1901,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .filter(|layer| state.memory.get(layer).is_some_and(|found| found.whole))
             .collect();
         self.bring(Some(&id), &layers).await?;
+        if let Some(expected) = lock(&self.expecting).get_mut(&id) {
+            expected.layers.extend(layers.iter().cloned());
+        }
         let Some(network) = self.parts.network.clone() else {
             return Ok(());
         };

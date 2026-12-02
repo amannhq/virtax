@@ -1194,3 +1194,66 @@ async fn a_machine_waiting_for_its_point_is_let_go_at_once_when_its_start_is_cal
     );
     bench.end().await;
 }
+
+#[tokio::test]
+async fn a_volume_not_open_here_has_no_freeze_ordered_here_when_it_gets_a_new_live_layer() {
+    let bench = Bench::new().await;
+    bench.create("m-cold", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-cold", Phase::Running)).await;
+    want(
+        &bench.local,
+        Want::Capture {
+            machine: "m-cold".into(),
+            point: "p-cold".into(),
+        },
+    )
+    .await;
+    want(
+        &bench.local,
+        until(Awaited::Ready {
+            point: "p-cold".into(),
+        }),
+    )
+    .await;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-cold".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    want(&bench.local, phase_of("m-cold", Phase::Hibernated)).await;
+    bench
+        .here
+        .lock()
+        .unwrap()
+        .warming_slowly
+        .insert("m-cold.root".into());
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-cold".into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = bench.here.lock().unwrap().freezes;
+    bench
+        .local
+        .change(|state| {
+            if let Some(volume) = state.volumes.get_mut(&VolumeName::from("m-cold.root")) {
+                volume.live = Some(LayerName::from("m-cold.root.frozen-elsewhere"));
+            }
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        bench.here.lock().unwrap().freezes,
+        before,
+        "no freeze is ordered here for a volume that is not open here"
+    );
+    bench.here.lock().unwrap().warming_slowly.clear();
+    bench.end().await;
+}
