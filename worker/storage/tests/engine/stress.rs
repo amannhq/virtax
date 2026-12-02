@@ -140,9 +140,9 @@ impl Cluster for Control {
             halting.seen += 1;
             if now == halting.at {
                 self.faults.halt.store(true, Ordering::Release);
-                if halting.lose {
-                    return;
-                }
+            }
+            if now >= halting.at && halting.lose {
+                return;
             }
         }
         if matches!(told, Told::GivenBack { .. }) && self.faults.losing.load(Ordering::Acquire) {
@@ -657,7 +657,7 @@ impl Run {
         self.place.pool.set_delay(Duration::ZERO);
         let halted = self.faults.halt.swap(false, Ordering::AcqRel);
         eprintln!(
-            "seed {} step {}: a drop that told {seen} things, stopped at tell {at} ({}, the tell {}): {dropped:?}",
+            "seed {} step {}: a drop that told {seen} things, stopped at tell {at} ({}, the tells from there on {}): {dropped:?}",
             self.seed,
             self.step,
             if halted { "stopped" } else { "not reached" },
