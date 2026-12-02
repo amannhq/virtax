@@ -485,6 +485,10 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
             if machine.phase() == Phase::Hibernated && machine.on.is_none() {
                 return stop_hibernated(state, change.machine);
             }
+            if machine.phase() == Phase::Stopped {
+                machine.on = None;
+                machine.waiting = None;
+            }
             let asked = (!change.force).then_some(change.grace);
             machine.gently = match stopping {
                 Some(None) => None,
@@ -2039,6 +2043,7 @@ fn start(state: &mut proto::State, change: proto::StartMachine) -> Applied {
     asked(state, &change.machine, &change.on, &placing);
     let machine = &mut state.machines[at];
     machine.set_wanted(Phase::Running);
+    machine.called_off = None;
     placed(machine, placing);
     Ok(wanted(machine))
 }
@@ -2233,6 +2238,7 @@ fn stayed(state: &mut proto::State, stayed: proto::reported::Stayed) -> Applied 
                 && !stayed.point.is_empty()
                 && machine.from.as_deref() == Some(stayed.point.as_str())
         }
+        proto::Doing::Start => false,
     };
     if !told {
         return Ok(Answer::of(&*machine));
@@ -3094,9 +3100,9 @@ fn stop_unstartable(state: &mut proto::State) {
             .find(|(_, hidden)| **hidden == from)
             .map_or(from.clone(), |(point, _)| point.clone());
         let why = match failed.get(&named).or_else(|| failed.get(&from)) {
-            Some(why) => format!("it cannot start: its point {named} failed: {why}"),
+            Some(why) => format!("its point {named} failed: {why}"),
             None if !pool::point_known(state, &from) => {
-                format!("it cannot start: the point it starts from, {named}, is gone")
+                format!("the point it was to carry on from, {named}, is gone")
             }
             None => continue,
         };
@@ -3104,7 +3110,27 @@ fn stop_unstartable(state: &mut proto::State) {
         machine.set_wanted(Phase::Stopped);
         machine.on = None;
         machine.from = None;
-        machine.waiting = Some(why);
+        machine.waiting = None;
+        machine.called_off = Some(proto::LastCalledOff {
+            doing: proto::Doing::Start.into(),
+            why: why.clone(),
+            at: None,
+        });
+        let id = machine.id.clone();
+        let times = state
+            .called_off
+            .get(&id)
+            .map_or(0, |called_off| called_off.times)
+            .saturating_add(1);
+        state.called_off.insert(
+            id,
+            proto::CalledOff {
+                doing: proto::Doing::Start.into(),
+                why,
+                times,
+                at: None,
+            },
+        );
     }
 }
 
@@ -3209,7 +3235,7 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     let to = transition.to();
     let machine = &mut state.machines[at];
     let woke = machine.phase() == Phase::Hibernated && matches!(to, Phase::Running | Phase::Paused);
-    if machine.phase == machine.wanted {
+    if machine.phase == machine.wanted && to == Phase::Stopped {
         machine.set_wanted(to);
     }
     let short = machine.phase != machine.wanted;
