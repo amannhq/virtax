@@ -1151,3 +1151,101 @@ async fn a_hibernation_whose_memory_is_slow_to_be_saved_says_how_far_the_save_is
     .expect("the reason is gone once the save is done");
     bench.end().await;
 }
+
+fn patient() -> super::super::Silences {
+    super::super::Silences {
+        any: Duration::from_secs(60),
+        saving: Duration::from_secs(60),
+    }
+}
+
+async fn moved_away(bench: &Bench, machine: &str) -> String {
+    let id = MachineId::from(machine);
+    bench
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&id) {
+                m.moving = Some("worker-1".into());
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some((_, why)) = bench.local.stayed().into_iter().find(|(of, _)| *of == id) {
+                return why;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the move is called off")
+}
+
+#[tokio::test]
+async fn a_move_whose_state_does_not_reach_the_pool_while_the_machine_may_be_held_still_says_the_pool_is_too_slow()
+ {
+    let bench = Bench::with_silences(patient()).await;
+    bench.create("m-held", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-held", Phase::Running)).await;
+    bench.here.lock().unwrap().unanswered_keeps = 1;
+    let why = moved_away(&bench, "m-held").await;
+    assert!(
+        why.starts_with("its memory and state did not reach the pool within the 10 s a moving machine may be held still (")
+            && why.contains(" GiB saved): the pool is too slow for a move now, and the move can be tried again"),
+        "{why}"
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while vmm_phase(&bench.processes, "m-held") != Some(machine::Phase::Running.into()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine runs on here, as it was");
+    assert_eq!(bench.phase("m-held"), Phase::Running);
+    assert_eq!(
+        bench.local.state().machines[&MachineId::from("m-held")].on,
+        Some("worker-0".into())
+    );
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn a_move_that_would_hold_the_machine_still_too_long_says_where_the_time_went() {
+    let bench = Bench::with_silences(patient()).await;
+    bench.create("m-long", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-long", Phase::Running)).await;
+    bench.here.lock().unwrap().dropping_slowly = true;
+    let id = MachineId::from("m-long");
+    let letting_go = {
+        let here = Arc::clone(&bench.here);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10_500)).await;
+            here.lock().unwrap().dropping_slowly = false;
+        })
+    };
+    let why = moved_away(&bench, "m-long").await;
+    letting_go.await.unwrap();
+    assert!(
+        why.starts_with("it would be held still ")
+            && why.contains(
+                " s, more than the 10 s a moving machine may be: saving its memory and state took "
+            )
+            && why.contains(" s and letting its disks go ")
+            && why.ends_with(
+                " s; the pool is too slow for a move now, and the move can be tried again"
+            ),
+        "{why}"
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while vmm_phase(&bench.processes, "m-long") != Some(machine::Phase::Running.into()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine runs on here, as it was");
+    assert_eq!(
+        bench.local.state().machines[&id].on,
+        Some("worker-0".into())
+    );
+    bench.end().await;
+}

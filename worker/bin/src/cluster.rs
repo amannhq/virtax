@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use virtax_cluster::Usage;
 
+#[cfg(test)]
+use crate::names::MachineId;
 use crate::names::NodeName;
 use crate::reported::{self, Reporting};
 use crate::state::{AnyLayer, Change, Placed, Refused, State, Stretch};
@@ -113,6 +115,8 @@ pub struct Local {
     state: Arc<Mutex<State>>,
     changed: Arc<watch::Sender<u64>>,
     usage: Mutex<Option<Usage>>,
+    #[cfg(test)]
+    stayed: Mutex<Vec<(MachineId, String)>>,
 }
 
 impl Local {
@@ -132,7 +136,18 @@ impl Local {
             state: Arc::new(Mutex::new(state)),
             changed: Arc::new(watch::Sender::new(0)),
             usage: Mutex::new(None),
+            #[cfg(test)]
+            stayed: Mutex::default(),
         })
+    }
+
+    /// Why each move or hibernation reported called off was, in order.
+    #[cfg(test)]
+    pub fn stayed(&self) -> Vec<(MachineId, String)> {
+        self.stayed
+            .lock()
+            .expect("the reasons are not poisoned")
+            .clone()
     }
 
     #[cfg(test)]
@@ -150,6 +165,7 @@ impl Local {
             state: Arc::clone(&self.state),
             changed: Arc::clone(&self.changed),
             usage: Mutex::new(None),
+            stayed: Mutex::default(),
         }
     }
 
@@ -218,6 +234,13 @@ impl Cluster for Local {
 
     fn register(&self, change: Change) {
         proposing(&reported::reporting(&change));
+        #[cfg(test)]
+        if let Change::Stayed { machine, why, .. } = &change {
+            self.stayed
+                .lock()
+                .expect("the reasons are not poisoned")
+                .push((machine.clone(), why.clone()));
+        }
         match self.change(|state| state.apply(&change)) {
             Ok(Ok(())) => tracing::info!(?change, "registered"),
             Ok(Err(refused)) => {

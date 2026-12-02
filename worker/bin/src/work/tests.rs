@@ -4119,6 +4119,11 @@ struct Bench {
 
 impl Bench {
     async fn new() -> Self {
+        Self::with_silences(Silences::default()).await
+    }
+
+    /// A bench whose worker waits this long on a quiet storage server.
+    async fn with_silences(silences: Silences) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let local = Arc::new(
             Local::open(
@@ -4167,7 +4172,8 @@ impl Bench {
             network: None,
             nets: nets(),
         })
-        .unwrap();
+        .unwrap()
+        .with_silences(silences);
         let working = tokio::spawn(worker.work(stop.clone()));
         Self {
             _directory: directory,
