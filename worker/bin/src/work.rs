@@ -2245,6 +2245,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 None => self.parts.memory.held(layer).is_ok(),
             };
             if here {
+                lock(&self.bringing).remove(layer);
                 continue;
             }
             lacking = true;
@@ -2279,6 +2280,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let Some(received) = self.receiving.lock().await.remove(id) else {
             return;
         };
+        {
+            let mut bringing = lock(&self.bringing);
+            for layer in received.regions.iter().flat_map(|region| &region.under) {
+                bringing.remove(layer);
+            }
+        }
         self.unprepare(id, &received).await;
         self.parts.memory.unmap(&memory_name(id));
         for region in &received.regions {
@@ -2812,6 +2819,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let Some(expected) = removed else {
             return;
         };
+        {
+            let mut bringing = lock(&self.bringing);
+            for layer in &expected.layers {
+                bringing.remove(layer);
+            }
+        }
         let back = self.parts.cluster.worker_at(from);
         for (tap, address) in &expected.nets {
             match &self.parts.network {
