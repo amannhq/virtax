@@ -203,6 +203,10 @@ pub struct Machine {
     pub moving: Option<NodeName>,
     #[serde(default)]
     pub gently: Option<std::time::Duration>,
+    /// The longest the machine may be held still for the switch of the move
+    /// under way, when the move asked for a span of its own.
+    #[serde(default)]
+    pub held_still_at_most: Option<std::time::Duration>,
 }
 
 impl Machine {
@@ -1763,6 +1767,7 @@ mod tests {
             regions: Vec::new(),
             moving: None,
             gently: None,
+            held_still_at_most: None,
             begin: None,
         }
     }

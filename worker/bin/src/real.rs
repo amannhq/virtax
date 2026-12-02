@@ -1530,6 +1530,7 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                 from: placed.from.as_deref().map(PointId::from),
                 moving: placed.moving.as_deref().map(NodeName::from),
                 gently: placed.gently.map(Duration::from_secs),
+                held_still_at_most: placed.held_still_at_most.map(Duration::from_millis),
                 begin: begin(placed, &secrets),
                 regions: agreed
                     .regions

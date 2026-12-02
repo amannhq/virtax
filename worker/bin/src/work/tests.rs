@@ -2327,6 +2327,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
                     regions: Vec::new(),
                     moving: None,
                     gently: None,
+                    held_still_at_most: None,
                     begin: Some(begin_of("n", &[])),
                 },
             );
@@ -2575,6 +2576,7 @@ fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
         regions: Vec::new(),
         moving: None,
         gently: None,
+        held_still_at_most: None,
     };
     state
         .machines

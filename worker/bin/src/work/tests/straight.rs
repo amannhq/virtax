@@ -37,6 +37,34 @@ fn the_rounds_end_by_boxds_rule() {
 }
 
 #[test]
+fn the_rounds_aim_at_the_stillness_a_move_asked_for_when_it_is_shorter_than_the_configured_one() {
+    assert_eq!(straight::aim(None), straight::STILL);
+    assert_eq!(
+        straight::aim(Some(Duration::from_millis(20))),
+        Duration::from_millis(20)
+    );
+    assert_eq!(
+        straight::aim(Some(Duration::from_secs(5))),
+        straight::STILL,
+        "a longer span asked is a bound for the switch, not a longer aim"
+    );
+    let still = straight::aim(Some(Duration::from_millis(35)));
+    assert_eq!(
+        straight::next(
+            1,
+            10 << 20,
+            Some(1 << 30),
+            1e9,
+            still,
+            straight::SWITCH_FIXED,
+            30
+        ),
+        Next::Round,
+        "10 MiB at 1 GB/s takes 10 ms, more than the 5 ms that 35 ms leaves after the switch"
+    );
+}
+
+#[test]
 fn runs_are_merged_and_cut_into_units_of_at_most_two_mebibytes() {
     let units = straight::units(&[
         Run {
