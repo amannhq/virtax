@@ -19,8 +19,9 @@
 #                                (still: no move, no hibernate and wake)
 #   rollout drained WORKER       whether WORKER holds nothing, each proof read
 #                                from control's kept state and the node itself
-#   rollout verify SHA           after any roll: each node against SHA's staged
-#                                build, what changed in [own], what is left behind
+#   rollout verify SHA [NODE...] after any roll: each node (every one when none
+#                                is named) against SHA's staged build, what
+#                                changed in [own], what is left behind
 #   (back to exactly what ran before a roll of SHA: rollout step SHA worker-N
 #    'worker_restore worker-N <node dir> SHA', and on ctl-0
 #    'program_restore virtax-control SHA keep' and the like)
@@ -714,9 +715,10 @@ PYTHON
 # against SHA's programs, and the programs and keeps kept by rolls.
 verify_control() {
     local sha=$1
+    shift
     set -uo pipefail
     local name pid now want exe
-    for name in virtax-control virtax-console virtax-ingress; do
+    for name in "$@"; do
         pid=$(pids_named "$name" | tail -n 1)
         if [ -z "$pid" ]; then
             echo "DIFFERS: $name does not run"
@@ -731,14 +733,24 @@ verify_control() {
     echo "left: $(find /var/tmp -maxdepth 2 -path '/var/tmp/virtax-*/keep-before-*' -type d | wc -l) keeps copied before rolls ($(du -sch /var/tmp/virtax-*/keep-before-* 2>/dev/null | tail -n 1 | cut -f1))"
 }
 
-# After any roll, read only: each node against SHA's staged build (programs
-# by sha, the cluster build control has for it, the host module, [own] keys
-# that changed, what is left behind). Answers 0 when every node runs SHA.
+# After any roll, read only: each node named (worker-0, worker-1, control,
+# ingress; every one when none is named) against SHA's staged build
+# (programs by sha, the cluster build control has for it, the host module,
+# [own] keys that changed, what is left behind). Answers 0 when every node
+# named runs SHA; the others' cluster builds are shown, not judged.
 verify() {
-    local sha=$1 differs=0 host shown record holds cluster
+    local sha=$1 differs=0 host shown record holds cluster node
+    shift
+    local nodes=("$@")
+    [ ${#nodes[@]} -gt 0 ] || nodes=(worker-0 worker-1 control ingress)
+    for node in "${nodes[@]}"; do
+        case "$node" in worker-0 | worker-1 | control | ingress) ;; *) fail "no node $node (worker-0, worker-1, control, ingress)" ;; esac
+    done
+    named() { [[ " ${nodes[*]} " == *" $1 "* ]]; }
     cluster=$(manifest_value "$sha" cluster)
     find_control_vx "$sha"
     for host in "${workers[@]}"; do
+        named "$host" || continue
         say "$host against ${sha:0:12}"
         shown=$(ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named verify_worker node_holds); verify_worker $host $node_dir $sha") || shown="DIFFERS: $host could not be read"
         record=$(control_record "$host" 2>/dev/null) || record='{}'
@@ -758,27 +770,37 @@ print("left: control places %d machines here; the node has %s vmm processes, %s 
         printf '%s\n' "$shown" | sed 's/^/  /'
         grep -q '^DIFFERS' <<<"$shown" && differs=1
     done
-    say "$control_host against ${sha:0:12}"
-    shown=$(ssh "$control_host" "sudo bash -s" <<<"$(declare -f pids_named verify_control); verify_control $sha") || shown="DIFFERS: $control_host could not be read"
-    printf '%s\n' "$shown" | sed 's/^/  /'
-    grep -q '^DIFFERS' <<<"$shown" && differs=1
+    local programs=()
+    named control && programs+=(virtax-control virtax-console)
+    named ingress && programs+=(virtax-ingress)
+    if [ ${#programs[@]} -gt 0 ]; then
+        say "$control_host against ${sha:0:12} (${programs[*]})"
+        shown=$(ssh "$control_host" "sudo bash -s" <<<"$(declare -f pids_named verify_control); verify_control $sha ${programs[*]}") || shown="DIFFERS: $control_host could not be read"
+        printf '%s\n' "$shown" | sed 's/^/  /'
+        grep -q '^DIFFERS' <<<"$shown" && differs=1
+    fi
     say "the cluster builds control has (${sha:0:12}'s cluster build: ${cluster:-not in its manifest})"
     shown=$(vx_on_control "$sha" --json node list 2>/dev/null | python3 -c '
 import json, sys
-nodes, want = json.load(sys.stdin), sys.argv[1]
+nodes, want, named = json.load(sys.stdin), sys.argv[1], sys.argv[2:]
+def judged(build, judged_here):
+    if not want or build == want:
+        return "ok"
+    return "DIFFERS" if judged_here else "note (not rolled here)"
 for c in nodes.get("controls", []):
-    print("%s: control %s on cluster build %s" % ("ok" if not want or c.get("build") == want else "DIFFERS", c.get("name"), c.get("build")))
+    print("%s: control %s on cluster build %s" % (judged(c.get("build"), "control" in named), c.get("name"), c.get("build")))
 for m in nodes.get("members", []):
-    print("%s: %s %s on cluster build %s, %s, %s" % ("ok" if not want or m.get("build") == want else "DIFFERS", m.get("kind"), m.get("name"), m.get("build"), m.get("health"), m.get("membership", "serving")))
-' "$cluster") || shown="DIFFERS: control did not answer vx node list"
+    here = m.get("name") in named or (m.get("kind") == "ingress" and "ingress" in named)
+    print("%s: %s %s on cluster build %s, %s, %s" % (judged(m.get("build"), here), m.get("kind"), m.get("name"), m.get("build"), m.get("health"), m.get("membership", "serving")))
+' "$cluster" "${nodes[@]}") || shown="DIFFERS: control did not answer vx node list"
     printf '%s\n' "$shown" | sed 's/^/  /'
     grep -q '^DIFFERS' <<<"$shown" && differs=1
     vx_on_control "$sha" cluster version 2>&1 | sed 's/^/  vx cluster version: /'
     if [ "$differs" = 0 ]; then
-        say "every node runs ${sha:0:12}"
+        say "every node named (${nodes[*]}) runs ${sha:0:12}"
         return 0
     fi
-    say "NOT every node runs ${sha:0:12}: the DIFFERS lines above"
+    say "NOT every node named (${nodes[*]}) runs ${sha:0:12}: the DIFFERS lines above"
     return 1
 }
 
@@ -2223,7 +2245,7 @@ roll_one_by_one() {
         fi
     fi
     [ -n "$dry_run" ] && return 0
-    verify "$sha" || fail "a roll one by one onto ${sha:0:12} ended, and not every node runs it (above)"
+    verify "$sha" "${nodes[@]}" || fail "a roll one by one onto ${sha:0:12} ended, and not every node it rolled runs it (above)"
 }
 
 # Runs one call of a roll's plan (as --dry-run prints them) on one host, to
@@ -2252,7 +2274,7 @@ build-now) build_now "$2" ;;
 stage) [ $# -eq 2 ] || usage; stage "$2" ;;
 status) shift; status "$@" ;;
 drained) [ $# -eq 2 ] || usage; drained "$2" ;;
-verify) [ $# -eq 2 ] || usage; verify "$(full_sha "$2")" ;;
+verify) [ $# -ge 2 ] || usage; sha=$(full_sha "$2"); shift 2; verify "$sha" "$@" ;;
 roll | back)
     if [ -n "$one_by_one" ]; then
         [ $# -ge 3 ] || usage
