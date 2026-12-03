@@ -5642,6 +5642,8 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         attempt: String::new(),
         again: 0,
         slowed: None,
+        stalls: 0,
+        fresh: 0,
     };
     hand.bring(None, std::slice::from_ref(&layer))
         .await

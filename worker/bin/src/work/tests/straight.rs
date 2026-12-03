@@ -360,6 +360,59 @@ fn rounds_sent_while_the_switch_waits_neither_slow_the_machine_nor_call_the_move
 }
 
 #[test]
+fn round_0_is_judged_only_against_round_0s_and_later_rounds_against_the_moves_own() {
+    let (still, rest, now) = (50 * MS, 30 * MS, Instant::now());
+    let mut ending = straight::Ending::with_recent(Some(700e6));
+    assert_eq!(
+        ending.next(ran(0, 2 << 30, None, 600e6, 300e6), still, rest, 30, now),
+        Next::Round,
+        "a cold round 0 at 0.6 GB/s against recent round 0s at 0.7 is healthy"
+    );
+    assert_eq!(
+        ending.next(
+            ran(1, 1 << 30, Some(2 << 30), 1500e6, 300e6),
+            still,
+            rest,
+            30,
+            now
+        ),
+        Next::Round
+    );
+    assert_eq!(
+        ending.next(
+            ran(2, 800 << 20, Some(1 << 30), 250e6, 300e6),
+            still,
+            rest,
+            30,
+            now
+        ),
+        Next::FreshRound,
+        "a warm round far below this move's own earlier rounds is sick"
+    );
+}
+
+#[test]
+fn rounds_sent_while_the_switch_waits_with_no_healthy_rate_go_by_the_rate_the_rule_ended_on() {
+    let (still, rest, now) = (50 * MS, 30 * MS, Instant::now());
+    let mut ending = straight::Ending::default();
+    let small = straight::Ran {
+        sent: 40 << 20,
+        ..ran(1, 4 << 20, Some(40 << 20), 900e6, 300e6)
+    };
+    assert_eq!(
+        ending.next(small, still, rest, 30, now),
+        Next::Switch("converged")
+    );
+    assert_eq!(ending.healthy(), None, "no round of 64 MiB or more counted");
+    assert_eq!(ending.waiting_rate(), Some(900e6));
+    assert!(straight::still_ends(
+        12 << 20,
+        ending.waiting_rate(),
+        straight::LAST_FLOOR
+    ));
+}
+
+#[test]
 fn a_stalled_round_does_not_count_against_the_slowed_time() {
     let (still, rest) = (50 * MS, 30 * MS);
     let began = Instant::now();

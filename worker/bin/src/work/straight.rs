@@ -123,6 +123,11 @@ pub struct Ending {
     rates: Vec<f64>,
     sick: bool,
     counted: bool,
+    /// The median of this worker's recent round 0s into the same worker:
+    /// what round 0 is judged against, since later rounds read warm pages.
+    round0: Option<f64>,
+    /// The rate of the round the rule said the rounds end on.
+    ended_at: Option<f64>,
     share: f64,
     low_since: Option<Instant>,
 }
@@ -133,6 +138,8 @@ impl Default for Ending {
             rates: Vec::new(),
             sick: false,
             counted: false,
+            round0: None,
+            ended_at: None,
             share: 1.0,
             low_since: None,
         }
@@ -145,14 +152,20 @@ impl Ending {
         self.share
     }
 
-    /// An ending that judges round 0 against `recent`, the median of this
-    /// worker's last healthy rounds into the same worker: a round 0 far
-    /// slower is a sick round too.
-    pub fn with_recent(recent: Option<f64>) -> Self {
+    /// An ending that judges round 0 against `round0`, the median of this
+    /// worker's recent round 0s into the same worker: a round 0 far slower is
+    /// a sick round too. Later rounds are judged against this move's own.
+    pub fn with_recent(round0: Option<f64>) -> Self {
         Self {
-            rates: recent.into_iter().collect(),
+            round0,
             ..Self::default()
         }
+    }
+
+    /// The rate a round sent while the switch waits is judged by: the healthy
+    /// rounds' median, else the rate of the round the rule ended on.
+    pub fn waiting_rate(&self) -> Option<f64> {
+        self.healthy().or(self.ended_at)
     }
 
     /// The rate the rule goes by: the median of the healthy rounds so far.
@@ -187,7 +200,10 @@ impl Ending {
         }
         self.counted = false;
         let judged = ran.sent >= SICK_LEAST;
-        let healthy = median(&self.rates);
+        let healthy = match ran.round {
+            0 => self.round0,
+            _ => median(&self.rates),
+        };
         if judged && !self.sick && healthy.is_some_and(|healthy| ran.rate < SICK * healthy) {
             self.sick = true;
             return Next::FreshRound;
@@ -199,6 +215,7 @@ impl Ending {
         }
         let budget = budget(still, rest);
         if ran.rate > 0.0 && ran.left as f64 / ran.rate <= budget.as_secs_f64() {
+            self.ended_at = Some(ran.rate);
             return Next::Switch("converged");
         }
         let says = |share: f64| {
@@ -557,6 +574,9 @@ const LOOK: Duration = Duration::from_millis(250);
 /// The most times a move's calls change to fresh connections, whatever asks
 /// for it: a stalled round, or a round too slow to judge the rounds by.
 pub const MOST_AGAIN: u32 = 2;
+/// How many times a move's rounds go on fresh connections after a sick round,
+/// apart from the times a stalled round is sent again on them.
+pub const MOST_FRESH: u32 = 2;
 
 /// A round whose calls stopped making progress, or whose connection broke:
 /// what each call was doing. The round may be sent again on a fresh
