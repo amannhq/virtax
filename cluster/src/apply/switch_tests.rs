@@ -309,3 +309,39 @@ fn after_the_switch_the_worker_it_left_reports_of_the_machine_no_more() {
         "{outcome:?}"
     );
 }
+
+#[test]
+fn a_moving_machine_is_neither_plugged_nor_unplugged_until_its_move_is_over() {
+    let plug = || {
+        change(Change::PlugDevice(proto::PlugDevice {
+            machine: String::from("m1"),
+            device: Some(proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+                    name: String::from("eth1"),
+                    network: String::from("n1"),
+                    address: String::from("10.1.0.3"),
+                    ..Default::default()
+                })),
+            }),
+        }))
+    };
+    let unplug = || {
+        change(Change::UnplugDevice(proto::UnplugDevice {
+            machine: String::from("m1"),
+            name: String::from("eth0"),
+        }))
+    };
+    let mut state = moving();
+    for (what, asked) in [("plug", plug()), ("unplug", unplug())] {
+        let before = state.clone();
+        let outcome = apply(&mut state, asked);
+        assert!(
+            matches!(&outcome, Outcome::Refused(refusal) if refusal.detail_type == "virtax.machine.WrongPhase"),
+            "{what} while moving: {outcome:?}"
+        );
+        assert_eq!(state, before, "{what} while moving changed the state");
+    }
+    state.machines[0].moving = None;
+    done(apply(&mut state, plug()));
+    done(apply(&mut state, unplug()));
+}
