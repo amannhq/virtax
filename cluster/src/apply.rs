@@ -1221,6 +1221,53 @@ fn let_go(state: &proto::State, disk: &str) -> Result<(), Refusal> {
     }
 }
 
+/// The volumes of a disk, or those whose chain has a layer, as `state` has
+/// them: who has each open or still holds it, and each layer of its chain,
+/// live or frozen, whole or not, and how many segments it has.
+pub fn volumes_looked(
+    state: &proto::State,
+    of: Option<&proto::volumes_request::Of>,
+) -> Vec<proto::VolumeLook> {
+    use proto::volumes_request::Of;
+    state
+        .volumes
+        .iter()
+        .filter(|volume| match of {
+            Some(Of::Disk(disk)) => volume.name == *disk,
+            Some(Of::Layer(layer)) => volume.chain.iter().any(|known| known.layer == *layer),
+            None => false,
+        })
+        .map(|volume| proto::VolumeLook {
+            name: volume.name.clone(),
+            open: volume.open.clone(),
+            held: volume.held.clone(),
+            chain: volume
+                .chain
+                .iter()
+                .map(|known| {
+                    let name = disk_layer(&known.layer);
+                    proto::LayerLook {
+                        layer: known.layer.clone(),
+                        live: known.is() == Is::Live,
+                        whole: state
+                            .layers
+                            .iter()
+                            .any(|stored| stored.layer.as_ref() == Some(&name) && stored.whole),
+                        segments: u32::try_from(
+                            state
+                                .segments
+                                .iter()
+                                .filter(|segment| pool::layer_of(segment) == Some(&name))
+                                .count(),
+                        )
+                        .unwrap_or(u32::MAX),
+                    }
+                })
+                .collect(),
+        })
+        .collect()
+}
+
 fn frozen_layers(state: &mut proto::State, disk: &str, live: &str) -> Vec<proto::ChainLayer> {
     let Some(at) = volume_at(state, disk) else {
         return Vec::new();

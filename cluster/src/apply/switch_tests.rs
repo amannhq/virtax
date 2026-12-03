@@ -899,3 +899,30 @@ fn a_point_of_a_hibernated_machine_waits_for_its_worker_to_let_its_disks_go() {
     done(apply(&mut state, capture()));
     assert!(state.points.iter().any(|point| point.id == "p1"));
 }
+
+/// The volumes looked at for an operator: those of a disk, or those whose
+/// chain has a layer, each with who has it open and who holds it, and its
+/// chain with each layer live or frozen, whole or not, and its segments.
+#[test]
+fn the_volumes_an_operator_looks_at_say_who_has_them_and_what_each_layer_is() {
+    let mut state = plugged();
+    transition(&mut state, 3, Phase::Stopped);
+    use proto::volumes_request::Of;
+    let looked = volumes_looked(&state, Some(&Of::Layer(String::from(LIVE))));
+    assert_eq!(looked.len(), 1);
+    let d1 = &looked[0];
+    assert_eq!(
+        (d1.name.as_str(), d1.open.as_deref(), d1.held.as_deref()),
+        ("d1", None, Some("w1"))
+    );
+    let top = d1.chain.last().expect("a live layer");
+    assert_eq!(
+        (top.layer.as_str(), top.live, top.whole, top.segments),
+        (LIVE, true, false, 2),
+        "the live layer with the two places w1 was granted"
+    );
+    let by_disk = volumes_looked(&state, Some(&Of::Disk(String::from("d2"))));
+    assert_eq!(by_disk.len(), 1);
+    assert_eq!(by_disk[0].chain.last().map(|layer| layer.segments), Some(0));
+    assert!(volumes_looked(&state, None).is_empty());
+}

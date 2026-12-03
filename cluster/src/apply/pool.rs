@@ -5,7 +5,7 @@ use super::proto;
 use proto::segment::Use;
 use proto::stored_layer_name::Name;
 
-fn layer_of(segment: &proto::Segment) -> Option<&proto::StoredLayerName> {
+pub fn layer_of(segment: &proto::Segment) -> Option<&proto::StoredLayerName> {
     match segment.r#use.as_ref()? {
         Use::Held(held) => held.layer.as_ref(),
         Use::Sealed(sealed) => sealed.layer.as_ref(),
