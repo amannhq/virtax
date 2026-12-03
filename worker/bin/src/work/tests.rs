@@ -1353,6 +1353,10 @@ struct Here {
     forgotten: Vec<wire::AnyLayer>,
     dropped: Vec<String>,
     released: Vec<String>,
+    /// Volumes the storage server says are let go as they are, told to every
+    /// worker that talks to it, as a storage server tells a worker started
+    /// again what it holds.
+    released_on_connect: Vec<String>,
     warmed: Vec<String>,
     /// The disk orders of a move, in the order given: what, and of which
     /// volume.
@@ -1718,6 +1722,25 @@ impl StorageLink for FakeStorage {
             .send(storage.local())
             .await
             .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        let released = storage.here.lock().unwrap().released_on_connect.clone();
+        for volume in released {
+            let live = storage
+                .cluster
+                .state()
+                .volumes
+                .get(&VolumeName::from(volume.as_str()))
+                .and_then(|found| found.live.clone())
+                .map(|live| live.0)
+                .unwrap_or_default();
+            saying
+                .send(told(wire::told::Told::Released(wire::TellReleased {
+                    volume,
+                    live,
+                    ..Default::default()
+                })))
+                .await
+                .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        }
         tokio::spawn(async move {
             while let Ok(Some(message)) = from_worker.message().await {
                 if let Some(wire::talk_request::FromWorker::Ordered(wire::Ordered {
