@@ -13,7 +13,7 @@
 # connection broke. FAIL: the kept connection breaks, or a client gets no answer for longer than JUDGE_GAP (5 s);
 # a move refused or not over in JUDGE_WAIT; or the database does not answer before the moves. The counter the
 # kept connection wrote is read back after the last move: it must hold every write that was answered. Then
-# everything named pg- is removed (JUDGE_KEEP=1 keeps it).
+# everything it made (named pg-, labelled virtax.test=move-pg) is removed (JUDGE_KEEP=1 keeps it).
 #
 # usage: move-pg [WORKER_A] [WORKER_B]        (worker-0 and worker-1 unless given)
 # needs: vx (or VX=...), jq, python3, ssh to both workers and to JUDGE_FROM_SSH.
@@ -41,6 +41,8 @@ client=$here/move-pg.py
 judge_log=$here/move-flows.py
 state=$(mktemp -d /tmp/pg.XXXXXX)
 began=$(date -u +%Y-%m-%dT%H:%M:%S)
+label=virtax.test=move-pg
+labelled=(--label "$label")
 touch "$state/made" "$state/failures" "$state/moves.tsv"
 
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
@@ -57,15 +59,18 @@ ssh_to() {
     echo "$1"
 }
 on_host() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "$2"; }
-worker_dir='config=$(ps -eo args | grep -o "[v]irtax-worker --config [^ ]*" | head -1 | awk "{print \$3}"); [ -n "$config" ] && dir=$(dirname "$config")'
+# A worker's log directory is beside the config its systemd unit (virtax-worker-NAME) starts it with.
+worker_dir() {
+    printf 'config=$(systemctl show -p ExecStart --value virtax-worker-%s.service | grep -o -- "--config [^ ]*" | head -1 | cut -d" " -f2); [ -n "$config" ] && dir=$(dirname "$config")' "$1"
+}
 
 lines_of() {
-    on_host "$1" "$worker_dir && sudo -n grep -a '$2' \"\$dir/worker.log\"" 2>/dev/null |
+    on_host "$1" "$(worker_dir "$1") && sudo -n grep -a '$2' \"\$dir/worker.log\"" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$3" '$1 >= s'
 }
 
 made_on() {
-    on_host "$1" "$worker_dir && sudo -n find \"\$dir/vmm\" -name '*.log' -newermt '$2' -exec grep -ah 'the machine is made' {} +" 2>/dev/null |
+    on_host "$1" "$(worker_dir "$1") && sudo -n find \"\$dir/vmm\" -name '*.log' -newermt '$2' -exec grep -ah 'the machine is made' {} +" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | grep -E 'how="(restored|carried on)"' | awk -v s="$2" -v u="$3" '$1 >= s && $1 <= u' | sort | tail -n 1
 }
 
@@ -92,6 +97,12 @@ cleanup() {
     while read -r id <&3; do
         for _ in 1 2 3 4 5 6; do "$vx" network remove "$id" >/dev/null 2>&1 && break; sleep 5; done
     done 3< <(awk '$1 == "network" { print $2 }' "$state/made")
+    local kind left
+    for kind in machine disk port network; do
+        left=$(json "$kind" list 2>/dev/null | jq -r --arg key "${label%%=*}" --arg value "${label#*=}" \
+            '.[keys[0]][] | select((.labels // {})[$key] == $value) | .id' | tr '\n' ' ')
+        [ -z "$left" ] || say "still labelled $label after the cleanup: $kind $left"
+    done
 }
 trap cleanup EXIT
 
@@ -102,24 +113,24 @@ done
 from=${JUDGE_FROM:-$(on_host "${JUDGE_FROM_SSH:-ctl-0}" 'echo ${SSH_CLIENT%% *}' 2>/dev/null)}
 [[ "$from" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { say "this host's outside address is not known (JUDGE_FROM)"; exit 2; }
 
-network=$(json network create --name pg-net | jq -r '.id // empty')
+network=$(json network create --name pg-net "${labelled[@]}" | jq -r '.id // empty')
 [ -n "$network" ] || { say "the network pg-net is not made"; exit 2; }
 echo "network $network" >>"$state/made"
-boot=$(json disk from-image "$image" --name pg-boot | jq -r '.id // empty')
+boot=$(json disk from-image "$image" --name pg-boot "${labelled[@]}" | jq -r '.id // empty')
 [ -n "$boot" ] || { say "the image disk is not made"; exit 2; }
 echo "disk $boot" >>"$state/made"
 "$vx" disk wait "$boot" >/dev/null || { say "the image disk is not ready"; exit 2; }
-data=$(json disk create "$data_size" --name pg-data | jq -r '.id // empty')
+data=$(json disk create "$data_size" --name pg-data "${labelled[@]}" | jq -r '.id // empty')
 [ -n "$data" ] || { say "the data disk is not made"; exit 2; }
 echo "disk $data" >>"$state/made"
 "$vx" disk wait "$data" >/dev/null || { say "the data disk is not ready"; exit 2; }
-made=$(json machine create "$boot" --name pg-mover --on "$a" --memory "$memory" --net "eth0=$network" \
+made=$(json machine create "$boot" --name pg-mover "${labelled[@]}" --on "$a" --memory "$memory" --net "eth0=$network" \
     --block "data=$data:/var/lib/postgresql/data" --env "POSTGRES_PASSWORD=$password" \
     --env "PGPASSWORD=$password" --env "PGDATA=/var/lib/postgresql/data/pg" --wait -- sh -c "$database" 2>&1)
 id=$(jq -r '.id // empty' <<<"$made" 2>/dev/null)
 [ -n "$id" ] || { say "pg-mover is not made: $(tr '\n' ' ' <<<"$made" | cut -c1-300)"; exit 1; }
 echo "machine $id" >>"$state/made"
-allocated=$(json port allocate "$range" tcp --name pg-in --to "$id:eth0:5432" --from "$from/32" 2>&1)
+allocated=$(json port allocate "$range" tcp --name pg-in "${labelled[@]}" --to "$id:eth0:5432" --from "$from/32" 2>&1)
 port_id=$(jq -r '.id // .name // empty' <<<"$allocated")
 public="$(jq -r '.address // empty' <<<"$allocated"):$(jq -r '.port // empty' <<<"$allocated")"
 [ -n "$port_id" ] && [ "$public" != ":" ] || { failed "no public port: $(tr '\n' ' ' <<<"$allocated" | cut -c1-300)"; exit 1; }
