@@ -11,6 +11,20 @@ use crate::names::NodeName;
 use crate::reported::{self, Reporting};
 use crate::state::{AnyLayer, Change, Placed, Refused, State, Stretch, Switch};
 
+/// What a wait needs to know of a layer of memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryFacts {
+    pub whole: bool,
+    pub here: std::collections::BTreeSet<NodeName>,
+}
+
+/// What a wait needs to know of a point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointFacts {
+    pub taken: bool,
+    pub kept_in_pool: bool,
+}
+
 /// Why a switch did not happen: the machine is still the worker's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unswitched {
@@ -49,6 +63,36 @@ pub trait Cluster: Send + Sync + 'static {
     /// has agreed; nothing before it has agreed one.
     fn agreed_reports(&self) -> (u64, u64) {
         (0, 0)
+    }
+
+    /// What this node's view says of the layer of memory `layer`, when it
+    /// knows it: answered without making a view where it can be.
+    fn memory_layer(&self, layer: &crate::names::MemoryLayerName) -> Option<MemoryFacts> {
+        self.state().memory.get(layer).map(|found| MemoryFacts {
+            whole: found.whole,
+            here: found.here.clone(),
+        })
+    }
+
+    /// What this node's view says of the point `point`, when it knows it:
+    /// answered without making a view where it can be.
+    fn point_facts(&self, point: &crate::names::PointId) -> Option<PointFacts> {
+        self.state().points.get(point).map(|found| PointFacts {
+            taken: found.taken.is_some(),
+            kept_in_pool: found.kept_in_pool,
+        })
+    }
+
+    /// Where this node's view has the machine `id`, and in what phase:
+    /// answered without making a view where it can be.
+    fn placed_where(
+        &self,
+        id: &crate::names::MachineId,
+    ) -> Option<(Option<NodeName>, crate::state::Phase)> {
+        self.state()
+            .machines
+            .get(id)
+            .map(|machine| (machine.on.clone(), machine.phase))
     }
 
     fn changes(&self) -> watch::Receiver<u64>;

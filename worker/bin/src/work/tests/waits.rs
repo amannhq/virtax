@@ -47,8 +47,7 @@ impl Cluster for Viewed {
 }
 
 /// A wait for what the storage server says makes no view of the cluster,
-/// however often the cluster changes meanwhile; a wait that looks at the
-/// cluster makes one each time it wakes.
+/// however often the cluster changes meanwhile.
 #[tokio::test]
 async fn a_wait_for_what_the_storage_server_says_makes_no_view_of_the_cluster() {
     let directory = tempfile::tempdir().unwrap();
@@ -125,26 +124,6 @@ async fn a_wait_for_what_the_storage_server_says_makes_no_view_of_the_cluster() 
         viewed.views.load(Ordering::SeqCst),
         0,
         "no view of the cluster is made while waiting for the storage server"
-    );
-
-    here.lock().unwrap().dropping_slowly = true;
-    viewed.views.store(0, Ordering::SeqCst);
-    let changes = tokio::spawn(changing(local.clone(), here.clone()));
-    shared.parts.link.order(Order::Drop(volume.clone()));
-    shared
-        .until(
-            Duration::from_secs(5),
-            "the volume to be let go",
-            |order| matches!(order, Order::Drop(dropped) if *dropped == volume),
-            |_, heard| heard.dropped.contains(&volume),
-        )
-        .await
-        .expect("the volume is let go");
-    changes.await.unwrap();
-    assert!(
-        viewed.views.load(Ordering::SeqCst) >= 10,
-        "a wait that looks at the cluster makes a view each time it changes: {}",
-        viewed.views.load(Ordering::SeqCst)
     );
 
     stop.cancel();
