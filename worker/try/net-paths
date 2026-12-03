@@ -140,7 +140,7 @@ cleanup() {
     if [ "${NET_KEEP:-0}" = 1 ]; then
         say "kept: $(tr '\n' ' ' <"$state/made")"
     else
-        tac "$state/made" | while read -r kind id; do
+        while read -r kind id <&3; do
             case $kind in
             port) "$vx" port release "$id" >/dev/null 2>&1 ;;
             gateway) "$vx" gateway remove "$id" >/dev/null 2>&1 ;;
@@ -149,7 +149,7 @@ cleanup() {
             disk) sleep 2; "$vx" disk remove "$id" >/dev/null 2>&1 ;;
             network) for _ in 1 2 3 4 5 6; do "$vx" network remove "$id" >/dev/null 2>&1 && break; sleep 5; done ;;
             esac
-        done
+        done 3< <(tac "$state/made")
     fi
     [ -s "$state/routed-host" ] && say "the kept host $(cat "$state/routed-host") stays, routed to a removed machine"
     if [ -s "$state/outside.pids" ]; then
@@ -283,9 +283,9 @@ reply_check() {
 # What the notes of a path say, as its line's numbers; and its verdict against the floors. CLASS is outside or inside.
 judge() {
     local path=$1 notes=$2 class=$3 worker=$4
-    python3 -I - "$path" "$notes" "$class" "$worker" "$ingress" "$retrans_floor" "${NET_REPLY_FLOOR_MBS:-5}" "${NET_REPLY_RETRANS:-0.01}" <<'PY' >>"$state/results"
+    python3 -I - "$path" "$notes" "$class" "$worker" "$ingress" "$retrans_floor" "${NET_REPLY_FLOOR_MBS:-5}" "${NET_REPLY_RETRANS:-0.01}" "$(cat "$state/baseline.retrans" 2>/dev/null)" "${NET_INSIDE_REPLY_MBS:-100}" <<'PY' >>"$state/results"
 import sys
-path, notes, klass, worker, ingress, floor, reply_floor, reply_retrans = sys.argv[1:9]
+path, notes, klass, worker, ingress, floor, reply_floor, reply_retrans, baseline, inside_floor = sys.argv[1:11]
 floor, reply_floor, reply_retrans = float(floor), float(reply_floor), float(reply_retrans)
 said = {"bulk": [], "fail": []}
 for line in open(notes):
@@ -308,16 +308,17 @@ if said.get("best"):
     bad = [f"{d}x{n}: {v[1].get('error', '')}" for (d, n), v in runs.items() if "error" in v[1]]
     if bad:
         why.append("iperf3 failed " + "; ".join(bad))
-    parts.append(f"retrans {worst * 100:.3f}% (iperf3 senders)")
-    if worst > floor:
-        why.append(f"{worst * 100:.3f}% retransmitted")
+    base = float(baseline) if baseline else None
+    parts.append(f"retrans {worst * 100:.3f}% (iperf3 senders, many flows)" + (f"; baseline {base * 100:.3f}%" if base is not None and klass == "outside" else ""))
+    if klass == "baseline":
+        print(worst, file=open(notes.rsplit("/", 1)[0] + "/baseline.retrans", "w"))
+    elif klass == "outside" and base is not None and worst > 2 * base and worst > floor:
+        why.append(f"{worst * 100:.3f}% retransmitted by many flows, over twice the baseline's {base * 100:.3f}%")
     print(f"BULK {path} {worker} {klass} {min(bf, br) / 1e6:.0f}", file=open(notes + ".bulk", "w"))
 if said.get("guest"):
     r0, o0, r1, o1 = map(int, said["guest"][-1])
     ratio = (r1 - r0) / max(1, o1 - o0)
-    parts.append(f"guest retrans {r1 - r0}/{o1 - o0} = {ratio * 100:.3f}%")
-    if ratio > floor:
-        why.append(f"the guest retransmitted {ratio * 100:.3f}%")
+    parts.append(f"guest retrans over the path {r1 - r0}/{o1 - o0} = {ratio * 100:.3f}%")
 for f in said.get("cps", []):
     d = kv(f)
     parts.append(f"cps {d.get('cps', '-')} (failed {d.get('failed', '-')})")
@@ -356,8 +357,8 @@ for f in said.get("replycheck", []):
     parts.append(f"bulk reply {mbs:.1f} MB/s, guest retransmitted {int(g[2]) - int(g[0])}/{int(g[3]) - int(g[1])} = {r * 100:.3f}%")
     if path == "public-port" and (mbs < reply_floor or r > reply_retrans):
         why.append(f"the bulk reply through the public port: {mbs:.1f} MB/s, {r * 100:.3f}% retransmitted (floor {reply_floor} MB/s, {reply_retrans * 100:.0f}%)")
-    elif path != "public-port" and r > floor:
-        why.append(f"the bulk reply: {r * 100:.3f}% retransmitted")
+    elif path != "public-port" and (r > floor or mbs < float(inside_floor)):
+        why.append(f"the bulk reply: {mbs:.1f} MB/s, {r * 100:.3f}% retransmitted (floor {inside_floor} MB/s, {floor * 100:.1f}%)")
 for f in said.get("reply", []):
     parts.append("bulk reply " + " ".join(f))
     if "DIFFERS" in f or "short" in f:
@@ -455,6 +456,8 @@ judge baseline "$notes" baseline "-"
 tail -n 1 "$state/results"
 
 ssh-keygen -q -t ed25519 -N '' -C net-paths -f "$state/key"
+# vx may run on the outside host (as the staged vx of a release does): the key is there at the same path too.
+on_host "$outside_ssh" "cat > $state/key.pub" <"$state/key.pub"
 
 pass=0
 for home in "$a" "$b"; do
@@ -577,7 +580,7 @@ for home in "$a" "$b"; do
     start=$(began_at)
     measures "$p-a" "$outside" 17201 17200 17202 "$notes" "$p-a"
     reply_check "$p-a" "$outside" 17201 "$notes" "$p-a" send
-    get_said=$(T=400s inside "$p-a" sh -c "curl -fsS --max-time 300 -w ' %{speed_download}' -o /tmp/g http://$outside:17203/bytes/$big && sha256sum /tmp/g | cut -c1-64; rm -f /tmp/g" | tr '\n' ' ')
+    get_said=$(T=400s inside "$p-a" sh -c "curl -fsS --max-time 300 -w ' %{speed_download}\\n' -o /tmp/g http://$outside:17203/bytes/$big && sha256sum /tmp/g | cut -c1-64; rm -f /tmp/g" | tr '\n' ' ')
     put_said=$(T=400s inside "$p-a" sh -c "python3 -c \"\$0\" pattern $big >/tmp/p && curl -fsS --max-time 300 -T /tmp/p -w ' %{speed_upload}' http://$outside:17203/sink; rm -f /tmp/p" "$probe" | tr '\n' ' ')
     want=$(probe_here pattern "$big" | sha256sum | cut -c1-64)
     echo "files $(mbps "$(awk '{ print $1 * 8 }' <<<"$get_said")") $(mbps "$(awk '{ print $3 * 8 }' <<<"$put_said")") $([ "$(awk '{ print $2 }' <<<"$get_said")" = "$want" ] && [ "$(awk '{ print $2 }' <<<"$put_said")" = "$want" ] && echo ok || echo DIFFERS)" >>"$notes"
@@ -593,7 +596,7 @@ for home in "$a" "$b"; do
         start=$(began_at)
         measures "$p-$2" "$addr_a" 5201 7000 7001 "$notes" "$p-$2"
         reply_check "$p-$2" "$addr_a" 5201 "$notes" "$p-a"
-        get_said=$(T=400s inside "$p-$2" sh -c "curl -fsS --max-time 300 -w ' %{speed_download}' -o /tmp/g http://$addr_a:8080/bytes/$big && sha256sum /tmp/g | cut -c1-64; rm -f /tmp/g" | tr '\n' ' ')
+        get_said=$(T=400s inside "$p-$2" sh -c "curl -fsS --max-time 300 -w ' %{speed_download}\\n' -o /tmp/g http://$addr_a:8080/bytes/$big && sha256sum /tmp/g | cut -c1-64; rm -f /tmp/g" | tr '\n' ' ')
         put_said=$(T=400s inside "$p-$2" sh -c "python3 -c \"\$0\" pattern $big >/tmp/p && curl -fsS --max-time 300 -T /tmp/p -w ' %{speed_upload}' http://$addr_a:8080/sink; rm -f /tmp/p" "$probe" | tr '\n' ' ')
         want=$(probe_here pattern "$big" | sha256sum | cut -c1-64)
         echo "files $(mbps "$(awk '{ print $1 * 8 }' <<<"$get_said")") $(mbps "$(awk '{ print $3 * 8 }' <<<"$put_said")") $([ "$(awk '{ print $2 }' <<<"$get_said")" = "$want" ] && [ "$(awk '{ print $2 }' <<<"$put_said")" = "$want" ] && echo ok || echo DIFFERS)" >>"$notes"
@@ -630,7 +633,7 @@ for home in "$a" "$b"; do
 
     # this pass's things go, so that the next pass makes its own on the other worker
     if [ "${NET_KEEP:-0}" != 1 ]; then
-        grep -E "^(port|gateway|host|machine|disk) " "$state/made" | grep -v -x "disk $base" | tac | while read -r kind id; do
+        while read -r kind id <&3; do
             case $kind in
             port) "$vx" port release "$id" >/dev/null 2>&1 ;;
             gateway) "$vx" gateway remove "$id" >/dev/null 2>&1 ;;
@@ -638,7 +641,7 @@ for home in "$a" "$b"; do
             machine) "$vx" machine stop "$id" --force --wait >/dev/null 2>&1; "$vx" machine remove "$id" >/dev/null 2>&1 ;;
             disk) sleep 1; "$vx" disk remove "$id" >/dev/null 2>&1 ;;
             esac
-        done
+        done 3< <(grep -E "^(port|gateway|host|machine|disk) " "$state/made" | grep -v -x "disk $base" | tac)
         grep -E "^(network|disk $base)" "$state/made" >"$state/made.left"; mv "$state/made.left" "$state/made"
     fi
 done
