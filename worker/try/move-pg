@@ -128,9 +128,10 @@ echo "disk $data" >>"$state/made"
 "$vx" disk wait "$data" >/dev/null || { say "the data disk is not ready"; exit 2; }
 made=$(json machine create "$boot" --name pg-mover "${labelled[@]}" --on "$a" --memory "$memory" --net "eth0=$network" \
     --block "data=$data:/var/lib/postgresql/data" --env "POSTGRES_PASSWORD=$password" \
-    --env "PGPASSWORD=$password" --env "PGDATA=/var/lib/postgresql/data/pg" --wait -- sh -c "$database" 2>&1)
+    --env "PGPASSWORD=$password" --env "PGDATA=/var/lib/postgresql/data/pg" --wait -- sh -c "$database" 2>"$state/create.err")
+# vx says how the machine comes on stderr, kept apart: only its answer on stdout is JSON.
 id=$(jq -r '.id // empty' <<<"$made" 2>/dev/null)
-[ -n "$id" ] || { say "pg-mover is not made: $(tr '\n' ' ' <<<"$made" | cut -c1-300)"; exit 1; }
+[ -n "$id" ] || { say "pg-mover is not made: $(tr '\n' ' ' <<<"$made" | cut -c1-300) $(tr '\n' ' ' <"$state/create.err" | cut -c1-300)"; exit 1; }
 echo "machine $id" >>"$state/made"
 echo "$id" >"$state/pg-mover.id"
 allocated=$(json port allocate "$range" tcp --name pg-in "${labelled[@]}" --to "$id:eth0:5432" --from "$from/32" 2>&1)
