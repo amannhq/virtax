@@ -530,8 +530,8 @@ async fn a_switch_cut_short_after_the_redirect_is_undone_and_the_machine_runs_on
     );
     assert_eq!(
         resumed_disks(&worker, "half-redirected"),
-        0,
-        "no disk was let go"
+        1,
+        "every disk of the machine is taken back, let go or not, since a Release still under way may be told only later"
     );
     worker.end().await;
 }
@@ -573,6 +573,45 @@ async fn a_switch_cut_short_after_it_was_agreed_is_the_still_copy_and_nothing_is
         resumed_disks(&worker, "half-agreed"),
         0,
         "its disk is not taken back"
+    );
+    worker.end().await;
+}
+
+/// The undo has the cluster agree that the move is called off before it takes
+/// anything back, so a switch the stopped program had handed to the leader
+/// and that comes after it is refused: the machine is moving nowhere.
+#[tokio::test]
+async fn a_late_switch_after_the_undo_is_refused_and_the_machine_stays_here() {
+    let mut worker = Restartable::new().await;
+    a_half_switch(&mut worker, "half-late", "worker-0", true).await;
+    eventually("the machine runs on here", || {
+        worker.in_vmm("half-late") == Some(i32::from(machine::Phase::Running))
+    })
+    .await;
+    assert_eq!(
+        worker.local.state().machines[&MachineId::from("half-late")].moving,
+        None,
+        "the cluster has the move called off"
+    );
+    let late = worker
+        .local
+        .switch(
+            crate::state::Switch {
+                machine: MachineId::from("half-late"),
+                from: "worker-0".into(),
+                to: "worker-1".into(),
+                volumes: Vec::new(),
+            },
+            std::time::Instant::now(),
+        )
+        .await;
+    assert!(
+        matches!(late, Err(crate::cluster::Unswitched::Refused(_))),
+        "a switch after the call-off is refused: {late:?}"
+    );
+    assert_eq!(
+        worker.local.state().machines[&MachineId::from("half-late")].on,
+        Some("worker-0".into())
     );
     worker.end().await;
 }
