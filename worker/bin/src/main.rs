@@ -537,6 +537,26 @@ async fn run(flags: NodeFlags) -> ExitCode {
     telemetry.ended(ran)
 }
 
+/// A span of the common configuration in seconds, which must be a positive
+/// number of seconds when given.
+fn seconds(
+    given: Option<virtax_cluster::configuration::Span>,
+    name: &str,
+) -> anyhow::Result<Option<std::time::Duration>> {
+    given
+        .map(|virtax_cluster::configuration::Span(seconds)| {
+            std::time::Duration::try_from_secs_f64(seconds)
+                .ok()
+                .filter(|span| !span.is_zero())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "[common] {name} = {seconds} is not a positive number of seconds"
+                    )
+                })
+        })
+        .transpose()
+}
+
 async fn run_loaded(
     flags: NodeFlags,
     common: virtax_cluster::Common,
@@ -733,6 +753,16 @@ async fn serve<C: cluster::Cluster>(
         }
         None => false,
     };
+    let move_still = seconds(nodes.common().move_still, "move_still")?;
+    let move_still_at_most = seconds(nodes.common().move_still_at_most, "move_still_at_most")?;
+    if let (Some(still), Some(at_most)) = (move_still, move_still_at_most) {
+        anyhow::ensure!(
+            still <= at_most,
+            "[common] move_still ({} s) is longer than move_still_at_most ({} s)",
+            still.as_secs_f64(),
+            at_most.as_secs_f64()
+        );
+    }
     let worker = work::Worker::new(work::Parts {
         cluster: cluster.clone(),
         link,
@@ -751,16 +781,7 @@ async fn serve<C: cluster::Cluster>(
     .with_guests(guests)
     .with_longest(usize::try_from(own.longest())?)
     .with_move_way(own.move_way)
-    .with_stills(
-        nodes
-            .common()
-            .still_ms
-            .map(std::time::Duration::from_millis),
-        nodes
-            .common()
-            .still_at_most_ms
-            .map(std::time::Duration::from_millis),
-    )
+    .with_stills(move_still, move_still_at_most)
     .with_landing(landing)
     .with_move_connections(own.move_connections)
     .with_library(

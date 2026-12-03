@@ -56,10 +56,12 @@ pub const SWITCH_FIXED: Duration = Duration::from_millis(30);
 pub const LAST_FLOOR: Duration = Duration::from_millis(10);
 /// The least share of the time a slowed machine's processors run.
 pub const SHARE_FLOOR: f64 = 0.1;
-/// A share below which a machine is slowed for at most [`LOW_AT_MOST`]
-/// before its move is called off.
+/// A share at or below which a machine is slowed for at most [`LOW_AT_MOST`]
+/// before its move is called off: a safety net only, since a large dirty set
+/// halves round by round and takes a while to close; the rule that calls a
+/// move off is that its rounds do not close at [`SHARE_FLOOR`].
 pub const SHARE_LOW: f64 = 0.5;
-pub const LOW_AT_MOST: Duration = Duration::from_secs(5);
+pub const LOW_AT_MOST: Duration = Duration::from_secs(60);
 /// A round that ran at less than this part of the rounds before it is a
 /// sick round: one more round is sent before anything is decided on it.
 pub const SICK: f64 = 0.5;
@@ -149,7 +151,7 @@ impl Ending {
         }
         self.sick = false;
         self.rates.push(ran.rate);
-        let budget = still.saturating_sub(rest).max(LAST_FLOOR);
+        let budget = budget(still, rest);
         if ran.rate > 0.0 && ran.left as f64 / ran.rate <= budget.as_secs_f64() {
             return Next::Switch("converged");
         }
@@ -165,7 +167,7 @@ impl Ending {
             && now.saturating_duration_since(since) > LOW_AT_MOST
         {
             return Next::CallOff(format!(
-                "its rounds cannot close: slowed below share {SHARE_LOW} for more than {} s, {}",
+                "its rounds cannot close: slowed to share {SHARE_LOW} or less for more than {} s, {}",
                 LOW_AT_MOST.as_secs(),
                 says(self.share)
             ));
@@ -186,11 +188,17 @@ impl Ending {
             self.share / 2.0
         };
         self.share = wanted.min(self.share / 2.0).max(SHARE_FLOOR);
-        if self.share < SHARE_LOW && self.low_since.is_none() {
+        if self.share <= SHARE_LOW && self.low_since.is_none() {
             self.low_since = Some(now);
         }
         Next::Slow(self.share)
     }
+}
+
+/// What the last may take: what `still` leaves after the rest of the switch,
+/// and never less than [`LAST_FLOOR`].
+pub fn budget(still: Duration, rest: Duration) -> Duration {
+    still.saturating_sub(rest).max(LAST_FLOOR)
 }
 
 fn median(values: &[f64]) -> Option<f64> {
