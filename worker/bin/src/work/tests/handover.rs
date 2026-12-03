@@ -24,6 +24,16 @@ impl Cluster for Peered {
     }
 
     fn register(&self, change: Change) {
+        if let Change::Stayed { machine, .. } = &change
+            && machine.0.starts_with("prepared-copy-late")
+        {
+            let local = Arc::clone(&self.local);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                local.register(change);
+            });
+            return;
+        }
         self.local.register(change);
     }
 
@@ -50,6 +60,24 @@ impl Cluster for Peered {
             return Err(crate::cluster::Unswitched::Refused(String::from(
                 "the cluster is not as the switch expects it",
             )));
+        }
+        if switch.machine.0.starts_with("prepared-copy-late") {
+            let (local, late) = (Arc::clone(&self.local), switch.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let agreed = local.switch(late.clone(), by).await.is_ok();
+                LATE_COPIES
+                    .lock()
+                    .unwrap()
+                    .push((late.machine.0.clone(), agreed));
+            });
+            return Err(crate::cluster::Unswitched::Refused(String::from(
+                "a volume of the machine is not open on the worker it leaves",
+            )));
+        }
+        if switch.machine.0.starts_with("prepared-control-gone") {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            return self.local.switch(switch, by).await;
         }
         if switch.machine.0.starts_with("prepared-unproposed") {
             return Err(crate::cluster::Unswitched::NotProposed(String::from(
@@ -91,6 +119,10 @@ impl Cluster for Peered {
     }
 }
 
+/// Each earlier copy of a refused switch that reached the cluster late, by
+/// machine, and whether the cluster agreed it.
+pub(super) static LATE_COPIES: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
 /// What worker-1 was asked while machine `m` moved to it from worker-0.
 pub(super) struct Handed {
     pub(super) comings: Vec<crate::proto::Coming>,
@@ -112,6 +144,18 @@ pub(super) struct Handed {
     pub(super) stayed: Vec<String>,
     /// How long the move took, from the cluster asking it to its end.
     pub(super) took: Duration,
+    /// For a machine worker-1 does not run at first: what worker-0 held of
+    /// it once its move's own asking was over, the reason it gave, and
+    /// whether it let it go once worker-1 ran it.
+    pub(super) kept: Option<Kept>,
+}
+
+/// What worker-0 kept of a machine that moved and was not run.
+#[derive(Debug)]
+pub(super) struct Kept {
+    pub(super) held: Vec<i32>,
+    pub(super) waiting: Option<String>,
+    pub(super) ended: bool,
 }
 
 /// Moves machine `m` from worker-0, whose vmm says it is built as `built`,
@@ -445,6 +489,41 @@ pub(super) async fn hand_over_shaped(
         .await;
     }
 
+    let held_here = |processes: &FakeProcesses| -> Vec<i32> {
+        processes
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|(_, vmm)| {
+                vmm.0
+                    .lock()
+                    .unwrap()
+                    .holding
+                    .as_ref()
+                    .map(|(_, phase)| *phase)
+            })
+            .collect()
+    };
+    let mut kept = None;
+    if name.contains("never-runs") {
+        tokio::time::sleep(crate::work::MOVING_ON + Duration::from_secs(4)).await;
+        let waiting = crate::waiting::reason(&MachineId::from(name), crate::waiting::Source::Moved);
+        let held = held_here(&processes);
+        super::RUNS_NOW.lock().unwrap().insert(name.to_owned());
+        let ended = tokio::time::timeout(Duration::from_secs(25), async {
+            while !held_here(&processes).is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .is_ok();
+        kept = Some(Kept {
+            held,
+            waiting,
+            ended,
+        });
+    }
     let phases = processes
         .running
         .lock()
@@ -482,6 +561,7 @@ pub(super) async fn hand_over_shaped(
         here,
         state: local.state(),
         phases,
+        kept,
         asked: memory.0.lock().unwrap().seen.clone(),
         redirects,
         stayed,

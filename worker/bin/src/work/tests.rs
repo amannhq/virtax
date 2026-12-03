@@ -47,6 +47,9 @@ static LASTS: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
 /// and how many runs the chunk carried.
 static CHUNKS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
 
+/// Machines a fake worker-1 that would never run them runs from now on.
+pub(super) static RUNS_NOW: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
 /// The machine and the times sent again each call of a round named, as a
 /// fake worker-1 took the call's first chunk, by every test.
 static AGAINS: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
@@ -187,6 +190,9 @@ impl crate::proto::workers_server::Workers for TakesPages {
         request: Request<crate::proto::RunRequest>,
     ) -> Result<Response<crate::proto::RunAnswer>, Status> {
         let machine = request.into_inner().machine;
+        if machine.contains("never-runs") && !RUNS_NOW.lock().unwrap().contains(&machine) {
+            return Err(Status::unavailable("this worker cannot run the machine"));
+        }
         let held = RUN_HELD.lock().unwrap().get(&machine).cloned();
         if let Some((told, released)) = held {
             told.cancel();

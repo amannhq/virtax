@@ -16,7 +16,7 @@ use super::{
 };
 use crate::link::Order;
 use crate::names::*;
-use crate::state::{Machine, Released, Switch};
+use crate::state::{Change, Doing, Machine, Released, Switch};
 
 /// Why a move switches through a point instead of with none.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +66,14 @@ pub(super) enum Switched {
     /// The machine is still this worker's: called off before the change was
     /// proposed, or the change refused.
     CalledOff(anyhow::Error),
+}
+
+/// Where a refused switch left its machine, once its call-off is agreed.
+enum Settled {
+    /// Still on this worker and moving nowhere: it may run on here.
+    Here,
+    /// On the worker it moved to: an earlier copy of the switch was agreed.
+    There,
 }
 
 /// How long each step of an agreed switch took, from the moment the machine
@@ -238,18 +246,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 ));
             }
             Err(crate::cluster::Unswitched::Refused(why)) => {
-                let on = self
-                    .parts
-                    .cluster
-                    .state()
-                    .machines
-                    .get(id)
-                    .and_then(|machine| machine.on.clone());
-                if on.as_ref() != Some(to) {
-                    return Switched::CalledOff(anyhow!("the cluster refused the switch: {why}"));
+                match self.settle_refused(id, to, &why).await {
+                    Settled::Here => {
+                        return Switched::CalledOff(anyhow!(
+                            "the cluster refused the switch: {why}"
+                        ));
+                    }
+                    Settled::There => {
+                        tracing::info!(%id, %to, "the switch was refused when proposed, and the cluster has the machine on the other worker: it was agreed");
+                        self.parts.cluster.position()
+                    }
                 }
-                tracing::info!(%id, %to, "the switch was refused when proposed again, and the cluster has the machine on the other worker: it was agreed");
-                self.parts.cluster.position()
             }
         };
         let agreed = still.elapsed();
@@ -298,7 +305,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             still.ran_there();
         }
         self.drop_move_peer(id);
-        if let Err(error) = self.give_up_machine(id, Leaving::Leaves).await {
+        if ran.is_none() {
+            if let Some(running) = self.running.as_mut() {
+                running.phase = Phase::Paused;
+            }
+            let why = format!(
+                "it did not say so within {} s of the switch",
+                MOVING_ON.as_secs()
+            );
+            tracing::warn!(%id, %to, "the machine moved and {to} has not run it: it is kept here held still, as its still copy, until {to} says it runs");
+            crate::waiting::says(
+                id,
+                crate::waiting::Source::Moved,
+                super::not_run_there(to, &why),
+            );
+        } else if let Err(error) = self.give_up_machine(id, Leaving::Leaves).await {
             tracing::warn!(%id, %to, "what this worker had of the machine that moved is not given up yet: {error:#}");
         }
         Switched::Agreed(Took {
@@ -524,8 +545,65 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// Tells `to` that the switch is agreed at `at`, again until it answers
     /// that the machine runs or [`MOVING_ON`] has passed: in microseconds it
     /// took there, when it answered.
+    /// Where a machine whose proposed switch was refused is, settled before
+    /// anything is undone: the move's call-off is agreed first, so that no
+    /// copy of the same switch still on its way can be agreed after it, then
+    /// the view says whether the machine is still here, or on `to` (an
+    /// earlier copy of the switch was agreed). While control does not agree
+    /// the call-off, the machine stays held still and the call-off is asked
+    /// again, said at most once a second.
+    async fn settle_refused(&mut self, id: &MachineId, to: &NodeName, why: &str) -> Settled {
+        let mut gap = Duration::from_millis(20);
+        let mut said = Instant::now() - Duration::from_secs(1);
+        loop {
+            let stayed = self
+                .parts
+                .cluster
+                .decide(Change::Stayed {
+                    machine: id.clone(),
+                    why: format!("the cluster refused its switch: {why}"),
+                    doing: Doing::Move,
+                    point: None,
+                })
+                .await;
+            match stayed {
+                Ok(()) => {
+                    crate::waiting::over(id, crate::waiting::Source::Moved);
+                    break;
+                }
+                Err(refused) => {
+                    if said.elapsed() >= Duration::from_secs(1) {
+                        said = Instant::now();
+                        tracing::warn!(%id, %to, "its switch was refused and its call-off is not agreed yet; it stays held still until it is: {refused}");
+                        crate::waiting::says(
+                            id,
+                            crate::waiting::Source::Moved,
+                            format!(
+                                "held still for a move to {to}: control does not answer ({refused})"
+                            ),
+                        );
+                    }
+                    tokio::time::sleep(gap).await;
+                    gap = (gap * 2).min(Duration::from_secs(1));
+                }
+            }
+        }
+        let on = self
+            .parts
+            .cluster
+            .state()
+            .machines
+            .get(id)
+            .and_then(|machine| machine.on.clone());
+        match on.as_ref() == Some(to) {
+            true => Settled::There,
+            false => Settled::Here,
+        }
+    }
+
     async fn tell_run(&self, id: &MachineId, to: &NodeName, at: u64) -> Option<crate::peers::Ran> {
         let since = Instant::now();
+        let mut gap = Duration::from_millis(50);
         loop {
             let Some(mut peer) = self.parts.cluster.peer(to) else {
                 tracing::warn!(%id, %to, "the worker the machine moved to cannot be told to run it");
@@ -554,15 +632,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     tracing::warn!(%id, %to, "the worker the machine moved to did not answer within {} s; it is told again", TELLING_RUN.as_secs());
                 }
                 Ok(Err(status)) => {
-                    tracing::error!(%id, %to, "the worker the machine moved to did not run it within {} s: {}", MOVING_ON.as_secs(), status.message());
+                    tracing::warn!(%id, %to, "the worker the machine moved to did not run it within {} s: {}", MOVING_ON.as_secs(), status.message());
                     return None;
                 }
                 Err(_) => {
-                    tracing::error!(%id, %to, "the worker the machine moved to did not answer within {} s", MOVING_ON.as_secs());
+                    tracing::warn!(%id, %to, "the worker the machine moved to did not answer within {} s", MOVING_ON.as_secs());
                     return None;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(gap).await;
+            gap = (gap * 2).min(Duration::from_secs(2));
         }
     }
 }

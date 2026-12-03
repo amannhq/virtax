@@ -35,6 +35,9 @@ pub enum Source {
     /// A disk of the machine is not open on this worker in the cluster's
     /// state: the machine cannot move until it is.
     Open,
+    /// The machine moved and the worker it moved to has not run it yet: this
+    /// worker keeps it held still, with all of it, until it does.
+    Moved,
 }
 
 const BETWEEN: &str = "; ";
