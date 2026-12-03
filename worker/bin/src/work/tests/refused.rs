@@ -218,16 +218,18 @@ fn a_volume_whose_storage_server_is_behind_by_several_layers_is_frozen_one_layer
     };
     let frozen = layers(&["base", "l0", "l1"]);
     let named = LayerName::from("l2");
+    let steps = |here: Option<&str>| {
+        crate::work::steps(&frozen, here.map(LayerName::from).as_ref(), &named)
+    };
+    assert_eq!(steps(Some("l0")), layers(&["l1", "l2"]));
+    assert_eq!(steps(Some("l1")), layers(&["l2"]));
+    assert_eq!(steps(Some("l2")), layers(&[]));
     assert_eq!(
-        crate::work::next_live(&frozen, &"l0".into(), &named),
-        "l1".into()
-    );
-    assert_eq!(crate::work::next_live(&frozen, &"l1".into(), &named), named);
-    assert_eq!(
-        crate::work::next_live(&frozen, &"elsewhere".into(), &named),
-        named,
+        steps(Some("elsewhere")),
+        layers(&["l2"]),
         "a layer not in the chain goes to the state's live one"
     );
+    assert_eq!(steps(None), layers(&["l2"]));
 }
 
 /// A freeze its storage server refused for a reason that passes (its live
@@ -251,4 +253,117 @@ async fn a_freeze_refused_for_a_reason_that_passes_is_ordered_again_later() {
     bench.here.lock().unwrap().freezing_fails = false;
     until_freezes(&bench, before + 1).await;
     bench.end().await;
+}
+
+/// While a machine's own work is under way here (a hibernation waiting for
+/// its memory to be saved, its disk frozen already), a layer the state names
+/// for its disk is not frozen behind that work's back: the work orders the
+/// freezes it needs itself.
+#[tokio::test]
+async fn nothing_is_frozen_for_a_machine_whose_own_work_is_under_way() {
+    let bench = Bench::new().await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    let before = bench.here.lock().unwrap().freezes;
+    bench.here.lock().unwrap().saving_slowly = true;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    until_freezes(&bench, before + 1).await;
+    let frozen_by_the_work = bench.here.lock().unwrap().freezes;
+    state_freezes(&bench, "m.root.copied");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        bench.here.lock().unwrap().freezes,
+        frozen_by_the_work,
+        "no freeze is ordered while the hibernation is under way"
+    );
+    bench.here.lock().unwrap().saving_slowly = false;
+    want(&bench.local, phase_of("m", Phase::Hibernated)).await;
+    bench.end().await;
+}
+
+/// A freeze the storage server refused earlier, ordered by the pass and
+/// left among the refusals heard, does not make a later capture that orders
+/// the same layer fail at once: the capture is taken in one hold.
+#[tokio::test]
+async fn a_capture_is_taken_although_a_freeze_of_the_same_layer_was_refused_before() {
+    let bench = Bench::new().await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.here.lock().unwrap().freezing_fails = true;
+    state_freezes(&bench, "m.root.copied");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.here.lock().unwrap().refused_freezes == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the pass's freeze is ordered and refused");
+    bench.here.lock().unwrap().freezing_fails = false;
+    let before = bench.here.lock().unwrap().freezes;
+    want(
+        &bench.local,
+        Want::Capture {
+            machine: "m".into(),
+            point: "p".into(),
+        },
+    )
+    .await;
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        want(&bench.local, until(Awaited::Ready { point: "p".into() })),
+    )
+    .await
+    .expect("the capture is taken");
+    assert_eq!(bench.phase("m"), Phase::Running);
+    assert_eq!(
+        bench.here.lock().unwrap().freezes - before,
+        2,
+        "one hold: the layer the state named, then its own, with no attempt refused on the old refusal"
+    );
+    bench.end().await;
+}
+
+#[test]
+fn a_machine_held_still_steps_from_what_its_storage_server_said_and_never_behind_it() {
+    let layers = |names: &[&str]| -> Vec<LayerName> {
+        names.iter().map(|name| LayerName::from(*name)).collect()
+    };
+    let frozen = layers(&["base", "l0", "l1"]);
+    let named = LayerName::from("l2");
+    let held = |here: Option<&str>, own: &str| {
+        crate::work::held_steps(
+            &frozen,
+            Some(&named),
+            here.map(LayerName::from).as_ref(),
+            &LayerName::from(own),
+        )
+    };
+    assert_eq!(
+        held(Some("l0"), "l2"),
+        layers(&["l1", "l2"]),
+        "a capture behind by one"
+    );
+    assert_eq!(
+        held(Some("l0"), "fresh"),
+        layers(&["l1", "l2", "fresh"]),
+        "a hibernation behind by one"
+    );
+    assert_eq!(held(Some("l2"), "fresh"), layers(&["fresh"]), "caught up");
+    assert_eq!(
+        held(Some("frozen-not-applied"), "fresh"),
+        layers(&["fresh"]),
+        "ahead of the state: a freeze the state has not applied yet; nothing behind it is ordered"
+    );
+    assert_eq!(
+        held(None, "l2"),
+        layers(&["l2"]),
+        "not known: the state's own"
+    );
 }

@@ -1833,6 +1833,128 @@ async fn copies_made_while_the_worker_was_stopped_are_both_ready_and_the_disk_st
     staged.down().await;
 }
 
+/// A point of a running machine asked for while its worker's program was
+/// stopped and two copies left the state two layers past the one the
+/// storage server writes: the worker started again captures it, stepping
+/// through both layers before its own, so the point and both copies are
+/// ready and the machine, stopped, starts again with its disk whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_asked_for_while_the_worker_is_two_layers_behind_is_taken_and_every_layer_is_whole()
+{
+    let mut staged = Staged::up(34).await;
+    staged.machine("mch-behind", SMALL).await;
+    staged.stop_worker().await;
+    for copy in ["dsk-behind-1", "dsk-behind-2"] {
+        staged
+            .propose(cluster::change::Change::CopyDisk(cluster::CopyDisk {
+                id: copy.into(),
+                made: None,
+                disk: "dsk-mch-behind".into(),
+                described: None,
+                live: format!("{copy}-live"),
+                source_live: format!("{copy}-source-live"),
+            }))
+            .await;
+    }
+    staged
+        .propose(cluster::change::Change::CaptureMachine(
+            cluster::CaptureMachine {
+                machine: "mch-behind".into(),
+                point: "pnt-behind".into(),
+                made: None,
+                described: None,
+                disks: vec![cluster::CapturedDisk {
+                    name: "boot".into(),
+                    disk: "dsk-pnt-behind".into(),
+                    live: "lyr-pnt-behind".into(),
+                }],
+            },
+        ))
+        .await;
+    staged.start_worker();
+    let ready = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let (_, agreed) = staged.control.repository().agreed();
+            let disk = |id: &str| agreed.disks.iter().any(|disk| disk.id == id && disk.ready);
+            let point = agreed
+                .points
+                .iter()
+                .any(|point| point.id == "pnt-behind" && point.ready);
+            if point && disk("dsk-behind-1") && disk("dsk-behind-2") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(ready.is_ok(), "the point and both copies are ready");
+    staged
+        .propose(cluster::change::Change::StopMachine(cluster::StopMachine {
+            machine: "mch-behind".into(),
+            force: true,
+            grace: 0,
+        }))
+        .await;
+    staged
+        .until_phase("mch-behind", model::Phase::Stopped)
+        .await;
+    staged
+        .propose(cluster::change::Change::StartMachine(
+            cluster::StartMachine {
+                machine: "mch-behind".into(),
+                on: String::new(),
+            },
+        ))
+        .await;
+    staged
+        .until_phase("mch-behind", model::Phase::Running)
+        .await;
+    staged.down().await;
+}
+
+/// A hibernation asked for while the worker's program was stopped and two
+/// copies left the state two layers past the one the storage server writes:
+/// the worker started again hibernates the machine, stepping through both
+/// layers before its own freeze, so both copies are ready and the machine
+/// wakes with its disk whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hibernation_asked_for_while_the_worker_is_two_layers_behind_leaves_every_layer_whole() {
+    let mut staged = Staged::up(35).await;
+    staged.machine("mch-sleepy", SMALL).await;
+    staged.stop_worker().await;
+    for copy in ["dsk-sleepy-1", "dsk-sleepy-2"] {
+        staged
+            .propose(cluster::change::Change::CopyDisk(cluster::CopyDisk {
+                id: copy.into(),
+                made: None,
+                disk: "dsk-mch-sleepy".into(),
+                described: None,
+                live: format!("{copy}-live"),
+                source_live: format!("{copy}-source-live"),
+            }))
+            .await;
+    }
+    staged.hibernate("mch-sleepy").await;
+    staged.start_worker();
+    staged
+        .until_phase("mch-sleepy", model::Phase::Hibernated)
+        .await;
+    let ready = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let (_, agreed) = staged.control.repository().agreed();
+            let disk = |id: &str| agreed.disks.iter().any(|disk| disk.id == id && disk.ready);
+            if disk("dsk-sleepy-1") && disk("dsk-sleepy-2") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(ready.is_ok(), "both copies are ready");
+    staged.wake_and_compare("mch-sleepy").await;
+    staged.down().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_point_captured_while_its_machine_was_hibernated_outlives_the_machine_stopped() {
     let staged = Staged::up(32).await;
