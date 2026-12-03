@@ -168,7 +168,7 @@ build=$(jq -r '[(.controls // [])[], (.members // [])[]] | map(.build) | unique 
         worker_facts "$worker" || echo "  (not read)"
     done
     echo "settings: $(env | grep -E '^(JUDGE|RUN|MOVE_RUN|TRY)_' | grep -v -E '^(JUDGE_SSH)=' | sort | tr '\n' ' ')"
-    echo "machines allowed to stay (TRY_ALLOWED): ${TRY_ALLOWED:-none}; beside others (TRY_BESIDE_OTHERS): ${TRY_BESIDE_OTHERS:-0}"
+    echo "machines allowed to stay (TRY_ALLOWED): ${TRY_ALLOWED-check (unless set)}; beside others (TRY_BESIDE_OTHERS): ${TRY_BESIDE_OTHERS:-0}"
 } >"$pass/nodes.txt"
 say "pass $(basename "$pass") of $dir begins on $build"
 cat "$pass/nodes.txt" >&2

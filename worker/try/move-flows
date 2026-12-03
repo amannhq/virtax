@@ -284,7 +284,8 @@ for n in $(seq 1 "$moves"); do
     how=running
     [ "$n" = "$plug_at" ] && [ -n "$extra" ] && how=plug
     judge_move "$to" "$n" "$how"
-    to=$([ "$to" = "$a" ] && echo "$b" || echo "$a")
+    on=$(on_of "$(id_of flows-mover)")
+    to=$([ "$on" = "$a" ] && echo "$b" || echo "$a")
 done
 judge_move "$to" "$((moves + 1))" paused
 

@@ -15,7 +15,7 @@
 #                rewrote, with JUDGE_BIGDISK_SAMPLE (4096) others, read back after the last move
 # judge-idle, judge-disk and judge-net are each moved JUDGE_MOVES (20) times back and forth between WORKER_A
 # and WORKER_B, starting from WORKER_A; judge-heavy is made on WORKER_B and moved JUDGE_HEAVY_MOVES (6) times,
-# the first into WORKER_A. One move at a time.
+# the first into WORKER_A. One move at a time, each to the worker the machine is not on, also after one called off.
 #
 # Per move: whether it went through or was called off and why (a round past its bound said so), held still,
 # each round's bytes and MB/s as the sender says, each sender's rate as the receiver holds it, the vmm built
@@ -304,7 +304,11 @@ judge_move() {
     if grep "the move's switch, step by step" <<<"$src" | grep -q "paused_saved_us="; then
         path=switch
     elif [ -n "$point" ]; then
-        path="point(prepared=$(field prepared "$point"),disks_ready=$(field disks_ready "$point"))"
+        if [[ "$point" == *" why="* ]]; then
+            path="point($(sed -nE 's/.* why=(.*)$/\1/p' <<<"$point" | tr -d '"'))"
+        else
+            path="point(prepared=$(field prepared "$point"),disks_ready=$(field disks_ready "$point"))"
+        fi
         echo "$name move $n $from>$to: $path" >>"$state/point-path"
         [ "$point_path_is" = fail ] && failed "$name move $n $from>$to took the point path: $path"
     else
@@ -449,7 +453,8 @@ for name in "${names[@]}"; do
     [ "$name" = judge-bigdisk ] && count=$bigdisk_moves
     for n in $(seq 1 "$count"); do
         judge_move "$name" "$to" "$n"
-        to=$([ "$to" = "$a" ] && echo "$b" || echo "$a")
+        on=$(on_of "$(id_of "$name")")
+        to=$([ "$on" = "$a" ] && echo "$b" || echo "$a")
     done
     refused=$(awk -F'\t' -v m="$name" '$1 == m && ($4 == "called-off" || $4 == "round-bound") { n++ } END { print n + 0 }' "$state/moves.tsv")
     if [ "$first" = 1 ] && [ $((refused * 10)) -ge $((count * 4)) ] && [ "${JUDGE_REFUSED_GO_ON:-0}" != 1 ]; then
