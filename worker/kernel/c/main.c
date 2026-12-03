@@ -3,6 +3,15 @@
 
 #include "virtax.h"
 
+/*
+ * Read only: says to the worker that this module copies to and from its
+ * callers only with none of its locks held, so that a caller may read a
+ * region while its own threads fault on a mapping of it.
+ */
+static bool copies_outside_locks = true;
+module_param(copies_outside_locks, bool, 0444);
+MODULE_PARM_DESC(copies_outside_locks, "copies to and from callers only with no lock held (read only)");
+
 static int __init virtax_host_init(void)
 {
 	int error;

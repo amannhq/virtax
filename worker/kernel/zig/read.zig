@@ -6,49 +6,97 @@ const runs = @import("runs.zig");
 const E = kernel.E;
 const page_size = kernel.page_size;
 
+const group = 64;
+
+const Error = error{ OutOfMemory, Unreadable };
+
+fn spare(bounce: *?*kernel.Page) Error!*kernel.Page {
+    if (bounce.*) |page| return page;
+    const page = kernel.page.new() orelse return error.OutOfMemory;
+    bounce.* = page;
+    return page;
+}
+
 /// The page the region's machine sees at `index`, whichever layer holds it,
 /// or null where every layer has nothing there, which reads as zeros. A page
-/// a layer keeps in memory is given as it is; one put away or in a file is
-/// read into `bounce`.
-fn seen(chain: *const Chain, index: u64, bounce: *kernel.Page) ?*kernel.Page {
+/// a layer keeps in memory is given as it is, with a reference taken on it;
+/// one put away or in a file is read into `bounce`, made when first needed.
+/// Under the index's bucket lock.
+fn seen(chain: *const Chain, index: u64, bounce: *?*kernel.Page) Error!?*kernel.Page {
     var level = chain.depth;
     while (level > 0) {
         level -= 1;
         const layer = chain.layers[level];
         if (index >= layer.pages) continue;
-        if (kernel.store.get(layer.store, index)) |page| return page;
-        if (kernel.store.slot(layer.store, index) != 0) return kernel.store.read(layer.store, index, bounce);
+        if (kernel.store.get(layer.store, index)) |page| {
+            kernel.page.get(page);
+            return page;
+        }
+        if (kernel.store.slot(layer.store, index) != 0) {
+            return kernel.store.read(layer.store, index, try spare(bounce)) orelse error.Unreadable;
+        }
         if (layer.origin != .file or kernel.store.isAbsent(layer.store, index)) continue;
-        if (kernel.file.readPage(layer.file.?, index, bounce) > 0) return bounce;
+        const into = try spare(bounce);
+        const read = kernel.file.readPage(layer.file.?, index, into);
+        if (read < 0) return error.Unreadable;
+        if (read > 0) return into;
     }
     return null;
 }
 
 /// Copies the pages from `first` on, `count` of them, as the region's
 /// machine sees them, each to its place in `buffer`; the runs that are all
-/// zeros are only named, in `zeros`. Each 64 pages are read under their
-/// bucket's lock, as a fault holds it, so a freeze or a merge waits for them.
+/// zeros are only named, in `zeros`. Each 64 pages are looked up under their
+/// bucket's lock, as a fault holds it, so a freeze or a merge waits for
+/// them; the caller's memory is written only once that lock is released,
+/// since writing it may fault, and a fault of this process on the region
+/// waits for the lock while holding what the fault on the caller's memory
+/// waits for. A page kept in memory is held by a reference meanwhile: it
+/// leaves its layer only under the same lock, and its bytes stay as they
+/// are, but for a page of the region's own layer the machine writes through
+/// its mapping, which a read never kept out.
 pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, zeros: u64, capacity: u64, told: *u64) c_int {
     if (first > region.pages or count > region.pages - first) return -E.INVAL;
-    const bounce = kernel.page.new() orelse return -E.NOMEM;
-    defer kernel.page.put(bounce);
+    var bounces: [group]?*kernel.Page = @splat(null);
+    defer for (bounces) |bounce| {
+        if (bounce) |page| kernel.page.put(page);
+    };
+    var held: [group]?*kernel.Page = undefined;
     var writer = runs.Writer{ .to = zeros, .capacity = capacity };
     var index = first;
     const end = first + count;
     var failed: c_int = 0;
     while (index < end and failed == 0) {
-        const group_end = @min(end, (index | 63) + 1);
+        const group_end = @min(end, (index | (group - 1)) + 1);
         const bucket = Region.bucketOf(index);
+        var looked: u64 = 0;
         kernel.lock.holdBucket(region.table, bucket);
         const chain = @atomicLoad(*Chain, &region.chain, .acquire);
-        while (index < group_end and failed == 0) : (index += 1) {
-            const page = seen(chain, index, bounce);
-            failed = if (page == null or kernel.page.isZero(page.?))
-                writer.add(index, 1)
-            else
-                kernel.page.toUser(buffer + (index - first) * page_size, page.?);
+        while (index + looked < group_end) : (looked += 1) {
+            held[looked] = seen(chain, index + looked, &bounces[looked]) catch |failure| {
+                failed = switch (failure) {
+                    error.OutOfMemory => -E.NOMEM,
+                    error.Unreadable => -E.IO,
+                };
+                break;
+            };
         }
         kernel.lock.releaseBucket(region.table, bucket);
+        for (held[0..looked], bounces[0..looked], index..) |found, bounce, at| {
+            const page = found orelse {
+                if (failed == 0) writer.add(at, 1);
+                continue;
+            };
+            if (failed == 0) {
+                if (kernel.page.isZero(page))
+                    writer.add(at, 1)
+                else
+                    failed = kernel.page.toUser(buffer + (at - first) * page_size, page);
+            }
+            if (page != bounce) kernel.page.put(page);
+        }
+        if (failed == 0) failed = writer.drain();
+        index += looked;
         kernel.page.resched();
     }
     if (failed == 0) failed = writer.finish();

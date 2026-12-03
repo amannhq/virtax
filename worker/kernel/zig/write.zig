@@ -5,39 +5,58 @@ const Region = @import("Region.zig");
 const E = kernel.E;
 const page_size = kernel.page_size;
 
+const group = 64;
+
 /// Puts the pages from `first` on, `count` of them, into the region's own
 /// layer in place of whatever it had there: each one copied from `buffer`,
 /// or, when `buffer` is 0, the zero page, so that the run reads as zeros
 /// from then on whatever the layers below hold. Each page is marked written.
-/// Each 64 pages are laid under their bucket's lock, so several writers may
-/// lay disjoint runs at once.
+/// Each 64 pages are copied from the caller into fresh pages first, with no
+/// lock held, since the copy may fault, and then laid under their bucket's
+/// lock, so several writers may lay disjoint runs at once.
 pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, written: *u64) c_int {
     if (first > region.pages or count > region.pages - first) return -E.INVAL;
+    var fresh: [group]*kernel.Page = undefined;
     var index = first;
     const end = first + count;
     var failed: c_int = 0;
     while (index < end and failed == 0) {
-        const group_end = @min(end, (index | 63) + 1);
+        const group_end = @min(end, (index | (group - 1)) + 1);
+        var copied: u64 = 0;
+        if (buffer != 0) {
+            while (index + copied < group_end) : (copied += 1) {
+                const page = kernel.page.new() orelse {
+                    failed = -E.NOMEM;
+                    break;
+                };
+                failed = kernel.page.fromUser(page, buffer + (index + copied - first) * page_size);
+                if (failed != 0) {
+                    kernel.page.put(page);
+                    break;
+                }
+                fresh[copied] = page;
+            }
+        } else {
+            copied = group_end - index;
+        }
+        var laid: u64 = 0;
         const bucket = Region.bucketOf(index);
         kernel.lock.holdBucket(region.table, bucket);
         const own = @atomicLoad(*Chain, &region.chain, .acquire).top();
-        while (index < group_end) : (index += 1) {
-            failed = lay(own.store, index, if (buffer == 0) 0 else buffer + (index - first) * page_size);
-            if (failed != 0) break;
-            region.markWritten(index);
+        while (laid < copied) : (laid += 1) {
+            const page = if (buffer == 0) kernel.page.zero() else fresh[laid];
+            const set = kernel.store.set(own.store, index + laid, page);
+            if (set != 0) {
+                if (failed == 0) failed = set;
+                break;
+            }
+            region.markWritten(index + laid);
         }
         kernel.lock.releaseBucket(region.table, bucket);
+        if (buffer != 0) for (fresh[laid..copied]) |page| kernel.page.put(page);
+        index += laid;
         kernel.page.resched();
     }
     written.* = (index - first) * page_size;
     return failed;
-}
-
-fn lay(store: *kernel.Store, index: u64, from: u64) c_int {
-    if (from == 0) return kernel.store.set(store, index, kernel.page.zero());
-    const page = kernel.page.new() orelse return -E.NOMEM;
-    const copied = kernel.page.fromUser(page, from);
-    const set = if (copied == 0) kernel.store.set(store, index, page) else copied;
-    if (set != 0) kernel.page.put(page);
-    return set;
 }

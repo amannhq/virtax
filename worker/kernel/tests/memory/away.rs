@@ -35,10 +35,10 @@ fn whole(mapping: &Mapping, tag: u64, pages: u64) -> u64 {
         .count() as u64
 }
 
-struct File(PathBuf);
+pub(crate) struct File(PathBuf);
 
 impl File {
-    fn made(label: &str, size: u64) -> Self {
+    pub(crate) fn made(label: &str, size: u64) -> Self {
         let path = try_directory().join(format!("virtax-away-{label}-{}", std::process::id()));
         std::fs::File::create(&path)
             .and_then(|file| file.set_len(size))
@@ -57,7 +57,7 @@ impl Drop for File {
     }
 }
 
-struct PuttingAway<'a> {
+pub(crate) struct PuttingAway<'a> {
     control: &'a Control,
     file: &'a File,
 }
@@ -69,7 +69,7 @@ impl Drop for PuttingAway<'_> {
     }
 }
 
-fn put_away<'a>(control: &'a Control, file: &'a File, keep: u64) -> PuttingAway<'a> {
+pub(crate) fn put_away<'a>(control: &'a Control, file: &'a File, keep: u64) -> PuttingAway<'a> {
     control
         .put_away(Some(&file.host()), Some(Bytes(keep)))
         .expect("the test machine can do this");

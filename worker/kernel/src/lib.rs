@@ -28,6 +28,22 @@ pub const MEMORY: &str = "/dev/virtax-memory";
 pub const STORAGE: &str = "/dev/virtax-storage";
 pub const PAGE: u64 = 4096;
 
+const COPIES_OUTSIDE_LOCKS: &str = "/sys/module/virtax_host/parameters/copies_outside_locks";
+
+/// Whether the loaded host module copies to and from its callers only with
+/// none of its locks held, so that a process may read a region through
+/// [`Control::read`] and ask [`Control::written`] while its own threads
+/// fault on a mapping of that region. A module from before that held a
+/// region's lock through the copy, and such a process could deadlock; it
+/// says nothing here, as does a host with no module loaded.
+pub fn copies_outside_locks() -> io::Result<bool> {
+    match std::fs::read_to_string(COPIES_OUTSIDE_LOCKS) {
+        Ok(value) => Ok(value.trim() == "Y"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn open_device(device: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).write(true).open(device)
 }
