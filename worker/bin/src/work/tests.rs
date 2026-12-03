@@ -121,7 +121,9 @@ impl crate::proto::workers_server::Workers for TakesPages {
                 machine.clone_from(&chunk.machine);
                 round = chunk.round;
                 AGAINS.lock().unwrap().push((machine.clone(), chunk.again));
-                if machine.contains("stalls-once") && chunk.again == 0 {
+                if (machine.contains("stalls-once") && chunk.again == 0)
+                    || (machine.contains("stalls-twice") && chunk.again < 2)
+                {
                     std::future::pending::<()>().await;
                 }
             }

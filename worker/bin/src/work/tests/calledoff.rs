@@ -414,9 +414,8 @@ async fn a_round_the_other_worker_never_holds_is_called_off_within_its_bound_and
         });
     let said = said.expect("the call-off is reported");
     assert!(
-        said.contains("round 0 of the machine's memory did not reach worker-1")
-            && said.contains("no progress"),
-        "the round stalled, was sent again once and stalled again, and says so: {said}"
+        said.contains("round 0 of the machine's memory did not reach worker-1"),
+        "the round stalled on every connection it was sent on, or ran out its bound, and says so: {said}"
     );
     bench.end().await;
 }

@@ -6084,14 +6084,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 })?;
                 match sending {
                     Ok(sent) => break sent,
-                    Err(error) if error.is::<straight::Stalled>() && self.again == 0 => {
-                        let Some(fresh) = self.parts.cluster.peer(to) else {
-                            return Err(error.context(format!("round {round} stalled")));
+                    Err(error)
+                        if error.is::<straight::Stalled>() && self.again < straight::MOST_AGAIN =>
+                    {
+                        let why = format!("round {round} stalled: {error:#}");
+                        peers = match self.fresh_connections(id, to, &why) {
+                            Ok(fresh) => fresh,
+                            Err(cannot) => return Err(error.context(format!("{cannot:#}"))),
                         };
-                        tracing::warn!(%id, %to, round, "a round of the move stalled; its connections are closed and the round is sent again on fresh ones: {error:#}");
-                        self.again += 1;
-                        peers = self.move_clients(fresh, to);
-                        self.keep_move_peer(id, peers.clone());
                     }
                     Err(error) => {
                         return Err(error.context(format!(
@@ -6261,6 +6261,34 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             to: to.clone(),
             step,
         });
+    }
+
+    /// Gives the move's calls fresh connections to `to`, under the next count
+    /// of times its rounds were sent again, so that the other worker lays no
+    /// more chunks of a call on the connections before; at most
+    /// [`straight::MOST_AGAIN`] times a move, whatever asks for it.
+    fn fresh_connections(
+        &mut self,
+        id: &MachineId,
+        to: &NodeName,
+        why: &str,
+    ) -> anyhow::Result<Vec<crate::peers::Client>> {
+        if self.again >= straight::MOST_AGAIN {
+            bail!(
+                "its calls already changed to fresh connections {} times",
+                straight::MOST_AGAIN
+            );
+        }
+        let first = self
+            .parts
+            .cluster
+            .peer(to)
+            .ok_or_else(|| anyhow!("no client reaches {to}"))?;
+        self.again += 1;
+        let peers = self.move_clients(first, to);
+        self.keep_move_peer(id, peers.clone());
+        tracing::warn!(%id, %to, again = self.again, "the move's calls go on fresh connections, and the round is sent again on them: {why}");
+        Ok(peers)
     }
 
     /// Lets the machine's processors run only `share` of the time, through
