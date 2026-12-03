@@ -17,6 +17,42 @@ fn built() -> vmm::AsBuilt {
     }
 }
 
+/// The program of the worker a machine leaves is stopped while the move holds
+/// the machine still, its switch agreed and the other worker told to run it:
+/// the stop waits, and once the other worker says the machine runs there the
+/// move's last step ends the vmm here, though the stop has begun.
+#[tokio::test]
+async fn a_stop_during_a_moves_last_step_waits_for_it_and_the_move_ends_its_vmm_here() {
+    let Handed { state, phases, .. } = hand_over_named("prepared-stopped", Some(built())).await;
+    assert!(
+        phases.is_empty(),
+        "no vmm here holds the machine once it runs there: {phases:?}"
+    );
+    assert_eq!(
+        state.machines[&MachineId::from("prepared-stopped")].on,
+        Some("worker-1".into())
+    );
+}
+
+/// The program of the worker a machine leaves is stopped while the move holds
+/// the machine still and its switch is being decided, and the switch is then
+/// refused: the stop waits, the move is called off, and the machine runs on
+/// here in its vmm for the next worker to find.
+#[tokio::test]
+async fn a_move_called_off_while_the_stop_waits_leaves_the_machine_running_here() {
+    let Handed { state, phases, .. } =
+        hand_over_ending("prepared-stopped-refused", Some(built()), "worker-0").await;
+    assert_eq!(
+        phases,
+        vec![i32::from(machine::Phase::Running)],
+        "the machine runs on here in its vmm"
+    );
+    assert_eq!(
+        state.machines[&MachineId::from("prepared-stopped-refused")].on,
+        Some("worker-0".into())
+    );
+}
+
 /// A move whose other worker has a vmm built ahead switches as one change:
 /// the disk is let go as it is, not dropped; no point is taken; the cluster
 /// has the machine and its volume on the other worker, the volume's live
