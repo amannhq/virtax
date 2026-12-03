@@ -73,6 +73,16 @@ vx() {
         "$vx_bin" "$@"
     fi
 }
+# vx with a time limit: timeout runs a program, never this script's vx function, so it goes around the binary.
+vx_within() {
+    local seconds=$1
+    shift
+    if [ -n "$vx_on" ]; then
+        on "$vx_on" "${vx_env:+. $vx_env >/dev/null 2>&1; }timeout $seconds $(printf '%q ' "$vx_bin" "$@")"
+    else
+        timeout "$seconds" "$vx_bin" "$@"
+    fi
+}
 json() { vx --json "$@"; }
 placed() { json machine get "$1" 2>/dev/null | jq -r '[((.phase // "stopped") | ascii_downcase | sub("^phase_"; "")), (.on // "-")] | join(" ")'; }
 inside() { vx machine exec --no-terminal --timeout "${2:-900}s" "$ra" -- sh -c "$1" 2>&1; }
@@ -156,11 +166,17 @@ phase_is() {
     failed "ra-a is '$got', not $want${where:+ on $where}, after $wait_for s"
     return 1
 }
-stop_ra() { timeout "$wait_for" vx machine stop --wait "$ra" >/dev/null 2>&1; phase_is "$ra" stopped; }
-start_ra() { timeout "$wait_for" vx machine start --wait "$ra" >/dev/null 2>&1; phase_is "$ra" running; }
+# Runs a vx command on ra-a within RA_WAIT; a refusal or an error is a failure with vx's own words.
+ra_does() {
+    local what=$1 answer
+    shift
+    answer=$(vx_within "$wait_for" "$@" 2>&1) || { failed "ra-a: $what: vx said: $(tr '\n' ' ' <<<"$answer" | cut -c1-300)"; return 1; }
+}
+stop_ra() { ra_does stop machine stop --wait "$ra" && phase_is "$ra" stopped; }
+start_ra() { ra_does start machine start --wait "$ra" && phase_is "$ra" running; }
 move_ra() {
     [ "$(placed "$ra" | cut -d' ' -f2)" = "$1" ] && { say "ra-a is on $1 already"; return 0; }
-    timeout "$wait_for" vx machine move "$ra" --to "$1" --wait >/dev/null 2>&1
+    ra_does "move to $1" machine move "$ra" --to "$1" --wait || return 1
     phase_is "$ra" running "$1"
 }
 
@@ -231,7 +247,7 @@ cleanup() {
     fi
     [ "${RA_KEEP:-0}" = 1 ] && { say "kept: $(tr '\n' ' ' <"$state/made")"; return; }
     awk '$1 == "machine" { print $2 }' "$state/made" | while read -r id; do
-        timeout "$wait_for" vx machine stop --wait "$id" >/dev/null 2>&1
+        vx_within "$wait_for" machine stop --wait "$id" >/dev/null 2>&1
         vx machine remove "$id" >/dev/null 2>&1 || say "ra-a ($id) not removed"
     done
     awk '$1 == "point" { print $2 }' "$state/made" | while read -r id; do vx point remove "$id" >/dev/null 2>&1 || say "point $id not removed"; done
