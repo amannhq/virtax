@@ -70,6 +70,14 @@ enum Started {
     Type(TypeFlags),
     /// Read a configuration as a start does, and say "ok" or why it cannot be used, with none of its values
     CheckConfig(CheckConfigFlags),
+    /// Ask the storage server what it serves and follows now, as one line of JSON: {"warm":[...],"followed":[...],"attached":[...]}; it exits 0 when it serves and follows nothing, 3 when it does, 1 when the storage server does not answer
+    Serving(ServingFlags),
+}
+
+#[derive(Args)]
+struct ServingFlags {
+    #[arg(long, default_value = virtax_storage::BLOCKS)]
+    blocks: PathBuf,
 }
 
 #[derive(Args)]
@@ -367,12 +375,56 @@ impl From<Want> for Request {
     }
 }
 
+/// What the storage server serves and follows, printed as one line of
+/// JSON; 0 when nothing, 3 when something, 1 when it does not answer.
+async fn serving(flags: &ServingFlags) -> ExitCode {
+    let answered = async {
+        let mut storage = virtax_storage::storage_client::StorageClient::new(
+            virtax_program::unix_channel(&flags.blocks),
+        );
+        anyhow::Ok(
+            storage
+                .serving(virtax_storage::ServingRequest {})
+                .await?
+                .into_inner(),
+        )
+    }
+    .await;
+    match answered {
+        Ok(serving) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "warm": serving.warm,
+                    "followed": serving.followed,
+                    "attached": serving.attached,
+                })
+            );
+            match serving.warm.is_empty()
+                && serving.followed.is_empty()
+                && serving.attached.is_empty()
+            {
+                true => ExitCode::SUCCESS,
+                false => ExitCode::from(3),
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "the storage server at {} does not answer: {error:#}",
+                flags.blocks.display()
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let flags = Flags::parse();
     let ran = match (flags.started, flags.node) {
         (Some(Started::Storage(storage)), _) => return storage_server(storage).await,
         (Some(Started::CheckConfig(flags)), _) => return check_config(&flags),
+        (Some(Started::Serving(flags)), _) => return serving(&flags).await,
         (Some(Started::Want(want)), _) => {
             virtax_program::logs();
             if let Err(error) = ending::within(ending::STOPPING_AT_MOST) {

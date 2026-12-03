@@ -187,6 +187,17 @@ impl Engine {
         waiting
     }
 
+    /// The volumes warm here, in order.
+    pub fn warm_volumes(&self) -> Vec<VolumeName> {
+        let mut warm: Vec<VolumeName> = self
+            .volumes
+            .lock()
+            .map(|volumes| volumes.keys().cloned().collect())
+            .unwrap_or_default();
+        warm.sort();
+        warm
+    }
+
     /// The layer the writes of `volume`, warm here, go to.
     pub fn live_of(&self, volume: &VolumeName) -> Option<LayerName> {
         self.disk(volume)?

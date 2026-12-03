@@ -151,6 +151,13 @@ impl Engine {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The volumes open on another worker that this one follows, in order.
+    pub fn followed_volumes(&self) -> Vec<VolumeName> {
+        let mut followed: Vec<VolumeName> = self.followers().keys().cloned().collect();
+        followed.sort();
+        followed
+    }
+
     pub(super) fn followed_layers(&self) -> BTreeSet<LayerName> {
         self.followers()
             .values()

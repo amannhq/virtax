@@ -7492,10 +7492,6 @@ fn runs_elsewhere_by_mistake(state: &State, id: &MachineId, phase: Phase) -> boo
         })
 }
 
-/// The layers to freeze a volume to, in turn, its storage server writing to
-/// `here` and the state naming `frozen` below `named`: each layer after
-/// `here` in the chain, then `named`; only `named` when `here` is not in the
-/// chain or not known; none when `here` is `named`.
 /// The layers a machine held still freezes a volume to, in turn, ending
 /// with `own`: the steps from `here`, the layer its storage server last said
 /// it writes, through the state's chain, then `own`; only `own` when the
@@ -7519,6 +7515,10 @@ fn held_steps(
     through
 }
 
+/// The layers to freeze a volume to, in turn, its storage server writing to
+/// `here` and the state naming `frozen` below `named`: each layer after
+/// `here` in the chain, then `named`; only `named` when `here` is not in the
+/// chain or not known; none when `here` is `named`.
 fn steps(frozen: &[LayerName], here: Option<&LayerName>, named: &LayerName) -> Vec<LayerName> {
     if here == Some(named) {
         return Vec::new();

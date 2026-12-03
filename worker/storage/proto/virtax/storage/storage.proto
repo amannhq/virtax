@@ -9,6 +9,21 @@ service StorageLink {
 service Storage {
   rpc Attach(AttachRequest) returns (AttachAnswer);
   rpc Detach(DetachRequest) returns (DetachAnswer);
+  // What this storage server serves and follows now: read only, for a
+  // worker that is being emptied before a rollout.
+  rpc Serving(ServingRequest) returns (ServingAnswer);
+}
+
+message ServingRequest {}
+
+message ServingAnswer {
+  // The volumes warm here: served to this worker's machines, or let go for a
+  // switch and not given up yet.
+  repeated string warm = 1;
+  // The volumes open on another worker that this one follows.
+  repeated string followed = 2;
+  // The volumes a vmm has attached.
+  repeated string attached = 3;
 }
 
 message AnyLayer {

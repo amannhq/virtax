@@ -566,6 +566,22 @@ fn block_name(volume: &VolumeName, given: &str) -> BlockName {
 
 #[tonic::async_trait]
 impl crate::storage_server::Storage for Blocks {
+    async fn serving(
+        &self,
+        _: Request<crate::ServingRequest>,
+    ) -> Result<Response<crate::ServingAnswer>, Status> {
+        let names = |volumes: Vec<VolumeName>| -> Vec<String> {
+            volumes.into_iter().map(String::from).collect()
+        };
+        let mut attached: Vec<VolumeName> = locked(&self.inner.attached).keys().cloned().collect();
+        attached.sort();
+        Ok(Response::new(crate::ServingAnswer {
+            warm: names(self.inner.engine.warm_volumes()),
+            followed: names(self.inner.engine.followed_volumes()),
+            attached: names(attached),
+        }))
+    }
+
     async fn attach(
         &self,
         request: Request<crate::AttachRequest>,
