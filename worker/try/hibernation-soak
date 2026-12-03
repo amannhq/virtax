@@ -344,7 +344,7 @@ until_phase() {
 
 disk_probe='
 import json, os, threading, time
-bound = float(os.environ.get("BOUND", "10"))
+bound = float("BOUND_SECONDS")
 first = int(open("/mem/counter").read())
 done = {}
 def write():
@@ -373,7 +373,7 @@ disk_alive() {
     [ "$(placed "$id" | cut -f1)" = running ] || return 0
     for tries in 1 2; do
         answer=$(timeout -s KILL $((disk_bound * 3 + 30)) "$vx" machine exec --no-terminal --timeout $((disk_bound * 3))s \
-            -e BOUND="$disk_bound" "$id" -- python3 -c "$disk_probe" 2>&1 | tail -n 1)
+            "$id" -- python3 -c "${disk_probe//BOUND_SECONDS/$disk_bound}" 2>&1 | tail -n 1)
         jq -e 'has("moved")' <<<"$answer" >/dev/null 2>&1 && break
         [ "$(placed "$id" | cut -f1)" = running ] || return 0
     done
