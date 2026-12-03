@@ -36,8 +36,15 @@ fn before(state: &mut proto::State) {
     state.point_on.retain(|point, _| unready.contains(point));
     crate::apply::images::settle(state);
     crate::apply::images::forget_unmade(state);
-    let referenced = Referenced::of(state);
     let members: HashSet<String> = members(state).into_iter().map(String::from).collect();
+    let referenced = Referenced::of(Referrers {
+        volumes: &state.volumes,
+        images: &state.images,
+        taken: &state.taken,
+        regions: &state.regions,
+        points: &state.points,
+        carried: &state.carried,
+    });
     for segment in &mut state.segments {
         let free = match &segment.r#use {
             Some(Use::Sealed(sealed)) => sealed
@@ -69,6 +76,17 @@ fn before(state: &mut proto::State) {
         known.whole = false;
         !known.here.is_empty()
     });
+}
+
+fn members(state: &proto::State) -> HashSet<&str> {
+    state
+        .members
+        .iter()
+        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+            proto::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
+            proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
+        })
+        .collect()
 }
 
 struct Dice(u64);
