@@ -344,15 +344,15 @@ impl RaftStateMachine<Types> for Machine {
                 answers.push((responder, Applied { at, outcome }));
             }
         }
-        if self.since_kept >= self.keep_after_entries || self.kept_when.elapsed() >= KEEP_AFTER {
-            self.keep()?;
-        }
         self.publish();
         for agreed in agreed {
             let _ = self.shared.agreed.send(agreed);
         }
         for (responder, applied) in answers {
             responder.send(applied);
+        }
+        if self.since_kept >= self.keep_after_entries || self.kept_when.elapsed() >= KEEP_AFTER {
+            self.keep()?;
         }
         Ok(())
     }
@@ -401,6 +401,9 @@ impl Drop for Machine {
         self.shared.stopped.send_replace(true);
     }
 }
+
+#[cfg(test)]
+mod answered_tests;
 
 #[cfg(test)]
 mod replay_tests;
