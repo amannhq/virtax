@@ -18,8 +18,10 @@ fi
 
 cd "$repository"
 export VIRTAX_KERNEL_HEADERS=$tree/linux
-test=$(cargo test --package virtax-host-module --test memory --no-run --message-format=json |
-    grep -o '"executable":"[^"]*/memory-[^"]*"' | cut -d'"' -f4)
+# VIRTAX_TRY_TEST runs another test binary in place of the module's suite,
+# such as the worker's, for its tests that need the module loaded.
+test=${VIRTAX_TRY_TEST:-$(cargo test --package virtax-host-module --test memory --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/memory-[^"]*"' | cut -d'"' -f4)}
 release=$(cat "$tree/linux/include/config/kernel.release")
 module=${VIRTAX_TRY_MODULE:-}
 for built in $(test -n "$module" || ls -t target/debug/build/virtax-host-module/*/out/module/virtax_host.ko); do
