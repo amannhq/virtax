@@ -68,6 +68,23 @@ enum Started {
     Storage(StorageFlags),
     Want(WantFlags),
     Type(TypeFlags),
+    /// Read a configuration as a start does, and say "ok" or why it cannot be used, with none of its values
+    CheckConfig(CheckConfigFlags),
+}
+
+#[derive(Args)]
+struct CheckConfigFlags {
+    #[arg(long)]
+    config: PathBuf,
+    /// Which program's configuration the file is: the worker's (--config) or the storage server's (storage --config, and the worker's --pools)
+    #[arg(long = "as", value_enum, default_value_t = ReadAs::Worker)]
+    read_as: ReadAs,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ReadAs {
+    Worker,
+    Storage,
 }
 
 #[derive(Args)]
@@ -355,6 +372,7 @@ async fn main() -> ExitCode {
     let flags = Flags::parse();
     let ran = match (flags.started, flags.node) {
         (Some(Started::Storage(storage)), _) => return storage_server(storage).await,
+        (Some(Started::CheckConfig(flags)), _) => return check_config(&flags),
         (Some(Started::Want(want)), _) => {
             virtax_program::logs();
             if let Err(error) = ending::within(ending::STOPPING_AT_MOST) {
@@ -379,6 +397,17 @@ async fn main() -> ExitCode {
             tracing::error!("{error:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn check_config(flags: &CheckConfigFlags) -> ExitCode {
+    match flags.read_as {
+        ReadAs::Worker => {
+            virtax_program::checked::config_checked(Configuration::load(&flags.config).map(drop))
+        }
+        ReadAs::Storage => virtax_program::checked::config_checked(
+            virtax_storage::Config::load(&flags.config).map(drop),
+        ),
     }
 }
 
