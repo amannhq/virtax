@@ -623,6 +623,7 @@ async fn serve<C: cluster::Cluster>(
     use tower::Layer;
     let proof = virtax_cluster::proof::NodeProof::new(nodes.common().node_key.as_ref());
     let sockets = work::Sockets::default();
+    let landing = work::Landing::default();
     let (peers, asked) = peers::peers();
     let workers = {
         let peers_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
@@ -640,7 +641,11 @@ async fn serve<C: cluster::Cluster>(
                 .add_service(
                     peers_layer.layer(WorkersServer::with_interceptor(peers, proof.check())),
                 )
-                .add_service(reach_layer.layer(reach::reach(sockets.clone(), proof.check()))),
+                .add_service(reach_layer.layer(reach::reach(
+                    sockets.clone(),
+                    landing.clone(),
+                    proof.check(),
+                ))),
             SocketAddr::new(own.listen, ports::WORKERS),
             stop.clone(),
         ))
@@ -746,6 +751,7 @@ async fn serve<C: cluster::Cluster>(
     .with_guests(guests)
     .with_longest(usize::try_from(own.longest())?)
     .with_move_way(own.move_way)
+    .with_landing(landing)
     .with_move_connections(own.move_connections)
     .with_library(
         flags
