@@ -19,6 +19,154 @@ pub fn keep(put_away: &PutAway, memory: u64) -> u64 {
         .map_or_else(|| memory.saturating_sub(reserve(memory)), |keep| keep.0)
 }
 
+/// How the file to put memory away in was found at a start with nothing put
+/// away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prepared {
+    /// A file of the size asked for, every extent of it written, was at the
+    /// path, and is kept as it is.
+    Kept,
+    /// The file was made anew, its room taken and every byte of it written
+    /// once, in `took`, for the reason `why`.
+    Made {
+        why: Remade,
+        took: std::time::Duration,
+    },
+}
+
+/// Why the file to put memory away in was made anew.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remade {
+    /// No file was at the path.
+    Missing,
+    /// The file at the path was of another size.
+    OtherSize,
+    /// The file had extents not written yet, as one whose room was only
+    /// taken (fallocate) by a build before has.
+    Unwritten,
+    /// The file system does not say which of the file's extents are written
+    /// (no FIEMAP), so it is written to be sure.
+    Unknown,
+}
+
+impl Remade {
+    pub fn said(self) -> &'static str {
+        match self {
+            Self::Missing => "no file was at its path",
+            Self::OtherSize => "the file at its path was of another size",
+            Self::Unwritten => "the file at its path had extents not written yet",
+            Self::Unknown => "the file system does not say whether its extents are written",
+        }
+    }
+}
+
+/// Makes the file to put memory away in ready: kept when one of `size` bytes
+/// is at `file` already with every extent written, else made anew and
+/// written once with zeros. A file whose room is only taken (fallocate) has
+/// extents not written yet, and on xfs every write into such a range converts
+/// it, a journal transaction at each write's end, which slows putting memory
+/// away a lot.
+pub fn prepared(file: &Path, size: u64) -> anyhow::Result<Prepared> {
+    let why = match std::fs::metadata(file) {
+        Err(_) => Remade::Missing,
+        Ok(found) if !found.is_file() || found.len() != size => Remade::OtherSize,
+        Ok(_) => match all_written(file, size) {
+            Some(true) => return Ok(Prepared::Kept),
+            Some(false) => Remade::Unwritten,
+            None => Remade::Unknown,
+        },
+    };
+    let started = std::time::Instant::now();
+    made(file, size)?;
+    written(file, size)?;
+    Ok(Prepared::Made {
+        why,
+        took: started.elapsed(),
+    })
+}
+
+/// A file's extents as FS_IOC_FIEMAP asks for and answers them.
+#[repr(C)]
+struct Fiemap {
+    start: u64,
+    length: u64,
+    flags: u32,
+    mapped: u32,
+    count: u32,
+    reserved: u32,
+    extents: [FiemapExtent; FIEMAP_EXTENTS],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FiemapExtent {
+    logical: u64,
+    physical: u64,
+    length: u64,
+    reserved64: [u64; 2],
+    flags: u32,
+    reserved: [u32; 3],
+}
+
+const FIEMAP_EXTENTS: usize = 256;
+/// _IOWR('f', 11, struct fiemap): the size is that of the header alone.
+const FS_IOC_FIEMAP: libc::c_ulong = 0xC020_660B;
+const FIEMAP_FLAG_SYNC: u32 = 0x1;
+const FIEMAP_EXTENT_LAST: u32 = 0x1;
+const FIEMAP_EXTENT_UNWRITTEN: u32 = 0x800;
+
+/// Whether every extent of the first `size` bytes of `file` is written:
+/// None when the file system does not say (no FIEMAP).
+fn all_written(file: &Path, size: u64) -> Option<bool> {
+    let opened = std::fs::File::open(file).ok()?;
+    let empty = FiemapExtent {
+        logical: 0,
+        physical: 0,
+        length: 0,
+        reserved64: [0; 2],
+        flags: 0,
+        reserved: [0; 3],
+    };
+    let mut start = 0;
+    while start < size {
+        let mut asked = Box::new(Fiemap {
+            start,
+            length: size - start,
+            flags: FIEMAP_FLAG_SYNC,
+            mapped: 0,
+            count: FIEMAP_EXTENTS as u32,
+            reserved: 0,
+            extents: [empty; FIEMAP_EXTENTS],
+        });
+        // SAFETY: the argument is a fiemap header followed by room for `count` extents, as FS_IOC_FIEMAP takes, and lives through the call.
+        let done = unsafe {
+            libc::ioctl(
+                opened.as_raw_fd(),
+                FS_IOC_FIEMAP,
+                std::ptr::from_mut(&mut *asked),
+            )
+        };
+        if done != 0 {
+            return None;
+        }
+        let mapped = &asked.extents[..asked.mapped as usize];
+        if mapped
+            .iter()
+            .any(|extent| extent.flags & FIEMAP_EXTENT_UNWRITTEN != 0)
+        {
+            return Some(false);
+        }
+        let Some(last) = mapped.last() else {
+            return Some(false);
+        };
+        if last.flags & FIEMAP_EXTENT_LAST != 0 {
+            return Some(last.logical + last.length >= size);
+        }
+        start = last.logical + last.length;
+    }
+    Some(true)
+}
+
 fn made(file: &Path, size: u64) -> anyhow::Result<()> {
     if let Some(directory) = file.parent() {
         std::fs::create_dir_all(directory)?;
@@ -41,6 +189,62 @@ fn made(file: &Path, size: u64) -> anyhow::Result<()> {
             std::io::Error::from_raw_os_error(failed)
         );
     }
+    Ok(())
+}
+
+/// How much is written at once when a file to put memory away in is written:
+/// large direct writes, as NVMe disks take best.
+const WRITTEN_AT_ONCE: usize = 64 << 20;
+
+/// A page-aligned run of zeros, as direct writes need.
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+struct Page([u8; 4096]);
+
+/// Writes every byte of `file`, `size` long, once with zeros, past the page
+/// cache where the file system allows it, so as not to crowd out machines'
+/// memory, saying how far it is every 10 seconds.
+fn written(file: &Path, size: u64) -> anyhow::Result<()> {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    let direct = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(file);
+    let writing = match direct {
+        Ok(opened) => opened,
+        Err(_) => OpenOptions::new()
+            .write(true)
+            .open(file)
+            .with_context(|| format!("the file to put memory away in, {}", file.display()))?,
+    };
+    let pages = vec![Page([0; 4096]); WRITTEN_AT_ONCE / 4096];
+    // SAFETY: the pages are plain bytes laid out one after the other, live through every use of the slice, and never written through it.
+    let zeros: &[u8] =
+        unsafe { std::slice::from_raw_parts(pages.as_ptr().cast::<u8>(), WRITTEN_AT_ONCE) };
+    let whole = size - size % 4096;
+    let started = std::time::Instant::now();
+    let mut told = started;
+    let mut at = 0;
+    while at < whole {
+        let length = usize::try_from((whole - at).min(WRITTEN_AT_ONCE as u64))?;
+        writing
+            .write_all_at(&zeros[..length], at)
+            .with_context(|| format!("{} cannot be written at {at}", file.display()))?;
+        at += length as u64;
+        if told.elapsed() >= std::time::Duration::from_secs(10) {
+            told = std::time::Instant::now();
+            tracing::info!(file = %file.display(), written = at, size, took_s = started.elapsed().as_secs(), "the file to put memory away in is being written once");
+        }
+    }
+    if whole < size {
+        let tail = OpenOptions::new().write(true).open(file)?;
+        let length = usize::try_from(size - whole)?;
+        tail.write_all_at(&zeros[..length], whole)?;
+        tail.sync_data()?;
+    }
+    writing
+        .sync_data()
+        .with_context(|| format!("{} cannot be synced", file.display()))?;
     Ok(())
 }
 
@@ -74,7 +278,20 @@ pub fn settle(put_away: &PutAway, memory: u64) -> anyhow::Result<()> {
         .held()
         .context("the host module does not say what it holds")?;
     match held.put_away.0 + held.room.0 {
-        0 => made(&put_away.file, put_away.size.0)?,
+        0 => match prepared(&put_away.file, put_away.size.0)? {
+            Prepared::Kept => tracing::info!(
+                file = %put_away.file.display(),
+                size = put_away.size.0,
+                "the file to put memory away in is kept as it was: a file of its size is at its path, written already"
+            ),
+            Prepared::Made { why, took } => tracing::info!(
+                file = %put_away.file.display(),
+                size = put_away.size.0,
+                why = why.said(),
+                took_s = took.as_secs(),
+                "the file to put memory away in is made and written once with zeros"
+            ),
+        },
         _ => tracing::info!(
             file = %put_away.file.display(),
             put_away = held.put_away.0,
@@ -210,5 +427,73 @@ mod abi_tests {
         );
         refuse_an_older_module(Some(2)).expect("version 2");
         refuse_an_older_module(Some(3)).expect("a later version");
+    }
+
+    #[test]
+    fn a_file_of_its_size_is_kept_only_when_written_and_another_is_made_anew_and_written_once() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let file = directory.path().join("away/memory");
+        let size = 3 * (1 << 20) + 3 * 4096 + 100;
+        assert!(matches!(
+            prepared(&file, size).expect("made"),
+            Prepared::Made {
+                why: Remade::Missing,
+                ..
+            }
+        ));
+        let made_once = std::fs::read(&file).expect("read");
+        assert_eq!(made_once.len() as u64, size);
+        assert!(
+            made_once.iter().all(|byte| *byte == 0),
+            "written with zeros"
+        );
+
+        let mut marked = made_once;
+        marked[4096] = 7;
+        std::fs::write(&file, &marked).expect("a mark");
+        let says = all_written(&file, size);
+        match prepared(&file, size).expect("prepared") {
+            Prepared::Kept => {
+                assert_eq!(says, Some(true));
+                assert_eq!(
+                    std::fs::read(&file).expect("read")[4096],
+                    7,
+                    "a written file of its size is kept as it is"
+                );
+            }
+            Prepared::Made { why, .. } => {
+                assert_eq!(
+                    says, None,
+                    "only a file system that does not say has it written again"
+                );
+                assert_eq!(why, Remade::Unknown);
+            }
+        }
+
+        made(&file, size).expect("a file whose room is only taken");
+        let fallocated = all_written(&file, size);
+        let why = match prepared(&file, size).expect("prepared") {
+            Prepared::Made { why, .. } => why,
+            Prepared::Kept => panic!("a file whose room was only taken is never kept"),
+        };
+        assert!(
+            (fallocated == Some(false) && why == Remade::Unwritten)
+                || (fallocated.is_none() && why == Remade::Unknown),
+            "{fallocated:?} {why:?}"
+        );
+
+        assert!(matches!(
+            prepared(&file, size + 4096).expect("made anew"),
+            Prepared::Made {
+                why: Remade::OtherSize,
+                ..
+            }
+        ));
+        let anew = std::fs::read(&file).expect("read");
+        assert_eq!(anew.len() as u64, size + 4096);
+        assert!(
+            anew.iter().all(|byte| *byte == 0),
+            "a file of another size is made anew"
+        );
     }
 }
