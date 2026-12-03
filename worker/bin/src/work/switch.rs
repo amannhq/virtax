@@ -788,6 +788,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 peer.run(crate::proto::RunRequest {
                     machine: id.0.clone(),
                     at,
+                    sends_again: true,
                 }),
             )
             .await;

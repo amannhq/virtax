@@ -1582,11 +1582,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 let done = shared.carried_here(&request);
                 let _ = carried.send(done.map_err(|error| format!("{error:#}")));
             }),
-            Asked::Run { machine, ran } => Box::pin(async move {
+            Asked::Run {
+                machine,
+                sends_again,
+                ran,
+            } => Box::pin(async move {
                 let done = shared.runs_here(&machine).await;
                 let _ = ran.send(done.map_err(|error| {
                     let why = format!("{error:#}");
-                    match error.is::<SentLost>() {
+                    match sends_again && error.is::<SentLost>() {
                         true => crate::peers::NotRun::Lost(why),
                         false => crate::peers::NotRun::Refused(why),
                     }
@@ -1833,6 +1837,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         peer.run(crate::proto::RunRequest {
                             machine,
                             at: position,
+                            sends_again: true,
                         }),
                     )
                     .await;
@@ -6571,6 +6576,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 peer.run(crate::proto::RunRequest {
                     machine: id.0.clone(),
                     at,
+                    sends_again: false,
                 }),
             )
             .await

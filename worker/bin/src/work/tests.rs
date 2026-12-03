@@ -215,7 +215,16 @@ impl crate::proto::workers_server::Workers for TakesPages {
         &self,
         request: Request<crate::proto::RunRequest>,
     ) -> Result<Response<crate::proto::RunAnswer>, Status> {
-        let machine = request.into_inner().machine;
+        let crate::proto::RunRequest {
+            machine,
+            sends_again,
+            ..
+        } = request.into_inner();
+        if (machine.contains("forgot-once") || machine.contains("lost-each-time")) && !sends_again {
+            return Err(Status::failed_precondition(
+                "the worker it moved from did not say it sends it again: it is not told it was lost",
+            ));
+        }
         if machine.contains("forgot-always") && !RUNS_NOW.lock().unwrap().contains(&machine) {
             return Err(Status::not_found(
                 "what was sent of it is not here any more: this worker started again",
@@ -4485,6 +4494,7 @@ async fn a_moving_machine_s_call_is_refused_once_the_worker_stops() {
         .send(crate::peers::Asking {
             asked: crate::peers::Asked::Run {
                 machine: "m".into(),
+                sends_again: false,
                 ran,
             },
             answer,
