@@ -384,8 +384,10 @@ message AttachRequest {
 message AttachAnswer {
   string attached = 1;
   // This attachment's number, never 0 and greater than any number answered
-  // before for the volume: a Detach names it to let go of this attachment
-  // and of no later one.
+  // before for the volume, also by this storage server before it was started
+  // again: a Detach names it to let go of this attachment and of no later
+  // one. A vmm that attaches a volume it has already keeps its link and is
+  // answered a new number, which supersedes the one it had.
   uint64 attachment = 2;
 }
 
