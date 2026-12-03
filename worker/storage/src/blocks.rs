@@ -573,11 +573,19 @@ impl crate::storage_server::Storage for Blocks {
         let names = |volumes: Vec<VolumeName>| -> Vec<String> {
             volumes.into_iter().map(String::from).collect()
         };
-        let mut attached: Vec<VolumeName> = locked(&self.inner.attached).keys().cloned().collect();
+        let poisoned = |poisoned: crate::engine::Poisoned| Status::internal(poisoned.to_string());
+        let mut attached: Vec<VolumeName> = self
+            .inner
+            .attached
+            .lock()
+            .map_err(|_| poisoned(crate::engine::Poisoned("attached volumes")))?
+            .keys()
+            .cloned()
+            .collect();
         attached.sort();
         Ok(Response::new(crate::ServingAnswer {
-            warm: names(self.inner.engine.warm_volumes()),
-            followed: names(self.inner.engine.followed_volumes()),
+            warm: names(self.inner.engine.warm_volumes().map_err(poisoned)?),
+            followed: names(self.inner.engine.followed_volumes().map_err(poisoned)?),
             attached: names(attached),
         }))
     }
@@ -622,6 +630,68 @@ impl crate::storage_server::Storage for Blocks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage_server::Storage as _;
+
+    struct Plenty;
+
+    impl vhost::Room for Plenty {
+        fn free(&self) -> std::io::Result<vhost::Free> {
+            Ok(vhost::Free {
+                free: 1 << 40,
+                total: 1 << 40,
+            })
+        }
+    }
+
+    fn poisoned<T: Send>(mutex: &Mutex<T>) {
+        std::thread::scope(|scope| {
+            let _ = scope
+                .spawn(|| {
+                    let _held = mutex.lock();
+                    panic!("a panic while the lock is held");
+                })
+                .join();
+        });
+        assert!(mutex.is_poisoned());
+    }
+
+    /// A storage server whose engine or attachments a panic left half
+    /// changed answers no list of what it serves, never an empty one: an
+    /// empty answer is the one that lets a rollout go on.
+    #[tokio::test]
+    async fn a_storage_server_with_a_poisoned_lock_does_not_say_it_serves_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let link = crate::link::Link::new();
+        let engine = crate::engine::Engine::new(crate::engine::EngineConfig {
+            node: crate::engine::NodeName::from("worker-test"),
+            local: directory.path().to_path_buf(),
+            pools: std::collections::HashMap::new(),
+            chunk: crate::engine::CHUNK,
+            segment: crate::engine::SEGMENT,
+            cluster: link,
+            pieces: 4,
+        })
+        .unwrap();
+        let blocks = Blocks::new(
+            engine.clone(),
+            vhost::Watcher::start(Arc::new(Plenty), vhost::BUDGET).unwrap(),
+            directory.path().join("vhost"),
+            1,
+        );
+        let answer = blocks
+            .serving(Request::new(crate::ServingRequest {}))
+            .await
+            .expect("answered")
+            .into_inner();
+        assert!(answer.warm.is_empty() && answer.followed.is_empty() && answer.attached.is_empty());
+        poisoned(&blocks.inner.attached);
+        let refused = blocks
+            .serving(Request::new(crate::ServingRequest {}))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Internal, "{refused:?}");
+        assert!(engine.warm_volumes().is_ok() && engine.followed_volumes().is_ok());
+    }
 
     #[test]
     fn the_serial_number_is_the_block_name_the_vmm_gives() {

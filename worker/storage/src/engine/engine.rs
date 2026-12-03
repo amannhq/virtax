@@ -187,15 +187,17 @@ impl Engine {
         waiting
     }
 
-    /// The volumes warm here, in order.
-    pub fn warm_volumes(&self) -> Vec<VolumeName> {
+    /// The volumes warm here, in order; none answered from a poisoned lock.
+    pub fn warm_volumes(&self) -> Result<Vec<VolumeName>, crate::engine::Poisoned> {
         let mut warm: Vec<VolumeName> = self
             .volumes
             .lock()
-            .map(|volumes| volumes.keys().cloned().collect())
-            .unwrap_or_default();
+            .map_err(|_| crate::engine::Poisoned("warm volumes"))?
+            .keys()
+            .cloned()
+            .collect();
         warm.sort();
-        warm
+        Ok(warm)
     }
 
     /// The layer the writes of `volume`, warm here, go to.

@@ -151,11 +151,18 @@ impl Engine {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The volumes open on another worker that this one follows, in order.
-    pub fn followed_volumes(&self) -> Vec<VolumeName> {
-        let mut followed: Vec<VolumeName> = self.followers().keys().cloned().collect();
+    /// The volumes open on another worker that this one follows, in order;
+    /// none answered from a poisoned lock.
+    pub fn followed_volumes(&self) -> Result<Vec<VolumeName>, crate::engine::Poisoned> {
+        let mut followed: Vec<VolumeName> = self
+            .followers
+            .lock()
+            .map_err(|_| crate::engine::Poisoned("followed volumes"))?
+            .keys()
+            .cloned()
+            .collect();
         followed.sort();
-        followed
+        Ok(followed)
     }
 
     pub(super) fn followed_layers(&self) -> BTreeSet<LayerName> {
