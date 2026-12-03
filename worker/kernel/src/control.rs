@@ -238,11 +238,12 @@ impl Control {
         from: u64,
         most: usize,
     ) -> io::Result<Result<Told, NoSuchRegion>> {
-        let mut runs = vec![abi::Pages::default(); most.max(1)];
+        let capacity = most.max(1);
+        let mut runs: Vec<abi::Pages> = Vec::with_capacity(capacity);
         let mut argument = abi::Written::zeroed();
         argument.region = region.encode();
         argument.runs = runs.as_mut_ptr().addr() as u64;
-        argument.capacity = runs.len() as u64;
+        argument.capacity = capacity as u64;
         argument.from = from;
         // SAFETY: the argument is the struct this ioctl takes and points at runs, which has room for capacity runs; both live through the call.
         unsafe { abi::written(self.0.as_raw_fd(), &mut *argument) }?;
@@ -256,7 +257,11 @@ impl Control {
             other => return Err(unknown(other)),
         }
         let count = usize::try_from(argument.count).map_err(|_| io::ErrorKind::InvalidData)?;
-        runs.truncate(count);
+        if count > capacity {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // SAFETY: the module wrote the first count runs, which fit in the capacity, and any bytes make a run.
+        unsafe { runs.set_len(count) };
         let next = (argument.next != u64::MAX).then_some(argument.next);
         Ok(Ok(Told {
             runs: runs.iter().map(Pages::decode).collect(),

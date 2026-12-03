@@ -4,15 +4,22 @@ const Region = @import("Region.zig");
 
 const E = kernel.E;
 
+/// The runs of written pages told to the caller, gathered here and copied
+/// to the caller only by `drain` and `finish`, with no lock held: a copy may
+/// fault on the caller's memory, and a fault on the region's mapping takes
+/// the bucket lock the pages are taken under.
 const Runs = struct {
     to: u64,
     capacity: u64,
     count: u64 = 0,
-    held: [256]abi.Pages = undefined,
+    held: [128]abi.Pages = undefined,
     pending: u64 = 0,
     start: u64 = 0,
     end: u64 = 0,
     failed: c_int = 0,
+
+    /// The most runs one word adds: 64 pages make at most 32 runs.
+    const per_word = 32;
 
     fn add(runs: *Runs, first: u64, count: u64) bool {
         if (runs.end != runs.start and first == runs.end) {
@@ -31,11 +38,18 @@ const Runs = struct {
     }
 
     fn keep(runs: *Runs) void {
-        runs.held[runs.pending] = .{ .from = runs.start * kernel.page_size, .size = (runs.end - runs.start) * kernel.page_size };
-        runs.pending += 1;
+        if (runs.pending == runs.held.len) {
+            runs.failed = -E.FAULT;
+        } else {
+            runs.held[runs.pending] = .{ .from = runs.start * kernel.page_size, .size = (runs.end - runs.start) * kernel.page_size };
+            runs.pending += 1;
+        }
         runs.start = 0;
         runs.end = 0;
-        if (runs.pending == runs.held.len) runs.flush();
+    }
+
+    fn drain(runs: *Runs) void {
+        if (runs.pending + per_word + 1 > runs.held.len) runs.flush();
     }
 
     fn flush(runs: *Runs) void {
@@ -73,6 +87,9 @@ const Streak = struct {
     }
 };
 
+/// Tells the runs of pages written since last asked, from `from` on, and
+/// write-protects them in place. With neither the module's lock nor a bucket
+/// lock held, and the region pinned so that it stays.
 pub fn list(region: *Region, from: u64, to: u64, capacity: u64, count: *u64, next: *u64) c_int {
     var runs = Runs{ .to = to, .capacity = capacity };
     var streak = Streak{};
@@ -101,6 +118,7 @@ pub fn list(region: *Region, from: u64, to: u64, capacity: u64, count: *u64, nex
             streak.include(region, word * 64 + @ctz(taken), word * 64 + 63 - @clz(taken));
         }
         kernel.lock.releaseBucket(region.table, bucket);
+        runs.drain();
     }
     if (!full) next.* = ~@as(u64, 0);
     streak.close(region);

@@ -127,15 +127,35 @@ fn mergeLayers(argument: *abi.Merge) c_int {
     return done(argument);
 }
 
+/// Finds the region under the module's lock and pins it, so that it is not
+/// removed, then tells its written pages without that lock: the runs are
+/// copied to the caller, which may fault on a region's mapping, and such a
+/// fault takes the module's lock when pages are put away.
 fn writtenPages(argument: *abi.Written) c_int {
-    const region = Region.find(&argument.region) orelse return failed(argument, .no_such_region);
+    kernel.lock.hold();
+    const region = Region.find(&argument.region) orelse {
+        kernel.lock.release();
+        return failed(argument, .no_such_region);
+    };
+    region.pin();
+    kernel.lock.release();
+    defer region.unpin();
     const answer = written.list(region, argument.from, argument.runs, argument.capacity, &argument.count, &argument.next);
     if (answer != 0) return answer;
     return done(argument);
 }
 
+/// Finds the layer under the module's lock and holds it, then tells its
+/// runs without that lock, as `writtenPages` does.
 fn holdsLayer(argument: *abi.Holds) c_int {
-    const layer = Layer.find(&argument.layer) orelse return failed(argument, .no_such_layer);
+    kernel.lock.hold();
+    const layer = Layer.find(&argument.layer) orelse {
+        kernel.lock.release();
+        return failed(argument, .no_such_layer);
+    };
+    layer.hold();
+    kernel.lock.release();
+    defer layer.put();
     argument.failure = .none;
     return runs.ofLayer(layer, argument.runs, argument.capacity, &argument.count);
 }
@@ -166,18 +186,19 @@ fn forgetLayer(argument: *abi.Forget) c_int {
     return done(argument);
 }
 
+/// Finds the region under the module's lock and pins it, so that it is not
+/// removed, then reads it without that lock: the pages are copied to the
+/// caller, which may fault on a region's mapping, and such a fault takes the
+/// module's lock when pages are put away.
 fn readPages(argument: *abi.Read) c_int {
     kernel.lock.hold();
     const region = Region.find(&argument.region) orelse {
         kernel.lock.release();
         return failed(argument, .no_such_region);
     };
-    const taken: ?*Memory = if (region.memory) |memory| (if (memory.isTaken()) memory else null) else null;
-    if (taken) |memory| {
-        memory.pin();
-        kernel.lock.release();
-    }
-    defer if (taken) |memory| memory.unpin() else kernel.lock.release();
+    region.pin();
+    kernel.lock.release();
+    defer region.unpin();
     const answer = read.pages(region, argument.from / kernel.page_size, argument.size / kernel.page_size, argument.buffer, argument.zeros, argument.capacity, &argument.count);
     if (answer != 0) return answer;
     return done(argument);
@@ -206,6 +227,8 @@ fn writePages(argument: *abi.Write) c_int {
 export fn virtax_control_ioctl(command: u32, argument: [*]u8) callconv(.c) c_int {
     if (command == abi.control.read) return readPages(@ptrCast(@alignCast(argument)));
     if (command == abi.control.write) return writePages(@ptrCast(@alignCast(argument)));
+    if (command == abi.control.written) return writtenPages(@ptrCast(@alignCast(argument)));
+    if (command == abi.control.holds) return holdsLayer(@ptrCast(@alignCast(argument)));
     kernel.lock.hold();
     defer kernel.lock.release();
     return switch (command) {
@@ -214,9 +237,7 @@ export fn virtax_control_ioctl(command: u32, argument: [*]u8) callconv(.c) c_int
         abi.control.@"export" => exportLayer(@ptrCast(@alignCast(argument))),
         abi.control.map => mapRegion(@ptrCast(@alignCast(argument))),
         abi.control.freeze => freezeRegion(@ptrCast(@alignCast(argument))),
-        abi.control.written => writtenPages(@ptrCast(@alignCast(argument))),
         abi.control.receive => receiveLayer(@ptrCast(@alignCast(argument))),
-        abi.control.holds => holdsLayer(@ptrCast(@alignCast(argument))),
         abi.control.remove => removeRegion(@ptrCast(@alignCast(argument))),
         abi.control.forget => forgetLayer(@ptrCast(@alignCast(argument))),
         abi.control.put_away => putAway(@ptrCast(@alignCast(argument))),
