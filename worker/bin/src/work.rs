@@ -5728,17 +5728,25 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let now = self.parts.cluster.state();
         let mut ordered: Vec<LayerName> = Vec::new();
         for (volume, live) in &lives {
-            let mut through = match now.volumes.get(volume) {
-                Some(found) => match found.live.as_ref() {
-                    Some(named) => steps(&found.frozen, lock(&self.lives).get(volume), named),
-                    None => Vec::new(),
-                },
-                None => Vec::new(),
+            let here = self.parts.link.heard.read(|heard| {
+                heard
+                    .frozen
+                    .get(volume)
+                    .or_else(|| heard.lives.get(volume))
+                    .cloned()
+            });
+            let through = match now.volumes.get(volume) {
+                Some(found) => held_steps(&found.frozen, found.live.as_ref(), here.as_ref(), live),
+                None => vec![live.clone()],
             };
-            if through.last() != Some(live) {
-                through.push(live.clone());
-            }
             for step in through {
+                while self
+                    .parts
+                    .link
+                    .heard
+                    .failure(&|order| matches!(order, Order::Freeze { volume: failed, live: made } if failed == volume && *made == step))
+                    .is_some()
+                {}
                 ordered.push(step.clone());
                 self.parts.link.order(Order::Freeze {
                     volume: volume.clone(),
@@ -7447,6 +7455,29 @@ fn runs_elsewhere_by_mistake(state: &State, id: &MachineId, phase: Phase) -> boo
 /// `here` and the state naming `frozen` below `named`: each layer after
 /// `here` in the chain, then `named`; only `named` when `here` is not in the
 /// chain or not known; none when `here` is `named`.
+/// The layers a machine held still freezes a volume to, in turn, ending
+/// with `own`: the steps from `here`, the layer its storage server last said
+/// it writes, through the state's chain, then `own`; only `own` when the
+/// storage server is ahead of the state, writing a layer the state names
+/// neither in its chain nor as its live one (a freeze the state has not
+/// applied yet).
+fn held_steps(
+    frozen: &[LayerName],
+    named: Option<&LayerName>,
+    here: Option<&LayerName>,
+    own: &LayerName,
+) -> Vec<LayerName> {
+    let mut through = match (named, here) {
+        (Some(named), Some(here)) if here != named && !frozen.contains(here) => Vec::new(),
+        (Some(named), here) => steps(frozen, here, named),
+        (None, _) => Vec::new(),
+    };
+    if through.last() != Some(own) {
+        through.push(own.clone());
+    }
+    through
+}
+
 fn steps(frozen: &[LayerName], here: Option<&LayerName>, named: &LayerName) -> Vec<LayerName> {
     if here == Some(named) {
         return Vec::new();
