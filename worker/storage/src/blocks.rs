@@ -285,7 +285,9 @@ impl Blocks {
         }
     }
 
-    async fn attach(&self, pid: Pid, volume: VolumeName, block: BlockName) -> Result<(), Refused> {
+    /// Serves `volume` to the vmm `pid` and answers the attachment's number:
+    /// its generation and one, so that it is never 0.
+    async fn attach(&self, pid: Pid, volume: VolumeName, block: BlockName) -> Result<u64, Refused> {
         let engine = self.inner.engine.clone();
         let warming = volume.clone();
         let disk = tokio::task::spawn_blocking(move || engine.warm(&warming))
@@ -300,7 +302,7 @@ impl Blocks {
         let earlier = {
             let mut attached = locked(&self.inner.attached);
             match attached.get(&volume) {
-                Some(attachment) if attachment.pid == pid => return Ok(()),
+                Some(attachment) if attachment.pid == pid => return Ok(attachment.generation + 1),
                 Some(_) => attached.remove(&volume),
                 None => None,
             }
@@ -359,14 +361,22 @@ impl Blocks {
                 watcher: Some(watcher),
             },
         );
-        tracing::info!(%volume, %pid, "attached");
-        Ok(())
+        tracing::info!(%volume, %pid, attachment = generation + 1, "attached");
+        Ok(generation + 1)
     }
 
-    async fn detach(&self, pid: Pid, volume: VolumeName) -> Result<(), Refused> {
+    /// Lets go of the attachment numbered `named` of `volume` (its current
+    /// one for 0), and answers whether a later attachment had superseded the
+    /// one named, which is then left as it is.
+    async fn detach(&self, pid: Pid, volume: VolumeName, named: u64) -> Result<bool, Refused> {
         let _changing = self.inner.changing.lock().await;
         let attachment = {
             let mut attached = locked(&self.inner.attached);
+            let current = attached.get(&volume).map(|attachment| attachment.generation + 1);
+            if named != 0 && current != Some(named) {
+                tracing::info!(%volume, %pid, named, ?current, "a detach of an attachment a later one superseded lets nothing go");
+                return Ok(true);
+            }
             match attached.get(&volume) {
                 Some(attachment) if attachment.pid == pid => attached.remove(&volume),
                 _ => None,
@@ -380,7 +390,7 @@ impl Blocks {
         if let Some(disk) = self.inner.engine.disk(&volume) {
             disk.log_chunks();
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -546,9 +556,10 @@ impl crate::storage_server::Storage for Blocks {
             Blocks::attach(self, pid, volume.clone(), block).await
         }
         .await;
-        attached.map_err(|refused| refused.status(&volume))?;
+        let attachment = attached.map_err(|refused| refused.status(&volume))?;
         Ok(Response::new(crate::AttachAnswer {
             attached: volume.into(),
+            attachment,
         }))
     }
 
@@ -557,14 +568,16 @@ impl crate::storage_server::Storage for Blocks {
         request: Request<crate::DetachRequest>,
     ) -> Result<Response<crate::DetachAnswer>, Status> {
         let volume = VolumeName::from(request.get_ref().volume.clone());
+        let named = request.get_ref().attachment;
         let detached = async {
             let pid = peer(&request)?;
-            Blocks::detach(self, pid, volume.clone()).await
+            Blocks::detach(self, pid, volume.clone(), named).await
         }
         .await;
-        detached.map_err(|refused| refused.status(&volume))?;
+        let superseded = detached.map_err(|refused| refused.status(&volume))?;
         Ok(Response::new(crate::DetachAnswer {
             detached: volume.into(),
+            superseded,
         }))
     }
 }

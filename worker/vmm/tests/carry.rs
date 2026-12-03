@@ -53,7 +53,10 @@ impl storage_server::Storage for StandIn {
             .expect("the lock is not poisoned")
             .attached
             .push(volume.clone());
-        Ok(Response::new(AttachAnswer { attached: volume }))
+        Ok(Response::new(AttachAnswer {
+            attached: volume,
+            ..Default::default()
+        }))
     }
 
     async fn detach(
@@ -66,7 +69,10 @@ impl storage_server::Storage for StandIn {
             .expect("the lock is not poisoned")
             .detached
             .push(volume.clone());
-        Ok(Response::new(DetachAnswer { detached: volume }))
+        Ok(Response::new(DetachAnswer {
+            detached: volume,
+            ..Default::default()
+        }))
     }
 }
 
