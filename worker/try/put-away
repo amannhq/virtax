@@ -1,0 +1,380 @@
+#!/bin/bash
+# The judge's put-away mode: a worker that puts machine memory away (the host module's file, beyond KEEP held in
+# memory), judged as a caller (vx and the control API) and from the worker itself (ssh, sudo -n, the read-only
+# `virtax-module-look held|regions` of the build, and the worker's log found through its systemd unit, never ps).
+#
+# Machines of its own on WORKER (worker-1 unless given), PUT_AWAY_MACHINES (4) of PUT_AWAY_MEMORY (20G), each running
+# put-away-inside.py: it fills PUT_AWAY_MEM_MB (18432) of its memory with a pattern, one record per page, then keeps
+# rewriting a share of the pages, and reads every page back on demand; any page not as written last is a failure.
+# Each cell below reads the writers' memory back after it ("memory as written"). The cells:
+#   a  more than KEEP written: the machines have written PUT_AWAY_WRITTEN (64 GiB) or more since their last freeze;
+#      held: in_memory <= KEEP and put_away > 0; per machine: away > 0 and held + away >= what it wrote since its
+#      last freeze (writers paused while it is read).
+#   b  one machine moved WORKER -> OTHER -> WORKER; on the arriving WORKER `held` is sampled every 100 ms (one loop
+#      on the worker itself) from the move's start to its end: in_memory <= KEEP at every sample; OTHER's log says
+#      "read region by region through the host module"; the rounds end with left_bytes <= PUT_AWAY_LEFT (64 MiB) and
+#      none stalled; the move was a switch, no point; the machine is in `regions` on WORKER after.
+#   c  a machine with pages away (A bytes) hibernated and woken: after the hibernation no entry for it, put_away down
+#      by A and room up by A within MARGIN; the hibernation's point ready; memory as written after the wake.
+#   d  a machine captured, its writer paused: the point ready; its held + away within its writer's last second (its
+#      rate, printed) of 0.
+#   e  at a quiet moment (writers paused, no move or capture in the last 2 s): put_away + room = FILE exactly; and
+#      once everything is removed (h): put_away = 0 and no machine in `regions`.
+#   f  (PUT_AWAY_RESTART=1) WORKER started again empty with a file of PUT_AWAY_SMALL_FILE (8G) and a keep of
+#      PUT_AWAY_SMALL_KEEP (4G): a machine of OTHER with more written than both moved to it is refused: during the
+#      move room reaches 0 and in_memory <= the small keep; OTHER's log calls the move off with "the destination's
+#      file is full" within PUT_AWAY_FULL_WITHIN (2 s, plus a second) of WORKER's first NoRoom; the machine is still
+#      on OTHER. Then WORKER is started again with its own settings.
+#   g  (PUT_AWAY_RESTART=1) WORKER's program started again with pages away (P bytes): its log says "the host module
+#      puts memory away already; its file is left as it is"; put_away within MARGIN of P after; the same machines in
+#      `regions`; memory as written.
+#   h  everything removed: in_memory 0, put_away 0, room = FILE, regions 0. A put_away above 0 with no region left
+#      is a fault of the module, said with that `held` line.
+# f and g restart WORKER's program, so they run only with PUT_AWAY_RESTART=1 and PUT_AWAY_RESTART_WITH: a command
+# the rollout provides, run as `$PUT_AWAY_RESTART_WITH WORKER FILE KEEP` (FILE and KEEP empty for the worker's own
+# settings), which starts WORKER's program again with them and returns once it serves.
+#
+# One line per cell, PASS or FAIL with its numbers; at the end PASS or FAIL. At the first failure the run stops, keeps
+# everything and pauses the machines (KEEP=1 keeps everything on success too).
+#
+# usage: put-away [WORKER] [OTHER]        (worker-1 and worker-0 unless given)
+# needs: vx (or VX=...), jq, ssh with sudo -n to both workers. It refuses to start beside machines it did not make
+# (alone.sh), and when WORKER's module answers no ABI 2.
+# PUT_AWAY_KEEP (34359738368), PUT_AWAY_MARGIN (536870912), PUT_AWAY_FILE (549755813888), PUT_AWAY_LOOK (the
+# worker's bin/virtax-module-look), PUT_AWAY_MACHINES, PUT_AWAY_MEMORY, PUT_AWAY_MEM_MB, PUT_AWAY_WRITTEN,
+# PUT_AWAY_LEFT, PUT_AWAY_FILL_WAIT (1800 s), PUT_AWAY_RESTART, PUT_AWAY_RESTART_WITH, PUT_AWAY_SMALL_FILE,
+# PUT_AWAY_SMALL_KEEP, PUT_AWAY_FULL_WITHIN, IMAGE, KEEP=1, JUDGE_SSH, WAIT (300).
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+a=${1:-worker-1}
+b=${2:-worker-0}
+vx=${VX:-vx}
+prefix=putaway
+state=$(mktemp -d /tmp/put-away.XXXXXX)
+network=""
+base=""
+keep=${PUT_AWAY_KEEP:-34359738368}
+margin=${PUT_AWAY_MARGIN:-536870912}
+file=${PUT_AWAY_FILE:-549755813888}
+count=${PUT_AWAY_MACHINES:-4}
+memory=${PUT_AWAY_MEMORY:-20G}
+mem_mb=${PUT_AWAY_MEM_MB:-18432}
+written_least=${PUT_AWAY_WRITTEN:-68719476736}
+left_most=${PUT_AWAY_LEFT:-67108864}
+. "$here/move-common.sh"
+inside=$(cat "$here/put-away-inside.py")
+points=()
+
+finish() {
+    local point
+    if [ "${KEEP:-0}" != 1 ] && [ ! -s "$state/failures" ]; then
+        for point in "${points[@]}"; do "$vx" point remove "$point" >/dev/null 2>&1; done
+    fi
+    cleanup
+}
+trap finish EXIT
+
+on_host() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "$2" </dev/null; }
+worker_dir() {
+    printf '%s' "exec=\$(systemctl show -p ExecStart --value virtax-worker-$1.service); config=\$(printf '%s' \"\$exec\" | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && dir=\$(dirname \"\$config\") && bin=\$(dirname \"\$(printf '%s' \"\$exec\" | grep -o 'path=[^ ;]*' | head -1 | cut -d= -f2)\")"
+}
+# What WORKER's host module holds: WHAT is held or regions; one line of JSON.
+look() {
+    local tool=${PUT_AWAY_LOOK:-}
+    on_host "$1" "$(worker_dir "$1"); sudo -n ${tool:-\$bin/virtax-module-look} $2"
+}
+num() { jq -r "$1 // 0" <<<"$2"; }
+# The key K of NAME's writer state.
+writer() { exec_in --timeout 30s "$(id_of "$1")" -- cat /putaway.state 2>/dev/null | tail -n 1; }
+kv() { grep -o "$1=[0-9]*" <<<"$2" | cut -d= -f2; }
+tell() { exec_in --timeout 30s "$(id_of "$1")" -- sh -c "echo $2 > /putaway.cmd" >/dev/null 2>&1; }
+cell() {
+    local name=$1 verdict=$2
+    shift 2
+    printf '%s %s | %s\n' "$name" "$verdict" "$*" | tee -a "$state/cells"
+    [ "$verdict" = PASS ] || failed "cell $name: $*"
+}
+stop_if_failed() {
+    [ -s "$state/failures" ] || return 0
+    say "the run stops at its first failure, keeping everything"
+    echo "FAIL"
+    cat "$state/failures"
+    exit 1
+}
+
+# Pauses NAME's writer and waits until it says so.
+paused() {
+    local until=$((SECONDS + 60))
+    tell "$1" pause
+    while [ $SECONDS -lt $until ]; do
+        [ "$(kv paused "$(writer "$1")")" = 1 ] && return 0
+        sleep 0.5
+    done
+    return 1
+}
+# Waits for NAME's read-back that was asked for (its writer paused): prints "verified bad".
+verified() {
+    local until=$((SECONDS + 900)) said pages
+    while [ $SECONDS -lt $until ]; do
+        said=$(writer "$1")
+        pages=$(kv pages "$said")
+        [ -n "$pages" ] && [ "$(kv verified "$said")" = "$pages" ] && { echo "$pages $(kv bad "$said")"; return 0; }
+        sleep 2
+    done
+    echo "- -"
+}
+# Reads back every machine of NAMES; a page not as written is a failure of cell WHAT. Leaves the writers paused.
+as_written() {
+    local what=$1 name read
+    shift
+    for name in "$@"; do
+        tell "$name" "verify"
+    done
+    for name in "$@"; do
+        read=$(verified "$name")
+        [ "$(awk '{ print $2 }' <<<"$read")" = 0 ] ||
+            failed "cell $what: $name's memory is not as written (pages read, bad: $read)"
+    done
+}
+resume_all() { local name; for name in "$@"; do tell "$name" resume; done; }
+
+make_ground
+held=$(look "$a" held) || { say "$a's virtax-module-look does not answer (PUT_AWAY_LOOK)"; exit 2; }
+[ "$(num .abi "$held")" = 2 ] || { say "$a's host module answers ABI $(num .abi "$held"), not 2: no put-away to judge"; exit 2; }
+say "put-away on $a (keep $keep, margin $margin, file $file), other $b; $a holds now: $held; notes in $state"
+
+names=()
+for n in $(seq 1 "$count"); do
+    make_machine "$prefix-$n" "$a" "$memory" "SEED=$((700 + n))" "MEM_MB=$mem_mb" DIRTY_PCT=2 && names+=("$prefix-$n")
+done
+[ ${#names[@]} = "$count" ] || stop_if_failed
+until=$((SECONDS + ${PUT_AWAY_FILL_WAIT:-1800}))
+for name in "${names[@]}"; do
+    until [ "$(kv filled "$(writer "$name")")" = 1 ]; do
+        [ $SECONDS -lt $until ] || { failed "$name: its writer has not filled its memory in time"; break; }
+        sleep 10
+    done
+done
+stop_if_failed
+
+# a
+for name in "${names[@]}"; do paused "$name" || failed "cell a: $name's writer does not pause"; done
+held=$(look "$a" held)
+regions=$(look "$a" regions)
+total=0
+per=()
+bad_a=()
+for name in "${names[@]}"; do
+    id=$(id_of "$name")
+    since=$(kv since_mark_bytes "$(writer "$name")")
+    total=$((total + ${since:-0}))
+    m_held=$(num ".machines[\"$id\"].held" "$regions")
+    m_away=$(num ".machines[\"$id\"].away" "$regions")
+    per+=("$name held=$m_held away=$m_away wrote=$since")
+    [ "$m_away" -gt 0 ] || bad_a+=("$name has nothing away")
+    [ $((m_held + m_away)) -ge "${since:-0}" ] || bad_a+=("$name holds $((m_held + m_away)) of the $since it wrote")
+done
+in_mem=$(num .in_memory "$held")
+away=$(num .put_away "$held")
+[ "$total" -ge "$written_least" ] || bad_a+=("only $total written, under $written_least")
+[ "$in_mem" -le "$keep" ] || bad_a+=("in_memory $in_mem over keep $keep")
+[ "$away" -gt 0 ] || bad_a+=("nothing put away")
+cell a "$([ ${#bad_a[@]} = 0 ] && echo PASS || echo FAIL)" "written $total; held $held; ${per[*]}${bad_a[*]:+; }${bad_a[*]}"
+as_written a "${names[@]}"
+resume_all "${names[@]}"
+stop_if_failed
+
+# b
+moving=${names[0]}
+id=$(id_of "$moving")
+move_once "$moving" "$b" b1 >/dev/null
+[ "$(on_of "$id")" = "$b" ] || failed "cell b: $moving did not move to $b"
+stop_if_failed
+samples=/tmp/put-away-samples.$$
+on_host "$a" "$(worker_dir "$a"); rm -f $samples $samples.stop; (while [ ! -e $samples.stop ]; do echo \"\$(date +%s.%N) \$(sudo -n ${PUT_AWAY_LOOK:-\$bin/virtax-module-look} held)\"; sleep 0.1; done > $samples 2>&1 < /dev/null &)"
+since=$(date -u +%Y-%m-%dT%H:%M:%S)
+line=$(move_once "$moving" "$a" b2)
+on_host "$a" "touch $samples.stop; sleep 0.3; cat $samples; rm -f $samples $samples.stop" >"$state/b-samples"
+src=$(lines_of "$b" "$id" "$since")
+most=$(awk '{ $1 = ""; print }' "$state/b-samples" | jq -s 'map(.in_memory // empty) | max // 0' 2>/dev/null)
+n_samples=$(grep -c '"in_memory"' "$state/b-samples")
+over=$(awk '{ $1 = ""; print }' "$state/b-samples" | jq -s --argjson keep "$keep" 'map(select((.in_memory // 0) > $keep)) | length' 2>/dev/null)
+left=$(grep "the move's rounds end" <<<"$src" | tail -1 | grep -o 'left_bytes=[0-9]*' | cut -d= -f2)
+bad_b=()
+[ "$(cut -f4 <<<"$line")" = moved ] || bad_b+=("the move back was $(cut -f4 <<<"$line"): $(cut -f8 <<<"$line")")
+[ "$(cut -f5 <<<"$line")" = switch ] || bad_b+=("the move back went $(cut -f5 <<<"$line"), not a switch")
+[ "${n_samples:-0}" -gt 0 ] || bad_b+=("no sample of held on $a")
+[ "${over:-1}" = 0 ] || bad_b+=("$over samples with in_memory over keep (most $most)")
+grep -q "read region by region through the host module" <<<"$src" || bad_b+=("$b's log does not say it read region by region through the host module")
+[ -n "$left" ] && [ "$left" -le "$left_most" ] || bad_b+=("the rounds ended with left_bytes ${left:-unknown}")
+grep -q "a round of the move stalled" <<<"$src" && bad_b+=("a round stalled")
+regions=$(look "$a" regions)
+jq -e --arg id "$id" '.machines[$id]' <<<"$regions" >/dev/null || bad_b+=("$moving is not in $a's regions after")
+cell b "$([ ${#bad_b[@]} = 0 ] && echo PASS || echo FAIL)" "move back: $(cut -f3-7 <<<"$line" | tr '\t' ' '); $n_samples samples, most in_memory $most; left_bytes $left${bad_b[*]:+; }${bad_b[*]}"
+paused "$moving"
+as_written b "$moving"
+tell "$moving" mark
+resume_all "$moving"
+stop_if_failed
+
+# c
+regions=$(look "$a" regions)
+sleeping=""
+for name in "${names[@]:1}"; do
+    [ "$(num ".machines[\"$(id_of "$name")\"].away" "$regions")" -gt 0 ] && { sleeping=$name; break; }
+done
+if [ -z "$sleeping" ]; then
+    cell c FAIL "no machine but the moved one has pages away to hibernate"
+else
+    for name in "${names[@]}"; do paused "$name"; done
+    id=$(id_of "$sleeping")
+    regions=$(look "$a" regions)
+    held0=$(look "$a" held)
+    put_a=$(num ".machines[\"$id\"].away" "$regions")
+    "$vx" machine hibernate "$id" --wait >/dev/null 2>&1 || failed "cell c: $sleeping is not hibernated"
+    held1=$(look "$a" held)
+    regions=$(look "$a" regions)
+    down=$(( $(num .put_away "$held0") - $(num .put_away "$held1") ))
+    up=$(( $(num .room "$held1") - $(num .room "$held0") ))
+    point=$(json machine get "$id" | jq -r '.point // .hibernated // empty' 2>/dev/null)
+    bad_c=()
+    jq -e --arg id "$id" '.machines[$id]' <<<"$regions" >/dev/null && bad_c+=("$sleeping is still in $a's regions")
+    [ $((down - put_a)) -le "$margin" ] && [ $((put_a - down)) -le "$margin" ] || bad_c+=("put_away went down by $down, not about $put_a")
+    [ $((up - put_a)) -le "$margin" ] && [ $((put_a - up)) -le "$margin" ] || bad_c+=("room went up by $up, not about $put_a")
+    if [ -n "$point" ]; then
+        timeout 300 "$vx" point wait "$point" >/dev/null 2>&1 || bad_c+=("the hibernation's point $point is not ready")
+    else
+        bad_c+=("vx machine get names no point of the hibernation")
+    fi
+    "$vx" machine wake "$id" --wait >/dev/null 2>&1 || bad_c+=("$sleeping does not wake")
+    cell c "$([ ${#bad_c[@]} = 0 ] && echo PASS || echo FAIL)" "away before $put_a; put_away down $down; room up $up; point ${point:--}${bad_c[*]:+; }${bad_c[*]}"
+    as_written c "$sleeping"
+    tell "$sleeping" mark
+    resume_all "${names[@]}"
+fi
+stop_if_failed
+
+# d
+captured=${names[$((count - 1))]}
+id=$(id_of "$captured")
+rate=$(kv rate_bytes "$(writer "$captured")")
+paused "$captured"
+point=$(json machine capture "$id" --name "$prefix-point" --label virtax.test=put-away | jq -r '.id // empty')
+[ -n "$point" ] && points+=("$point")
+bad_d=()
+[ -n "$point" ] && timeout 600 "$vx" point wait "$point" >/dev/null 2>&1 || bad_d+=("the point ${point:-(none)} is not ready")
+regions=$(look "$a" regions)
+own=$(( $(num ".machines[\"$id\"].held" "$regions") + $(num ".machines[\"$id\"].away" "$regions") ))
+[ "$own" -le "${rate:-0}" ] || bad_d+=("held + away is $own after the capture, over its writer's last second ($rate)")
+cell d "$([ ${#bad_d[@]} = 0 ] && echo PASS || echo FAIL)" "point ${point:--}; held + away $own; tolerance (the writer's rate) ${rate:-0}${bad_d[*]:+; }${bad_d[*]}"
+tell "$captured" mark
+resume_all "$captured"
+stop_if_failed
+
+# e, at a quiet moment
+for name in "${names[@]}"; do paused "$name"; done
+sleep 2
+held=$(look "$a" held)
+sum=$(( $(num .put_away "$held") + $(num .room "$held") ))
+cell e "$([ "$sum" = "$file" ] && echo PASS || echo FAIL)" "put_away + room = $sum, the file $file; $held"
+resume_all "${names[@]}"
+stop_if_failed
+
+restarted() {
+    local what=$1
+    shift
+    [ -n "${PUT_AWAY_RESTART_WITH:-}" ] || { failed "cell $what: PUT_AWAY_RESTART=1 without PUT_AWAY_RESTART_WITH"; return 1; }
+    $PUT_AWAY_RESTART_WITH "$@" || { failed "cell $what: $* was not started again"; return 1; }
+}
+
+if [ "${PUT_AWAY_RESTART:-0}" = 1 ]; then
+    # g, first, while the machines have pages away
+    held=$(look "$a" held)
+    before=$(num .put_away "$held")
+    listed=$(look "$a" regions | jq -r '.machines | keys | sort | join(",")')
+    since=$(date -u +%Y-%m-%dT%H:%M:%S)
+    for name in "${names[@]}"; do paused "$name"; done
+    if [ "$before" -gt 0 ] && restarted g "$a" "" ""; then
+        sleep 5
+        held=$(look "$a" held)
+        after=$(num .put_away "$held")
+        again=$(look "$a" regions | jq -r '.machines | keys | sort | join(",")')
+        said=$(on_host "$a" "$(worker_dir "$a"); sudo -n grep -a 'the host module puts memory away already' \"\$dir/worker.log\"" 2>/dev/null | sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$since" '$1 >= s' | tail -1)
+        bad_g=()
+        [ -n "$said" ] || bad_g+=("$a's log does not say the module puts memory away already")
+        [ $((after - before)) -le "$margin" ] && [ $((before - after)) -le "$margin" ] || bad_g+=("put_away $after after, $before before")
+        [ "$again" = "$listed" ] || bad_g+=("regions list $again after, $listed before")
+        cell g "$([ ${#bad_g[@]} = 0 ] && echo PASS || echo FAIL)" "put_away $before before, $after after; machines $again${bad_g[*]:+; }${bad_g[*]}"
+        as_written g "${names[@]}"
+    else
+        cell g FAIL "nothing was put away before the restart ($held), or the restart failed"
+    fi
+    resume_all "${names[@]}"
+    stop_if_failed
+
+    # f: the machines here go first, so that the worker starts again empty
+    for name in "${names[@]}"; do
+        id=$(id_of "$name")
+        "$vx" machine stop "$id" --force --wait >/dev/null 2>&1
+        "$vx" machine remove "$id" >/dev/null 2>&1
+    done
+    small_file=${PUT_AWAY_SMALL_FILE:-8G}
+    small_keep=${PUT_AWAY_SMALL_KEEP:-4G}
+    small_keep_bytes=$(numfmt --from=iec "$small_keep")
+    if restarted f "$a" "$small_file" "$small_keep"; then
+        big=$prefix-full
+        make_machine "$big" "$b" "$memory" SEED=799 "MEM_MB=$mem_mb" DIRTY_PCT=2
+        until=$((SECONDS + ${PUT_AWAY_FILL_WAIT:-1800}))
+        until [ "$(kv filled "$(writer "$big")")" = 1 ] || [ $SECONDS -ge $until ]; do sleep 10; done
+        id=$(id_of "$big")
+        on_host "$a" "$(worker_dir "$a"); rm -f $samples $samples.stop; (while [ ! -e $samples.stop ]; do echo \"\$(date +%s.%N) \$(sudo -n ${PUT_AWAY_LOOK:-\$bin/virtax-module-look} held)\"; sleep 0.1; done > $samples 2>&1 < /dev/null &)"
+        since=$(date -u +%Y-%m-%dT%H:%M:%S)
+        line=$(move_once "$big" "$a" f)
+        on_host "$a" "touch $samples.stop; sleep 0.3; cat $samples; rm -f $samples $samples.stop" >"$state/f-samples"
+        src=$(lines_of "$b" "$id" "$since")
+        dst=$(lines_of "$a" "$id" "$since")
+        full_at=$(grep -m1 -i "noroom\|no room" <<<"$dst" | awk '{ print $1 }')
+        off_at=$(grep "the destination's file is full" <<<"$src" | head -1 | awk '{ print $1 }')
+        room0=$(awk '{ $1 = ""; print }' "$state/f-samples" | jq -s 'map(select(.room == 0)) | length' 2>/dev/null)
+        most=$(awk '{ $1 = ""; print }' "$state/f-samples" | jq -s 'map(.in_memory // empty) | max // 0' 2>/dev/null)
+        bad_f=()
+        [ "$(cut -f4 <<<"$line")" = called-off ] || bad_f+=("the move was $(cut -f4 <<<"$line"), not called off")
+        [ "$(on_of "$id")" = "$b" ] || bad_f+=("$big is not on $b after")
+        [ "${room0:-0}" -gt 0 ] || bad_f+=("room never reached 0")
+        [ "${most:-0}" -le "$small_keep_bytes" ] || bad_f+=("in_memory reached $most, over the keep $small_keep_bytes")
+        if [ -n "$full_at" ] && [ -n "$off_at" ]; then
+            gap=$(python3 -I -c "import sys, datetime as d; f = lambda s: d.datetime.fromisoformat(s.rstrip('Z')[:26]); print((f(sys.argv[2]) - f(sys.argv[1])).total_seconds())" "$full_at" "$off_at")
+            awk -v g="$gap" -v w="${PUT_AWAY_FULL_WITHIN:-2}" 'BEGIN { exit !(g <= w + 1) }' || bad_f+=("called off ${gap} s after the first NoRoom")
+        else
+            bad_f+=("no NoRoom on $a (${full_at:-none}) or no 'the destination's file is full' on $b (${off_at:-none})")
+        fi
+        cell f "$([ ${#bad_f[@]} = 0 ] && echo PASS || echo FAIL)" "$(cut -f3-8 <<<"$line" | tr '\t' ' '); room 0 in ${room0:-0} samples; most in_memory $most; first NoRoom ${full_at:--}, called off ${off_at:--}${bad_f[*]:+; }${bad_f[*]}"
+        paused "$big"
+        as_written f "$big"
+    fi
+    restarted f "$a" "" "" || true
+    names=()
+    stop_if_failed
+fi
+
+# h, and e's drained half: every machine the run made goes
+while read -r id <&3; do
+    "$vx" machine stop "$id" --force --wait >/dev/null 2>&1
+    "$vx" machine remove "$id" >/dev/null 2>&1
+done 3< <(awk '$1 == "machine" { print $2 }' "$state/made")
+sleep 10
+held=$(look "$a" held)
+regions=$(look "$a" regions)
+bad_h=()
+[ "$(num .in_memory "$held")" = 0 ] || bad_h+=("in_memory $(num .in_memory "$held")")
+[ "$(num .put_away "$held")" = 0 ] || bad_h+=("put_away $(num .put_away "$held")$([ "$(num .regions "$held")" = 0 ] && echo " with no region left: a fault of the module")")
+[ "$(num .room "$held")" = "$file" ] || bad_h+=("room $(num .room "$held"), not the file $file")
+[ "$(num .regions "$held")" = 0 ] || bad_h+=("$(num .regions "$held") regions left")
+[ "$(jq -r '.machines | length' <<<"$regions")" = 0 ] || bad_h+=("machines in regions: $(jq -c '.machines | keys' <<<"$regions")")
+cell h "$([ ${#bad_h[@]} = 0 ] && echo PASS || echo FAIL)" "$held${bad_h[*]:+; }${bad_h[*]}"
+stop_if_failed
+echo
+cat "$state/cells"
+echo "notes in $state"
+echo "PASS"
