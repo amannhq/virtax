@@ -337,6 +337,141 @@ async fn a_call_of_an_earlier_attempt_lays_nothing_once_another_is_expected() {
     coming.end().await;
 }
 
+/// A round-1 call of a move's attempt that is called off while the call is
+/// still open lays nothing into the memory of the attempt expected next,
+/// even once that attempt made its regions under the same memory name and
+/// laid its round 0 there (03b1f89e laid it, over the newer page).
+#[tokio::test]
+async fn a_call_of_a_called_off_attempt_lays_nothing_into_the_next_attempts_memory() {
+    let mut coming = coming().await;
+    expect_attempt(&mut coming, "first").await;
+    let (chunks, stream) = tokio::sync::mpsc::channel(4);
+    let mut call = coming.client.clone();
+    let held = tokio::spawn(async move {
+        call.pages(tokio_stream::wrappers::ReceiverStream::new(stream))
+            .await
+    });
+    chunks
+        .send(page_chunk("first", true, 50, 0x51))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !laid_at(&coming, 50, 0x51) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first chunk is laid while its attempt is expected");
+    coming
+        .client
+        .forget(crate::proto::ForgetRequest {
+            attempt: "first".into(),
+            machine: "m".into(),
+            from: "worker-0".into(),
+        })
+        .await
+        .expect("the call-off is answered");
+    expect_attempt(&mut coming, "second").await;
+    let mut round_0 = page_chunk("second", true, 51, 0x60);
+    round_0.round = 0;
+    coming
+        .client
+        .pages(tokio_stream::iter(vec![round_0]))
+        .await
+        .expect("the next attempt's round 0 is held");
+    assert!(
+        laid_at(&coming, 51, 0x60),
+        "the next attempt's page is laid"
+    );
+    let _ = chunks.send(page_chunk("first", false, 51, 0x52)).await;
+    drop(chunks);
+    let ended = tokio::time::timeout(Duration::from_secs(5), held)
+        .await
+        .expect("the call ends")
+        .expect("the call's task ends");
+    assert!(ended.is_err(), "the called-off attempt's call fails");
+    assert!(
+        !laid_at(&coming, 51, 0x52),
+        "the called-off attempt's late chunk is not laid over the next attempt's page"
+    );
+    assert!(
+        laid_at(&coming, 51, 0x60),
+        "the next attempt's page stays as it sent it"
+    );
+    coming.end().await;
+}
+
+/// A call-off or a new attempt that comes while a chunk's write is stuck,
+/// as one stuck in the kernel would be, holds no runtime thread behind it:
+/// the call-off is answered and the new attempt is refused within
+/// [`laying::LAY_BOUND`], saying a chunk is still being laid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_stuck_write_holds_no_runtime_thread_behind_a_call_off_or_a_new_attempt() {
+    let mut coming = coming().await;
+    expect_attempt(&mut coming, "first").await;
+    let gate: crate::work::tests::Gate =
+        Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    coming.memory.0.lock().unwrap().gated_write = Some((60 * PAGE, Arc::clone(&gate)));
+    let (chunks, stream) = tokio::sync::mpsc::channel(4);
+    let mut call = coming.client.clone();
+    let held = tokio::spawn(async move {
+        call.pages(tokio_stream::wrappers::ReceiverStream::new(stream))
+            .await
+    });
+    chunks
+        .send(page_chunk("first", true, 60, 0x61))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let bound = crate::work::laying::LAY_BOUND + Duration::from_secs(3);
+    tokio::time::timeout(
+        bound,
+        coming.client.forget(crate::proto::ForgetRequest {
+            attempt: "first".into(),
+            machine: "m".into(),
+            from: "worker-0".into(),
+        }),
+    )
+    .await
+    .expect("the call-off is answered within the bound, not when the write ends")
+    .expect("the call-off is answered");
+    let refused = tokio::time::timeout(
+        bound,
+        coming.client.expect(crate::proto::ExpectRequest {
+            attempt: "second".into(),
+            machine: "m".into(),
+            from: "worker-0".into(),
+            built: None,
+        }),
+    )
+    .await
+    .expect("the new attempt is answered within the bound");
+    let status = refused.expect_err("the new attempt is refused while a chunk is still being laid");
+    assert!(
+        status.message().contains("still being laid"),
+        "it says why: {}",
+        status.message()
+    );
+    {
+        let (open, opened) = &*gate;
+        *open.lock().unwrap() = true;
+        opened.notify_all();
+    }
+    drop(chunks);
+    let ended = tokio::time::timeout(Duration::from_secs(5), held)
+        .await
+        .expect("the stuck call ends")
+        .expect("the call's task ends");
+    let status = ended.expect_err("the stuck call is not held");
+    assert_eq!(
+        status.code(),
+        tonic::Code::Unavailable,
+        "a call that ran out one of this worker's own bounds comes back as a stall, which the sender may send again, not as a refusal: {}",
+        status.message()
+    );
+    coming.end().await;
+}
+
 /// A part of an earlier attempt's last does not count as a part of the
 /// last of the attempt expected now.
 #[tokio::test]

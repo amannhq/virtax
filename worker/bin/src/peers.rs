@@ -85,7 +85,16 @@ pub struct Held {
 pub struct Pages {
     pub first: wire::PageChunk,
     pub rest: tonic::Streaming<wire::PageChunk>,
-    pub held: oneshot::Sender<Result<Held, String>>,
+    pub held: oneshot::Sender<Result<Held, NotHeld>>,
+}
+
+/// Why a call of a round's pages was not held here: refused, which the
+/// worker it comes from takes as it is, or stalled at one of this worker's
+/// own bounds, which a fresh connection may cure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotHeld {
+    Refused(String),
+    Stalled(String),
 }
 
 /// A moved machine runs here: microseconds from the call to it running, and
@@ -199,7 +208,10 @@ impl Workers for Peers {
         let held = written
             .await
             .map_err(|_| Status::unavailable("this worker stopped before it held the pages"))?
-            .map_err(Status::failed_precondition)?;
+            .map_err(|not| match not {
+                NotHeld::Refused(why) => Status::failed_precondition(why),
+                NotHeld::Stalled(why) => Status::unavailable(why),
+            })?;
         Ok(Response::new(wire::PagesHeld {
             machine,
             round,
