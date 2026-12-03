@@ -249,13 +249,13 @@ fn flow(tap: String, per_second: u64, stop: CancellationToken) {
 /// and a flow of datagrams to it), then holds it still and takes its state
 /// ROUNDS times, and says what each step took: the median and the largest.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "boots a machine from vhost-user disks with a net: needs root, KVM, VIRTAX_TRY_KERNEL, VIRTAX_TRY_ROOT and the tap VIRTAX_TRY_TAP with 10.99.0.1/24"]
+#[ignore = "boots a machine from vhost-user disks: needs root, KVM, VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT; with a net on VIRTAX_TRY_TAP (10.99.0.1/24) where /dev/vhost-net exists"]
 async fn what_holding_a_machine_still_and_taking_its_state_costs() {
     virtax_program::logs();
     let cpus = number("VIRTAX_TRY_CPUS", 2);
     let disks = number("VIRTAX_TRY_DISKS", 1).max(1);
     let busy = std::env::var("VIRTAX_TRY_BUSY").is_ok_and(|busy| busy == "1");
-    let tap = wanted("VIRTAX_TRY_TAP");
+    let tap = std::env::var("VIRTAX_TRY_TAP").ok();
     let directory = tempfile::tempdir().expect("a directory");
     let mut files = BTreeMap::new();
     let mut blocks = Vec::new();
@@ -318,10 +318,13 @@ async fn what_holding_a_machine_still_and_taking_its_state_costs() {
             first,
             rest: blocks,
         },
-        nets: vec![Net {
-            name: NetName::from("eth0"),
-            address: MachineAddress::from("10.99.0.2"),
-        }],
+        nets: tap
+            .iter()
+            .map(|_| Net {
+                name: NetName::from("eth0"),
+                address: MachineAddress::from("10.99.0.2"),
+            })
+            .collect(),
     };
     let fittings = Fittings {
         seen: None,
@@ -330,14 +333,18 @@ async fn what_holding_a_machine_still_and_taking_its_state_costs() {
             command_line: COMMAND_LINE.into(),
             initramfs: None,
         },
-        taps: [(
-            NetName::from("eth0"),
-            Tap {
-                tap: TapName::from(tap.clone()),
-                largest: Largest::USUAL,
-            },
-        )]
-        .into(),
+        taps: tap
+            .iter()
+            .map(|tap| {
+                (
+                    NetName::from("eth0"),
+                    Tap {
+                        tap: TapName::from(tap.clone()),
+                        largest: Largest::USUAL,
+                    },
+                )
+            })
+            .collect(),
         memory: None,
         files: Default::default(),
         state: None,
@@ -371,7 +378,9 @@ async fn what_holding_a_machine_still_and_taking_its_state_costs() {
             &format!("for i in $(seq {cpus}); do (while :; do :; done) & done"),
         )
         .await;
-        flow(tap.clone(), 20_000, stop.clone());
+        if let Some(tap) = &tap {
+            flow(tap.clone(), 20_000, stop.clone());
+        }
     }
     tokio::time::sleep(Duration::from_secs(2)).await;
     let mut all: BTreeMap<String, Vec<u128>> = BTreeMap::new();
@@ -410,7 +419,8 @@ async fn what_holding_a_machine_still_and_taking_its_state_costs() {
         })
         .collect();
     println!(
-        "\nvirtax-try: {cpus} processors, {disks} disks, one net, {}: median/largest us: {}",
+        "\nvirtax-try: {cpus} processors, {disks} disks, {} net, {}: median/largest us: {}",
+        if tap.is_some() { "one" } else { "no" },
         if busy { "busy" } else { "idle" },
         line.join(" ")
     );
