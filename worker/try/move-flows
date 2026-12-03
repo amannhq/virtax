@@ -102,7 +102,7 @@ make_machine() {
 }
 
 address_of() {
-    json machine get "$1" | jq -r '[.. | strings | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$"))][0] // empty'
+    json machine get "$1" | jq -r '[.shape.devices[]? | select(.kind == "net") | .address // empty][0] // empty'
 }
 
 # The flows: name, where its log is (a machine's id or - for this host), and the log.
@@ -122,15 +122,11 @@ judge_move() {
     t0=$(now)
     [ "$how" = paused ] && { "$vx" machine pause "$id" --wait >/dev/null 2>&1 || failed "move $n: flows-mover is not paused"; }
     if [ "$how" = plug ]; then
-        "$vx" machine move "$id" --to "$to" >/dev/null 2>&1 || failed "move $n: the move is refused"
-        local seen=""
-        for _ in $(seq 1 100); do
-            [ "$(json machine get "$id" | jq -r '.moving // empty')" = "$to" ] && { seen=1; break; }
-            sleep 0.05
-        done
-        if [ -z "$seen" ]; then
-            say "move $n: the move was over before a plug could be tried in it"
-            echo "move $n: not tried, the move was over first" >>"$state/plug"
+        local accepted
+        accepted=$(json machine move "$id" --to "$to" 2>&1) || failed "move $n: the move is refused: $(tr '\n' ' ' <<<"$accepted" | cut -c1-200)"
+        if [ "$(jq -r '.moving // empty' <<<"$accepted" 2>/dev/null)" != "$to" ]; then
+            say "move $n: the move was not seen under way, so no plug was tried in it"
+            echo "move $n: not tried, the move was not seen under way: $(tr '\n' ' ' <<<"$accepted" | cut -c1-200)" >>"$state/plug"
         elif answer=$("$vx" --json machine plug "$id" block extra "$extra" 2>&1); then
             failed "move $n: a disk was plugged into flows-mover while it moved: $(tr '\n' ' ' <<<"$answer" | cut -c1-200)"
             echo "move $n: TAKEN while moving" >>"$state/plug"
@@ -168,7 +164,7 @@ judge_move() {
     vmm="$(sed -E 's/.*how="([^"]*)".*/\1/' <<<"$made" | tr ' ' '-'):$(sed -nE 's/.*steps_us="([^"]*)".*/\1/p' <<<"$made" | tr ' ' ',')"
     [ -n "$made" ] || vmm=-
     row=$(printf '%s\t%s\t%s>%s\t%s\t%s\t%s' "$n" "$how" "$from" "$to" "$outcome" "$(field held_us "$switch")" "$vmm")
-    while read -r name where log; do
+    while read -r name where log <&3; do
         result=$(judged "$where" "$log" "$t0" "$t1")
         if ! jq -e . <<<"$result" >/dev/null 2>&1; then
             failed "move $n: the $name flow cannot be read: $result"
@@ -181,9 +177,9 @@ judge_move() {
             jq -e --argjson most "$gap_ms" '.longest_ms <= $most' <<<"$result" >/dev/null ||
                 failed "move $n $from>$to ($how): the $name flow answered nothing for $(jq -r .longest_ms <<<"$result") ms"
         fi
-    done < <(flow_list)
+    done 3< <(flow_list)
     printf '%s\t%s\n' "$row" "$why" >>"$state/moves.tsv"
-    say "move $n ($how) $from>$to: $outcome, held $(field held_us "$switch") us; $(cut -f8- <<<"$row" | tr '\t' ' ')"
+    say "move $n ($how) $from>$to: $outcome, held $(field held_us "$switch") us; $(cut -f7- <<<"$row" | tr '\t' ' ')"
 }
 
 cleanup() {
@@ -192,14 +188,17 @@ cleanup() {
     [ -e "$state/outside.pid" ] && on_host "$outside_ssh" "kill $(cat "$state/outside.pid")" >/dev/null 2>&1
     [ "${JUDGE_KEEP:-0}" = 1 ] && { say "kept: $(tr '\n' ' ' <"$state/made")"; return; }
     [ -n "${plugged:-}" ] && "$vx" machine unplug "$(id_of flows-mover)" block extra >/dev/null 2>&1
-    awk '$1 == "port" { print $2 }' "$state/made" | while read -r id; do "$vx" port release "$id" >/dev/null 2>&1; done
-    awk '$1 == "machine" { print $2 }' "$state/made" | while read -r id; do "$vx" machine remove "$id" >/dev/null 2>&1; done
+    while read -r id <&3; do "$vx" port release "$id" >/dev/null 2>&1; done 3< <(awk '$1 == "port" { print $2 }' "$state/made")
+    while read -r id <&3; do
+        "$vx" machine stop "$id" --force --wait >/dev/null 2>&1
+        "$vx" machine remove "$id" >/dev/null 2>&1 || say "not removed: machine $id"
+    done 3< <(awk '$1 == "machine" { print $2 }' "$state/made")
     sleep 5
-    awk '$1 == "disk" { print $2 }' "$state/made" | while read -r id; do "$vx" disk remove "$id" >/dev/null 2>&1; done
+    while read -r id <&3; do "$vx" disk remove "$id" >/dev/null 2>&1; done 3< <(awk '$1 == "disk" { print $2 }' "$state/made")
     [ -n "${base:-}" ] && "$vx" disk remove "$base" >/dev/null 2>&1
-    awk '$1 == "network" { print $2 }' "$state/made" | while read -r id; do
+    while read -r id <&3; do
         for _ in 1 2 3 4 5 6; do "$vx" network remove "$id" >/dev/null 2>&1 && break; sleep 5; done
-    done
+    done 3< <(awk '$1 == "network" { print $2 }' "$state/made")
 }
 trap cleanup EXIT
 
@@ -234,10 +233,10 @@ python3 -I "$here/move-flows.py" ask "${public%:*}" "${public##*:}" "$state/aske
 echo $! >"$state/asked.pid"
 sleep 10
 t=$(now)
-while read -r name where log; do
+while read -r name where log <&3; do
     result=$(judged "$where" "$log" "$(awk -v t="$t" 'BEGIN { print t - 8 }')" "$t")
     jq -e '.answers > 0' <<<"$result" >/dev/null 2>&1 || failed "the $name flow answers nothing before any move: $result"
-done < <(flow_list)
+done 3< <(flow_list)
 [ -s "$state/failures" ] && { say "the flows are not up; no move is judged"; cat "$state/failures"; exit 1; }
 say "flows up: inbound and the outside client through $public, east-west to $mover:7000, outbound to $outside"
 
