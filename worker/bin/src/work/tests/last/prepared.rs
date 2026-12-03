@@ -55,6 +55,7 @@ impl Coming {
             .run(crate::proto::RunRequest {
                 machine: "m".into(),
                 at: 1,
+                ..Default::default()
             })
             .await
             .expect("it runs");

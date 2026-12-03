@@ -354,6 +354,7 @@ async fn a_machine_whose_last_came_runs_before_this_worker_lets_go_of_its_mappin
         .run(crate::proto::RunRequest {
             machine: "m".into(),
             at: 1,
+            ..Default::default()
         })
         .await
         .expect("it runs");
@@ -377,6 +378,7 @@ async fn a_machine_whose_last_came_runs_on_being_told_with_the_memory_and_state_
         .run(crate::proto::RunRequest {
             machine: "m".into(),
             at: 1,
+            ..Default::default()
         })
         .await
         .expect("it runs")
@@ -439,6 +441,7 @@ async fn a_paused_machine_whose_last_came_stays_paused_when_it_is_told_to_run() 
         .run(crate::proto::RunRequest {
             machine: "m".into(),
             at: 1,
+            ..Default::default()
         })
         .await
         .expect("it is carried on");
@@ -676,6 +679,7 @@ async fn a_worker_that_started_again_after_a_machines_last_came_never_says_it_ru
         client.run(crate::proto::RunRequest {
             machine: "m".into(),
             at: coming.local.position(),
+            ..Default::default()
         }),
     )
     .await
@@ -824,10 +828,25 @@ async fn a_worker_that_lost_a_machines_last_runs_it_once_it_is_sent_again() {
         .unwrap();
     let mut client =
         crate::proto::workers_client::WorkersClient::new(virtax_program::unix_channel(at));
+    let refused = client
+        .run(crate::proto::RunRequest {
+            machine: "m".into(),
+            at: coming.local.position(),
+            sends_again: false,
+        })
+        .await
+        .expect_err("it does not run what it lost");
+    assert_eq!(
+        refused.code(),
+        tonic::Code::FailedPrecondition,
+        "a worker that did not say it sends again is only refused: {}",
+        refused.message()
+    );
     let lost = client
         .run(crate::proto::RunRequest {
             machine: "m".into(),
             at: coming.local.position(),
+            sends_again: true,
         })
         .await
         .expect_err("it does not run what it lost");
@@ -859,6 +878,7 @@ async fn a_worker_that_lost_a_machines_last_runs_it_once_it_is_sent_again() {
                 .run(crate::proto::RunRequest {
                     machine: "m".into(),
                     at: coming.local.position(),
+                    ..Default::default()
                 })
                 .await;
             if told.is_ok() {

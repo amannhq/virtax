@@ -231,6 +231,10 @@ message RunRequest {
   string machine = 1;
   // The position of the agreed change in the cluster's log.
   uint64 at = 2;
+  // The worker the machine moved from sends it again when told that what was
+  // sent of it is no longer here. Only to such a worker is that told (as
+  // NOT_FOUND); any other is refused as not run yet, as before.
+  bool sends_again = 3;
 }
 
 message RunAnswer {
