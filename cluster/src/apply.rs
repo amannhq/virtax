@@ -377,54 +377,86 @@ pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
     };
     match applied {
         Ok(answer) => {
-            public::settle_hosts(state);
-            settle_copies(state);
-            settle_unplaced(state);
-            fail_points(state);
-            stop_unstartable(state);
-            for machine in state.machines.iter().filter(|machine| stranded(machine)) {
-                tracing::error!(
-                    machine = machine.id,
-                    phase = ?machine.phase(),
-                    wanted = ?machine.wanted(),
-                    "a machine rests in a phase nothing carries it from to the one it is wanted in"
-                );
-            }
-            let waiting: HashSet<String> = state
-                .machines
-                .iter()
-                .filter(|machine| {
-                    machine.on.is_none()
-                        && matches!(machine.wanted(), Phase::Running | Phase::Paused)
-                })
-                .map(|machine| machine.id.clone())
-                .collect();
-            state
-                .asked_on
-                .retain(|machine, _| waiting.contains(machine));
-            let machines: HashSet<&str> = state
-                .machines
-                .iter()
-                .map(|machine| machine.id.as_str())
-                .collect();
-            let gone: Vec<String> = state
-                .called_off
-                .keys()
-                .filter(|machine| !machines.contains(machine.as_str()))
-                .cloned()
-                .collect();
-            for machine in gone {
-                state.called_off.remove(&machine);
-            }
-            for disk in state.disks.iter_mut().filter(|disk| disk.ready) {
-                disk.waiting = None;
-            }
-            pool::collect(state);
+            settle(state);
             Outcome::Done(answer)
         }
         Err(refusal) => Outcome::Refused(refusal),
     }
 }
+
+type Pass = fn(&mut proto::State);
+
+/// What follows every change that is applied, in order, each pass by its
+/// name.
+const SETTLE: [(&str, Pass); 10] = [
+    ("hosts", public::settle_hosts),
+    ("copies", settle_copies),
+    ("unplaced", settle_unplaced),
+    ("points", fail_points),
+    ("unstartable", stop_unstartable),
+    ("stranded", tell_stranded),
+    ("asked on", forget_asked_on),
+    ("called off", forget_called_off),
+    ("disks waiting", forget_disks_waiting),
+    ("pool", pool::collect),
+];
+
+fn settle(state: &mut proto::State) {
+    for (_, pass) in SETTLE {
+        pass(state);
+    }
+}
+
+fn tell_stranded(state: &mut proto::State) {
+    for machine in state.machines.iter().filter(|machine| stranded(machine)) {
+        tracing::error!(
+            machine = machine.id,
+            phase = ?machine.phase(),
+            wanted = ?machine.wanted(),
+            "a machine rests in a phase nothing carries it from to the one it is wanted in"
+        );
+    }
+}
+
+fn forget_asked_on(state: &mut proto::State) {
+    let waiting: HashSet<String> = state
+        .machines
+        .iter()
+        .filter(|machine| {
+            machine.on.is_none() && matches!(machine.wanted(), Phase::Running | Phase::Paused)
+        })
+        .map(|machine| machine.id.clone())
+        .collect();
+    state
+        .asked_on
+        .retain(|machine, _| waiting.contains(machine));
+}
+
+fn forget_called_off(state: &mut proto::State) {
+    let machines: HashSet<&str> = state
+        .machines
+        .iter()
+        .map(|machine| machine.id.as_str())
+        .collect();
+    let gone: Vec<String> = state
+        .called_off
+        .keys()
+        .filter(|machine| !machines.contains(machine.as_str()))
+        .cloned()
+        .collect();
+    for machine in gone {
+        state.called_off.remove(&machine);
+    }
+}
+
+fn forget_disks_waiting(state: &mut proto::State) {
+    for disk in state.disks.iter_mut().filter(|disk| disk.ready) {
+        disk.waiting = None;
+    }
+}
+
+#[cfg(test)]
+mod measure_tests;
 
 fn applied(state: &mut proto::State, change: Change) -> Applied {
     match change {
