@@ -384,7 +384,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let sending = async {
             let sent = tokio::time::timeout(
                 remaining(),
-                straight::send_last(&peer, reader, straight::units(&runs), &id.0, state.bytes),
+                straight::send_last(
+                    &peer,
+                    reader,
+                    straight::units(&runs),
+                    &id.0,
+                    state.bytes,
+                    self.takes_runs(to),
+                ),
             )
             .await;
             (sent, still.elapsed())

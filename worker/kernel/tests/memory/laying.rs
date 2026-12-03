@@ -342,13 +342,13 @@ fn faults_of_this_thread() -> u64 {
     assert_eq!(done, 0, "getrusage answers");
     // SAFETY: getrusage succeeded and filled it.
     let usage = unsafe { usage.assume_init() };
-    u64::try_from(usage.ru_minflt + usage.ru_majflt).unwrap()
+    u64::try_from(usage.ru_minflt + usage.ru_majflt).expect("faults are counted up from zero")
 }
 
 /// Lays `page` through the mapping at `address` as a move does: `bytes`, or
 /// zeros written over it.
 fn lay_page(address: &crate::mapping::Address, page: u64, bytes: Option<&[u8]>) {
-    let offset = usize::try_from(page * PAGE).unwrap();
+    let offset = usize::try_from(page * PAGE).expect("a page of the mapping");
     // SAFETY: the page lies inside the live mapping, which outlives the call.
     let start = unsafe { address.0.add(offset) };
     match bytes {

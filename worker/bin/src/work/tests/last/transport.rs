@@ -70,7 +70,12 @@ async fn how_fast_a_moves_last_and_rounds_travel_scattered_against_in_one_piece(
     let peer = peer_of(&coming);
     let memory = Patterned::new(64 * MIB);
     let mut figures = Vec::new();
-    for (shape, runs) in [("scattered", scattered()), ("contiguous", contiguous())] {
+    for (shape, runs, packed) in [
+        ("scattered, one run a chunk", scattered(), false),
+        ("contiguous, one run a chunk", contiguous(), false),
+        ("scattered, runs packed", scattered(), true),
+        ("contiguous, runs packed", contiguous(), true),
+    ] {
         let units = straight::units(&runs);
         let messages_hint = units.len();
         let started = Instant::now();
@@ -80,6 +85,7 @@ async fn how_fast_a_moves_last_and_rounds_travel_scattered_against_in_one_piece(
             units.clone(),
             "m",
             vec![9, 9],
+            packed,
         )
         .await
         .expect("the last is taken");
@@ -92,10 +98,26 @@ async fn how_fast_a_moves_last_and_rounds_travel_scattered_against_in_one_piece(
             "m",
             1,
             "",
+            packed,
         )
         .await
         .expect("the round is held");
         assert_eq!(round.data, SENT);
+        let laid = coming.memory.0.lock().unwrap().pages.clone();
+        for unit in straight::units(&runs) {
+            let at = usize::try_from(unit.at).unwrap();
+            let len = usize::try_from(unit.len).unwrap();
+            let found = laid
+                .iter()
+                .find(|((_, laid_at), _)| *laid_at == unit.at)
+                .map(|(_, bytes)| bytes.as_slice());
+            assert_eq!(
+                found,
+                Some(&memory.0[at..at + len]),
+                "{shape}: the pages at {at} are laid as sent"
+            );
+        }
+        coming.memory.0.lock().unwrap().pages.clear();
         figures.push(format!(
             "{shape}: units={messages_hint} last={last_took:?} ({:.0} MB/s, ready_us={ready_us}) round={:?} ({:.0} MB/s over {} calls)",
             mb_per_s(SENT, last_took),

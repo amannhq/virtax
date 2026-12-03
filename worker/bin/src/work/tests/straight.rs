@@ -301,7 +301,14 @@ async fn a_moving_machines_first_round_names_it_the_round_and_the_layer_its_page
             } else {
                 chunk.data.len() as u64
             };
-            chunk.at <= at && at < chunk.at + len && rounds(chunk.round)
+            let covered = match chunk.runs.is_empty() {
+                true => chunk.at <= at && at < chunk.at + len,
+                false => chunk
+                    .runs
+                    .iter()
+                    .any(|run| run.at <= at && at < run.at + run.len),
+            };
+            covered && rounds(chunk.round)
         })
     };
     let asked = memory.0.lock().unwrap().seen.clone();
@@ -478,7 +485,7 @@ async fn a_round_one_call_of_which_is_refused_ends_at_once_and_lets_the_machines
     }]);
     let sent = tokio::time::timeout(
         Duration::from_secs(10),
-        straight::send_round(&peer, Arc::clone(&memory), units, "m", 0, "m.l0"),
+        straight::send_round(&peer, Arc::clone(&memory), units, "m", 0, "m.l0", false),
     )
     .await
     .expect("a round with a refused call ends at once, not when the others give up");
@@ -562,4 +569,95 @@ fn a_page_with_any_one_byte_set_is_data() {
             "byte {set} of the second page set"
         );
     }
+}
+
+fn data_piece(at: u64, len: usize, byte: u8) -> straight::Piece {
+    straight::Piece::Data {
+        at,
+        data: bytes::Bytes::from(vec![byte; len]),
+    }
+}
+
+/// To a worker that does not say it takes runs, every piece goes alone, as
+/// an older worker reads it.
+#[test]
+fn a_worker_that_does_not_take_runs_gets_one_piece_a_chunk() {
+    let mut packer = straight::Packer::new(false);
+    let mut carried = Vec::new();
+    for page in 0..10u64 {
+        carried.extend(packer.push(data_piece(page * 8192, 4096, 1)));
+    }
+    carried.extend(packer.finish());
+    assert_eq!(carried.len(), 10);
+    assert!(carried.iter().all(|chunk| chunk.runs.is_empty()));
+}
+
+/// Scattered pages go together, up to the most data and the most runs a
+/// chunk carries, in order; a piece half as large as that goes alone, as it
+/// is, without a copy; zeros are only named.
+#[test]
+fn scattered_pieces_are_packed_into_chunks_of_runs_and_large_ones_go_alone() {
+    let mut packer = straight::Packer::new(true);
+    let mut carried = Vec::new();
+    let pages = straight::PACKED as u64 / 4096 + 3;
+    for page in 0..pages {
+        carried.extend(packer.push(data_piece(page * 8192, 4096, 2)));
+    }
+    carried.extend(packer.push(straight::Piece::Zeros {
+        at: 1 << 30,
+        len: 1 << 20,
+    }));
+    let large = bytes::Bytes::from(vec![3u8; straight::PACKED]);
+    let pointer = large.as_ptr();
+    carried.extend(packer.push(straight::Piece::Data {
+        at: 2 << 30,
+        data: large,
+    }));
+    carried.extend(packer.finish());
+    assert_eq!(
+        carried.len(),
+        3,
+        "{:?}",
+        carried
+            .iter()
+            .map(|chunk| chunk.runs.len())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(carried[0].runs.len(), straight::PACKED / 4096);
+    assert_eq!(carried[0].data.len(), straight::PACKED);
+    assert_eq!(carried[1].runs.len(), 4, "three pages and the zeros");
+    assert_eq!(carried[1].data.len(), 3 * 4096);
+    assert!(carried[1].runs[3].zeros && carried[1].runs[3].len == 1 << 20);
+    assert!(carried[2].runs.is_empty(), "the large piece goes alone");
+    assert_eq!(carried[2].at, 2 << 30);
+    assert_eq!(carried[2].data.as_ptr(), pointer, "and is not copied");
+    let mut runs = carried.iter().flat_map(|chunk| chunk.runs.iter());
+    let mut expected = 0..pages;
+    for run in runs.by_ref().take(pages as usize) {
+        assert_eq!(
+            run.at,
+            expected.next().unwrap() * 8192,
+            "the runs keep their order"
+        );
+    }
+}
+
+/// Nor do the runs of one chunk ever pass the most a chunk carries.
+#[test]
+fn a_chunk_never_carries_more_runs_than_the_most() {
+    let mut packer = straight::Packer::new(true);
+    let mut carried = Vec::new();
+    for page in 0..(straight::PACKED_RUNS as u64 * 2 + 1) {
+        carried.extend(packer.push(straight::Piece::Zeros {
+            at: page * 8192,
+            len: 4096,
+        }));
+    }
+    carried.extend(packer.finish());
+    assert_eq!(carried.len(), 3);
+    assert!(
+        carried
+            .iter()
+            .all(|chunk| chunk.runs.len() <= straight::PACKED_RUNS)
+    );
 }

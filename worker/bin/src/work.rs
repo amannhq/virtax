@@ -503,6 +503,9 @@ struct Shared<C, P> {
     /// Where the worker each disk of a machine moving here comes from let it
     /// go at the switch, until the disk is opened here from there.
     disks_left: Mutex<BTreeMap<VolumeName, disks::Left>>,
+    /// The workers that said, expecting a machine, that they take chunks of
+    /// several runs.
+    takes_runs: Mutex<BTreeSet<NodeName>>,
     silences: Silences,
     sent: Mutex<BTreeMap<PointId, Saved>>,
     guests: crate::services::Guests,
@@ -860,6 +863,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 move_way: virtax_cluster::configuration::MoveWay::default(),
                 cannot_release: AtomicBool::new(false),
                 disks_left: Mutex::new(BTreeMap::new()),
+                takes_runs: Mutex::new(BTreeSet::new()),
                 silences: Silences::default(),
                 sent: Mutex::default(),
                 guests: crate::services::Guests::default(),
@@ -5120,6 +5124,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     expected => break expected,
                 }
             };
+            if let Ok(answer) = &expected {
+                let mut taking = lock(&self.takes_runs);
+                match answer.get_ref().runs {
+                    true => taking.insert(to.clone()),
+                    false => taking.remove(to),
+                };
+            }
             if let Err(status) = expected {
                 let why = format!("{to} does not expect the machine: {}", status.message());
                 tracing::warn!(%id, %to, "the move is called off: {why}");
@@ -5310,6 +5321,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     straight::units(&runs),
                     &id.0,
                     taken.state.0.clone(),
+                    self.takes_runs(to),
                 ),
             )
             .await
@@ -5563,7 +5575,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let bound = straight::round_bound(bytes, rounds_began.elapsed());
             let sent = tokio::time::timeout(
                 bound,
-                straight::send_round(&peer, Arc::clone(&reader), units, &id.0, round, &over),
+                straight::send_round(
+                    &peer,
+                    Arc::clone(&reader),
+                    units,
+                    &id.0,
+                    round,
+                    &over,
+                    self.takes_runs(to),
+                ),
             )
             .await
             .map_err(|_| {

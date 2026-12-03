@@ -382,6 +382,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         })
     }
 
+    /// Whether worker `to` said it takes chunks of several runs.
+    pub(super) fn takes_runs(&self, to: &NodeName) -> bool {
+        lock(&self.takes_runs).contains(to)
+    }
+
     /// Whether the worker a machine moved from said where it let each of
     /// `volumes` go, so that each is taken over from there.
     pub(super) fn disks_left_here(&self, volumes: &[VolumeName]) -> bool {
