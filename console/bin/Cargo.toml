@@ -20,6 +20,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 virtax-client.workspace = true
 virtax-cluster.workspace = true
@@ -28,6 +29,7 @@ virtax-program = { workspace = true, features = ["otel"] }
 
 [dev-dependencies]
 serde_json.workspace = true
+tempfile.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
 virtax-control-api.workspace = true
