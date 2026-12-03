@@ -578,7 +578,16 @@ pub struct Module {
     reader: MoveReader,
     check: bool,
     put_away: bool,
+    /// Where each region is mapped, by the memory it is mapped into: what
+    /// laying through the module goes by.
+    placed: std::sync::Mutex<std::collections::HashMap<String, Vec<(u64, RegionName)>>>,
 }
+
+/// The put-away file of this worker had no room for the pages a machine's
+/// memory was laid with: they are not laid here.
+#[derive(Debug, thiserror::Error)]
+#[error("the put-away file of this worker is full: the machine's memory is not laid here")]
+pub struct PutAwayFull;
 
 pub use virtax_cluster::configuration::MoveReader;
 
@@ -692,6 +701,45 @@ impl Module {
         }
     }
 
+    /// Lays `len` bytes at `at` of the memory named `memory`, `data` or
+    /// zeros, through the host module's write, region by region, with no
+    /// mapping of the memory: a mapping takes the memory, which a vmm built
+    /// ahead has taken open, and a plain take seals it. A worker that puts
+    /// memory away lays this way, so that a lack of room in its file is
+    /// answered ([`PutAwayFull`]) instead of a fault that waits for it.
+    fn lay(&self, memory: &str, at: u64, len: u64, data: Option<&[u8]>) -> anyhow::Result<()> {
+        let regions = lock_placed(&self.placed)
+            .get(memory)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no region is mapped into the memory {memory} here"))?;
+        let control = control()?;
+        for (region, from, piece, done) in laid_pieces(&regions, memory, at, len)? {
+            let name = region_name(&region)?;
+            let laid = match data {
+                Some(data) => {
+                    let start = usize::try_from(done)?;
+                    let bytes = &data[start..start + usize::try_from(piece)?];
+                    control.write(&name, Bytes(from), bytes)?
+                }
+                None => control.write_zeros(
+                    &name,
+                    module::Pages {
+                        from: Bytes(from),
+                        size: Bytes(piece),
+                    },
+                )?,
+            };
+            match laid {
+                Ok(_) => {}
+                Err(module::WriteFailure::NoRoom(_)) => return Err(PutAwayFull.into()),
+                Err(failure) => {
+                    anyhow::bail!("the host module did not lay the memory {memory}: {failure}")
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn with_mapped<T>(
         &self,
         memory: &str,
@@ -726,6 +774,44 @@ fn region_name(name: &RegionName) -> anyhow::Result<module::RegionName> {
     Ok(module::RegionName::try_from(name.0.as_str())?)
 }
 
+/// The pieces `len` bytes at `at` of the memory named `memory` are laid in,
+/// its regions starting where `regions` says, in order: each piece's region,
+/// where in the region it starts, its length, and how far into the bytes it
+/// begins. Every piece is whole pages, as the host module lays.
+fn laid_pieces(
+    regions: &[(u64, RegionName)],
+    memory: &str,
+    at: u64,
+    len: u64,
+) -> anyhow::Result<Vec<(RegionName, u64, u64, u64)>> {
+    let mut pieces = Vec::new();
+    let mut done = 0;
+    while done < len {
+        let here = at + done;
+        let found = regions
+            .iter()
+            .rposition(|(start, _)| *start <= here)
+            .ok_or_else(|| anyhow::anyhow!("no region of the memory {memory} lies at {here}"))?;
+        let (start, region) = &regions[found];
+        let end = regions.get(found + 1).map_or(u64::MAX, |(next, _)| *next);
+        let piece = (len - done).min(end - here);
+        let from = here - start;
+        anyhow::ensure!(
+            from.is_multiple_of(PAGE) && piece.is_multiple_of(PAGE),
+            "{piece} bytes at {here} of the memory {memory} are not whole pages, and the host module lays whole pages only"
+        );
+        pieces.push((region.clone(), from, piece, done));
+        done += piece;
+    }
+    Ok(pieces)
+}
+
+fn lock_placed<T>(placed: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    placed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl From<module::Region> for Made {
     fn from(region: module::Region) -> Self {
         Self {
@@ -757,8 +843,13 @@ impl Memory for Module {
     }
 
     fn map(&self, region: &RegionName, into: &str, at: u64) -> anyhow::Result<()> {
-        let into = module::MemoryName::try_from(into)?;
-        control()?.map(&region_name(region)?, &into, Bytes(at))??;
+        let memory = module::MemoryName::try_from(into)?;
+        control()?.map(&region_name(region)?, &memory, Bytes(at))??;
+        let mut placed = lock_placed(&self.placed);
+        let regions = placed.entry(into.to_owned()).or_default();
+        regions.retain(|(_, known)| known != region);
+        regions.push((at, region.clone()));
+        regions.sort_by_key(|(at, _)| *at);
         Ok(())
     }
 
@@ -791,6 +882,9 @@ impl Memory for Module {
     }
 
     fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome> {
+        for regions in lock_placed(&self.placed).values_mut() {
+            regions.retain(|(_, known)| known != region);
+        }
         Ok(match control()?.remove(&region_name(region)?)? {
             Ok(_) => Outcome::Done,
             Err(module::RemoveFailure::NoSuchRegion(_)) => Outcome::Missing,
@@ -807,6 +901,9 @@ impl Memory for Module {
     }
 
     fn write(&self, memory: &str, at: u64, data: &[u8]) -> anyhow::Result<()> {
+        if self.put_away {
+            return self.lay(memory, at, data.len() as u64, Some(data));
+        }
         self.with_mapped(memory, |mapped| {
             let to = mapped.laying(at, data.len())?;
             // SAFETY: the range lies inside the live, writable mapping, and the source is a whole slice.
@@ -816,6 +913,9 @@ impl Memory for Module {
     }
 
     fn zero(&self, memory: &str, at: u64, len: u64) -> anyhow::Result<()> {
+        if self.put_away {
+            return self.lay(memory, at, len, None);
+        }
         let len = usize::try_from(len)?;
         self.with_mapped(memory, |mapped| {
             let to = mapped.laying(at, len)?;
@@ -1042,6 +1142,34 @@ mod tests {
             "{refused:#}"
         );
         assert!(module.reading_last("no-such-memory", &regions).is_err());
+    }
+
+    #[test]
+    fn a_machines_memory_is_laid_region_by_region_in_whole_pages() {
+        let regions = [
+            (0, RegionName::from("low")),
+            (8 * PAGE, RegionName::from("high")),
+        ];
+        assert_eq!(
+            laid_pieces(&regions, "m", 6 * PAGE, 4 * PAGE).unwrap(),
+            vec![
+                (RegionName::from("low"), 6 * PAGE, 2 * PAGE, 0),
+                (RegionName::from("high"), 0, 2 * PAGE, 2 * PAGE),
+            ],
+            "a run across two regions is laid in two pieces"
+        );
+        assert_eq!(
+            laid_pieces(&regions, "m", 9 * PAGE, PAGE).unwrap(),
+            vec![(RegionName::from("high"), PAGE, PAGE, 0)]
+        );
+        assert!(
+            laid_pieces(&regions, "m", 100, PAGE).is_err(),
+            "the host module lays whole pages only"
+        );
+        assert!(
+            laid_pieces(&[], "m", 0, PAGE).is_err(),
+            "no region, nothing laid"
+        );
     }
 
     #[test]

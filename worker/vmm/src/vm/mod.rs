@@ -514,6 +514,7 @@ struct Built {
     endings: UnboundedSender<Ending>,
     vcpus: Vec<kvm_ioctls::VcpuFd>,
     room: Room,
+    giver: Arc<memory::Giver>,
     steps: Steps,
 }
 
@@ -730,6 +731,7 @@ impl Built {
             endings,
             vcpus,
             room,
+            giver,
             steps,
         })
     }
@@ -815,8 +817,10 @@ impl Built {
             endings,
             vcpus,
             room,
+            giver,
             mut steps,
         } = self;
+        giver.seal()?;
         let size = shape.size;
         let reporting = shape.reporting;
         let kernel = matches!(fittings.boot, crate::fitting::Boot::Kernel { .. });
@@ -933,6 +937,7 @@ impl Prepared {
             return Err(NotRestored::NotAsBuilt(self.0.shape.clone()));
         }
         fits_here(state, self.0.shape.room.cpus).map_err(NotRestored::Failed)?;
+        self.0.giver.seal().map_err(NotRestored::Failed)?;
         let joined = lock(&self.0.root).join();
         if let Err(error) = joined {
             return Err(

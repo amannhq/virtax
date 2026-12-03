@@ -54,6 +54,19 @@ pub enum Giver {
 }
 
 impl Giver {
+    /// Seals the memory taken from the host module, so that nothing more is
+    /// laid into it while the machine runs: returns once no write into it is
+    /// in flight. Sealing again changes nothing; a memory not of the module
+    /// has nothing to seal.
+    pub fn seal(&self) -> anyhow::Result<()> {
+        if let Self::Release(memory) = self {
+            memory
+                .seal()
+                .context("the machine's memory cannot be sealed before it runs")?;
+        }
+        Ok(())
+    }
+
     pub fn give_back(&self, offset: u64, length: u64) -> u64 {
         match self {
             Self::Punch(file) => {
@@ -94,8 +107,17 @@ impl Giver {
     }
 }
 
+/// Takes the memory from the host module: open on a module of ABI 2 or
+/// later, so that the worker may go on laying the machine's memory into it
+/// with write() until the machine first runs ([`Giver::seal`]); plainly,
+/// sealed at once, on a module of ABI 1.
 fn module(name: &MemoryName, size: u64) -> anyhow::Result<(File, u64, Memory)> {
-    let memory = Memory::take(name)
+    let open = matches!(virtax_host_module::module_abi(), Ok(Some(abi)) if abi >= 2);
+    let taken = match open {
+        true => Memory::take_open(name),
+        false => Memory::take(name),
+    };
+    let memory = taken
         .with_context(|| format!("cannot reach the host module for the memory {name}"))?
         .map_err(|missing| anyhow::anyhow!("the host module has no memory {}", missing.memory))?;
     anyhow::ensure!(
