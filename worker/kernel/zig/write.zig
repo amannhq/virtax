@@ -1,4 +1,5 @@
 const kernel = @import("kernel.zig");
+const Away = @import("Away.zig");
 const Chain = @import("Chain.zig");
 const Region = @import("Region.zig");
 
@@ -57,6 +58,9 @@ pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, written: *u64
         }
         if (laid != 0) region.zap(index, laid);
         kernel.lock.releaseBucket(region.table, bucket);
+        // Pages laid past keep are put away by the away thread, which only a
+        // nudge wakes once it has nothing listed.
+        if (laid != 0 and Away.limited()) Away.nudge();
         if (buffer != 0) for (fresh[laid..copied]) |page| kernel.page.put(page);
         index += laid;
         kernel.page.resched();

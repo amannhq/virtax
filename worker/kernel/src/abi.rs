@@ -1,6 +1,8 @@
 pub const NAME_SIZE: usize = 64;
 pub const PATH_SIZE: usize = 4096;
 pub const MOST_LAYERS: usize = 64;
+/// The number of this ABI, as abi.h and abi.zig say it.
+pub const VERSION: u32 = 1;
 
 pub type Name = [u8; NAME_SIZE];
 pub type Path = [u8; PATH_SIZE];

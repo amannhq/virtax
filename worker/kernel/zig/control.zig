@@ -224,6 +224,10 @@ fn writePages(argument: *abi.Write) c_int {
     return done(argument);
 }
 
+/// What abi.zig says the ABI's number is, for the module's C side to compare
+/// with abi.h's before it loads.
+export const virtax_abi_version: u32 = abi.version;
+
 export fn virtax_control_ioctl(command: u32, argument: [*]u8) callconv(.c) c_int {
     if (command == abi.control.read) return readPages(@ptrCast(@alignCast(argument)));
     if (command == abi.control.write) return writePages(@ptrCast(@alignCast(argument)));

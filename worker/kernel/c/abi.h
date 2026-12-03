@@ -7,6 +7,13 @@
 #define VIRTAX_NAME_SIZE 64
 #define VIRTAX_NO_SUCH_MEMORY 5
 #define VIRTAX_KIND 'x'
+/*
+ * The number of this ABI: the ioctls and their structs, here, in abi.zig and
+ * in src/abi.rs, which must all say the same. Whoever changes any of them
+ * makes it one more in all three. The module will not load when abi.zig
+ * says another, and programs refuse a module whose number they do not know.
+ */
+#define VIRTAX_ABI 1
 
 struct virtax_open {
 	char layer[VIRTAX_NAME_SIZE];
