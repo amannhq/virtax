@@ -57,6 +57,15 @@ fn protectPart(context: *anyopaque, part: u32, parts: u32) callconv(.c) void {
     protect(frozen, first, last);
 }
 
+/// Pages between two writable runs that are protected with them rather than
+/// apart: one walk over a stretch costs less than one call per run.
+const bridged_pages = 64;
+
+/// Takes the `writable` bits of the words from `from` to `to` and
+/// write-protects and cleans those pages, a stretch at a time: a write then
+/// faults and copies up into the new own layer, while a read keeps its PTE
+/// on the page now frozen. Pages between runs of a stretch are read only and
+/// clean already, so protecting them changes nothing but the walk.
 fn protect(frozen: *Region, from: u64, to: u64) void {
     var start: u64 = 0;
     var end: u64 = 0;
@@ -65,21 +74,18 @@ fn protect(frozen: *Region, from: u64, to: u64) void {
         if (@atomicLoad(u64, &frozen.writable[word], .monotonic) == 0) continue;
         const bucket = Region.bucketOfWord(word);
         kernel.lock.holdBucket(frozen.table, bucket);
-        var bits = @atomicRmw(u64, &frozen.writable[word], .Xchg, 0, .monotonic);
+        const bits = @atomicRmw(u64, &frozen.writable[word], .Xchg, 0, .monotonic);
         kernel.lock.releaseBucket(frozen.table, bucket);
-        while (bits != 0) {
-            const at: u64 = @ctz(bits);
-            const first = word * 64 + at;
-            const ones: u64 = @ctz(~(bits >> @intCast(at)));
-            bits = if (at + ones >= 64) 0 else bits & ~(((@as(u64, 1) << @intCast(ones)) - 1) << @intCast(at));
-            if (end != start and first == end) {
-                end = first + ones;
-                continue;
-            }
-            if (end != start) frozen.zap(start, end - start);
-            start = first;
-            end = first + ones;
+        if (bits == 0) continue;
+        const first = word * 64 + @ctz(bits);
+        const last = word * 64 + 64 - @clz(bits);
+        if (end != start and first <= end + bridged_pages) {
+            end = last;
+            continue;
         }
+        if (end != start) frozen.protect(start, end - start);
+        start = first;
+        end = last;
     }
-    if (end != start) frozen.zap(start, end - start);
+    if (end != start) frozen.protect(start, end - start);
 }
