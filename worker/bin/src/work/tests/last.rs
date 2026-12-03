@@ -198,6 +198,7 @@ fn page(at: u64, byte: u8) -> crate::proto::PageChunk {
         over: String::new(),
         runs: Vec::new(),
         attempt: String::new(),
+        again: 0,
     }
 }
 

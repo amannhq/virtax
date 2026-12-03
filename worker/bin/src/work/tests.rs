@@ -163,6 +163,7 @@ impl crate::proto::workers_server::Workers for TakesPages {
                 over: String::new(),
                 runs: chunk.runs,
                 attempt: chunk.attempt,
+                again: chunk.again,
             });
         }
         Ok(Response::new(crate::proto::LastReady {
@@ -5479,6 +5480,7 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         triggered: None,
         still: None,
         attempt: String::new(),
+        again: 0,
     };
     hand.bring(None, std::slice::from_ref(&layer))
         .await

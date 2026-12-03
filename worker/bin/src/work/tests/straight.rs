@@ -450,6 +450,127 @@ impl crate::proto::workers_server::Workers for RefusesOne {
     }
 }
 
+/// A worker that takes the first chunk of each call of a round and then
+/// neither reads another nor answers, as a worker whose connection stopped
+/// being served does.
+struct TakesNothing(crate::peers::Peers);
+
+#[tonic::async_trait]
+impl crate::proto::workers_server::Workers for TakesNothing {
+    async fn expect(
+        &self,
+        request: Request<crate::proto::ExpectRequest>,
+    ) -> Result<Response<crate::proto::ExpectAnswer>, Status> {
+        self.0.expect(request).await
+    }
+
+    async fn bring(
+        &self,
+        request: Request<crate::proto::Coming>,
+    ) -> Result<Response<crate::proto::BringAnswer>, Status> {
+        self.0.bring(request).await
+    }
+
+    async fn forget(
+        &self,
+        request: Request<crate::proto::ForgetRequest>,
+    ) -> Result<Response<crate::proto::ForgetAnswer>, Status> {
+        self.0.forget(request).await
+    }
+
+    async fn pages(
+        &self,
+        request: Request<Streaming<crate::proto::PageChunk>>,
+    ) -> Result<Response<crate::proto::PagesHeld>, Status> {
+        let mut chunks = request.into_inner();
+        let _first = chunks.message().await?;
+        std::future::pending().await
+    }
+
+    async fn last(
+        &self,
+        request: Request<Streaming<crate::proto::LastChunk>>,
+    ) -> Result<Response<crate::proto::LastReady>, Status> {
+        self.0.last(request).await
+    }
+
+    async fn run(
+        &self,
+        request: Request<crate::proto::RunRequest>,
+    ) -> Result<Response<crate::proto::RunAnswer>, Status> {
+        self.0.run(request).await
+    }
+
+    async fn pushed(
+        &self,
+        request: Request<crate::proto::PushedRequest>,
+    ) -> Result<Response<crate::proto::PushedAnswer>, Status> {
+        self.0.pushed(request).await
+    }
+}
+
+#[tokio::test]
+async fn a_round_whose_other_worker_stops_taking_chunks_ends_stalled_within_seconds_naming_each_call()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let at = directory.path().join("worker-1.sock");
+    let stop = CancellationToken::new();
+    {
+        let (at, stop) = (at.clone(), stop.clone());
+        let (peers, _asked) = crate::peers::peers();
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(
+                    crate::proto::workers_server::WorkersServer::new(TakesNothing(peers)),
+                ),
+                &at,
+                stop,
+            )
+            .await
+        });
+    }
+    let peer = crate::proto::workers_client::WorkersClient::with_interceptor(
+        virtax_program::telemetry::grpc::traced_channel(
+            virtax_program::unix_channel(at),
+            crate::proto::METHODS,
+            virtax_program::telemetry::grpc::always_traced,
+        ),
+        virtax_cluster::proof::NodeProof::default().carry(),
+    );
+    let memory: Arc<dyn crate::memory::PagesOut> = Arc::new(crate::memory::Zeros);
+    let units = straight::units(&[Run {
+        at: 0,
+        len: 64 << 20,
+    }]);
+    let sent = tokio::time::timeout(
+        straight::NO_PROGRESS * 6,
+        straight::send_round(
+            std::slice::from_ref(&peer),
+            memory,
+            units,
+            "m",
+            1,
+            "",
+            false,
+            "",
+            0,
+        ),
+    )
+    .await
+    .expect("a round that makes no progress ends within its own bound, not the round's");
+    let error = sent.expect_err("the round is not held");
+    assert!(
+        error.is::<straight::Stalled>(),
+        "it ends stalled, which a fresh connection may cure: {error:#}"
+    );
+    let said = format!("{error:#}");
+    assert!(
+        said.contains("no progress") && said.contains("call 0 ") && said.contains("call 7 "),
+        "it names what each call was doing: {said}"
+    );
+    stop.cancel();
+}
+
 #[tokio::test]
 async fn a_round_one_call_of_which_is_refused_ends_at_once_and_lets_the_machines_memory_go() {
     let directory = tempfile::tempdir().unwrap();
@@ -494,6 +615,7 @@ async fn a_round_one_call_of_which_is_refused_ends_at_once_and_lets_the_machines
             "m.l0",
             false,
             "",
+            0,
         ),
     )
     .await

@@ -42,6 +42,12 @@ const ARRIVALS: Duration = Duration::from_secs(60);
 /// built ahead, before it takes and starts the machine instead.
 const PREPARING: Duration = Duration::from_secs(10);
 const RECEIVING: Duration = Duration::from_secs(60);
+/// How long a call of a round's pages may bring no chunk before it fails,
+/// saying so.
+#[cfg(not(test))]
+const CHUNK_BOUND: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const CHUNK_BOUND: Duration = Duration::from_secs(2);
 /// How long a worker a machine is handed over to waits for its view to have
 /// the machine's point kept, to bring its state ahead of the agreed move.
 const FETCHING_AHEAD: Duration = Duration::from_secs(10);
@@ -673,6 +679,9 @@ struct Hand<C, P> {
     /// The attempt of the move this work makes, named to the worker the
     /// machine moves to; empty when it makes no move.
     attempt: String,
+    /// How many times this move's rounds were sent again on a fresh
+    /// connection after one stalled.
+    again: u32,
 }
 
 fn raft_position(triggered: Option<&crate::triggers::Triggered>, at: u64) -> i64 {
@@ -1491,6 +1500,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             triggered: None,
             still: None,
             attempt: String::new(),
+            again: 0,
         };
         let (id, state) = (id.clone(), Arc::clone(state));
         slot.busy = Some(tokio::spawn(async move {
@@ -2526,34 +2536,58 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
         let memory = memory_name(&id);
         let made = started.elapsed();
+        let again = first.again;
+        tracing::info!(%id, round, again, made_us = made.as_micros(), "a call of a round's pages begins");
+        if again > 0 {
+            laying::begin_again(&self.attempt_of(&id), &first.attempt, again).await?;
+        }
         let mut laying = laying::Laying::start(
             Arc::clone(&self.parts.memory),
             memory,
             self.attempt_of(&id),
             first.attempt.clone(),
+            again,
         );
         let mut waited = Duration::ZERO;
+        let mut chunks = 0_u64;
         let mut next = Some(first);
-        loop {
-            let waiting = Instant::now();
-            let chunk = match next.take() {
-                Some(chunk) => chunk,
-                None => match rest.message().await? {
+        let taken = async {
+            loop {
+                let waiting = Instant::now();
+                let chunk = match next.take() {
                     Some(chunk) => chunk,
-                    None => break,
-                },
-            };
-            waited += waiting.elapsed();
-            laying
-                .lay(laying::Chunk {
-                    at: chunk.at,
-                    data: chunk.data,
-                    zeros: chunk.zeros,
-                    runs: chunk.runs,
-                })
-                .await?;
+                    None => match tokio::time::timeout(CHUNK_BOUND, rest.message()).await {
+                        Ok(Ok(Some(chunk))) => chunk,
+                        Ok(Ok(None)) => break,
+                        Ok(Err(status)) => {
+                            bail!("the call ended after {chunks} chunks: {}", status.message())
+                        }
+                        Err(_) => bail!(
+                            "no chunk came on the call for {} s, after {chunks} chunks",
+                            CHUNK_BOUND.as_secs()
+                        ),
+                    },
+                };
+                waited += waiting.elapsed();
+                chunks += 1;
+                laying
+                    .lay(laying::Chunk {
+                        at: chunk.at,
+                        data: chunk.data,
+                        zeros: chunk.zeros,
+                        runs: chunk.runs,
+                    })
+                    .await?;
+            }
+            anyhow::Ok(())
+        };
+        if let Err(error) = taken.await {
+            tracing::warn!(%id, round, again, waited_us = waited.as_micros(), took_us = started.elapsed().as_micros(), "a call of a round's pages ends with its pages not held: {error:#}");
+            return Err(error);
         }
-        let laying::Laid { bytes, took: laid } = laying.done().await?;
+        let laying::Laid { bytes, took: laid } = laying.done().await.inspect_err(|error| {
+            tracing::warn!(%id, round, again, "a call of a round's pages ends with its pages not held: {error:#}");
+        })?;
         let prepared = self
             .receiving
             .lock()
@@ -2920,11 +2954,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let memory = memory_name(&id);
         let state = Saved(first.state.clone());
         let attempt = first.attempt.clone();
+        if first.again > 0 {
+            laying::begin_again(&self.attempt_of(&id), &attempt, first.again).await?;
+        }
         let mut laying = laying::Laying::start(
             Arc::clone(&self.parts.memory),
             memory,
             self.attempt_of(&id),
             attempt.clone(),
+            first.again,
         );
         let mut next = Some(first);
         loop {
@@ -5342,6 +5380,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     ) -> anyhow::Result<()> {
         let point = PointId::from(fresh(&id.0));
         self.attempt = fresh(&id.0);
+        self.again = 0;
         self.drop_move_peer(id);
         self.progress(id, to, crate::progress::Step::Preparing);
         let built = self.as_built().await;
@@ -5580,6 +5619,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     taken.state.0.clone(),
                     self.takes(to),
                     &self.attempt,
+                    self.again,
                 ),
             )
             .await
@@ -5742,7 +5782,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let Some(peer) = self.parts.cluster.peer(to) else {
             return Ok(Rounds::none());
         };
-        let peers = self.move_clients(peer.clone(), to);
+        let mut peers = self.move_clients(peer.clone(), to);
         self.keep_move_peer(id, peers.clone());
         let memory = self.parts.memory.clone();
         let regions_before: Vec<(RegionName, u64)> = lock(&self.held)
@@ -5830,28 +5870,50 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let units = straight::units(&runs);
             let bytes: u64 = units.iter().map(|unit| unit.len).sum();
             let bound = straight::round_bound(bytes, rounds_began.elapsed());
-            let sent = tokio::time::timeout(
-                bound,
-                straight::send_round(
-                    &peers,
-                    Arc::clone(&reader),
-                    units,
-                    &id.0,
-                    round,
-                    &over,
-                    self.takes_runs(to),
-                    &self.attempt,
-                ),
-            )
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "round {round} of the machine's memory did not reach {to} within {:.0} s",
-                    bound.as_secs_f64()
+            tracing::info!(%id, %to, round, units = units.len(), bytes, bound_s = bound.as_secs(), again = self.again, "a round of the move begins");
+            let round_began = Instant::now();
+            let sent = loop {
+                let sending = tokio::time::timeout(
+                    bound.saturating_sub(round_began.elapsed()),
+                    straight::send_round(
+                        &peers,
+                        Arc::clone(&reader),
+                        units.clone(),
+                        &id.0,
+                        round,
+                        &over,
+                        self.takes_runs(to),
+                        &self.attempt,
+                        self.again,
+                    ),
                 )
-            })?
-            .with_context(|| format!("round {round} of the machine's memory did not reach {to}"))?;
+                .await
+                .map_err(|_| {
+                    anyhow!(
+                        "round {round} of the machine's memory did not reach {to} within {:.0} s",
+                        bound.as_secs_f64()
+                    )
+                })?;
+                match sending {
+                    Ok(sent) => break sent,
+                    Err(error) if error.is::<straight::Stalled>() && self.again == 0 => {
+                        let Some(fresh) = self.parts.cluster.peer(to) else {
+                            return Err(error.context(format!("round {round} stalled")));
+                        };
+                        tracing::warn!(%id, %to, round, "a round of the move stalled; its connections are closed and the round is sent again on fresh ones: {error:#}");
+                        self.again += 1;
+                        peers = self.move_clients(fresh, to);
+                        self.keep_move_peer(id, peers.clone());
+                    }
+                    Err(error) => {
+                        return Err(error.context(format!(
+                            "round {round} of the machine's memory did not reach {to}"
+                        )));
+                    }
+                }
+            };
             prepared = sent.prepared;
+            tracing::info!(%id, %to, round, "the host module is asked what the machine wrote since the round began");
             runs = written(&memory)?;
             let left: u64 = runs.iter().map(|run| run.len).sum();
             let next = straight::next(
