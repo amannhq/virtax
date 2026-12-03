@@ -587,6 +587,8 @@ struct Held {
     built: Option<vmm::AsBuilt>,
     /// How many times its machine's state was saved.
     saves: usize,
+    /// The shares its machine's processors were told to run, in order.
+    throttles: Vec<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -808,6 +810,18 @@ impl FakeVmm {
 
 #[tonic::async_trait]
 impl Vmm for FakeVmm {
+    async fn throttle(
+        &self,
+        request: Request<vmm::ThrottleRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        self.0
+            .lock()
+            .unwrap()
+            .throttles
+            .push(request.into_inner().share);
+        self.busy()
+    }
+
     async fn hold(
         &self,
         request: Request<vmm::HoldRequest>,
@@ -1327,6 +1341,22 @@ impl FakeProcesses {
 
     fn count(&self) -> usize {
         self.running.lock().unwrap().len()
+    }
+
+    /// The shares the vmm of `machine` was told its processors run, in order.
+    fn throttles(&self, machine: &str) -> Vec<f64> {
+        self.running
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, vmm)| vmm.0.lock().unwrap())
+            .filter(|held| {
+                held.holding
+                    .as_ref()
+                    .is_some_and(|(holding, _)| holding.id == machine)
+            })
+            .flat_map(|held| held.throttles.clone())
+            .collect()
     }
 
     fn ran(&self) -> usize {
@@ -2251,6 +2281,11 @@ async fn a_restarted_worker_finds_its_machines_and_spare_vmms_again() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(processes.count(), 3);
     assert_eq!(memory.0.lock().unwrap().regions.len(), 1);
+    assert_eq!(
+        processes.throttles("m"),
+        vec![1.0],
+        "a machine found again is let run freely, as a worker that stopped mid-move may have left it slowed"
+    );
 
     want(
         &local,
@@ -5504,6 +5539,7 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         still: None,
         attempt: String::new(),
         again: 0,
+        throttled: false,
     };
     hand.bring(None, std::slice::from_ref(&layer))
         .await

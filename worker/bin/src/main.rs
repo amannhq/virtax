@@ -751,6 +751,16 @@ async fn serve<C: cluster::Cluster>(
     .with_guests(guests)
     .with_longest(usize::try_from(own.longest())?)
     .with_move_way(own.move_way)
+    .with_stills(
+        nodes
+            .common()
+            .still_ms
+            .map(std::time::Duration::from_millis),
+        nodes
+            .common()
+            .still_at_most_ms
+            .map(std::time::Duration::from_millis),
+    )
     .with_landing(landing)
     .with_move_connections(own.move_connections)
     .with_library(

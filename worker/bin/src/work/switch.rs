@@ -11,8 +11,8 @@ use anyhow::{Context, anyhow, bail};
 use virtax_vmm as vmm;
 
 use super::{
-    Cluster, Hand, Leaving, MOVING_ON, Phase, Processes, STILL_AFTER, TELLING_RUN, disks, lock,
-    memory_name, redirect, refused, straight,
+    Cluster, Hand, Leaving, MOVING_ON, Phase, Processes, TELLING_RUN, disks, lock, memory_name,
+    redirect, refused, straight,
 };
 use crate::link::Order;
 use crate::names::*;
@@ -214,7 +214,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         disks: Option<disks::DisksTold>,
         carrying: redirect::Carrying,
     ) -> Switched {
-        let at_most = wanted.held_still_at_most.unwrap_or(STILL_AFTER);
+        let at_most = wanted.held_still_at_most.unwrap_or(self.still_at_most);
         let ready = match self
             .ready_to_switch(id, wanted, to, still, at_most, left, built, disks, carrying)
             .await
@@ -276,6 +276,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             still_us,
             "the move's switch, step by step"
         );
+        if ran.is_some() {
+            self.shared
+                .switched(held.saturating_sub(ready.last.saturating_sub(ready.saved)));
+        }
         let volumes: Vec<VolumeName> = wanted
             .disks
             .iter()
@@ -352,9 +356,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .await
                 .map_err(refused("pause"))?;
         }
+        self.unslow(id).await;
         self.shared
             .redirect(id, wanted, to, still + at_most, carrying)
             .await?;
+        let running = self
+            .running
+            .as_mut()
+            .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
         let state = running
             .orders
             .save(vmm::SaveRequest {})

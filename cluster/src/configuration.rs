@@ -395,6 +395,13 @@ pub struct Common {
     pub dead_after: Seconds,
     #[serde(default = "an_hour")]
     pub left_behind: Seconds,
+    /// How long a moving machine is held still for the switch, in
+    /// milliseconds: what the rounds aim at. 50 ms unless given.
+    pub still_ms: Option<u64>,
+    /// The longest a machine may be held still for a move before the switch
+    /// is called off, in milliseconds, when the move asks for no span of its
+    /// own. One second unless given.
+    pub still_at_most_ms: Option<u64>,
     pub telemetry: Option<virtax_program::telemetry::TelemetryConfig>,
 }
 

@@ -2,65 +2,259 @@ use super::super::straight::{self, Next, Piece, Run};
 use super::handover::{Peered, Recorded};
 use super::*;
 
+fn ran(round: u32, left: u64, before: Option<u64>, rate: f64, written: f64) -> straight::Ran {
+    straight::Ran {
+        round,
+        left,
+        before,
+        rate,
+        written,
+    }
+}
+
+const MS: Duration = Duration::from_millis(1);
+
 #[test]
 fn the_rounds_end_by_boxds_rule() {
-    let still = Duration::from_millis(50);
-    let fixed = Duration::from_millis(30);
+    let (still, rest, now) = (50 * MS, 30 * MS, Instant::now());
+    let next = |r: straight::Ran| straight::Ending::default().next(r, still, rest, 30, now);
     assert_eq!(
-        straight::next(0, 0, None, 1e9, still, fixed, 30),
+        next(ran(0, 0, None, 1e9, 0.0)),
         Next::Switch("nothing written")
     );
     assert_eq!(
-        straight::next(1, 10 << 20, Some(1 << 30), 1e9, still, fixed, 30),
+        next(ran(1, 10 << 20, Some(1 << 30), 1e9, 1e8)),
         Next::Switch("converged"),
         "10 MiB at 1 GB/s takes 10 ms, within the 20 ms the switch leaves"
     );
     assert_eq!(
-        straight::next(1, 100 << 20, Some(1 << 30), 1e9, still, fixed, 30),
+        next(ran(1, 100 << 20, Some(1 << 30), 1e9, 1e8)),
         Next::Round,
         "100 MiB at 1 GB/s takes 100 ms: another round"
     );
     assert_eq!(
-        straight::next(29, 100 << 20, None, 1e9, still, fixed, 30),
-        Next::Switch("most rounds")
-    );
-    assert_eq!(
-        straight::next(3, 95 << 20, Some(100 << 20), 1e9, still, fixed, 30),
-        Next::Switch("not converging"),
-        "from round 3, a round that shrank what is left by less than a tenth"
-    );
-    assert_eq!(
-        straight::next(2, 95 << 20, Some(100 << 20), 1e9, still, fixed, 30),
+        next(ran(2, 95 << 20, Some(100 << 20), 1e9, 1e9)),
         Next::Round,
         "before round 3 a round that shrank little is followed by another"
     );
 }
 
 #[test]
-fn the_rounds_aim_at_the_stillness_a_move_asked_for_when_it_is_shorter_than_the_configured_one() {
-    assert_eq!(straight::aim(None), straight::STILL);
+fn when_still_leaves_nothing_after_the_rest_the_last_may_take_its_floor() {
+    let now = Instant::now();
+    let mut ending = straight::Ending::default();
     assert_eq!(
-        straight::aim(Some(Duration::from_millis(20))),
-        Duration::from_millis(20)
+        ending.next(
+            ran(1, 8 << 20, Some(1 << 30), 1e9, 1e8),
+            50 * MS,
+            70 * MS,
+            30,
+            now
+        ),
+        Next::Switch("converged"),
+        "8 MiB at 1 GB/s takes 8 ms: within the 10 ms floor, though the rest alone is past still"
+    );
+    let mut ending = straight::Ending::default();
+    assert_eq!(
+        ending.next(
+            ran(1, 20 << 20, Some(1 << 30), 1e9, 1e8),
+            50 * MS,
+            70 * MS,
+            30,
+            now
+        ),
+        Next::Round,
+        "20 MiB takes 21 ms: past the floor, so not on a guess"
+    );
+}
+
+#[test]
+fn a_round_far_slower_than_the_ones_before_gets_one_more_round_before_anything_is_decided() {
+    let (still, rest, now) = (50 * MS, 30 * MS, Instant::now());
+    let mut ending = straight::Ending::default();
+    for round in 0..4 {
+        assert_eq!(
+            ending.next(
+                ran(round, 500 << 20, Some(600 << 20), 900e6, 300e6),
+                still,
+                rest,
+                30,
+                now
+            ),
+            Next::Round
+        );
+    }
+    assert_eq!(
+        ending.next(
+            ran(4, 500 << 20, Some(500 << 20), 143e6, 300e6),
+            still,
+            rest,
+            30,
+            now
+        ),
+        Next::Round,
+        "a sick round neither slows the machine nor ends the rounds"
+    );
+    assert_eq!(ending.share(), 1.0);
+    assert_eq!(
+        ending.next(
+            ran(5, 500 << 20, Some(500 << 20), 900e6, 300e6),
+            still,
+            rest,
+            30,
+            now
+        ),
+        Next::Slow(0.5),
+        "the round after, healthy and not converging, slows it"
+    );
+}
+
+#[test]
+fn a_machine_that_writes_faster_than_its_rounds_carry_is_slowed_in_steps_and_its_move_called_off_at_the_floor()
+ {
+    let (still, rest, now) = (50 * MS, 30 * MS, Instant::now());
+    let mut ending = straight::Ending::default();
+    for round in 0..3 {
+        assert_eq!(
+            ending.next(
+                ran(round, 2 << 30, Some(3 << 30), 900e6, 1500e6),
+                still,
+                rest,
+                30,
+                now
+            ),
+            Next::Round
+        );
+    }
+    let mut shares = Vec::new();
+    let mut round = 3;
+    let called_off = loop {
+        match ending.next(
+            ran(round, 2 << 30, Some(2 << 30), 900e6, 1500e6),
+            still,
+            rest,
+            30,
+            now,
+        ) {
+            Next::Slow(share) => shares.push(share),
+            Next::CallOff(why) => break why,
+            other => panic!("{other:?}"),
+        }
+        round += 1;
+    };
+    assert_eq!(
+        shares.first(),
+        Some(&0.3),
+        "it writes 1.5 GB/s against 0.9 carried: half of what is carried, 0.3"
+    );
+    assert!(
+        shares
+            .windows(2)
+            .all(|pair| pair[1] <= pair[0] / 2.0 + 1e-9),
+        "{shares:?}"
+    );
+    assert_eq!(shares.last(), Some(&straight::SHARE_FLOOR), "{shares:?}");
+    assert!(
+        called_off.starts_with(
+            "its rounds cannot close: it writes 1500 MB/s at share 0.10 against 900 MB/s carried"
+        ),
+        "{called_off}"
+    );
+}
+
+#[test]
+fn a_slowed_machine_whose_rounds_then_close_switches_without_being_slowed_further() {
+    let (still, rest, now) = (50 * MS, 30 * MS, Instant::now());
+    let mut ending = straight::Ending::default();
+    for round in 0..3 {
+        ending.next(
+            ran(round, 600 << 20, Some(700 << 20), 900e6, 900e6),
+            still,
+            rest,
+            30,
+            now,
+        );
+    }
+    assert_eq!(
+        ending.next(
+            ran(3, 600 << 20, Some(600 << 20), 900e6, 900e6),
+            still,
+            rest,
+            30,
+            now
+        ),
+        Next::Slow(0.5)
     );
     assert_eq!(
-        straight::aim(Some(Duration::from_secs(5))),
+        ending.next(
+            ran(4, 300 << 20, Some(600 << 20), 900e6, 450e6),
+            still,
+            rest,
+            30,
+            now
+        ),
+        Next::Round,
+        "slowed, what is left halves: the rounds go on, no further slowing"
+    );
+    assert_eq!(
+        ending.next(
+            ran(5, 10 << 20, Some(300 << 20), 900e6, 20e6),
+            still,
+            rest,
+            30,
+            now
+        ),
+        Next::Switch("converged")
+    );
+    assert_eq!(ending.share(), 0.5);
+}
+
+#[test]
+fn a_machine_kept_below_half_its_time_too_long_has_its_move_called_off() {
+    let (still, rest) = (50 * MS, 30 * MS);
+    let began = Instant::now();
+    let mut ending = straight::Ending::default();
+    for round in 0..3 {
+        ending.next(
+            ran(round, 600 << 20, Some(700 << 20), 900e6, 2000e6),
+            still,
+            rest,
+            30,
+            began,
+        );
+    }
+    assert!(matches!(
+        ending.next(ran(3, 600 << 20, Some(600 << 20), 900e6, 2000e6), still, rest, 30, began),
+        Next::Slow(share) if share < straight::SHARE_LOW
+    ));
+    assert_eq!(
+        ending.next(
+            ran(4, 500 << 20, Some(600 << 20), 900e6, 2000e6),
+            still,
+            rest,
+            30,
+            began + 2 * straight::LOW_AT_MOST
+        ),
+        Next::CallOff(String::from(
+            "its rounds cannot close: slowed below share 0.5 for more than 5 s, it writes 2000 MB/s at share 0.23 against 900 MB/s carried"
+        ))
+    );
+}
+
+#[test]
+fn the_rounds_aim_at_the_stillness_a_move_asked_for_when_it_is_shorter_than_the_configured_one() {
+    let configured = straight::STILL;
+    assert_eq!(straight::aim(configured, None), straight::STILL);
+    assert_eq!(straight::aim(configured, Some(20 * MS)), 20 * MS);
+    assert_eq!(
+        straight::aim(configured, Some(Duration::from_secs(5))),
         straight::STILL,
         "a longer span asked is a bound for the switch, not a longer aim"
     );
-    let still = straight::aim(Some(Duration::from_millis(35)));
     assert_eq!(
-        straight::next(
-            1,
-            10 << 20,
-            Some(1 << 30),
-            1e9,
-            still,
-            straight::SWITCH_FIXED,
-            30
-        ),
-        Next::Round,
-        "10 MiB at 1 GB/s takes 10 ms, more than the 5 ms that 35 ms leaves after the switch"
+        straight::aim(80 * MS, None),
+        80 * MS,
+        "the common configuration's aim"
     );
 }
 
