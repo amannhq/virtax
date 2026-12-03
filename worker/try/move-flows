@@ -204,6 +204,8 @@ cleanup() {
         for _ in 1 2 3 4 5 6; do "$vx" network remove "$id" >/dev/null 2>&1 && break; sleep 5; done
     done 3< <(awk '$1 == "network" { print $2 }' "$state/made")
 }
+. "$(dirname "$0")/alone.sh"
+alone_or_refuse move-flows "$vx" --json machine list
 trap cleanup EXIT
 
 for worker in "$a" "$b"; do

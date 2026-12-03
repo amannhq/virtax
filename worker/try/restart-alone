@@ -301,18 +301,11 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
-# Refuses to go on beside machines this run did not make: any machine on the cluster that is neither this run's nor
-# named in RA_ALLOWED stops it, and so does a machine list that cannot be read (the check fails closed).
+# Refuses to go on beside machines this run did not make (alone.sh): any machine on the cluster that is neither this
+# run's nor named in RA_ALLOWED stops it, and so does a machine list that cannot be read (the check fails closed).
+. "$(dirname "$0")/alone.sh"
 alone() {
-    local listed others
-    listed=$(json machine list 2>&1) || { say "refused: the cluster's machines cannot be listed: $(tr '\n' ' ' <<<"$listed" | cut -c1-200)"; return 1; }
-    others=$(jq -r --arg k "${run_label%%=*}" --arg v "${run_label#*=}" --arg allowed "$allowed" \
-        '(if type == "array" then . else .machines end) as $m | if ($m | type) != "array" then error("no list of machines") else
-            $m[] | select((.labels // {})[$k] != $v) | .name as $n | select(($allowed | contains(" " + $n + " ")) | not) | "\($n) (\(.id))" end' \
-        <<<"$listed" 2>&1) || { say "refused: the machine list cannot be read: $(tr '\n' ' ' <<<"$others" | cut -c1-200)"; return 1; }
-    [ -z "$others" ] && return 0
-    say "refused: machines this run did not make are on the cluster ($(grep -c . <<<"$others")): $(head -n 5 <<<"$others" | tr '\n' ' ')"
-    return 1
+    TRY_ALLOWED=$allowed alone_check restart-alone --mine "$run_label" json machine list
 }
 alone || exit 2
 

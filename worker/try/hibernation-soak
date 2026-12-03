@@ -990,6 +990,8 @@ forget() {
     done
 }
 
+. "$(dirname "$0")/alone.sh"
+alone_or_refuse hibernation-soak json machine list
 say "soak: $machines machines over ${workers[*]}, $minutes minutes, $actors actors, seed $seed, drains every ${drain_every} min; notes in $state"
 base=$(json disk from-image "$image" --name soak-image | jq -r .id)
 echo "disk $base soak-image" >>"$state/made"
