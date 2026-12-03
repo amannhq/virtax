@@ -275,6 +275,24 @@ pub(super) async fn hand_over_ending(
     })
     .await
     .expect("the move ends");
+    if ends_on == "worker-1" && name.starts_with("prepared") {
+        let volume = format!("{name}.root");
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if here
+                    .lock()
+                    .unwrap()
+                    .disks
+                    .iter()
+                    .any(|(what, of)| *what == "give up" && *of == volume)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
 
     let phases = processes
         .running

@@ -29,6 +29,7 @@ async fn a_move_to_a_worker_with_a_vmm_built_ahead_switches_as_one_change_with_n
         state,
         ..
     } = hand_over_named("prepared-m", Some(built())).await;
+    disk_orders_come_to(&here, "prepared-m", &["give up"]).await;
     let here = here.lock().unwrap();
     assert_eq!(
         here.released,
@@ -200,6 +201,26 @@ fn volume_of(machine: &str) -> String {
     format!("{machine}.root")
 }
 
+/// Waits until the disk orders of `machine` are `wanted`: those after the
+/// switch is agreed may be given just after the state shows the machine on
+/// the other worker.
+async fn disk_orders_come_to(here: &Arc<Mutex<Here>>, machine: &str, wanted: &[&str]) {
+    let came = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if disk_orders(&here.lock().unwrap(), machine) == wanted {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        came.is_ok(),
+        "the disk orders of {machine} are {:?}, not {wanted:?}",
+        disk_orders(&here.lock().unwrap(), machine)
+    );
+}
+
 fn disk_orders(here: &Here, machine: &str) -> Vec<&'static str> {
     here.disks
         .iter()
@@ -247,8 +268,7 @@ async fn a_moving_machines_disk_is_followed_from_round_0_and_handed_over_where_i
         }),
         "the live layer, its next batch and its newest checkpoint, as released"
     );
-    let here = here.lock().unwrap();
-    assert_eq!(disk_orders(&here, name), vec!["give up"]);
+    disk_orders_come_to(&here, name, &["give up"]).await;
     assert_eq!(
         state.machines[&MachineId::from(name)].on,
         Some("worker-1".into())
@@ -313,8 +333,7 @@ async fn a_switch_never_proposed_takes_its_disk_back_and_the_machine_runs_on_her
 async fn a_switch_agreed_unheard_and_refused_when_proposed_again_gives_its_disk_up() {
     let name = "prepared-reproposed";
     let Handed { here, state, .. } = hand_over_named(name, Some(built())).await;
-    let here = here.lock().unwrap();
-    assert_eq!(disk_orders(&here, name), vec!["give up"]);
+    disk_orders_come_to(&here, name, &["give up"]).await;
     assert_eq!(
         state.machines[&MachineId::from(name)].on,
         Some("worker-1".into())
