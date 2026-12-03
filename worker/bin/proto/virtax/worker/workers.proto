@@ -46,6 +46,10 @@ message ExpectRequest {
   // the vmm kept for it here is prepared as. Without it the machine is taken
   // and started at the carry-on, as before.
   virtax.vmm.AsBuilt built = 3;
+  // Which attempt of the move this is: a worker expecting the machine from
+  // the same worker under another attempt gives up what it made for that one
+  // and starts over. Empty from a worker that does not say.
+  string attempt = 4;
 }
 
 message ExpectAnswer {
@@ -114,6 +118,9 @@ message BringAnswer {
 message ForgetRequest {
   string machine = 1;
   string from = 2;
+  // The attempt called off: a worker expecting the machine under another
+  // attempt keeps it. Empty: whatever attempt it expects it under.
+  string attempt = 3;
 }
 
 message ForgetAnswer {

@@ -228,6 +228,7 @@ async fn a_move_called_off_after_its_vmm_was_built_ahead_ends_that_vmm() {
     coming
         .client
         .forget(crate::proto::ForgetRequest {
+            attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
         })

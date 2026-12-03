@@ -19,11 +19,16 @@ pub enum Asked {
         /// How the machine is built where it runs now, as its vmm there
         /// says: what the vmm kept for it here is built ahead as.
         built: Option<virtax_vmm::AsBuilt>,
+        /// Which attempt of the move this is; empty when the other worker
+        /// does not say.
+        attempt: String,
     },
     Bring(wire::Coming),
     Forget {
         machine: MachineId,
         from: NodeName,
+        /// The attempt called off; none for whatever attempt is expected.
+        attempt: Option<String>,
     },
     /// A round's pages from one sender: written by a task of their own, so
     /// that several senders write at once, and answered with what they held.
@@ -121,11 +126,13 @@ impl Workers for Peers {
             machine,
             from,
             built,
+            attempt,
         } = request.into_inner();
         self.ask(Asked::Expect {
             machine: machine.as_str().into(),
             from: from.as_str().into(),
             built,
+            attempt,
         })
         .await?;
         Ok(Response::new(wire::ExpectAnswer {
@@ -148,10 +155,15 @@ impl Workers for Peers {
         &self,
         request: Request<wire::ForgetRequest>,
     ) -> Result<Response<wire::ForgetAnswer>, Status> {
-        let wire::ForgetRequest { machine, from } = request.into_inner();
+        let wire::ForgetRequest {
+            machine,
+            from,
+            attempt,
+        } = request.into_inner();
         self.ask(Asked::Forget {
             machine: machine.as_str().into(),
             from: from.as_str().into(),
+            attempt: (!attempt.is_empty()).then_some(attempt),
         })
         .await?;
         Ok(Response::new(wire::ForgetAnswer { forgotten: machine }))

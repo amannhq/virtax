@@ -168,6 +168,7 @@ async fn coming_shaped(built: Option<vmm::AsBuilt>, shape: impl FnOnce(&mut Stat
     );
     client
         .expect(crate::proto::ExpectRequest {
+            attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
             built,
@@ -365,6 +366,7 @@ async fn a_move_called_off_after_its_last_leaves_nothing_here() {
     coming
         .client
         .forget(crate::proto::ForgetRequest {
+            attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
         })
@@ -401,5 +403,86 @@ async fn a_paused_machine_whose_last_came_stays_paused_when_it_is_told_to_run() 
         Phase::Paused
     );
     coming.ran_from_its_last();
+    coming.end().await;
+}
+
+impl Coming {
+    async fn expect_attempt(&mut self, attempt: &str) {
+        self.client
+            .expect(crate::proto::ExpectRequest {
+                machine: "m".into(),
+                from: "worker-0".into(),
+                built: None,
+                attempt: attempt.into(),
+            })
+            .await
+            .expect("the machine is expected");
+    }
+}
+
+/// A move asked again under another attempt, as after the worker it moves
+/// from was stopped in its rounds, starts over here: nothing the earlier
+/// attempt sent is kept, so a page the machine gave back since, which the new
+/// attempt does not send, is not left here as it was.
+#[tokio::test]
+async fn a_move_expected_again_under_another_attempt_keeps_nothing_of_the_earlier_one() {
+    let mut coming = coming().await;
+    coming.expect_attempt("first").await;
+    coming
+        .client
+        .pages(tokio_stream::iter(vec![page(0, 0xab)]))
+        .await
+        .expect("the pages are held");
+    coming.expect_attempt("second").await;
+    coming
+        .client
+        .pages(tokio_stream::iter(vec![page(4096, 0xcd)]))
+        .await
+        .expect("the pages are held");
+    {
+        let module = coming.memory.0.lock().unwrap();
+        assert!(
+            !module.pages.contains_key(&("virtax-m".to_owned(), 0)),
+            "the page the earlier attempt sent is not kept: {:?}",
+            module.pages.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            module.pages.get(&("virtax-m".to_owned(), 4096)),
+            Some(&vec![0xcd; 4096]),
+            "the new attempt's page is here"
+        );
+    }
+    coming.end().await;
+}
+
+/// A move's attempt called off after a newer attempt is expected leaves the
+/// newer one as it is; the same attempt expected again makes nothing more.
+#[tokio::test]
+async fn a_called_off_attempt_that_is_no_longer_expected_leaves_the_newer_one() {
+    let mut coming = coming().await;
+    coming.expect_attempt("second").await;
+    coming
+        .client
+        .pages(tokio_stream::iter(vec![page(0, 0xab)]))
+        .await
+        .expect("the pages are held");
+    coming.expect_attempt("second").await;
+    coming
+        .client
+        .forget(crate::proto::ForgetRequest {
+            machine: "m".into(),
+            from: "worker-0".into(),
+            attempt: "first".into(),
+        })
+        .await
+        .expect("the call-off is answered");
+    {
+        let module = coming.memory.0.lock().unwrap();
+        assert_eq!(
+            module.pages.get(&("virtax-m".to_owned(), 0)),
+            Some(&vec![0xab; 4096]),
+            "the attempt expected keeps what it was sent"
+        );
+    }
     coming.end().await;
 }
