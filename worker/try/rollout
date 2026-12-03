@@ -23,6 +23,8 @@
 #   --dry-run   print every command roll or back would run, on every host
 #   --module    roll a worker's host module too (only with nothing holding it)
 #   --beside    roll while machines this tool did not make run on staging
+#   --own=KEY=VALUE  set KEY to the TOML VALUE under [own] in each rolled
+#               worker's node.toml (the file is kept and put back on a failure)
 #
 # Hosts: worker-0 and worker-1 (the workers), ctl-0 (control, its console, and
 # the ingress node). Nothing of boxd's is touched: no reboot, no firewall or
@@ -50,12 +52,14 @@ firmware_sha256=dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624
 programs=(virtax-worker virtax-vmm virtax-control virtax-console virtax-ingress vx)
 
 dry_run="" module="" beside=""
+own_keys=()
 given=()
 for argument in "$@"; do
     case "$argument" in
     --dry-run) dry_run=1 ;;
     --module) module=module ;;
     --beside) beside=1 ;;
+    --own=*) own_keys+=("${argument#--own=}") ;;
     --*) echo "rollout: no flag $argument" >&2; exit 2 ;;
     *) given+=("$argument") ;;
     esac
@@ -293,6 +297,12 @@ status() {
 
 # --- roll ------------------------------------------------------------------------
 
+# The --own keys as arguments of a host call, quoted.
+own_args() {
+    local kv
+    for kv in "${own_keys[@]}"; do printf ' %q' "$kv"; done
+}
+
 # Runs one of the host functions below on a host, as root, or prints the
 # call with --dry-run (the functions themselves are printed once, first).
 on() {
@@ -300,7 +310,7 @@ on() {
     if [ -n "$dry_run" ]; then
         printf '  on %-9s %s\n' "$host:" "$call"
     else
-        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied unit_started worker_preflight worker_down worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
+        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied serving own_set unit_started worker_preflight worker_down worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
     fi
 }
 
@@ -327,6 +337,7 @@ print(struct.unpack("<5Q", buf)[4])')
 # What a roll onto SHA changes on this worker, read only.
 worker_plan() {
     local host=$1 node_dir=$2 sha=$3 module=$4
+    shift 4
     local new=/var/tmp/virtax-$sha bin=$node_dir/bin
     short() { sha256sum "$1" 2>/dev/null | cut -c1-12; }
     local pid
@@ -341,6 +352,11 @@ worker_plan() {
     printf '  %s: assets become the build'"'"'s (%s) with the libraries kept beside: %s\n' "$host" \
         "$(cd "$new/assets" && find . -type f | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -c1-12)" \
         "$(cd "$bin/assets/init" && ls -d [0-9a-f]* | cut -c1-12 | tr '\n' ' ')"
+    local kv now
+    for kv in "$@"; do
+        now=$(sed -n '/^\[own\]/,/^\[/p' "$node_dir/run/$host/worker/node.toml" | grep -E "^${kv%%=*}[[:space:]]*=" | cut -d= -f2- | sed 's/^ *//')
+        printf '  %s: [own] %s: %s -> %s (set by the roll)\n' "$host" "${kv%%=*}" "${now:-not set}" "${kv#*=}"
+    done
     printf '  %s: guest-bzImage %s, firmware.fd %s\n' "$host" "$(cmp -s "$new/guest-bzImage" "$bin/guest-bzImage" && echo same || echo replaced)" \
         "$(cmp -s "$new/firmware.fd" "$bin/firmware.fd" && echo same || echo replaced)"
 }
@@ -378,12 +394,19 @@ worker_down() {
 
 worker_swap() {
     local host=$1 node_dir=$2 sha=$3 module=$4
+    shift 4
     set -euo pipefail
     local new=/var/tmp/virtax-$sha bin=$node_dir/bin
     local kept
     kept=$bin/before-$sha-$(date -u +%Y%m%dT%H%M%SZ)
     mkdir -p "$kept"
     cp -a "$bin/virtax-worker" "$bin/virtax-vmm" "$bin/guest-bzImage" "$bin/firmware.fd" "$bin/virtax_host.ko" "$kept/"
+    if [ $# -gt 0 ]; then
+        local toml=$node_dir/run/$host/worker/node.toml
+        cp -a "$toml" "$kept/node.toml"
+        own_set "$toml" "$@"
+        echo "[own] in $host's node.toml now sets: $(for kv in "$@"; do printf '%s ' "${kv%%=*}"; done)(the file before is kept in $kept)"
+    fi
     local name
     for name in virtax-worker virtax-vmm; do install -m 0755 -o root -g root "$new/$name" "$bin/$name.new" && mv "$bin/$name.new" "$bin/$name"; done
     for name in guest-bzImage firmware.fd; do cmp -s "$new/$name" "$bin/$name" || install -m 0644 "$new/$name" "$bin/$name"; done
@@ -403,6 +426,31 @@ worker_swap() {
         echo "the host module on $host is now $(sha256sum "$bin/virtax_host.ko" | cut -c1-16) (srcversion $(cat /sys/module/virtax_host/srcversion))"
     fi
     echo "programs on $host replaced; the old ones are kept in $kept"
+}
+
+# On a worker: sets each KEY=VALUE (a TOML value) under [own] in the
+# worker's node.toml, in place of the key's line or as a new one; the file is
+# never printed.
+own_set() {
+    local file=$1
+    shift
+    python3 - "$file" "$@" <<'PYTHON'
+import sys
+path, wanted = sys.argv[1], [a.split("=", 1) for a in sys.argv[2:]]
+lines = open(path).read().split("\n")
+start = next(i for i, line in enumerate(lines) if line.strip() == "[own]")
+end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("[")), len(lines))
+for key, value in wanted:
+    line = "%s = %s" % (key, value)
+    at = next((i for i in range(start + 1, end) if lines[i].split("=", 1)[0].strip() == key), None)
+    if at is None:
+        last = max(i for i in range(start, end) if lines[i].strip())
+        lines.insert(last + 1, line)
+        end += 1
+    else:
+        lines[at] = line
+open(path, "w").write("\n".join(lines))
+PYTHON
 }
 
 # Starts UNIT with ARGV, as worker/try/demo/on-host's run_kept starts it but
@@ -503,6 +551,7 @@ worker_restore() {
     for name in virtax-worker virtax-vmm guest-bzImage firmware.fd; do
         cp -a "$kept/$name" "$bin/$name.restore" && mv "$bin/$name.restore" "$bin/$name"
     done
+    [ ! -e "$kept/node.toml" ] || cp -a "$kept/node.toml" "$node_dir/run/$host/worker/node.toml"
     if ! cmp -s "$kept/virtax_host.ko" "$bin/virtax_host.ko"; then
         rmmod virtax_host
         cp -a "$kept/virtax_host.ko" "$bin/virtax_host.ko"
@@ -515,6 +564,45 @@ worker_restore() {
     fi
     worker_up "$host" "$node_dir" "$sha" before
     echo "$host is back on the programs it had (kept in $kept)"
+}
+
+# On ctl-0: the program NAME started as NEW serves within 30 s: it is alive
+# and listens (control on 7400, the console where its --listen says, the
+# ingress node on any port), else this fails with its log's tail. Its pid
+# file in CWD is then written, as control/try/up and ingress/try/node name
+# them, for control/try/down and ingress/try/node down to go by.
+serving() {
+    local name=$1 new=$2 log=$3 cwd=$4 user=$5
+    shift 5
+    local port="" config="" previous="" argument
+    for argument in "$@"; do
+        [ "$previous" = --listen ] && port=${argument##*:}
+        [ "$previous" = --config ] && config=$argument
+        previous=$argument
+    done
+    case "$name" in virtax-control) port=7400 ;; virtax-ingress) port="" ;; esac
+    local listening=""
+    for _ in $(seq 300); do
+        [ -e "/proc/$new" ] || break
+        if ss -tlnp 2>/dev/null | grep "pid=$new," | grep -q "${port:+:$port }"; then listening=1; break; fi
+        sleep 0.1
+    done
+    if [ -z "$listening" ]; then
+        echo "$name ($new) $([ -e "/proc/$new" ] && echo "does not listen${port:+ on $port} within 30 s" || echo "ended after it started"); its log's tail:" >&2
+        tail -n 20 "$log" >&2
+        exit 1
+    fi
+    local pidfile=""
+    case "$name" in
+    virtax-control) pidfile=$cwd/${config%.toml}.pid ;;
+    virtax-console) pidfile=$cwd/console-${config#ctl-}; pidfile=${pidfile%.toml}.pid ;;
+    virtax-ingress) pidfile=$cwd/ingress.pid ;;
+    esac
+    if [ -n "$pidfile" ]; then
+        echo "$new" >"$pidfile"
+        chown "$user": "$pidfile"
+    fi
+    echo "$name serves: pid $new alive and listening${port:+ on $port}; ${pidfile:-no pid file} now says $new"
 }
 
 # On ctl-0: replaces one long-running program (control, its console, or the
@@ -559,6 +647,7 @@ program_roll() {
     [ -e "/proc/$new" ] || { echo "$name ended at once; its log: $log" >&2; tail -n 20 "$log" >&2; exit 1; }
     made_anew "$log" "$from"
     [ "$(sha256sum "/proc/$new/exe" | cut -d' ' -f1)" = "$(sha256sum "/var/tmp/virtax-$sha/$name" | cut -d' ' -f1)" ] || { echo "$name does not run ${sha:0:12}'s program" >&2; exit 1; }
+    serving "$name" "$new" "$log" "$cwd" "$user" "${args[@]}"
     echo "$name runs ${sha:0:12} (pid $new, was $pid), as $user in $cwd with ${#args[@]} arguments and its environment; the old program is kept at $kept"
 }
 
@@ -606,7 +695,30 @@ program_restore() {
     sleep 3
     [ -e "/proc/$new" ] || { echo "$name ended at once; its log: $log" >&2; tail -n 20 "$log" >&2; exit 1; }
     [ "$(sha256sum "/proc/$new/exe" | cut -d' ' -f1)" = "$(sha256sum "$exe.before-$sha" | cut -d' ' -f1)" ] || { echo "$name does not run the program kept from before" >&2; exit 1; }
+    serving "$name" "$new" "$log" "$cwd" "$user" "${args[@]}"
     echo "$name runs the program from before ${sha:0:12} again (pid $new) as $user in $cwd; the one rolled in is kept at $exe.after-$sha"
+}
+
+# On ctl-0 as its user: every kind of the cluster's state as `vx --json
+# <kind> list` into DIR (mode 700), with the vx of SHA; with AGAINST, each
+# compared byte for byte with the same file there, and any difference fails
+# naming both files. The lists hold no secret values.
+state_lists() {
+    local sha=$1 dir=$2 against=${3:-}
+    set -uo pipefail
+    # shellcheck disable=SC1090 # ctl-0's operator environment
+    source ~/virtax-env >/dev/null 2>&1
+    local vx=/var/tmp/virtax-$sha/vx kind differ=""
+    mkdir -p "$dir" && chmod 700 "$dir"
+    for kind in machine disk point network port gateway host zone certificate issuer range key registry-credential host-service guest-service; do
+        timeout 60 "$vx" --json "$kind" list >"$dir/$kind.json" 2>"$dir/$kind.err" || { echo "vx $kind list failed: $(head -c 300 "$dir/$kind.err")" >&2; return 1; }
+        if [ -n "$against" ] && ! cmp -s "$against/$kind.json" "$dir/$kind.json"; then
+            echo "the cluster's $kind list differs after the roll: $against/$kind.json and $dir/$kind.json" >&2
+            differ=1
+        fi
+    done
+    [ -z "$against" ] || [ -n "$differ" ] || echo "the cluster's state lists are byte for byte the same after the roll (15 kinds, in $dir)"
+    [ -z "$differ" ]
 }
 
 # One step of a first-check, on ctl-0 as its user (vx reads ~/virtax-env
@@ -833,6 +945,7 @@ program_up() {
     sleep 3
     [ -e "/proc/$new" ] || { echo "$name ended at once; its log: $log" >&2; tail -n 20 "$log" >&2; exit 1; }
     made_anew "$log" "$from"
+    serving "$name" "$new" "$log" "$cwd" "$user" "${args[@]}"
     echo "$name runs ${sha:0:12} (pid $new) as $user in $cwd with ${#args[@]} arguments and the environment it had; the old program is kept at $exe.before-$sha"
 }
 
@@ -985,13 +1098,13 @@ roll() {
     if [ -n "$dry_run" ]; then
         printf '\n----- what changes -----\n'
         for node in "${rolling[@]}"; do
-            ssh "$node" "sudo bash -s" <<<"$(declare -f worker_plan); worker_plan $node $node_dir $sha '$module'"
+            ssh "$node" "sudo bash -s" <<<"$(declare -f worker_plan); worker_plan $node $node_dir $sha '$module'$(own_args)"
         done
         if [ -n "$cluster_order" ]; then
             ssh "$control_host" "sudo bash -s" <<<"$(declare -f pids_named); for name in virtax-control virtax-console virtax-ingress; do pid=\$(pids_named \$name | tail -n 1); printf '  ctl-0: %s %s -> %s, same command line, directory, user and environment\n' \$name \"\$(sha256sum /proc/\$pid/exe | cut -c1-12)\" \"\$(sha256sum /var/tmp/virtax-$sha/\$name | cut -c1-12)\"; done"
         fi
         printf '\n----- the host functions each call below runs, as root over ssh -----\n'
-        declare -f pids_named made_anew started_as keep_copied unit_started worker_preflight worker_down worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight
+        declare -f pids_named made_anew started_as keep_copied serving own_set unit_started worker_preflight worker_down worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight
         printf '\n----- and on ctl-0, as its user, each first-check step -----\n'
         declare -f fc_remote
         printf '\n----- the calls, in order -----\n'
@@ -1023,6 +1136,13 @@ roll() {
         for node in "${rolling[@]}"; do on "$node" "worker_down $node $node_dir $sha"; done
         [ -z "$with_ingress" ] || on "$control_host" "program_down virtax-ingress $sha"
         if [ -n "$with_control" ]; then
+            local lists=/var/tmp/virtax-$sha/lists
+            if [ -n "$dry_run" ]; then
+                printf '  on ctl-0 as its user: state_lists %s %s/before   (vx --json <kind> list, 15 kinds)\n' "$sha" "$lists"
+            else
+                ssh "$control_host" "bash -s" <<<"$(declare -f state_lists); state_lists $sha $lists/before" ||
+                    fail "the cluster's state could not be listed before control's roll; nothing of control is rolled yet"
+            fi
             on "$control_host" "program_roll virtax-control $sha; program_roll virtax-console $sha"
             if [ -n "$dry_run" ]; then
                 printf '  until control answers on its new build: vx node list on ctl-0 (60 s at most)\n'
@@ -1034,7 +1154,10 @@ roll() {
                 done
                 [ -n "$answered" ] || fail "control does not answer after its roll; the ingress node and the workers stay down"
                 vx_on_control "$sha" node list | sed 's/^/  /'
+                ssh "$control_host" "bash -s" <<<"$(declare -f state_lists); state_lists $sha $lists/after $lists/before" ||
+                    fail "the cluster's state is not what it was before control's roll (files named above); the ingress node and the workers stay down"
             fi
+            [ -z "$dry_run" ] || printf '  on ctl-0 as its user: state_lists %s %s/after %s/before   (each file compared with cmp; a difference fails the roll)\n' "$sha" "$lists" "$lists"
         fi
         [ -z "$with_ingress" ] || on "$control_host" "program_up virtax-ingress $sha"
         [ -n "$dry_run" ] || { sleep 3; vx_on_control "$sha" node list | sed 's/^/  /'; }
@@ -1042,7 +1165,7 @@ roll() {
         # first-check: a disk made from an image is made by a worker the
         # cluster picks, and is never made while that worker is down.
         for node in "${rolling[@]}"; do
-            on "$node" "worker_swap $node $node_dir $sha '$module'; worker_up $node $node_dir $sha new || { worker_restore $node $node_dir $sha; exit 1; }" ||
+            on "$node" "worker_swap $node $node_dir $sha '$module'$(own_args); worker_up $node $node_dir $sha new || { worker_restore $node $node_dir $sha; exit 1; }" ||
                 fail "$node did not come up on ${sha:0:12} and is back on its old programs; control and the ingress node are NOT rolled back: rollout back"
         done
         [ -n "$dry_run" ] || vx_on_control "$sha" node list | sed 's/^/  /'
@@ -1052,7 +1175,7 @@ roll() {
         return 0
     fi
     for node in "${rolling[@]}"; do
-        on "$node" "worker_down $node $node_dir $sha; worker_swap $node $node_dir $sha '$module'; worker_up $node $node_dir $sha new || { worker_restore $node $node_dir $sha; exit 1; }" ||
+        on "$node" "worker_down $node $node_dir $sha; worker_swap $node $node_dir $sha '$module'$(own_args); worker_up $node $node_dir $sha new || { worker_restore $node $node_dir $sha; exit 1; }" ||
             fail "$node did not come up on ${sha:0:12}; it is back on the programs it had"
         first_check "$sha" "$node" moves || fail "the first-check on $node failed: nothing more is rolled"
     done
