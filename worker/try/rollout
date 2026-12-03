@@ -13,6 +13,12 @@
 #   rollout roll SHA NODE...     roll nodes onto SHA (worker-0, worker-1,
 #                                control, ingress, or all)
 #   rollout back SHA NODE...     the same, onto an earlier staged SHA
+#   rollout step SHA HOST CALL   one call of a roll's plan on one host, to go
+#                                on with a roll from where it stopped
+#   rollout check SHA WORKER stay|moves   a first-check on WORKER
+#   (back to exactly what ran before a roll of SHA: rollout step SHA worker-N
+#    'worker_restore worker-N <node dir> SHA', and on ctl-0
+#    'program_restore virtax-control SHA keep' and the like)
 #
 #   --dry-run   print every command roll or back would run, on every host
 #   --module    roll a worker's host module too (only with nothing holding it)
@@ -289,7 +295,7 @@ on() {
     if [ -n "$dry_run" ]; then
         printf '  on %-9s %s\n' "$host:" "$call"
     else
-        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew unit_started worker_preflight worker_down worker_swap worker_up worker_restore program_roll program_down program_up ingress_preflight); $call"
+        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied unit_started worker_preflight worker_down worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
     fi
 }
 
@@ -527,16 +533,16 @@ program_roll() {
     mapfile -d '' args <"/proc/$pid/cmdline"
     mapfile -d '' envs <"/proc/$pid/environ"
     local kept=$exe.before-$sha
-    cp -a "$exe" "$kept"
+    [ -e "$kept" ] || cp -a "$exe" "$kept"
     install -m 0755 -o "$user" "/var/tmp/virtax-$sha/$name" "$exe.new"
     mv "$exe.new" "$exe"
     kill -TERM "$pid"
     for _ in $(seq 600); do [ -e "/proc/$pid" ] || break; sleep 0.1; done
     [ ! -e "/proc/$pid" ] || { echo "$name ($pid) did not end within 60 s; the new program is in place at $exe, the old one at $kept" >&2; exit 1; }
+    [ "$name" != virtax-control ] || keep_copied "$name" "$sha" "$cwd" "${args[@]}"
     local from
     from=$(stat -c %s "$log" 2>/dev/null || echo 0)
-    # shellcheck disable=SC2024 # root opens the log the program wrote, as it was
-    (cd "$cwd" && sudo -u "$user" env -i "${envs[@]}" setsid "${args[@]}" >>"$log" 2>&1 </dev/null &)
+    started_as "$user" "$cwd" "$log"
     local new=""
     for _ in $(seq 100); do
         new=$(pids_named "$name" | tail -n 1)
@@ -551,10 +557,58 @@ program_roll() {
     echo "$name runs ${sha:0:12} (pid $new, was $pid), as $user in $cwd with ${#args[@]} arguments and its environment; the old program is kept at $kept"
 }
 
+# On ctl-0: puts back the program kept as <exe>.before-SHA under the same
+# command line, directory, user and environment; with KEEP, also the keep
+# copied before the roll (the current one is moved aside to <keep>.after-SHA,
+# never removed). The program rolled in is kept as <exe>.after-SHA.
+program_restore() {
+    local name=$1 sha=$2 keep_too=${3:-}
+    set -euo pipefail
+    local pid
+    pid=$(pids_named "$name")
+    [ "$(wc -w <<<"$pid")" -eq 1 ] || { echo "not exactly one $name runs: ${pid:-none}" >&2; exit 1; }
+    local exe cwd user log
+    exe=$(readlink "/proc/$pid/exe")
+    exe=${exe% (deleted)}
+    cwd=$(readlink "/proc/$pid/cwd")
+    user=$(stat -c %U "/proc/$pid")
+    log=$(readlink "/proc/$pid/fd/1")
+    local -a args envs
+    mapfile -d '' args <"/proc/$pid/cmdline"
+    mapfile -d '' envs <"/proc/$pid/environ"
+    [ -e "$exe.before-$sha" ] || { echo "no $exe.before-$sha to put back" >&2; exit 1; }
+    local keep="" previous="" config="" argument
+    if [ -n "$keep_too" ]; then
+        for argument in "${args[@]}"; do [ "$previous" = --config ] && config=$argument; previous=$argument; done
+        case "$config" in /*) ;; *) config=$cwd/$config ;; esac
+        keep=$(sed -n 's/^[[:space:]]*keep[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' "$config" | head -n 1)
+        [ -d "/var/tmp/virtax-$sha/keep-before-$name" ] && [ -n "$keep" ] || { echo "no keep copy of $name for ${sha:0:12}" >&2; exit 1; }
+    fi
+    [ -e "$exe.after-$sha" ] || cp -a "$exe" "$exe.after-$sha"
+    cp -a "$exe.before-$sha" "$exe.new" && mv "$exe.new" "$exe"
+    kill -TERM "$pid"
+    for _ in $(seq 600); do [ -e "/proc/$pid" ] || break; sleep 0.1; done
+    [ ! -e "/proc/$pid" ] || { echo "$name ($pid) did not end within 60 s; the program kept from before is in place at $exe" >&2; exit 1; }
+    if [ -n "$keep" ]; then
+        mv "$keep" "$keep.after-$sha"
+        cp -a "/var/tmp/virtax-$sha/keep-before-$name" "$keep"
+        echo "$name's keep is the copy from before the roll; the one it had is at $keep.after-$sha"
+    fi
+    started_as "$user" "$cwd" "$log"
+    local new=""
+    for _ in $(seq 100); do new=$(pids_named "$name" | tail -n 1); [ -n "$new" ] && break; sleep 0.1; done
+    [ -n "$new" ] || { echo "$name did not start; its log: $log" >&2; tail -n 20 "$log" >&2; exit 1; }
+    sleep 3
+    [ -e "/proc/$new" ] || { echo "$name ended at once; its log: $log" >&2; tail -n 20 "$log" >&2; exit 1; }
+    [ "$(sha256sum "/proc/$new/exe" | cut -d' ' -f1)" = "$(sha256sum "$exe.before-$sha" | cut -d' ' -f1)" ] || { echo "$name does not run the program kept from before" >&2; exit 1; }
+    echo "$name runs the program from before ${sha:0:12} again (pid $new) as $user in $cwd; the one rolled in is kept at $exe.after-$sha"
+}
+
 # One step of a first-check, on ctl-0 as its user (vx reads ~/virtax-env
 # there, never printed): the machine's ids are kept in a state file between
-# steps. The machine serves its data disk on port 8080 (busybox httpd), its
-# command, so it serves again after a stop and start.
+# steps. The machine answers on port 8080 with its file's sha256 line (busybox
+# nc in a loop: alpine's busybox has no httpd), its command, so it answers
+# again after a stop and start.
 fc_remote() {
     local step=$1 name=$2 sha=$3 worker=$4 other=$5
     set -uo pipefail
@@ -563,12 +617,30 @@ fc_remote() {
     local vx=/var/tmp/virtax-$sha/vx state=/var/tmp/virtax-$sha/fc-$name
     get() { python3 -c 'import json,sys; v=json.load(sys.stdin); [v := v.get(k) if isinstance(v, dict) else None for k in sys.argv[1:]]; print("" if v is None else v)' "$@"; }
     on() { timeout 60 "$vx" --json machine get "$machine" | get on; }
+    # Case (a), an exec refused or cut, fails the step; case (b), sha256sum
+    # ran and found another sum, is memory a move may have damaged: the
+    # machine is paused where it is and kept, and this answers 2.
     check() {
-        if timeout 120 "$vx" machine exec --no-terminal --cwd /data "$machine" -- sha256sum -c fc.sha256 2>&1 | grep -q ': OK$'; then
-            echo "first-check $name: $1: checksum OK on $(on)"
-        else
-            echo "first-check $name: FAIL: $1: checksum"; return 1
+        local said rc began took
+        began=$(date +%s.%N)
+        said=$(timeout 120 "$vx" machine exec --no-terminal --cwd /data "$machine" -- sha256sum -c fc.sha256 2>&1)
+        rc=$?
+        took=$(awk -v from="$began" -v to="$(date +%s.%N)" 'BEGIN { printf "%.2f", to - from }')
+        if grep -q ': OK$' <<<"$said"; then
+            echo "first-check $name: $1: checksum OK on $(on) (exec exit $rc, $took s)"
+            return 0
         fi
+        if grep -q ': FAILED' <<<"$said"; then
+            local now expected
+            now=$(timeout 60 "$vx" machine exec --no-terminal --cwd /data "$machine" -- sha256sum fc 2>&1)
+            expected=$(timeout 60 "$vx" machine exec --no-terminal --cwd /data "$machine" -- cat fc.sha256 2>&1)
+            timeout 120 "$vx" machine pause "$machine" --wait >/dev/null 2>&1
+            touch "$state.kept"
+            echo "first-check $name: STOP: $1: sha256sum ran and found ANOTHER SUM on $(on) (exec exit $rc, $took s): now $now; written $expected; the machine $machine is paused ($(timeout 60 "$vx" --json machine get "$machine" | get phase)) and kept, nothing is removed"
+            return 2
+        fi
+        echo "first-check $name: FAIL: $1: the checksum did not run to a sum on $(on) (exec exit $rc, $took s); the exec said: $(tr '\n' ' ' <<<"$said" | cut -c1-400)"
+        return 1
     }
     local machine="" boot="" data="" net="" port=""
     # shellcheck disable=SC1090 # the ids this first-check wrote
@@ -579,9 +651,17 @@ fc_remote() {
         data=$(timeout 300 "$vx" --json disk create 1G --name "$name-data" | get id)
         net=$(timeout 120 "$vx" --json network create --name "$name-net" | get id)
         echo "boot=$boot data=$data net=$net" >"$state"
-        timeout 300 "$vx" disk wait "$boot" >/dev/null && timeout 300 "$vx" disk wait "$data" >/dev/null || { echo "first-check $name: FAIL: disks not ready"; return 1; }
+        local disk ready
+        for disk in $boot $data; do
+            ready=""
+            for _ in $(seq 60); do
+                [ "$(timeout 30 "$vx" --json disk get "$disk" | get ready)" = True ] && { ready=1; break; }
+                sleep 2
+            done
+            [ -n "$ready" ] || { echo "first-check $name: FAIL: disk $disk not ready after 120 s"; echo "disks $boot $data"; return 1; }
+        done
         machine=$(timeout 300 "$vx" --json machine create "$boot" --name "$name" --on "$worker" --block "data=$data:/data" \
-            --net "eth0=$net" --wait -- sh -c 'busybox httpd -p 8080 -h /data; exec sleep infinity' | get id)
+            --net "eth0=$net" --wait -- sh -c 'while true; do nc -l -p 8080 < /data/fc.sha256; sleep 1; done & exec sleep infinity' | get id)
         echo "boot=$boot data=$data net=$net machine=$machine" >"$state"
         [ -n "$machine" ] || { echo "first-check $name: FAIL: not created on $worker"; return 1; }
         timeout 300 "$vx" machine exec --no-terminal "$machine" -- sh -c 'dd if=/dev/urandom of=/data/fc bs=1M count=64 2>/dev/null && sync && cd /data && sha256sum fc > fc.sha256' ||
@@ -625,13 +705,53 @@ fc_remote() {
 # flagged.
 made_anew() {
     local log=$1 from=$2 line
-    tail -c +"$((from + 1))" "$log" 2>/dev/null | grep -a 'made anew' | sed 's/\x1b\[[0-9;]*m//g' | while read -r line; do
+    { tail -c +"$((from + 1))" "$log" 2>/dev/null | grep -a 'made anew' || true; } | sed 's/\x1b\[[0-9;]*m//g' | while read -r line; do
         case "$line" in
         *VIRTAX_TRACE*) echo "  (expected) ${line:0:240}" ;;
         *) echo "  LOOK AT THIS BEFORE GOING ON: ${line:0:240}" ;;
         esac
     done
     return 0
+}
+
+# On ctl-0: starts ARGV (the global array args) in CWD as USER with exactly
+# the environment in the global array envs, appending to LOG. The job's own
+# descriptors are redirected, so the ssh session that ran it can close; the
+# environment is set inside the job, never on a command line; setpriv then
+# execs the program as USER, so no parent stays behind it.
+started_as() {
+    local user=$1 cwd=$2 log=$3 group
+    group=$(/usr/bin/id -g "$user")
+    (
+        cd "$cwd" || exit 1
+        for variable in $(compgen -e); do unset "$variable"; done
+        for entry in "${envs[@]}"; do export "${entry?}"; done
+        exec /usr/bin/setpriv --reuid="$user" --regid="$group" --init-groups /usr/bin/setsid "${args[@]}"
+    ) >>"$log" 2>&1 </dev/null &
+    disown
+}
+
+# On ctl-0, with the program stopped: copies the keep its config names
+# (keep = "...") to /var/tmp/virtax-SHA/keep-before-NAME, so that a roll back
+# can start from the state as it was before the roll.
+keep_copied() {
+    local name=$1 sha=$2 cwd=$3
+    shift 3
+    local config="" keep previous=""
+    for argument in "$@"; do
+        [ "$previous" = --config ] && config=$argument
+        previous=$argument
+    done
+    [ -n "$config" ] || { echo "$name has no --config: its keep is not copied" >&2; return 0; }
+    case "$config" in /*) ;; *) config=$cwd/$config ;; esac
+    keep=$(sed -n 's/^[[:space:]]*keep[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' "$config" | head -n 1)
+    [ -n "$keep" ] && [ -d "$keep" ] || { echo "$name's config names no keep directory: nothing copied" >&2; return 0; }
+    if [ -e "/var/tmp/virtax-$sha/keep-before-$name" ]; then
+        echo "$name's keep was copied before already: /var/tmp/virtax-$sha/keep-before-$name stays as it is"
+        return 0
+    fi
+    cp -a "$keep" "/var/tmp/virtax-$sha/keep-before-$name"
+    echo "$name's keep $keep copied, stopped, to /var/tmp/virtax-$sha/keep-before-$name ($(du -sh "/var/tmp/virtax-$sha/keep-before-$name" | cut -f1))"
 }
 
 # On ctl-0: the ingress node's addresses are on its card before it stops.
@@ -670,6 +790,9 @@ program_down() {
     kill -TERM "$pid"
     for _ in $(seq 600); do [ -e "/proc/$pid" ] || break; sleep 0.1; done
     [ ! -e "/proc/$pid" ] || { echo "$name ($pid) did not end within 60 s" >&2; exit 1; }
+    local -a args
+    mapfile -d '' args <"$kept/argv"
+    keep_copied "$name" "$sha" "$(cat "$kept/cwd")" "${args[@]}"
     echo "$name is down (was pid $pid); what it was started with is kept in $kept"
 }
 
@@ -692,8 +815,7 @@ program_up() {
     install -m 0755 -o "$user" "/var/tmp/virtax-$sha/$name" "$exe.new"
     mv "$exe.new" "$exe"
     from=$(stat -c %s "$log" 2>/dev/null || echo 0)
-    # shellcheck disable=SC2024 # root opens the log the program wrote, as it was
-    (cd "$cwd" && sudo -u "$user" env -i "${envs[@]}" setsid "${args[@]}" >>"$log" 2>&1 </dev/null &)
+    started_as "$user" "$cwd" "$log"
     local new=""
     for _ in $(seq 100); do
         new=$(pids_named "$name" | tail -n 1)
@@ -724,12 +846,20 @@ first_check() {
             "$([ "$moves" = moves ] && echo "hibernate, moves to $other and back, stop and start" || echo "hibernate, stop and start, no move")"
         return 0
     fi
-    remote() { ssh "$control_host" "bash -s" <<<"$(declare -f fc_remote); fc_remote $1 $name $sha $worker $other"; }
+    remote() {
+        ssh "$control_host" "bash -s" <<<"$(declare -f fc_remote); fc_remote $1 $name $sha $worker $other"
+        local answered=$?
+        if [ "$answered" -eq 2 ]; then
+            echo "first-check $name: STOPPED with the machine kept as it is; nothing more runs and nothing is removed"
+            exit 2
+        fi
+        return "$answered"
+    }
     local failed="" address="" port="" expected=""
     fetched() {
         [ -n "$address" ] || { echo "first-check $name: FAIL: no public port"; failed=1; return; }
         local got
-        got=$(curl -sS --max-time 10 "http://$address:$port/fc.sha256" 2>&1) || :
+        got=$(curl -sS --http0.9 --max-time 10 "http://$address:$port/" 2>&1) || :
         if [ "$got" = "$expected" ]; then
             echo "first-check $name: $1: the public port $address:$port answers with the file's sha256"
         else
@@ -737,9 +867,24 @@ first_check() {
             failed=1
         fi
     }
-    local begun
+    local begun since
+    since=$(date -u +%Y-%m-%dT%H:%M:%S)
     begun=$(remote begin) || failed=1
-    printf '%s\n' "$begun" | grep -v '^port ' || :
+    printf '%s\n' "$begun" | grep -vE '^(port|disks) ' || :
+    if grep -q '^disks ' <<<"$begun"; then
+        local ids host worked=""
+        ids=$(grep '^disks ' <<<"$begun" | cut -d' ' -f2- | tr ' ' '|')
+        for host in "${workers[@]}"; do
+            if ssh "$host" "sudo sed 's/\x1b\[[0-9;]*m//g' $node_dir/run/$host/worker/worker.log $node_dir/run/$host/storage.log | awk '\$1 >= \"$since\"' | grep -qE '$ids'"; then
+                worked="$worked $host"
+            fi
+        done
+        if [ -z "$worked" ]; then
+            echo "first-check $name: no worker logged any work for those disks since $since: the disk is not being made at all (was it handed to a worker that is down?)"
+        else
+            echo "first-check $name: worked on by:$worked"
+        fi
+    fi
     read -r _ address port <<<"$(grep '^port ' <<<"$begun")" || :
     address=${address%%:*}
     if [ -z "$failed" ]; then
@@ -817,7 +962,7 @@ roll() {
             ssh "$control_host" "sudo bash -s" <<<"$(declare -f pids_named); for name in virtax-control virtax-console virtax-ingress; do pid=\$(pids_named \$name | tail -n 1); printf '  ctl-0: %s %s -> %s, same command line, directory, user and environment\n' \$name \"\$(sha256sum /proc/\$pid/exe | cut -c1-12)\" \"\$(sha256sum /var/tmp/virtax-$sha/\$name | cut -c1-12)\"; done"
         fi
         printf '\n----- the host functions each call below runs, as root over ssh -----\n'
-        declare -f pids_named made_anew unit_started worker_preflight worker_down worker_swap worker_up worker_restore program_roll program_down program_up ingress_preflight
+        declare -f pids_named made_anew started_as keep_copied unit_started worker_preflight worker_down worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight
         printf '\n----- and on ctl-0, as its user, each first-check step -----\n'
         declare -f fc_remote
         printf '\n----- the calls, in order -----\n'
@@ -885,7 +1030,22 @@ roll() {
     done
 }
 
+# Runs one call of a roll's plan (as --dry-run prints them) on one host, to
+# go on with a roll from where it stopped.
+step() {
+    local sha host
+    sha=$(full_sha "$1")
+    host=$2
+    case "$host" in worker-0 | worker-1 | "$control_host") ;; *) fail "no host $host" ;; esac
+    ssh "$host" "cd /var/tmp/virtax-$sha 2>/dev/null && sha256sum --check --quiet SHA256SUMS" || fail "$sha is not staged on $host"
+    say "on $host: $3"
+    on "$host" "$3" || fail "the call failed on $host: $3"
+    say "done on $host"
+}
+
 case "${1:-}" in
+step) [ $# -eq 4 ] || usage; step "$2" "$3" "$4" ;;
+check) [ $# -eq 4 ] || usage; first_check "$(full_sha "$2")" "$3" "$4" ;;
 build) [ $# -eq 2 ] || usage; build "$2" ;;
 build-now) build_now "$2" ;;
 stage) [ $# -eq 2 ] || usage; stage "$2" ;;
