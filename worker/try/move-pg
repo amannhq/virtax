@@ -1,0 +1,209 @@
+#!/bin/bash
+# A loaded Postgres moved, seen by its clients from outside the cluster, against a running cluster, as a caller
+# (vx and the control API; ssh to the two workers to read their logs). Run it from a host outside the cluster.
+#
+# pg-mover (postgres:16-alpine, JUDGE_PG_MEMORY 2G) runs the database with pgbench loading it all the time
+# (JUDGE_PG_CLIENTS (4) clients over a scale JUDGE_PG_SCALE (10) database on its own disk). Through a public port of
+# JUDGE_RANGE (public), let in only from this host's address as JUDGE_FROM_SSH (ctl-0) sees it, this host keeps one
+# connection that commits a write every 50 ms, and signs in again and asks SELECT 1 every 50 ms (move-pg.py).
+# pg-mover is moved JUDGE_MOVES (10) times back and forth, starting from WORKER_A.
+#
+# Per move: outcome, held still as the worker says, how the vmm it arrived in made it, and for each client the
+# longest time without an answer within the move (what a database client sees of the move), and whether its
+# connection broke. FAIL: the kept connection breaks, or a client gets no answer for longer than JUDGE_GAP (5 s);
+# a move refused or not over in JUDGE_WAIT; or the database does not answer before the moves. The counter the
+# kept connection wrote is read back after the last move: it must hold every write that was answered. Then
+# everything named pg- is removed (JUDGE_KEEP=1 keeps it).
+#
+# usage: move-pg [WORKER_A] [WORKER_B]        (worker-0 and worker-1 unless given)
+# needs: vx (or VX=...), jq, python3, ssh to both workers and to JUDGE_FROM_SSH.
+# JUDGE_SSH ("worker-0=ubuntu@10.0.0.1 ..."), JUDGE_RANGE (public), JUDGE_FROM (this host's address, as
+# JUDGE_FROM_SSH sees it), JUDGE_MOVES (10), JUDGE_WAIT (300), JUDGE_GAP (5), JUDGE_PG_MEMORY (2G),
+# JUDGE_PG_SCALE (10), JUDGE_PG_CLIENTS (4), JUDGE_PG_DISK (4G), JUDGE_PG_IMAGE (docker.io/library/postgres:16-alpine),
+# JUDGE_KEEP=1.
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+a=${1:-worker-0}
+b=${2:-worker-1}
+vx=${VX:-vx}
+range=${JUDGE_RANGE:-public}
+moves=${JUDGE_MOVES:-10}
+wait_for=${JUDGE_WAIT:-300}
+gap_ms=$((${JUDGE_GAP:-5} * 1000))
+memory=${JUDGE_PG_MEMORY:-2G}
+scale=${JUDGE_PG_SCALE:-10}
+clients=${JUDGE_PG_CLIENTS:-4}
+data_size=${JUDGE_PG_DISK:-4G}
+image=${JUDGE_PG_IMAGE:-docker.io/library/postgres:16-alpine}
+password=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
+client=$here/move-pg.py
+judge_log=$here/move-flows.py
+state=$(mktemp -d /tmp/pg.XXXXXX)
+began=$(date -u +%Y-%m-%dT%H:%M:%S)
+touch "$state/made" "$state/failures" "$state/moves.tsv"
+
+say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
+json() { "$vx" --json "$@"; }
+now() { date +%s.%N; }
+failed() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >>"$state/failures"; say "FAILURE: $*"; }
+on_of() { json machine get "$1" 2>/dev/null | jq -r '.on // "-"'; }
+field() { grep -o "$1=[^ ]*" <<<"$2" | head -1 | cut -d= -f2- | tr -d '"'; }
+ssh_to() {
+    local pair
+    for pair in ${JUDGE_SSH:-}; do
+        [ "${pair%%=*}" = "$1" ] && { echo "${pair#*=}"; return; }
+    done
+    echo "$1"
+}
+on_host() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "$2"; }
+worker_dir='config=$(ps -eo args | grep -o "[v]irtax-worker --config [^ ]*" | head -1 | awk "{print \$3}"); [ -n "$config" ] && dir=$(dirname "$config")'
+
+lines_of() {
+    on_host "$1" "$worker_dir && sudo -n grep -a '$2' \"\$dir/worker.log\"" 2>/dev/null |
+        sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$3" '$1 >= s'
+}
+
+made_on() {
+    on_host "$1" "$worker_dir && sudo -n find \"\$dir/vmm\" -name '*.log' -newermt '$2' -exec grep -ah 'the machine is made' {} +" 2>/dev/null |
+        sed -E 's/\x1b\[[0-9;]*m//g' | grep -E 'how="(restored|carried on)"' | awk -v s="$2" -v u="$3" '$1 >= s && $1 <= u' | sort | tail -n 1
+}
+
+# What the database runs: the server, then a table for the kept client and pgbench loading it for good.
+database="docker-entrypoint.sh postgres -c max_connections=200 -c listen_addresses='*' &
+until pg_isready -q -h 127.0.0.1 -U postgres; do sleep 1; done
+psql -q -h 127.0.0.1 -U postgres -c 'CREATE TABLE IF NOT EXISTS judge (id int PRIMARY KEY, n bigint); INSERT INTO judge VALUES (1, 0) ON CONFLICT DO NOTHING'
+pgbench -q -h 127.0.0.1 -U postgres -i -s $scale postgres
+touch /tmp/loaded
+pgbench -h 127.0.0.1 -U postgres -c $clients -j 2 -T 864000 -P 60 postgres
+wait"
+
+cleanup() {
+    [ -e "$state/kept.pid" ] && kill "$(cat "$state/kept.pid")" 2>/dev/null
+    [ -e "$state/asked.pid" ] && kill "$(cat "$state/asked.pid")" 2>/dev/null
+    [ "${JUDGE_KEEP:-0}" = 1 ] && { say "kept: $(tr '\n' ' ' <"$state/made")"; return; }
+    awk '$1 == "port" { print $2 }' "$state/made" | while read -r id; do "$vx" port release "$id" >/dev/null 2>&1; done
+    awk '$1 == "machine" { print $2 }' "$state/made" | while read -r id; do
+        "$vx" machine stop "$id" --force --wait >/dev/null 2>&1
+        "$vx" machine remove "$id" >/dev/null 2>&1
+    done
+    sleep 5
+    awk '$1 == "disk" { print $2 }' "$state/made" | while read -r id; do "$vx" disk remove "$id" >/dev/null 2>&1; done
+    awk '$1 == "network" { print $2 }' "$state/made" | while read -r id; do
+        for _ in 1 2 3 4 5 6; do "$vx" network remove "$id" >/dev/null 2>&1 && break; sleep 5; done
+    done
+}
+trap cleanup EXIT
+
+for worker in "$a" "$b"; do
+    on_host "$worker" 'sudo -n true' 2>/dev/null ||
+        { say "cannot read $worker's log: ssh $(ssh_to "$worker") with sudo -n does not work (JUDGE_SSH)"; exit 2; }
+done
+from=${JUDGE_FROM:-$(on_host "${JUDGE_FROM_SSH:-ctl-0}" 'echo ${SSH_CLIENT%% *}' 2>/dev/null)}
+[[ "$from" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { say "this host's outside address is not known (JUDGE_FROM)"; exit 2; }
+
+network=$(json network create --name pg-net | jq -r '.id // empty')
+[ -n "$network" ] || { say "the network pg-net is not made"; exit 2; }
+echo "network $network" >>"$state/made"
+boot=$(json disk from-image "$image" --name pg-boot | jq -r '.id // empty')
+[ -n "$boot" ] || { say "the image disk is not made"; exit 2; }
+echo "disk $boot" >>"$state/made"
+"$vx" disk wait "$boot" >/dev/null || { say "the image disk is not ready"; exit 2; }
+data=$(json disk create "$data_size" --name pg-data | jq -r '.id // empty')
+[ -n "$data" ] || { say "the data disk is not made"; exit 2; }
+echo "disk $data" >>"$state/made"
+"$vx" disk wait "$data" >/dev/null || { say "the data disk is not ready"; exit 2; }
+made=$(json machine create "$boot" --name pg-mover --on "$a" --memory "$memory" --net "eth0=$network" \
+    --block "data=$data:/var/lib/postgresql/data" --env "POSTGRES_PASSWORD=$password" \
+    --env "PGPASSWORD=$password" --env "PGDATA=/var/lib/postgresql/data/pg" --wait -- sh -c "$database" 2>&1)
+id=$(jq -r '.id // empty' <<<"$made" 2>/dev/null)
+[ -n "$id" ] || { say "pg-mover is not made: $(tr '\n' ' ' <<<"$made" | cut -c1-300)"; exit 1; }
+echo "machine $id" >>"$state/made"
+allocated=$(json port allocate "$range" tcp --name pg-in --to "$id:eth0:5432" --from "$from/32" 2>&1)
+port_id=$(jq -r '.id // .name // empty' <<<"$allocated")
+public="$(jq -r '.address // empty' <<<"$allocated"):$(jq -r '.port // empty' <<<"$allocated")"
+[ -n "$port_id" ] && [ "$public" != ":" ] || { failed "no public port: $(tr '\n' ' ' <<<"$allocated" | cut -c1-300)"; exit 1; }
+echo "port $port_id" >>"$state/made"
+host=${public%:*} port=${public##*:}
+
+until=$((SECONDS + 900))
+until "$vx" machine exec --no-terminal --timeout 10s "$id" -- test -e /tmp/loaded >/dev/null 2>&1; do
+    [ $SECONDS -lt $until ] || { failed "the database is not loaded within 15 minutes"; exit 1; }
+    sleep 5
+done
+python3 -I "$client" keep "$host" "$port" "$password" "$state/kept.log" &
+echo $! >"$state/kept.pid"
+python3 -I "$client" ask "$host" "$port" "$password" "$state/asked.log" &
+echo $! >"$state/asked.pid"
+sleep 10
+t=$(now)
+for log in kept asked; do
+    result=$(python3 -I "$judge_log" judge "$state/$log.log" "$(awk -v t="$t" 'BEGIN { print t - 8 }')" "$t")
+    jq -e '.answers > 0' <<<"$result" >/dev/null 2>&1 || failed "the $log client gets no answer before any move: $result $(tail -n 1 "$state/$log.log")"
+done
+[ -s "$state/failures" ] && { say "the database does not answer from outside; no move is judged"; cat "$state/failures"; exit 1; }
+say "pg-mover answers at $public, loaded by pgbench with $clients clients at scale $scale"
+
+to=$b
+for n in $(seq 1 "$moves"); do
+    from_worker=$(on_of "$id")
+    since=$(date -u +%Y-%m-%dT%H:%M:%S)
+    t0=$(now)
+    answer=$(timeout "$wait_for" "$vx" --json machine move "$id" --to "$to" --wait 2>&1)
+    t1=$(now)
+    stamp=$(date -u +%Y-%m-%dT%H:%M:%S.999999Z)
+    sleep 3
+    on=$(on_of "$id")
+    src=$(lines_of "$from_worker" "$id" "$since")
+    why=-
+    if [ "$on" = "$to" ]; then
+        outcome=moved
+    elif [ "$on" = "$from_worker" ]; then
+        outcome=called-off
+        why=$(json machine get "$id" | jq -r '.calledOff.why // empty' | tr '\n\t' '  ')
+        [ -n "$why" ] || why=$(grep "the move is called off" <<<"$src" | tail -1 | sed -E 's/.*the move is called off: //')
+    else
+        outcome=lost
+        failed "move $n $from_worker>$to: not over within $wait_for s; pg-mover is on $on: $(tr '\n' ' ' <<<"$answer" | cut -c1-200)"
+    fi
+    switch=$(grep "the move's switch, step by step" <<<"$src" | tail -1)
+    made=$(made_on "$to" "$since" "$stamp")
+    vmm="$(sed -E 's/.*how="([^"]*)".*/\1/' <<<"$made" | tr ' ' '-'):$(sed -nE 's/.*steps_us="([^"]*)".*/\1/p' <<<"$made" | tr ' ' ',')"
+    [ -n "$made" ] || vmm=-
+    row=$(printf '%s\t%s>%s\t%s\t%s\t%s' "$n" "$from_worker" "$to" "$outcome" "$(field held_us "$switch")" "$vmm")
+    for log in kept asked; do
+        result=$(python3 -I "$judge_log" judge "$state/$log.log" "$t0" "$t1")
+        row+=$'\t'$(jq -r '"\(.longest_ms)ms\(if .broke > 0 then " broke \(.broke)" else "" end)\(if .failed > 0 then " failed \(.failed)" else "" end)"' <<<"$result")
+        [ "$log" = kept ] && { jq -e '.broke == 0' <<<"$result" >/dev/null || failed "move $n $from_worker>$to: the kept database connection broke"; }
+        jq -e --argjson most "$gap_ms" '.longest_ms <= $most' <<<"$result" >/dev/null ||
+            failed "move $n $from_worker>$to: the $log client got no answer for $(jq -r .longest_ms <<<"$result") ms"
+    done
+    printf '%s\t%s\n' "$row" "$why" >>"$state/moves.tsv"
+    say "move $n $from_worker>$to: $outcome, held $(field held_us "$switch") us; kept/asked $(cut -f6- <<<"$row" | tr '\t' ' ')"
+    to=$([ "$to" = "$a" ] && echo "$b" || echo "$a")
+done
+
+kill "$(cat "$state/kept.pid")" 2>/dev/null
+rm -f "$state/kept.pid"
+sleep 1
+answered=$(grep -c '^ok ' "$state/kept.log")
+counted=$(python3 -I "$client" once "$host" "$port" "$password" "SELECT n FROM judge WHERE id = 1" 2>&1 | tail -n 1)
+if [[ "$counted" =~ ^[0-9]+$ ]]; then
+    [ "$counted" -ge "$answered" ] || failed "the database holds $counted writes of the kept connection, which was answered $answered times"
+else
+    failed "the counter cannot be read back: $counted"
+fi
+
+{
+    printf 'move\tway\toutcome\theld_us\tvmm(how:steps_us)\tkept(write)\tasked(sign in + SELECT 1)\twhy\n'
+    cat "$state/moves.tsv"
+} | column -t -s $'\t'
+echo
+echo "kept connection: $answered writes answered, the database holds ${counted:-?}"
+echo "notes in $state (moves.tsv, kept.log, asked.log, failures); run began $began UTC"
+if [ -s "$state/failures" ]; then
+    echo "FAIL"
+    cat "$state/failures"
+    exit 1
+fi
+echo "PASS"
