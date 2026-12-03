@@ -610,8 +610,14 @@ struct Shared<C, P> {
     attempts: Mutex<BTreeMap<MachineId, laying::Attempt>>,
     /// Regions made for an earlier attempt's pages that could not be removed
     /// when it was let go, as a chunk was still being written into them;
-    /// removed before the next attempt makes its own under the same name.
-    left_over: Mutex<BTreeMap<MachineId, Vec<RegionName>>>,
+    /// kept in a file beside `held` and removed once nothing maps them, and
+    /// always before the next attempt makes its own under the same name.
+    left_over: Mutex<left_over::LeftOvers>,
+    /// One lock for each machine whose pages are being received: making its
+    /// regions here, which may wait for an earlier attempt's write or for
+    /// layers brought from the pool, holds that machine's lock alone, never
+    /// another machine's.
+    receives: Mutex<BTreeMap<MachineId, Arc<tokio::sync::Mutex<()>>>>,
     silences: Silences,
     sent: Mutex<BTreeMap<PointId, Saved>>,
     guests: crate::services::Guests,
@@ -1109,6 +1115,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     pub fn new(parts: Parts<C, P>) -> anyhow::Result<Self> {
         let held = Held::load(&parts.paths.held)?;
         let rests = kept_rests(&rests_path(&parts.paths.held), STILL_AT_MOST_KEPT);
+        let left = left_over::load(&left_over::path(&parts.paths.held));
         let (wake, woken) = tokio::sync::mpsc::unbounded_channel();
         Ok(Self {
             shared: Arc::new(Shared {
@@ -1143,7 +1150,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 move_peers: Mutex::new(BTreeMap::new()),
                 last_parts: Mutex::new(BTreeMap::new()),
                 attempts: Mutex::new(BTreeMap::new()),
-                left_over: Mutex::new(BTreeMap::new()),
+                left_over: Mutex::new(left),
+                receives: Mutex::new(BTreeMap::new()),
                 silences: Silences::default(),
                 sent: Mutex::default(),
                 guests: crate::services::Guests::default(),
@@ -1259,6 +1267,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     pub fn with_silences(mut self, silences: Silences) -> Self {
         self.shared_mut().silences = silences;
         self
+    }
+
+    /// What the worker shares with its tasks, for a test to look into.
+    #[cfg(test)]
+    fn shared(&self) -> Arc<Shared<C, P>> {
+        Arc::clone(&self.shared)
     }
 
     /// How many passes the worker has made, counted from here on.
@@ -1893,6 +1907,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         #[cfg(test)]
         self.passes.fetch_add(1, Ordering::SeqCst);
         self.reap().await;
+        self.shared.sweep_left_over();
+        self.shared.forget_attempts();
+        self.shared.forget_receive_locks();
         for socket in std::mem::take(&mut self.unanswered) {
             self.take_in(socket).await;
         }
@@ -3074,8 +3091,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         id: &MachineId,
         over: &BTreeSet<MemoryLayerName>,
     ) -> anyhow::Result<()> {
-        let mut receiving = self.receiving.lock().await;
-        if receiving.contains_key(id) {
+        let machine = self.receive_lock(id);
+        let _receiving = machine.lock().await;
+        if self.receiving.lock().await.contains_key(id) {
             return Ok(());
         }
         if !lock(&self.expecting).contains_key(id) {
@@ -3139,9 +3157,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 own: region_made.own,
             });
         }
+        if !lock(&self.expecting).contains_key(id) {
+            self.parts.memory.unmap(&memory);
+            self.let_go_of(id, &made);
+            bail!(
+                "machine {id} is no longer on its way here: the regions made for its pages are let go"
+            );
+        }
         tracing::info!(%id, regions = made.len(), took_us = started.elapsed().as_micros(), "the regions for a coming machine's pages are made");
         let (prepared, told) = tokio::sync::watch::channel(None);
-        receiving.insert(
+        self.receiving.lock().await.insert(
             id.clone(),
             Receiving {
                 regions: made,
@@ -3150,7 +3175,6 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 over: BTreeSet::new(),
             },
         );
-        drop(receiving);
         let shared = Arc::clone(self);
         let id = id.clone();
         tokio::spawn(async move {
@@ -3301,6 +3325,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// Lets go of what was made here for a coming machine's pages.
     async fn stop_receiving(&self, id: &MachineId) {
+        let machine = self.receive_lock(id);
+        let _receiving = machine.lock().await;
         let Some(received) = self.receiving.lock().await.remove(id) else {
             return;
         };
@@ -3312,56 +3338,37 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
         self.unprepare(id, &received).await;
         self.parts.memory.unmap(&memory_name(id));
-        for region in &received.regions {
-            let region = &region.name;
-            match self.parts.memory.remove(region) {
+        self.let_go_of(id, &received.regions);
+    }
+
+    /// Removes regions made here for machine `id`'s pages; one still mapped
+    /// is left over, and removed once nothing maps it.
+    fn let_go_of(&self, id: &MachineId, regions: &[HeldRegion]) {
+        for region in regions {
+            match self.parts.memory.remove(&region.name) {
                 Ok(Outcome::InUse) => {
-                    tracing::warn!(%id, %region, "a region made for a coming machine's pages is still in use and is left over: it is removed before the machine's next attempt makes its own");
-                    lock(&self.left_over)
-                        .entry(id.clone())
-                        .or_default()
-                        .push(region.clone());
+                    tracing::warn!(%id, region = %region.name, "a region made for a coming machine's pages is still in use and is left over: it is removed once nothing maps it");
+                    self.leave_over(id, region);
                 }
                 Ok(Outcome::Done | Outcome::Missing) => {}
                 Err(error) => {
-                    tracing::warn!(%id, %region, "a region made for a coming machine's pages is not removed: {error:#}");
+                    tracing::warn!(%id, region = %region.name, "a region made for a coming machine's pages is not removed: {error:#}");
                 }
             }
         }
     }
 
-    /// Removes what is left over of regions made for an earlier attempt's
-    /// pages of machine `id`; fails while any is still in use, so that this
-    /// attempt makes none under the same memory name over it.
-    fn remove_left_over(&self, id: &MachineId) -> anyhow::Result<()> {
-        let Some(left) = lock(&self.left_over).remove(id) else {
-            return Ok(());
-        };
-        let mut still = Vec::new();
-        for region in left {
-            match self.parts.memory.remove(&region) {
-                Ok(Outcome::InUse) => still.push(region),
-                Ok(Outcome::Done | Outcome::Missing) => {
-                    tracing::info!(%id, %region, "a region left over from an earlier attempt's pages is removed");
-                }
-                Err(error) => {
-                    tracing::warn!(%id, %region, "a region left over from an earlier attempt's pages is not removed: {error:#}");
-                    still.push(region);
-                }
-            }
-        }
-        if still.is_empty() {
-            return Ok(());
-        }
-        let names = still
-            .iter()
-            .map(|region| region.0.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        lock(&self.left_over).insert(id.clone(), still);
-        bail!(
-            "regions made for an earlier attempt's pages of machine {id} are still in use ({names}): this attempt's are not made over them"
-        )
+    /// The lock machine `id`'s pages are received under.
+    fn receive_lock(&self, id: &MachineId) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(lock(&self.receives).entry(id.clone()).or_default())
+    }
+
+    /// Forgets the receive lock of every machine nothing expects here and
+    /// nothing holds the lock of.
+    fn forget_receive_locks(&self) {
+        let expecting = lock(&self.expecting);
+        lock(&self.receives)
+            .retain(|id, machine| expecting.contains_key(id) || Arc::strong_count(machine) > 1);
     }
 
     /// Takes the last of a moving machine while it is held still where it
@@ -3544,7 +3551,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 PREPARING.as_secs()
             )),
         };
-        let received = self.receiving.lock().await.remove(id)?;
+        let machine = self.receive_lock(id);
+        let receiving = machine.lock().await;
+        let received = self.receiving.lock().await.remove(id);
+        drop(receiving);
+        let received = received?;
         let mapped = Mapped {
             memory: Arc::clone(&self.parts.memory),
             name: memory_name(id),
@@ -3560,7 +3571,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// That layer is then not brought from the pool. Without one named, the
     /// regions made for its pages are let go, and `regions` stay as they are.
     async fn carry_rounds(&self, id: &MachineId, regions: &[Region]) -> Vec<Region> {
+        let machine = self.receive_lock(id);
+        let receiving = machine.lock().await;
         let received = self.receiving.lock().await.remove(id);
+        drop(receiving);
         let Some(received) = received else {
             return regions.to_vec();
         };
@@ -4036,6 +4050,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             tracing::warn!(socket = %socket.display(), "the vmm held for a machine that is not coming does not end: {error:#}");
         }
         self.stop_receiving(id).await;
+        self.forget_attempts();
         let Some(expected) = removed else {
             return;
         };
@@ -7155,6 +7170,7 @@ mod disks;
 mod forgotten;
 mod guard;
 mod laying;
+mod left_over;
 mod redirect;
 mod stopping;
 mod straight;
