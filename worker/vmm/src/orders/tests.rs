@@ -441,3 +441,65 @@ async fn a_machine_is_prepared_over_the_assets_this_worker_kept_under_the_name_i
         "nothing is held after the machine is not prepared"
     );
 }
+
+/// What `end` does while it lets go of a machine's disks: it holds what the
+/// vmm holds and waits, from a thread of its own, for an answer that only the
+/// runtime's I/O brings. An order that looks at the vmm meanwhile must not
+/// block the runtime's one worker, or that answer is never read.
+#[test]
+fn an_order_never_blocks_a_runtime_worker_while_what_the_vmm_holds_waits_on_the_runtime() {
+    let (done, said) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let outcome = runtime.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let cache = tempfile::tempdir().expect("a directory");
+            let orders = Arc::new(orders_in(cache.path()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("a listener");
+            let at = listener.local_addr().expect("an address");
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("a caller");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                stream.write_all(b"x").await.expect("an answer");
+            });
+            let (shared, runtime) = (orders.shared.clone(), tokio::runtime::Handle::current());
+            let waiting = tokio::task::spawn_blocking(move || {
+                let _held = lock(&shared.holding);
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            runtime.block_on(async {
+                                let mut stream =
+                                    tokio::net::TcpStream::connect(at).await.expect("connected");
+                                let mut answer = [0u8; 1];
+                                stream.read_exact(&mut answer).await.expect("the answer");
+                            });
+                        })
+                        .join()
+                        .expect("the waiting thread");
+                });
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let looking = orders.clone();
+            let looked = tokio::spawn(async move {
+                looking
+                    .holding(Request::new(crate::proto::HoldingRequest {}))
+                    .await
+                    .map(|_| ())
+            });
+            waiting.await.expect("the holder let go");
+            looked.await.expect("the look ended")
+        });
+        let _ = done.send(outcome.is_ok());
+    });
+    let answered = said
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the vmm deadlocked: an order blocked the runtime's worker while what it holds waited on the runtime");
+    assert!(answered, "the look at the vmm failed");
+}

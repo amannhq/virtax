@@ -484,14 +484,15 @@ impl Orders {
         let deadline = tokio::time::Instant::now() + grace;
         while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let off = {
-                let holding = lock(&self.shared.holding);
-                match &*holding {
-                    Holding::Busy(held) if held.run == run && held.phase == Phase::Running => None,
-                    Holding::Busy(held) => Some(busy(held)),
-                    Holding::Spare => return Err(unoccupied()),
-                }
-            };
+            let off = self
+                .blocking(move |shared| match &*lock(&shared.holding) {
+                    Holding::Busy(held) if held.run == run && held.phase == Phase::Running => {
+                        Ok(None)
+                    }
+                    Holding::Busy(held) => Ok(Some(busy(held))),
+                    Holding::Spare => Err(unoccupied()),
+                })
+                .await?;
             if let Some(answer) = off {
                 tracing::info!("the machine powered itself off when asked");
                 return Ok(Some(Response::new(answer)));
@@ -699,17 +700,37 @@ impl Shared {
         self.publish(&holding);
     }
 
+    /// Takes back the machine of `run`, which ended itself. Its disks are let
+    /// go, which waits on the storage server, without holding what this vmm
+    /// holds: an order that looks at it meanwhile waits for nothing else.
     fn end(self: &Arc<Self>, run: u64, ending: Ending) {
         tracing::debug!(run, ?ending, "the machine ended");
+        let vm = {
+            let mut holding = lock(&self.holding);
+            let Holding::Busy(held) = &mut *holding else {
+                return;
+            };
+            if held.run != run {
+                return;
+            }
+            held.vm.take()
+        };
+        let Some(vm) = vm else {
+            return;
+        };
+        drop(vm);
         let mut holding = lock(&self.holding);
         let Holding::Busy(held) = &mut *holding else {
             return;
         };
-        if held.run != run || held.vm.is_none() {
+        if held.run != run || held.vm.is_some() {
             return;
         }
-        held.vm = None;
         match ending {
+            Ending::Reset if held.phase != Phase::Running => {
+                tracing::info!(machine = %held.machine.id, "the machine restarted itself as it was being stopped; it stays stopped");
+                held.phase = Phase::Stopped;
+            }
             Ending::Reset => {
                 tracing::info!(machine = %held.machine.id, "the machine restarts itself");
                 if let Err(error) = self.boot(held, None, false) {
@@ -764,7 +785,8 @@ impl vmm_server::Vmm for Orders {
         &self,
         _request: Request<proto::HoldingRequest>,
     ) -> Result<Response<proto::HoldingAnswer>, Status> {
-        Ok(Response::new(answer(&lock(&self.shared.holding))))
+        self.blocking(|shared| Ok(Response::new(answer(&lock(&shared.holding)))))
+            .await
     }
 
     async fn hold(
@@ -818,74 +840,77 @@ impl vmm_server::Vmm for Orders {
             }
             None => None,
         };
-        let mut holding = lock(&self.shared.holding);
-        if matches!(*holding, Holding::Busy(_)) {
-            return Err(failure(
-                Code::FailedPrecondition,
-                "this vmm already has a machine",
-                "virtax.vmm.Occupied",
-                &proto::Occupied {},
-            ));
-        }
-        if !machine
-            .blocks
-            .iter()
-            .any(|block| block.name == machine.boot.block)
-        {
-            let block = machine.boot.block.clone();
-            return Err(failure(
-                Code::InvalidArgument,
-                NoBootBlock {
-                    block: block.clone(),
-                },
-                "virtax.machine.NoBootBlock",
-                &virtax_machine::proto::NoBootBlock {
-                    block: block.into(),
-                },
-            ));
-        }
-        match fittings.suit(&machine) {
-            Ok(()) => {}
-            Err(Mismatch::NoTap(missing)) => {
-                let net = missing.net.to_string();
+        self.blocking(move |shared| {
+            let mut holding = lock(&shared.holding);
+            if matches!(*holding, Holding::Busy(_)) {
                 return Err(failure(
-                    Code::InvalidArgument,
-                    missing,
-                    "virtax.machine.NoTap",
-                    &virtax_machine::proto::NoTap { net },
+                    Code::FailedPrecondition,
+                    "this vmm already has a machine",
+                    "virtax.vmm.Occupied",
+                    &proto::Occupied {},
                 ));
             }
-            Err(Mismatch::WrongFittings(wrong)) => {
+            if !machine
+                .blocks
+                .iter()
+                .any(|block| block.name == machine.boot.block)
+            {
+                let block = machine.boot.block.clone();
                 return Err(failure(
                     Code::InvalidArgument,
-                    wrong,
-                    "virtax.machine.WrongFittings",
-                    &virtax_machine::proto::WrongFittings {},
+                    NoBootBlock {
+                        block: block.clone(),
+                    },
+                    "virtax.machine.NoBootBlock",
+                    &virtax_machine::proto::NoBootBlock {
+                        block: block.into(),
+                    },
                 ));
             }
-        }
-        let held = Held {
-            machine,
-            fittings,
-            phase: Phase::Stopped,
-            run: 0,
-            boots: 0,
-            vm: None,
-            assets,
-            channel: None,
-            prepared: None,
-        };
-        if let Some(sink) = &self.shared.telemetry {
-            sink.set_machine(Some(held.machine.id.as_str().to_owned()));
-        }
-        let reply = busy(&held);
-        *holding = Holding::Busy(Box::new(held));
-        self.shared.publish(&holding);
-        tracing::info!(
-            took_us = began.elapsed().as_micros(),
-            "the machine is taken"
-        );
-        Ok(Response::new(reply))
+            match fittings.suit(&machine) {
+                Ok(()) => {}
+                Err(Mismatch::NoTap(missing)) => {
+                    let net = missing.net.to_string();
+                    return Err(failure(
+                        Code::InvalidArgument,
+                        missing,
+                        "virtax.machine.NoTap",
+                        &virtax_machine::proto::NoTap { net },
+                    ));
+                }
+                Err(Mismatch::WrongFittings(wrong)) => {
+                    return Err(failure(
+                        Code::InvalidArgument,
+                        wrong,
+                        "virtax.machine.WrongFittings",
+                        &virtax_machine::proto::WrongFittings {},
+                    ));
+                }
+            }
+            let held = Held {
+                machine,
+                fittings,
+                phase: Phase::Stopped,
+                run: 0,
+                boots: 0,
+                vm: None,
+                assets,
+                channel: None,
+                prepared: None,
+            };
+            if let Some(sink) = &shared.telemetry {
+                sink.set_machine(Some(held.machine.id.as_str().to_owned()));
+            }
+            let reply = busy(&held);
+            *holding = Holding::Busy(Box::new(held));
+            shared.publish(&holding);
+            tracing::info!(
+                took_us = began.elapsed().as_micros(),
+                "the machine is taken"
+            );
+            Ok(Response::new(reply))
+        })
+        .await
     }
 
     async fn start(
@@ -1223,16 +1248,20 @@ impl vmm_server::Vmm for Orders {
                 let Some(characters) = request.typed else {
                     continue;
                 };
-                let mut rest: &[u8] = &characters.bytes;
+                let mut rest: Vec<u8> = characters.bytes;
                 while !rest.is_empty() {
-                    let taken = match &*lock(&shared.holding) {
-                        Holding::Busy(held) => match &held.vm {
-                            Some(vm) => vm.type_in(rest),
-                            None => rest.len(),
-                        },
-                        Holding::Spare => rest.len(),
-                    };
-                    rest = &rest[taken..];
+                    let (shared, typed_in) = (shared.clone(), rest.clone());
+                    let taken =
+                        tokio::task::spawn_blocking(move || match &*lock(&shared.holding) {
+                            Holding::Busy(held) => match &held.vm {
+                                Some(vm) => vm.type_in(&typed_in),
+                                None => typed_in.len(),
+                            },
+                            Holding::Spare => typed_in.len(),
+                        })
+                        .await
+                        .unwrap_or(rest.len());
+                    rest.drain(..taken);
                     if !rest.is_empty() {
                         tokio::time::sleep(TYPING_PAUSE).await;
                     }
@@ -1248,24 +1277,26 @@ impl vmm_server::Vmm for Orders {
         &self,
         request: Request<Streaming<proto::CallRequest>>,
     ) -> Result<Response<Answers<proto::Characters>>, Status> {
-        let (run, channel) = {
-            let mut holding = lock(&self.shared.holding);
-            let Holding::Busy(held) = &mut *holding else {
-                return Err(unoccupied());
-            };
-            let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
-                return Err(wrong_phase(held.phase));
-            };
-            let channel = match &held.channel {
-                Some((run, channel)) if *run == held.run => channel.clone(),
-                _ => {
-                    let channel = crate::call::channel(vm.connector());
-                    held.channel = Some((held.run, channel.clone()));
-                    channel
-                }
-            };
-            (held.run, channel)
-        };
+        let (run, channel) = self
+            .blocking(|shared| {
+                let mut holding = lock(&shared.holding);
+                let Holding::Busy(held) = &mut *holding else {
+                    return Err(unoccupied());
+                };
+                let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
+                    return Err(wrong_phase(held.phase));
+                };
+                let channel = match &held.channel {
+                    Some((run, channel)) if *run == held.run => channel.clone(),
+                    _ => {
+                        let channel = crate::call::channel(vm.connector());
+                        held.channel = Some((held.run, channel.clone()));
+                        channel
+                    }
+                };
+                Ok((held.run, channel))
+            })
+            .await?;
         let parent = request
             .extensions()
             .get::<virtax_program::telemetry::grpc::ExtractedContext>()
@@ -1274,13 +1305,19 @@ impl vmm_server::Vmm for Orders {
         if let Err(status) = &called
             && broken(status)
         {
-            let mut holding = lock(&self.shared.holding);
-            if let Holding::Busy(held) = &mut *holding
-                && held.channel.as_ref().is_some_and(|(of, _)| *of == run)
-            {
-                tracing::info!(%status, "the connection to init failed; the next call opens a new one");
-                held.channel = None;
-            }
+            let status = status.clone();
+            let _ = self
+                .blocking(move |shared| {
+                    let mut holding = lock(&shared.holding);
+                    if let Holding::Busy(held) = &mut *holding
+                        && held.channel.as_ref().is_some_and(|(of, _)| *of == run)
+                    {
+                        tracing::info!(%status, "the connection to init failed; the next call opens a new one");
+                        held.channel = None;
+                    }
+                    Ok(())
+                })
+                .await;
         }
         called
     }
