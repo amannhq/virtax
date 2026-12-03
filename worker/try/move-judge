@@ -1,0 +1,234 @@
+#!/bin/bash
+# The judge of a live-migration change, run once per rollout against a running cluster, as a caller (vx and the
+# control API; ssh to the two workers only to read their logs, with sudo -n there).
+#
+# Machines (python:3.12-alpine), each running move-judge-inside.py, which checks itself all the time and writes
+# every page, block or packet that is not what it wrote as a "vxpat: DIFFERS" line to the kernel's log:
+#   judge-idle   its pattern writer alone: JUDGE_PAGES (16384) pages rewritten and checked every pass
+#   judge-disk   the writer, and a reader of a 16 MiB pattern file on its disk through O_DIRECT
+#   judge-net    the writer, and a receiver of the UDP pattern judge-send sends it; judge-send stays on WORKER_B
+#   judge-heavy  a JUDGE_HEAVY_MEMORY (8G) machine: JUDGE_HEAVY_PROCS (4) writers of JUDGE_HEAVY_PAGES (131072)
+#                pages each, and a dirtier writing JUDGE_HEAVY_DIRTY_MB (3072) MB at JUDGE_HEAVY_RATE (1500) MB/s
+# judge-idle, judge-disk and judge-net are each moved JUDGE_MOVES (20) times back and forth between WORKER_A
+# and WORKER_B, starting from WORKER_A; judge-heavy is made on WORKER_B and moved JUDGE_HEAVY_MOVES (6) times,
+# the first into WORKER_A. One move at a time.
+#
+# Per move: whether it went through or was called off and why (a round past its bound said so), held still,
+# each round's bytes and MB/s as the sender says, each sender's rate as the receiver holds it, the vmm built
+# ahead and restored or taken and started, every step of the switch, and after it the machine's DIFFERS lines
+# (each one damage) and that its writer goes on. At the end the table (also $state/moves.tsv), then PASS or
+# FAIL. FAIL is any DIFFERS line, a writer that does not go on, a move refused or not over in JUDGE_WAIT, or
+# a move reader's "differ" WARN in a worker's log. A called-off move is shown with its reason and is not a
+# failure (JUDGE_CALLED_OFF=fail makes it one). Then everything named judge- is removed (JUDGE_KEEP=1 keeps it).
+#
+# usage: move-judge [WORKER_A] [WORKER_B]        (worker-0 and worker-1 unless given)
+# needs: vx (or VX=...), jq, VIRTAX_API and VIRTAX_API_KEY, ssh to both workers.
+# JUDGE_NETWORK (the first network), JUDGE_ONLY (idle disk net heavy), JUDGE_MOVES (20), JUDGE_HEAVY_MOVES (6),
+# JUDGE_WAIT (300 s a move may take), JUDGE_SETTLE (5 s after a move before the machine is read; 20 for heavy),
+# JUDGE_IMAGE (docker.io/library/python:3.12-alpine), JUDGE_KEEP=1, JUDGE_CALLED_OFF=fail.
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+a=${1:-worker-0}
+b=${2:-worker-1}
+vx=${VX:-vx}
+only=" ${JUDGE_ONLY:-idle disk net heavy} "
+moves=${JUDGE_MOVES:-20}
+heavy_moves=${JUDGE_HEAVY_MOVES:-6}
+pages=${JUDGE_PAGES:-16384}
+heavy_memory=${JUDGE_HEAVY_MEMORY:-8G}
+heavy_procs=${JUDGE_HEAVY_PROCS:-4}
+heavy_pages=${JUDGE_HEAVY_PAGES:-131072}
+heavy_dirty=${JUDGE_HEAVY_DIRTY_MB:-3072}
+heavy_rate=${JUDGE_HEAVY_RATE:-1500}
+wait_for=${JUDGE_WAIT:-300}
+settle=${JUDGE_SETTLE:-5}
+image=${JUDGE_IMAGE:-docker.io/library/python:3.12-alpine}
+called_off_is=${JUDGE_CALLED_OFF:-shown}
+inside=$(cat "$here/move-judge-inside.py")
+state=$(mktemp -d /tmp/judge.XXXXXX)
+began=$(date -u +%Y-%m-%dT%H:%M:%S)
+touch "$state/made" "$state/failures" "$state/moves.tsv"
+
+say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
+json() { "$vx" --json "$@"; }
+now() { date +%s.%N; }
+failed() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >>"$state/failures"; say "FAILURE: $*"; }
+id_of() { cat "$state/$1.id"; }
+on_of() { json machine get "$1" 2>/dev/null | jq -r '.on // "-"'; }
+field() { grep -o "$1=[^ ]*" <<<"$2" | head -1 | cut -d= -f2- | tr -d '"'; }
+
+# The lines of WORKER's log that name machine ID, from SINCE (UTC) on, without colours.
+lines_of() {
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$1" "config=\$(ps -eo args | grep -o '[v]irtax-worker --config [^ ]*' | head -1 | awk '{print \$3}'); [ -n \"\$config\" ] && sudo -n grep -a '$2' \"\$(dirname \"\$config\")/worker.log\"" 2>/dev/null |
+        sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$3" '$1 >= s'
+}
+
+# What the machine's kernel log says of its pattern: "differs alive-line", the count of DIFFERS lines and the
+# last line its first writer said it is alive.
+inside_says() {
+    "$vx" machine exec --no-terminal --timeout 30s "$1" -- sh -c \
+        'echo "$(dmesg | grep -c "vxpat: DIFFERS") $(dmesg | grep "vxpat: alive who=w0" | tail -n 1 | sed "s/.*vxpat: //")"' 2>/dev/null | tail -n 1
+}
+
+make_machine() {
+    local name=$1 on=$2 memory=$3 disk made
+    shift 3
+    disk=$(json disk copy --name "$name-disk" "$base" | jq -r '.id // empty')
+    [ -n "$disk" ] || { failed "$name: no copy of the image disk"; return 1; }
+    echo "disk $disk" >>"$state/made"
+    "$vx" disk wait "$disk" >/dev/null || { failed "$name: its disk is not ready"; return 1; }
+    local envs=() pair
+    for pair in "$@"; do envs+=(--env "$pair"); done
+    made=$(json machine create --name "$name" --on "$on" --memory "$memory" --net "eth0=$network" "${envs[@]}" \
+        --command python3 --command=-c --command "$inside" "$disk" 2>&1)
+    jq -e .id <<<"$made" >/dev/null 2>&1 || { failed "$name: not made: $(tr '\n' ' ' <<<"$made" | cut -c1-300)"; return 1; }
+    jq -r .id <<<"$made" >"$state/$name.id"
+    echo "machine $(id_of "$name")" >>"$state/made"
+}
+
+# Waits until NAME's first writer has said it is alive.
+alive() {
+    local id until=$((SECONDS + 900))
+    id=$(id_of "$1")
+    while [ $SECONDS -lt $until ]; do
+        [[ "$(inside_says "$id")" == *"alive who=w0"* ]] && return 0
+        sleep 3
+    done
+    return 1
+}
+
+address_of() {
+    json machine get "$1" | jq -r '[.nets // [] | .. | strings | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$"))][0] // empty'
+}
+
+judge_move() {
+    local name=$1 to=$2 n=$3 id from since t0 t1 answer src dst before after
+    id=$(id_of "$name")
+    from=$(on_of "$id")
+    before=$(inside_says "$id")
+    since=$(date -u +%Y-%m-%dT%H:%M:%S)
+    t0=$(now)
+    answer=$(timeout "$wait_for" "$vx" --json machine move "$id" --to "$to" --wait 2>&1)
+    local status=$?
+    t1=$(now)
+    local on why=-
+    on=$(on_of "$id")
+    sleep "$([ "$name" = judge-heavy ] && echo $((settle * 4)) || echo "$settle")"
+    src=$(lines_of "$from" "$id" "$since")
+    dst=$(lines_of "$to" "$id" "$since")
+    local off outcome
+    off=$(grep "the move is called off" <<<"$src" | tail -1)
+    if [ "$on" = "$to" ]; then
+        outcome=moved
+    elif [ -n "$off" ] || [ "$on" = "$from" ]; then
+        outcome=called-off
+        why=$(json machine get "$id" | jq -r '.calledOff.why // empty' | tr '\n\t' '  ')
+        [ -n "$why" ] || why=$(sed -E 's/.*the move is called off: //' <<<"$off")
+        [ -n "$why" ] || why=$(tr '\n\t' '  ' <<<"$answer" | cut -c1-200)
+        [[ "$why" == *"did not reach"*"within"* ]] && outcome=round-bound
+        [ "$called_off_is" = fail ] && failed "$name move $n $from>$to called off: $why"
+    else
+        outcome=lost
+        failed "$name move $n $from>$to: not over within $wait_for s (vx said $status: $(tr '\n' ' ' <<<"$answer" | cut -c1-200)); it is on $on"
+    fi
+    local rounds received switch prepared straight ran
+    rounds=$(grep "mb_per_s=" <<<"$src" | while IFS= read -r line; do
+        printf '%s:%sMB@%s ' "$(field round "$line")" "$(($(field sent_bytes "$line") >> 20))" "$(field mb_per_s "$line")"
+    done)
+    received=$(grep "a round's pages from one sender are held" <<<"$dst" | awk '{ b = 0; t = 0; r = ""
+        for (i = 1; i <= NF; i++) { split($i, x, "="); if (x[1] == "bytes") b = x[2]; if (x[1] == "took_us") t = x[2]; if (x[1] == "round") r = x[2] }
+        if (t > 0) printf "%s:%.0f ", r, b / t }')
+    switch=$(grep "the move's switch, step by step" <<<"$src" | tail -1)
+    prepared=$(grep "is built ahead: only its state is lacking" <<<"$dst" | tail -1)
+    straight=$(grep "a machine whose last came straight runs here" <<<"$dst" | tail -1)
+    ran=$(grep "the moved machine runs in the vmm built ahead for it" <<<"$dst" | tail -1)
+    grep -q "WARN.*differ" <<<"$src$dst" && failed "$name move $n: a move reader says pages differ: $(grep "WARN.*differ" <<<"$src$dst" | head -1 | cut -c1-300)"
+    after=$(inside_says "$id")
+    local differs gen_before gen_after
+    differs=$(awk '{ print $1 }' <<<"$after")
+    gen_before=$(grep -o 'cpu=[0-9]*' <<<"$before" | cut -d= -f2)
+    gen_after=$(grep -o 'cpu=[0-9]*' <<<"$after" | cut -d= -f2)
+    if ! [[ "$differs" =~ ^[0-9]+$ ]]; then
+        failed "$name after move $n: its kernel log cannot be read: $after"
+        differs=?
+    elif [ "$differs" -gt 0 ]; then
+        failed "$name after move $n: $differs DIFFERS lines in its kernel log: $("$vx" machine exec --no-terminal --timeout 30s "$id" -- sh -c 'dmesg | grep "vxpat: DIFFERS" | head -n 3' 2>&1 | tr '\n' ' ' | cut -c1-400)"
+    fi
+    if [ -n "$gen_before" ] && [ -n "$gen_after" ] && [ "$gen_after" -le "$gen_before" ]; then
+        failed "$name after move $n: its writer does not go on (pass $gen_before before, $gen_after after)"
+    fi
+    printf '%s\t%s\t%s>%s\t%s\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$name" "$n" "$from" "$to" "$outcome" "$(awk -v a="$t0" -v b="$t1" 'BEGIN { print (b - a) * 1000 }')" \
+        "${rounds:--}" "${received:--}" "$(field took_us "$prepared")" "$(field restored "$straight")" \
+        "$(field restored_us "$ran")" "$(field pause_save_freeze_us "$switch")" "$(field collect_us "$switch")" \
+        "$(field last_us "$switch")" "$(field last_bytes "$switch")" "$(field ready_us "$switch")" \
+        "$(field taken_us "$switch")" "$(field disks_us "$switch")" "$(field handed_over_and_agreed_us "$switch")" \
+        "$(field run_us "$switch")" "$(field held_us "$switch")" "$differs" "$why" >>"$state/moves.tsv"
+    say "$name move $n $from>$to: $outcome, held $(field held_us "$switch") us, restored $(field restored "$straight"), differs $differs${why:+ ($why)}"
+}
+
+cleanup() {
+    [ "${JUDGE_KEEP:-0}" = 1 ] && { say "kept: $(tr '\n' ' ' <"$state/made")"; return; }
+    awk '$1 == "machine" { print $2 }' "$state/made" | while read -r id; do "$vx" machine remove "$id" >/dev/null 2>&1; done
+    sleep 5
+    awk '$1 == "disk" { print $2 }' "$state/made" | while read -r id; do "$vx" disk remove "$id" >/dev/null 2>&1; done
+    [ -n "${base:-}" ] && "$vx" disk remove "$base" >/dev/null 2>&1
+}
+trap cleanup EXIT
+
+network=${JUDGE_NETWORK:-$(json network list | jq -r '(.networks // .)[0].id // empty')}
+[ -n "$network" ] || { say "no network to put the machines on (JUDGE_NETWORK)"; exit 2; }
+base=$(json disk from-image "$image" --name judge-image | jq -r '.id // empty')
+[ -n "$base" ] || { say "the image disk is not made"; exit 2; }
+"$vx" disk wait "$base" >/dev/null || { say "the image disk is not ready"; exit 2; }
+
+names=()
+for kind in idle disk net heavy; do
+    [[ "$only" == *" $kind "* ]] || continue
+    case $kind in
+    idle) make_machine judge-idle "$a" 1G "SEED=11" "CPU_PAGES=$pages" ;;
+    disk) make_machine judge-disk "$a" 1G "SEED=21" "CPU_PAGES=$pages" DISK=1 ;;
+    net) make_machine judge-net "$a" 1G "SEED=31" "CPU_PAGES=$pages" NET=1 ;;
+    heavy) make_machine judge-heavy "$b" "$heavy_memory" "SEED=41" "CPU_PAGES=$heavy_pages" "PROCS=$heavy_procs" \
+        "DIRTY_MB=$heavy_dirty" "DIRTY_RATE=$heavy_rate" ;;
+    esac && names+=("judge-$kind")
+done
+for name in "${names[@]}"; do
+    alive "$name" || failed "$name: its pattern writer does not say it is alive within 15 minutes"
+done
+if [[ " ${names[*]} " == *" judge-net "* ]]; then
+    target=$(address_of "$(id_of judge-net)")
+    if [ -z "$target" ]; then
+        failed "judge-net: its address is not known, so nothing is sent to it"
+    else
+        make_machine judge-send "$b" 1G "SEED=31" "SEND=$target" || true
+    fi
+fi
+[ -s "$state/failures" ] && { say "the machines are not ready; no move is judged"; cat "$state/failures"; exit 1; }
+
+for name in "${names[@]}"; do
+    count=$moves to=$b
+    [ "$name" = judge-heavy ] && count=$heavy_moves to=$a
+    for n in $(seq 1 "$count"); do
+        judge_move "$name" "$to" "$n"
+        to=$([ "$to" = "$a" ] && echo "$b" || echo "$a")
+    done
+done
+
+{
+    printf 'machine\tmove\tway\toutcome\twhole_ms\trounds(round:MB@MB/s)\treceived(round:MB/s per sender)\tprepared_us\trestored\trestored_us\tfreeze_us\tcollect_us\tlast_us\tlast_bytes\tready_us\ttaken_us\tdisks_us\tagreed_us\trun_us\theld_us\tdiffers\twhy\n'
+    cat "$state/moves.tsv"
+} | column -t -s $'\t'
+echo
+awk -F'\t' '{ n[$1]++; o[$1 " " $4]++; if ($20 != "") { h[$1] = h[$1] " " $20 } }
+    END { for (m in n) { printf "%s: %d moves", m, n[m]; for (k in o) { split(k, x, " "); if (x[1] == m) printf ", %s %d", x[2], o[k] }; print "" } }' "$state/moves.tsv"
+awk -F'\t' '$20 ~ /^[0-9]+$/ { print $1, $20 }' "$state/moves.tsv" | sort -k1,1 -k2,2n | awk '{ v[$1] = v[$1] " " $2; c[$1]++ }
+    END { for (m in v) { split(v[m], x, " "); printf "%s held_us: min %s median %s max %s\n", m, x[1], x[int((c[m] + 1) / 2)], x[c[m]] } }'
+echo "notes in $state (moves.tsv, failures); run began $began UTC"
+if [ -s "$state/failures" ]; then
+    echo "FAIL"
+    cat "$state/failures"
+    exit 1
+fi
+echo "PASS"
