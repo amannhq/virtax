@@ -263,8 +263,9 @@ membership() {
     json node list 2>/dev/null | jq -r '[.members[]? | select(.placement != null) | "\(.name) \(.health) \(.membership)"] | join(", ")'
 }
 
+# The last lines of WORKER's log that match PATTERN; its directory comes from its systemd unit, never from ps.
 worker_lines() {
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$1" "config=\$(ps -eo args | grep -o '[v]irtax-worker --config [^ ]*' | head -1 | awk '{print \$3}'); [ -n \"\$config\" ] && sudo grep -h '$2' \"\$(dirname \"\$config\")/worker.log\" | tail -n 60" 2>&1
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$1" "config=\$(systemctl show -p ExecStart --value virtax-worker-$1.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && sudo grep -h '$2' \"\$(dirname \"\$config\")/worker.log\" | tail -n 60" 2>&1
 }
 
 stop_the_run() {
@@ -388,11 +389,12 @@ disk_alive() {
     return 1
 }
 
-# What a worker's logs say of devices lost since SINCE (UTC, 2026-12-02T08:00:00): a line each, the log, the
-# machines it names, and the line.
+# What worker NODE's logs say of devices lost since SINCE (UTC, 2026-12-02T08:00:00): a line each, the log, the
+# machines it names, and the line. The worker's directory comes from its systemd unit, never from ps or pgrep (a
+# process stuck in the kernel makes them hang).
 devices_lost='
 since=$1
-config=$(ps -eo args | grep -o "[v]irtax-worker --config [^ ]*" | head -1 | awk "{print \$3}")
+config=$(systemctl show -p ExecStart --value "virtax-worker-$2.service" | grep -o -- "--config [^ ;]*" | head -1 | cut -d" " -f2)
 [ -n "$config" ] || exit 0
 dir=$(dirname "$config")
 for f in $(sudo -n find "$dir/vmm" -name "*.log" -newermt "$since" 2>/dev/null); do
@@ -421,7 +423,7 @@ device_watch() {
                 printf '%s %s %s (%s%s): %s\n' "$(date -u +%H:%M:%S)" "$worker" "$log" "$ids" "${ours:+ =$ours}" "$line" >>"$state/disk-damage"
                 for name in $ours; do echo "$name" >>"$state/kept"; touch "$state/$name.aside"; done
                 damage=1 failed "$worker lost a device of ${ours:-$ids, none of them the walk ones} ($log): $line"
-            done < <(ssh -o BatchMode=yes -o ConnectTimeout=10 "$worker" bash -s -- "$since" <<<"$devices_lost" 2>/dev/null)
+            done < <(ssh -o BatchMode=yes -o ConnectTimeout=10 "$worker" bash -s -- "$since" "$worker" <<<"$devices_lost" 2>/dev/null)
         done
         sleep 30
     done
