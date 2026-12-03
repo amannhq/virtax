@@ -427,12 +427,20 @@ pub const room_bound_ms = 2000;
 /// for the module's calls, which may answer that there is no room, where a
 /// fault may not.
 pub fn roomWithin(need: u64, bound_ms: u64) bool {
+    nudge();
+    if (!over(need)) return true;
+    // The away thread makes the room, its write-backs one batch ahead of the
+    // next: made here, each batch would be written back and waited for in
+    // turn before a page more is laid.
     const began = kernel.away.now();
+    kernel.away.writerWaits();
+    defer kernel.away.writerDone();
     while (true) {
         if (kernel.away.dying()) return false;
         const seen = kernel.away.seen();
-        if (makeRoom(need)) return true;
+        if (!over(need)) return true;
         if (kernel.away.now() -% began >= bound_ms) return false;
+        kernel.away.kick();
         if (kernel.away.wait(seen) != 0) return false;
     }
 }
@@ -463,7 +471,7 @@ export fn virtax_away_work() callconv(.c) u64 {
         var last: Evicted = .one;
         while (inMemory() > low) {
             kernel.lock.hold();
-            last = evictOne(true, inMemory() -| low);
+            last = evictOne(!kernel.away.hurried(), inMemory() -| low);
             kernel.lock.release();
             if (last != .one) break;
         }
@@ -479,6 +487,7 @@ export fn virtax_away_work() callconv(.c) u64 {
                 return 0;
             },
             .no_room => {
+                kernel.away.foundFull();
                 finish();
                 return settle_ms;
             },

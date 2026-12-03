@@ -1784,3 +1784,72 @@ fn a_batch_whose_write_back_fails_loses_nothing_and_its_pages_go_back_into_memor
     );
     stop_putting_away(&control);
 }
+
+/// Laying with write() into a worker at its keep: the away thread makes the
+/// room, its write-backs one batch ahead, and the laying's rate is printed.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn laying_at_keep_goes_at_the_away_threads_rate() {
+    const REGION: u64 = 256 * MIB / PAGE;
+    const CHUNK: u64 = 256;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("laying-rate", 512 * MIB);
+    let away = put_away(&control, &file, 32 * MIB);
+    let (busy, busy_mapping) = mapped(
+        &control,
+        32 * MIB / PAGE,
+        &[],
+        &format!("laying-rate-busy-{run}"),
+    );
+    for index in 0..32 * MIB / PAGE {
+        fill(&busy_mapping, 50, index);
+    }
+    let destination = control
+        .create(Bytes(REGION * PAGE), &[], &own())
+        .unwrap()
+        .unwrap();
+    let name = memory(&format!("laying-rate-{run}"));
+    control
+        .map(&destination.name, &name, Bytes(0))
+        .unwrap()
+        .unwrap();
+    // Made beforehand: in a debug build, making the pattern takes longer
+    // than laying it.
+    let data: Vec<u8> = (0..REGION).flat_map(|index| pattern(51, index)).collect();
+    let started = Instant::now();
+    for chunk in (0..REGION).step_by(CHUNK as usize) {
+        let from = usize::try_from(chunk * PAGE).unwrap();
+        let bytes = &data[from..from + usize::try_from(CHUNK * PAGE).unwrap()];
+        assert_eq!(
+            control
+                .write(&destination.name, Bytes(chunk * PAGE), bytes)
+                .unwrap(),
+            Ok(Bytes(CHUNK * PAGE)),
+            "chunk {chunk} is laid"
+        );
+    }
+    let took = started.elapsed();
+    let now = held(&control);
+    println!(
+        "virtax-try: 256 MiB laid with write() at a keep of 32 MiB in {:.0} ms: {:.0} MiB/s ({} MiB put away)",
+        took.as_secs_f64() * 1000.0,
+        256.0 / took.as_secs_f64(),
+        now.put_away.0 / MIB
+    );
+    let mapping = Mapping::of(Memory::take(&name).unwrap().unwrap());
+    assert_eq!(whole(&mapping, 51, REGION), 0, "every page reads as laid");
+    drop(mapping);
+    assert_eq!(
+        control.remove(&destination.name).unwrap(),
+        Ok(destination.name.clone())
+    );
+    removed(&control, vec![(busy, busy_mapping)]);
+    drop(away);
+    assert_eq!(
+        held(&control).put_away,
+        Bytes(0),
+        "nothing is left put away"
+    );
+    stop_putting_away(&control);
+}
