@@ -6340,6 +6340,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let bound = straight::round_bound(bytes, rounds_began.elapsed());
             tracing::info!(%id, %to, round, units = units.len(), bytes, bound_s = bound.as_secs(), again = self.again, "a round of the move begins");
             let round_began = Instant::now();
+            // When the round's last attempt began: a stall excuses only the time
+            // since then, not the round's earlier attempts again.
+            let mut attempt_began = round_began;
             let sent = loop {
                 let sending = tokio::time::timeout(
                     bound.saturating_sub(round_began.elapsed()),
@@ -6373,7 +6376,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                             Ok(fresh) => fresh,
                             Err(cannot) => return Err(error.context(format!("{cannot:#}"))),
                         };
-                        ending.excuse(round_began.elapsed());
+                        ending.excuse(attempt_began.elapsed());
+                        attempt_began = Instant::now();
                         self.stalls += 1;
                     }
                     Err(error) => {
@@ -6391,6 +6395,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let left: u64 = runs.iter().map(|run| run.len).sum();
             let share = ending.share();
             let rest = self.switch_rest();
+            // Whether the rule judged this very round: a round sent while the
+            // switch waits is not judged, and its rate counts for nothing.
+            let mut judged = false;
             let next_of = match switching {
                 Some(why) => {
                     if straight::still_ends(
@@ -6405,22 +6412,25 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         straight::Next::Round
                     }
                 }
-                None => ending.next(
-                    straight::Ran {
-                        round,
-                        left,
-                        before,
-                        rate: sent.rate(),
-                        written: left as f64 / writing.as_secs_f64().max(1e-3),
-                        sent: sent.data + sent.zeros,
-                    },
-                    still,
-                    rest,
-                    straight::MOST_ROUNDS,
-                    Instant::now(),
-                ),
+                None => {
+                    judged = true;
+                    ending.next(
+                        straight::Ran {
+                            round,
+                            left,
+                            before,
+                            rate: sent.rate(),
+                            written: left as f64 / writing.as_secs_f64().max(1e-3),
+                            sent: sent.data + sent.zeros,
+                        },
+                        still,
+                        rest,
+                        straight::MOST_ROUNDS,
+                        Instant::now(),
+                    )
+                }
             };
-            if round == 0 && ending.counted() && share >= 1.0 {
+            if judged && round == 0 && ending.counted() && share >= 1.0 {
                 self.count_rate(to, sent.rate());
             }
             let next = next_of;
@@ -6779,10 +6789,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Some(still) => still.may_end()?,
             None => self.shared.gate.may_end()?,
         }
-        if lock(&self.shared.maybe_slowed).remove(id) {
-            tracing::info!(%id, "a machine marked as maybe slowed is given up: the mark goes with it");
-        }
-        waiting::over(id, waiting::Source::Slowed);
         if matches!(leaving, Leaving::Leaves) {
             waiting::forget(id);
         }
@@ -6794,6 +6800,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             };
             self.parts.processes.end(&running.socket, within).await?;
         }
+        // Only once its vmm has ended: a vmm that could not be ended may still
+        // run the machine slowed, and keeps the mark that says so.
+        if lock(&self.shared.maybe_slowed).remove(id) {
+            tracing::info!(%id, "a machine marked as maybe slowed is given up: the mark goes with it");
+        }
+        waiting::over(id, waiting::Source::Slowed);
         let found = lock(&self.held).0.get(id).cloned();
         let Some(held) = found else {
             return Ok(());

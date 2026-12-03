@@ -196,6 +196,9 @@ impl Ending {
         now: Instant,
     ) -> Next {
         if ran.left == 0 {
+            if ran.rate > 0.0 {
+                self.ended_at = Some(ran.rate);
+            }
             return Next::Switch("nothing written");
         }
         self.counted = false;
@@ -263,7 +266,9 @@ impl Ending {
 /// budget at the healthy rate. Such a round is small, so its own rate is all
 /// overhead and says nothing of the connection.
 pub fn still_ends(left: u64, healthy: Option<f64>, budget: Duration) -> bool {
-    healthy.is_some_and(|rate| rate > 0.0 && left as f64 / rate <= 2.0 * budget.as_secs_f64())
+    left == 0
+        || healthy
+            .is_some_and(|rate| rate > 0.0 && left as f64 / rate <= 2.0 * budget.as_secs_f64())
 }
 
 /// Why a move asked with `asked` as the longest its machine may be held still
