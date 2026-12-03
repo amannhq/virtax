@@ -52,6 +52,8 @@ static EXPECTED_ONCE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// Machines a fake worker-1 said it lost what was sent of, once.
 static LOST: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// The still copies the fake worker-1 was told are gone, as forgets.
+static FORGOTTEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Machines a fake worker-1 that would never run them runs from now on.
 pub(super) static RUNS_NOW: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -119,6 +121,13 @@ impl crate::proto::workers_server::Workers for TakesPages {
         &self,
         request: Request<crate::proto::ForgetRequest>,
     ) -> Result<Response<crate::proto::ForgetAnswer>, Status> {
+        if request.get_ref().machine.starts_with("copy-") {
+            FORGOTTEN
+                .lock()
+                .unwrap()
+                .push(request.get_ref().machine.clone());
+            return Ok(Response::new(crate::proto::ForgetAnswer::default()));
+        }
         self.0.forget(request).await
     }
 

@@ -448,6 +448,72 @@ async fn a_still_copy_whose_machine_the_other_worker_lost_is_sent_again_and_then
     worker.end().await;
 }
 
+/// A still copy ended because its machine was stopped tells the worker it
+/// moved to that it is gone, so that a start there later is a cold one and
+/// not refused for a memory that never comes.
+#[tokio::test]
+async fn a_still_copy_ended_by_a_stop_tells_the_worker_it_moved_to_that_it_is_gone() {
+    let mut worker = Restartable::new().await;
+    let worker_1 = worker.serve_worker_1();
+    a_still_copy(&mut worker, "copy-never-runs-stopped").await;
+    for n in 0..4 {
+        worker
+            .nudge(&format!("copy-never-runs-stopped-nudge-{n}"))
+            .await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(holders(&worker.processes, "copy-never-runs-stopped"), 1);
+    assert!(
+        !super::FORGOTTEN
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|machine| machine == "copy-never-runs-stopped"),
+        "nothing is forgotten while the copy is kept"
+    );
+    worker
+        .local
+        .change(|state| {
+            state
+                .machines
+                .get_mut(&MachineId::from("copy-never-runs-stopped"))
+                .unwrap()
+                .wanted = Phase::Stopped;
+        })
+        .unwrap();
+    for n in 0..20 {
+        if super::FORGOTTEN
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|machine| machine == "copy-never-runs-stopped")
+        {
+            break;
+        }
+        worker
+            .nudge(&format!("copy-never-runs-stopped-stop-{n}"))
+            .await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        holders(&worker.processes, "copy-never-runs-stopped"),
+        0,
+        "the copy is ended by the stop"
+    );
+    assert_eq!(
+        super::FORGOTTEN
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|machine| *machine == "copy-never-runs-stopped")
+            .count(),
+        1,
+        "worker-1 is told once that the copy is gone"
+    );
+    worker_1.cancel();
+    worker.end().await;
+}
+
 /// A still copy whose machine the worker it moved to loses every time it is
 /// sent is sent again twice in all, then kept held still: the count of its
 /// sendings outlives the passes that skip it while it is being sent.
