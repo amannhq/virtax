@@ -193,7 +193,8 @@ for n in $(seq 1 "$moves"); do
     done
     printf '%s\t%s\n' "$row" "$why" >>"$state/moves.tsv"
     say "move $n $from_worker>$to: $outcome, held $(field held_us "$switch") us; kept/asked $(cut -f6- <<<"$row" | tr '\t' ' ')"
-    to=$([ "$to" = "$a" ] && echo "$b" || echo "$a")
+    on=$(on_of "$id")
+    to=$([ "$on" = "$a" ] && echo "$b" || echo "$a")
 done
 
 kill "$(cat "$state/kept.pid")" 2>/dev/null
