@@ -208,6 +208,23 @@ struct Module {
     /// A run written while a round reads the machine's memory: the first read
     /// writes it, once.
     during_read: Vec<(u64, u64)>,
+    /// What each region's own layer holds, as runs.
+    own_holds: Vec<(u64, u64)>,
+    /// What the module was asked and what was read, in order.
+    seen: Vec<Seen>,
+    /// The ask for what was written, counted from 0, that fails as one whose
+    /// copy to the caller fails: the marks it took are lost.
+    failing_ask: Option<usize>,
+    asked: usize,
+}
+
+/// One thing the module was asked, or one read of the machine's memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Seen {
+    Written(Vec<(u64, u64)>),
+    WrittenFailed,
+    Holds(Vec<(u64, u64)>),
+    Read { at: u64, len: u64 },
 }
 
 /// A gate a test opens: whether it is open, and its waiters' wake-up.
@@ -221,9 +238,13 @@ struct FakeMemory(Arc<Mutex<Module>>);
 struct WritesWhileRead(Arc<Mutex<Module>>);
 
 impl crate::memory::PagesOut for WritesWhileRead {
-    fn read(&self, _: u64, into: &mut [u8]) -> anyhow::Result<()> {
+    fn read(&self, at: u64, into: &mut [u8]) -> anyhow::Result<()> {
         into.fill(0);
         let mut module = self.0.lock().unwrap();
+        module.seen.push(Seen::Read {
+            at,
+            len: into.len() as u64,
+        });
         let written = std::mem::take(&mut module.during_read);
         module.pending.extend(written);
         Ok(())
@@ -379,9 +400,29 @@ impl Memory for FakeMemory {
 
     fn written(&self, _: &RegionName, _: u64) -> anyhow::Result<Vec<(u64, u64)>> {
         let mut module = self.0.lock().unwrap();
+        let ask = module.asked;
+        module.asked += 1;
         let written = module.asks.pop_front().unwrap_or_default();
         module.pending.extend(written);
-        Ok(std::mem::take(&mut module.pending))
+        if module.failing_ask == Some(ask) {
+            module.pending.clear();
+            module.seen.push(Seen::WrittenFailed);
+            return Err(std::io::Error::from_raw_os_error(libc::EFAULT).into());
+        }
+        let told = std::mem::take(&mut module.pending);
+        module.seen.push(Seen::Written(told.clone()));
+        Ok(told)
+    }
+
+    fn holds(&self, layer: &MemoryLayerName) -> anyhow::Result<Vec<(u64, u64)>> {
+        let module = self.0.lock().unwrap();
+        let mut module = module;
+        let holds = match module.regions.values().any(|(_, own)| own == layer) {
+            true => module.own_holds.clone(),
+            false => Vec::new(),
+        };
+        module.seen.push(Seen::Holds(holds.clone()));
+        Ok(holds)
     }
 
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64> {

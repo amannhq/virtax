@@ -272,9 +272,13 @@ async fn a_moving_machines_first_round_names_it_the_round_and_the_layer_its_page
     .unwrap();
     let working = tokio::spawn(worker.work(stop.clone()));
     want(&local, phase_of("m", Phase::Running)).await;
-    memory.0.lock().unwrap().pending = vec![(4 << 20, 4096)];
-    memory.0.lock().unwrap().at_freeze = vec![(8 << 20, 4096)];
-    memory.0.lock().unwrap().during_read = vec![(12 << 20, 4096)];
+    {
+        let mut module = memory.0.lock().unwrap();
+        module.pending = vec![(4 << 20, 4096)];
+        module.own_holds = vec![(4 << 20, 4096)];
+        module.asks = [Vec::new(), vec![(8 << 20, 4096)]].into();
+        module.during_read = vec![(12 << 20, 4096)];
+    }
 
     local
         .change(|state| {
@@ -300,9 +304,30 @@ async fn a_moving_machines_first_round_names_it_the_round_and_the_layer_its_page
             chunk.at <= at && at < chunk.at + len && rounds(chunk.round)
         })
     };
+    let asked = memory.0.lock().unwrap().seen.clone();
+    assert!(
+        matches!(asked.first(), Some(Seen::Written(_))),
+        "round 0's ask comes first, before any read of the machine's memory: {asked:?}"
+    );
+    let mut told: Vec<(u64, u64)> = Vec::new();
+    for event in &asked {
+        match event {
+            Seen::Written(runs) | Seen::Holds(runs) => told.extend(runs),
+            Seen::WrittenFailed => {}
+            Seen::Read { at, len } => assert!(
+                told.iter()
+                    .any(|(from, size)| *from < at + len && *at < from + size),
+                "pages at {at} are read only after an ask that told them returned, or as the machine's own in round 0: {asked:?}"
+            ),
+        }
+    }
+    assert!(
+        carried(4 << 20, &|round| round == 0),
+        "a page the machine has of its own goes in round 0, read while the machine runs, although round 0's ask took its mark: nothing is frozen for the rounds"
+    );
     assert!(
         carried(8 << 20, &|round| round >= 1) && !carried(8 << 20, &|round| round == 0),
-        "a page written after the rounds' freeze, while the machine is still held still for it, reaches the other worker in a round after round 0 or the last"
+        "a page written after round 0's ask, while round 0 reads, reaches the other worker in a round after round 0 or the last"
     );
     assert!(
         carried(12 << 20, &|round| round == u32::MAX),
@@ -340,12 +365,12 @@ async fn a_moving_machines_first_round_names_it_the_round_and_the_layer_its_page
         .flat_map(|region| region.layers.iter().map(|layer| layer.0.clone()))
         .collect();
     assert!(
-        !first.over.is_empty()
-            && first
-                .over
-                .split(',')
-                .all(|over| layers.contains(&over.to_owned())),
-        "round 0 names the frozen layers its pages stand for, which are in the machine's point: {} in {layers:?}",
+        first
+            .over
+            .split(',')
+            .filter(|over| !over.is_empty())
+            .all(|over| layers.contains(&over.to_owned())),
+        "round 0 names only layers of the machine's memory that the pool lacks, which are in its point, and none frozen for the rounds: {} in {layers:?}",
         first.over
     );
 

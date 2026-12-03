@@ -5181,10 +5181,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .map(|region| region.under.len() + 1)
             .max()
             .unwrap_or(0);
-        if deepest + 2 > MOST_LAYERS {
-            tracing::info!(%id, %to, layers = deepest, "its memory has too many layers for the rounds' freeze: the move goes to the switch");
+        if deepest + 1 > MOST_LAYERS {
+            tracing::info!(%id, %to, layers = deepest, "its memory has too many layers for a freeze at the switch: the move goes to the switch");
             return Ok(Rounds::none());
         }
+        let Some(peer) = self.parts.cluster.peer(to) else {
+            return Ok(Rounds::none());
+        };
         let memory = self.parts.memory.clone();
         let regions_before: Vec<(RegionName, u64)> = lock(&self.held)
             .0
@@ -5198,13 +5201,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .written(region, *size)
                 .context("the host module does not say what the machine wrote")?;
         }
-        let (frozen, frozen_for) = self.freeze_round(id).await?;
-        for layer in &frozen {
-            if lock(&self.saving).insert(layer.clone()) {
-                self.parts.link.order(Order::Save(layer.clone()));
-            }
-        }
-        let peer = self.parts.cluster.peer(to);
         let held = lock(&self.held)
             .0
             .get(id)
@@ -5228,8 +5224,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             };
         let state = self.parts.cluster.state();
         let mut runs = Vec::new();
-        let mut sent: BTreeSet<MemoryLayerName> = frozen.iter().cloned().collect();
+        let mut sent: BTreeSet<MemoryLayerName> = BTreeSet::new();
         for region in &held.regions {
+            for (from, len) in memory.holds(&region.own).context(
+                "the host module does not say what the machine's memory holds of its own",
+            )? {
+                runs.push(straight::Run {
+                    at: region.at + from,
+                    len,
+                });
+            }
             for layer in &region.under {
                 if state.memory.get(layer).is_some_and(|found| found.whole) {
                     continue;
@@ -5253,19 +5257,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let reader = memory
             .reading(&memory_name(id), &regions)
             .context("the machine's memory cannot be read to be sent")?;
-        let Some(peer) = peer else {
-            self.saved_before_rounds(id, &frozen).await?;
-            return Ok(Rounds {
-                left: runs,
-                ..Rounds::none()
-            });
-        };
         let over = sent
             .iter()
             .map(|layer| layer.0.as_str())
             .collect::<Vec<_>>()
             .join(",");
-        tracing::info!(%id, %to, frozen_us = frozen_for.as_micros(), over = %over, "the move's rounds begin: its memory goes straight to the other worker");
+        tracing::info!(%id, %to, over = %over, "the move's rounds begin: its memory goes straight to the other worker while it runs, nothing of it frozen");
         let mut round = 0;
         let mut before = None;
         let mut prepared: bool;
@@ -5316,6 +5313,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 to_laid_us_most = sent.laid_most.as_micros(),
                 mb_per_s = format!("{:.0}", sent.rate() / 1e6),
                 left_bytes = left,
+                told_runs = runs.len(),
                 "a round of the move went straight to the other worker"
             );
             self.progress(
@@ -5360,125 +5358,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
         }
-        self.saved_before_rounds(id, &frozen).await?;
         Ok(Rounds {
             left: runs,
             prepared,
             disks: Some(disks),
             disks_ready: disks_ready.is_ok(),
         })
-    }
-
-    /// Waits until what the machine's memory had before the rounds, which the
-    /// one freeze made into layers, is in the pool, so that the switch does
-    /// not save it while the machine is held still.
-    async fn saved_before_rounds(
-        &mut self,
-        id: &MachineId,
-        frozen: &[MemoryLayerName],
-    ) -> anyhow::Result<()> {
-        let frozen = frozen.to_vec();
-        let shared = Arc::clone(&self.shared);
-        saying(
-            id,
-            self.until(
-                SAVING,
-                "what its memory had before the rounds to be in the pool",
-                |order| matches!(order, Order::Save(layer) if frozen.contains(layer)),
-                |state, _| {
-                    frozen
-                        .iter()
-                        .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
-                },
-            ),
-            || {
-                let (done, all) = saved(
-                    &shared.parts.cluster.state(),
-                    shared.parts.memory.as_ref(),
-                    &shared.parts.link.heard.read(|heard| heard.saving.clone()),
-                    &frozen,
-                );
-                format!(
-                    "its move waits for what its memory had before the rounds to be saved in the pool: {} of {} GiB",
-                    gib(done),
-                    gib(all)
-                )
-            },
-        )
-        .await?;
-        Ok(())
-    }
-
-    async fn freeze_round(
-        &mut self,
-        id: &MachineId,
-    ) -> anyhow::Result<(Vec<MemoryLayerName>, Duration)> {
-        let held = lock(&self.held)
-            .0
-            .get(id)
-            .cloned()
-            .ok_or_else(|| anyhow!("it has no memory on this worker"))?;
-        let running = self
-            .running
-            .as_mut()
-            .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
-        let was = running.phase;
-        let still = Instant::now();
-        if was == Phase::Running {
-            running
-                .orders
-                .pause(vmm::PauseRequest {})
-                .await
-                .map_err(refused("pause"))?;
-        }
-        let memory = self.shared.parts.memory.clone();
-        let frozen: anyhow::Result<Vec<crate::memory::Made>> = held
-            .regions
-            .iter()
-            .map(|region| {
-                memory
-                    .freeze(&region.name, &MemoryLayerName::from(fresh(&id.0)))
-                    .map_err(freeze_failed)
-            })
-            .collect();
-        if was == Phase::Running {
-            let running = self
-                .running
-                .as_mut()
-                .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
-            running
-                .orders
-                .resume(vmm::ResumeRequest {})
-                .await
-                .map_err(refused("resume"))?;
-        }
-        let still = still.elapsed();
-        let frozen = frozen?;
-        let mut newly = Vec::new();
-        let regions = {
-            let mut held = lock(&self.held);
-            let entry = held.0.get_mut(id);
-            entry.map(|entry| {
-                for (region, made) in entry.regions.iter_mut().zip(&frozen) {
-                    newly.extend(made.under.last().cloned());
-                    region.under.clone_from(&made.under);
-                    region.own = made.own.clone();
-                }
-                entry
-                    .regions
-                    .iter()
-                    .map(HeldRegion::region)
-                    .collect::<Vec<_>>()
-            })
-        };
-        self.keep_held();
-        if let Some(regions) = regions {
-            self.parts.cluster.register(Change::Regions {
-                machine: id.clone(),
-                regions,
-            });
-        }
-        Ok((newly, still))
     }
 
     async fn send_ahead(
