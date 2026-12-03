@@ -37,7 +37,8 @@
 #   After each: what the stopping worker held still when its stop began (rounds or switch), ra-a running on exactly
 #   one worker and not moving, no still copy of it left on the source (one found there must be ended once the other
 #   worker runs it), and "pong" from this host through the public port. Step 7's compare then covers both moves.
-#   RA_CASES picks other cases, each UNIT:SIDE:AT, in order, ra-a moving to the worker it is not on each time:
+#   RA_CASES picks other cases, each UNIT:SIDE:AT, in order, ra-a moving to the worker it is not on each time
+#   (RA_CASES=all: all ten, the worker's program and the storage server on each side at rounds and switch, control twice):
 #     UNIT  worker (the worker's program, RA_UNIT), storage (its storage server, RA_STORAGE_UNIT), or control (the
 #           control node's program on RA_CONTROL, stopped and started again as it runs, with its own argv, directory,
 #           log and environment, which are never printed or written anywhere)
@@ -93,6 +94,10 @@ load_mb=${RA_LOAD_MB:-20}
 hold_most=${RA_HOLD_MS:-1000}
 moving=${RA_MOVE:-0}
 cases=${RA_CASES:-worker:source:rounds worker:source:switch}
+# RA_CASES=all: every program restarted alone while ra-a moves: the worker's
+# program and its storage server on either side at a round and at the
+# switch, then control at a round and with the switch coming while it is down.
+[ "$cases" != all ] || cases="worker:source:rounds worker:source:switch worker:destination:rounds worker:destination:switch storage:source:rounds storage:source:switch storage:destination:rounds storage:destination:switch control:-:rounds control:-:switch"
 storage_unit_of=${RA_STORAGE_UNIT:-virtax-storage-%s}
 control_down=${RA_CONTROL_DOWN:-30}
 control_dirty=${RA_CONTROL_DIRTY:-8}
@@ -136,9 +141,12 @@ json() { vx --json "$@"; }
 placed() { json machine get "$1" 2>/dev/null | jq -r '[((.phase // "stopped") | ascii_downcase | sub("^phase_"; "")), (.on // "-")] | join(" ")'; }
 inside() { vx machine exec --no-terminal --timeout "${2:-900}s" "$ra" -- sh -c "$1" 2>&1; }
 
-# The worker program's log and its storage server's, found from the running worker's --config.
+# The worker program's log and its storage server's, found from the worker
+# unit's command line (--config), never by looking through other processes.
 logs_of() {
-    on "$1" 'for p in $(pgrep -x virtax-worker); do args=$(timeout 2 tr "\0" " " </proc/$p/cmdline); case "$args" in *" storage "*) ;; *"--config "*) c=${args#*--config }; c=${c%% *}; d=$(dirname "$c"); echo "$d/worker.log $(dirname "$d")/storage.log"; exit 0 ;; esac; done; exit 1'
+    local unit
+    unit=$(printf "$unit_of" "$1")
+    on "$1" "args=\$(systemctl show -p ExecStart --value $(printf '%q' "$unit") | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//'); case \"\$args\" in *'--config '*) c=\${args#*--config }; c=\${c%% *}; d=\$(dirname \"\$c\"); echo \"\$d/worker.log \$(dirname \"\$d\")/storage.log\"; exit 0 ;; esac; exit 1"
 }
 size_of() { on "$1" "sudo -n stat -c %s $(printf '%q' "$2")" 2>/dev/null || echo 0; }
 
