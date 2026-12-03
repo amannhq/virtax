@@ -1,6 +1,7 @@
 #include <linux/init.h>
 #include <linux/module.h>
 
+#include "abi.h"
 #include "virtax.h"
 
 /*
@@ -12,9 +13,25 @@ static bool copies_outside_locks = true;
 module_param(copies_outside_locks, bool, 0444);
 MODULE_PARM_DESC(copies_outside_locks, "copies to and from callers only with no lock held (read only)");
 
+/*
+ * The ABI's number (abi.h), which programs read here before they use the
+ * module and refuse one they do not know.
+ */
+static uint abi = VIRTAX_ABI;
+module_param(abi, uint, 0444);
+MODULE_PARM_DESC(abi, "the number of the ABI the module speaks (read only)");
+
+extern const u32 virtax_abi_version;
+
 static int __init virtax_host_init(void)
 {
 	int error;
+
+	if (virtax_abi_version != VIRTAX_ABI) {
+		pr_err("virtax_host: abi.zig says ABI %u and abi.h %u: the module is not built from one ABI\n",
+		       virtax_abi_version, VIRTAX_ABI);
+		return -EINVAL;
+	}
 
 	if (!VIRTAX_CAN_INSERT) {
 		pr_err("virtax_host: this kernel cannot install a page in a fault with vmf_insert_page_mkwrite; it needs 6.17 or later\n");

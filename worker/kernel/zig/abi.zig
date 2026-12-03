@@ -1,6 +1,8 @@
 pub const name_size = 64;
 pub const path_size = 4096;
 pub const most_layers = 64;
+/// The number of this ABI, as abi.h and src/abi.rs say it.
+pub const version: u32 = 1;
 
 pub const Name = [name_size]u8;
 pub const Path = [path_size]u8;

@@ -29,6 +29,36 @@ pub const STORAGE: &str = "/dev/virtax-storage";
 pub const PAGE: u64 = 4096;
 
 const COPIES_OUTSIDE_LOCKS: &str = "/sys/module/virtax_host/parameters/copies_outside_locks";
+const ABI: &str = "/sys/module/virtax_host/parameters/abi";
+
+/// The numbers of the module's ABI this build can use.
+pub const KNOWN_ABIS: &[u32] = &[abi::VERSION];
+
+/// The number of the ABI the loaded host module speaks. A module from
+/// before it said one speaks ABI 1, as does a host with no module loaded.
+pub fn module_abi() -> io::Result<u32> {
+    match std::fs::read_to_string(ABI) {
+        Ok(value) => value
+            .trim()
+            .parse()
+            .map_err(|_| io::Error::other(format!("the host module's ABI reads as {value:?}"))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(1),
+        Err(error) => Err(error),
+    }
+}
+
+/// The loaded host module's ABI number, when this build knows it; an error
+/// that names both otherwise, for a program to refuse to start with.
+pub fn known_abi() -> io::Result<u32> {
+    let speaks = module_abi()?;
+    if KNOWN_ABIS.contains(&speaks) {
+        Ok(speaks)
+    } else {
+        Err(io::Error::other(format!(
+            "the host module speaks ABI {speaks}; this build knows {KNOWN_ABIS:?}: load the module built with it"
+        )))
+    }
+}
 
 /// Whether the loaded host module copies to and from its callers only with
 /// none of its locks held, so that a process may read a region through

@@ -429,3 +429,21 @@ fn the_last_lays_again_what_round_0_laid_without_a_page_fault() {
     removed(&control, vec![(region, vmm)]);
     forgotten(&control, [&base]);
 }
+
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn the_module_says_the_abi_number_this_build_knows() {
+    assert_eq!(
+        virtax_host_module::module_abi().expect("the module's parameters read"),
+        crate::abi::VERSION,
+        "the loaded module says the number abi.h, abi.zig and src/abi.rs say"
+    );
+    assert_eq!(
+        virtax_host_module::known_abi().expect("this build knows the module's ABI"),
+        crate::abi::VERSION
+    );
+    println!(
+        "virtax-try: the module says ABI {}, which this build knows",
+        crate::abi::VERSION
+    );
+}

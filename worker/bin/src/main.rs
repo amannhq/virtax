@@ -440,6 +440,9 @@ async fn storage_server(flags: StorageFlags) -> ExitCode {
         Ok(config) => config,
         Err(error) => return refused(anyhow::Error::from(error)),
     };
+    if let Err(error) = virtax_host_module::known_abi() {
+        return refused(error);
+    }
     let telemetry = match virtax_program::telemetry::init(
         virtax_program::telemetry::Service::Storage,
         Some(config.node.as_str()),
@@ -546,6 +549,9 @@ async fn run(flags: NodeFlags) -> ExitCode {
         Ok(loaded) => loaded,
         Err(error) => return refused(error),
     };
+    if let Err(error) = virtax_host_module::known_abi() {
+        return refused(error);
+    }
     let telemetry = match virtax_program::telemetry::init(
         virtax_program::telemetry::Service::Worker,
         Some(own.name.as_str()),
