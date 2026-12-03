@@ -2498,9 +2498,15 @@ fn resize(state: &mut proto::State, change: proto::ResizeMachine) -> Applied {
     Ok(Answer::of(machine))
 }
 
+/// Whether a block or net may come to or leave the machine now: not while it
+/// hibernates, nor while it moves, since what the worker it moves to builds
+/// ahead for it has the devices it had when its move began.
 fn pluggable(machine: &proto::Placed) -> Result<(), Refusal> {
     if machine.wanted() == Phase::Hibernated || machine.phase() == Phase::Hibernated {
         return Err(wrong_phase(Phase::Hibernated));
+    }
+    if machine.moving.is_some() {
+        return Err(on_its_way(machine));
     }
     Ok(())
 }
