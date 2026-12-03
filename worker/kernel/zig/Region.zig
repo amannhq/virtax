@@ -130,9 +130,13 @@ pub fn protect(region: *const Region, first: u64, count: u64) void {
     if (region.memory) |memory| kernel.inode.protect(memory.inode, region.firstPage() + first, count);
 }
 
+/// Marks a page given back as written, so that `written` tells it: what the
+/// machine sees there changed to what the layers below have, or zeros, and
+/// whoever reads the region in rounds must read it again. It is mapped
+/// nowhere afterwards, so it is not writable.
 pub fn markReleased(region: *Region, index: u64) void {
     const bit = @as(u64, 1) << @intCast(index % 64);
-    _ = @atomicRmw(u64, &region.written[index / 64], .And, ~bit, .monotonic);
+    _ = @atomicRmw(u64, &region.written[index / 64], .Or, bit, .monotonic);
     _ = @atomicRmw(u64, &region.writable[index / 64], .And, ~bit, .monotonic);
 }
 
