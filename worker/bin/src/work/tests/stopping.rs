@@ -12,6 +12,7 @@ struct Restartable {
     local: Arc<Local>,
     processes: Arc<FakeProcesses>,
     memory: FakeMemory,
+    here: Arc<Mutex<Here>>,
     serving: CancellationToken,
     stop: CancellationToken,
     working: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
@@ -29,10 +30,11 @@ impl Restartable {
             .unwrap(),
         );
         let serving = CancellationToken::new();
+        let here: Arc<Mutex<Here>> = Arc::default();
         let storage = FakeStorage {
             cluster: local.clone(),
             kept: Arc::default(),
-            here: Arc::default(),
+            here: here.clone(),
             lives: Arc::default(),
         };
         let (at, stop) = (directory.path().join("link.sock"), serving.clone());
@@ -49,6 +51,7 @@ impl Restartable {
             local,
             processes: Arc::new(FakeProcesses::default()),
             memory: FakeMemory::default(),
+            here,
             serving,
             stop: CancellationToken::new(),
             working: None,
@@ -119,6 +122,10 @@ impl Restartable {
     }
 
     async fn create(&self, machine: &str) {
+        self.create_on(machine, Vec::new()).await;
+    }
+
+    async fn create_on(&self, machine: &str, nets: Vec<Net>) {
         let volume = format!("{machine}.root");
         want(
             &self.local,
@@ -137,7 +144,7 @@ impl Restartable {
                     cpus: 1,
                     memory: 64 * MIB,
                     boot: "root".into(),
-                    nets: Vec::new(),
+                    nets,
                 },
                 boot: Boot::Kernel {
                     kernel: "/kernel".into(),
@@ -450,4 +457,122 @@ async fn a_closed_gate_holds_nothing_still_anew_and_lets_only_a_move_that_ran_th
     );
     drop(hibernating);
     assert!(waiting.await.unwrap());
+}
+
+/// A machine of this worker's left paused by a switch its program was stopped
+/// in: the cluster still has it moving to worker-1, on `on`; when `released`,
+/// the storage server says its disk is let go as it is.
+async fn a_half_switch(worker: &mut Restartable, machine: &str, on: &str, released: bool) {
+    worker.create_on(machine, eth0("10.64.0.9")).await;
+    want(
+        &worker.local,
+        Want::Want {
+            machine: machine.into(),
+            phase: Phase::Paused,
+        },
+    )
+    .await;
+    want(&worker.local, phase_of(machine, Phase::Paused)).await;
+    eventually("the machine is paused in its vmm", || {
+        worker.in_vmm(machine) == Some(i32::from(machine::Phase::Paused))
+    })
+    .await;
+    worker.stop().await;
+    worker
+        .local
+        .change(|state| {
+            let moving = state.machines.get_mut(&MachineId::from(machine)).unwrap();
+            moving.on = Some(on.into());
+            moving.moving = (on == "worker-0").then(|| "worker-1".into());
+            moving.wanted = Phase::Running;
+            moving.phase = Phase::Running;
+        })
+        .unwrap();
+    if released {
+        worker
+            .here
+            .lock()
+            .unwrap()
+            .released_on_connect
+            .push(format!("{machine}.root"));
+    }
+    worker.start();
+}
+
+fn resumed_disks(worker: &Restartable, machine: &str) -> usize {
+    let volume = format!("{machine}.root");
+    worker
+        .here
+        .lock()
+        .unwrap()
+        .disks
+        .iter()
+        .filter(|(what, of)| *what == "resume" && *of == volume)
+        .count()
+}
+
+/// Stopped after its packets went to the other worker and before its disk
+/// was let go: the next worker points its net here again and resumes it.
+#[tokio::test]
+async fn a_switch_cut_short_after_the_redirect_is_undone_and_the_machine_runs_on_here() {
+    let mut worker = Restartable::new().await;
+    a_half_switch(&mut worker, "half-redirected", "worker-0", false).await;
+    eventually("the machine runs on here", || {
+        worker.in_vmm("half-redirected") == Some(i32::from(machine::Phase::Running))
+    })
+    .await;
+    let flips = crate::work::redirect::flips::of("half-redirected");
+    assert!(
+        flips
+            .iter()
+            .any(|flip| flip == "worker-0: half-redirected 10.64.0.9 here"),
+        "its net's packets come here again: {flips:?}"
+    );
+    assert_eq!(
+        resumed_disks(&worker, "half-redirected"),
+        0,
+        "no disk was let go"
+    );
+    worker.end().await;
+}
+
+/// Stopped after its disk was let go and before the switch was proposed: the
+/// next worker takes the disk back as it was let go before the machine runs.
+#[tokio::test]
+async fn a_switch_cut_short_after_the_release_takes_the_disk_back_before_the_machine_runs() {
+    let mut worker = Restartable::new().await;
+    a_half_switch(&mut worker, "half-released", "worker-0", true).await;
+    eventually("the machine runs on here", || {
+        worker.in_vmm("half-released") == Some(i32::from(machine::Phase::Running))
+    })
+    .await;
+    assert_eq!(
+        resumed_disks(&worker, "half-released"),
+        1,
+        "its disk is taken back as it was let go, once"
+    );
+    worker.end().await;
+}
+
+/// Stopped after the switch was proposed and agreed: the next worker learns
+/// it from the cluster, keeps the copy as it is, and takes nothing back.
+#[tokio::test]
+async fn a_switch_cut_short_after_it_was_agreed_is_the_still_copy_and_nothing_is_taken_back() {
+    let mut worker = Restartable::new().await;
+    a_half_switch(&mut worker, "half-agreed", "worker-1", true).await;
+    for n in 0..3 {
+        worker.nudge(&format!("half-agreed-nudge-{n}")).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert_eq!(
+        worker.in_vmm("half-agreed"),
+        Some(i32::from(machine::Phase::Paused)),
+        "the copy is never resumed"
+    );
+    assert_eq!(
+        resumed_disks(&worker, "half-agreed"),
+        0,
+        "its disk is not taken back"
+    );
+    worker.end().await;
 }

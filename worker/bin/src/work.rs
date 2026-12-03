@@ -3424,6 +3424,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         wanted: &Machine,
     ) -> anyhow::Result<()> {
         let local = self.running.as_ref().map(|running| running.phase);
+        if local == Some(Phase::Paused)
+            && matches!(wanted.wanted, Phase::Running | Phase::Paused)
+            && self.half_switched(id, wanted)
+            && !self.undo_half_switch(id, wanted).await?
+        {
+            return Ok(());
+        }
         if wanted.wanted != Phase::Hibernated || !self.called_off(state, id) {
             lock(&self.called_off).remove(id);
         }
@@ -6255,6 +6262,7 @@ mod redirect;
 mod stopping;
 mod straight;
 mod switch;
+mod undo;
 
 #[cfg(test)]
 mod started {
