@@ -30,6 +30,7 @@ const THIS_HOST: Address = [192, 168, 0, 10];
 const OTHER_WORKER: Address = [192, 168, 0, 11];
 const NEW_WORKER: Address = [192, 168, 0, 12];
 const INGRESS: Address = [192, 168, 0, 20];
+const OTHER_INGRESS: Address = [192, 168, 0, 21];
 const STRANGER: Address = [192, 168, 0, 99];
 
 const SENDER: Address = [10, 0, 0, 2];
@@ -217,6 +218,7 @@ impl Kernel {
             (OTHER_WORKER, host::WORKER),
             (NEW_WORKER, host::WORKER),
             (INGRESS, host::INGRESS),
+            (OTHER_INGRESS, host::INGRESS),
         ];
         for map in [names::HOSTS, names::UNDERLAYS] {
             let mut known = self.hash::<Address, Host>(map);
@@ -800,7 +802,7 @@ fn only_the_flow_that_came_through_a_public_port_goes_back_that_way() {
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn a_flow_goes_back_through_the_ingress_node_it_last_came_through() {
     let mut kernel = Kernel::new();
-    for through in [INGRESS, OTHER_WORKER] {
+    for through in [INGRESS, OTHER_INGRESS] {
         let run = kernel.sent_by_another_host(
             &call(OUTSIDE, 51000, protocol::TCP),
             through,
@@ -1282,4 +1284,58 @@ fn a_left_behind_packet_is_refused_unless_its_machine_moved_to_the_sender_and_it
         &kernel.sent_by_another_host(&left_from(MOVED, OUTSIDE), NEW_WORKER, wrapped::LEFT),
         reason::EGRESS,
     );
+}
+
+/// A public call of `length` bytes of IP for the moved machine.
+fn moved_call_of(length: usize) -> Vec<u8> {
+    let mut segment = tcp(51000, PUBLISHED_PORT);
+    segment.resize(length - 20, 0);
+    frame(
+        [0x02, 0, 0, 0, 0, 0x99],
+        [0x02, 0, 0, 0, 0, 0x98],
+        ETHERNET_IPV4,
+        &ipv4(OUTSIDE, MOVED, protocol::TCP, &segment),
+    )
+}
+
+/// A public packet that would not fit the underlay with the ingress named
+/// goes on without it; one that fits names it. A flow is entered by its
+/// first, small packet.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_full_size_public_packet_for_a_moved_machine_is_sent_on_naming_no_ingress() {
+    let mut kernel = Kernel::new();
+    let run = kernel.sent_by_another_host(&moved_call_of(1450), INGRESS, wrapped::PUBLIC);
+    wrapped_to(&run, NEW_WORKER, wrapped::SENT_ON);
+    let run = kernel.sent_by_another_host(&moved_call_of(1442), INGRESS, wrapped::PUBLIC);
+    wrapped_naming(&run, NEW_WORKER, wrapped::SENT_ON, INGRESS);
+}
+
+/// A packet sent on that names an address no ingress node has, or that comes
+/// from a host that is no worker, enters no flow: its answer leaves as it
+/// would without the name.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_named_ingress_counts_only_from_a_worker_and_only_for_an_ingress_node() {
+    let mut kernel = Kernel::new();
+    let run = kernel.sent_on_naming(&call(OUTSIDE, 51000, protocol::TCP), OTHER_WORKER, OUTSIDE);
+    redirected(&run, LOOPBACK);
+    into_the_host(&kernel.sent_by_the_machine(&answer(OUTSIDE, 51000, protocol::TCP)));
+    let run = kernel.sent_on_naming(&call(OUTSIDE, 51001, protocol::TCP), INGRESS, INGRESS);
+    redirected(&run, LOOPBACK);
+    into_the_host(&kernel.sent_by_the_machine(&answer(OUTSIDE, 51001, protocol::TCP)));
+}
+
+/// A public packet wrapped by a host that is no ingress node enters no flow.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_public_packet_counts_only_from_an_ingress_node() {
+    let mut kernel = Kernel::new();
+    let run = kernel.sent_by_another_host(
+        &call(OUTSIDE, 51000, protocol::TCP),
+        OTHER_WORKER,
+        wrapped::PUBLIC,
+    );
+    redirected(&run, LOOPBACK);
+    into_the_host(&kernel.sent_by_the_machine(&answer(OUTSIDE, 51000, protocol::TCP)));
 }

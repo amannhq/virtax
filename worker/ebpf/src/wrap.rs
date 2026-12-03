@@ -30,6 +30,9 @@ pub struct IngressOption {
 
 const OPTION: u32 = size_of::<IngressOption>() as u32;
 
+/// The bytes the option adds to a wrapped packet.
+pub const OPTION_BYTES: u16 = size_of::<IngressOption>() as u16;
+
 pub struct Wrapping {
     pub source: Address,
     pub wrapped: u32,
