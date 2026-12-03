@@ -413,6 +413,31 @@ fn rounds_sent_while_the_switch_waits_with_no_healthy_rate_go_by_the_rate_the_ru
 }
 
 #[test]
+fn a_waiting_round_that_left_nothing_keeps_the_switch_with_no_rate_at_all() {
+    assert!(straight::still_ends(0, None, straight::LAST_FLOOR));
+    let (still, rest, now) = (50 * MS, 30 * MS, Instant::now());
+    let mut ending = straight::Ending::default();
+    let idle = straight::Ran {
+        sent: 8 << 20,
+        ..ran(1, 0, Some(8 << 20), 700e6, 0.0)
+    };
+    assert_eq!(
+        ending.next(idle, still, rest, 30, now),
+        Next::Switch("nothing written")
+    );
+    assert_eq!(
+        ending.waiting_rate(),
+        Some(700e6),
+        "an idle machine's rounds ended with nothing written keep their rate"
+    );
+    assert!(straight::still_ends(
+        4 << 20,
+        ending.waiting_rate(),
+        straight::LAST_FLOOR
+    ));
+}
+
+#[test]
 fn a_stalled_round_does_not_count_against_the_slowed_time() {
     let (still, rest) = (50 * MS, 30 * MS);
     let began = Instant::now();
