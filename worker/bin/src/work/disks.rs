@@ -384,7 +384,22 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// Whether worker `to` said it takes chunks of several runs.
     pub(super) fn takes_runs(&self, to: &NodeName) -> bool {
-        lock(&self.takes_runs).contains(to)
+        self.takes(to).runs
+    }
+
+    /// What worker `to` said it takes of a move.
+    pub(super) fn takes(&self, to: &NodeName) -> super::straight::Takes {
+        lock(&self.takes).get(to).copied().unwrap_or_default()
+    }
+
+    /// The client machine `id`'s rounds reached `to` with, so that its last
+    /// goes over the connection the rounds opened; a new one when there were
+    /// no rounds.
+    pub(super) fn move_peer(&self, id: &MachineId, to: &NodeName) -> Option<crate::peers::Client> {
+        lock(&self.move_peers)
+            .get(id)
+            .cloned()
+            .or_else(|| self.parts.cluster.peer(to))
     }
 
     /// Whether the worker a machine moved from said where it let each of

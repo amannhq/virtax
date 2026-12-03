@@ -206,6 +206,15 @@ fn piece(at: u64, bytes: &bytes::Bytes, start: usize, end: usize, zero: bool) ->
     }
 }
 
+/// What the worker a machine moves to said it takes of a move.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Takes {
+    /// Chunks of several runs.
+    pub runs: bool,
+    /// The last over several calls at once.
+    pub parts: bool,
+}
+
 /// What one chunk carries: a piece alone, at `at`, as data or as `zeros`; or,
 /// to a worker that takes them, several runs whose data lies in `data` one
 /// after the other.
@@ -496,84 +505,131 @@ pub async fn send_round(
     })
 }
 
-/// Sends the last of a machine held still: its state in the first chunk, then
-/// `units` read out of `memory`, on one call of `peer.last`. Answers what it
-/// sent and how long the other worker says it took to have the machine ready.
+/// Sends the last of a machine held still: its state in the first chunk,
+/// then `units` read out of `memory`. To a worker that takes parts, the
+/// units go over as many calls of `peer.last` at once as a round uses, the
+/// state on the first, each call naming its part; otherwise over one call.
+/// Answers what it sent and how long the other worker says it took to have
+/// the machine ready, every part laid.
 pub async fn send_last(
     peer: &crate::peers::Client,
     memory: Arc<dyn PagesOut>,
     units: Vec<Run>,
     machine: &str,
     state: Vec<u8>,
-    takes_runs: bool,
+    takes: Takes,
 ) -> anyhow::Result<(Sent, u64)> {
     let started = Instant::now();
-    let (sending, chunks) = tokio::sync::mpsc::channel::<crate::proto::LastChunk>(8);
-    let mut peer = peer.clone();
-    let call = tokio::spawn(async move {
-        peer.last(tokio_stream::wrappers::ReceiverStream::new(chunks))
-            .await
-            .map(tonic::Response::into_inner)
-    });
-    let mut sent = Sent::default();
-    let first = crate::proto::LastChunk {
-        machine: machine.to_owned(),
-        state,
-        ..Default::default()
+    let parts = match takes.parts {
+        true => STREAMS.min(units.len().max(1)),
+        false => 1,
     };
-    sending
-        .send(first)
-        .await
-        .map_err(|_| anyhow!("the call that carries the last of the machine ended early"))?;
-    let mut packer = Packer::new(takes_runs);
-    let mut carried = Vec::new();
-    let mut units = units.into_iter();
-    loop {
-        let unit = units.next();
-        match unit {
-            Some(unit) => {
-                let bytes = read(&*memory, unit)?;
-                for piece in pieces(unit.at, &bytes) {
-                    match &piece {
-                        Piece::Data { data, .. } => sent.data += data.len() as u64,
-                        Piece::Zeros { len, .. } => sent.zeros += len,
+    let units = Arc::new(units);
+    let next = Arc::new(AtomicUsize::new(0));
+    let data = Arc::new(AtomicU64::new(0));
+    let zeros = Arc::new(AtomicU64::new(0));
+    let mut state = Some(state);
+    let mut calls = tokio::task::JoinSet::new();
+    let mut sending = tokio::task::JoinSet::new();
+    for part in 0..parts {
+        let (chunks_out, chunks) = tokio::sync::mpsc::channel::<crate::proto::LastChunk>(8);
+        let mut peer = peer.clone();
+        calls.spawn(async move {
+            peer.last(tokio_stream::wrappers::ReceiverStream::new(chunks))
+                .await
+                .map(tonic::Response::into_inner)
+        });
+        let first = crate::proto::LastChunk {
+            machine: machine.to_owned(),
+            state: match part {
+                0 => state.take().unwrap_or_default(),
+                _ => Vec::new(),
+            },
+            part: u32::try_from(part)?,
+            parts: match takes.parts {
+                true => u32::try_from(parts)?,
+                false => 0,
+            },
+            ..Default::default()
+        };
+        let (units, next, data, zeros, memory) = (
+            Arc::clone(&units),
+            Arc::clone(&next),
+            Arc::clone(&data),
+            Arc::clone(&zeros),
+            Arc::clone(&memory),
+        );
+        sending.spawn(async move {
+            let ended = || anyhow!("a call that carries the last of the machine ended early");
+            chunks_out.send(first).await.map_err(|_| ended())?;
+            let mut packer = Packer::new(takes.runs);
+            let mut carried = Vec::new();
+            loop {
+                let unit = units.get(next.fetch_add(1, Ordering::Relaxed)).copied();
+                match unit {
+                    Some(unit) => {
+                        let bytes = read(&*memory, unit)?;
+                        for piece in pieces(unit.at, &bytes) {
+                            match &piece {
+                                Piece::Data { data: pages, .. } => {
+                                    data.fetch_add(pages.len() as u64, Ordering::Relaxed);
+                                }
+                                Piece::Zeros { len, .. } => {
+                                    zeros.fetch_add(*len, Ordering::Relaxed);
+                                }
+                            }
+                            carried.extend(packer.push(piece));
+                        }
                     }
-                    carried.extend(packer.push(piece));
+                    None => carried.extend(packer.finish()),
+                }
+                for Carried {
+                    at,
+                    data: pages,
+                    zeros: named,
+                    runs,
+                } in carried.drain(..)
+                {
+                    chunks_out
+                        .send(crate::proto::LastChunk {
+                            at,
+                            data: pages,
+                            zeros: named,
+                            runs,
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(|_| ended())?;
+                }
+                if unit.is_none() {
+                    return anyhow::Ok(());
                 }
             }
-            None => carried.extend(packer.finish()),
-        }
-        for Carried {
-            at,
-            data,
-            zeros,
-            runs,
-        } in carried.drain(..)
-        {
-            sending
-                .send(crate::proto::LastChunk {
-                    at,
-                    data,
-                    zeros,
-                    runs,
-                    ..Default::default()
-                })
-                .await
-                .map_err(|_| {
-                    anyhow!("the call that carries the last of the machine ended early")
-                })?;
-        }
-        if unit.is_none() {
-            break;
+        });
+    }
+    while let Some(sent) = sending.join_next().await {
+        if let Err(error) = sent.map_err(anyhow::Error::from).and_then(|sent| sent) {
+            calls.abort_all();
+            return Err(error);
         }
     }
-    drop(sending);
-    let ready = call.await?.map_err(|status| {
-        anyhow!(
-            "the other worker did not take the last of the machine: {}",
-            status.message()
-        )
-    })?;
-    sent.took = started.elapsed();
-    Ok((sent, ready.ready_us))
+    let mut ready_us = 0;
+    while let Some(answered) = calls.join_next().await {
+        let ready = answered?.map_err(|status| {
+            anyhow!(
+                "the other worker did not take the last of the machine: {}",
+                status.message()
+            )
+        })?;
+        ready_us = ready_us.max(ready.ready_us);
+    }
+    Ok((
+        Sent {
+            data: data.load(Ordering::Relaxed),
+            zeros: zeros.load(Ordering::Relaxed),
+            took: started.elapsed(),
+            ..Sent::default()
+        },
+        ready_us,
+    ))
 }

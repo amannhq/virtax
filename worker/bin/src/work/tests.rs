@@ -35,6 +35,10 @@ static PUSHED: Mutex<Vec<crate::proto::PushedRequest>> = Mutex::new(Vec::new());
 static RUN_HELD: Mutex<BTreeMap<String, (CancellationToken, CancellationToken)>> =
     Mutex::new(BTreeMap::new());
 
+/// The first chunk of every call of a last a fake worker-1 took, by every
+/// test: the machine, and the part and parts it named.
+static LASTS: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
+
 /// Every chunk of a round a fake worker-1 took, by every test: the machine
 /// and how many runs the chunk carried.
 static CHUNKS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
@@ -65,6 +69,7 @@ impl crate::proto::workers_server::Workers for TakesPages {
         let mut answer = self.0.expect(request).await?;
         if older {
             answer.get_mut().runs = false;
+            answer.get_mut().parts = false;
         }
         Ok(answer)
     }
@@ -129,6 +134,12 @@ impl crate::proto::workers_server::Workers for TakesPages {
         let mut chunks = request.into_inner();
         let mut machine = String::new();
         while let Some(chunk) = chunks.message().await? {
+            if !chunk.machine.is_empty() {
+                LASTS
+                    .lock()
+                    .unwrap()
+                    .push((chunk.machine.clone(), chunk.part, chunk.parts));
+            }
             if !chunk.machine.is_empty() {
                 machine.clone_from(&chunk.machine);
             }

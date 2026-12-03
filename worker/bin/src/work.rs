@@ -74,6 +74,9 @@ const EXPECTING: Duration = Duration::from_secs(5);
 /// The longest the worker a machine moved to may take to answer that it runs
 /// it; past it, it runs it once its view shows the move.
 const TELLING_RUN: Duration = Duration::from_secs(10);
+/// The longest the first part of a coming machine's last waits for its
+/// other parts to be laid.
+const LAST_PARTS: Duration = Duration::from_secs(30);
 const MOVING_ON: Duration = Duration::from_secs(120);
 /// The longest a move's rounds go on for its disks to be ready for the
 /// switch, before it switches through a point instead.
@@ -510,9 +513,15 @@ struct Shared<C, P> {
     /// Where the worker each disk of a machine moving here comes from let it
     /// go at the switch, until the disk is opened here from there.
     disks_left: Mutex<BTreeMap<VolumeName, disks::Left>>,
-    /// The workers that said, expecting a machine, that they take chunks of
-    /// several runs.
-    takes_runs: Mutex<BTreeSet<NodeName>>,
+    /// What each worker said, expecting a machine, it takes of a move.
+    takes: Mutex<BTreeMap<NodeName, straight::Takes>>,
+    /// The client each machine's rounds reach the worker it moves to with,
+    /// whose connection its last goes over.
+    move_peers: Mutex<BTreeMap<MachineId, crate::peers::Client>>,
+    /// How many parts of each coming machine's last, but its first, are
+    /// laid here: its first part waits for the others before the machine is
+    /// ready.
+    last_parts: Mutex<BTreeMap<MachineId, Arc<tokio::sync::watch::Sender<u32>>>>,
     silences: Silences,
     sent: Mutex<BTreeMap<PointId, Saved>>,
     guests: crate::services::Guests,
@@ -873,7 +882,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 move_way: virtax_cluster::configuration::MoveWay::default(),
                 cannot_release: AtomicBool::new(false),
                 disks_left: Mutex::new(BTreeMap::new()),
-                takes_runs: Mutex::new(BTreeSet::new()),
+                takes: Mutex::new(BTreeMap::new()),
+                move_peers: Mutex::new(BTreeMap::new()),
+                last_parts: Mutex::new(BTreeMap::new()),
                 silences: Silences::default(),
                 sent: Mutex::default(),
                 guests: crate::services::Guests::default(),
@@ -2761,7 +2772,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     ) -> anyhow::Result<u64> {
         let started = Instant::now();
         let id = MachineId::from(first.machine.as_str());
-        if first.state.is_empty() {
+        let (part, parts) = (first.part, first.parts.max(1));
+        if part >= parts {
+            bail!("the last of machine {id} names part {part} of {parts}");
+        }
+        if part == 0 && first.state.is_empty() {
             bail!("the last of machine {id} carries no state");
         }
         self.receive(&id, &BTreeSet::new()).await?;
@@ -2788,6 +2803,29 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 .await?;
         }
         let bytes = laying.done().await?.bytes;
+        if parts > 1 {
+            let laid = Arc::clone(
+                lock(&self.last_parts)
+                    .entry(id.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::watch::channel(0).0)),
+            );
+            if part != 0 {
+                laid.send_modify(|count| *count += 1);
+                tracing::info!(%id, part, parts, bytes, took_us = started.elapsed().as_micros(), "a part of the last of a moving machine is laid");
+                return Ok(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+            }
+            let mut counted = laid.subscribe();
+            tokio::time::timeout(LAST_PARTS, counted.wait_for(|count| *count + 1 >= parts))
+                .await
+                .map_err(|_| {
+                    anyhow!(
+                        "the other parts of the last of machine {id} were not laid within {} s",
+                        LAST_PARTS.as_secs()
+                    )
+                })?
+                .map_err(|_| anyhow!("the parts of the last of machine {id} were forgotten"))?;
+            lock(&self.last_parts).remove(&id);
+        }
         let written = started.elapsed();
         match self.receiving.lock().await.get_mut(&id) {
             Some(receiving) => receiving.state = Some(state),
@@ -3337,6 +3375,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 
     async fn forget_coming(&mut self, id: &MachineId, from: &NodeName) {
         lock(&self.landing).remove(id);
+        lock(&self.last_parts).remove(id);
         let volumes: Vec<VolumeName> = self
             .parts
             .cluster
@@ -5155,6 +5194,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     ) -> anyhow::Result<()> {
         let point = PointId::from(fresh(&id.0));
         self.attempt = fresh(&id.0);
+        lock(&self.move_peers).remove(id);
         self.progress(id, to, crate::progress::Step::Preparing);
         let built = self.as_built().await;
         if let Some(mut peer) = self.parts.cluster.peer(to) {
@@ -5188,11 +5228,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             };
             if let Ok(answer) = &expected {
-                let mut taking = lock(&self.takes_runs);
-                match answer.get_ref().runs {
-                    true => taking.insert(to.clone()),
-                    false => taking.remove(to),
-                };
+                lock(&self.takes).insert(
+                    to.clone(),
+                    straight::Takes {
+                        runs: answer.get_ref().runs,
+                        parts: answer.get_ref().parts,
+                    },
+                );
             }
             if let Err(status) = expected {
                 let why = format!("{to} does not expect the machine: {}", status.message());
@@ -5347,7 +5389,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             );
             format!("{} of {} GiB", gib(done), gib(all))
         };
-        let peer = self.parts.cluster.peer(to);
+        let peer = self.move_peer(id, to);
         let mut last = None;
         if let Some(peer) = &peer {
             let held = lock(&self.held)
@@ -5384,7 +5426,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     straight::units(&runs),
                     &id.0,
                     taken.state.0.clone(),
-                    self.takes_runs(to),
+                    self.takes(to),
                 ),
             )
             .await
@@ -5550,6 +5592,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let Some(peer) = self.parts.cluster.peer(to) else {
             return Ok(Rounds::none());
         };
+        lock(&self.move_peers).insert(id.clone(), peer.clone());
         let memory = self.parts.memory.clone();
         let regions_before: Vec<(RegionName, u64)> = lock(&self.held)
             .0
