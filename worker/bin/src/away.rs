@@ -278,20 +278,27 @@ pub fn settle(put_away: &PutAway, memory: u64) -> anyhow::Result<()> {
         .held()
         .context("the host module does not say what it holds")?;
     match held.put_away.0 + held.room.0 {
-        0 => match prepared(&put_away.file, put_away.size.0)? {
-            Prepared::Kept => tracing::info!(
-                file = %put_away.file.display(),
-                size = put_away.size.0,
-                "the file to put memory away in is kept as it was: a file of its size is at its path, written already"
-            ),
-            Prepared::Made { why, took } => tracing::info!(
-                file = %put_away.file.display(),
-                size = put_away.size.0,
-                why = why.said(),
-                took_s = took.as_secs(),
-                "the file to put memory away in is made and written once with zeros"
-            ),
-        },
+        0 => prepared_and_said(put_away)?,
+        _ if written_again(
+            held.put_away.0,
+            all_written(&put_away.file, put_away.size.0),
+            std::fs::metadata(&put_away.file).is_ok_and(|found| found.len() == put_away.size.0),
+        ) =>
+        {
+            match control.put_away(None, None) {
+                Ok(_) => {
+                    tracing::info!(
+                        file = %put_away.file.display(),
+                        "the host module holds the file with nothing put away, and the file is not written through or is of another size: the module's putting away is turned off while the file is written once"
+                    );
+                    prepared_and_said(put_away)?;
+                }
+                Err(error) => tracing::warn!(
+                    file = %put_away.file.display(),
+                    "the host module holds a file not written through, and its putting away cannot be turned off to write it ({error}): it is left as it is"
+                ),
+            }
+        }
         _ => tracing::info!(
             file = %put_away.file.display(),
             put_away = held.put_away.0,
@@ -312,6 +319,35 @@ pub fn settle(put_away: &PutAway, memory: u64) -> anyhow::Result<()> {
         "machines' memory beyond what they may hold is put away"
     );
     Ok(())
+}
+
+/// Makes the file ready (see [`prepared`]) and says how it was found.
+fn prepared_and_said(put_away: &PutAway) -> anyhow::Result<()> {
+    match prepared(&put_away.file, put_away.size.0)? {
+        Prepared::Kept => tracing::info!(
+            file = %put_away.file.display(),
+            size = put_away.size.0,
+            "the file to put memory away in is kept as it was: a file of its size is at its path, written already"
+        ),
+        Prepared::Made { why, took } => tracing::info!(
+            file = %put_away.file.display(),
+            size = put_away.size.0,
+            why = why.said(),
+            took_s = took.as_secs(),
+            "the file to put memory away in is made and written once with zeros"
+        ),
+    }
+    Ok(())
+}
+
+/// Whether a file the host module holds already is written again at a
+/// start: only with nothing put away in it (the module's putting away is
+/// turned off for the write, and nothing of it is lost), and only when it
+/// is of another size or has extents not written yet. A file system that
+/// does not say (no FIEMAP) leaves it as it is, so that no restart writes
+/// the whole file again.
+fn written_again(put_away: u64, written: Option<bool>, its_size: bool) -> bool {
+    put_away == 0 && (written == Some(false) || !its_size)
 }
 
 /// A worker whose configuration puts no memory away turns the host module's
@@ -494,6 +530,28 @@ mod abi_tests {
         assert!(
             anew.iter().all(|byte| *byte == 0),
             "a file of another size is made anew"
+        );
+    }
+
+    #[test]
+    fn a_file_the_module_holds_is_written_again_only_with_nothing_put_away_and_not_written_through()
+    {
+        assert!(
+            written_again(0, Some(false), true),
+            "extents not written yet"
+        );
+        assert!(written_again(0, Some(true), false), "another size");
+        assert!(
+            !written_again(0, Some(true), true),
+            "written through and of its size"
+        );
+        assert!(
+            !written_again(0, None, true),
+            "a file system that does not say"
+        );
+        assert!(
+            !written_again(4096, Some(false), true),
+            "never while anything is put away in it"
         );
     }
 }
