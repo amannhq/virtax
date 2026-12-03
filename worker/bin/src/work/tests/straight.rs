@@ -9,6 +9,7 @@ fn ran(round: u32, left: u64, before: Option<u64>, rate: f64, written: f64) -> s
         before,
         rate,
         written,
+        sent: 1 << 30,
     }
 }
 
@@ -92,7 +93,7 @@ fn a_round_far_slower_than_the_ones_before_gets_one_more_round_before_anything_i
             30,
             now
         ),
-        Next::Round,
+        Next::FreshRound,
         "a sick round neither slows the machine nor ends the rounds"
     );
     assert_eq!(ending.share(), 1.0);
@@ -283,6 +284,116 @@ fn a_machine_slowed_to_exactly_half_counts_against_the_safety_net_and_a_large_di
             Next::CallOff(why) if why.contains("slowed to share 0.5 or less for more than 60 s")
         ),
         "at share 0.5 the safety net counts too"
+    );
+}
+
+#[test]
+fn a_move_whose_own_span_is_shorter_than_the_least_a_switch_takes_here_is_refused_before_the_machine_is_held_still()
+ {
+    assert_eq!(straight::too_short(None, 65 * MS), None);
+    assert_eq!(
+        straight::too_short(Some(Duration::from_secs(1)), 65 * MS),
+        None
+    );
+    assert_eq!(
+        straight::too_short(Some(50 * MS), 65 * MS),
+        Some(String::from(
+            "it may be held still 50 ms, less than the least a switch takes on this worker (75 ms: 10 ms for the last at the least and 65 ms for the rest of a switch here): it is not held still only to be called off"
+        ))
+    );
+    assert!(straight::too_short(Some(5 * MS), straight::SWITCH_FIXED).is_some());
+}
+
+#[test]
+fn a_round_0_far_slower_than_the_recent_rounds_into_that_worker_is_sick_and_a_small_round_is_never_judged()
+ {
+    let (still, rest, now) = (50 * MS, 30 * MS, Instant::now());
+    let mut ending = straight::Ending::with_recent(Some(900e6));
+    assert_eq!(
+        ending.next(ran(0, 2 << 30, None, 150e6, 300e6), still, rest, 30, now),
+        Next::FreshRound,
+        "a connection crippled from round 0 is seen against this worker's recent rounds into that worker"
+    );
+    assert!(
+        !ending.counted(),
+        "a sick round does not count among the recent rates"
+    );
+    assert_eq!(
+        ending.next(
+            ran(1, 1 << 30, Some(2 << 30), 880e6, 300e6),
+            still,
+            rest,
+            30,
+            now
+        ),
+        Next::Round
+    );
+    assert!(ending.counted());
+    let mut small = straight::Ending::with_recent(Some(900e6));
+    let tiny = straight::Ran {
+        sent: 2 << 20,
+        ..ran(5, 30 << 20, Some(40 << 20), 200e6, 100e6)
+    };
+    assert_eq!(
+        small.next(tiny, still, rest, 30, now),
+        Next::Round,
+        "a 2 MiB round is not judged"
+    );
+    assert!(!small.counted());
+}
+
+#[test]
+fn rounds_sent_while_the_switch_waits_neither_slow_the_machine_nor_call_the_move_off() {
+    let budget = straight::LAST_FLOOR;
+    assert!(
+        straight::still_ends(12 << 20, Some(900e6), budget),
+        "a steady writer's waiting round leaves 12 MiB: 14 ms at 900 MB/s, within twice the 10 ms budget"
+    );
+    assert!(
+        !straight::still_ends(64 << 20, Some(900e6), budget),
+        "64 MiB would take 75 ms: back to ordinary rounds, not a slowing"
+    );
+    assert!(
+        !straight::still_ends(1 << 20, None, budget),
+        "with no healthy rate, ordinary rounds"
+    );
+}
+
+#[test]
+fn a_stalled_round_does_not_count_against_the_slowed_time() {
+    let (still, rest) = (50 * MS, 30 * MS);
+    let began = Instant::now();
+    let mut ending = straight::Ending::default();
+    for round in 0..3 {
+        ending.next(
+            ran(round, 600 << 20, Some(700 << 20), 900e6, 900e6),
+            still,
+            rest,
+            30,
+            began,
+        );
+    }
+    assert_eq!(
+        ending.next(
+            ran(3, 600 << 20, Some(600 << 20), 900e6, 900e6),
+            still,
+            rest,
+            30,
+            began
+        ),
+        Next::Slow(0.5)
+    );
+    ending.excuse(Duration::from_secs(10));
+    assert_eq!(
+        ending.next(
+            ran(4, 300 << 20, Some(600 << 20), 900e6, 450e6),
+            still,
+            rest,
+            30,
+            began + straight::LOW_AT_MOST + Duration::from_secs(5)
+        ),
+        Next::Round,
+        "65 s after its first slowing, 10 of them a stalled round: 55 s counted, within the minute"
     );
 }
 

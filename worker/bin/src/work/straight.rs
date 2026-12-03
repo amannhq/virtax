@@ -65,6 +65,12 @@ pub const LOW_AT_MOST: Duration = Duration::from_secs(60);
 /// A round that ran at less than this part of the rounds before it is a
 /// sick round: one more round is sent before anything is decided on it.
 pub const SICK: f64 = 0.5;
+/// The least a round carries to be judged sick or to count among the rates a
+/// worker keeps: a smaller round is bound by its calls' round trips, not by
+/// the connection's rate.
+pub const SICK_LEAST: u64 = 64 << 20;
+/// How many of its last healthy rounds' rates into each worker a worker keeps.
+pub const RECENT_RATES: usize = 8;
 
 /// A run of a machine's memory: where it starts in the machine's memory, and
 /// its bytes.
@@ -79,6 +85,8 @@ pub struct Run {
 pub enum Next {
     /// One more round.
     Round,
+    /// One more round, on fresh connections: the last was a sick round.
+    FreshRound,
     /// One more round, the machine's processors running this share of the
     /// time from now on.
     Slow(f64),
@@ -101,6 +109,8 @@ pub struct Ran {
     pub rate: f64,
     /// Bytes a second the machine wrote while the round ran.
     pub written: f64,
+    /// Bytes the round carried.
+    pub sent: u64,
 }
 
 /// The rule that ends a move's rounds, round after round: boxd's rule (the
@@ -112,6 +122,7 @@ pub struct Ran {
 pub struct Ending {
     rates: Vec<f64>,
     sick: bool,
+    counted: bool,
     share: f64,
     low_since: Option<Instant>,
 }
@@ -121,6 +132,7 @@ impl Default for Ending {
         Self {
             rates: Vec::new(),
             sick: false,
+            counted: false,
             share: 1.0,
             low_since: None,
         }
@@ -131,6 +143,35 @@ impl Ending {
     /// The share of the time the machine's processors run now.
     pub fn share(&self) -> f64 {
         self.share
+    }
+
+    /// An ending that judges round 0 against `recent`, the median of this
+    /// worker's last healthy rounds into the same worker: a round 0 far
+    /// slower is a sick round too.
+    pub fn with_recent(recent: Option<f64>) -> Self {
+        Self {
+            rates: recent.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    /// The rate the rule goes by: the median of the healthy rounds so far.
+    pub fn healthy(&self) -> Option<f64> {
+        median(&self.rates)
+    }
+
+    /// Whether the last round's rate counted as a healthy one: carried enough
+    /// to tell, and not judged sick.
+    pub fn counted(&self) -> bool {
+        self.counted
+    }
+
+    /// Time that does not count against the machine's slowed time: a round
+    /// that stalled and was sent again.
+    pub fn excuse(&mut self, lost: Duration) {
+        if let Some(since) = self.low_since.as_mut() {
+            *since += lost;
+        }
     }
 
     pub fn next(
@@ -144,13 +185,18 @@ impl Ending {
         if ran.left == 0 {
             return Next::Switch("nothing written");
         }
+        self.counted = false;
+        let judged = ran.sent >= SICK_LEAST;
         let healthy = median(&self.rates);
-        if !self.sick && healthy.is_some_and(|healthy| ran.rate < SICK * healthy) {
+        if judged && !self.sick && healthy.is_some_and(|healthy| ran.rate < SICK * healthy) {
             self.sick = true;
-            return Next::Round;
+            return Next::FreshRound;
         }
         self.sick = false;
-        self.rates.push(ran.rate);
+        if judged {
+            self.rates.push(ran.rate);
+            self.counted = true;
+        }
         let budget = budget(still, rest);
         if ran.rate > 0.0 && ran.left as f64 / ran.rate <= budget.as_secs_f64() {
             return Next::Switch("converged");
@@ -193,6 +239,31 @@ impl Ending {
         }
         Next::Slow(self.share)
     }
+}
+
+/// Whether a round sent while the switch waits, after the rule said the rounds
+/// end, still lets them end: what it left would take no longer than twice the
+/// budget at the healthy rate. Such a round is small, so its own rate is all
+/// overhead and says nothing of the connection.
+pub fn still_ends(left: u64, healthy: Option<f64>, budget: Duration) -> bool {
+    healthy.is_some_and(|rate| rate > 0.0 && left as f64 / rate <= 2.0 * budget.as_secs_f64())
+}
+
+/// Why a move asked with `asked` as the longest its machine may be held still
+/// is refused before the machine is held still: a span shorter than the least
+/// a switch takes on this worker, the last at its floor and `rest`.
+pub fn too_short(asked: Option<Duration>, rest: Duration) -> Option<String> {
+    let asked = asked?;
+    let least = LAST_FLOOR + rest;
+    (asked < least).then(|| {
+        format!(
+            "it may be held still {} ms, less than the least a switch takes on this worker ({} ms: {} ms for the last at the least and {} ms for the rest of a switch here): it is not held still only to be called off",
+            asked.as_millis(),
+            least.as_millis(),
+            LAST_FLOOR.as_millis(),
+            rest.as_millis()
+        )
+    })
 }
 
 /// What the last may take: what `still` leaves after the rest of the switch,
