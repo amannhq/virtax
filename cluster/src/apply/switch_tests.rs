@@ -290,6 +290,39 @@ fn a_switch_the_state_is_not_as_expected_for_is_refused_and_changes_nothing() {
 }
 
 #[test]
+fn a_switch_that_arrives_after_its_move_was_called_off_is_refused_and_changes_nothing() {
+    let mut state = moving();
+    done(apply(
+        &mut state,
+        report(
+            "w1",
+            3,
+            Reported::Stayed(proto::reported::Stayed {
+                machine: String::from("m1"),
+                why: String::from("the switch was refused: it runs on here"),
+                doing: proto::Doing::Move as i32,
+                ..Default::default()
+            }),
+        ),
+    ));
+    assert_eq!(state.machines[0].moving, None);
+    let before = state.clone();
+    let mut late = switch(&[7, 9]);
+    late.incarnation = 0;
+    late.sequence = 0;
+    for proposed in [switch(&[7, 9]), late] {
+        let outcome = apply(&mut state, change(Change::Switch(proposed)));
+        let Outcome::Refused(refusal) = outcome else {
+            panic!("a switch after its move was called off is agreed: {outcome:?}");
+        };
+        let not = proto::NotSwitched::decode(refusal.detail.as_slice()).unwrap();
+        assert_eq!(not.why, "the machine is not moving to that worker");
+        assert!(state == before, "a refused switch changed the state");
+    }
+    assert_eq!(state.machines[0].on.as_deref(), Some("w1"));
+}
+
+#[test]
 fn after_the_switch_the_worker_it_left_reports_of_the_machine_no_more() {
     let mut state = moving();
     done(apply(&mut state, change(Change::Switch(switch(&[7, 9])))));
