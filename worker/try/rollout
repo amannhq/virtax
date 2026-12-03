@@ -46,6 +46,8 @@
 #               the file's path must be free, its filesystem have room for it,
 #               the module speak ABI 2; after the start the worker must say it
 #               puts memory away
+#   --reuse-file  with --put-away: a file already at put_away's path is the
+#               worker's own from before, and is used again
 #   --unset=KEY take KEY out of [own] in each rolled worker's node.toml
 #   --own=KEY=VALUE  set KEY to the TOML VALUE under [own] in each rolled
 #               worker's node.toml (the file is kept and put back on a failure)
@@ -75,7 +77,7 @@ firmware_url=https://github.com/cloud-hypervisor/edk2/releases/download/ch-97eeb
 firmware_sha256=dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624
 programs=(virtax-worker virtax-vmm virtax-control virtax-console virtax-ingress vx)
 
-dry_run="" module="" beside="" one_by_one="" through_points="" put_away=""
+dry_run="" module="" beside="" one_by_one="" through_points="" put_away="" reuse_file=""
 own_keys=()
 given=()
 for argument in "$@"; do
@@ -86,6 +88,7 @@ for argument in "$@"; do
     --one-by-one) one_by_one=1 ;;
     --through-points) through_points=1 ;;
     --put-away) put_away=1 ;;
+    --reuse-file) reuse_file=1 ;;
     --unset=*) own_keys+=("${argument#--unset=}=") ;;
     --own=*) own_keys+=("${argument#--own=}") ;;
     --*) echo "rollout: no flag $argument" >&2; exit 2 ;;
@@ -191,6 +194,8 @@ PYTHON
     module_dir=$(cd "$src" && VIRTAX_KERNEL_HEADERS=$headers cargo build --release --package virtax-host-module --message-format=json |
         sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' | tail -n 1)
     install -m 0644 "$module_dir/module/virtax_host.ko" "$out.part/virtax_host.ko"
+    # The module's read-only look (held, regions), built with it.
+    [ ! -x "$target/release/virtax-module-look" ] || install -m 0755 "$target/release/virtax-module-look" "$out.part/virtax-module-look"
     [ "$(modinfo -F vermagic "$out.part/virtax_host.ko" | cut -d' ' -f1)" = "$release" ] || fail "virtax_host.ko is not for $release"
     local version
     version=$(sed -n 's/^version=//p' "$src/guest/linux/build")
@@ -385,8 +390,11 @@ for key, value in changes:
         own.pop(key, None)
     else:
         own[key] = tomllib.loads("v = " + value)["v"]
+with open(path, "rb") as f:
+    now = tomllib.load(f).get("own", {}).get("put_away")
 away = own.get("put_away")
-out = {"put_away": away, "exists": False, "free": None}
+out = {"put_away": away, "exists": False, "free": None,
+       "named_now": isinstance(now, dict) and isinstance(away, dict) and now.get("file") == away.get("file")}
 if isinstance(away, dict) and away.get("file"):
     out["exists"] = os.path.exists(away["file"])
     where = os.path.dirname(away["file"])
@@ -415,9 +423,9 @@ put_away_check() {
         read -r loaded swapped < <(ssh "$host" "printf '%s %s\n' \"\$(cat /sys/module/virtax_host/parameters/abi 2>/dev/null || echo 1)\" \"\$(cat /sys/module/virtax_host/srcversion 2>/dev/null)\"")
         if [ -n "$module" ] && [ "$swapped" != "$srcversion" ]; then speaks=${abi:-1}; else speaks=$loaded; fi
         local verdict
-        verdict=$(python3 - "$said" "$speaks" "${put_away:-}" "$host" <<'PYTHON'
+        verdict=$(python3 - "$said" "$speaks" "${put_away:-}" "$host" "${reuse_file:-}" <<'PYTHON'
 import json, re, sys
-said, speaks, allowed, host = json.loads(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+said, speaks, allowed, host, reuse = json.loads(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
 away = said["put_away"]
 if not away:
     print("ok\t%s starts with no put_away" % host)
@@ -429,8 +437,8 @@ def size(text):
     m = re.fullmatch(r"(\d+)\s*([KMGT]?)i?B?", str(text).strip(), re.I)
     return int(m.group(1)) * 1024 ** "_KMGT".index(m.group(2).upper() or "_") if m else None
 wanted, problems = size(away.get("size")), []
-if said["exists"]:
-    problems.append("a file is at %s already" % away.get("file"))
+if said["exists"] and not said.get("named_now") and not reuse:
+    problems.append("a file is at %s already, and the worker does not name it now" % away.get("file"))
 if wanted is None:
     problems.append("its size %r cannot be read" % away.get("size"))
 elif said["free"] is not None and said["free"] < wanted + 64 * 1024**3:
@@ -1336,6 +1344,10 @@ worker_swap() {
     fi
     local name
     for name in virtax-worker virtax-vmm; do install -m 0755 -o root -g root "$new/$name" "$bin/$name.new" && mv "$bin/$name.new" "$bin/$name"; done
+    if [ -f "$new/virtax-module-look" ]; then
+        [ ! -e "$bin/virtax-module-look" ] || cp -a "$bin/virtax-module-look" "$kept/"
+        install -m 0755 -o root -g root "$new/virtax-module-look" "$bin/virtax-module-look.new" && mv "$bin/virtax-module-look.new" "$bin/virtax-module-look"
+    fi
     for name in guest-bzImage firmware.fd; do cmp -s "$new/$name" "$bin/$name" || install -m 0644 "$new/$name" "$bin/$name"; done
     # The guest assets become the build's, with every library the worker had
     # kept beside the build's: the same on every worker, so that a machine
