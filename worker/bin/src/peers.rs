@@ -50,7 +50,7 @@ pub struct Last {
 pub struct Pages {
     pub first: wire::PageChunk,
     pub rest: tonic::Streaming<wire::PageChunk>,
-    pub held: oneshot::Sender<Result<u64, String>>,
+    pub held: oneshot::Sender<Result<(u64, bool), String>>,
 }
 
 #[derive(Debug)]
@@ -142,7 +142,7 @@ impl Workers for Peers {
         let (held, written) = oneshot::channel();
         self.ask(Asked::Pages(Box::new(Pages { first, rest, held })))
             .await?;
-        let bytes = written
+        let (bytes, prepared) = written
             .await
             .map_err(|_| Status::unavailable("this worker stopped before it held the pages"))?
             .map_err(Status::failed_precondition)?;
@@ -150,6 +150,7 @@ impl Workers for Peers {
             machine,
             round,
             bytes,
+            prepared,
         }))
     }
 

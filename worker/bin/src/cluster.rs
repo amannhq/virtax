@@ -9,7 +9,16 @@ use virtax_cluster::Usage;
 use crate::names::MachineId;
 use crate::names::NodeName;
 use crate::reported::{self, Reporting};
-use crate::state::{AnyLayer, Change, Placed, Refused, State, Stretch};
+use crate::state::{AnyLayer, Change, Placed, Refused, State, Stretch, Switch};
+
+/// Why a switch did not happen: the machine is still the worker's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unswitched {
+    /// It was never proposed.
+    NotProposed(String),
+    /// The cluster refused it, or refused it when it was proposed again.
+    Refused(String),
+}
 
 pub trait Cluster: Send + Sync + 'static {
     fn node(&self) -> &NodeName;
@@ -56,6 +65,25 @@ pub trait Cluster: Send + Sync + 'static {
     fn register(&self, change: Change);
 
     fn decide(&self, change: Change) -> impl Future<Output = Result<(), String>> + Send;
+
+    /// Proposes the switch of a moving machine, as one change on its own
+    /// lane, once every report this worker made before it is decided; no
+    /// later report is proposed until it is decided. When those reports are
+    /// not decided by `by`, the switch is not proposed. Once proposed, it is
+    /// answered only with the cluster's outcome. Answers the position of the
+    /// agreed change.
+    fn switch(
+        &self,
+        switch: Switch,
+        _by: std::time::Instant,
+    ) -> impl Future<Output = Result<u64, Unswitched>> + Send {
+        async move {
+            Err(Unswitched::NotProposed(format!(
+                "machine {} cannot be switched to {} here",
+                switch.machine, switch.to
+            )))
+        }
+    }
 
     fn grant(&self, layer: &AnyLayer) -> impl Future<Output = Result<Placed, Refused>> + Send;
 
@@ -278,6 +306,16 @@ impl Cluster for Local {
             Ok(Ok(())) => Ok(()),
             Ok(Err(refused)) => Err(refused.to_string()),
             Err(error) => Err(format!("cannot keep the state: {error:#}")),
+        }
+    }
+
+    async fn switch(&self, switch: Switch, _by: std::time::Instant) -> Result<u64, Unswitched> {
+        match self.change(|state| state.switch(&switch)) {
+            Ok(Ok(())) => Ok(self.position()),
+            Ok(Err(refused)) => Err(Unswitched::Refused(refused.to_string())),
+            Err(error) => Err(Unswitched::NotProposed(format!(
+                "cannot keep the state: {error:#}"
+            ))),
         }
     }
 

@@ -177,7 +177,26 @@ message Told {
     TellDisk disk = 13;
     TellWaiting waiting = 14;
     TellSaving saving = 15;
+    TellReleased released = 16;
   }
+}
+
+// A volume let go as it is, for the switch of the machine that has it: its
+// live layer stays live, everything written to it is in the pool, and the
+// volume is no longer served here. The worker the machine moves to carries
+// the live layer on from here.
+message TellReleased {
+  string volume = 1;
+  string live = 2;
+  // The end of the live layer's log, and the last sequence written to it.
+  uint64 end = 3;
+  uint64 sequence = 4;
+  // Every place of the pool the live layer's log holds.
+  repeated Segment held = 5;
+  // The slot and the log position of the checkpoint this worker last wrote
+  // whole: whoever writes the layer next never writes over that slot.
+  optional uint32 newest_slot = 6;
+  optional uint64 newest_at = 7;
 }
 
 // The volumes a machine's write has waited more than a second on, for their
@@ -278,6 +297,15 @@ message OrderDrop {
   string volume = 1;
 }
 
+// Let a volume go as it is, for a moving machine's switch: put what its live
+// layer holds into the pool and stop serving it, with nothing frozen and no
+// new live layer. Answered with TellReleased. A Warm of the same volume on
+// this worker afterwards serves the same live layer again, from where it
+// was let go.
+message OrderRelease {
+  string volume = 1;
+}
+
 message OrderForget {
   repeated AnyLayer layers = 1;
 }
@@ -306,6 +334,7 @@ message Ordered {
     OrderForget forget = 8;
     OrderLocal local = 9;
     OrderGrow grow = 10;
+    OrderRelease release = 12;
   }
   optional TraceContext trace = 11;
 }

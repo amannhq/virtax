@@ -73,6 +73,7 @@ impl crate::proto::workers_server::Workers for TakesPages {
             self.1.lock().unwrap().push(chunk);
         }
         Ok(Response::new(crate::proto::PagesHeld {
+            prepared: machine.starts_with("prepared"),
             machine,
             round,
             bytes,
@@ -142,6 +143,7 @@ mod signed;
 mod stocking;
 mod stood_in;
 mod straight;
+mod switch;
 mod way;
 
 const MIB: u64 = 1 << 20;
@@ -1199,6 +1201,8 @@ struct Here {
     local: Vec<wire::AnyLayer>,
     forgotten: Vec<wire::AnyLayer>,
     dropped: Vec<String>,
+    released: Vec<String>,
+    warmed: Vec<String>,
     grown: Vec<(String, u64)>,
     warming_slowly: BTreeSet<String>,
     bringing_slowly: bool,
@@ -1253,6 +1257,7 @@ impl FakeStorage {
         use wire::ordered::Order as O;
         match order {
             O::Warm(warm) => {
+                self.here.lock().unwrap().warmed.push(warm.volume.clone());
                 if let Some(live) = self
                     .cluster
                     .state()
@@ -1267,6 +1272,48 @@ impl FakeStorage {
                 }
                 vec![told(wire::told::Told::Warm(wire::TellWarm {
                     volume: warm.volume,
+                }))]
+            }
+            O::Release(release) if release.volume.starts_with("prepared-unknown") => {
+                vec![told(wire::told::Told::Failed(wire::TellFailed {
+                    order: Some(wire::Ordered {
+                        order: None,
+                        trace: None,
+                    }),
+                    why: String::from("an order of no kind"),
+                }))]
+            }
+            O::Release(release) if release.volume.starts_with("prepared-unreleased") => {
+                vec![told(wire::told::Told::Failed(wire::TellFailed {
+                    order: Some(wire::Ordered {
+                        order: Some(O::Release(release.clone())),
+                        trace: None,
+                    }),
+                    why: String::from("this storage server cannot let a volume go as it is"),
+                }))]
+            }
+            O::Release(release) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .released
+                    .push(release.volume.clone());
+                let live = self
+                    .cluster
+                    .state()
+                    .volumes
+                    .get(&VolumeName::from(release.volume.as_str()))
+                    .and_then(|volume| volume.live.clone())
+                    .map(|live| live.0)
+                    .unwrap_or_default();
+                vec![told(wire::told::Told::Released(wire::TellReleased {
+                    volume: release.volume,
+                    live,
+                    end: 0,
+                    sequence: 0,
+                    held: Vec::new(),
+                    newest_slot: None,
+                    newest_at: None,
                 }))]
             }
             O::Drop(drop) => {
@@ -1983,6 +2030,14 @@ impl Cluster for Recorded {
     async fn decide(&self, change: Change) -> Result<(), String> {
         self.registered.lock().unwrap().push(change.clone());
         self.local.decide(change).await
+    }
+
+    async fn switch(
+        &self,
+        switch: crate::state::Switch,
+        by: std::time::Instant,
+    ) -> Result<u64, crate::cluster::Unswitched> {
+        self.local.switch(switch, by).await
     }
 
     async fn grant(

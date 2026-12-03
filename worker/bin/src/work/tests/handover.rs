@@ -31,6 +31,14 @@ impl Cluster for Peered {
         self.local.decide(change).await
     }
 
+    async fn switch(
+        &self,
+        switch: crate::state::Switch,
+        by: std::time::Instant,
+    ) -> Result<u64, crate::cluster::Unswitched> {
+        self.local.switch(switch, by).await
+    }
+
     async fn grant(
         &self,
         layer: &crate::state::AnyLayer,
@@ -58,15 +66,37 @@ impl Cluster for Peered {
 }
 
 /// What worker-1 was asked while machine `m` moved to it from worker-0.
-struct Handed {
-    comings: Vec<crate::proto::Coming>,
+pub(super) struct Handed {
+    pub(super) comings: Vec<crate::proto::Coming>,
     /// How each expect said the machine is built.
-    expected: Vec<Option<vmm::AsBuilt>>,
+    pub(super) expected: Vec<Option<vmm::AsBuilt>>,
+    /// What worker-0's storage server was ordered and did.
+    pub(super) here: Arc<Mutex<Here>>,
+    /// The cluster's state once the move ended.
+    pub(super) state: Arc<State>,
+    /// The phase each of worker-0's vmms says its machine is in, then.
+    pub(super) phases: Vec<i32>,
 }
 
 /// Moves machine `m` from worker-0, whose vmm says it is built as `built`,
 /// to a worker-1 that writes down what it is asked.
 async fn hand_over(built: Option<vmm::AsBuilt>) -> Handed {
+    hand_over_named("m", built).await
+}
+
+/// As [`hand_over`], for a machine named `name`: one named `prepared...` is
+/// one worker-1 says it has a vmm built ahead for.
+pub(super) async fn hand_over_named(name: &str, built: Option<vmm::AsBuilt>) -> Handed {
+    hand_over_ending(name, built, "worker-1").await
+}
+
+/// As [`hand_over_named`], waiting until the machine is on `ends_on` and no
+/// longer moving.
+pub(super) async fn hand_over_ending(
+    name: &str,
+    built: Option<vmm::AsBuilt>,
+    ends_on: &str,
+) -> Handed {
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -87,6 +117,7 @@ async fn hand_over(built: Option<vmm::AsBuilt>) -> Handed {
     );
     let stop = CancellationToken::new();
     let link_at = directory.path().join("link.sock");
+    let here: Arc<Mutex<Here>> = Arc::default();
     let serving = {
         let (at, stop, storage) = (
             link_at.clone(),
@@ -94,7 +125,7 @@ async fn hand_over(built: Option<vmm::AsBuilt>) -> Handed {
             FakeStorage {
                 cluster: local.clone(),
                 kept: Arc::default(),
-                here: Arc::default(),
+                here: here.clone(),
                 lives: Arc::default(),
             },
         );
@@ -149,7 +180,7 @@ async fn hand_over(built: Option<vmm::AsBuilt>) -> Handed {
     want(
         &local,
         Want::Volume {
-            volume: "m.root".into(),
+            volume: format!("{name}.root").as_str().into(),
             size: 64 * MIB,
             over: Vec::new(),
         },
@@ -158,7 +189,7 @@ async fn hand_over(built: Option<vmm::AsBuilt>) -> Handed {
     want(
         &local,
         Want::Create {
-            machine: "m".into(),
+            machine: name.into(),
             shape: Shape {
                 cpus: 1,
                 memory: 64 * MIB,
@@ -172,7 +203,7 @@ async fn hand_over(built: Option<vmm::AsBuilt>) -> Handed {
             },
             disks: vec![Disk {
                 name: "root".into(),
-                volume: "m.root".into(),
+                volume: format!("{name}.root").as_str().into(),
             }],
         },
     )
@@ -200,26 +231,46 @@ async fn hand_over(built: Option<vmm::AsBuilt>) -> Handed {
     })
     .unwrap();
     let working = tokio::spawn(worker.work(stop.clone()));
-    want(&local, phase_of("m", Phase::Running)).await;
+    want(&local, phase_of(name, Phase::Running)).await;
     for (_, vmm) in processes.running.lock().unwrap().values() {
         vmm.0.lock().unwrap().built.clone_from(&built);
     }
 
     local
         .change(|state| {
-            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+            if let Some(m) = state.machines.get_mut(&MachineId::from(name)) {
                 m.moving = Some("worker-1".into());
             }
         })
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while local.state().machines[&MachineId::from("m")].on != Some("worker-1".into()) {
+        loop {
+            let state = local.state();
+            let machine = &state.machines[&MachineId::from(name)];
+            if machine.on == Some(ends_on.into()) && machine.moving.is_none() {
+                break;
+            }
+            drop(state);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the machine is handed over to worker-1");
+    .expect("the move ends");
 
+    let phases = processes
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .filter_map(|(_, vmm)| {
+            vmm.0
+                .lock()
+                .unwrap()
+                .holding
+                .as_ref()
+                .map(|(_, phase)| *phase)
+        })
+        .collect();
     stop.cancel();
     working.await.unwrap().unwrap();
     let _ = serving.await;
@@ -227,7 +278,13 @@ async fn hand_over(built: Option<vmm::AsBuilt>) -> Handed {
     answering.abort();
     let comings = comings.lock().unwrap().clone();
     let expected = expected.lock().unwrap().clone();
-    Handed { comings, expected }
+    Handed {
+        comings,
+        expected,
+        here,
+        state: local.state(),
+        phases,
+    }
 }
 
 #[tokio::test]

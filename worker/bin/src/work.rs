@@ -449,8 +449,14 @@ struct Shared<C, P> {
     /// as moved here, and when it then ran here, and how: until its run is
     /// answered.
     arrivals: Mutex<BTreeMap<MachineId, Arrival>>,
+    /// The machines whose last came straight and which are not yet run here,
+    /// nor failed to: a move's run is answered only once each has.
+    landing: Arc<Mutex<BTreeSet<MachineId>>>,
     longest: usize,
     move_way: virtax_cluster::configuration::MoveWay,
+    /// Set once this worker's storage server could not let a disk go as it
+    /// is: from then on a move switches the old way, through a point.
+    cannot_release: AtomicBool,
     silences: Silences,
     sent: Mutex<BTreeMap<PointId, Saved>>,
     guests: crate::services::Guests,
@@ -781,8 +787,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 merge_failed: Mutex::default(),
                 receiving: tokio::sync::Mutex::default(),
                 arrivals: Mutex::default(),
+                landing: Arc::default(),
                 longest: LONGEST,
                 move_way: virtax_cluster::configuration::MoveWay::default(),
+                cannot_release: AtomicBool::new(false),
                 silences: Silences::default(),
                 sent: Mutex::default(),
                 guests: crate::services::Guests::default(),
@@ -1967,7 +1975,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         self: &Arc<Self>,
         first: crate::proto::PageChunk,
         mut rest: tonic::Streaming<crate::proto::PageChunk>,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<(u64, bool)> {
         let id = MachineId::from(first.machine.as_str());
         let round = first.round;
         let started = Instant::now();
@@ -2007,8 +2015,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             )
             .await?;
         }
-        tracing::info!(%id, round, bytes, took_us = started.elapsed().as_micros(), "a round's pages from one sender are held");
-        Ok(bytes)
+        let prepared = self
+            .receiving
+            .lock()
+            .await
+            .get(&id)
+            .is_some_and(|receiving| matches!(*receiving.prepared.borrow(), Some(Prepared::Ready)));
+        tracing::info!(%id, round, bytes, prepared, took_us = started.elapsed().as_micros(), "a round's pages from one sender are held");
+        Ok((bytes, prepared))
     }
 
     /// What a vmm is handed with a machine: the machine as the vmm sees it,
@@ -2367,6 +2381,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             Some(receiving) => receiving.state = Some(state),
             None => bail!("the move of machine {id} was called off while its last came"),
         }
+        lock(&self.landing).insert(id.clone());
         let ready = started.elapsed();
         tracing::info!(%id, bytes, regions_us = made.as_micros(), written_us = written.as_micros(), ready_us = ready.as_micros(), "the last of a moving machine is here: it is ready to run");
         Ok(u64::try_from(ready.as_micros()).unwrap_or(u64::MAX))
@@ -2378,8 +2393,22 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let started = Instant::now();
         let node = self.node();
         let mut changes = self.parts.cluster.changes();
+        let straight = lock(&self.landing).contains(id) || lock(&self.arrivals).contains_key(id);
         let ran = tokio::time::timeout(RUNNING_HERE, async {
             loop {
+                if lock(&self.arrivals).contains_key(id) {
+                    return Ok(());
+                }
+                if straight {
+                    if !lock(&self.landing).contains(id) {
+                        return Err(anyhow!("machine {id} came straight and did not run here"));
+                    }
+                    tokio::select! {
+                        _ = changes.changed() => {}
+                        () = tokio::time::sleep(Duration::from_millis(1)) => {}
+                    }
+                    continue;
+                }
                 let here = self
                     .parts
                     .cluster
@@ -2391,19 +2420,21 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                             && matches!(machine.phase, Phase::Running | Phase::Paused)
                     });
                 if here {
-                    return;
+                    return Ok(());
                 }
                 if changes.changed().await.is_err() {
-                    return;
+                    return Ok(());
                 }
             }
         })
         .await;
-        if ran.is_err() {
-            bail!(
+        match ran {
+            Err(_) => bail!(
                 "machine {id} does not run here within {} s of being told",
                 RUNNING_HERE.as_secs()
-            );
+            ),
+            Ok(Err(error)) => return Err(error),
+            Ok(Ok(())) => {}
         }
         let ran = started.elapsed();
         match lock(&self.arrivals).remove(id) {
@@ -2852,6 +2883,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     }
 
     async fn forget_coming(&mut self, id: &MachineId, from: &NodeName) {
+        lock(&self.landing).remove(id);
         let removed = lock(&self.expecting).remove(id);
         if let Some(socket) = removed.as_ref().and_then(|expected| expected.vmm.as_ref())
             && let Err(error) = self.parts.processes.end(socket, crate::vmm::ENDING).await
@@ -3668,6 +3700,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             None => None,
         };
+        let _landed = Landed(Arc::clone(&self.shared.landing), id.clone());
+        let mut switched = None;
+        if wanted.from.is_none()
+            && let Some((last, regions, ready)) = self.last_here(id).await
+        {
+            tracing::info!(%id, "the machine was switched here with no point: it is carried on from what came straight");
+            adopted = Some(self.adopt(id, wanted, regions)?);
+            prepared = Some(ready);
+            switched = Some(last);
+        }
+        let carried: Option<&Saved> = from
+            .as_ref()
+            .map(|taken| &taken.state)
+            .or(switched.as_ref());
+        let found_us = seen.elapsed().as_micros();
         if let Err(error) = self.warm(&wanted.disks).await {
             if adopted.is_some() {
                 self.shared.end_kept(id).await;
@@ -3684,21 +3731,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 lock(&self.lives).insert(disk.volume.clone(), live);
             }
         }
+        let warm_us = seen.elapsed().as_micros() - found_us;
         let straight = adopted.is_some();
         let held = match adopted {
             Some(held) => held,
             None => self.make_or_bring(id, wanted, from.as_ref()).await?,
         };
-        let restored = match (&prepared, &from) {
-            (Some(Prepared::Ready), Some(taken)) => {
-                match self.restore(id, wanted, &taken.state).await {
-                    Ok(running) => Some(running),
-                    Err(error) => {
-                        tracing::warn!(%id, "the vmm built ahead for the machine does not run it; it is taken and started instead: {error:#}");
-                        None
-                    }
+        let vmm_from = seen.elapsed().as_micros();
+        let restored = match (&prepared, carried) {
+            (Some(Prepared::Ready), Some(state)) => match self.restore(id, wanted, state).await {
+                Ok(running) => Some(running),
+                Err(error) => {
+                    tracing::warn!(%id, "the vmm built ahead for the machine does not run it; it is taken and started instead: {error:#}");
+                    None
                 }
-            }
+            },
             (Some(Prepared::Not(why)), _) => {
                 tracing::info!(%id, "the machine is taken and started: {why}");
                 None
@@ -3713,16 +3760,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let restored_here = restored.is_some();
         let taken = match restored {
             Some(running) => Ok(running),
-            None => {
-                self.take(
-                    id,
-                    wanted,
-                    from.as_ref()
-                        .zip(wanted.from.as_ref())
-                        .map(|(taken, point)| (point, &taken.state)),
-                )
-                .await
-            }
+            None => self.take(id, wanted, carried, wanted.from.as_ref()).await,
         };
         match taken {
             Ok(running) => {
@@ -3733,7 +3771,19 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 self.running = Some(running);
                 if straight {
                     let ran = Instant::now();
-                    tracing::info!(%id, seen_to_ran_us = signed_us(seen, ran), restored = restored_here, "a machine whose last came straight runs here");
+                    let vmm_us = ran
+                        .duration_since(seen)
+                        .as_micros()
+                        .saturating_sub(vmm_from);
+                    tracing::info!(
+                        %id,
+                        seen_to_ran_us = signed_us(seen, ran),
+                        last_and_prepare_us = found_us,
+                        warm_us,
+                        restore_or_take_us = vmm_us,
+                        restored = restored_here,
+                        "a machine whose last came straight runs here, step by step"
+                    );
                     lock(&self.shared.arrivals).insert(
                         id.clone(),
                         Arrival {
@@ -3925,9 +3975,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         &mut self,
         id: &MachineId,
         wanted: &Machine,
-        from: Option<(&PointId, &Saved)>,
+        state: Option<&Saved>,
+        point: Option<&PointId>,
     ) -> anyhow::Result<Running> {
-        let state = from.map(|(_, state)| state);
         let carried_on = state.is_some();
         let held_for_it = lock(&self.expecting)
             .get_mut(id)
@@ -3960,8 +4010,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let mut begin_started_at = None;
         let started = async {
             let took = orders.take(request.clone()).await;
-            let took = match (took, from) {
-                (Err(status), Some((point, _))) => {
+            let took = match (took, point.filter(|_| carried_on)) {
+                (Err(status), Some(point)) => {
                     match virtax_program::failure_detail::<vmm::OtherAssets>(&status, OTHER_ASSETS) {
                         Some(other) => {
                             tracing::info!(%id, %point, taken = other.taken, handed = ?other.handed, "this worker cannot show the machine the assets its state was taken on; they are brought from the pool");
@@ -4609,10 +4659,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             virtax_cluster::configuration::MoveWay::Straight => self.rounds(id, wanted, to).await,
             virtax_cluster::configuration::MoveWay::Pool => {
                 tracing::info!(%id, %to, way = "pool", "the machine moves through the pool, with no rounds, as this worker's configuration says: the move goes to the switch");
-                Ok(Vec::new())
+                Ok((Vec::new(), false))
             }
         };
-        let left = match rounds {
+        let (left, prepared) = match rounds {
             Ok(left) => left,
             Err(why) => {
                 let why = format!("{why:#}");
@@ -4621,10 +4671,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 return Ok(());
             }
         };
+        if self.switches_straight(prepared) {
+            return self.move_straight(id, wanted, to, left, built).await;
+        }
+        tracing::info!(%id, %to, prepared, "the move switches through a point");
         let still = Instant::now();
         self.progress(id, to, crate::progress::Step::SwitchingOver);
         tracing::info!(%id, %to, "moving the machine: it is held still");
-        let handed = match self.hand_over(id, wanted, to, &point, still, left).await {
+        let handed = match self
+            .hand_over(id, wanted, to, &point, still, left, &built)
+            .await
+        {
             Ok(handed) => handed,
             Err(why) => {
                 tracing::warn!(%id, %to, "the move is called off: {why:#}");
@@ -4676,6 +4733,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.give_up_machine(id, Leaving::Leaves).await
     }
 
+    #[expect(clippy::too_many_arguments, reason = "the steps of one hand-over")]
     async fn hand_over(
         &mut self,
         id: &MachineId,
@@ -4684,11 +4742,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         point: &PointId,
         still: Instant,
         left: Vec<straight::Run>,
+        built: &Option<vmm::AsBuilt>,
     ) -> anyhow::Result<Handed> {
         let at_most = wanted.held_still_at_most.unwrap_or(STILL_AFTER);
         let taken = self
             .held_still(id, point, &Kept::ForTheMachineAlone)
             .await?;
+        if self.as_built().await != *built {
+            bail!(
+                "its vmm here has it built otherwise than when {to} was asked to expect it; it runs on here, and the move can be tried again"
+            );
+        }
         let frozen = still.elapsed();
         let layers: Vec<MemoryLayerName> = taken
             .memory
@@ -4902,7 +4966,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         id: &MachineId,
         wanted: &Machine,
         to: &NodeName,
-    ) -> anyhow::Result<Vec<straight::Run>> {
+    ) -> anyhow::Result<(Vec<straight::Run>, bool)> {
         let deepest = lock(&self.held)
             .0
             .get(id)
@@ -4913,7 +4977,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .unwrap_or(0);
         if deepest + 2 > MOST_LAYERS {
             tracing::info!(%id, %to, layers = deepest, "its memory has too many layers for the rounds' freeze: the move goes to the switch");
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let memory = self.parts.memory.clone();
         let regions_before: Vec<(RegionName, u64)> = lock(&self.held)
@@ -4985,7 +5049,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .context("the machine's memory cannot be read to be sent")?;
         let Some(peer) = peer else {
             self.saved_before_rounds(id, &frozen).await?;
-            return Ok(runs);
+            return Ok((runs, false));
         };
         let over = sent
             .iter()
@@ -4995,6 +5059,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         tracing::info!(%id, %to, frozen_us = frozen_for.as_micros(), over = %over, "the move's rounds begin: its memory goes straight to the other worker");
         let mut round = 0;
         let mut before = None;
+        let mut prepared: bool;
         let rounds_began = Instant::now();
         loop {
             let units = straight::units(&runs);
@@ -5012,6 +5077,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 )
             })?
             .with_context(|| format!("round {round} of the machine's memory did not reach {to}"))?;
+            prepared = sent.prepared;
             runs = written(&memory)?;
             let left: u64 = runs.iter().map(|run| run.len).sum();
             let next = straight::next(
@@ -5055,7 +5121,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         }
         self.saved_before_rounds(id, &frozen).await?;
-        Ok(runs)
+        Ok((runs, prepared))
     }
 
     /// Waits until what the machine's memory had before the rounds, which the
@@ -5540,6 +5606,16 @@ impl Started {
     }
 }
 
+/// Takes a machine off the ones landing here when its start is over, run or
+/// failed.
+struct Landed(Arc<Mutex<BTreeSet<MachineId>>>, MachineId);
+
+impl Drop for Landed {
+    fn drop(&mut self) {
+        lock(&self.0).remove(&self.1);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Leaving {
     Stays,
@@ -5707,6 +5783,7 @@ mod built;
 mod forgotten;
 mod guard;
 mod straight;
+mod switch;
 
 #[cfg(test)]
 mod started {

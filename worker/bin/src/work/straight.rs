@@ -188,6 +188,9 @@ pub struct Sent {
     pub data: u64,
     pub zeros: u64,
     pub took: Duration,
+    /// Whether the other worker said, holding the round, that a vmm is built
+    /// ahead there for the machine.
+    pub prepared: bool,
 }
 
 impl Sent {
@@ -219,14 +222,20 @@ pub async fn send_round(
     let next = Arc::new(AtomicUsize::new(0));
     let data = Arc::new(AtomicU64::new(0));
     let zeros = Arc::new(AtomicU64::new(0));
+    let prepared = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut calls = tokio::task::JoinSet::new();
     for _ in 0..STREAMS.min(units.len().max(1)) {
         let (sending, chunks) = tokio::sync::mpsc::channel::<crate::proto::PageChunk>(4);
         let mut peer = peer.clone();
+        let told = Arc::clone(&prepared);
         calls.spawn(async move {
             peer.pages(tokio_stream::wrappers::ReceiverStream::new(chunks))
                 .await
-                .map(|_| ())
+                .map(|held| {
+                    if held.into_inner().prepared {
+                        told.store(true, Ordering::Relaxed);
+                    }
+                })
                 .map_err(|status| {
                     anyhow!(
                         "the other worker did not hold round {round}: {}",
@@ -303,6 +312,7 @@ pub async fn send_round(
         data: data.load(Ordering::Relaxed),
         zeros: zeros.load(Ordering::Relaxed),
         took: started.elapsed(),
+        prepared: prepared.load(Ordering::Relaxed),
     })
 }
 

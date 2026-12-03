@@ -237,3 +237,51 @@ async fn a_move_called_off_after_its_vmm_was_built_ahead_ends_that_vmm() {
     assert!(coming.memory.0.lock().unwrap().regions.is_empty());
     coming.end().await;
 }
+
+impl Coming {
+    /// The switch is agreed: the machine is on this worker as it was where it
+    /// ran, `wanted`, its volume open here, and carried on from no point.
+    fn switched(&self, wanted: Phase) {
+        self.local
+            .change(|state| {
+                if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                    m.on = Some("worker-1".into());
+                    m.moving = None;
+                    m.from = None;
+                    m.phase = wanted;
+                    m.wanted = wanted;
+                }
+                if let Some(volume) = state.volumes.get_mut(&VolumeName::from("m.root")) {
+                    volume.open = Some("worker-1".into());
+                    volume.held = Some("worker-1".into());
+                }
+            })
+            .unwrap();
+    }
+}
+
+/// A machine switched here with no point, whose state came with its last, is
+/// restored into the vmm built ahead for it; the run is answered only once
+/// it runs there, although the cluster has it running from the switch on.
+#[tokio::test]
+async fn a_machine_switched_here_with_no_point_is_restored_from_its_last_and_its_run_waits_for_it()
+{
+    let mut coming = coming_built(Some(built())).await;
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    coming.switched(Phase::Running);
+    coming.told_to_run().await;
+    let tap = crate::vmm::tap_name("vx", "m", "eth0");
+    assert_eq!(
+        vmms(&coming.processes),
+        vec![(
+            Some((built(), Some("virtax-m".to_owned()))),
+            Some(vec![9, 9]),
+            vec![tap]
+        )],
+        "by the time the run is answered, the vmm built ahead runs it from the state its last carried"
+    );
+    assert!(coming.processes.taken_states().is_empty(), "no vmm took it");
+    coming.memory_as_sent();
+    coming.end().await;
+}
