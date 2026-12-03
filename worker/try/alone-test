@@ -1,0 +1,114 @@
+#!/bin/bash
+# The refusal of alone.sh, tested against a stand-in vx with canned machine lists and a stand-in ssh, so that no
+# script here can reach a cluster or a host while it is tested. For every script that makes machines: on a
+# cluster with machines it did not make, or whose machines cannot be read or understood, it ends with status 2
+# having asked vx for nothing but lists (of machines, and what a cleanup reads) and having run no ssh. On a cluster with no machines, or
+# only allowed ones (TRY_ALLOWED, check unless set), it goes past the check. And alone_or_refuse and alone_check
+# themselves, under bash and under sh.
+#
+# usage: alone-test        prints one line per case, then PASS or FAIL
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+stand=$(mktemp -d /tmp/alone-test.XXXXXX)
+trap 'rm -rf "${stand:?}"' EXIT
+failures=0
+
+cat >"$stand/vx" <<'VX'
+#!/bin/bash
+printf '%s\n' "$*" >>"$STANDIN_CALLS"
+if [ "$*" = "--json machine list" ]; then
+    case $STANDIN_CASE in
+    empty) echo '{"machines":[]}' ;;
+    allowed) echo '{"machines":[{"id":"mch_c1","name":"check"}]}' ;;
+    mine) echo '{"machines":[{"id":"mch_m1","name":"ra-a","labels":{"run":"r1"}},{"id":"mch_m2","name":"ra-b","labels":{"run":"r2"}}]}' ;;
+    others) echo '{"machines":[{"id":"mch_s1","name":"stress-1"},{"id":"mch_s2","name":"stress-2"},{"id":"mch_c1","name":"check"}]}' ;;
+    unnamed) echo '{"machines":[{"id":"mch_u1"}]}' ;;
+    broken) echo 'the API answered something that is not JSON' ;;
+    nolist) echo '{"code":"unavailable"}' ;;
+    fails) echo "vx: no control node of the API answers" >&2; exit 1 ;;
+    esac
+    exit 0
+fi
+echo "stand-in vx: refuses $*" >&2
+exit 1
+VX
+cat >"$stand/ssh" <<'SSH'
+#!/bin/bash
+printf '%s\n' "$*" >>"$STANDIN_SSH"
+exit 255
+SSH
+chmod +x "$stand/vx" "$stand/ssh"
+
+check() {
+    if eval "$2"; then
+        printf 'ok    %s\n' "$1"
+    else
+        printf 'FAIL  %s\n' "$1"
+        failures=$((failures + 1))
+    fi
+}
+
+# Runs SCRIPT against the stand-ins in case CASE; leaves its status, stderr, vx calls and ssh calls in $stand/run.
+run_script() {
+    local script=$1 case=$2
+    rm -rf "$stand/run"
+    mkdir -p "$stand/run"
+    : >"$stand/run/calls"
+    : >"$stand/run/ssh"
+    (
+        cd "$stand/run" || exit 1
+        env -u TRY_BESIDE_OTHERS -u TRY_ALLOWED PATH="$stand:$PATH" VX="$stand/vx" VIRTAX_API=stand-in VIRTAX_API_KEY=stand-in \
+            STANDIN_CASE="$case" STANDIN_CALLS="$stand/run/calls" STANDIN_SSH="$stand/run/ssh" ${3:+TRY_ALLOWED=$3} \
+            MOVE_RUN_DIR="$stand/run/move-run" timeout 60 "$here/$script" </dev/null >"$stand/run/out" 2>"$stand/run/err"
+        echo $? >"$stand/run/status"
+    )
+}
+
+# Only lists were asked for: the refusal's list of machines, and the lists a cleanup reads to find what it made.
+only_the_list() { ! grep -qv -x -E -e '--json (machine|disk|network|port|point) list' "$stand/run/calls"; }
+
+for script in move-run move-judge move-flows move-pg hibernation hibernation-soak restart-alone alter; do
+    for case in others unnamed broken nolist fails; do
+        run_script "$script" "$case"
+        check "$script refuses ($case): status 2, nothing but lists asked, no ssh, says so" \
+            '[ "$(cat "$stand/run/status")" = 2 ] && only_the_list && [ ! -s "$stand/run/ssh" ] && grep -q "so it makes nothing" "$stand/run/err"'
+        [ "$(cat "$stand/run/status")" = 2 ] || sed 's/^/      /' "$stand/run/err" | tail -n 3
+    done
+    run_script "$script" empty
+    check "$script goes past the check on a cluster without machines" '! grep -q "makes nothing" "$stand/run/err" && [ "$(cat "$stand/run/status")" != 124 ]'
+    run_script "$script" allowed
+    check "$script goes past the check beside check, allowed unless TRY_ALLOWED is set" '! grep -q "makes nothing" "$stand/run/err" && [ "$(cat "$stand/run/status")" != 124 ]'
+done
+
+for shell in bash sh; do
+    for case in empty others fails; do
+        for beside in 0 1; do
+            said=$(PATH="$stand:$PATH" STANDIN_CASE=$case STANDIN_CALLS=/dev/null TRY_BESIDE_OTHERS=$beside \
+                "$shell" -c '. "$1"; alone_or_refuse probe vx --json machine list; echo went-on' sh "$here/alone.sh" 2>&1)
+            status=$?
+            case $case/$beside in
+            empty/*) want="went-on" ;;
+            others/0) want="2 machines it did not make are on the cluster (stress-1, stress-2), so it makes nothing" ;;
+            others/1) want="runs beside 2 machines it did not make" ;;
+            fails/*) want="no control node of the API answers" ;;
+            esac
+            check "alone_or_refuse under $shell, $case, TRY_BESIDE_OTHERS=$beside: $want" '[[ "$said" == *"$want"* ]]'
+            [ "$case" = fails ] && check "  and it ends with status 2" '[ $status = 2 ] && [[ "$said" != *went-on* ]]'
+        done
+    done
+done
+
+for shell in bash sh; do
+    said=$(PATH="$stand:$PATH" STANDIN_CASE=allowed STANDIN_CALLS=/dev/null TRY_ALLOWED= \
+        "$shell" -c '. "$1"; alone_or_refuse probe vx --json machine list; echo went-on' sh "$here/alone.sh" 2>&1)
+    check "under $shell, TRY_ALLOWED set empty allows not even check" '[[ "$said" == *"1 machines it did not make are on the cluster (check)"* ]]'
+    said=$(PATH="$stand:$PATH" STANDIN_CASE=mine STANDIN_CALLS=/dev/null \
+        "$shell" -c '. "$1"; alone_check probe --mine run=r1 vx --json machine list && echo went-on; echo after' sh "$here/alone.sh" 2>&1)
+    check "under $shell, alone_check --mine run=r1 counts only ra-b and returns without ending the script" \
+        '[[ "$said" == *"1 machines it did not make are on the cluster (ra-b)"* && "$said" == *after* && "$said" != *went-on* ]]'
+done
+
+[ "$failures" = 0 ] && { echo PASS; exit 0; }
+echo "FAIL ($failures)"
+exit 1

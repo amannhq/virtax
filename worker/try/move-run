@@ -1,0 +1,236 @@
+#!/bin/bash
+# The whole measured run of a live-migration rollout, in one command, against a running cluster, as a caller
+# (vx and the control API; ssh to the two workers only to read, with sudo -n there). Run it from a host outside
+# the cluster, as move-flows and move-pg want.
+#
+# It refuses to start while any machine it did not make is on the cluster (alone.sh: TRY_ALLOWED names machines
+# that may stay, TRY_BESIDE_OTHERS=1 runs beside them; each script it runs refuses the same way on its own), when
+# a check cannot be read, or when MOVE_RUN_BUILD is given and a node runs another build. Then it runs, one after the other:
+#   move-judge   with every machine it has, judge-bigdisk included, and JUDGE_POINT_PATH=fail
+#   move-flows   the connections of a moving machine, the outside client among them
+#   move-pg      a loaded Postgres seen by its clients from outside
+# each only when the one before left nothing behind on the cluster (no machine, disk, network or port named
+# judge-, flows- or pg-, or labelled virtax.test, and no machine that was not there at the start; waited for up
+# to a minute). A script that FAILs does not stop the run; one that leaves the cluster dirty does.
+#
+# One report, DIR/report.txt: the build on every node; on each worker, read only, the assets digest it was given
+# and that of its assets directory as found, the sha256 of its host module file with the loaded module's
+# srcversion against the file's, the sha256 of its worker and vmm binaries and guest kernel, and its move_reader;
+# then a summary a person reads in a minute (held still per machine against the run before it and the targets,
+# the heavy machine's round rates, the path each move took, the switch's and arrival's step medians, the disks'
+# three figures, the connections' longest silences, the Postgres clients' pause, frames dropped on taps,
+# differing pages, moves called off with their reasons, and every ERROR or WARN of the window in the workers'
+# worker.log, storage.log and vmm logs that is not on the known list); then each script's table and verdict.
+# The held still figures of each pass go to MOVE_RUN_HISTORY for the next run.
+#
+# usage: move-run                 the run, into a new DIR (MOVE_RUN_DIR, or ~/move-runs/<time>)
+#        move-run --module DIR    the same again into DIR beside the first pass, once move_reader = "module" is
+#                                 set on both workers (it refuses otherwise); the report shows both passes
+#        move-run --report DIR    the report again from what DIR holds
+#        move-run --still DIR     works out each move's approximate stillness from the workers' logs (the destination's
+#                                 "runs" time minus the source's pause, two clocks) for a run that did not, and the report
+# needs: what the three scripts need (vx or VX=..., jq, python3, ssh to both workers and to ctl-0).
+# MOVE_RUN_WORKERS ("worker-0 worker-1"), TRY_ALLOWED, TRY_BESIDE_OTHERS, MOVE_RUN_BUILD (the build every node
+# must run), RUN_HELD_TARGET_MS (100: a machine with a net and a small disk), RUN_BIGDISK_TARGET_MS (150),
+# RUN_HEAVY_TARGET_MBPS (2000), RUN_KNOWN (more known ERROR/WARN, a regular expression), MOVE_RUN_HISTORY
+# (~/.cache/virtax/move-run-held.tsv), JUDGE_SSH as the scripts take it. Other JUDGE_* settings reach every script.
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+vx=${VX:-vx}
+read -r a b <<<"${MOVE_RUN_WORKERS:-worker-0 worker-1}"
+export RUN_HISTORY=${MOVE_RUN_HISTORY:-$HOME/.cache/virtax/move-run-held.tsv}
+mode=first
+case "${1:-}" in
+--module) mode=module dir=${2:?move-run --module DIR} ;;
+--report) mode=report dir=${2:?move-run --report DIR} ;;
+--still) mode=still dir=${2:?move-run --still DIR} ;;
+"") dir=${MOVE_RUN_DIR:-$HOME/move-runs/$(date -u +%Y%m%dT%H%M%S)} ;;
+*) sed -n '2,/^set /p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2 ;;
+esac
+
+say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$dir/run.log" >&2; }
+json() { "$vx" --json "$@"; }
+ssh_to() {
+    local pair
+    for pair in ${JUDGE_SSH:-}; do
+        [ "${pair%%=*}" = "$1" ] && { echo "${pair#*=}"; return; }
+    done
+    echo "$1"
+}
+on_host() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "$2" </dev/null; }
+# The shell words that set dir, on worker NODE, to its worker's directory and bin to that of its binaries: found
+# from its systemd unit, never with ps or pgrep (a process stuck in the kernel makes them hang).
+worker_dir() {
+    printf '%s' "exec=\$(systemctl show -p ExecStart --value virtax-worker-$1.service); config=\$(printf '%s' \"\$exec\" | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && dir=\$(dirname \"\$config\") && bin=\$(dirname \"\$(printf '%s' \"\$exec\" | grep -o 'path=[^ ;]*' | head -1 | cut -d= -f2)\")"
+}
+
+# The move_reader WORKER's config sets, "mapping (not set)", or nothing when the config cannot be read. Only
+# that line of the config is read: the rest holds the node's keys.
+reader_of() {
+    on_host "$1" "$(worker_dir "$1"); sudo -n test -r \"\$config\" || exit 1; found=\$(sudo -n grep -E '^[[:space:]]*move_reader[[:space:]]*=' \"\$config\" | head -1 | cut -d= -f2 | tr -d ' \"'); echo \"\${found:-mapping (not set)}\""
+}
+
+# What WORKER runs, read only.
+worker_facts() {
+    on_host "$1" "$(worker_dir "$1"); cd \"\$bin\" || exit 1
+        echo \"  assets given (--library): \$(printf '%s' \"\$exec\" | grep -o -- '--library [^ ;]*' | head -1 | cut -d' ' -f2)\"
+        assets=\$(printf '%s' \"\$exec\" | grep -o -- '--assets [^ ;]*' | head -1 | cut -d' ' -f2)
+        echo \"  assets directory \$assets as found: \$(cd \"\$assets\" && sudo -n find . -type f -print0 | sort -z | sudo -n xargs -0 sha256sum | sha256sum | cut -c1-64)\"
+        echo \"  host module file \$bin/virtax_host.ko: sha256 \$(sha256sum virtax_host.ko | cut -c1-64), srcversion \$(/sbin/modinfo -F srcversion virtax_host.ko 2>/dev/null); loaded srcversion \$(cat /sys/module/virtax_host/srcversion 2>/dev/null || echo none)\"
+        for f in virtax-worker virtax-vmm guest-bzImage; do echo \"  \$f: sha256 \$(sha256sum \$f | cut -c1-64)\"; done
+        echo \"  unit started \$(systemctl show -p ExecMainStartTimestamp --value virtax-worker-$1.service), \$(systemctl show -p ActiveState --value virtax-worker-$1.service)\""
+}
+
+# What is left on the cluster that a run made, or a machine that was not there at the start: one line each, and
+# a line saying so when the lists cannot be read.
+dirt() {
+    local start=$1
+    {
+        json machine list | jq -er --rawfile start "$start" '
+            ($start | split("\n")) as $there | .machines | arrays
+            | map(select((.name // "" | test("^(judge|flows|pg)-")) or ((.labels // {}) | has("virtax.test")) or ((.id as $id | $there | index($id)) == null))
+                | "machine \(.name) \(.id)") | join("\n")' || echo "the machines cannot be read"
+        for kind in disk network port; do
+            json "$kind" list | jq -er --arg kind "$kind" '.[$kind + "s"] | arrays
+                | map(select((.name // "" | test("^(judge|flows|pg)-")) or ((.labels // {}) | has("virtax.test")))
+                    | "\($kind) \(.name) \(.id)") | join("\n")' || echo "the ${kind}s cannot be read"
+        done
+    } 2>&1 | grep -v '^$'
+}
+
+clean_after() {
+    local start=$1 left
+    for _ in $(seq 1 12); do
+        left=$(dirt "$start")
+        [ -z "$left" ] && return 0
+        sleep 5
+    done
+    printf '%s\n' "$left"
+    return 1
+}
+
+# The ERROR and WARN lines of WORKER's worker.log, storage.log and vmm logs from SINCE to UNTIL (UTC), into DIR.
+census() {
+    local worker=$1 since=$2 until=$3 to=$4 log
+    for log in worker storage vmm; do
+        on_host "$worker" "$(worker_dir "$worker"); case $log in
+            worker) sudo -n grep -a -E 'ERROR|WARN' \"\$dir/worker.log\" ;;
+            storage) sudo -n grep -a -E 'ERROR|WARN' \"\$(dirname \"\$dir\")/storage.log\" ;;
+            vmm) sudo -n find \"\$dir/vmm\" -name '*.log' -newermt '$since' -exec grep -a -h -E 'ERROR|WARN' {} + ;;
+            esac" 2>/dev/null |
+            sed -E 's/\x1b\[[0-9;]*m//g' | grep -E '^[^ ]+ +(ERROR|WARN) ' | awk -v s="$since" -v u="$until" '$1 >= s && $1 <= u' >"$to/$worker.$log.txt"
+    done
+}
+
+# The approximate stillness of every move of the pass PASS (destination's "runs" minus source's pause, two clocks):
+# both workers' redirect and arrival lines from SINCE to UNTIL, paired into PASS/still-approx.tsv.
+stillness() {
+    local pass=$1 since=$2 until=$3 worker
+    for worker in "$a" "$b"; do
+        on_host "$worker" "$(worker_dir "$worker"); sudo -n grep -a -E 'packets go to the worker it moves to|runs here, step by step|the moved machine runs in the vmm built ahead' \"\$dir/worker.log\"" 2>/dev/null |
+            sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$since" -v u="$until" -v w="$worker" '$1 >= s && $1 <= u { print w "\t" $0 }'
+    done >"$pass/still-lines.txt"
+    python3 -I "$here/move-run-report.py" still-approx "$pass" "$pass/still-lines.txt"
+}
+
+write_report() {
+    python3 -I "$here/move-run-report.py" report "$dir" >"$dir/report.txt.new" && mv "$dir/report.txt.new" "$dir/report.txt"
+}
+
+if [ "$mode" = still ]; then
+    [ -d "$dir" ] || { echo "no run in $dir" >&2; exit 2; }
+    for pass in "$dir"/pass-*; do
+        read -r since until <"$pass/window"
+        [ -n "${until:-}" ] || { echo "$pass is not over" >&2; continue; }
+        stillness "$pass" "$since" "$until.999999Z"
+    done
+    write_report && cat "$dir/report.txt"
+    exit
+fi
+if [ "$mode" = report ]; then
+    [ -d "$dir" ] || { echo "no run in $dir" >&2; exit 2; }
+    write_report && cat "$dir/report.txt"
+    exit
+fi
+
+. "$here/alone.sh"
+alone_or_refuse move-run json machine list
+mkdir -p "$dir" "$(dirname "$RUN_HISTORY")"
+for worker in "$a" "$b"; do
+    on_host "$worker" 'sudo -n true' 2>/dev/null || { say "cannot read $worker: ssh $(ssh_to "$worker") with sudo -n does not work (JUDGE_SSH)"; exit 2; }
+done
+reader_a=$(reader_of "$a") && [ -n "$reader_a" ] || { say "$a's move_reader cannot be read"; exit 2; }
+reader_b=$(reader_of "$b") && [ -n "$reader_b" ] || { say "$b's move_reader cannot be read"; exit 2; }
+if [ "$mode" = module ]; then
+    [ "$reader_a" = module ] && [ "$reader_b" = module ] ||
+        { say "move_reader is $reader_a on $a and $reader_b on $b, not module on both: set it first"; exit 2; }
+    [ -d "$dir/pass-module" ] && { say "$dir has a module pass already"; exit 2; }
+else
+    [ "$reader_a" = "$reader_b" ] || { say "the workers read moves differently: $reader_a on $a, $reader_b on $b"; exit 2; }
+    [ "$reader_a" = module ] && { say "move_reader is module on both workers: the first pass reads moves as the workers do by default; run move-run --module DIR after it"; exit 2; }
+fi
+pass=$dir/pass-$([ "$mode" = module ] && echo module || echo mapping)
+mkdir -p "$pass/census"
+
+nodes=$(json node list) || { say "the cluster's nodes cannot be read: $nodes"; exit 2; }
+if [ -n "${MOVE_RUN_BUILD:-}" ]; then
+    other=$(jq -er --arg build "$MOVE_RUN_BUILD" '[(.controls // [])[], (.members // [])[]] | if length == 0 then error("no nodes") else . end | map(select(.build != $build)) | map("\(.name) runs \(.build)") | join(", ")' <<<"$nodes") ||
+        { say "the nodes' builds cannot be read: $(head -c 300 <<<"$nodes")"; exit 2; }
+    [ -z "$other" ] || { say "not every node runs $MOVE_RUN_BUILD: $other"; exit 2; }
+fi
+machines=$(json machine list) || { say "the cluster's machines cannot be read: $machines"; exit 2; }
+jq -er '.machines | map(.id) | join("\n")' <<<"$machines" >"$pass/start-machines" || { say "the machines' ids cannot be read"; exit 2; }
+
+began=$(date -u +%Y-%m-%dT%H:%M:%S)
+echo "$began" >"$pass/window"
+build=$(jq -r '[(.controls // [])[], (.members // [])[]] | map(.build) | unique | join("+")' <<<"$nodes")
+{
+    echo "builds: $(jq -r '[(.controls // [])[], (.members // [])[]] | map("\(.name) (\(.kind)) \(.build)") | join(", ")' <<<"$nodes")"
+    for worker in "$a" "$b"; do
+        echo "$worker: move_reader $(reader_of "$worker")"
+        worker_facts "$worker" || echo "  (not read)"
+    done
+    echo "settings: $(env | grep -E '^(JUDGE|RUN|MOVE_RUN|TRY)_' | grep -v -E '^(JUDGE_SSH)=' | sort | tr '\n' ' ')"
+    echo "machines allowed to stay (TRY_ALLOWED): ${TRY_ALLOWED-check (unless set)}; beside others (TRY_BESIDE_OTHERS): ${TRY_BESIDE_OTHERS:-0}"
+} >"$pass/nodes.txt"
+say "pass $(basename "$pass") of $dir begins on $build"
+cat "$pass/nodes.txt" >&2
+
+for script in judge flows pg; do
+    if [ "$script" != judge ]; then
+        if ! left=$(clean_after "$pass/start-machines"); then
+            echo "the cluster is not clean before $script: $(tr '\n' ';' <<<"$left")" >"$pass/stopped"
+            say "STOPPED: $(cat "$pass/stopped")"
+            break
+        fi
+    fi
+    say "move-$script begins"
+    case $script in
+    judge) JUDGE_POINT_PATH=fail "$here/move-judge" "$a" "$b" >"$pass/judge.out" 2> >(tee "$pass/judge.err" >&2) ;;
+    *) "$here/move-$script" "$a" "$b" >"$pass/$script.out" 2> >(tee "$pass/$script.err" >&2) ;;
+    esac
+    echo $? >"$pass/$script.exit"
+    sleep 1
+    notes=$(sed -nE 's/^notes in ([^ ]+) .*/\1/p' "$pass/$script.out" | tail -1)
+    [ -n "$notes" ] && [ -d "$notes" ] && cp -r "$notes" "$pass/$script.notes"
+    say "move-$script: $(grep -E '^(PASS|FAIL)$' "$pass/$script.out" | tail -1 || echo "did not finish (exit $(cat "$pass/$script.exit"))")"
+done
+if [ ! -e "$pass/stopped" ] && ! left=$(clean_after "$pass/start-machines"); then
+    echo "the cluster is not clean after the run: $(tr '\n' ';' <<<"$left")" >"$pass/stopped"
+    say "$(cat "$pass/stopped")"
+fi
+
+ended=$(date -u +%Y-%m-%dT%H:%M:%S)
+echo "$began $ended" >"$pass/window"
+for worker in "$a" "$b"; do census "$worker" "$began" "$ended.999999Z" "$pass/census"; done
+stillness "$pass" "$began" "$ended.999999Z"
+python3 -I "$here/move-run-report.py" held "$pass" | while IFS= read -r line; do
+    printf '%s\t%s\t%s\t%s\n' "$began" "$build" "$(basename "$pass" | cut -d- -f2)" "$line"
+done >>"$RUN_HISTORY"
+write_report
+cat "$dir/report.txt"
+say "the report is $dir/report.txt"
+grep -q . "$pass/stopped" 2>/dev/null && exit 1
+for script in judge flows pg; do grep -qx PASS "$pass/$script.out" 2>/dev/null || exit 1; done
+exit 0

@@ -104,6 +104,8 @@ cleanup() {
         [ -z "$left" ] || say "still labelled $label after the cleanup: $kind $left"
     done
 }
+. "$(dirname "$0")/alone.sh"
+alone_or_refuse move-pg "$vx" --json machine list
 trap cleanup EXIT
 
 for worker in "$a" "$b"; do
@@ -130,6 +132,7 @@ made=$(json machine create "$boot" --name pg-mover "${labelled[@]}" --on "$a" --
 id=$(jq -r '.id // empty' <<<"$made" 2>/dev/null)
 [ -n "$id" ] || { say "pg-mover is not made: $(tr '\n' ' ' <<<"$made" | cut -c1-300)"; exit 1; }
 echo "machine $id" >>"$state/made"
+echo "$id" >"$state/pg-mover.id"
 allocated=$(json port allocate "$range" tcp --name pg-in "${labelled[@]}" --to "$id:eth0:5432" --from "$from/32" 2>&1)
 port_id=$(jq -r '.id // .name // empty' <<<"$allocated")
 public="$(jq -r '.address // empty' <<<"$allocated"):$(jq -r '.port // empty' <<<"$allocated")"
@@ -189,9 +192,10 @@ for n in $(seq 1 "$moves"); do
         jq -e --argjson most "$gap_ms" '.longest_ms <= $most' <<<"$result" >/dev/null ||
             failed "move $n $from_worker>$to: the $log client got no answer for $(jq -r .longest_ms <<<"$result") ms"
     done
-    printf '%s\t%s\n' "$row" "$why" >>"$state/moves.tsv"
+    printf '%s\t%s\t%s\n' "$row" "$why" "$(field still_us "$switch")" >>"$state/moves.tsv"
     say "move $n $from_worker>$to: $outcome, held $(field held_us "$switch") us; kept/asked $(cut -f6- <<<"$row" | tr '\t' ' ')"
-    to=$([ "$to" = "$a" ] && echo "$b" || echo "$a")
+    on=$(on_of "$id")
+    to=$([ "$on" = "$a" ] && echo "$b" || echo "$a")
 done
 
 kill "$(cat "$state/kept.pid")" 2>/dev/null
@@ -206,7 +210,7 @@ else
 fi
 
 {
-    printf 'move\tway\toutcome\theld_us\tvmm(how:steps_us)\tkept(write)\tasked(sign in + SELECT 1)\twhy\n'
+    printf 'move\tway\toutcome\theld_us\tvmm(how:steps_us)\tkept(write)\tasked(sign in + SELECT 1)\twhy\tstill_us\n'
     cat "$state/moves.tsv"
 } | column -t -s $'\t'
 echo
