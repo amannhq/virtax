@@ -764,6 +764,11 @@ impl Staged {
                     Ok((_, Some(virtax_cluster::apply::Outcome::Done(answer)))) => {
                         return answer.bytes;
                     }
+                    Ok((_, Some(virtax_cluster::apply::Outcome::Refused(refusal))))
+                        if refusal.detail_type == "virtax.machine.DiskNotLetGo" =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
                     Ok((_, Some(virtax_cluster::apply::Outcome::Refused(refusal)))) => {
                         panic!("the cluster refused {proposed:?}: {}", refusal.reason)
                     }

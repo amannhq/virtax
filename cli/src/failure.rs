@@ -248,4 +248,17 @@ mod tests {
         );
         assert_eq!(read(&["vx", "get"]).class, Class::Invalid);
     }
+
+    #[test]
+    fn a_disk_not_let_go_is_a_conflict_naming_the_disk_and_the_worker() {
+        let failure = Failure::from(virtax::Error::Conflict(virtax::Conflict::DiskNotLetGo {
+            disk: virtax::DiskId::from("dsk_d1"),
+            worker: virtax::NodeName::from("worker-1"),
+        }));
+        assert_eq!(failure.class, Class::Conflict);
+        assert_eq!(failure.reason, "another worker has not let the disk go yet");
+        let json = failure.json();
+        assert_eq!(json["disk"], "dsk_d1", "{json}");
+        assert_eq!(json["worker"], "worker-1", "{json}");
+    }
 }

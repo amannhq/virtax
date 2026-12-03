@@ -166,6 +166,13 @@ async fn coming_shaped(built: Option<vmm::AsBuilt>, shape: impl FnOnce(&mut Stat
             }
         })
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !workers_at.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the workers' socket is bound");
     let mut client = crate::proto::workers_client::WorkersClient::new(
         virtax_program::unix_channel(workers_at.clone()),
     );

@@ -1195,6 +1195,32 @@ fn written_by_a_worker(volume: &proto::Volume) -> bool {
     volume.open.is_some() || volume.held.is_some()
 }
 
+/// A disk a worker still holds without having it open, its machine stopped
+/// or hibernated or the disk unplugged, whose live layer has nothing in the
+/// pool yet, is not frozen for a copy or a capture until that worker lets it
+/// go: the layer may still get writes only that worker has, and nothing
+/// would ever make it whole if it got none. Once let go, its live layer is
+/// renamed; a disk open on a worker, or held with segments under its live
+/// layer, is frozen as it is.
+fn let_go(state: &proto::State, disk: &str) -> Result<(), Refusal> {
+    let Some(volume) = volume_at(state, disk).map(|at| &state.volumes[at]) else {
+        return Ok(());
+    };
+    let empty_top = volume
+        .chain
+        .last()
+        .filter(|top| top.is() == Is::Live)
+        .is_some_and(|top| !pool::has_segments(state, &disk_layer(&top.layer)));
+    match &volume.held {
+        Some(holder) if volume.open.is_none() && empty_top => Err(model::DiskNotLetGo {
+            disk: String::from(disk),
+            worker: holder.clone(),
+        }
+        .into()),
+        _ => Ok(()),
+    }
+}
+
 fn frozen_layers(state: &mut proto::State, disk: &str, live: &str) -> Vec<proto::ChainLayer> {
     let Some(at) = volume_at(state, disk) else {
         return Vec::new();
@@ -1400,6 +1426,7 @@ fn copy_disk(state: &mut proto::State, change: proto::CopyDisk) -> Applied {
     }
     fresh_id(state, &change.id)?;
     given(&change.live, "the copy's live layer")?;
+    let_go(state, &source.id)?;
     if !source.frozen {
         given(&change.source_live, "the disk's new live layer")?;
     }
@@ -2755,6 +2782,7 @@ fn capture(state: &mut proto::State, change: proto::CaptureMachine) -> Applied {
         };
         fresh_id(state, &captured.disk)?;
         given(&captured.live, "the disk's new live layer")?;
+        let_go(state, &block.disk)?;
         if !new.insert(captured.disk.clone()) {
             return Err(malformed("a new id that nothing has"));
         }
