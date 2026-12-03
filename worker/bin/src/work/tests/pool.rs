@@ -235,7 +235,7 @@ impl Pool {
             .await
             .unwrap();
             serve_cluster(real.cluster(), at, false, &stop);
-            control.learns(&worker).await.unwrap();
+            super::hibernation::learns(&control, &worker).await;
             workers.push(real);
         }
         let mut pool = Self {
