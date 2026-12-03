@@ -202,3 +202,65 @@ async fn attachment_numbers_go_on_growing_across_a_storage_server_started_again(
     }
     assert!(numbers[1] > numbers[0], "{numbers:?}");
 }
+
+/// A storage server says what it serves and follows now: nothing at first,
+/// a warm volume, then the same volume attached by a vmm, and nothing again
+/// once it is let go and dropped.
+#[tokio::test]
+async fn a_storage_server_says_what_it_serves_and_follows_now() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    let mut storage = server.storage();
+    let serving = |storage: &mut StorageClient<Channel>| {
+        let mut storage = storage.clone();
+        async move {
+            let answer = storage
+                .serving(virtax_storage::ServingRequest {})
+                .await
+                .expect("answered")
+                .into_inner();
+            (answer.warm, answer.followed, answer.attached)
+        }
+    };
+    let none = (
+        Vec::<String>::new(),
+        Vec::<String>::new(),
+        Vec::<String>::new(),
+    );
+    assert_eq!(serving(&mut storage).await, none);
+    worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
+        volume: "disk-served".to_owned(),
+    }));
+    worker.answer_volume("disk-served", 1 << 20).await;
+    assert!(matches!(worker.told().await, told::Told::Warm(_)));
+    let served = vec![String::from("disk-served")];
+    assert_eq!(
+        serving(&mut storage).await,
+        (served.clone(), Vec::new(), Vec::new())
+    );
+    storage
+        .attach(AttachRequest {
+            volume: "disk-served".to_owned(),
+            r#as: "data".to_owned(),
+        })
+        .await
+        .expect("served");
+    assert_eq!(
+        serving(&mut storage).await,
+        (served.clone(), Vec::new(), served)
+    );
+    storage
+        .detach(DetachRequest {
+            volume: "disk-served".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .expect("let go");
+    worker.order(ordered::Order::Drop(virtax_storage::OrderDrop {
+        volume: "disk-served".to_owned(),
+    }));
+    assert!(matches!(worker.told().await, told::Told::Dropped(_)));
+    assert_eq!(serving(&mut storage).await, none);
+    drop(worker);
+    server.stop().await;
+}
