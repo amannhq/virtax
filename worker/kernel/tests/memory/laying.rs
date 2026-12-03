@@ -333,3 +333,97 @@ fn a_move_called_off_leaves_nothing_in_the_module_on_either_worker() {
         "virtax-try: a move called off after 4 rounds on the source and {PAGES} pages laid on the destination leaves the module as it was on both"
     );
 }
+
+/// The page faults the calling thread has taken so far, minor and major.
+fn faults_of_this_thread() -> u64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: getrusage fills the rusage it is given.
+    let done = unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) };
+    assert_eq!(done, 0, "getrusage answers");
+    // SAFETY: getrusage succeeded and filled it.
+    let usage = unsafe { usage.assume_init() };
+    u64::try_from(usage.ru_minflt + usage.ru_majflt).unwrap()
+}
+
+/// Lays `page` through the mapping at `address` as a move does: its bytes,
+/// or zeros written over it.
+fn lay_page(address: &crate::mapping::Address, page: u64, zeros: bool) {
+    let offset = usize::try_from(page * PAGE).unwrap();
+    // SAFETY: the page lies inside the live mapping, which outlives the call.
+    let start = unsafe { address.0.add(offset) };
+    match zeros {
+        // SAFETY: as above, a whole page of the mapping.
+        true => unsafe { std::ptr::write_bytes(start, 0, PAGE as usize) },
+        // SAFETY: as above.
+        false => unsafe {
+            std::ptr::copy_nonoverlapping(page_of(page).as_ptr(), start, PAGE as usize)
+        },
+    }
+}
+
+/// What the worker a machine moves to lays in round 0, as bytes or as zeros
+/// through its mapping, is laid again by the last with no page fault: the
+/// pages are its own and mapped writable already, so the last touches none
+/// for the first time while the machine is held still. A page round 0 did not
+/// lay, which the layer brought below holds, faults once when the last lays
+/// it: the one copy of it into the machine's own layer.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn the_last_lays_again_what_round_0_laid_without_a_page_fault() {
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let base = below(&control, run);
+    let name = format!("last-faults-{run}");
+    let (region, worker) = mapped(&control, PAGES, std::slice::from_ref(&base), &name);
+    let address = worker.address();
+    for page in 0..PAGES {
+        match laid(page) {
+            Laid::Bytes => lay_page(&address, page, false),
+            Laid::Zeros => lay_page(&address, page, true),
+            Laid::Below => {}
+        }
+    }
+    let laid_before: Vec<u64> = (0..PAGES)
+        .filter(|page| laid(*page) != Laid::Below)
+        .collect();
+    let below_only: Vec<u64> = (0..PAGES)
+        .filter(|page| laid(*page) == Laid::Below)
+        .collect();
+    let (again, first) = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let before = faults_of_this_thread();
+                for &page in &laid_before {
+                    lay_page(&address, page, false);
+                }
+                let again = faults_of_this_thread() - before;
+                let before = faults_of_this_thread();
+                for &page in &below_only {
+                    lay_page(&address, page, false);
+                }
+                (again, faults_of_this_thread() - before)
+            })
+            .join()
+            .unwrap()
+    });
+    println!(
+        "virtax-try: the last laid {} pages round 0 had laid with {again} faults, and {} pages only the layer below held with {first} faults",
+        laid_before.len(),
+        below_only.len()
+    );
+    assert_eq!(
+        again, 0,
+        "a page round 0 laid, as bytes or as zeros, takes no fault when the last lays it again"
+    );
+    assert!(
+        first <= below_only.len() as u64,
+        "a page only the layer below held faults at most once when the last lays it"
+    );
+    drop(worker);
+    let vmm = Mapping::of(Memory::take(&memory(&name)).unwrap().unwrap());
+    for page in 0..PAGES {
+        assert_eq!(vmm.page(page), page_of(page).as_slice(), "page {page}");
+    }
+    removed(&control, vec![(region, vmm)]);
+    forgotten(&control, [&base]);
+}
