@@ -71,7 +71,7 @@ run_script() {
 # Only lists were asked for: the refusal's list of machines, and the lists a cleanup reads to find what it made.
 only_the_list() { ! grep -qv -x -E -e '--json (machine|disk|network|port|point) list' "$stand/run/calls"; }
 
-for script in move-run move-judge move-flows move-pg move-soak move-cross move-drain hibernation hibernation-soak restart-alone alter; do
+for script in move-run move-judge move-flows move-pg move-soak move-cross move-drain hibernation hibernation-soak restart-alone alter net-paths; do
     for case in others unnamed broken nolist fails; do
         run_script "$script" "$case"
         check "$script refuses ($case): status 2, nothing but lists asked, no ssh, says so" \

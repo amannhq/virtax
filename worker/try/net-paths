@@ -1,0 +1,674 @@
+#!/bin/bash
+# Every network path of a running cluster, stressed and judged, as a caller (vx and the control API; ssh to the two
+# workers and to the ingress node only to read their logs, with sudo -n there; ssh to the outside host to run its
+# servers). Run it from a host OUTSIDE the cluster: what it sends through a public port, a host and a gateway must
+# come from outside.
+#
+# Machines of its own (labelled virtax.test=net-paths, image NET_IMAGE: iperf3, python3, ping, nc and ssh in it),
+# each running iperf3 servers on 5201 and 5202 and net-paths.py's echo (TCP 7000, UDP 7001) and HTTP (8080). The run
+# is made twice: once with the machines at home on NET_A and once on NET_B, since a path's programs differ per host.
+# In each pass: np<n>-a (home, network 1, known as np-a.netpaths.test), np<n>-b (home, network 1), np<n>-x (the
+# other worker, network 1) and np<n>-c (home, network 2).
+#
+# The paths, each from where its traffic starts:
+#   baseline     this host -> NET_OUTSIDE (ctl-0's own public address, its own iperf3 and echo; no virtax between)
+#   public-port  this host -> a public port -> np-a, iperf3 both ways (the reply is what broke once), a bulk reply of
+#                NET_BULK_REPLY (200M) through iperf3 and through HTTP with its sha256, the echo and UDP
+#   host         this host -> https://NAME (HTTP on the ingress node) -> np-a, a large file each way with its sha256,
+#                bulk at 1/8/64 connections and connections per second. NET_HOST_ID names a host that stays: each
+#                pass routes it to its np-a (no certificate is issued again); it is left routed to the last np-a,
+#                removed, so nothing answers it between runs. Else NET_HOST with NET_HOST_CERTIFICATE, an issued certificate for it: the host is made for
+#                the pass and removed. Else the path is skipped and says so.
+#   gateway      this host -> an SSH gateway -> np-a, a large file each way with its sha256, sessions per second
+#   egress       np-a -> NET_OUTSIDE through its worker's card: iperf3 both ways, a large download and upload, the
+#                echo, UDP, and outside names resolved inside
+#   same-worker  np-b -> np-a, one worker, one network
+#   across       np-x -> np-a, two workers, one network
+#   networks     np-c <-> np-a, two networks: TCP, UDP and ping must NOT pass either way, nor np-a's name resolve
+#   dns          np-b and np-x resolve np-a's name (rate and correctness), np-c must not; the cluster's own names
+#                (NET_DNS_NAMES) asked from this host at NET_DNS_SERVER
+# For each path where it applies: iperf3 bulk for NET_SECONDS (10) at 1, 8 and 64 connections in both directions;
+# the TCP segments retransmitted against those sent (iperf3's sender, and the guest's Tcp RetransSegs/OutSegs before
+# and after); a sweep of UDP sizes with the don't-fragment bit (the largest that passes, and that every size below it
+# passes); new connections per second for NET_SECONDS; the largest silence of a connection kept through the whole
+# path; UDP loss at NET_UDP_RATE (100M); the workers' and the ingress node's packet drops by reason in the path's
+# window (their "dropped packets since the last look" lines).
+#
+# One line per path and pass, naming the machine's worker and the ingress node, with its numbers, then PASS or FAIL.
+# A path FAILS with more than NET_RETRANS (0.001, 0.1%) of its segments retransmitted, bulk (the lesser of its two
+# directions, best of 1/8/64) under NET_FLOOR (0.1) of its class's best (the outside paths against the baseline,
+# the inside ones against the best inside path), a size under the largest that does not pass, a kept connection that
+# broke, a file whose sha256 differs, a DNS answer that is wrong or more than NET_RETRANS of them unanswered, or any
+# packet that crosses between the two networks. Everything the run made is removed at the end (NET_KEEP=1 keeps it).
+#
+# Each bulk path (public-port, egress, same-worker, across) also prints its bulk check: one bulk reply of
+# NET_BULK_REPLY from the machine (the reply path) with its rate and the guest's Tcp RetransSegs against OutSegs over
+# it. Through the public port it FAILS under NET_REPLY_FLOOR_MBS (5 MB/s) or over NET_REPLY_RETRANS (0.01, 1%):
+# the ingress program that dropped coalesced replies gave 25-29 KB/s with a third retransmitted, the fixed one
+# 41-42 MB/s with 1 of 225,077. On the other bulk paths the same two numbers are printed and judged by NET_RETRANS.
+# Every machine's command stays (its servers, then sleep): a command that ends at once must never be part of it.
+#
+# usage: net-paths [NET_A] [NET_B]        (worker-0 and worker-1 unless given)
+#        net-paths --sweep                 ends a run under way and removes everything labelled virtax.test=net-paths,
+#                                          and the outside servers on NET_OUTSIDE_SSH (the switch for a rollout)
+# needs: vx (or VX=...), jq, python3, curl, ssh, ssh-keygen; NET_IPERF3, an iperf3 binary that runs here and on the
+# outside host (a static one); ssh to both workers, the ingress node and the outside host. It refuses to start beside
+# machines it did not make (alone.sh); what is labelled virtax.beside=yes is not counted.
+# NET_IMAGE (nicolaka/netshoot, pinned), NET_RANGE (public), NET_OUTSIDE (109.94.97.83), NET_OUTSIDE_SSH (ctl-0),
+# NET_INGRESS (virtax-ingress-0), NET_INGRESS_SSH (ctl-0), NET_INGRESS_LOG (/var/tmp/virtax-ingress/node/ingress.log),
+# NET_HOST_ID, NET_HOST, NET_HOST_CERTIFICATE, NET_DNS_SERVER (109.94.97.83), NET_DNS_NAMES (ns1.staging.virtax.dev),
+# NET_SECONDS (10), NET_UDP_RATE (100M), NET_BULK_REPLY (200M), NET_RETRANS (0.001), NET_FLOOR (0.1), NET_KEEP=1,
+# JUDGE_SSH ("worker-0=ubuntu@10.0.0.1 ...").
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+a=${1:-worker-0}
+b=${2:-worker-1}
+vx=${VX:-vx}
+image=${NET_IMAGE:-docker.io/nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+range=${NET_RANGE:-public}
+outside=${NET_OUTSIDE:-109.94.97.83}
+outside_ssh=${NET_OUTSIDE_SSH:-ctl-0}
+ingress=${NET_INGRESS:-virtax-ingress-0}
+ingress_ssh=${NET_INGRESS_SSH:-ctl-0}
+ingress_log=${NET_INGRESS_LOG:-/var/tmp/virtax-ingress/node/ingress.log}
+dns_server=${NET_DNS_SERVER:-109.94.97.83}
+dns_names=${NET_DNS_NAMES:-ns1.staging.virtax.dev}
+seconds=${NET_SECONDS:-10}
+udp_rate=${NET_UDP_RATE:-100M}
+bulk_reply=${NET_BULK_REPLY:-200M}
+retrans_floor=${NET_RETRANS:-0.001}
+floor=${NET_FLOOR:-0.1}
+iperf=${NET_IPERF3:-}
+big=268435456
+probe_file=$here/net-paths.py
+probe=$(cat "$probe_file")
+if [ "${1:-}" = --sweep ]; then
+    say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
+    for f in /tmp/net-paths.current.*; do
+        [ -e "$f" ] || continue
+        pid=$(cat "$f")
+        kill -TERM "$pid" 2>/dev/null && say "the run $pid is ended"
+        rm -f "$f"
+    done
+    sleep 2
+    labelled() { "$vx" --json "$1" list | jq -r --arg k "$1s" '.[$k][]? | select((.labels // {})["virtax.test"] == "net-paths") | .id'; }
+    for id in $(labelled port); do "$vx" port release "$id" >/dev/null 2>&1 && say "port $id released"; done
+    for id in $(labelled gateway); do "$vx" gateway remove "$id" >/dev/null 2>&1 && say "gateway $id removed"; done
+    for id in $(labelled host); do "$vx" host remove "$id" >/dev/null 2>&1 && say "host $id removed"; done
+    for id in $(labelled machine); do
+        ("$vx" machine stop "$id" --force --wait >/dev/null 2>&1; "$vx" machine remove "$id" >/dev/null 2>&1 && say "machine $id removed") &
+    done
+    wait
+    for id in $(labelled disk); do "$vx" disk remove "$id" >/dev/null 2>&1 && say "disk $id removed"; done
+    for id in $(labelled network); do
+        for _ in 1 2 3 4 5 6; do "$vx" network remove "$id" >/dev/null 2>&1 && { say "network $id removed"; break; }; sleep 5; done
+    done
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "${NET_OUTSIDE_SSH:-ctl-0}" 'for d in /tmp/net-paths.*; do [ -f "$d/pids" ] && for p in $(cat "$d/pids"); do kill $p 2>/dev/null; done; rm -rf "$d"; done' </dev/null &&
+        say "the outside servers are ended and their directories removed"
+    left=$(for kind in machine disk network port gateway host; do labelled "$kind"; done | wc -l)
+    say "left labelled virtax.test=net-paths: $left"
+    [ "$left" = 0 ]
+    exit
+fi
+state=$(mktemp -d /tmp/net-paths.XXXXXX)
+run=$(basename "$state")
+outside_dir=/tmp/$run
+touch "$state/made" "$state/results" "$state/windows"
+
+say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
+json() { "$vx" --json "$@"; }
+ssh_to() {
+    local pair
+    for pair in ${JUDGE_SSH:-}; do
+        [ "${pair%%=*}" = "$1" ] && { echo "${pair#*=}"; return; }
+    done
+    echo "$1"
+}
+on_host() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "$2" </dev/null; }
+id_of() { cat "$state/$1.id"; }
+address_of() { json machine get "$1" | jq -r '[.shape.devices[]? | select(.kind == "net") | .address // empty][0] // empty'; }
+inside() { "$vx" machine exec --no-terminal --timeout "${T:-120s}" "$(id_of "$1")" -- "${@:2}" 2>/dev/null; }
+probe_in() { inside "$1" python3 -c "$probe" "${@:2}"; }
+probe_here() { python3 -I "$probe_file" "$@"; }
+# The guest's Tcp RetransSegs and OutSegs: "retrans out".
+tcp_of() { inside "$1" awk '/^Tcp:/ { if (h) { print $13, $12; exit } h = 1 }' /proc/net/snmp; }
+mbps() { awk -v b="$1" 'BEGIN { printf "%.0f", b / 1e6 }'; }
+
+cleanup() {
+    local kind id
+    if [ "${NET_KEEP:-0}" = 1 ]; then
+        say "kept: $(tr '\n' ' ' <"$state/made")"
+    else
+        while read -r kind id <&3; do
+            case $kind in
+            port) "$vx" port release "$id" >/dev/null 2>&1 ;;
+            gateway) "$vx" gateway remove "$id" >/dev/null 2>&1 ;;
+            host) "$vx" host remove "$id" >/dev/null 2>&1 ;;
+            machine) "$vx" machine stop "$id" --force --wait >/dev/null 2>&1; "$vx" machine remove "$id" >/dev/null 2>&1 ;;
+            disk) sleep 2; "$vx" disk remove "$id" >/dev/null 2>&1 ;;
+            network) for _ in 1 2 3 4 5 6; do "$vx" network remove "$id" >/dev/null 2>&1 && break; sleep 5; done ;;
+            esac
+        done 3< <(tac "$state/made")
+    fi
+    [ -s "$state/routed-host" ] && say "the kept host $(cat "$state/routed-host") stays, routed to a removed machine"
+    if [ -s "$state/outside.pids" ]; then
+        on_host "$outside_ssh" "for p in $(tr '\n' ' ' <"$state/outside.pids"); do kill \$p 2>/dev/null; done; rm -rf $(printf '%q' "$outside_dir")"
+        say "the outside servers on $outside_ssh are ended and $outside_dir removed"
+    fi
+}
+
+made() { echo "$1 $2" >>"$state/made"; }
+
+# Makes machine NAME on worker ON, on network NET, with the extra flags that follow.
+make_machine() {
+    local name=$1 on=$2 net=$3 disk answer
+    shift 3
+    disk=$(json disk copy --name "$name-disk" --label virtax.test=net-paths "$base" | jq -r '.id // empty')
+    [ -n "$disk" ] || { say "$name: no copy of the image disk"; return 1; }
+    made disk "$disk"
+    "$vx" disk wait "$disk" >/dev/null || { say "$name: its disk is not ready"; return 1; }
+    answer=$(json machine create --name "$name" --label virtax.test=net-paths --on "$on" --cpus 2 --memory 2G \
+        --net "eth0=$net" "$@" --command sh --command=-c \
+        --command 'iperf3 -s -D -p 5201; iperf3 -s -D -p 5202; python3 -c "$0" serve; exec sleep infinity' --command "$probe" \
+        "$disk" 2>&1)
+    jq -e .id <<<"$answer" >/dev/null 2>&1 || { say "$name: not made: $(tr '\n' ' ' <<<"$answer" | cut -c1-300)"; return 1; }
+    jq -r .id <<<"$answer" >"$state/$name.id"
+    made machine "$(id_of "$name")"
+}
+
+# Waits until NAME answers its echo from inside and runs on WORKER.
+ready() {
+    local name=$1 worker=$2 until=$((SECONDS + 900))
+    while [ $SECONDS -lt $until ]; do
+        [ "$(json machine get "$(id_of "$name")" 2>/dev/null | jq -r '.on // empty')" = "$worker" ] &&
+            T=10s inside "$name" sh -c 'nc -z -w 2 127.0.0.1 7000 && nc -z -w 2 127.0.0.1 5201' >/dev/null && return 0
+        sleep 3
+    done
+    return 1
+}
+
+# One iperf3 run from FROM ("here" or a machine) to HOST:PORT with the flags that follow; prints the probe's line.
+iperf_run() {
+    local from=$1 host=$2 port=$3 out
+    shift 3
+    out=$(mktemp "$state/iperf.XXXXXX")
+    if [ "$from" = here ]; then
+        timeout $((seconds + 60)) "$iperf" -c "$host" -p "$port" -J "$@" >"$out" 2>/dev/null
+    else
+        T=$((seconds + 60))s inside "$from" iperf3 -c "$host" -p "$port" -J "$@" >"$out"
+    fi
+    probe_here iperf "$out" 2>/dev/null || echo "error unreadable"
+}
+
+# Bulk both ways at 1, 8 and 64 connections from FROM to HOST:PORT. Leaves in the path's notes: per run its line,
+# and "best_fwd best_rev worst_retrans_ratio".
+bulk() {
+    local from=$1 host=$2 port=$3 notes=$4 n dir line bps retrans segments best_f=0 best_r=0 worst=0
+    for dir in fwd rev; do
+        for n in 1 8 64; do
+            line=$(iperf_run "$from" "$host" "$port" -t "$seconds" -P "$n" $([ $dir = rev ] && echo -R))
+            echo "bulk $dir $n $line" >>"$notes"
+            bps=$(awk '{ for (i = 1; i < NF; i++) if ($i == "bps") print $(i + 1) }' <<<"$line")
+            retrans=$(awk '{ for (i = 1; i < NF; i++) if ($i == "retrans") print $(i + 1) }' <<<"$line")
+            segments=$(awk '{ for (i = 1; i < NF; i++) if ($i == "segments") print $(i + 1) }' <<<"$line")
+            [ -n "$bps" ] || continue
+            if [ $dir = fwd ]; then best_f=$(awk -v x="$best_f" -v y="$bps" 'BEGIN { print (y > x ? y : x) }')
+            else best_r=$(awk -v x="$best_r" -v y="$bps" 'BEGIN { print (y > x ? y : x) }'); fi
+            worst=$(awk -v w="$worst" -v r="${retrans:-0}" -v s="${segments:-1}" 'BEGIN { x = r / s; print (x > w ? x : w) }')
+        done
+    done
+    echo "best $best_f $best_r $worst" >>"$notes"
+}
+
+# Starts the kept connection of a path in the background: FROM to HOST:PORT for SECS; its line lands in NOTES.
+keep_start() {
+    local from=$1 host=$2 port=$3 secs=$4 notes=$5
+    if [ "$from" = here ]; then
+        (echo "keep $(probe_here keep "$host" "$port" "$secs")" >>"$notes") &
+    else
+        (echo "keep $(T=$((secs + 30))s probe_in "$from" keep "$host" "$port" "$secs")" >>"$notes") &
+    fi
+    echo $! >"$notes.keep"
+}
+
+# The usual measures from FROM to HOST: bulk on IPERF_PORT, connections per second and the kept connection on
+# ECHO_PORT, the size sweep on UDP_PORT, UDP loss on IPERF_PORT. A machine FROM, or GUEST, is read for its Tcp
+# counters before and after.
+measures() {
+    local from=$1 host=$2 iperf_port=$3 echo_port=$4 udp_port=$5 notes=$6 guest=${7:-} before after
+    [ -n "$guest" ] && before=$(tcp_of "$guest")
+    keep_start "$from" "$host" "$echo_port" $((seconds * 9 + 40)) "$notes"
+    bulk "$from" "$host" "$iperf_port" "$notes"
+    if [ "$from" = here ]; then
+        echo "cps $(probe_here cps "$host" "$echo_port" "$seconds")" >>"$notes"
+        echo "df $(probe_here df "$host" "$udp_port")" >>"$notes"
+    else
+        echo "cps $(T=$((seconds + 30))s probe_in "$from" cps "$host" "$echo_port" "$seconds")" >>"$notes"
+        echo "df $(probe_in "$from" df "$host" "$udp_port")" >>"$notes"
+    fi
+    [ -n "$iperf_port" ] && echo "udp $(iperf_run "$from" "$host" "$iperf_port" -u -b "$udp_rate" -t "$seconds")" >>"$notes"
+    wait "$(cat "$notes.keep")" 2>/dev/null
+    if [ -n "$guest" ]; then
+        after=$(tcp_of "$guest")
+        echo "guest $before $after" >>"$notes"
+    fi
+}
+
+# A large file each way over HTTP(S) at URL (GET /bytes/N, PUT /sink), with its sha256: "get_mbps put_mbps ok|DIFFERS".
+files() {
+    local url=$1 want got put said took_get took_put
+    want=$(probe_here pattern "$big" | sha256sum | cut -c1-64)
+    took_get=$(curl -fsS --max-time 300 -o "$state/got" -w '%{speed_download}' "$url/bytes/$big") || took_get=0
+    got=$(sha256sum <"$state/got" | cut -c1-64)
+    probe_here pattern "$big" >"$state/put"
+    said=$(curl -fsS --max-time 300 -T "$state/put" -w ' %{speed_upload}' "$url/sink") || said="0 - 0"
+    put=$(awk '{ print $2 }' <<<"$said")
+    took_put=$(awk '{ print $3 }' <<<"$said")
+    rm -f "$state/got" "$state/put"
+    echo "$(mbps "$(awk -v s="$took_get" 'BEGIN { print s * 8 }')") $(mbps "$(awk -v s="$took_put" 'BEGIN { print s * 8 }')") $([ "$got" = "$want" ] && [ "$put" = "$want" ] && echo ok || echo DIFFERS)"
+}
+
+# NET_BULK_REPLY sent by MACHINE, between FROM ("here" or a machine) and the iperf3 server at HOST:PORT, with the
+# guest's Tcp counters over it: a "replycheck" line in NOTES. MACHINE sends with -R when it is the server's side
+# (WAY "reply"), without when it is the client (WAY "send").
+reply_check() {
+    local from=$1 host=$2 port=$3 notes=$4 machine=$5 way=${6:-reply} before after line
+    before=$(tcp_of "$machine")
+    line=$(iperf_run "$from" "$host" "$port" $([ "$way" = reply ] && echo -R) -n "$bulk_reply")
+    after=$(tcp_of "$machine")
+    echo "replycheck $line guest $before $after" >>"$notes"
+}
+
+# What the notes of a path say, as its line's numbers; and its verdict against the floors. CLASS is outside or inside.
+judge() {
+    local path=$1 notes=$2 class=$3 worker=$4
+    python3 -I - "$path" "$notes" "$class" "$worker" "$ingress" "$retrans_floor" "${NET_REPLY_FLOOR_MBS:-5}" "${NET_REPLY_RETRANS:-0.01}" "$(cat "$state/baseline.retrans" 2>/dev/null)" "${NET_INSIDE_REPLY_MBS:-100}" <<'PY' >>"$state/results"
+import sys
+path, notes, klass, worker, ingress, floor, reply_floor, reply_retrans, baseline, inside_floor = sys.argv[1:11]
+floor, reply_floor, reply_retrans = float(floor), float(reply_floor), float(reply_retrans)
+said = {"bulk": [], "fail": []}
+for line in open(notes):
+    f = line.split()
+    if not f:
+        continue
+    said.setdefault(f[0], []).append(f[1:])
+def kv(f):
+    return {f[i]: f[i + 1] for i in range(0, len(f) - 1, 2)}
+parts, why = [], []
+if said.get("best"):
+    bf, br, worst = map(float, said["best"][-1])
+    runs = {}
+    for f in said["bulk"]:
+        d = kv(f[2:])
+        runs[(f[0], f[1])] = (float(d.get("bps", 0)) / 1e6, d)
+    def row(dir):
+        return "/".join(f"{runs.get((dir, n), (0,))[0]:.0f}" for n in ("1", "8", "64"))
+    parts.append(f"bulk Mb/s fwd {row('fwd')} rev {row('rev')}")
+    bad = [f"{d}x{n}: {v[1].get('error', '')}" for (d, n), v in runs.items() if "error" in v[1]]
+    if bad:
+        why.append("iperf3 failed " + "; ".join(bad))
+    base = float(baseline) if baseline else None
+    parts.append(f"retrans {worst * 100:.3f}% (iperf3 senders, many flows)" + (f"; baseline {base * 100:.3f}%" if base is not None and klass == "outside" else ""))
+    if klass == "baseline":
+        print(worst, file=open(notes.rsplit("/", 1)[0] + "/baseline.retrans", "w"))
+    elif klass == "outside" and base is not None and worst > 2 * base and worst > floor:
+        why.append(f"{worst * 100:.3f}% retransmitted by many flows, over twice the baseline's {base * 100:.3f}%")
+    print(f"BULK {path} {worker} {klass} {min(bf, br) / 1e6:.0f}", file=open(notes + ".bulk", "w"))
+if said.get("guest"):
+    r0, o0, r1, o1 = map(int, said["guest"][-1])
+    ratio = (r1 - r0) / max(1, o1 - o0)
+    parts.append(f"guest retrans over the path {r1 - r0}/{o1 - o0} = {ratio * 100:.3f}%")
+for f in said.get("cps", []):
+    d = kv(f)
+    parts.append(f"cps {d.get('cps', '-')} (failed {d.get('failed', '-')})")
+    if d.get("cps", "0") == "0":
+        why.append("no new connection")
+for f in said.get("keep", []):
+    d = kv(f)
+    parts.append(f"kept silence {d.get('silence', '-')} ms (broke {d.get('broke', '-')})")
+    if d.get("broke", "1") != "0":
+        why.append("the kept connection broke")
+for f in said.get("df", []):
+    d = kv(f)
+    parts.append(f"df largest {d.get('largest', '-')} B (below it failed {d.get('below_failed', '-')})")
+    if d.get("below_failed", "1") != "0" or d.get("largest", "0") == "0":
+        why.append("a size under the largest did not pass" if d.get("largest", "0") != "0" else "no UDP size passed")
+for f in said.get("udp", []):
+    d = kv(f)
+    if "error" in d:
+        parts.append(f"udp failed: {d['error']}")
+        continue
+    lost, packets = int(d.get("lost", 0)), max(1, int(d.get("packets", 1)))
+    parts.append(f"udp {float(d.get('bps', 0)) / 1e6:.0f} Mb/s lost {lost}/{packets} = {lost * 100 / packets:.2f}%")
+for f in said.get("files", []):
+    parts.append(f"file 256 MiB get {f[0]} put {f[1]} Mb/s {f[2]}")
+    if f[2] != "ok":
+        why.append("a file's sha256 differs")
+for f in said.get("replycheck", []):
+    d = kv(f)
+    g = f[f.index("guest") + 1:] if "guest" in f else []
+    if "error" in d or len(g) < 4:
+        parts.append("bulk reply check: no answer")
+        why.append("the bulk reply check failed: " + d.get("error", "no counters"))
+        continue
+    mbs = float(d.get("bps", 0)) / 8 / 1e6
+    r = (int(g[2]) - int(g[0])) / max(1, int(g[3]) - int(g[1]))
+    parts.append(f"bulk reply {mbs:.1f} MB/s, guest retransmitted {int(g[2]) - int(g[0])}/{int(g[3]) - int(g[1])} = {r * 100:.3f}%")
+    if path == "public-port" and (mbs < reply_floor or r > reply_retrans):
+        why.append(f"the bulk reply through the public port: {mbs:.1f} MB/s, {r * 100:.3f}% retransmitted (floor {reply_floor} MB/s, {reply_retrans * 100:.0f}%)")
+    elif path != "public-port" and (r > floor or mbs < float(inside_floor)):
+        why.append(f"the bulk reply: {mbs:.1f} MB/s, {r * 100:.3f}% retransmitted (floor {inside_floor} MB/s, {floor * 100:.1f}%)")
+for f in said.get("reply", []):
+    parts.append("bulk reply " + " ".join(f))
+    if "DIFFERS" in f or "short" in f:
+        why.append("the bulk reply is not whole")
+for f in said.get("dns", []):
+    who, d = f[0], kv(f[1:])
+    asked = int(d.get("answered", 0)) + int(d.get("failed", 0))
+    parts.append(f"dns {who} {d.get('rate', '-')}/s wrong {d.get('wrong', '-')} unanswered {d.get('failed', '-')}")
+    if d.get("wrong", "1") != "0":
+        why.append(f"dns {who}: wrong answers")
+    if int(d.get("failed", 0)) > floor * max(1, asked):
+        why.append(f"dns {who}: unanswered")
+for f in said.get("reach", []):
+    parts.append("reach " + " ".join(f))
+    if f[-1] != "none":
+        why.append("a packet crossed between the networks: " + " ".join(f))
+for f in said.get("skip", []):
+    parts.append("SKIPPED " + " ".join(f))
+for f in said.get("fail", []):
+    why.append(" ".join(f))
+verdict = "FAIL (" + "; ".join(why) + ")" if why else "PASS"
+print(f"{path} | machine on {worker} | ingress {ingress} | " + " | ".join(parts) + " | " + verdict)
+PY
+}
+
+# The workers' and the ingress node's drop lines in the windows of the paths, after each pass's line.
+drops() {
+    local w
+    for w in "$a" "$b"; do
+        on_host "$w" "config=\$(systemctl show -p ExecStart virtax-worker-$w.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && sudo -n grep -a 'dropped packets since the last look' \"\$(dirname \"\$config\")/worker.log\"" 2>/dev/null |
+            sed -E 's/\x1b\[[0-9;]*m//g' | awk -v w="$w" '{ print w, $0 }'
+    done >"$state/drops.txt"
+    on_host "$ingress_ssh" "sudo -n grep -a 'dropped packets since the last look' $(printf '%q' "$ingress_log")" 2>/dev/null |
+        sed -E 's/\x1b\[[0-9;]*m//g' | awk -v w="$ingress" '{ print w, $0 }' >>"$state/drops.txt"
+    python3 -I - "$state/windows" "$state/drops.txt" <<'PY'
+import sys, re, datetime
+def later(at, s):
+    return (datetime.datetime.fromisoformat(at) + datetime.timedelta(seconds=s)).isoformat()
+windows = [(p, w, s, later(e, 11)) for p, w, s, e in (l.split() for l in open(sys.argv[1]) if l.strip())]
+lines = [l.split(None, 2) for l in open(sys.argv[2]) if l.strip()]
+for path, worker, start, end in windows:
+    seen = {}
+    for node, at, rest in lines:
+        at = at.rstrip("Z")[:26]
+        if start <= at <= end:
+            m = re.search(r"drops=(\S+(?: \S+=\d+)*)", rest)
+            for pair in (m.group(1).split() if m else []):
+                k, _, v = pair.partition("=")
+                if v.isdigit():
+                    seen[(node, k)] = seen.get((node, k), 0) + int(v)
+    said = ", ".join(f"{n} {k}={v}" for (n, k), v in sorted(seen.items())) or "none"
+    print(f"drops {path} on {worker}: {said}")
+PY
+}
+
+window() { echo "$1 $2 $3 $(date -u +%Y-%m-%dT%H:%M:%S.%6N)" >>"$state/windows"; }
+began_at() { date -u -d "-1 sec" +%Y-%m-%dT%H:%M:%S.%6N; }
+
+echo $$ >"/tmp/net-paths.current.$$"
+trap 'cleanup; rm -f "/tmp/net-paths.current.$$"' EXIT
+trap 'exit 143' TERM INT
+. "$here/alone.sh"
+alone_or_refuse net-paths "$vx" --json machine list
+[ -n "$iperf" ] && [ -x "$iperf" ] || { say "NET_IPERF3 must name an iperf3 binary that runs here and on $outside_ssh"; exit 2; }
+for host in "$a" "$b" "$ingress_ssh" "$outside_ssh"; do
+    on_host "$host" 'sudo -n true' 2>/dev/null || { say "ssh $(ssh_to "$host") with sudo -n does not work (JUDGE_SSH)"; exit 2; }
+done
+say "net-paths $run: machines at home on $a, then on $b; ingress $ingress; outside $outside; notes in $state; beside: ${alone_beside:-none}"
+
+# The outside end, on the outside host as its own user, high ports, removed at the end.
+on_host "$outside_ssh" "mkdir -p $outside_dir" || { say "cannot make $outside_dir on $outside_ssh"; exit 2; }
+scp -q -o BatchMode=yes "$iperf" "$probe_file" "$(ssh_to "$outside_ssh"):$outside_dir/" || { say "cannot copy to $outside_ssh"; exit 2; }
+on_host "$outside_ssh" "cd $outside_dir && (setsid ./$(basename "$iperf") -s -p 17201 >iperf.log 2>&1 & echo \$!) && (setsid python3 -I net-paths.py serve --tcp 17200 --udp 17202 --http 17203 >serve.log 2>&1 & echo \$!)" >"$state/outside.pids" ||
+    { say "the outside servers do not start"; exit 2; }
+on_host "$outside_ssh" "cat > $outside_dir/pids" <"$state/outside.pids"
+[ "$(probe_here cps "$outside" 17200 2 | awk '{ print $2 }')" != 0 ] ||
+    { say "this host cannot reach the outside servers at $outside:17200 (a firewall?): nothing is made"; exit 2; }
+say "outside servers on $outside_ssh ($outside_dir, iperf3 sha256 $(sha256sum "$iperf" | cut -c1-16)…): iperf3 17201, echo 17200/udp 17202, http 17203"
+
+net1=$(json network create --name np-net-1 --label virtax.test=net-paths | jq -r '.id // empty')
+net2=$(json network create --name np-net-2 --label virtax.test=net-paths | jq -r '.id // empty')
+[ -n "$net1" ] && made network "$net1"
+[ -n "$net2" ] && made network "$net2"
+base=$(json disk from-image "$image" --name np-image --label virtax.test=net-paths | jq -r '.id // empty')
+[ -n "$base" ] && made disk "$base"
+[ -n "$net1" ] && [ -n "$net2" ] && [ -n "$base" ] && "$vx" disk wait "$base" >/dev/null || { say "the networks or the image disk are not made"; exit 1; }
+
+# The baseline: this host to the outside host's own servers, nothing of virtax between.
+notes=$state/baseline.notes
+start=$(began_at)
+measures here "$outside" 17201 17200 17202 "$notes"
+echo "files $(files "http://$outside:17203")" >>"$notes"
+window baseline here "$start"
+judge baseline "$notes" baseline "-"
+tail -n 1 "$state/results"
+
+ssh-keygen -q -t ed25519 -N '' -C net-paths -f "$state/key"
+# vx may run on the outside host (as the staged vx of a release does): the key is there at the same path too.
+on_host "$outside_ssh" "cat > $state/key.pub" <"$state/key.pub"
+
+pass=0
+for home in "$a" "$b"; do
+    pass=$((pass + 1))
+    other=$([ "$home" = "$a" ] && echo "$b" || echo "$a")
+    p=np$pass
+    say "pass $pass: home $home, across on $other"
+    make_machine "$p-a" "$home" "$net1" --known-as eth0=np-a.netpaths.test &&
+        make_machine "$p-b" "$home" "$net1" &&
+        make_machine "$p-x" "$other" "$net1" &&
+        make_machine "$p-c" "$home" "$net2" || { say "pass $pass: the machines are not made"; exit 1; }
+    for m in a b x c; do
+        ready "$p-$m" "$([ $m = x ] && echo "$other" || echo "$home")" || { say "$p-$m is not up within 15 minutes"; exit 1; }
+    done
+    addr_a=$(address_of "$(id_of "$p-a")")
+    addr_c=$(address_of "$(id_of "$p-c")")
+
+    # public-port
+    notes=$state/$p-public.notes
+    start=$(began_at)
+    port_iperf=$(json port allocate "$range" tcp --name "$p-iperf" --label virtax.test=net-paths --to "$(id_of "$p-a"):eth0:5201")
+    port_iperf_id=$(jq -r '.id // empty' <<<"$port_iperf"); [ -n "$port_iperf_id" ] && made port "$port_iperf_id"
+    pub=$(jq -r '.address // empty' <<<"$port_iperf"); pnum=$(jq -r '.port // empty' <<<"$port_iperf")
+    udp_id=$(json port allocate "$range" udp --name "$p-iperf-udp" --label virtax.test=net-paths --address "$pub" --port "$pnum" --to "$(id_of "$p-a"):eth0:5201" | jq -r '.id // empty')
+    [ -n "$udp_id" ] && made port "$udp_id"
+    allocate() { json port allocate "$range" "$1" --name "$2" --label virtax.test=net-paths --address "$pub" --to "$(id_of "$p-a"):eth0:$3"; }
+    port_echo=$(allocate tcp "$p-echo" 7000); echo_id=$(jq -r '.id // empty' <<<"$port_echo"); [ -n "$echo_id" ] && made port "$echo_id"
+    port_dgram=$(allocate udp "$p-dgram" 7001); dgram_id=$(jq -r '.id // empty' <<<"$port_dgram"); [ -n "$dgram_id" ] && made port "$dgram_id"
+    port_http=$(allocate tcp "$p-http" 8080); http_id=$(jq -r '.id // empty' <<<"$port_http"); [ -n "$http_id" ] && made port "$http_id"
+    if [ -n "$port_iperf_id" ] && [ -n "$echo_id" ] && [ -n "$dgram_id" ] && [ -n "$http_id" ]; then
+        [ -n "$udp_id" ] || echo "skip udp: no UDP port $pnum beside the TCP one" >>"$notes"
+        measures here "$pub" "$pnum" "$(jq -r .port <<<"$port_echo")" "$(jq -r .port <<<"$port_dgram")" "$notes" "$p-a"
+        reply_check here "$pub" "$pnum" "$notes" "$p-a"
+        want_bytes=$(numfmt --from=iec "$bulk_reply")
+        hwant=$(probe_here pattern "$want_bytes" | sha256sum | cut -c1-64)
+        hgot=$(curl -fsS --max-time 300 "http://$pub:$(jq -r .port <<<"$port_http")/bytes/$want_bytes" | sha256sum | cut -c1-64)
+        echo "reply http $([ "$hgot" = "$hwant" ] && echo "sha256 ok" || echo "DIFFERS")" >>"$notes"
+    else
+        echo "fail the public ports are not allocated" >>"$notes"
+    fi
+    window public-port "$home" "$start"
+    judge public-port "$notes" outside "$home"; tail -n 1 "$state/results"
+
+    # host
+    notes=$state/$p-host.notes
+    start=$(began_at)
+    host_id=""
+    if [ -n "${NET_HOST_ID:-}" ]; then
+        NET_HOST=$(json host get "$NET_HOST_ID" | jq -r '.hostname // empty')
+        "$vx" host route "$NET_HOST_ID" "$(id_of "$p-a"):8080" >/dev/null 2>&1 && host_id=$NET_HOST_ID
+        echo "$NET_HOST_ID" >"$state/routed-host"
+    elif [ -n "${NET_HOST:-}" ] && [ -n "${NET_HOST_CERTIFICATE:-}" ]; then
+        host_id=$(json host create "$NET_HOST" "$(id_of "$p-a"):8080" --name "$p-host" --label virtax.test=net-paths --certificate "$NET_HOST_CERTIFICATE" | jq -r '.id // empty')
+        [ -n "$host_id" ] && made host "$host_id"
+    fi
+    if [ -n "${NET_HOST_ID:-}" ] || [ -n "${NET_HOST_CERTIFICATE:-}" ]; then
+        if [ -n "$host_id" ] && [ -n "${NET_HOST:-}" ]; then
+            "$vx" host wait "$host_id" >/dev/null 2>&1
+            before=$(tcp_of "$p-a")
+            echo "files $(files "https://$NET_HOST")" >>"$notes"
+            truncate -s 100G "$state/zeros"
+            for dir in fwd rev; do
+                for n in 1 8 64; do
+                    total=$(for _ in $(seq 1 $n); do
+                        if [ $dir = rev ]; then curl -s --max-time "$seconds" -o /dev/null -w '%{size_download}\n' "https://$NET_HOST/bytes/100000000000" &
+                        else curl -s --max-time "$seconds" -o /dev/null -T "$state/zeros" -w '%{size_upload}\n' "https://$NET_HOST/sink" & fi
+                    done; wait)
+                    echo "bulk $dir $n bps $(awk -v s="$seconds" '{ t += $1 } END { printf "%.0f", t * 8 / s }' <<<"$total") retrans 0 segments 1" >>"$notes"
+                done
+            done
+            rm -f "$state/zeros"
+            echo "best $(grep '^bulk fwd' "$notes" | awk '{ if ($5 > m) m = $5 } END { print m + 0 }') $(grep '^bulk rev' "$notes" | awk '{ if ($5 > m) m = $5 } END { print m + 0 }') 0" >>"$notes"
+            echo "cps $(probe_here hcps "https://$NET_HOST" "$seconds" 2>/dev/null || echo "cps 0 failed -")" >>"$notes"
+            echo "guest $before $(tcp_of "$p-a")" >>"$notes"
+        else
+            echo "fail the host is not made or not routed to $p-a" >>"$notes"
+        fi
+    else
+        echo "skip neither NET_HOST_ID nor NET_HOST with NET_HOST_CERTIFICATE given" >>"$notes"
+    fi
+    window host "$home" "$start"
+    judge host "$notes" outside "$home"; tail -n 1 "$state/results"
+
+    # gateway
+    notes=$state/$p-gateway.notes
+    start=$(began_at)
+    gw=$(json gateway create "$range" --name "$p-gateway" --label virtax.test=net-paths --to "$(id_of "$p-a")" --key "$state/key.pub")
+    gw_id=$(jq -r '.id // empty' <<<"$gw")
+    if [ -n "$gw_id" ]; then
+        made gateway "$gw_id"
+        gssh=(ssh -q -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i "$state/key" -p "$(jq -r .port <<<"$gw")" "root@$(jq -r .address <<<"$gw")")
+        sleep 3
+        before=$(tcp_of "$p-a")
+        want=$(probe_here pattern "$big" | sha256sum | cut -c1-64)
+        t0=$(date +%s.%N); got=$("${gssh[@]}" "python3 -c \"\$(cat)\" pattern $big" <"$probe_file" | sha256sum | cut -c1-64); t1=$(date +%s.%N)
+        t2=$(date +%s.%N); put=$(probe_here pattern "$big" | "${gssh[@]}" "sha256sum" | cut -c1-64); t3=$(date +%s.%N)
+        echo "files $(awk -v a="$t0" -v b="$t1" -v n="$big" 'BEGIN { printf "%.0f", n * 8 / (b - a) / 1e6 }') $(awk -v a="$t2" -v b="$t3" -v n="$big" 'BEGIN { printf "%.0f", n * 8 / (b - a) / 1e6 }') $([ "$got" = "$want" ] && [ "$put" = "$want" ] && echo ok || echo DIFFERS)" >>"$notes"
+        for dir in fwd rev; do
+            for n in 1 8 64; do
+                total=$(for _ in $(seq 1 $n); do
+                    if [ $dir = rev ]; then "${gssh[@]}" "timeout $seconds cat /dev/zero" | wc -c &
+                    else timeout "$seconds" cat /dev/zero | "${gssh[@]}" "wc -c" & fi
+                done; wait)
+                echo "bulk $dir $n bps $(awk -v s="$seconds" '{ t += $1 } END { printf "%.0f", t * 8 / s }' <<<"$total") retrans 0 segments 1" >>"$notes"
+            done
+        done
+        end=$((SECONDS + seconds)); sessions=0; failed=0
+        while [ $SECONDS -lt $end ]; do "${gssh[@]}" true && sessions=$((sessions + 1)) || failed=$((failed + 1)); done
+        echo "cps cps $(awk -v n="$sessions" -v s="$seconds" 'BEGIN { printf "%.1f", n / s }') failed $failed" >>"$notes"
+        echo "guest $before $(tcp_of "$p-a")" >>"$notes"
+        echo "best $(grep '^bulk fwd' "$notes" | awk '{ if ($5 > m) m = $5 } END { print m + 0 }') $(grep '^bulk rev' "$notes" | awk '{ if ($5 > m) m = $5 } END { print m + 0 }') 0" >>"$notes"
+    else
+        echo "fail the gateway is not made: $(tr '\n' ' ' <<<"$gw" | cut -c1-200)" >>"$notes"
+    fi
+    window gateway "$home" "$start"
+    judge gateway "$notes" outside "$home"; tail -n 1 "$state/results"
+
+    # egress
+    notes=$state/$p-egress.notes
+    start=$(began_at)
+    measures "$p-a" "$outside" 17201 17200 17202 "$notes" "$p-a"
+    reply_check "$p-a" "$outside" 17201 "$notes" "$p-a" send
+    get_said=$(T=400s inside "$p-a" sh -c "curl -fsS --max-time 300 -w ' %{speed_download}\\n' -o /tmp/g http://$outside:17203/bytes/$big && sha256sum /tmp/g | cut -c1-64; rm -f /tmp/g" | tr '\n' ' ')
+    put_said=$(T=400s inside "$p-a" sh -c "python3 -c \"\$0\" pattern $big >/tmp/p && curl -fsS --max-time 300 -T /tmp/p -w ' %{speed_upload}' http://$outside:17203/sink; rm -f /tmp/p" "$probe" | tr '\n' ' ')
+    want=$(probe_here pattern "$big" | sha256sum | cut -c1-64)
+    echo "files $(mbps "$(awk '{ print $1 * 8 }' <<<"$get_said")") $(mbps "$(awk '{ print $3 * 8 }' <<<"$put_said")") $([ "$(awk '{ print $2 }' <<<"$get_said")" = "$want" ] && [ "$(awk '{ print $2 }' <<<"$put_said")" = "$want" ] && echo ok || echo DIFFERS)" >>"$notes"
+    resolver=$(inside "$p-a" awk '/^nameserver/ { print $2; exit }' /etc/resolv.conf)
+    for name in example.com github.com; do echo "dns outside:$name $(probe_in "$p-a" dns "$resolver" "$name" any 5)" >>"$notes"; done
+    window egress "$home" "$start"
+    judge egress "$notes" inside "$home"; tail -n 1 "$state/results"
+
+    # same-worker and across
+    for pair in "same-worker b" "across x"; do
+        set -- $pair
+        notes=$state/$p-$1.notes
+        start=$(began_at)
+        measures "$p-$2" "$addr_a" 5201 7000 7001 "$notes" "$p-$2"
+        reply_check "$p-$2" "$addr_a" 5201 "$notes" "$p-a"
+        get_said=$(T=400s inside "$p-$2" sh -c "curl -fsS --max-time 300 -w ' %{speed_download}\\n' -o /tmp/g http://$addr_a:8080/bytes/$big && sha256sum /tmp/g | cut -c1-64; rm -f /tmp/g" | tr '\n' ' ')
+        put_said=$(T=400s inside "$p-$2" sh -c "python3 -c \"\$0\" pattern $big >/tmp/p && curl -fsS --max-time 300 -T /tmp/p -w ' %{speed_upload}' http://$addr_a:8080/sink; rm -f /tmp/p" "$probe" | tr '\n' ' ')
+        want=$(probe_here pattern "$big" | sha256sum | cut -c1-64)
+        echo "files $(mbps "$(awk '{ print $1 * 8 }' <<<"$get_said")") $(mbps "$(awk '{ print $3 * 8 }' <<<"$put_said")") $([ "$(awk '{ print $2 }' <<<"$get_said")" = "$want" ] && [ "$(awk '{ print $2 }' <<<"$put_said")" = "$want" ] && echo ok || echo DIFFERS)" >>"$notes"
+        window "$1" "$home" "$start"
+        judge "$1" "$notes" inside "$home"; tail -n 1 "$state/results"
+    done
+
+    # networks
+    notes=$state/$p-networks.notes
+    start=$(began_at)
+    for way in "c a $addr_a" "a c $addr_c"; do
+        set -- $way
+        tcp=$(T=20s inside "$p-$1" sh -c "nc -z -w 3 $3 7000 && echo tcp" || true)
+        icmp=$(T=20s inside "$p-$1" sh -c "ping -c 3 -W 1 $3 >/dev/null 2>&1 && echo ping" || true)
+        dgram=$(T=60s probe_in "$p-$1" df "$3" 7001 | awk '$2 != "0" { print "udp" }')
+        crossed=$(echo $tcp $icmp $dgram)
+        echo "reach $1->$2 ${crossed:-none}" >>"$notes"
+    done
+    resolver_c=$(inside "$p-c" awk '/^nameserver/ { print $2; exit }' /etc/resolv.conf)
+    echo "dns c-for-np-a $(probe_in "$p-c" dns "$resolver_c" np-a.netpaths.test none 3)" >>"$notes"
+    window networks "$home" "$start"
+    judge networks "$notes" isolation "$home"; tail -n 1 "$state/results"
+
+    # dns
+    notes=$state/$p-dns.notes
+    start=$(began_at)
+    for m in b x; do
+        r=$(inside "$p-$m" awk '/^nameserver/ { print $2; exit }' /etc/resolv.conf)
+        echo "dns $m-for-np-a $(T=$((seconds + 30))s probe_in "$p-$m" dns "$r" np-a.netpaths.test "$addr_a" "$seconds")" >>"$notes"
+    done
+    for name in $dns_names; do echo "dns outside-asks:$name $(probe_here dns "$dns_server" "$name" any 5)" >>"$notes"; done
+    window dns "$home" "$start"
+    judge dns "$notes" dns "$home"; tail -n 1 "$state/results"
+
+    # this pass's things go, so that the next pass makes its own on the other worker
+    if [ "${NET_KEEP:-0}" != 1 ]; then
+        while read -r kind id <&3; do
+            case $kind in
+            port) "$vx" port release "$id" >/dev/null 2>&1 ;;
+            gateway) "$vx" gateway remove "$id" >/dev/null 2>&1 ;;
+            host) "$vx" host remove "$id" >/dev/null 2>&1 ;;
+            machine) "$vx" machine stop "$id" --force --wait >/dev/null 2>&1; "$vx" machine remove "$id" >/dev/null 2>&1 ;;
+            disk) sleep 1; "$vx" disk remove "$id" >/dev/null 2>&1 ;;
+            esac
+        done 3< <(grep -E "^(port|gateway|host|machine|disk) " "$state/made" | grep -v -x "disk $base" | tac)
+        grep -E "^(network|disk $base)" "$state/made" >"$state/made.left"; mv "$state/made.left" "$state/made"
+    fi
+done
+
+sleep 12
+drops >"$state/drops"
+python3 -I - "$state" "$floor" <<'PY' >>"$state/results"
+import sys, glob
+state, floor = sys.argv[1], float(sys.argv[2])
+rows = [open(f).read().split() for f in glob.glob(state + "/*.notes.bulk")]
+best = {"outside": 0.0, "inside": 0.0}
+for _, path, worker, klass, mbps in rows:
+    if klass == "baseline":
+        best["outside"] = max(best["outside"], float(mbps))
+    elif klass == "inside":
+        best["inside"] = max(best["inside"], float(mbps))
+for _, path, worker, klass, mbps in rows:
+    if klass in best and best[klass] and float(mbps) < floor * best[klass]:
+        print(f"FLOOR {path} on {worker}: bulk {float(mbps):.0f} Mb/s is under {floor} of the best {klass} path's {best[klass]:.0f} Mb/s: FAIL")
+print(f"FLOORS best inside {best['inside']:.0f} Mb/s, baseline (outside) {best['outside']:.0f} Mb/s; a path under {floor} of its class FAILS")
+PY
+echo
+cat "$state/results"
+cat "$state/drops"
+echo "notes in $state; outside servers were in $outside_dir on $outside_ssh"
+if grep -q -E "FAIL" "$state/results"; then
+    echo "FAIL"
+    exit 1
+fi
+echo "PASS"
