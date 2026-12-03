@@ -50,6 +50,8 @@ struct page *virtax_kept_take(u64 slot);
 struct page *virtax_kept_get(u64 slot);
 void virtax_away_report_failed(int failure, u64 pages, u64 restored);
 bool virtax_store_restore(struct xarray *store, u64 index, u64 slot, struct page *page);
+void virtax_store_hold(struct xarray *store);
+void virtax_store_put(struct xarray *store);
 bool virtax_kept_copy(u64 slot, struct page *into);
 bool virtax_fail_writeback(void);
 void virtax_fault_release(struct vm_fault *vmf);

@@ -81,6 +81,10 @@ pub const store = struct {
     extern fn virtax_store_put_away(of: *Store, index: u64, page: *Page, slot: u64) bool;
     extern fn virtax_store_restore(of: *Store, index: u64, slot: u64, page: *Page) bool;
     pub const restore = virtax_store_restore;
+    extern fn virtax_store_hold(of: *Store) void;
+    extern fn virtax_store_put(of: *Store) void;
+    pub const hold = virtax_store_hold;
+    pub const put = virtax_store_put;
     extern fn virtax_store_bring(of: *Store, index: u64, slot: u64, page: *Page, brought: *bool) ?*Page;
     extern fn virtax_store_drop(of: *Store, index: u64, page: *Page) bool;
     extern fn virtax_store_next_page(of: *Store, index: *u64) bool;

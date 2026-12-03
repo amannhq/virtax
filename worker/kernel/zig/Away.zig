@@ -16,12 +16,13 @@ var slots: u64 = 0;
 var states: ?[*]u64 = null;
 var used: u64 = 0;
 var flushing: u64 = 0;
-/// A slot of a batch not yet written back: the layer and index its page
-/// came from, with a reference to the layer, when the page was put away in
-/// it (the page itself is kept by slot until the batch is written back).
+/// A slot of a batch not yet written back: the store and index its page
+/// came from, holding the store's memory (not its layer), when the page was
+/// put away in it; the page itself is kept by slot until the batch is
+/// written back. A layer removed meanwhile empties its store at once.
 const Entry = struct {
     slot: u64,
-    layer: ?*Layer = null,
+    store: ?*kernel.Store = null,
     index: u64 = 0,
 };
 
@@ -219,7 +220,7 @@ fn launch() void {
 /// Lets go of what a batch's entry keeps: its page and its layer.
 fn release(entry: Entry) void {
     if (kernel.away.keptTake(entry.slot)) |page| kernel.page.put(page);
-    if (entry.layer) |layer| layer.put();
+    if (entry.store) |store| kernel.store.put(store);
 }
 
 /// A slot of a batch whose write-back failed is free again, used by nothing.
@@ -247,9 +248,9 @@ fn finish() void {
     if (failure != 0) {
         var restored: u64 = 0;
         for (draining[0..draining_len]) |entry| {
-            if (entry.layer) |layer| {
+            if (entry.store) |store| {
                 if (kernel.away.keptGet(entry.slot)) |page| {
-                    if (kernel.store.restore(layer.store, entry.index, entry.slot, page)) {
+                    if (kernel.store.restore(store, entry.index, entry.slot, page)) {
                         restored += 1;
                     } else {
                         kernel.page.put(page);
@@ -268,7 +269,7 @@ fn finish() void {
         }
     }
     for (draining[0..draining_len]) |entry| {
-        if (entry.layer) |layer| layer.put();
+        if (entry.store) |store| kernel.store.put(store);
     }
     draining_len = 0;
     kernel.file.tidy(target, pending_len);
@@ -646,8 +647,8 @@ fn evict(layer: *Layer, index: u64, most: u64) error{Unwritten}!u64 {
     var evicted: u64 = 0;
     for (pages[0..taken], 0..) |page, offset| {
         if (kernel.store.putAway(layer.store, index + offset, page, first + offset)) {
-            layer.hold();
-            pending[listed + offset] = .{ .slot = first + offset, .layer = layer, .index = index + offset };
+            kernel.store.hold(layer.store);
+            pending[listed + offset] = .{ .slot = first + offset, .store = layer.store, .index = index + offset };
             kernel.away.keptAdd(first + offset, page);
             evicted += 1;
         } else {

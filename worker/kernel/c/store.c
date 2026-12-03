@@ -1,4 +1,6 @@
 #include <linux/atomic.h>
+#include <linux/spinlock.h>
+#include <linux/refcount.h>
 #include <linux/highmem.h>
 #include <linux/slab.h>
 #include <linux/xarray.h>
@@ -16,6 +18,11 @@ struct virtax_store {
 	struct xarray pages;
 	atomic64_t held;
 	atomic64_t away;
+	/* Its layer's, and one for each slot of a batch not yet written back. */
+	refcount_t refs;
+	/* Set once the store is emptied: nothing is put back in it after. */
+	spinlock_t emptying;
+	bool empty;
 };
 
 static struct virtax_store *virtax_store_of(struct xarray *store)
@@ -74,7 +81,21 @@ void *virtax_store_new(void)
 	if (!store)
 		return NULL;
 	xa_init(&store->pages);
+	refcount_set(&store->refs, 1);
+	spin_lock_init(&store->emptying);
 	return &store->pages;
+}
+
+/* Keeps the store's memory, not its pages, for a batch's slot taken from it. */
+void virtax_store_hold(struct xarray *store)
+{
+	refcount_inc(&virtax_store_of(store)->refs);
+}
+
+void virtax_store_put(struct xarray *store)
+{
+	if (refcount_dec_and_test(&virtax_store_of(store)->refs))
+		kfree(virtax_store_of(store));
 }
 
 void virtax_store_free(struct xarray *store)
@@ -82,6 +103,10 @@ void virtax_store_free(struct xarray *store)
 	unsigned long index;
 	u64 pages = 0;
 	void *entry;
+
+	spin_lock(&virtax_store_of(store)->emptying);
+	virtax_store_of(store)->empty = true;
+	spin_unlock(&virtax_store_of(store)->emptying);
 
 	xa_for_each(store, index, entry) {
 		u64 slot = virtax_slot_of(entry);
@@ -100,7 +125,14 @@ void virtax_store_free(struct xarray *store)
 		atomic64_sub(pages, &virtax_held);
 		virtax_away_freed();
 	}
-	kfree(virtax_store_of(store));
+	atomic64_set(&virtax_store_of(store)->held, 0);
+	atomic64_set(&virtax_store_of(store)->away, 0);
+	/*
+	 * Empty now, every page and slot given back; a batch still writing back
+	 * a page of it holds its memory until it is done, and finds nothing to
+	 * put the page back in.
+	 */
+	virtax_store_put(store);
 }
 
 struct page *virtax_store_get(struct xarray *store, u64 index)
@@ -185,8 +217,18 @@ bool virtax_store_put_away(struct xarray *store, u64 index, struct page *page, u
  */
 bool virtax_store_restore(struct xarray *store, u64 index, u64 slot, struct page *page)
 {
-	void *old = xa_cmpxchg(store, index, xa_mk_value(slot + 1), page, GFP_KERNEL);
+	struct virtax_store *whole = virtax_store_of(store);
+	void *old = NULL;
 
+	/*
+	 * Under `emptying`, so that a store being emptied (its layer gone) gets
+	 * no page back behind its walk. The entry exists, so replacing it needs
+	 * no memory.
+	 */
+	spin_lock(&whole->emptying);
+	if (!whole->empty)
+		old = xa_cmpxchg(store, index, xa_mk_value(slot + 1), page, GFP_NOWAIT);
+	spin_unlock(&whole->emptying);
 	if (old != xa_mk_value(slot + 1))
 		return false;
 	virtax_holds(store, 1);
