@@ -385,6 +385,15 @@ struct Arrival {
     restored: bool,
 }
 
+/// How long a moved machine was still, on this worker's clock alone: from
+/// its pause here, `held` ago at Run's answer, to its running there, which
+/// that answer says was `ran_ago_us` before it answered.
+pub(super) fn still_for(held: Duration, ran_ago_us: u64) -> u64 {
+    u64::try_from(held.as_micros())
+        .unwrap_or(u64::MAX)
+        .saturating_sub(ran_ago_us)
+}
+
 /// Microseconds from `from` to `to`, below zero when `to` came first.
 fn signed_us(from: Instant, to: Instant) -> i64 {
     let us = |duration: Duration| i64::try_from(duration.as_micros()).unwrap_or(i64::MAX);
@@ -564,6 +573,8 @@ pub struct Worker<C, P> {
     /// The still copies of machines that moved away, and what their workers
     /// were asked: see `still_copies`.
     copies: BTreeMap<MachineId, Copy>,
+    #[cfg(test)]
+    passes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The still copy of a machine that moved to `on`.
@@ -919,6 +930,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             woken,
             unanswered: BTreeSet::new(),
             copies: BTreeMap::new(),
+            #[cfg(test)]
+            passes: Arc::default(),
         })
     }
 
@@ -990,6 +1003,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self
     }
 
+    /// How many passes the worker has made, counted from here on.
+    #[cfg(test)]
+    pub(super) fn passes(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::clone(&self.passes)
+    }
+
     pub fn answering(mut self, asked: tokio::sync::mpsc::Receiver<crate::peers::Asking>) -> Self {
         self.asked = Some(asked);
         self
@@ -998,6 +1017,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     pub async fn work(mut self, stop: CancellationToken) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.shared.parts.paths.vmms)?;
         self.inventory().await?;
+        self.asked = self
+            .asked
+            .take()
+            .map(|asked| self.answer_calls(asked, stop.clone()));
         let mut changes = self.shared.parts.cluster.changes();
         let mut ticked = true;
         loop {
@@ -1033,67 +1056,116 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 return Ok(());
             }
             if let Some(asking) = asking {
-                let crate::peers::Asking {
-                    asked,
-                    answer,
-                    since,
-                } = asking;
-                match asked {
-                    crate::peers::Asked::Pages(pages) => {
-                        let _ = answer.send(Ok(()));
-                        let shared = Arc::clone(&self.shared);
-                        let crate::peers::Pages { first, rest, held } = *pages;
-                        tokio::spawn(async move {
-                            let written = shared.take_pages(first, rest).await;
-                            let _ = held.send(written.map_err(|error| format!("{error:#}")));
-                        });
-                    }
-                    crate::peers::Asked::Last(last) => {
-                        let _ = answer.send(Ok(()));
-                        let shared = Arc::clone(&self.shared);
-                        let crate::peers::Last { first, rest, ready } = *last;
-                        tokio::spawn(async move {
-                            let readied = shared.take_last(first, rest).await;
-                            let _ = ready.send(readied.map_err(|error| format!("{error:#}")));
-                        });
-                    }
-                    crate::peers::Asked::Pushed { request, followed } => {
-                        let _ = answer.send(Ok(()));
-                        let shared = Arc::clone(&self.shared);
-                        tokio::spawn(async move {
-                            let done = shared.disk_pushed(request).await;
-                            let _ = followed.send(done.map_err(|error| format!("{error:#}")));
-                        });
-                    }
-                    crate::peers::Asked::Redirect {
-                        request,
-                        redirected,
-                    } => {
-                        let _ = answer.send(Ok(()));
-                        let shared = Arc::clone(&self.shared);
-                        tokio::spawn(async move {
-                            let done = shared.redirected_here(&request);
-                            let _ = redirected.send(done.map_err(|error| format!("{error:#}")));
-                        });
-                    }
-                    crate::peers::Asked::Run { machine, ran } => {
-                        let _ = answer.send(Ok(()));
-                        let shared = Arc::clone(&self.shared);
-                        tokio::spawn(async move {
-                            let done = shared.runs_here(&machine).await;
-                            let _ = ran.send(done.map_err(|error| format!("{error:#}")));
-                        });
-                    }
-                    asked => self.asks.entry(asked_about(&asked)).or_default().push_back(
-                        crate::peers::Asking {
-                            asked,
-                            answer,
-                            since,
-                        },
-                    ),
+                self.take_asking(asking);
+                while let Some(asking) = self.asked.as_mut().and_then(|asked| asked.try_recv().ok())
+                {
+                    self.take_asking(asking);
                 }
             }
         }
+    }
+
+    /// Takes up the calls of other workers from `asked` as they come, until
+    /// `stop`: a moving machine's pages, last, disks, packets and run each by
+    /// a task of its own at once, never behind a pass of the work loop, and
+    /// refused once the stop has begun; the others, in order, through what
+    /// this answers, to the work loop. A machine's pages, last and run never
+    /// overtake its Expect: the worker it moves from sends them only once
+    /// this worker answered the Expect, and lays only the attempt expected.
+    fn answer_calls(
+        &self,
+        mut asked: tokio::sync::mpsc::Receiver<crate::peers::Asking>,
+        stop: CancellationToken,
+    ) -> tokio::sync::mpsc::Receiver<crate::peers::Asking> {
+        let (forward, forwarded) = tokio::sync::mpsc::channel(16);
+        let shared = Arc::clone(&self.shared);
+        tokio::spawn(async move {
+            loop {
+                let asking = tokio::select! {
+                    asking = asked.recv() => asking,
+                    () = stop.cancelled() => None,
+                };
+                let Some(asking) = asking else {
+                    return;
+                };
+                if let Some(asking) = Self::by_itself(&shared, &stop, asking)
+                    && forward.send(asking).await.is_err()
+                {
+                    return;
+                }
+            }
+        });
+        forwarded
+    }
+
+    /// Takes up a call that a task of its own answers, or refuses it once
+    /// the stop has begun; answers any other call as it came.
+    fn by_itself(
+        shared: &Arc<Shared<C, P>>,
+        stop: &CancellationToken,
+        asking: crate::peers::Asking,
+    ) -> Option<crate::peers::Asking> {
+        use crate::peers::Asked;
+        let crate::peers::Asking {
+            asked,
+            answer,
+            since,
+        } = asking;
+        let stopping = stop.is_cancelled() || shared.gate.closed();
+        let shared = Arc::clone(shared);
+        let task: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = match asked {
+            Asked::Pages(pages) => {
+                let crate::peers::Pages { first, rest, held } = *pages;
+                Box::pin(async move {
+                    let written = shared.take_pages(first, rest).await;
+                    let _ = held.send(written.map_err(|error| format!("{error:#}")));
+                })
+            }
+            Asked::Last(last) => {
+                let crate::peers::Last { first, rest, ready } = *last;
+                Box::pin(async move {
+                    let readied = shared.take_last(first, rest).await;
+                    let _ = ready.send(readied.map_err(|error| format!("{error:#}")));
+                })
+            }
+            Asked::Pushed { request, followed } => Box::pin(async move {
+                let done = shared.disk_pushed(request).await;
+                let _ = followed.send(done.map_err(|error| format!("{error:#}")));
+            }),
+            Asked::Redirect {
+                request,
+                redirected,
+            } => Box::pin(async move {
+                let done = shared.redirected_here(&request);
+                let _ = redirected.send(done.map_err(|error| format!("{error:#}")));
+            }),
+            Asked::Run { machine, ran } => Box::pin(async move {
+                let done = shared.runs_here(&machine).await;
+                let _ = ran.send(done.map_err(|error| format!("{error:#}")));
+            }),
+            asked @ (Asked::Expect { .. } | Asked::Bring(_) | Asked::Forget { .. }) => {
+                return Some(crate::peers::Asking {
+                    asked,
+                    answer,
+                    since,
+                });
+            }
+        };
+        if stopping {
+            let _ = answer.send(Err(String::from(
+                "this worker stops: it takes no moving machine's work from now on",
+            )));
+            return None;
+        }
+        let _ = answer.send(Ok(()));
+        tokio::spawn(task);
+        None
+    }
+
+    /// Queues a call of another worker about a machine for that machine.
+    fn take_asking(&mut self, asking: crate::peers::Asking) {
+        let about = asked_about(&asking.asked);
+        self.asks.entry(about).or_default().push_back(asking);
     }
 
     /// Forgets, as if the worker each comes from had asked, every machine
@@ -1439,6 +1511,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     }
 
     async fn pass(&mut self, ticked: bool) {
+        #[cfg(test)]
+        self.passes.fetch_add(1, Ordering::SeqCst);
         self.reap().await;
         for socket in std::mem::take(&mut self.unanswered) {
             self.take_in(socket).await;
@@ -2902,7 +2976,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// Answers a move's run once the machine runs here, or is paused here as
     /// it was wanted: in microseconds from being told.
-    async fn runs_here(&self, id: &MachineId) -> anyhow::Result<u64> {
+    async fn runs_here(&self, id: &MachineId) -> anyhow::Result<crate::peers::Ran> {
         let started = Instant::now();
         let node = self.node();
         let mut changes = self.parts.cluster.changes();
@@ -2950,12 +3024,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             Ok(Ok(())) => {}
         }
         let ran = started.elapsed();
-        match lock(&self.arrivals).remove(id) {
+        let arrival = lock(&self.arrivals).remove(id);
+        match &arrival {
             Some(arrival) => tracing::info!(
                 %id,
                 ran_us = ran.as_micros(),
                 told_to_seen_us = signed_us(started, arrival.seen),
                 seen_to_ran_us = signed_us(arrival.seen, arrival.ran),
+                ran_ago_us = arrival.ran.elapsed().as_micros(),
                 restored = arrival.restored,
                 "a moved machine runs here, as it was told"
             ),
@@ -2963,7 +3039,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 tracing::info!(%id, ran_us = ran.as_micros(), "a moved machine runs here, as it was told");
             }
         }
-        Ok(u64::try_from(ran.as_micros()).unwrap_or(u64::MAX))
+        Ok(crate::peers::Ran {
+            ran_us: u64::try_from(ran.as_micros()).unwrap_or(u64::MAX),
+            ran_ago_us: arrival.map(|arrival| {
+                u64::try_from(arrival.ran.elapsed().as_micros()).unwrap_or(u64::MAX)
+            }),
+        })
     }
 
     /// The regions and the state of a machine whose last came straight, taken
@@ -5576,6 +5657,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .map_err(|refused| anyhow!("the cluster refused the move: {refused}"))?;
         let agreed = still.elapsed();
         let mut ran_us = 0;
+        let mut ran_ago_us = None;
         if let Some(mut peer) = peers.first().cloned() {
             let at = self.parts.cluster.position();
             let told = tokio::time::timeout(
@@ -5593,13 +5675,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 )))
             });
             match told {
-                Ok(answer) => ran_us = answer.into_inner().ran_us,
+                Ok(answer) => {
+                    let answer = answer.into_inner();
+                    ran_us = answer.ran_us;
+                    ran_ago_us = answer.ran_ago_us;
+                }
                 Err(status) => {
                     tracing::warn!(%id, %to, "the worker it moved to was not told to run it; it runs it once its view shows the move: {}", status.message())
                 }
             }
         }
         let told = still.elapsed();
+        let still_us = ran_ago_us.map(|ago| still_for(told, ago));
         if let Some((collected, sent, ready_us, lasted)) = last {
             tracing::info!(
                 %id,
@@ -5615,6 +5702,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 handed_over_and_agreed_us = agreed.saturating_sub(dropped).as_micros(),
                 run_us = told.saturating_sub(agreed).as_micros(),
                 ran_us,
+                still_us,
                 held_us = told.as_micros(),
                 "the move's switch, step by step"
             );

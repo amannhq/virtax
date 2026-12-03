@@ -212,6 +212,9 @@ message RunAnswer {
   string machine = 1;
   // From the call to the machine running, in microseconds.
   uint64 ran_us = 2;
+  // How long the machine had been running when this was answered, in
+  // microseconds: none when this worker does not know when it began.
+  optional uint64 ran_ago_us = 3;
 }
 
 message PushedRequest {
