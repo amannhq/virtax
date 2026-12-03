@@ -131,6 +131,80 @@ pub async fn empty(config: &Path, layer: String) -> anyhow::Result<()> {
     }
 }
 
+pub async fn layers(config: &Path, disk: Option<String>, not_whole: bool) -> anyhow::Result<()> {
+    let volumes = nodes(config)?
+        .volumes(VolumesRequest {
+            of: disk.clone().map(volumes_request::Of::Disk),
+        })
+        .await
+        .context("the control node did not say what the disks' layers are")?
+        .into_inner()
+        .volumes;
+    if let Some(disk) = &disk
+        && volumes.is_empty()
+    {
+        bail!("no disk {disk}");
+    }
+    if not_whole {
+        print!("{}", not_whole_shown(&volumes));
+        return Ok(());
+    }
+    let shown: Vec<String> = volumes.iter().map(shown).collect();
+    print!("{}", shown.join("\n"));
+    Ok(())
+}
+
+/// The frozen layers of `volumes` that are not whole and have nothing in
+/// the pool, one line each with its disk and who has or holds the disk.
+fn not_whole_shown(volumes: &[VolumeLook]) -> String {
+    let worker = |of: &Option<String>| of.clone().unwrap_or_else(|| String::from("-"));
+    let mut lines = String::from("DISK\tLAYER\tOPEN\tHELD\n");
+    for volume in volumes {
+        for layer in volume
+            .chain
+            .iter()
+            .filter(|layer| !layer.live && !layer.whole && layer.segments == 0)
+        {
+            lines.push_str(&format!(
+                "{}\t{}\t{}\t{}\n",
+                volume.name,
+                layer.layer,
+                worker(&volume.open),
+                worker(&volume.held)
+            ));
+        }
+    }
+    lines
+}
+
+/// A disk's layers as an operator reads them: who has the disk, then one
+/// line a layer from the bottom up.
+fn shown(volume: &VolumeLook) -> String {
+    let worker = |of: &Option<String>| of.clone().unwrap_or_else(|| String::from("-"));
+    let mut lines = format!(
+        "DISK\t{}\nOPEN\t{}\nHELD\t{}\nLAYER\tIS\tWHOLE\tSEGMENTS\n",
+        volume.name,
+        worker(&volume.open),
+        worker(&volume.held)
+    );
+    for layer in &volume.chain {
+        lines.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            layer.layer,
+            if layer.live { "live" } else { "frozen" },
+            if layer.live {
+                "-"
+            } else if layer.whole {
+                "yes"
+            } else {
+                "no"
+            },
+            layer.segments
+        ));
+    }
+    lines
+}
+
 /// Whether `layer` may be recorded empty and whole, as the disks whose chain
 /// has it stand: frozen in each, with nothing of it in the pool, and in no
 /// disk a worker has open or still holds, since such a worker may have
@@ -253,6 +327,50 @@ mod emptiable_tests {
         emptiable("lyr_1", volumes)
             .expect_err("refused")
             .to_string()
+    }
+
+    #[test]
+    fn a_disks_layers_are_shown_with_who_has_it_and_each_layer_frozen_or_live_whole_or_not() {
+        let mut looked = volume(None, Some("worker-0"), false, 0);
+        looked.chain.push(LayerLook {
+            layer: String::from("lyr_2"),
+            live: true,
+            whole: false,
+            segments: 3,
+        });
+        assert_eq!(
+            shown(&looked),
+            "DISK\tdsk_1\nOPEN\t-\nHELD\tworker-0\nLAYER\tIS\tWHOLE\tSEGMENTS\nlyr_1\tfrozen\tno\t0\nlyr_2\tlive\t-\t3\n"
+        );
+    }
+
+    #[test]
+    fn the_layers_left_behind_are_listed_across_disks_and_no_others() {
+        let mut stuck = volume(None, None, false, 0);
+        stuck.chain.push(LayerLook {
+            layer: String::from("lyr_written"),
+            live: false,
+            whole: false,
+            segments: 4,
+        });
+        stuck.chain.push(LayerLook {
+            layer: String::from("lyr_whole"),
+            live: false,
+            whole: true,
+            segments: 0,
+        });
+        stuck.chain.push(LayerLook {
+            layer: String::from("lyr_live"),
+            live: true,
+            whole: false,
+            segments: 0,
+        });
+        let mut other = volume(None, Some("worker-1"), false, 0);
+        other.name = String::from("dsk_2");
+        assert_eq!(
+            not_whole_shown(&[stuck, other]),
+            "DISK\tLAYER\tOPEN\tHELD\ndsk_1\tlyr_1\t-\t-\ndsk_2\tlyr_1\t-\tworker-1\n"
+        );
     }
 
     #[test]
