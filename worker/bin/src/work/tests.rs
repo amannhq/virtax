@@ -47,6 +47,10 @@ static LASTS: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
 /// and how many runs the chunk carried.
 static CHUNKS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
 
+/// The machine and the times sent again each call of a round named, as a
+/// fake worker-1 took the call's first chunk, by every test.
+static AGAINS: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+
 /// What a fake worker-1 was told of machine `machine`'s disks.
 fn pushed_of(machine: &str) -> Vec<crate::proto::PushedRequest> {
     PUSHED
@@ -116,6 +120,10 @@ impl crate::proto::workers_server::Workers for TakesPages {
             if !chunk.machine.is_empty() {
                 machine.clone_from(&chunk.machine);
                 round = chunk.round;
+                AGAINS.lock().unwrap().push((machine.clone(), chunk.again));
+                if machine.contains("stalls-once") && chunk.again == 0 {
+                    std::future::pending::<()>().await;
+                }
             }
             if machine.starts_with("unheld") {
                 std::future::pending::<()>().await;

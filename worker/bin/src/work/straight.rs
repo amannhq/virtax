@@ -470,16 +470,23 @@ impl Call {
     }
 }
 
-/// Whether a call's failure is the other worker refusing the round, which a
-/// fresh connection would not change, rather than its connection breaking.
-fn refused(status: &tonic::Status) -> bool {
-    matches!(
-        status.code(),
-        tonic::Code::FailedPrecondition
-            | tonic::Code::InvalidArgument
-            | tonic::Code::NotFound
-            | tonic::Code::Unimplemented
-    )
+/// Whether a call's failure is a stall that a fresh connection may cure:
+/// the other worker running out one of its own bounds or its connection
+/// timing out its pings (both Unavailable), or the connection failing under
+/// the call (an I/O error under the status). Anything else, a refusal or a
+/// fault in the other worker's handler, is taken as it is.
+fn stalled(status: &tonic::Status) -> bool {
+    if status.code() == tonic::Code::Unavailable {
+        return true;
+    }
+    let mut cause = std::error::Error::source(status);
+    while let Some(error) = cause {
+        if error.is::<std::io::Error>() {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
 }
 
 /// Sends one round: `units` read out of `memory` and taken in turn by
@@ -553,14 +560,14 @@ pub async fn send_round(
                     );
                     Ok(())
                 }
-                Err(status) if refused(&status) => Err(anyhow!(
-                    "the other worker did not hold round {round}: {}",
-                    status.message()
-                )),
-                Err(status) => Err(anyhow::Error::new(Stalled(format!(
+                Err(status) if stalled(&status) => Err(anyhow::Error::new(Stalled(format!(
                     "call {call} stalled on the other worker or its connection: {}",
                     status.message()
                 )))),
+                Err(status) => Err(anyhow!(
+                    "the other worker did not hold round {round}: {}",
+                    status.message()
+                )),
             }
         });
         let (units, next, data, zeros, memory) = (

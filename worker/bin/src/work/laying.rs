@@ -3,7 +3,7 @@
 //! one before is laid, and a chunk of many runs is laid in one go.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
@@ -28,21 +28,20 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         id: &MachineId,
         attempt: Option<String>,
     ) -> anyhow::Result<()> {
-        let expected = self.attempt_of(id);
+        let expecting = self.attempt_of(id);
         let forgotten = attempt.is_none();
+        if forgotten {
+            lock(&self.attempts).remove(id);
+        }
         change_within(
-            &expected,
-            "the attempt expected here does not change",
+            &expecting,
+            "the attempt expected here changed, and a chunk laid under the one before may still be written",
             move |expected| {
                 *expected = Expected { attempt, again: 0 };
                 Ok(())
             },
         )
-        .await?;
-        if forgotten {
-            lock(&self.attempts).remove(id);
-        }
-        Ok(())
+        .await
     }
 }
 
@@ -65,7 +64,28 @@ pub struct Laid {
 /// The attempt of a coming machine's move whose pages may be laid here now:
 /// none once the move is forgotten. A new attempt takes it for writing, so a
 /// call of an earlier attempt lays no chunk once the new one has begun.
-pub type Attempt = Arc<std::sync::RwLock<Expected>>;
+pub type Attempt = Arc<Expecting>;
+
+/// What a coming machine's move is expected under, changed at once, and the
+/// chunks being laid under it: each chunk is checked against what is
+/// expected and written while `laying` is held for reading, so a change that
+/// then waits for `laying` knows no chunk checked before it is still being
+/// written, and no chunk after it is laid under what it replaced, even when
+/// that wait gives up behind a write stuck in the kernel.
+#[derive(Debug, Default)]
+pub struct Expecting {
+    now: std::sync::Mutex<Expected>,
+    laying: std::sync::RwLock<()>,
+}
+
+impl Expecting {
+    fn now(&self) -> Expected {
+        self.now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
 
 /// The attempt a coming machine's move is expected under, and how many
 /// times its rounds were sent again on a fresh connection: a call that names
@@ -120,51 +140,39 @@ pub async fn begin_again(expected: &Attempt, attempt: &str, again: u32) -> anyho
     .await
 }
 
-/// Changes what a coming machine's move is expected under once no chunk is
-/// being laid, without holding a runtime thread: the write lock is waited
-/// for on a blocking thread, at most [`LAY_BOUND`], after which this fails
-/// saying `otherwise`. A wait given up at the bound, behind a write stuck in
-/// the kernel, keeps its blocking thread until that write ends, and then
-/// changes nothing.
+/// Changes what a coming machine's move is expected under at once, then
+/// waits, on a blocking thread and at most [`LAY_BOUND`], until no chunk
+/// checked against what it replaced is still being written; past the bound
+/// it fails saying `otherwise`, the change made all the same. A wait given
+/// up behind a write stuck in the kernel keeps its blocking thread until that
+/// write ends.
 async fn change_within(
-    expected: &Attempt,
+    expecting: &Attempt,
     otherwise: &'static str,
-    change: impl FnOnce(&mut Expected) -> anyhow::Result<()> + Send + 'static,
+    change: impl FnOnce(&mut Expected) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    const WAITING: u8 = 0;
-    const TAKEN: u8 = 1;
-    const GIVEN_UP: u8 = 2;
-    let expected = Arc::clone(expected);
-    let state = Arc::new(AtomicU8::new(WAITING));
-    let taking = Arc::clone(&state);
-    let mut changing = tokio::task::spawn_blocking(move || {
-        let mut expected = expected
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if taking
-            .compare_exchange(WAITING, TAKEN, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Ok(());
-        }
-        change(&mut expected)
+    change(
+        &mut expecting
+            .now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )?;
+    let expecting = Arc::clone(expecting);
+    let drained = tokio::task::spawn_blocking(move || {
+        drop(
+            expecting
+                .laying
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
     });
-    let changed = match tokio::time::timeout(LAY_BOUND, &mut changing).await {
-        Ok(changed) => changed,
-        Err(_) => {
-            if state
-                .compare_exchange(WAITING, GIVEN_UP, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Err(anyhow::Error::new(Bound(format!(
-                    "a chunk of the move's pages is still being laid after {} s: {otherwise}",
-                    LAY_BOUND.as_secs()
-                ))));
-            }
-            changing.await
-        }
-    };
-    changed.map_err(anyhow::Error::from)?
+    match tokio::time::timeout(LAY_BOUND, drained).await {
+        Ok(drained) => drained.map_err(anyhow::Error::from),
+        Err(_) => Err(anyhow::Error::new(Bound(format!(
+            "a chunk of the move's pages is still being written after {} s: {otherwise}",
+            LAY_BOUND.as_secs()
+        )))),
+    }
 }
 
 /// The laying of one call's chunks, on a thread of its own.
@@ -198,9 +206,11 @@ impl Laying {
         let thread = tokio::task::spawn_blocking(move || {
             let mut laid = Laid::default();
             while let Some(chunk) = chunks.blocking_recv() {
-                let expected = attempt
+                let in_flight = attempt
+                    .laying
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let expected = attempt.now();
                 if !ours.is_empty()
                     && (expected.attempt.as_deref() != Some(ours.as_str())
                         || expected.again != again)
@@ -220,7 +230,7 @@ impl Laying {
                 laid.bytes += lay(&into, chunk)?;
                 laying.laid();
                 laid.took += started.elapsed();
-                drop(expected);
+                drop(in_flight);
             }
             Ok(laid)
         });
