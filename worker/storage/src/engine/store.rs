@@ -407,6 +407,14 @@ impl LayerStore {
             .map_or(0, |places| places.range(first..=last).count() as u64)
     }
 
+    /// Every place of the pool the log holds.
+    pub fn places(&self) -> Vec<PoolPlace> {
+        self.places
+            .read()
+            .map(|places| places.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub fn set_place(&self, ordinal: u32, place: PoolPlace) {
         if let Ok(mut places) = self.places.write() {
             places.insert(ordinal, place);

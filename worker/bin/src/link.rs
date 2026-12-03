@@ -65,6 +65,27 @@ pub enum Order {
     Drop(VolumeName),
     /// Lets a volume go as it is, for a moving machine's switch.
     Release(VolumeName),
+    /// Takes a released volume back, as its switch did not happen.
+    Resume(VolumeName),
+    /// Gives up a released volume another worker has now.
+    GiveUp(VolumeName),
+    /// Gets a volume open on another worker ready to be opened here, read as
+    /// far as the pool has it, or up to `through`.
+    Follow {
+        volume: VolumeName,
+        through: Option<u64>,
+    },
+    /// Opens a followed volume here from where the worker it leaves let it
+    /// go.
+    TakeOver {
+        volume: VolumeName,
+        live: LayerName,
+        end: u64,
+        sequence: u64,
+        newest: Option<(u32, u64)>,
+    },
+    /// Stops following a volume.
+    Unfollow(VolumeName),
     Grow {
         volume: VolumeName,
         size: u64,
@@ -113,6 +134,34 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
             }),
             Order::Drop(volume) => O::Drop(wire::OrderDrop { volume: volume.0 }),
             Order::Release(volume) => O::Release(wire::OrderRelease { volume: volume.0 }),
+            Order::Resume(volume) => O::Resume(wire::OrderResume { volume: volume.0 }),
+            Order::GiveUp(volume) => O::GiveUp(wire::OrderGiveUp { volume: volume.0 }),
+            Order::Follow {
+                volume,
+                through: None,
+            } => O::Follow(wire::OrderFollow { volume: volume.0 }),
+            Order::Follow {
+                volume,
+                through: Some(through),
+            } => O::FollowTo(wire::OrderFollowTo {
+                volume: volume.0,
+                through,
+            }),
+            Order::TakeOver {
+                volume,
+                live,
+                end,
+                sequence,
+                newest,
+            } => O::TakeOver(wire::OrderTakeOver {
+                volume: volume.0,
+                live: live.0,
+                end,
+                sequence,
+                newest_slot: newest.map(|(slot, _)| slot),
+                newest_at: newest.map(|(_, at)| at),
+            }),
+            Order::Unfollow(volume) => O::Unfollow(wire::OrderUnfollow { volume: volume.0 }),
             Order::Grow { volume, size } => O::Grow(wire::OrderGrow {
                 volume: volume.0,
                 size,
@@ -150,6 +199,24 @@ impl TryFrom<wire::Ordered> for Order {
             },
             O::Drop(drop) => Order::Drop(drop.volume.into()),
             O::Release(release) => Order::Release(release.volume.into()),
+            O::Resume(resume) => Order::Resume(resume.volume.into()),
+            O::GiveUp(give_up) => Order::GiveUp(give_up.volume.into()),
+            O::Follow(follow) => Order::Follow {
+                volume: follow.volume.into(),
+                through: None,
+            },
+            O::FollowTo(follow) => Order::Follow {
+                volume: follow.volume.into(),
+                through: Some(follow.through),
+            },
+            O::TakeOver(take) => Order::TakeOver {
+                volume: take.volume.into(),
+                live: take.live.into(),
+                end: take.end,
+                sequence: take.sequence,
+                newest: take.newest_slot.zip(take.newest_at),
+            },
+            O::Unfollow(unfollow) => Order::Unfollow(unfollow.volume.into()),
             O::Forget(forget) => Order::Forget(
                 forget
                     .layers
@@ -197,6 +264,13 @@ pub struct Heard {
     pub dropped: BTreeSet<VolumeName>,
     /// The volumes let go as they are, each as the storage server left it.
     pub released: BTreeMap<VolumeName, crate::state::Released>,
+    /// The released volumes taken back since they were last ordered.
+    pub resumed: BTreeSet<VolumeName>,
+    /// How far each volume open on another worker is followed here.
+    pub followed: BTreeMap<VolumeName, crate::state::Followed>,
+    /// How far each disk layer of this worker is in the pool, and the end of
+    /// its log then.
+    pub pushed: BTreeMap<LayerName, (u64, u64)>,
     pub fetched: BTreeMap<PointId, Saved>,
     /// How far each save of a layer of memory this worker's storage server
     /// is making has come, until the layer is whole.
@@ -249,8 +323,12 @@ impl Order {
             | Order::Keep { .. }
             | Order::Fetch { .. }
             | Order::Drop(_)
-            | Order::Release(_) => true,
-            Order::Grow { .. } | Order::Forget(_) | Order::Local => false,
+            | Order::Release(_)
+            | Order::Resume(_)
+            | Order::GiveUp(_)
+            | Order::Follow { .. }
+            | Order::TakeOver { .. } => true,
+            Order::Grow { .. } | Order::Forget(_) | Order::Local | Order::Unfollow(_) => false,
         }
     }
 
@@ -264,7 +342,12 @@ impl Order {
             | Order::Keep { .. }
             | Order::Fetch { .. }
             | Order::Drop(_)
-            | Order::Release(_) => true,
+            | Order::Release(_)
+            | Order::Resume(_)
+            | Order::GiveUp(_)
+            | Order::Follow { .. }
+            | Order::TakeOver { .. }
+            | Order::Unfollow(_) => true,
             Order::Freeze { .. }
             | Order::Save(_)
             | Order::Bring(_)
@@ -402,13 +485,27 @@ impl Link {
 
     pub fn order(&self, order: Order) {
         match &order {
-            Order::Warm(volume) | Order::Drop(volume) | Order::Release(volume) => {
+            Order::Warm(volume)
+            | Order::Drop(volume)
+            | Order::Release(volume)
+            | Order::GiveUp(volume)
+            | Order::TakeOver { volume, .. } => {
                 self.heard.change(|heard| {
                     heard.warm.remove(volume);
                     heard.dropped.remove(volume);
                     heard.released.remove(volume);
+                    heard.resumed.remove(volume);
                 });
             }
+            Order::Resume(volume) => self.heard.change(|heard| {
+                heard.resumed.remove(volume);
+            }),
+            Order::Unfollow(volume) => self.heard.change(|heard| {
+                heard.followed.remove(volume);
+            }),
+            Order::Follow { volume, .. } => self.heard.change(|heard| {
+                heard.followed.remove(volume);
+            }),
             Order::Fetch { point, .. } => self.heard.change(|heard| {
                 heard.fetched.remove(point);
                 heard.seen.remove(point);
@@ -604,21 +701,25 @@ async fn hear<C: Cluster>(
         }
         wire::talk_answer::Said::Told(wire::Told { told: Some(told) }) => {
             use wire::told::Told as T;
+            let told_end = match &told {
+                T::Pushed(pushed) if pushed.end > 0 => Some(pushed.end),
+                _ => None,
+            };
             match told {
                 T::Warm(warm) => {
                     tracing::info!(volume = warm.volume, "told warm");
-                    heard.answered(
-                        |order| matches!(order, Order::Warm(volume) if volume.0 == warm.volume),
-                    );
+                    heard.answered(|order| {
+                        matches!(order, Order::Warm(volume) | Order::TakeOver { volume, .. } if volume.0 == warm.volume)
+                    });
                     heard.change(|heard| {
                         heard.warm.insert(warm.volume.into());
                     });
                 }
                 T::Dropped(dropped) => {
                     tracing::info!(volume = dropped.volume, "told dropped");
-                    heard.answered(
-                        |order| matches!(order, Order::Drop(volume) if volume.0 == dropped.volume),
-                    );
+                    heard.answered(|order| {
+                        matches!(order, Order::Drop(volume) | Order::GiveUp(volume) if volume.0 == dropped.volume)
+                    });
                     heard.change(|heard| {
                         let volume = VolumeName::from(dropped.volume.clone());
                         heard.frozen.remove(&volume);
@@ -757,6 +858,39 @@ async fn hear<C: Cluster>(
                         heard.frozen.insert(volume, live);
                     });
                 }
+                T::Resumed(resumed) => {
+                    tracing::info!(volume = resumed.volume, "told resumed");
+                    heard.answered(
+                        |order| matches!(order, Order::Resume(volume) if volume.0 == resumed.volume),
+                    );
+                    heard.change(|heard| {
+                        let volume = VolumeName::from(resumed.volume);
+                        heard.released.remove(&volume);
+                        heard.resumed.insert(volume);
+                    });
+                }
+                T::Followed(followed) => {
+                    tracing::debug!(
+                        volume = followed.volume,
+                        at = followed.at,
+                        sequence = followed.sequence,
+                        ready = followed.ready,
+                        "told followed"
+                    );
+                    heard.answered(
+                        |order| matches!(order, Order::Follow { volume, .. } if volume.0 == followed.volume),
+                    );
+                    heard.change(|heard| {
+                        heard.followed.insert(
+                            VolumeName::from(followed.volume),
+                            crate::state::Followed {
+                                at: followed.at,
+                                sequence: followed.sequence,
+                                ready: followed.ready,
+                            },
+                        );
+                    });
+                }
                 T::Kept(kept) => {
                     let point = PointId::from(kept.point);
                     heard.answered(|order| matches!(order, Order::Keep { point: ordered, .. } if *ordered == point));
@@ -766,6 +900,16 @@ async fn hear<C: Cluster>(
                     });
                 }
                 told => match change(told, cluster.node()) {
+                    Some(Change::Pushed { layer, through }) => {
+                        let end = match &told_end {
+                            Some(end) => *end,
+                            None => through,
+                        };
+                        heard.change(|heard| {
+                            heard.pushed.insert(layer.clone(), (through, end));
+                        });
+                        cluster.register(Change::Pushed { layer, through });
+                    }
                     Some(change) => {
                         match &change {
                             Change::Whole(AnyLayer::Memory(whole)) => {
@@ -845,7 +989,9 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Disk(_)
         | T::Waiting(_)
         | T::Saving(_)
-        | T::Released(_) => {
+        | T::Released(_)
+        | T::Resumed(_)
+        | T::Followed(_) => {
             return None;
         }
     })

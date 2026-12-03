@@ -1,0 +1,328 @@
+use super::*;
+use virtax_storage::engine::Tail;
+
+const SIZE: u64 = 32 * MIB;
+
+/// The cluster's change at a switch, as far as the storage servers see it:
+/// the volume open on `to`, and the places `from` held for its live layer
+/// held by `to`.
+fn switched(place: &Place, live: &str, from: &str, to: &str) {
+    let mut state = place.record.state.lock().expect("record");
+    let layer = AnyLayer::Disk(LayerName::from(live));
+    for segment in &mut state.segments {
+        if let Use::Held { by, layer: held } = &mut segment.usage
+            && by.as_str() == from
+            && *held == layer
+        {
+            *by = NodeName::from(to);
+        }
+    }
+    if let Some(volume) = state.volumes.get_mut(&VolumeName::from("v")) {
+        volume.open = Some(NodeName::from(to));
+    }
+}
+
+/// How far `layer` is in the pool, as its writer last told.
+fn pushed(place: &Place, layer: &str) -> u64 {
+    place
+        .record
+        .told()
+        .iter()
+        .filter_map(|told| match told {
+            Told::Pushed {
+                layer: pushed,
+                through,
+                ..
+            } if pushed.as_str() == layer => Some(*through),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn held_by(place: &Place, node: &str, live: &str) -> Vec<(PoolName, u64)> {
+    let state = place.record.state.lock().expect("record");
+    let layer = AnyLayer::Disk(LayerName::from(live));
+    let mut held: Vec<(PoolName, u64)> = state
+        .segments
+        .iter()
+        .filter(|segment| {
+            matches!(&segment.usage, Use::Held { by, layer: held } if by.as_str() == node && *held == layer)
+        })
+        .map(|segment| (segment.on.clone(), segment.at))
+        .collect();
+    held.sort();
+    held
+}
+
+#[test]
+fn a_live_layer_followed_while_it_is_written_is_taken_over_exactly_where_it_was_let_go() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let destination = place.worker("worker-1");
+    let first = destination.follow(&volume, None).expect("a follow");
+    assert!(first.ready, "{first:?}");
+    for round in 0..6u64 {
+        scribble(&mut model, &disk, 100 + round, 150);
+        overwrite(&mut model, &disk, 4, MIB);
+        disk.flush().expect("a flush");
+        let through = pushed(&place, "v-0");
+        let followed = destination
+            .follow(&volume, Some(through))
+            .expect("a follow on");
+        let in_pool = stats(&source, "v-0").pushed;
+        assert!(
+            followed.at <= in_pool + 4096,
+            "never past what the pool has: {followed:?} {in_pool}"
+        );
+    }
+    assert!(
+        stats(&source, "v-0").checkpoint > 4096,
+        "a checkpoint was written while it was followed"
+    );
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    assert_eq!(released.volume, volume);
+    let mut held: Vec<(PoolName, u64)> = released.held.clone();
+    held.sort();
+    assert_eq!(
+        held,
+        held_by(&place, "worker-0", "v-0"),
+        "it answers every place it holds, as the cluster has them"
+    );
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let taken = destination
+        .take_over(&volume, &released.tail)
+        .expect("a take over");
+    model.check(&taken);
+    source.give_up_volume(&volume).expect("given up");
+    assert!(source.disk(&volume).is_none());
+    scribble(&mut model, &taken, 200, 300);
+    taken.flush().expect("a flush");
+    settle(&destination);
+    model.check(&taken);
+    destination.stop();
+    source.stop();
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-2"));
+    let third = place.worker("worker-2");
+    model.check(&third.warm(&volume).expect("warm on a third worker"));
+}
+
+#[test]
+fn a_follower_left_behind_by_given_back_segments_reads_on_from_the_newest_checkpoint() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 1, 100);
+    disk.flush().expect("a flush");
+    let destination = place.worker("worker-1");
+    destination
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("a follow");
+    for round in 0..40 {
+        overwrite(&mut model, &disk, 2, 2 * MIB);
+        if round % 10 == 9 {
+            disk.flush().expect("a flush");
+        }
+    }
+    disk.flush().expect("a flush");
+    settle(&source);
+    assert!(
+        !stats(&source, "v-0").given_back.is_empty(),
+        "the writer gave back segments the follower had not read past"
+    );
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let taken = destination
+        .take_over(&volume, &released.tail)
+        .expect("a take over after reading from the newest checkpoint");
+    model.check(&taken);
+}
+
+#[test]
+fn a_take_over_is_refused_unless_the_pool_has_exactly_what_was_let_go() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 3, 200);
+    disk.flush().expect("a flush");
+    let destination = place.worker("worker-1");
+    destination.follow(&volume, None).expect("a follow");
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let more = Tail {
+        seq: released.tail.seq + 1,
+        ..released.tail.clone()
+    };
+    assert!(
+        destination.take_over(&volume, &more).is_err(),
+        "a batch the pool does not have is never taken as written"
+    );
+    let taken = destination
+        .take_over(&volume, &released.tail)
+        .expect("the take over as it was let go");
+    model.check(&taken);
+}
+
+#[test]
+fn a_released_volume_taken_back_goes_on_where_it_was_let_go() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 5, 200);
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    assert!(released.tail.end > 4096);
+    source.resume(&volume).expect("taken back");
+    scribble(&mut model, &disk, 6, 200);
+    disk.flush().expect("a flush");
+    settle(&source);
+    model.check(&disk);
+    source.stop();
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    model.check(&other.warm(&volume).expect("warm on another worker"));
+}
+
+#[test]
+fn a_volume_with_frozen_layers_is_followed_and_taken_over_with_them() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 7, 200);
+    source
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze");
+    settle(&source);
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    scribble(&mut model, &disk, 8, 200);
+    disk.flush().expect("a flush");
+    let destination = place.worker("worker-1");
+    let followed = destination
+        .follow(&volume, Some(pushed(&place, "v-1")))
+        .expect("a follow");
+    assert!(followed.ready, "its frozen layer is open: {followed:?}");
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-1", "worker-0", "worker-1");
+    let taken = destination
+        .take_over(&volume, &released.tail)
+        .expect("a take over");
+    assert_eq!(taken.layers().len(), 2);
+    model.check(&taken);
+}
+
+#[test]
+fn a_volume_no_longer_followed_keeps_nothing_here() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 9, 100);
+    disk.flush().expect("a flush");
+    let destination = place.worker("worker-1");
+    destination.follow(&volume, None).expect("a follow");
+    destination.unfollow(&volume);
+    let tail = Tail {
+        live: LayerName::from("v-0"),
+        end: 0,
+        seq: 0,
+        newest: None,
+    };
+    assert!(destination.take_over(&volume, &tail).is_err());
+    assert!(
+        local_files(&place, "worker-1", "v-0") == 0,
+        "nothing of the live layer is kept by the follower"
+    );
+}
+
+fn left_at(place: &Place, live: &str, end: u64, sequence: u64) {
+    let mut state = place.record.state.lock().expect("record");
+    if let Some(volume) = state.volumes.get_mut(&VolumeName::from("v")) {
+        volume.left = Some(virtax_storage::engine::LiveLeft {
+            layer: LayerName::from(live),
+            end,
+            sequence,
+        });
+    }
+}
+
+#[test]
+fn a_worker_restarted_after_a_take_over_opens_the_disk_from_the_pool_only_with_all_that_was_left() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 11, 300);
+    let destination = place.worker("worker-1");
+    destination.follow(&volume, None).expect("a follow");
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    left_at(&place, "v-0", released.tail.end, released.tail.seq);
+    destination
+        .take_over(&volume, &released.tail)
+        .expect("a take over");
+    source.give_up_volume(&volume).expect("given up");
+    destination.stop();
+    let again = place.worker("worker-1");
+    model.check(&again.warm(&volume).expect("warm again after a restart"));
+    again.stop();
+    left_at(&place, "v-0", released.tail.end, released.tail.seq + 1);
+    place
+        .record
+        .put_left_kept("v", SIZE, &[], Some("v-0"), Some("worker-2"));
+    let third = place.worker("worker-2");
+    assert!(
+        third.warm(&volume).is_err(),
+        "a disk the pool has less of than was left is not opened"
+    );
+}

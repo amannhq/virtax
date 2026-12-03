@@ -37,6 +37,12 @@ pub enum Asked {
         machine: MachineId,
         ran: oneshot::Sender<Result<u64, String>>,
     },
+    /// How far a disk of a machine moving here is in the pool: answered once
+    /// this worker has followed it there.
+    Pushed {
+        request: wire::PushedRequest,
+        followed: oneshot::Sender<Result<wire::PushedAnswer, String>>,
+    },
 }
 
 #[derive(Debug)]
@@ -194,11 +200,19 @@ impl Workers for Peers {
 
     async fn pushed(
         &self,
-        _request: Request<wire::PushedRequest>,
+        request: Request<wire::PushedRequest>,
     ) -> Result<Response<wire::PushedAnswer>, Status> {
-        Err(Status::unimplemented(
-            "this worker does not follow a moving machine's disks yet",
-        ))
+        let (followed, answered) = oneshot::channel();
+        self.ask(Asked::Pushed {
+            request: request.into_inner(),
+            followed,
+        })
+        .await?;
+        let answer = answered
+            .await
+            .map_err(|_| Status::unavailable("this worker stopped before it followed the disk"))?
+            .map_err(Status::failed_precondition)?;
+        Ok(Response::new(answer))
     }
 }
 

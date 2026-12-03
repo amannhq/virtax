@@ -121,6 +121,7 @@ fn engine_volume(
                 live: volume.live.as_ref().map(|layer| layer.0.as_str().into()),
             },
             open: volume.open.as_ref().map(|node| node.0.as_str().into()),
+            left: None,
         },
         segments,
     )))
@@ -209,7 +210,7 @@ impl engine::Cluster for RecordCluster {
                 volume: volume.as_str().into(),
                 live: live.as_str().into(),
             },
-            engine::Told::Pushed { layer, through } => Change::Pushed {
+            engine::Told::Pushed { layer, through, .. } => Change::Pushed {
                 layer: layer.as_str().into(),
                 through,
             },
@@ -223,7 +224,10 @@ impl engine::Cluster for RecordCluster {
             | engine::Told::Disk(_)
             | engine::Told::Waiting(_)
             | engine::Told::Saving { .. }
-            | engine::Told::GivenBack { .. } => {
+            | engine::Told::GivenBack { .. }
+            | engine::Told::Released(_)
+            | engine::Told::Resumed(_)
+            | engine::Told::Followed { .. } => {
                 return;
             }
         };

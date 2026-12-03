@@ -20,6 +20,11 @@ use super::shared::Shared;
 use super::store::{LayerStore, Opening, StoreError, escaped, unescaped};
 use super::{EngineConfig, EngineError};
 
+#[path = "follow.rs"]
+mod follow;
+
+pub use follow::{Followed, Released, Tail};
+
 type Slot = Arc<Mutex<Option<Arc<Disk>>>>;
 
 const CHUNKS_EVERY: Duration = Duration::from_secs(10);
@@ -53,6 +58,7 @@ pub struct Engine {
     pub(super) shared: Arc<Shared>,
     volumes: Arc<Mutex<HashMap<VolumeName, Slot>>>,
     layers: Mutex<HashMap<LayerName, Arc<Layer>>>,
+    followers: Mutex<HashMap<VolumeName, Arc<follow::Follower>>>,
     pushing: Mutex<Vec<Arc<Layer>>>,
     forgetting: RwLock<()>,
     pub(super) memory_work: Mutex<HashMap<MemoryLayerName, InUse>>,
@@ -123,6 +129,7 @@ impl Engine {
             )),
             volumes: Arc::clone(&volumes),
             layers: Mutex::new(HashMap::new()),
+            followers: Mutex::new(HashMap::new()),
             pushing: Mutex::new(Vec::new()),
             forgetting: RwLock::new(()),
             memory_work: Mutex::new(HashMap::new()),
@@ -224,6 +231,19 @@ impl Engine {
             Some(name) => Some(self.live_layer(name, &segments)?),
             None => None,
         };
+        if let (Some(live), Some(left)) = (&live, &record.left)
+            && live.name == left.layer
+            && live.next_seq() < left.sequence
+        {
+            tracing::error!(%volume, layer = %left.layer, read = live.next_seq(), left = left.sequence, end = left.end, "the pool has less of a live layer than the worker that had it left at a switch; the volume is not opened");
+            return Err(EngineError::Invalid(format!(
+                "the pool has live layer {} of volume {volume} up to batch {}, and the worker that had it left it at batch {} (at {})",
+                left.layer,
+                live.next_seq(),
+                left.sequence,
+                left.end
+            )));
+        }
         let extents: usize = frozen
             .iter()
             .chain(live.iter())
@@ -516,6 +536,8 @@ impl Engine {
             pushed: header.log_end,
             failure: None,
             dropped: false,
+            released: false,
+            quiet: false,
         };
         let layer = Layer::new(name.clone(), store, ExtentMap::from_extents(&extents), log);
         layer.set_map_places(found.map.clone());
@@ -581,6 +603,8 @@ impl Engine {
             pushed,
             failure: None,
             dropped: false,
+            released: false,
+            quiet: false,
         };
         let from = replayed.from;
         let layer = Layer::new(name.clone(), store, replayed.map, log);
@@ -638,6 +662,8 @@ impl Engine {
             pushed,
             failure: None,
             dropped: false,
+            released: false,
+            quiet: false,
         };
         let layer = Layer::new(name.clone(), store, replayed.map, log);
         layer.set_map_places(found.map.clone());
@@ -720,6 +746,8 @@ impl Engine {
             pushed: BLOCK_U64,
             failure: None,
             dropped: false,
+            released: false,
+            quiet: false,
         };
         Ok(Layer::new(name.clone(), store, ExtentMap::default(), log))
     }
@@ -870,7 +898,7 @@ impl Engine {
             .lock()
             .map(|volumes| volumes.values().cloned().collect())
             .unwrap_or_default();
-        slots
+        let mut used: BTreeSet<LayerName> = slots
             .iter()
             .filter_map(|slot| slot.lock().ok()?.clone())
             .flat_map(|disk| {
@@ -882,7 +910,9 @@ impl Engine {
                     .map(|layer| layer.name.clone())
                     .collect::<Vec<_>>()
             })
-            .collect()
+            .collect();
+        used.extend(self.followed_layers());
+        used
     }
 
     fn give_up(&self, layer: &Arc<Layer>) -> Result<(), EngineError> {

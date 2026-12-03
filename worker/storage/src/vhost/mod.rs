@@ -214,6 +214,7 @@ impl<B: Block> Device<B> {
             && let Some(running) = slot.running.take()
         {
             slot.base = running.stop();
+            self.mapped.ring_stopped();
         }
     }
 
@@ -275,6 +276,7 @@ impl<B: Block> Device<B> {
             Running::start(index, queue, kick, slot.call.clone(), serving)
                 .map_err(Error::ReqHandlerError)?,
         );
+        self.mapped.ring_started();
         tracing::debug!(queue = index, "started");
         Ok(())
     }

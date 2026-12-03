@@ -387,6 +387,7 @@ impl Record {
                 size: volume.size,
                 chain,
                 open: volume.open.as_ref().map(|node| node.0.clone()),
+                left: None,
             },
             segments,
         ))

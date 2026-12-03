@@ -153,7 +153,16 @@ impl TryFrom<wire::Ordered> for Order {
             },
             O::Fetch(fetch) => Order::Fetch(fetch.point.into()),
             O::Drop(drop) => Order::Drop(drop.volume.into()),
-            O::Forget(_) | O::Local(_) | O::Grow(_) | O::Release(_) => return Err(()),
+            O::Forget(_)
+            | O::Local(_)
+            | O::Grow(_)
+            | O::Release(_)
+            | O::Resume(_)
+            | O::GiveUp(_)
+            | O::Follow(_)
+            | O::FollowTo(_)
+            | O::TakeOver(_)
+            | O::Unfollow(_) => return Err(()),
         })
     }
 }
@@ -239,7 +248,9 @@ fn change(told: wire::told::Told) -> Option<Change> {
         | T::Disk(_)
         | T::Released(_)
         | T::Waiting(_)
-        | T::Saving(_) => return None,
+        | T::Saving(_)
+        | T::Resumed(_)
+        | T::Followed(_) => return None,
     })
 }
 
@@ -507,6 +518,7 @@ mod tests {
             .send(Ok(told(wire::told::Told::Pushed(wire::TellPushed {
                 layer: live.0.clone(),
                 through: 4096,
+                end: 4096,
             }))))
             .await
             .unwrap();

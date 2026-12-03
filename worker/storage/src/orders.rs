@@ -7,7 +7,9 @@ use virtax_host_module::MemoryLayerName;
 use virtax_machine::VolumeName;
 
 use crate::blocks::Blocks;
-use crate::engine::{Engine, EngineError, LayerName, LocalLayer, PointId, Refused, SeenFile, Told};
+use crate::engine::{
+    Engine, EngineError, LayerName, LocalLayer, PointId, Refused, SeenFile, Tail, Told,
+};
 use crate::link::Link;
 use crate::memory::Module;
 use crate::wire::{self, Order};
@@ -45,7 +47,23 @@ enum Job {
     },
     Forget(Vec<LocalLayer>),
     Local,
+    Release(VolumeName),
+    Resume(VolumeName),
+    GiveUp(VolumeName),
+    Follow {
+        volume: VolumeName,
+        through: Option<u64>,
+    },
+    TakeOver {
+        volume: VolumeName,
+        tail: Tail,
+    },
+    Unfollow(VolumeName),
 }
+
+/// The longest a release waits for a volume's live layer to reach the pool
+/// before it takes the volume back and fails.
+const RELEASING: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Job {
     fn subject(&self) -> Subject {
@@ -53,7 +71,13 @@ impl Job {
             Self::Warm(volume)
             | Self::Freeze { volume, .. }
             | Self::Drop(volume)
-            | Self::Grow { volume, .. } => Subject::Volume(volume.clone()),
+            | Self::Grow { volume, .. }
+            | Self::Release(volume)
+            | Self::Resume(volume)
+            | Self::GiveUp(volume)
+            | Self::Follow { volume, .. }
+            | Self::TakeOver { volume, .. }
+            | Self::Unfollow(volume) => Subject::Volume(volume.clone()),
             Self::Save(layer) | Self::Bring(layer) => Subject::Memory(layer.clone()),
             Self::Keep { point, .. } | Self::Fetch { point, .. } => Subject::Point(point.clone()),
             Self::Forget(_) | Self::Local => Subject::Local,
@@ -100,6 +124,41 @@ impl Job {
                     layers: layers.iter().map(wire::local_layer_out).collect(),
                 }),
                 Self::Local => crate::ordered::Order::Local(crate::OrderLocal {}),
+                Self::Release(volume) => crate::ordered::Order::Release(crate::OrderRelease {
+                    volume: volume.as_str().to_owned(),
+                }),
+                Self::Resume(volume) => crate::ordered::Order::Resume(crate::OrderResume {
+                    volume: volume.as_str().to_owned(),
+                }),
+                Self::GiveUp(volume) => crate::ordered::Order::GiveUp(crate::OrderGiveUp {
+                    volume: volume.as_str().to_owned(),
+                }),
+                Self::Follow {
+                    volume,
+                    through: None,
+                } => crate::ordered::Order::Follow(crate::OrderFollow {
+                    volume: volume.as_str().to_owned(),
+                }),
+                Self::Follow {
+                    volume,
+                    through: Some(through),
+                } => crate::ordered::Order::FollowTo(crate::OrderFollowTo {
+                    volume: volume.as_str().to_owned(),
+                    through: *through,
+                }),
+                Self::TakeOver { volume, tail } => {
+                    crate::ordered::Order::TakeOver(crate::OrderTakeOver {
+                        volume: volume.as_str().to_owned(),
+                        live: tail.live.as_str().to_owned(),
+                        end: tail.end,
+                        sequence: tail.seq,
+                        newest_slot: tail.newest.map(|newest| u32::from(newest.slot)),
+                        newest_at: tail.newest.map(|newest| newest.at),
+                    })
+                }
+                Self::Unfollow(volume) => crate::ordered::Order::Unfollow(crate::OrderUnfollow {
+                    volume: volume.as_str().to_owned(),
+                }),
             }),
             trace: None,
         }
@@ -117,6 +176,15 @@ impl Job {
             Self::Grow { .. } => Some("grow"),
             Self::Forget(_) => Some("forget"),
             Self::Local => None,
+            Self::Release(_) => Some("release"),
+            Self::Resume(_) => Some("resume"),
+            Self::GiveUp(_) => Some("give up"),
+            Self::Follow { through: None, .. } => Some("follow"),
+            Self::Follow {
+                through: Some(_), ..
+            } => Some("follow to"),
+            Self::TakeOver { .. } => Some("take over"),
+            Self::Unfollow(_) => Some("unfollow"),
         }
     }
 }
@@ -132,6 +200,10 @@ enum Failed {
     Engine(#[from] EngineError),
     #[error("the host module's storage device refused")]
     Module(#[source] std::io::Error),
+    #[error(
+        "volume {volume} still takes requests: {rings} of its queues run, and it is let go only once its vmm has stopped them"
+    )]
+    Serving { volume: VolumeName, rings: usize },
 }
 
 pub struct Orders {
@@ -183,6 +255,19 @@ impl Orders {
             Order::Grow { volume, size } => vec![Job::Grow { volume, size }],
             Order::Forget(layers) => vec![Job::Forget(layers)],
             Order::Local => vec![Job::Local],
+            Order::Release(volume) => vec![Job::Release(volume)],
+            Order::Resume(volume) => vec![Job::Resume(volume)],
+            Order::GiveUp(volume) => vec![Job::GiveUp(volume)],
+            Order::Follow(volume) => vec![Job::Follow {
+                volume,
+                through: None,
+            }],
+            Order::FollowTo { volume, through } => vec![Job::Follow {
+                volume,
+                through: Some(through),
+            }],
+            Order::TakeOver { volume, tail } => vec![Job::TakeOver { volume, tail }],
+            Order::Unfollow(volume) => vec![Job::Unfollow(volume)],
         };
         for job in jobs {
             self.queue(QueuedJob {
@@ -280,6 +365,44 @@ impl Orders {
             Job::Freeze { volume, live } => {
                 self.engine.freeze(volume, live.clone())?;
             }
+            Job::Release(volume) => {
+                let serving = || -> Result<(), Failed> {
+                    match self.blocks.rings(volume) {
+                        0 => Ok(()),
+                        rings => Err(Failed::Serving {
+                            volume: volume.clone(),
+                            rings,
+                        }),
+                    }
+                };
+                serving()?;
+                let released = self.engine.release(volume, RELEASING)?;
+                if let Err(still) = serving() {
+                    self.engine.resume(volume)?;
+                    return Err(still);
+                }
+                self.link.tell(Told::Released(released));
+            }
+            Job::Resume(volume) => {
+                self.engine.resume(volume)?;
+                self.link.tell(Told::Resumed(volume.clone()));
+            }
+            Job::GiveUp(volume) => {
+                self.blocks.let_go(volume);
+                self.engine.give_up_volume(volume)?;
+            }
+            Job::Follow { volume, through } => {
+                let followed = self.engine.follow(volume, *through)?;
+                self.link.tell(Told::Followed {
+                    volume: volume.clone(),
+                    followed,
+                });
+            }
+            Job::TakeOver { volume, tail } => {
+                self.engine.take_over(volume, tail)?;
+                self.link.tell(Told::Warm(volume.clone()));
+            }
+            Job::Unfollow(volume) => self.engine.unfollow(volume),
             Job::Save(layer) => {
                 let source = self.module.outgoing(layer).map_err(Failed::Module)?;
                 self.engine.save_memory(layer, source.as_ref())?;

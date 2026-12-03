@@ -2,8 +2,9 @@ use virtax_host_module::MemoryLayerName;
 use virtax_machine::VolumeName;
 
 use crate::engine::{
-    AnyLayer, Chain, LayerName, LocalLayer, NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName,
-    PointId, PoolFull, PoolName, SeenFile, Segment, Told, Use, Volume,
+    AnyLayer, Chain, LayerName, LiveLeft, LocalLayer, NewestCheckpoint, NoSuchLayer, NoSuchPoint,
+    NoSuchVolume, NodeName, PointId, PoolFull, PoolName, SeenFile, Segment, Tail, Told, Use,
+    Volume,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -131,6 +132,16 @@ pub fn volume(volume: crate::Volume) -> Result<Volume, Unreadable> {
         size: volume.size,
         chain: Chain { frozen, live },
         open: volume.open.map(node_name).transpose()?,
+        left: volume
+            .left
+            .map(|left| {
+                Ok::<_, Unreadable>(LiveLeft {
+                    layer: layer_name(left.layer)?,
+                    end: left.end,
+                    sequence: left.sequence,
+                })
+            })
+            .transpose()?,
     })
 }
 
@@ -252,10 +263,43 @@ pub fn told(told: &Told) -> crate::Told {
                 volume: volume.as_str().to_owned(),
                 live: live.as_str().to_owned(),
             }),
-            Told::Pushed { layer, through } => crate::told::Told::Pushed(crate::TellPushed {
+            Told::Pushed {
+                layer,
+                through,
+                end,
+            } => crate::told::Told::Pushed(crate::TellPushed {
                 layer: layer.as_str().to_owned(),
                 through: *through,
+                end: *end,
             }),
+            Told::Released(released) => crate::told::Told::Released(crate::TellReleased {
+                volume: released.volume.as_str().to_owned(),
+                live: released.tail.live.as_str().to_owned(),
+                end: released.tail.end,
+                sequence: released.tail.seq,
+                held: released
+                    .held
+                    .iter()
+                    .map(|(on, at)| crate::Segment {
+                        on: on.as_str().to_owned(),
+                        at: *at,
+                        r#use: None,
+                    })
+                    .collect(),
+                newest_slot: released.tail.newest.map(|newest| u32::from(newest.slot)),
+                newest_at: released.tail.newest.map(|newest| newest.at),
+            }),
+            Told::Resumed(volume) => crate::told::Told::Resumed(crate::TellResumed {
+                volume: volume.as_str().to_owned(),
+            }),
+            Told::Followed { volume, followed } => {
+                crate::told::Told::Followed(crate::TellFollowed {
+                    volume: volume.as_str().to_owned(),
+                    at: followed.at,
+                    sequence: followed.seq,
+                    ready: followed.ready,
+                })
+            }
             Told::Whole(layer) => crate::told::Told::Whole(crate::TellWhole {
                 layer: Some(any_layer_out(layer)),
             }),
@@ -328,6 +372,19 @@ pub enum Order {
     },
     Forget(Vec<LocalLayer>),
     Local,
+    Release(VolumeName),
+    Resume(VolumeName),
+    GiveUp(VolumeName),
+    Follow(VolumeName),
+    FollowTo {
+        volume: VolumeName,
+        through: u64,
+    },
+    TakeOver {
+        volume: VolumeName,
+        tail: Tail,
+    },
+    Unfollow(VolumeName),
 }
 
 pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
@@ -365,9 +422,48 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             volume: volume_name(grow.volume)?,
             size: grow.size,
         }),
-        Some(crate::ordered::Order::Release(_)) => Err(Unreadable(
-            "an order to let a volume go as it is, which this storage server cannot do yet",
-        )),
+        Some(crate::ordered::Order::Release(release)) => {
+            volume_name(release.volume).map(Order::Release)
+        }
+        Some(crate::ordered::Order::Resume(resume)) => {
+            volume_name(resume.volume).map(Order::Resume)
+        }
+        Some(crate::ordered::Order::GiveUp(give_up)) => {
+            volume_name(give_up.volume).map(Order::GiveUp)
+        }
+        Some(crate::ordered::Order::Follow(follow)) => {
+            volume_name(follow.volume).map(Order::Follow)
+        }
+        Some(crate::ordered::Order::FollowTo(follow)) => Ok(Order::FollowTo {
+            volume: volume_name(follow.volume)?,
+            through: follow.through,
+        }),
+        Some(crate::ordered::Order::TakeOver(take)) => Ok(Order::TakeOver {
+            volume: volume_name(take.volume)?,
+            tail: Tail {
+                live: layer_name(take.live)?,
+                end: take.end,
+                seq: take.sequence,
+                newest: match (take.newest_slot, take.newest_at) {
+                    (Some(slot), Some(at)) => Some(NewestCheckpoint {
+                        slot: u8::try_from(slot)
+                            .ok()
+                            .filter(|slot| *slot < 2)
+                            .ok_or(Unreadable("a checkpoint slot other than 0 or 1"))?,
+                        at,
+                    }),
+                    (None, None) => None,
+                    _ => {
+                        return Err(Unreadable(
+                            "a newest checkpoint's slot without its place, or its place without its slot",
+                        ));
+                    }
+                },
+            },
+        }),
+        Some(crate::ordered::Order::Unfollow(unfollow)) => {
+            volume_name(unfollow.volume).map(Order::Unfollow)
+        }
         None => Err(Unreadable("an order of no kind")),
     }
 }

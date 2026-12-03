@@ -1836,6 +1836,11 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                 live,
                 open: volume.open.as_deref().map(NodeName::from),
                 held: volume.held.as_deref().map(NodeName::from),
+                left: volume.left.as_ref().map(|left| crate::state::LiveLeft {
+                    layer: LayerName::from(left.layer.as_str()),
+                    end: left.end,
+                    sequence: left.sequence,
+                }),
             },
         );
     }

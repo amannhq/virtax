@@ -54,6 +54,19 @@ pub struct Volume {
     /// The worker that still has the volume, until it says it let it go.
     #[serde(default)]
     pub held: Option<NodeName>,
+    /// Where the live layer was left when the volume was last handed to
+    /// another worker at a switch.
+    #[serde(default)]
+    pub left: Option<LiveLeft>,
+}
+
+/// A live layer as the worker that had it left it at a switch: the end of
+/// its log and the sequence of the batch after it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveLeft {
+    pub layer: LayerName,
+    pub end: u64,
+    pub sequence: u64,
 }
 
 impl Volume {
@@ -399,6 +412,16 @@ pub struct Released {
     pub newest: Option<(u32, u64)>,
 }
 
+/// How far a volume open on another worker is followed here, as the storage
+/// server last told it: its live layer's log read up to `at`, whose next
+/// batch is `sequence`, and whether every frozen layer of it is open here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Followed {
+    pub at: u64,
+    pub sequence: u64,
+    pub ready: bool,
+}
+
 /// The switch of a moving machine: from this change on it is on `to`, each
 /// of its volumes open there with its live layer carried on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -625,6 +648,7 @@ impl State {
                 live: Some(live.clone()),
                 open: None,
                 held: None,
+                left: None,
             },
         );
         Ok(live)
@@ -655,6 +679,7 @@ impl State {
             live: None,
             open: None,
             held: None,
+            left: None,
         };
         match self.volumes.contains_key(&as_) {
             true => Err(Refused::Exists(format!("volume {as_}"))),
@@ -1072,6 +1097,11 @@ impl State {
                     .as_ref()
                     .or(volume.open.as_ref())
                     .map(|node| node.0.clone()),
+                left: volume.left.as_ref().map(|left| wire::LiveLeft {
+                    layer: left.layer.0.clone(),
+                    end: left.end,
+                    sequence: left.sequence,
+                }),
             },
             segments,
         ))
@@ -1607,6 +1637,7 @@ mod tests {
                 live: Some(live.clone()),
                 open: None,
                 held: None,
+                left: None,
             },
         );
         state.layers.insert(
