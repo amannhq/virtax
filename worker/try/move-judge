@@ -92,14 +92,14 @@ ssh_to() {
 # The last line a vmm of WORKER said it made a machine restored or carried on, from SINCE to UNTIL (UTC): the
 # vmm logs do not name the machine, and moves are judged one at a time.
 made_on() {
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(ps -eo args | grep -o '[v]irtax-worker --config [^ ]*' | head -1 | awk '{print \$3}'); [ -n \"\$config\" ] && sudo -n find \"\$(dirname \"\$config\")/vmm\" -name '*.log' -newermt '$2' -exec grep -ah 'the machine is made' {} +" 2>/dev/null |
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(systemctl show -p ExecStart virtax-worker-$1.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && sudo -n find \"\$(dirname \"\$config\")/vmm\" -name '*.log' -newermt '$2' -exec grep -ah 'the machine is made' {} +" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | grep -E 'how="(restored|carried on)"' | awk -v s="$2" -v u="$3" '$1 >= s && $1 <= u' | sort | tail -n 1
 }
 
 # What the vmm of machine ID on WORKER said its last state took, from SINCE (UTC) on: "total:steps", the steps
 # being the pause, each device, each processor, the interrupt controllers, the assets and the encoding.
 taken_on() {
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(ps -eo args | grep -o '[v]irtax-worker --config [^ ]*' | head -1 | awk '{print \$3}'); [ -n \"\$config\" ] && sudo -n find \"\$(dirname \"\$config\")/vmm\" -name '*.log' -newermt '$3' -exec grep -ah 'the machine.s state is taken' {} +" 2>/dev/null |
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(systemctl show -p ExecStart virtax-worker-$1.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && sudo -n find \"\$(dirname \"\$config\")/vmm\" -name '*.log' -newermt '$3' -exec grep -ah 'the machine.s state is taken' {} +" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$3" '$1 >= s' | grep -F "machine=$2" | sort | tail -n 1 |
         sed -nE 's/.*total_us=([0-9]+).*steps_us="([^"]*)".*/\1:\2/p' | tr ' ' ','
 }
@@ -107,7 +107,7 @@ taken_on() {
 # What the vmm that let tap TAP go on WORKER said it left unread there and dropped, from SINCE (UTC) on:
 # "unread/dropped", or nothing when no vmm of WORKER said it.
 tap_left_on() {
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(ps -eo args | grep -o '[v]irtax-worker --config [^ ]*' | head -1 | awk '{print \$3}'); [ -n \"\$config\" ] && sudo -n find \"\$(dirname \"\$config\")/vmm\" -name '*.log' -newermt '$3' -exec grep -ah 'left unread on the tap' {} +" 2>/dev/null |
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(systemctl show -p ExecStart virtax-worker-$1.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && sudo -n find \"\$(dirname \"\$config\")/vmm\" -name '*.log' -newermt '$3' -exec grep -ah 'left unread on the tap' {} +" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$3" '$1 >= s' | grep -E "tap=$2( |$)" | tail -n 1 |
         sed -nE 's/.*unread=([0-9]+).*dropped=Some\(([0-9]+)\).*/\1\/\2/p; s/.*unread=([0-9]+).*dropped=None.*/\1\/-/p'
 }
@@ -121,14 +121,14 @@ field() { grep -o "$1=[^ ]*" <<<"$2" | head -1 | cut -d= -f2- | tr -d '"'; }
 
 # The lines of WORKER's log that name machine ID, from SINCE (UTC) on, without colours.
 lines_of() {
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(ps -eo args | grep -o '[v]irtax-worker --config [^ ]*' | head -1 | awk '{print \$3}'); [ -n \"\$config\" ] && sudo -n grep -a '$2' \"\$(dirname \"\$config\")/worker.log\"" 2>/dev/null |
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(systemctl show -p ExecStart virtax-worker-$1.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && sudo -n grep -a '$2' \"\$(dirname \"\$config\")/worker.log\"" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$3" '$1 >= s'
 }
 
 # The lines of WORKER's storage server log that name any of the disks IDS (a|b|c), from SINCE (UTC) on.
 storage_lines_of() {
     [ -n "$2" ] || return 0
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(ps -eo args | grep -o '[v]irtax-worker --config [^ ]*' | head -1 | awk '{print \$3}'); [ -n \"\$config\" ] && sudo -n grep -a -E '$2' \"\$(dirname \"\$(dirname \"\$config\")\")/storage.log\"" 2>/dev/null |
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(systemctl show -p ExecStart virtax-worker-$1.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && sudo -n grep -a -E '$2' \"\$(dirname \"\$(dirname \"\$config\")\")/storage.log\"" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$3" '$1 >= s'
 }
 

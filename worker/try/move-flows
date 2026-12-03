@@ -56,15 +56,19 @@ ssh_to() {
     echo "$1"
 }
 on_host() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "$2"; }
-worker_dir='config=$(ps -eo args | grep -o "[v]irtax-worker --config [^ ]*" | head -1 | awk "{print \$3}"); [ -n "$config" ] && dir=$(dirname "$config")'
+# The shell words that set dir, on worker NODE, to its worker's directory: found from its systemd unit, never
+# with ps or pgrep (a process stuck in the kernel makes them hang).
+worker_dir() {
+    printf '%s' "config=\$(systemctl show -p ExecStart virtax-worker-$1.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && dir=\$(dirname \"\$config\")"
+}
 
 lines_of() {
-    on_host "$1" "$worker_dir && sudo -n grep -a '$2' \"\$dir/worker.log\"" 2>/dev/null |
+    on_host "$1" "$(worker_dir "$1") && sudo -n grep -a '$2' \"\$dir/worker.log\"" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$3" '$1 >= s'
 }
 
 made_on() {
-    on_host "$1" "$worker_dir && sudo -n find \"\$dir/vmm\" -name '*.log' -newermt '$2' -exec grep -ah 'the machine is made' {} +" 2>/dev/null |
+    on_host "$1" "$(worker_dir "$1") && sudo -n find \"\$dir/vmm\" -name '*.log' -newermt '$2' -exec grep -ah 'the machine is made' {} +" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | grep -E 'how="(restored|carried on)"' | awk -v s="$2" -v u="$3" '$1 >= s && $1 <= u' | sort | tail -n 1
 }
 
