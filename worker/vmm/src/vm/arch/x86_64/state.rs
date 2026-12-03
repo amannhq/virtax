@@ -80,17 +80,39 @@ fn read_msrs(vcpu: &VcpuFd, indices: &[u32]) -> anyhow::Result<Vec<kvm_msr_entry
 }
 
 pub fn save_processor(vcpu: &VcpuFd, host: &Host) -> anyhow::Result<saved::Processor> {
+    let mut last = std::time::Instant::now();
+    let mut took = Vec::with_capacity(11);
+    let mut step = |name: &'static str| {
+        took.push(format!("{name}={}", last.elapsed().as_micros()));
+        last = std::time::Instant::now();
+    };
     let mp_state = vcpu.get_mp_state()?;
+    step("mp_state");
     let regs = vcpu.get_regs()?;
+    step("regs");
     let sregs = vcpu.get_sregs()?;
+    step("sregs");
     let xsave = vcpu.get_xsave()?;
+    step("xsave");
     let xcrs = vcpu.get_xcrs()?;
+    step("xcrs");
     let debug_regs = vcpu.get_debug_regs()?;
+    step("debug_regs");
     let lapic = vcpu.get_lapic()?;
+    step("lapic");
     let tsc_khz = vcpu.get_tsc_khz().unwrap_or(0);
+    step("tsc_khz");
     let cpuid = vcpu.get_cpuid2(KVM_MAX_CPUID_ENTRIES)?;
+    step("cpuid");
     let msrs = read_msrs(vcpu, &host.msrs)?;
+    step("msrs");
     let events = vcpu.get_vcpu_events()?;
+    step("events");
+    tracing::debug!(
+        steps_us = took.join(" "),
+        msrs = msrs.len(),
+        "a processor's state is read"
+    );
     Ok(saved::Processor {
         cpuid: cpuid.as_slice().iter().map(bytes).collect(),
         mp_state: bytes(&mp_state),

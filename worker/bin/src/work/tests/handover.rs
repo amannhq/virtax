@@ -98,6 +98,10 @@ pub(super) struct Handed {
     /// request, and the phase of worker-0's vmm and how many times it had
     /// saved the machine's state at that moment.
     pub(super) redirects: Vec<(crate::proto::RedirectRequest, Option<i32>, usize)>,
+    /// Why each called-off move of the machine stayed, as worker-0 said.
+    pub(super) stayed: Vec<String>,
+    /// How long the move took, from the cluster asking it to its end.
+    pub(super) took: Duration,
 }
 
 /// Moves machine `m` from worker-0, whose vmm says it is built as `built`,
@@ -232,6 +236,14 @@ pub(super) async fn hand_over_shaped(
                             .unwrap_or((None, 0));
                         let machine = request.machine.clone();
                         redirects.lock().unwrap().push((request, phase, saves));
+                        if machine.contains("redirect-slow") {
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                                let _ = redirected.send(Ok(5));
+                            });
+                            let _ = asking.answer.send(Ok(()));
+                            continue;
+                        }
                         let taken = if machine.contains("redirect-refused") {
                             Err(String::from("no machine is on its way here"))
                         } else if machine.contains("redirect-dropped") {
@@ -334,9 +346,13 @@ pub(super) async fn hand_over_shaped(
                 if name.starts_with("prepared-late") {
                     m.held_still_at_most = Some(Duration::from_millis(600));
                 }
+                if name.contains("redirect-slow") {
+                    m.held_still_at_most = Some(Duration::from_millis(300));
+                }
             }
         })
         .unwrap();
+    let asked_to_move = Instant::now();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let state = local.state();
@@ -350,6 +366,7 @@ pub(super) async fn hand_over_shaped(
     })
     .await
     .expect("the move ends");
+    let took = asked_to_move.elapsed();
     if ends_on != "worker-1" {
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
             let forgotten = format!("worker-1: {name} forgotten");
@@ -400,6 +417,12 @@ pub(super) async fn hand_over_shaped(
     let comings = comings.lock().unwrap().clone();
     let expected = expected.lock().unwrap().clone();
     let redirects = redirects.lock().unwrap().clone();
+    let stayed = local
+        .stayed()
+        .into_iter()
+        .filter(|(of, _)| *of == MachineId::from(name))
+        .map(|(_, why)| why)
+        .collect();
     Handed {
         comings,
         expected,
@@ -408,6 +431,8 @@ pub(super) async fn hand_over_shaped(
         phases,
         asked: memory.0.lock().unwrap().seen.clone(),
         redirects,
+        stayed,
+        took,
     }
 }
 

@@ -1139,15 +1139,29 @@ impl vmm_server::Vmm for Orders {
                 return Err(wrong_phase(held.phase));
             };
             let started = std::time::Instant::now();
-            let mut state = vm
-                .save()
+            let (mut state, mut steps) = vm
+                .save_timed()
                 .map_err(|error| cannot_save(format!("{error:#}")))?;
+            let mut last = std::time::Instant::now();
             if let Some(shown) = held.shown(&shared.assets).map_err(unshown)? {
                 let (name, _) = shown.seen(&shared.assets).map_err(unseen)?;
                 state.assets = name.to_string();
             }
+            steps.push((String::from("assets"), last.elapsed().as_micros()));
+            last = std::time::Instant::now();
             let bytes = crate::saved::encode(&state);
-            tracing::info!(machine = %held.machine.id, bytes = bytes.len(), took = ?started.elapsed(), "saved the machine's state");
+            steps.push((String::from("encode"), last.elapsed().as_micros()));
+            let steps: Vec<String> = steps
+                .iter()
+                .map(|(step, us)| format!("{step}={us}"))
+                .collect();
+            tracing::info!(
+                machine = %held.machine.id,
+                bytes = bytes.len(),
+                total_us = started.elapsed().as_micros(),
+                steps_us = steps.join(" "),
+                "the machine's state is taken"
+            );
             Ok(Response::new(proto::Saved { bytes }))
         })
         .await
