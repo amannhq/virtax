@@ -797,17 +797,86 @@ on() {
     if [ -n "$dry_run" ]; then
         printf '  on %-9s %s\n' "$host:" "$call"
     else
-        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied serving own_set unit_started worker_preflight worker_down worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
+        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight worker_down worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
     fi
 }
 
-# On a worker, before anything changes: the staged build verifies, and with
-# --module nothing holds a region in the module.
+# On a host: the staged PROGRAM's check-config, given ARGS, on the file a
+# node will start with (WHAT names it in what is said): "ok" passes, "error:
+# ..." (which names keys and lines, never a value) refuses, and a program
+# built before check-config existed (it refuses the arguments) is said to
+# be unable to check, and passes.
+config_checked() {
+    local what=$1 program=$2
+    shift 2
+    local said rc=0
+    said=$(timeout 20 "$program" "$@" 2>&1) || rc=$?
+    if [ "$rc" = 0 ] && [ "$said" = ok ]; then
+        echo "config check: $what: ok"
+        return 0
+    fi
+    if [ "$rc" = 1 ] && [ "${said#error: }" != "$said" ]; then
+        echo "config check: $what: REFUSED by the staged $(basename "$program"): ${said#error: }" >&2
+        return 1
+    fi
+    echo "config check: $what: cannot check: the staged $(basename "$program") has no check-config"
+    return 0
+}
+
+# On ctl-0: the staged NAME (virtax-control, virtax-console or virtax-ingress)
+# reads the configuration the running one was started with (its --config, in
+# its directory), before anything is stopped.
+program_checked() {
+    local name=$1 sha=$2
+    set -euo pipefail
+    local pid cwd config="" previous="" argument
+    pid=$(pids_named "$name" | tail -n 1)
+    [ -n "$pid" ] || { echo "config check: $name does not run: nothing to check"; return 0; }
+    cwd=$(readlink "/proc/$pid/cwd")
+    local -a args
+    mapfile -d '' args <"/proc/$pid/cmdline"
+    for argument in "${args[@]}"; do
+        [ "$previous" = --config ] && config=$argument
+        previous=$argument
+    done
+    [ -n "$config" ] || { echo "config check: $name runs with no --config: nothing to check"; return 0; }
+    case "$config" in /*) ;; *) config=$cwd/$config ;; esac
+    local program=/var/tmp/virtax-$sha/$name
+    case "$name" in
+    virtax-control) config_checked "$name $config" "$program" --config "$config" check-config ;;
+    *) config_checked "$name $config" "$program" check-config --config "$config" ;;
+    esac
+}
+
+# On a worker, before anything changes: the staged build verifies, the staged
+# virtax-worker reads the files both units will start with (the worker's
+# --config with the --own keys set, its --pools, the storage server's
+# --config), and with --module nothing holds a region in the module.
 worker_preflight() {
     local host=$1 node_dir=$2 sha=$3 module=$4
+    shift 4
     set -euo pipefail
     local new=/var/tmp/virtax-$sha
     (cd "$new" && sha256sum --check --quiet SHA256SUMS) || { echo "$new does not verify" >&2; exit 1; }
+    local argv file pools trial
+    argv=$(systemctl show -p ExecStart --value "virtax-worker-$host" | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//')
+    file=$(grep -o -- '--config [^ ]*' <<<"$argv" | cut -d' ' -f2)
+    if [ -n "$file" ]; then
+        if [ $# -gt 0 ]; then
+            trial=$(mktemp)
+            cp "$file" "$trial"
+            own_set "$trial" "$@"
+            config_checked "$host worker $file (with the --own keys)" "$new/virtax-worker" check-config --config "$trial" || { rm -f "$trial"; exit 1; }
+            rm -f "$trial"
+        else
+            config_checked "$host worker $file" "$new/virtax-worker" check-config --config "$file" || exit 1
+        fi
+    fi
+    pools=$(grep -o -- '--pools [^ ]*' <<<"$argv" | cut -d' ' -f2)
+    [ -z "$pools" ] || config_checked "$host worker --pools $pools" "$new/virtax-worker" check-config --config "$pools" --as storage || exit 1
+    argv=$(systemctl show -p ExecStart --value "virtax-storage-$host" | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//')
+    file=$(grep -o -- '--config [^ ]*' <<<"$argv" | cut -d' ' -f2)
+    [ -z "$file" ] || config_checked "$host storage server $file" "$new/virtax-worker" check-config --config "$file" --as storage || exit 1
     if [ -n "$module" ]; then
         local regions
         regions=$(python3 -c '
@@ -1659,7 +1728,7 @@ roll() {
             ssh "$control_host" "sudo bash -s" <<<"$(declare -f pids_named); for name in virtax-control virtax-console virtax-ingress; do pid=\$(pids_named \$name | tail -n 1); printf '  ctl-0: %s %s -> %s, same command line, directory, user and environment\n' \$name \"\$(sha256sum /proc/\$pid/exe | cut -c1-12)\" \"\$(sha256sum /var/tmp/virtax-$sha/\$name | cut -c1-12)\"; done"
         fi
         printf '\n----- the host functions each call below runs, as root over ssh -----\n'
-        declare -f pids_named made_anew started_as keep_copied serving own_set unit_started worker_preflight worker_down worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight
+        declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight worker_down worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight
         printf '\n----- and on ctl-0, as its user, each first-check step -----\n'
         declare -f fc_remote
         printf '\n----- the calls, in order -----\n'
@@ -1679,7 +1748,13 @@ roll() {
     done
     [ -z "$lacking" ] || fail "after this roll a worker would lack init libraries another holds${lacking}: a machine moved to it would take the point path (roll every worker, or wait for --one-by-one)"
     for node in "${rolling[@]}"; do
-        on "$node" "worker_preflight $node $node_dir $sha '$module'"
+        on "$node" "worker_preflight $node $node_dir $sha '$module'$(own_args)"
+    done
+    for node in "${nodes[@]}"; do
+        case "$node" in
+        control) on "$control_host" "program_checked virtax-control $sha; program_checked virtax-console $sha" ;;
+        ingress) on "$control_host" "program_checked virtax-ingress $sha" ;;
+        esac
     done
     if [ -n "$cluster_order" ]; then
         # A change of the cluster crate: every worker to roll goes down first,
@@ -1986,6 +2061,15 @@ roll_one_by_one() {
         echo "rollout: (dry run: the roll would stop here; the plan follows)" >&2
     fi
     say "$verb ${nodes[*]} onto ${sha:0:12} one by one (cluster build ${expected:-?})$([ -n "$dry_run" ] && echo ' (dry run: nothing runs)')"
+    # Every node's configuration is read by its staged program before the
+    # first drain, so that no node is left unable to start halfway through.
+    for node in "${nodes[@]}"; do
+        case "$node" in
+        worker-*) on "$node" "worker_preflight $node $node_dir $sha ''$(own_args)" ;;
+        control) on "$control_host" "program_checked virtax-control $sha; program_checked virtax-console $sha" ;;
+        ingress) on "$control_host" "program_checked virtax-ingress $sha" ;;
+        esac
+    done
     if [ -n "$dry_run" ]; then
         printf '\n----- what changes -----\n'
         for node in "${rolling[@]}"; do
@@ -2002,7 +2086,6 @@ roll_one_by_one() {
             missing=$(uncovered "$target" "$worker")
             [ -z "$missing" ] || fail "$target lacks the init libraries $missing that machines on $worker may run: draining $worker would move them through a point"
         done
-        on "$worker" "worker_preflight $worker $node_dir $sha ''"
         if [ -n "$dry_run" ]; then
             printf '  vx node drain %s; until control records it drained (3 min with no machine leaving, 15 min in all: then undrain and stop)\n' "$worker"
             printf '  rollout drained %s, twice 15 s apart, within 2 min (any proof failing: undrain and stop; never rmmod, never a signal to a vmm)\n' "$worker"
@@ -2032,7 +2115,7 @@ roll_one_by_one() {
             rm -f /tmp/rollout-drained-$$
             [ -n "$proven" ] || undrain_and_stop "$sha" "$worker" "control records $worker as drained but the node or control's record still holds something (above)"
         fi
-        on "$worker" "worker_preflight $worker $node_dir $sha module"
+        on "$worker" "worker_preflight $worker $node_dir $sha module$(own_args)"
         figures_before=""
         [ -n "$dry_run" ] || figures_before=$(figures "$sha" "$worker")
         if ! on "$worker" "worker_down $worker $node_dir $sha drained; worker_swap $worker $node_dir $sha module$(own_args); worker_up $worker $node_dir $sha new || { worker_restore $worker $node_dir $sha; exit 1; }"; then
