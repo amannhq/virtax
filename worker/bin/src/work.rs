@@ -1128,7 +1128,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 let crate::peers::Pages { first, rest, held } = *pages;
                 Box::pin(async move {
                     let written = shared.take_pages(first, rest).await;
-                    let _ = held.send(written.map_err(|error| format!("{error:#}")));
+                    let _ = held.send(written.map_err(|error| {
+                        let why = format!("{error:#}");
+                        match error.chain().any(|cause| cause.is::<laying::Bound>()) {
+                            true => crate::peers::NotHeld::Stalled(why),
+                            false => crate::peers::NotHeld::Refused(why),
+                        }
+                    }));
                 })
             }
             Asked::Last(last) => {
@@ -2562,10 +2568,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                         Ok(Err(status)) => {
                             bail!("the call ended after {chunks} chunks: {}", status.message())
                         }
-                        Err(_) => bail!(
-                            "no chunk came on the call for {} s, after {chunks} chunks",
-                            CHUNK_BOUND.as_secs()
-                        ),
+                        Err(_) => {
+                            return Err(anyhow::Error::new(laying::Bound(format!(
+                                "no chunk came on the call for {} s, after {chunks} chunks",
+                                CHUNK_BOUND.as_secs()
+                            ))));
+                        }
                     },
                 };
                 waited += waiting.elapsed();
@@ -3426,7 +3434,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             None => {}
         }
-        self.expect_attempt(id, Some(attempt.clone()));
+        self.expect_attempt(id, Some(attempt.clone())).await?;
         let volumes: Vec<VolumeName> = machine
             .disks
             .iter()
@@ -3568,7 +3576,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     async fn forget_coming(&mut self, id: &MachineId, from: &NodeName) {
         lock(&self.landing).remove(id);
         lock(&self.last_parts).retain(|(machine, _), _| machine != id);
-        self.expect_attempt(id, None);
+        if let Err(error) = self.expect_attempt(id, None).await {
+            tracing::warn!(%id, %from, "a coming machine's move is forgotten while its attempt is not: {error:#}");
+        }
         let volumes: Vec<VolumeName> = self
             .parts
             .cluster

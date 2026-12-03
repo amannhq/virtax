@@ -3,7 +3,7 @@
 //! one before is laid, and a chunk of many runs is laid in one go.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
@@ -19,16 +19,30 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// Has machine `id`'s move expected under `attempt` from now on, or
     /// under none once it is forgotten: a call of another attempt lays no
-    /// chunk after this returns, nor one of any once it is forgotten.
-    pub(super) fn expect_attempt(&self, id: &MachineId, attempt: Option<String>) {
+    /// chunk after this returns, nor one of any once it is forgotten. A chunk
+    /// being laid is laid first; when that takes over [`LAY_BOUND`], as a
+    /// write stuck in the kernel would, this fails saying so, with no runtime
+    /// thread held behind it.
+    pub(super) async fn expect_attempt(
+        &self,
+        id: &MachineId,
+        attempt: Option<String>,
+    ) -> anyhow::Result<()> {
         let expected = self.attempt_of(id);
         let forgotten = attempt.is_none();
-        *expected
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Expected { attempt, again: 0 };
+        change_within(
+            &expected,
+            "the attempt expected here does not change",
+            move |expected| {
+                *expected = Expected { attempt, again: 0 };
+                Ok(())
+            },
+        )
+        .await?;
         if forgotten {
             lock(&self.attempts).remove(id);
         }
+        Ok(())
     }
 }
 
@@ -62,6 +76,12 @@ pub struct Expected {
     pub again: u32,
 }
 
+/// One of this worker's own bounds on taking a call's chunks ran out: the
+/// worker the call comes from may send the round again on a fresh connection.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Bound(pub String);
+
 /// How long a call waits for the laying thread to take a chunk, or to end,
 /// and for calls sent before it to stop laying, before it fails naming what
 /// the thread lays.
@@ -76,35 +96,75 @@ pub const LAY_BOUND: Duration = Duration::from_secs(2);
 /// more has begun, or when a call sent before still lays after
 /// [`LAY_BOUND`].
 pub async fn begin_again(expected: &Attempt, attempt: &str, again: u32) -> anyhow::Result<()> {
-    let (expected, attempt) = (Arc::clone(expected), attempt.to_owned());
-    let bumping = tokio::task::spawn_blocking(move || {
+    let attempt = attempt.to_owned();
+    change_within(
+        expected,
+        "a call sent before the rounds were sent again may still lay",
+        move |expected| {
+            if attempt.is_empty() || expected.attempt.as_deref() != Some(attempt.as_str()) {
+                return Ok(());
+            }
+            match expected.again.cmp(&again) {
+                std::cmp::Ordering::Less => {
+                    expected.again = again;
+                    Ok(())
+                }
+                std::cmp::Ordering::Equal => Ok(()),
+                std::cmp::Ordering::Greater => Err(anyhow!(
+                    "a call sent before the move's rounds were sent again for the {} time: its pages are not laid",
+                    expected.again
+                )),
+            }
+        },
+    )
+    .await
+}
+
+/// Changes what a coming machine's move is expected under once no chunk is
+/// being laid, without holding a runtime thread: the write lock is waited
+/// for on a blocking thread, at most [`LAY_BOUND`], after which this fails
+/// saying `otherwise`. A wait given up at the bound, behind a write stuck in
+/// the kernel, keeps its blocking thread until that write ends, and then
+/// changes nothing.
+async fn change_within(
+    expected: &Attempt,
+    otherwise: &'static str,
+    change: impl FnOnce(&mut Expected) -> anyhow::Result<()> + Send + 'static,
+) -> anyhow::Result<()> {
+    const WAITING: u8 = 0;
+    const TAKEN: u8 = 1;
+    const GIVEN_UP: u8 = 2;
+    let expected = Arc::clone(expected);
+    let state = Arc::new(AtomicU8::new(WAITING));
+    let taking = Arc::clone(&state);
+    let mut changing = tokio::task::spawn_blocking(move || {
         let mut expected = expected
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if attempt.is_empty() || expected.attempt.as_deref() != Some(attempt.as_str()) {
+        if taking
+            .compare_exchange(WAITING, TAKEN, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return Ok(());
         }
-        match expected.again.cmp(&again) {
-            std::cmp::Ordering::Less => {
-                expected.again = again;
-                Ok(())
-            }
-            std::cmp::Ordering::Equal => Ok(()),
-            std::cmp::Ordering::Greater => Err(anyhow!(
-                "a call sent before the move's rounds were sent again for the {} time: its pages are not laid",
-                expected.again
-            )),
-        }
+        change(&mut expected)
     });
-    tokio::time::timeout(LAY_BOUND, bumping)
-        .await
-        .map_err(|_| {
-            anyhow!(
-                "a call sent before the rounds were sent again still lays after {} s",
-                LAY_BOUND.as_secs()
-            )
-        })?
-        .map_err(anyhow::Error::from)?
+    let changed = match tokio::time::timeout(LAY_BOUND, &mut changing).await {
+        Ok(changed) => changed,
+        Err(_) => {
+            if state
+                .compare_exchange(WAITING, GIVEN_UP, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Err(anyhow::Error::new(Bound(format!(
+                    "a chunk of the move's pages is still being laid after {} s: {otherwise}",
+                    LAY_BOUND.as_secs()
+                ))));
+            }
+            changing.await
+        }
+    };
+    changed.map_err(anyhow::Error::from)?
 }
 
 /// The laying of one call's chunks, on a thread of its own.
@@ -180,11 +240,11 @@ impl Laying {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(_)) => {}
             Err(_) => {
-                return Err(anyhow!(
+                return Err(anyhow::Error::new(Bound(format!(
                     "the laying thread took no chunk for {} s: {}",
                     LAY_BOUND.as_secs(),
                     self.now.says(self.begun)
-                ));
+                ))));
             }
         }
         let (sending, _) = tokio::sync::mpsc::channel(1);
@@ -206,11 +266,11 @@ impl Laying {
         tokio::time::timeout(LAY_BOUND, self.thread)
             .await
             .map_err(|_| {
-                anyhow!(
+                anyhow::Error::new(Bound(format!(
                     "the laying thread did not end within {} s: {}",
                     LAY_BOUND.as_secs(),
                     self.now.says(self.begun)
-                )
+                )))
             })?
             .context("laying the coming machine's pages ended early")?
     }

@@ -558,7 +558,7 @@ pub async fn send_round(
                     status.message()
                 )),
                 Err(status) => Err(anyhow::Error::new(Stalled(format!(
-                    "call {call}'s connection broke: {}",
+                    "call {call} stalled on the other worker or its connection: {}",
                     status.message()
                 )))),
             }
