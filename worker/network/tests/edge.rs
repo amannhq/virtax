@@ -57,6 +57,7 @@ const UNTOUCHED: Trace = Trace {
     remote: [0xff; 4],
     wrapped: u32::MAX,
     reason: u32::MAX,
+    ingress: [0xff; 4],
 };
 
 #[derive(Clone, Copy)]

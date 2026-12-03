@@ -1,7 +1,7 @@
 use aya_ebpf::bindings::{BPF_ANY, BPF_F_NO_PREALLOC};
 use aya_ebpf::helpers::bpf_ktime_get_ns;
 use aya_ebpf::macros::map;
-use aya_ebpf::maps::{Array, HashMap, LruHashMap};
+use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray};
 use virtax_network_maps::{
     Address, Config, Egress, FlowKey, Host, Left, Net, Tap, Through, Trace, flags, host, most,
 };
@@ -43,6 +43,15 @@ static CONFIG: Array<Config> = Array::pinned(1, 0);
 
 #[map(name = "VIRTAX_TRACE")]
 static TRACE: Array<Trace> = Array::pinned(1, 0);
+
+/// Room for a Geneve option off the stack, which the programs that wrap
+/// have little of.
+#[map(name = "VIRTAX_OPTION")]
+static OPTION: PerCpuArray<crate::wrap::IngressOption> = PerCpuArray::with_max_entries(1, 0);
+
+pub fn option() -> Option<*mut crate::wrap::IngressOption> {
+    OPTION.get_ptr_mut(0)
+}
 
 pub fn config() -> Option<&'static Config> {
     CONFIG.get(0)

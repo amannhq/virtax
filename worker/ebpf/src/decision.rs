@@ -53,24 +53,26 @@ impl Decision {
                     ..Trace::default()
                 },
             ),
-            Self::Wrap { remote, wrapped } => match wrap::wrap(ctx, config, remote, wrapped) {
-                Ok(()) => (
-                    redirect(config.tunnel),
-                    Trace {
-                        ifindex: config.tunnel,
-                        remote,
-                        wrapped,
-                        ..Trace::default()
-                    },
-                ),
-                Err(()) => (
-                    TC_ACT_SHOT,
-                    Trace {
-                        reason: reason::WRAPPING,
-                        ..Trace::default()
-                    },
-                ),
-            },
+            Self::Wrap { remote, wrapped } => {
+                match wrap::wrap(ctx, config, remote, wrapped, wrap::NO_INGRESS) {
+                    Ok(()) => (
+                        redirect(config.tunnel),
+                        Trace {
+                            ifindex: config.tunnel,
+                            remote,
+                            wrapped,
+                            ..Trace::default()
+                        },
+                    ),
+                    Err(()) => (
+                        TC_ACT_SHOT,
+                        Trace {
+                            reason: reason::WRAPPING,
+                            ..Trace::default()
+                        },
+                    ),
+                }
+            }
         };
         maps::trace(
             config,
@@ -80,6 +82,47 @@ impl Decision {
             },
         );
         action
+    }
+}
+
+/// Sends a packet on to `remote`, wrapped as `wrapped` and naming `ingress`
+/// as the ingress node it came through, and says so in the trace. Not a
+/// [`Decision`], so that the decisions of the other programs stay as they
+/// are for the verifier.
+pub fn wrapped_naming(
+    ctx: &TcContext,
+    config: &Config,
+    remote: Address,
+    wrapped: u32,
+    ingress: Address,
+) -> i32 {
+    match wrap::wrap(ctx, config, remote, wrapped, ingress) {
+        Ok(()) => {
+            let action = redirect(config.tunnel);
+            maps::trace(
+                config,
+                Trace {
+                    action: action as u32,
+                    ifindex: config.tunnel,
+                    remote,
+                    wrapped,
+                    ingress,
+                    ..Trace::default()
+                },
+            );
+            action
+        }
+        Err(()) => {
+            maps::trace(
+                config,
+                Trace {
+                    action: TC_ACT_SHOT as u32,
+                    reason: reason::WRAPPING,
+                    ..Trace::default()
+                },
+            );
+            TC_ACT_SHOT
+        }
     }
 }
 
