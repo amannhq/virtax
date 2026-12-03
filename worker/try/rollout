@@ -194,6 +194,41 @@ vx_on_control() {
     ssh "$control_host" "source ~/virtax-env >/dev/null 2>&1; /var/tmp/virtax-$sha/vx $(printf '%q ' "$@")"
 }
 
+# Waits until control has WORKER alive, on the build control itself runs,
+# with its memory and pool figures: after control starts again it has no
+# worker's figures until that worker's first report, and a create in between
+# is refused for want of room. After a roll of workers alone, control keeps
+# the figures it had, and these are the worker's last before its restart.
+reported() {
+    local sha=$1 node=$2 seen=""
+    if [ -n "$dry_run" ]; then
+        printf '  until control has %s alive on its own build with memory and pool figures: vx node list on ctl-0 (90 s at most)\n' "$node"
+        return 0
+    fi
+    for _ in $(seq 45); do
+        seen=$(vx_on_control "$sha" --json node list 2>/dev/null | python3 -c '
+import json, sys
+nodes = json.load(sys.stdin)
+build = next((c.get("build") for c in nodes.get("controls", []) if c.get("name") == nodes.get("leader")), None)
+member = next((m for m in nodes.get("members", []) if m.get("name") == sys.argv[1]), None)
+if member is None:
+    print("not a member")
+else:
+    ok = member.get("health") == "alive" and member.get("build") == build and (member.get("memoryTotal") or 0) > 0 and member.get("pool") is not None
+    print(("ready " if ok else "") + "health=%s build=%s (control %s) memory=%s pool=%s" % (member.get("health"), member.get("build"), build, member.get("memoryTotal"), member.get("pool")))
+' "$node") || seen="no answer from control"
+        case "$seen" in
+        ready\ *)
+            say "$node has reported to control: ${seen#ready }"
+            return 0
+            ;;
+        esac
+        sleep 2
+    done
+    echo "rollout: FAIL: $node has not reported to control within 90 s; last seen: $seen" >&2
+    return 1
+}
+
 # Every machine as name, phase and worker, tab-separated, one per line
 # (names may hold spaces).
 machines() {
@@ -790,6 +825,8 @@ fc_remote() {
         [ -n "$port" ] && echo "port $(timeout 60 "$vx" --json port get "$port" | python3 -c 'import json,sys; p=json.load(sys.stdin); print(p.get("address", ""), p.get("port", ""))')" ;;
     sha)
         timeout 60 "$vx" machine exec --no-terminal "$machine" -- cat /data/fc.sha256 ;;
+    where)
+        on ;;
     hibernate)
         timeout 300 "$vx" machine hibernate "$machine" --wait >/dev/null && timeout 300 "$vx" machine wake "$machine" --wait >/dev/null || { echo "first-check $name: FAIL: hibernate and wake"; return 1; }
         check "after hibernate and wake" ;;
@@ -952,9 +989,10 @@ program_up() {
 # A machine of this tool's own on WORKER, behind a public port of the
 # "public" range that this machine fetches from, outside the cluster: a small
 # data disk with a file and its sha256; hibernate and wake; with MOVES, a
-# move to the other worker and back; stop and start. The sha256 is checked
-# inside after each step, and the file's sha256 line fetched through the
-# public port and compared; everything is removed at the end.
+# move from the worker the wake started it on to the other worker and back;
+# stop and start. The sha256 is checked inside after each step, and the
+# file's sha256 line fetched through the public port and compared;
+# everything is removed at the end, and every way out says FAIL or PASS.
 first_check() {
     local sha=$1 worker=$2 moves=$3 other name
     other="worker-0"
@@ -962,11 +1000,13 @@ first_check() {
     name=$ours$worker-$(date -u +%H%M%S)
     if [ -n "$dry_run" ]; then
         printf '  first-check %s on %s, a public port fetched from %s, %s\n' "$name" "$worker" "$(hostname)" \
-            "$([ "$moves" = moves ] && echo "hibernate, moves to $other and back, stop and start" || echo "hibernate, stop and start, no move")"
+            "$([ "$moves" = moves ] && echo "hibernate, moves from where the wake starts it to the other worker and back, stop and start" || echo "hibernate, stop and start, no move")"
         return 0
     fi
+    # STEP [FROM TO]: away moves the machine to TO, back to FROM; both are
+    # this check's worker and the other unless given.
     remote() {
-        ssh "$control_host" "bash -s" <<<"$(declare -f fc_remote); fc_remote $1 $name $sha $worker $other"
+        ssh "$control_host" "bash -s" <<<"$(declare -f fc_remote); fc_remote $1 $name $sha ${2:-$worker} ${3:-$other}"
         local answered=$?
         if [ "$answered" -eq 2 ]; then
             echo "first-check $name: STOPPED with the machine kept as it is; nothing more runs and nothing is removed"
@@ -978,6 +1018,8 @@ first_check() {
     # Which path a move from SOURCE took since SINCE (that host's clock), from
     # the source worker's own lines: a point on a uniform cluster fails.
     path_of() {
+        local -
+        set +e +o pipefail
         local source=$1 since=$2 lines why still
         lines=$(ssh "$source" "sudo sed 's/\x1b\[[0-9;]*m//g' $node_dir/run/$source/worker/worker.log | awk '\$1 >= \"$since\"' | grep -F '$machine_id'") || :
         still=$(grep -F "the move's switch, step by step" <<<"$lines" | grep -o 'still_us=[0-9]*' | tail -n 1)
@@ -1003,6 +1045,10 @@ first_check() {
             failed=1
         fi
     }
+    # Its callers test what it answers, so errexit does not apply in here
+    # (bash ignores it in a function called with || or &&): every step that
+    # can fail is tested here and says FAIL, and the steps go on to the end,
+    # which removes what the check made.
     local begun since
     since=$(date -u +%Y-%m-%dT%H:%M:%S)
     begun=$(remote begin) || failed=1
@@ -1025,20 +1071,34 @@ first_check() {
     read -r _ address port <<<"$(grep '^port ' <<<"$begun")" || :
     address=${address%%:*}
     if [ -z "$failed" ]; then
-        expected=$(remote sha)
+        expected=$(remote sha) || { echo "first-check $name: FAIL: the written file's sha256 did not read back"; failed=1; }
         fetched "on $worker"
         remote hibernate || failed=1
         fetched "after hibernate and wake"
         if [ "$moves" = moves ]; then
-            local since
-            since=$(ssh "$worker" date -u +%Y-%m-%dT%H:%M:%S)
-            remote away || failed=1
-            path_of "$worker" "$since"
-            fetched "on $other"
-            since=$(ssh "$other" date -u +%Y-%m-%dT%H:%M:%S)
-            remote back || failed=1
-            path_of "$other" "$since"
-            fetched "back on $worker"
+            # A wake may start the machine on either worker: the moves
+            # go from wherever it runs now to the other worker and back.
+            local here there
+            here=$(remote where) || here=""
+            case "$here" in
+            worker-0) there="worker-1" ;;
+            worker-1) there="worker-0" ;;
+            *) there="" ;;
+            esac
+            if [ -z "$there" ]; then
+                echo "first-check $name: FAIL: vx machine get names no worker the machine runs on (${here:-nothing}): no move is tried"
+                failed=1
+            else
+                [ "$here" = "$worker" ] || echo "first-check $name: the wake started the machine on $here: the moves go from there"
+                since=$(ssh "$here" date -u +%Y-%m-%dT%H:%M:%S) || since=""
+                remote away "$here" "$there" || failed=1
+                path_of "$here" "$since"
+                fetched "on $there"
+                since=$(ssh "$there" date -u +%Y-%m-%dT%H:%M:%S) || since=""
+                remote back "$here" "$there" || failed=1
+                path_of "$there" "$since"
+                fetched "back on $here"
+            fi
         fi
         remote restart || failed=1
         fetched "after stop and start"
@@ -1170,6 +1230,9 @@ roll() {
         done
         [ -n "$dry_run" ] || vx_on_control "$sha" node list | sed 's/^/  /'
         for node in "${rolling[@]}"; do
+            reported "$sha" "$node" || fail "the first-check on $node is not tried: control has not heard from it"
+        done
+        for node in "${rolling[@]}"; do
             first_check "$sha" "$node" moves || fail "the first-check on $node failed"
         done
         return 0
@@ -1177,6 +1240,7 @@ roll() {
     for node in "${rolling[@]}"; do
         on "$node" "worker_down $node $node_dir $sha; worker_swap $node $node_dir $sha '$module'$(own_args); worker_up $node $node_dir $sha new || { worker_restore $node $node_dir $sha; exit 1; }" ||
             fail "$node did not come up on ${sha:0:12}; it is back on the programs it had"
+        reported "$sha" "$node" || fail "the first-check on $node is not tried: control has not heard from it; nothing more is rolled"
         first_check "$sha" "$node" moves || fail "the first-check on $node failed: nothing more is rolled"
     done
 }
@@ -1196,7 +1260,11 @@ step() {
 
 case "${1:-}" in
 step) [ $# -eq 4 ] || usage; step "$2" "$3" "$4" ;;
-check) [ $# -eq 4 ] || usage; first_check "$(full_sha "$2")" "$3" "$4" ;;
+check)
+    [ $# -eq 4 ] || usage
+    reported "$(full_sha "$2")" "$3" || fail "the first-check on $3 is not tried: control has not heard from it"
+    first_check "$(full_sha "$2")" "$3" "$4" || fail "the first-check on $3 failed"
+    ;;
 build) [ $# -eq 2 ] || usage; build "$2" ;;
 build-now) build_now "$2" ;;
 stage) [ $# -eq 2 ] || usage; stage "$2" ;;
