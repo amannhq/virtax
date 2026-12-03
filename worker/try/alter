@@ -169,6 +169,8 @@ cleanup() {
     done
     rm -f "$ledger"
 }
+. "$(dirname "$0")/alone.sh"
+alone_or_refuse alter "$vx" --json machine list
 trap cleanup EXIT
 
 say "two networks and two machines: $run-a on $run-other, $run-b on $run-net"

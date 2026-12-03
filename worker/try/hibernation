@@ -118,6 +118,8 @@ cleanup() {
         exit 1
     fi
 }
+. "$(dirname "$0")/alone.sh"
+alone_or_refuse hibernation json machine list
 trap cleanup EXIT
 trap 'fail "interrupted"; exit 1' INT TERM
 

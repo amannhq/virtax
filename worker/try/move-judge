@@ -353,6 +353,8 @@ cleanup() {
         for _ in 1 2 3 4 5 6; do "$vx" network remove "$id" >/dev/null 2>&1 && break; sleep 5; done
     done 3< <(awk '$1 == "network" { print $2 }' "$state/made")
 }
+. "$(dirname "$0")/alone.sh"
+alone_or_refuse move-judge "$vx" --json machine list
 trap cleanup EXIT
 
 for worker in "$a" "$b"; do
@@ -370,8 +372,16 @@ base=$(json disk from-image "$image" --name judge-image | jq -r '.id // empty')
 [ -n "$base" ] || { say "the image disk is not made"; exit 2; }
 "$vx" disk wait "$base" >/dev/null || { say "the image disk is not ready"; exit 2; }
 
+kinds="idle disk net heavy bigdisk"
+for kind in $only; do
+    [[ " $kinds " == *" $kind "* ]] || { say "JUDGE_ONLY names $kind, which the judge does not make"; exit 2; }
+done
+making=$(for kind in $kinds; do [[ "$only" == *" $kind "* ]] && printf 'judge-%s ' "$kind"; done)
+[[ "$only" == *" net "* ]] && making+="judge-send"
+echo "machines the judge makes: $making"
+say "the judge makes: $making"
 names=()
-for kind in idle disk net heavy; do
+for kind in $kinds; do
     [[ "$only" == *" $kind "* ]] || continue
     case $kind in
     idle) make_machine judge-idle "$a" 1G "SEED=11" "CPU_PAGES=$pages" ;;

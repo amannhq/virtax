@@ -104,6 +104,8 @@ cleanup() {
         [ -z "$left" ] || say "still labelled $label after the cleanup: $kind $left"
     done
 }
+. "$(dirname "$0")/alone.sh"
+alone_or_refuse move-pg "$vx" --json machine list
 trap cleanup EXIT
 
 for worker in "$a" "$b"; do
