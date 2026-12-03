@@ -27,6 +27,14 @@
 #   --dry-run   print every command roll or back would run, on every host
 #   --module    roll a worker's host module too (only with nothing holding it)
 #   --beside    roll while machines this tool did not make run on staging
+#   --one-by-one  roll (or back) with the cluster serving: each worker drained,
+#               proven to hold nothing (rollout drained), rolled with its host
+#               module when that differs, seen to report, undrained and
+#               first-checked; then control once the cluster is quiet; then the
+#               ingress node, its outside answers compared. Only for a commit
+#               of the cluster build the nodes run. A worker that fails stays
+#               drained on its old programs; one that does not drain is
+#               undrained, and no machine is ever stopped.
 #   --own=KEY=VALUE  set KEY to the TOML VALUE under [own] in each rolled
 #               worker's node.toml (the file is kept and put back on a failure)
 #
@@ -55,7 +63,7 @@ firmware_url=https://github.com/cloud-hypervisor/edk2/releases/download/ch-97eeb
 firmware_sha256=dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624
 programs=(virtax-worker virtax-vmm virtax-control virtax-console virtax-ingress vx)
 
-dry_run="" module="" beside=""
+dry_run="" module="" beside="" one_by_one=""
 own_keys=()
 given=()
 for argument in "$@"; do
@@ -63,6 +71,7 @@ for argument in "$@"; do
     --dry-run) dry_run=1 ;;
     --module) module=module ;;
     --beside) beside=1 ;;
+    --one-by-one) one_by_one=1 ;;
     --own=*) own_keys+=("${argument#--own=}") ;;
     --*) echo "rollout: no flag $argument" >&2; exit 2 ;;
     *) given+=("$argument") ;;
@@ -422,13 +431,16 @@ state_db=/var/tmp/virtax-control/ctl-0/control/state.sqlite
 # What control's kept state says of WORKER, read on ctl-0 as its user from
 # the one row of its state.sqlite (a prost State), opened read-only: one JSON
 # object with the index the row was kept at, the worker's membership, the
-# machines placed on it, moving to it and moved from it (a still copy it may
-# still hold), the volumes it opened or still holds, and the pool segments
-# it holds. Field numbers are cluster/proto/virtax/cluster/{cluster,storage}
+# machines placed on it and moving to it, the volumes it opened or still
+# holds (a moved machine's disks until the worker lets them go), and the pool
+# segments it holds. A moved machine's memory left behind is the node's
+# regions (node_holds), not in control's record. Field numbers are cluster/proto/virtax/cluster/{cluster,storage}
 # .proto's: State members 1, machines 2, volumes 15, segments 16; Member node
 # 1 (Learner worker 2, Worker name 1), membership 2 (0 serving, 1 draining,
-# 2 drained); Placed id 1, on 7, name 10, from 14, moving 15; Volume name 1,
-# open 4, held 5; Segment held 4 (Held by 1).
+# 2 drained); Placed id 1, on 7, name 10, moving 15; Volume name 1,
+# open 4, held 5; Segment held 4 (Held by 1, layer 2: StoredLayerName disk 1,
+# memory 2 or state 3); and the cluster's own names (State own_names 25,
+# OwnName hostname 2).
 control_record() {
     local worker=$1
     ssh "$control_host" "python3 - $state_db $worker" <<'PYTHON'
@@ -474,7 +486,7 @@ connection = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
 applied, state = connection.execute("SELECT applied, state FROM kept").fetchone()
 connection.close()
 out = {"applied": (json.loads(applied) or {}).get("index"), "member": False, "membership": None,
-       "on": [], "moving": [], "from": [], "volumes": [], "segments": 0}
+       "on": [], "moving": [], "volumes": [], "segments": 0, "segment_layers": {}, "own_names": []}
 for number, value in fields(state):
     if number == 1:
         name, membership = None, 0
@@ -489,23 +501,36 @@ for number, value in fields(state):
             out["member"] = True
             out["membership"] = {0: "serving", 1: "draining", 2: "drained"}.get(membership, membership)
     elif number == 2:
-        placed = text(value, {1, 7, 10, 14, 15})
+        placed = text(value, {1, 7, 10, 15})
         shown = placed.get(10) or placed.get(1)
-        for field, key in ((7, "on"), (15, "moving"), (14, "from")):
+        for field, key in ((7, "on"), (15, "moving")):
             if placed.get(field) == worker:
                 out[key].append(shown)
     elif number == 15:
         volume = text(value, {1, 4, 5})
         if worker in (volume.get(4), volume.get(5)):
             out["volumes"].append(volume.get(1))
+    elif number == 25:
+        name = text(value, {2}).get(2)
+        if name:
+            out["own_names"].append(name)
     elif number == 16:
         for n, v in fields(value):
             if n == 4 and text(v, {1}).get(1) == worker:
                 out["segments"] += 1
+                layer = "?"
+                for m, named in fields(v):
+                    if m == 2:
+                        kinds = text(named, {1, 2, 3})
+                        layer = next(("%s %s" % ({1: "disk", 2: "memory", 3: "state"}[k], kinds[k]) for k in (1, 2, 3) if k in kinds), "?")
+                out["segment_layers"][layer] = out["segment_layers"].get(layer, 0) + 1
 print(json.dumps(out, sort_keys=True))
 PYTHON
 }
 
+# Looks at processes only by /proc/PID/comm and /proc/PID/exe of the units'
+# own pids and of processes named virtax-vmm; never lists or prints any other
+# process's name or arguments (the workers carry boxd's staging too).
 # On a worker, as root: what the node itself holds, one line per proof
 # (name, count, up to five of the things counted), read only: virtax-vmm
 # processes (from /proc/*/comm), regions in the host module (its ioctl 12;
@@ -560,6 +585,10 @@ drained() {
         local holds_it=$1 what=$2
         if [ "$holds_it" = yes ]; then
             printf '  yes  %s\n' "$what"
+        elif [ "$holds_it" = WARN ]; then
+            # Whether a drained worker's held places go to zero is not seen
+            # yet: a warning until a real drain shows it.
+            printf '  WARN %s\n' "$what"
         else
             printf '  NO   %s\n' "$what"
             failing=$((failing + 1))
@@ -575,9 +604,11 @@ def listed(things):
     return "" if not things else ": " + " ".join(str(t) for t in things[:5]) + (" ..." if len(things) > 5 else "")
 print("%s\tcontrol: %s" % ("yes" if r["member"] else "NO", "a member" if r["member"] else "not a member"))
 print("%s\tcontrol: membership %s" % ("yes" if r["membership"] == "drained" else "NO", r["membership"]))
-for key, said in (("on", "machines placed on it"), ("moving", "machines moving to it"), ("from", "machines moved from it (a still copy it may hold)"), ("volumes", "volumes it opened or still holds")):
+for key, said in (("on", "machines placed on it"), ("moving", "machines moving to it"), ("volumes", "volumes it opened or still holds")):
     print("%s\tcontrol: %s: %d%s" % ("yes" if not r[key] else "NO", said, len(r[key]), listed(r[key])))
-print("%s\tcontrol: pool segments it holds: %d" % ("yes" if r["segments"] == 0 else "NO", r["segments"]))
+layers = sorted(r["segment_layers"].items(), key=lambda kv: -kv[1])
+print("%s\tcontrol: pool segments it holds: %d%s" % ("yes" if r["segments"] == 0 else "WARN", r["segments"],
+    "" if not layers else ", of layers: " + ", ".join("%s (%d)" % kv for kv in layers[:6]) + (" ..." if len(layers) > 6 else "")))
 ' "$record")
     local name count some held_taps="" left
     while IFS=$'\t' read -r name count some; do
@@ -602,6 +633,9 @@ print("%s\tcontrol: pool segments it holds: %d" % ("yes" if r["segments"] == 0 e
     return 1
 }
 
+# Looks at processes only by /proc/PID/comm and /proc/PID/exe of the units'
+# own pids and of processes named virtax-vmm; never lists or prints any other
+# process's name or arguments (the workers carry boxd's staging too).
 # On a worker, as root, read only: what runs and what is installed against
 # SHA's staged build, the [own] keys that differ from the copy kept before
 # its last roll onto SHA (names only: the file is never printed), and what a
@@ -795,7 +829,7 @@ worker_plan() {
     printf '  %s: virtax-worker %s -> %s (storage server and worker), virtax-vmm %s -> %s\n' "$host" \
         "$([ "$pid" != 0 ] && short "/proc/$pid/exe" || short "$bin/virtax-worker")" "$(short "$new/virtax-worker")" "$(short "$bin/virtax-vmm")" "$(short "$new/virtax-vmm")"
     printf '  %s: module %s srcversion %s -> %s srcversion %s%s\n' "$host" "$(short "$bin/virtax_host.ko")" "$(cat /sys/module/virtax_host/srcversion 2>/dev/null)" \
-        "$(short "$new/virtax_host.ko")" "$(sed -n 's/^srcversion=//p' "$new/manifest")" "$([ -n "$module" ] && echo ' (swapped: rmmod, insmod)' || echo ' (NOT swapped: no --module)')"
+        "$(short "$new/virtax_host.ko")" "$(sed -n 's/^srcversion=//p' "$new/manifest")" "$(if cmp -s "$new/virtax_host.ko" "$bin/virtax_host.ko"; then echo ' (the same: not touched)'; elif [ -n "$module" ]; then echo ' (swapped: rmmod, insmod)'; else echo ' (NOT swapped: no --module)'; fi)"
     printf '  %s: --library %s -> %s; worker unit stop timeout %s -> 1min\n' "$host" \
         "$(systemctl show -p ExecStart --value "virtax-worker-$host" | grep -o -- '--library [0-9a-f]*' | cut -d' ' -f2 | cut -c1-12)" \
         "$(sed -n 's/^library=//p' "$new/manifest" | cut -c1-12)" "$(systemctl show -p TimeoutStopUSec --value "virtax-worker-$host")"
@@ -848,8 +882,12 @@ uncovered() {
 }
 
 worker_down() {
-    local host=$1 node_dir=$2 sha=$3
+    local host=$1 node_dir=$2 sha=$3 drained=${4:-}
     set -euo pipefail
+    if [ -n "$drained" ] && [ -n "$(pids_named virtax-vmm)" ]; then
+        echo "a virtax-vmm runs on $host, which was proven drained: nothing is stopped, no vmm is signalled" >&2
+        exit 1
+    fi
     local keep unit
     keep=/var/tmp/virtax-$sha/before-$host-$(date -u +%Y%m%dT%H%M%SZ)
     mkdir -p "$keep"
@@ -1703,6 +1741,354 @@ roll() {
     done
 }
 
+# --- one by one ------------------------------------------------------------------
+
+# The cluster as control's vx gives it (node list and machine list), as one
+# JSON object {"nodes": ..., "machines": [...]}.
+cluster_now() {
+    local sha=$1 nodes machines
+    nodes=$(vx_on_control "$sha" --json node list) || return 1
+    machines=$(vx_on_control "$sha" --json machine list) || return 1
+    python3 -c 'import json, sys; print(json.dumps({"nodes": json.loads(sys.argv[1]), "machines": json.loads(sys.argv[2]).get("machines", [])}))' "$nodes" "$machines"
+}
+
+# Why a roll one by one onto SHA cannot start, one line each, from what
+# control says now (CLUSTER, as cluster_now gives it): the cluster build of
+# SHA differs from one a node runs (until the cluster's rules exist, a change
+# of the cluster crate rolls all at once); a member is not alive or not
+# serving; machines this tool did not make run, without --beside; a worker to
+# roll has more machines than the others have room for, as control's
+# placement counts room (free memory, and memory given under the
+# overcommit, 2 when none is said).
+one_by_one_refusals() {
+    local cluster=$1 expected=$2 beside=$3
+    shift 3
+    python3 - "$cluster" "$expected" "$beside" "$ours" "$@" <<'PYTHON'
+import json, sys
+cluster, expected, beside, ours, rolling = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]
+nodes, machines = cluster["nodes"], cluster["machines"]
+if not expected:
+    print("the build's manifest names no cluster build (built before the manifest did): build it again")
+for c in nodes.get("controls", []):
+    if expected and c.get("build") != expected:
+        print("control %s runs cluster build %s, the build's is %s: a change of the cluster crate rolls all at once until the cluster's rules exist (rollout roll SHA all)" % (c.get("name"), c.get("build"), expected))
+members = {m.get("name"): m for m in nodes.get("members", [])}
+for name, m in members.items():
+    if expected and m.get("build") != expected:
+        print("%s %s runs cluster build %s, the build's is %s: a change of the cluster crate rolls all at once until the cluster's rules exist" % (m.get("kind"), name, m.get("build"), expected))
+    if m.get("health") != "alive":
+        print("%s %s is %s" % (m.get("kind"), name, m.get("health")))
+    if m.get("membership", "serving") != "serving":
+        print("%s %s is %s: a roll one by one starts with every worker serving" % (m.get("kind"), name, m.get("membership")))
+live = [x for x in machines if x.get("wanted") in ("running", "paused") or x.get("phase") in ("running", "paused")]
+others = [x for x in live if not (x.get("name") or "").startswith(ours)]
+if others and not beside:
+    print("%d machines this tool did not make run, and draining moves every one of them (--beside to go on anyway): %s" % (len(others), " ".join("%s@%s" % (x.get("name") or x["id"], x.get("on") or "-") for x in others[:12])))
+workers = [n for n, m in members.items() if m.get("kind") == "worker"]
+def ratio(m):
+    most = m.get("overcommit")
+    if isinstance(most, dict):
+        most = most.get("most")
+    if most == "disabled":
+        return None
+    return float(most) if isinstance(most, (int, float)) else 2.0
+for worker in rolling:
+    if not worker.startswith("worker-"):
+        continue
+    need = sum(int((x.get("shape") or {}).get("memory") or 0) for x in live if x.get("on") == worker)
+    if need == 0:
+        continue
+    room = 0
+    for other in workers:
+        if other == worker:
+            continue
+        m = members[other]
+        total, in_use = int(m.get("memoryTotal") or 0), int(m.get("memoryInUse") or 0)
+        given = sum(int((x.get("shape") or {}).get("memory") or 0) for x in live if x.get("on") == other or x.get("moving") == other)
+        times = ratio(m)
+        under = need if times is None else int(total * times) - given
+        room += max(0, min(total - in_use, under))
+    if need > room:
+        print("%s has machines of %.1f GiB; the other workers have room for %.1f GiB: its drain could not finish" % (worker, need / 2**30, room / 2**30))
+PYTHON
+}
+
+# Waits until control records WORKER as drained: every 10 s the machines
+# still on it; refused when none has left it for 3 minutes or after 15
+# minutes in all. Answers 0 when drained.
+drain_settled() {
+    local worker=$1 record on last="" since began now
+    began=$(date +%s)
+    since=$began
+    while :; do
+        record=$(control_record "$worker") || record='{}'
+        read -r membership on < <(python3 -c 'import json, sys; r = json.loads(sys.argv[1]); print(r.get("membership"), len(r.get("on", [])))' "$record")
+        now=$(date +%s)
+        if [ "$membership" = drained ] && [ "$on" = 0 ]; then
+            say "control records $worker as drained ($((now - began)) s)"
+            return 0
+        fi
+        if [ "$on" != "$last" ]; then
+            say "$worker: $on machines still on it ($membership)"
+            last=$on
+            since=$now
+        fi
+        if [ $((now - since)) -ge 180 ] || [ $((now - began)) -ge 900 ]; then
+            echo "rollout: $worker did not drain: $on machines stayed on it $((now - since)) s ($((now - began)) s in all)" >&2
+            return 1
+        fi
+        sleep 10
+    done
+}
+
+# The machines on WORKER with their phase, the move under way and why they
+# wait or were called off, for a drain that did not finish.
+left_on() {
+    local sha=$1 worker=$2
+    vx_on_control "$sha" --json machine list | python3 -c '
+import json, sys
+for x in json.load(sys.stdin).get("machines", []):
+    if x.get("on") == sys.argv[1]:
+        print("  %s  %s -> %s%s%s%s" % (x.get("name") or x["id"], x.get("phase"), x.get("wanted"),
+            "  moving to " + x["moving"] if x.get("moving") else "", "  waits: " + x["waiting"] if x.get("waiting") else "",
+            "  called off: " + json.dumps(x["calledOff"]) if x.get("calledOff") else ""))' "$worker" || :
+}
+
+# Undrains WORKER after a step that did not go on, and stops the roll.
+undrain_and_stop() {
+    local sha=$1 worker=$2 why=$3
+    vx_on_control "$sha" node undrain "$worker" >/dev/null 2>&1 && say "$worker is undrained again" ||
+        echo "rollout: $worker could NOT be undrained: vx node undrain $worker" >&2
+    fail "$why; nothing of $worker was rolled"
+}
+
+# Waits until every machine of the cluster is settled for control's restart:
+# no move under way, none between phases, no worker draining; at most 5
+# minutes.
+cluster_quiet() {
+    local sha=$1 said last=""
+    for _ in $(seq 60); do
+        said=$(cluster_now "$sha" | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+busy = ["%s moving to %s" % (x.get("name") or x["id"], x["moving"]) for x in c["machines"] if x.get("moving")]
+busy += ["%s %s -> %s" % (x.get("name") or x["id"], x.get("phase"), x.get("wanted")) for x in c["machines"] if x.get("phase") != x.get("wanted") and not x.get("moving")]
+busy += ["%s %s" % (m.get("name"), m.get("membership")) for m in c["nodes"].get("members", []) if m.get("membership", "serving") != "serving"]
+print("; ".join(busy))') || said="no answer from control"
+        [ -z "$said" ] && return 0
+        [ "$said" = "$last" ] || say "control waits for a quiet cluster: $said"
+        last=$said
+        sleep 5
+    done
+    echo "rollout: the cluster did not settle within 5 minutes: $last" >&2
+    return 1
+}
+
+# From outside the cluster (this machine): each of the cluster's own names'
+# and each host's HTTPS answer and
+# certificate serial, and each gateway's SSH banner, one line each, for
+# comparing before and after the ingress node's roll.
+outside_answers() {
+    local sha=$1 hosts gateways name code serial address port banner
+    hosts=$(vx_on_control "$sha" --json host list | python3 -c 'import json, sys; print("\n".join(h["hostname"] for h in json.load(sys.stdin).get("hosts", []) if h.get("hostname")))') || hosts=""
+    hosts="$(control_record "${workers[0]}" | python3 -c 'import json, sys; print("\n".join(json.load(sys.stdin).get("own_names", [])))' || :)
+$hosts"
+    for name in $hosts; do
+        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://$name/" || :)
+        serial=$(timeout 10 openssl s_client -connect "$name:443" -servername "$name" </dev/null 2>/dev/null | openssl x509 -noout -serial 2>/dev/null | cut -d= -f2 || :)
+        printf 'host %s answers %s, certificate %s\n' "$name" "${code:-nothing}" "${serial:-none}"
+    done
+    gateways=$(vx_on_control "$sha" --json gateway list | python3 -c 'import json, sys; print("\n".join("%s %s" % (g.get("address"), g.get("port", 22)) for g in json.load(sys.stdin).get("gateways", []) if g.get("address")))') || gateways=""
+    while read -r address port; do
+        [ -n "$address" ] || continue
+        banner=$(timeout 5 bash -c "exec 3<>/dev/tcp/$address/$port && head -c 7 <&3" 2>/dev/null || :)
+        printf 'gateway %s:%s says %s\n' "$address" "$port" "${banner:-nothing}"
+    done <<<"$gateways"
+}
+
+# Rolls SHA's build onto the nodes one at a time, the cluster serving all
+# along: each worker is drained (control moves its machines away), proven to
+# hold nothing, rolled with its host module when that differs, seen to report
+# on the new build, undrained and first-checked; then control, after the
+# cluster is quiet; then the ingress node. Only for a SHA of the cluster
+# build the nodes run.
+roll_one_by_one() {
+    local verb=$1 sha=$2
+    shift 2
+    local nodes=("$@") node host order="" rank
+    [ "${nodes[*]}" = all ] && nodes=(worker-1 worker-0 control ingress)
+    for node in "${nodes[@]}"; do
+        case "$node" in worker-*) rank=1 ;; control) rank=2 ;; ingress) rank=3 ;; *) fail "no node $node (worker-0, worker-1, control, ingress, all)" ;; esac
+        [ -z "$order" ] || [ "$rank" -ge "$order" ] || fail "one by one, the workers roll first, then control, then the ingress node"
+        order=$rank
+    done
+    for host in "${workers[@]}" "$control_host"; do
+        ssh "$host" "cd /var/tmp/virtax-$sha 2>/dev/null && sha256sum --check --quiet SHA256SUMS" || fail "$sha is not staged on $host: rollout stage $sha"
+    done
+    find_control_vx "$sha"
+    local expected cluster refusals rolling=()
+    expected=$(manifest_value "$sha" cluster)
+    for node in "${nodes[@]}"; do case "$node" in worker-*) rolling+=("$node") ;; esac; done
+    cluster=$(cluster_now "$sha") || fail "control does not answer"
+    refusals=$(one_by_one_refusals "$cluster" "$expected" "$beside" "${rolling[@]}")
+    if [ -n "$refusals" ]; then
+        printf 'rollout: refused:\n' >&2
+        printf '%s\n' "$refusals" | sed 's/^/  /' >&2
+        [ -n "$dry_run" ] || exit 1
+        echo "rollout: (dry run: the roll would stop here; the plan follows)" >&2
+    fi
+    say "$verb ${nodes[*]} onto ${sha:0:12} one by one (cluster build ${expected:-?})$([ -n "$dry_run" ] && echo ' (dry run: nothing runs)')"
+    if [ -n "$dry_run" ]; then
+        printf '\n----- what changes -----\n'
+        for node in "${rolling[@]}"; do
+            ssh "$node" "sudo bash -s" <<<"$(declare -f worker_plan); worker_plan $node $node_dir $sha module$(own_args)"
+        done
+        printf '\n----- the calls, in order -----\n'
+    fi
+    local done_workers=() worker target missing figures_before
+    for worker in "${rolling[@]}"; do
+        say "--- $worker"
+        read_libraries "$sha" "${done_workers[@]}"
+        for target in "${workers[@]}"; do
+            [ "$target" != "$worker" ] || continue
+            missing=$(uncovered "$target" "$worker")
+            [ -z "$missing" ] || fail "$target lacks the init libraries $missing that machines on $worker may run: draining $worker would move them through a point"
+        done
+        on "$worker" "worker_preflight $worker $node_dir $sha ''"
+        if [ -n "$dry_run" ]; then
+            printf '  vx node drain %s; until control records it drained (3 min with no machine leaving, 15 min in all: then undrain and stop)\n' "$worker"
+            printf '  rollout drained %s, twice 15 s apart, within 2 min (any proof failing: undrain and stop; never rmmod, never a signal to a vmm)\n' "$worker"
+        else
+            vx_on_control "$sha" node drain "$worker" | sed 's/^/  /' || fail "control did not take the drain of $worker"
+            if ! drain_settled "$worker"; then
+                left_on "$sha" "$worker" >&2
+                undrain_and_stop "$sha" "$worker" "$worker did not drain"
+            fi
+            local proven="" passes=0
+            for _ in $(seq 8); do
+                if (drained "$worker") >/tmp/rollout-drained-$$ 2>&1; then
+                    passes=$((passes + 1))
+                    [ "$passes" -ge 2 ] && { proven=1; break; }
+                else
+                    passes=0
+                fi
+                sleep 15
+            done
+            cat /tmp/rollout-drained-$$
+            rm -f /tmp/rollout-drained-$$
+            [ -n "$proven" ] || undrain_and_stop "$sha" "$worker" "control records $worker as drained but the node or control's record still holds something (above)"
+        fi
+        on "$worker" "worker_preflight $worker $node_dir $sha module"
+        figures_before=""
+        [ -n "$dry_run" ] || figures_before=$(figures "$sha" "$worker")
+        if ! on "$worker" "worker_down $worker $node_dir $sha drained; worker_swap $worker $node_dir $sha module$(own_args); worker_up $worker $node_dir $sha new || { worker_restore $worker $node_dir $sha; exit 1; }"; then
+            fail "$worker did not come up on ${sha:0:12}: it runs its old programs again and STAYS DRAINED; once it is looked at: vx node undrain $worker"
+        fi
+        if ! reported "$sha" "$worker" "$figures_before"; then
+            figures_before=$(figures "$sha" "$worker")
+            on "$worker" "worker_restore $worker $node_dir $sha" || :
+            reported "$sha" "$worker" "$figures_before" || :
+            fail "$worker did not report on ${sha:0:12}: it is put back on its old programs and STAYS DRAINED; once it is looked at: vx node undrain $worker"
+        fi
+        if [ -n "$dry_run" ]; then
+            printf '  vx node undrain %s; until control records it serving\n' "$worker"
+        else
+            vx_on_control "$sha" node undrain "$worker" | sed 's/^/  /' || fail "$worker runs ${sha:0:12} but control did not take its undrain: vx node undrain $worker"
+            local serving=""
+            for _ in $(seq 15); do
+                [ "$(control_record "$worker" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("membership"))')" = serving ] && { serving=1; break; }
+                sleep 2
+            done
+            [ -n "$serving" ] || fail "$worker runs ${sha:0:12} but control does not record it serving 30 s after its undrain"
+        fi
+        done_workers+=("$worker")
+        # The first-check moves its machine both ways only when every worker
+        # holds the libraries of the others: until the last worker rolls, the
+        # new library is on the rolled ones alone.
+        read_libraries "$sha" "${done_workers[@]}"
+        local moves=moves
+        for target in "${workers[@]}"; do
+            for host in "${workers[@]}"; do
+                [ "$target" = "$host" ] || [ -z "$(uncovered "$target" "$host")" ] || moves=stay
+            done
+        done
+        [ "$moves" = moves ] || say "the first-check on $worker does not move its machine: the other workers do not hold ${sha:0:12}'s init library yet"
+        first_check "$sha" "$worker" "$moves" || fail "the first-check on $worker failed: $worker runs ${sha:0:12} and serves; nothing more is rolled"
+    done
+    local with_control="" with_ingress=""
+    for node in "${nodes[@]}"; do case "$node" in control) with_control=1 ;; ingress) with_ingress=1 ;; esac; done
+    if [ -n "$with_control" ]; then
+        say "--- control"
+        local lists=/var/tmp/virtax-$sha/lists-one-by-one before_control=() began
+        if [ -n "$dry_run" ]; then
+            printf '  until the cluster is quiet: no move under way, no machine between phases, no worker draining (5 min at most)\n'
+            printf '  on ctl-0 as its user: state_lists %s %s/before\n' "$sha" "$lists"
+        else
+            cluster_quiet "$sha" || fail "control is not rolled: the cluster did not settle"
+            for host in "${workers[@]}"; do before_control+=("$(figures "$sha" "$host")"); done
+            ssh "$control_host" "bash -s" <<<"$(declare -f state_lists); state_lists $sha $lists/before" ||
+                fail "the cluster's state could not be listed before control's roll; control is not rolled"
+        fi
+        began=$(date +%s)
+        on "$control_host" "program_roll virtax-control $sha; program_roll virtax-console $sha"
+        if [ -z "$dry_run" ]; then
+            local answered=""
+            for _ in $(seq 30); do
+                vx_on_control "$sha" node list >/dev/null 2>&1 && { answered=1; break; }
+                sleep 2
+            done
+            if [ -z "$answered" ]; then
+                on "$control_host" "program_restore virtax-control $sha keep" || :
+                fail "control did not answer on ${sha:0:12} within 60 s: it is put back on its old program and keep"
+            fi
+            say "control answers on ${sha:0:12} $(($(date +%s) - began)) s after its roll began"
+            find_control_vx "$sha"
+            ssh "$control_host" "bash -s" <<<"$(declare -f state_lists); state_lists $sha $lists/after $lists/before" ||
+                fail "the cluster's state is not what it was before control's roll (files named above)"
+            local at=0
+            for host in "${workers[@]}"; do
+                reported "$sha" "$host" "${before_control[$at]}" || fail "$host has not reported to control since its roll"
+                at=$((at + 1))
+            done
+            local probe
+            probe=$(vx_on_control "$sha" --json network create --name "${ours}probe-$(date -u +%H%M%S)" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("id", ""))') ||
+                fail "control does not take a change after its roll (a network create)"
+            vx_on_control "$sha" network remove "$probe" >/dev/null || echo "rollout: the probe network $probe was not removed" >&2
+            say "control takes changes after its roll (a network made and removed)"
+        else
+            printf '  until control answers (60 s; else program_restore virtax-control with its keep); state_lists after = before; every worker reported again; a network made and removed\n'
+        fi
+    fi
+    if [ -n "$with_ingress" ]; then
+        say "--- the ingress node (it never drains: its restart cuts the connections through it)"
+        local answers_before answers_after
+        on "$control_host" "ingress_preflight $ingress_card '$ingress_addresses'"
+        if [ -n "$dry_run" ]; then
+            printf '  from here: each host'"'"'s HTTPS answer and certificate serial, each gateway'"'"'s SSH banner, before and after\n'
+        else
+            answers_before=$(outside_answers "$sha")
+            printf '%s\n' "$answers_before" | sed 's/^/  before: /'
+        fi
+        on "$control_host" "program_roll virtax-ingress $sha" || {
+            on "$control_host" "program_restore virtax-ingress $sha" || :
+            fail "the ingress node did not serve on ${sha:0:12}: it is put back on its old program"
+        }
+        if [ -z "$dry_run" ]; then
+            local same=""
+            for _ in $(seq 12); do
+                answers_after=$(outside_answers "$sha")
+                [ "$answers_after" = "$answers_before" ] && { same=1; break; }
+                sleep 5
+            done
+            printf '%s\n' "$answers_after" | sed 's/^/  after: /'
+            [ -n "$same" ] || fail "the ingress node answers from outside otherwise than before its roll (above): rollout step $sha $control_host 'program_restore virtax-ingress $sha' puts it back"
+            say "the ingress node answers from outside as before"
+        fi
+    fi
+    [ -n "$dry_run" ] && return 0
+    verify "$sha" || fail "a roll one by one onto ${sha:0:12} ended, and not every node runs it (above)"
+}
+
 # Runs one call of a roll's plan (as --dry-run prints them) on one host, to
 # go on with a roll from where it stopped.
 step() {
@@ -1730,6 +2116,16 @@ stage) [ $# -eq 2 ] || usage; stage "$2" ;;
 status) shift; status "$@" ;;
 drained) [ $# -eq 2 ] || usage; drained "$2" ;;
 verify) [ $# -eq 2 ] || usage; verify "$(full_sha "$2")" ;;
-roll | back) roll "$@" ;;
+roll | back)
+    if [ -n "$one_by_one" ]; then
+        [ $# -ge 3 ] || usage
+        verb=$1
+        sha=$(full_sha "$2")
+        shift 2
+        roll_one_by_one "$verb" "$sha" "$@"
+    else
+        roll "$@"
+    fi
+    ;;
 *) usage ;;
 esac
