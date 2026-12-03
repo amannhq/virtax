@@ -262,6 +262,8 @@ impl Engine {
             "a volume is warm"
         );
         *slot = Some(Arc::clone(&disk));
+        drop(slot);
+        self.unfollow(volume);
         Ok(disk)
     }
 
