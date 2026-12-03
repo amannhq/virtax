@@ -252,3 +252,41 @@ async fn one_machines_receive_waiting_holds_up_no_other_machines_pages() {
         .expect("held");
     coming.end().await;
 }
+
+/// A disk let go for a switch, told with the places its live layer holds, is
+/// followed at once up to where it was let go, however far the other
+/// worker's view of the cluster is ahead of this one's: the places carried
+/// stand in for the view.
+#[tokio::test]
+async fn a_disk_let_go_with_its_places_is_followed_at_once_whatever_this_workers_view() {
+    let mut coming = coming().await;
+    let ahead = coming.local.position() + 1_000_000;
+    let asked = std::time::Instant::now();
+    let answer = tokio::time::timeout(
+        Duration::from_secs(1),
+        coming.client.pushed(crate::proto::PushedRequest {
+            machine: "m".into(),
+            volume: "m.root".into(),
+            through: 4 * PAGE,
+            at: ahead,
+            left: Some(crate::proto::DiskLeft {
+                live: "m.root.live".into(),
+                sequence: 0,
+                newest_slot: None,
+                newest_at: None,
+                held: vec![crate::proto::HeldPlace {
+                    pool: "storage-1".into(),
+                    at: 0,
+                }],
+            }),
+        }),
+    )
+    .await
+    .expect("answered before this worker's view could reach the other's")
+    .expect("followed")
+    .into_inner();
+    assert_eq!(answer.followed, 4 * PAGE);
+    assert!(asked.elapsed() < Duration::from_secs(1));
+    coming.stop.cancel();
+    coming.working.await.unwrap().unwrap();
+}
