@@ -313,11 +313,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         };
         let releasing = async {
             let released = self
-                .until(
+                .until_heard(
                     remaining(),
                     "its disks to be let go as they are",
                     |order| matches!(order, Order::Release(volume) if volumes.contains(volume)),
-                    |_, heard| {
+                    |heard| {
                         volumes
                             .iter()
                             .all(|volume| heard.released.contains_key(volume))
