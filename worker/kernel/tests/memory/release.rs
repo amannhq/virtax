@@ -1,6 +1,7 @@
-use virtax_host_module::Control;
+use virtax_host_module::{Control, PAGE, Pages};
+use virtax_machine::Bytes;
 
-use crate::common::{forgotten, freeze, frozen_layer, mapped, pages, removed};
+use crate::common::{Base, base_page, forgotten, freeze, frozen_layer, mapped, pages, removed};
 
 fn release(mapping: &crate::mapping::Mapping, first: u64, count: u64) -> u64 {
     mapping
@@ -70,4 +71,93 @@ fn a_released_range_of_a_machine_s_memory_gives_its_own_pages_back() {
     );
     removed(&control, vec![(frozen, mapping)]);
     forgotten(&control, [&shared]);
+}
+
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_page_given_back_after_it_was_read_is_told_written_again_and_reads_as_what_the_region_shows() {
+    const BELOW: u64 = 8;
+    const SIZE: u64 = 16;
+    let run = std::process::id();
+    let control = Control::open().expect("the host module is loaded");
+    let base = Base::imported(&control, "release-told", BELOW);
+    let (region, mapping) = mapped(
+        &control,
+        SIZE,
+        std::slice::from_ref(&base.layer),
+        &format!("release-told-{run}"),
+    );
+    for page in 0..SIZE {
+        mapping.write(page, 0x11);
+    }
+    let read = |into: &mut Vec<u8>| {
+        control
+            .read(
+                &region.name,
+                Pages {
+                    from: Bytes(0),
+                    size: Bytes(SIZE * PAGE),
+                },
+                into,
+            )
+            .expect("the module reads the region")
+            .expect("the region is there")
+    };
+    let told = control
+        .written(&region.name, Bytes(SIZE * PAGE))
+        .expect("the module tells the written pages")
+        .expect("the region is there");
+    assert_eq!(pages(&told), vec![(0, SIZE)]);
+    let mut first = vec![0u8; usize::try_from(SIZE * PAGE).expect("the test machine can do this")];
+    assert_eq!(read(&mut first), []);
+    assert!(first.chunks(PAGE as usize).all(|page| page[100] == 0x11));
+
+    assert_eq!(release(&mapping, 2, 1), 1);
+    assert_eq!(release(&mapping, 12, 1), 1);
+    let told = control
+        .written(&region.name, Bytes(SIZE * PAGE))
+        .expect("the module tells the written pages")
+        .expect("the region is there");
+    assert_eq!(
+        pages(&told),
+        vec![(2, 1), (12, 1)],
+        "the pages given back are told, and only they"
+    );
+    let mut second =
+        vec![0xffu8; usize::try_from(SIZE * PAGE).expect("the test machine can do this")];
+    let zeros = read(&mut second);
+    assert_eq!(
+        pages(&zeros),
+        vec![(12, 1)],
+        "a page no layer below has reads as zeros"
+    );
+    let page = |bytes: &[u8], index: u64| {
+        let at = usize::try_from(index * PAGE).expect("the test machine can do this");
+        bytes[at..at + PAGE as usize].to_vec()
+    };
+    assert_eq!(
+        page(&second, 2),
+        base_page(2),
+        "a page reads as the layer below has it"
+    );
+    assert_eq!(
+        page(&second, 2),
+        mapping.page(2),
+        "and as the machine sees it"
+    );
+    assert_eq!(mapping.page(12), vec![0u8; PAGE as usize].as_slice());
+    let told = control
+        .written(&region.name, Bytes(SIZE * PAGE))
+        .expect("the module tells the written pages")
+        .expect("the region is there");
+    assert_eq!(
+        pages(&told),
+        vec![],
+        "reading the pages back writes nothing"
+    );
+    println!(
+        "virtax-try: pages given back after a round read them are told written again and read as the region shows them"
+    );
+    removed(&control, vec![(region, mapping)]);
+    base.forgotten(&control);
 }
