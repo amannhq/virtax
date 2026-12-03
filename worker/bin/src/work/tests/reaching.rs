@@ -125,6 +125,9 @@ async fn a_move_asks_again_a_worker_it_moves_to_that_is_still_coming_up() {
         let comings = comings.clone();
         tokio::spawn(async move {
             while let Some(asking) = asked.recv().await {
+                let Some(asking) = super::took_packets(asking) else {
+                    continue;
+                };
                 if let crate::peers::Asked::Bring(coming) = asking.asked {
                     comings.lock().unwrap().push(coming);
                 }

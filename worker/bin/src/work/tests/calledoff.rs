@@ -83,6 +83,9 @@ impl CalledOff {
         let answering = tokio::spawn(async move {
             let mut never = Vec::new();
             while let Some(asking) = asked.recv().await {
+                let Some(asking) = super::took_packets(asking) else {
+                    continue;
+                };
                 match &asking.asked {
                     crate::peers::Asked::Bring(coming) if coming.handed_over => {
                         never.push(asking);

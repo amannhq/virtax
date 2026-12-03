@@ -92,6 +92,10 @@ pub(super) struct Handed {
     pub(super) state: Arc<State>,
     /// The phase each of worker-0's vmms says its machine is in, then.
     pub(super) phases: Vec<i32>,
+    /// Each time worker-1 was asked to take the machine's packets: the
+    /// request, and the phase of worker-0's vmm and how many times it had
+    /// saved the machine's state at that moment.
+    pub(super) redirects: Vec<(crate::proto::RedirectRequest, Option<i32>, usize)>,
 }
 
 /// Moves machine `m` from worker-0, whose vmm says it is built as `built`,
@@ -174,22 +178,73 @@ pub(super) async fn hand_over_ending(
     };
     let comings = Arc::new(Mutex::new(Vec::<crate::proto::Coming>::new()));
     let expected = Arc::new(Mutex::new(Vec::<Option<vmm::AsBuilt>>::new()));
+    let redirects = Arc::new(Mutex::new(Vec::new()));
+    let processes = Arc::new(FakeProcesses::default());
     let answering = {
-        let (comings, expected) = (comings.clone(), expected.clone());
+        let (comings, expected, redirects, processes) = (
+            comings.clone(),
+            expected.clone(),
+            redirects.clone(),
+            processes.clone(),
+        );
         tokio::spawn(async move {
             while let Some(asking) = asked.recv().await {
+                let mut answer = Ok(());
                 match asking.asked {
-                    crate::peers::Asked::Bring(coming) => comings.lock().unwrap().push(coming),
+                    crate::peers::Asked::Bring(coming) => {
+                        if coming.handed_over && coming.machine.contains("bring-refused") {
+                            answer = Err(String::from("the pool part is refused"));
+                        }
+                        comings.lock().unwrap().push(coming);
+                    }
                     crate::peers::Asked::Expect { built, .. } => {
                         expected.lock().unwrap().push(built);
                     }
+                    crate::peers::Asked::Redirect {
+                        request,
+                        redirected,
+                    } => {
+                        let (phase, saves) = processes
+                            .running
+                            .lock()
+                            .unwrap()
+                            .values()
+                            .find_map(|(_, vmm)| {
+                                let held = vmm.0.lock().unwrap();
+                                held.holding
+                                    .as_ref()
+                                    .filter(|(machine, _)| machine.id == request.machine)
+                                    .map(|(_, phase)| (Some(*phase), held.saves))
+                            })
+                            .unwrap_or((None, 0));
+                        let machine = request.machine.clone();
+                        redirects.lock().unwrap().push((request, phase, saves));
+                        let taken = if machine.contains("redirect-refused") {
+                            Err(String::from("no machine is on its way here"))
+                        } else if machine.contains("redirect-dropped") {
+                            crate::work::redirect::flips::said(format!(
+                                "worker-1: {machine} took its packets"
+                            ));
+                            Err(String::from("the answer was lost on the way"))
+                        } else {
+                            crate::work::redirect::flips::said(format!(
+                                "worker-1: {machine} took its packets"
+                            ));
+                            Ok(5)
+                        };
+                        let _ = redirected.send(taken);
+                    }
+                    crate::peers::Asked::Forget { machine, .. } => {
+                        crate::work::redirect::flips::said(format!(
+                            "worker-1: {machine} forgotten"
+                        ));
+                    }
                     _ => {}
                 }
-                let _ = asking.answer.send(Ok(()));
+                let _ = asking.answer.send(answer);
             }
         })
     };
-    let processes = Arc::new(FakeProcesses::default());
     let memory = FakeMemory::default();
     memory.0.lock().unwrap().written = vec![512 << 20, 1 << 20];
     let sockets = Sockets::default();
@@ -210,7 +265,10 @@ pub(super) async fn hand_over_ending(
                 cpus: 1,
                 memory: 64 * MIB,
                 boot: "root".into(),
-                nets: Vec::new(),
+                nets: match name.contains("net") {
+                    true => eth0("10.64.0.3"),
+                    false => Vec::new(),
+                },
             },
             boot: Boot::Kernel {
                 kernel: "/kernel".into(),
@@ -275,6 +333,15 @@ pub(super) async fn hand_over_ending(
     })
     .await
     .expect("the move ends");
+    if ends_on != "worker-1" {
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            let forgotten = format!("worker-1: {name} forgotten");
+            while !crate::work::redirect::flips::of(name).contains(&forgotten) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
     if ends_on == "worker-1" && name.starts_with("prepared") {
         let volume = format!("{name}.root");
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
@@ -315,12 +382,14 @@ pub(super) async fn hand_over_ending(
     answering.abort();
     let comings = comings.lock().unwrap().clone();
     let expected = expected.lock().unwrap().clone();
+    let redirects = redirects.lock().unwrap().clone();
     Handed {
         comings,
         expected,
         here,
         state: local.state(),
         phases,
+        redirects,
     }
 }
 

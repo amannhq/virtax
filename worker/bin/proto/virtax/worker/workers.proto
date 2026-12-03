@@ -21,6 +21,22 @@ service Workers {
   // How far a moving machine's disk is in the pool, as the worker it runs on
   // pushed it, so that this worker follows the disk's live layer ahead.
   rpc Pushed(PushedRequest) returns (PushedAnswer);
+  // A moving machine is held still on the worker it runs on: its packets come
+  // to this worker from now on and wait on the taps held for it, and its
+  // connections are carried here.
+  rpc Redirect(RedirectRequest) returns (RedirectAnswer);
+}
+
+message RedirectRequest {
+  string machine = 1;
+  string from = 2;
+  optional Connections connections = 3;
+  uint64 left_behind_ms = 4;
+}
+
+message RedirectAnswer {
+  string machine = 1;
+  uint64 redirected_us = 2;
 }
 
 message ExpectRequest {

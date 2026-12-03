@@ -78,6 +78,7 @@ fn knock(tap: &str, broadcast: &str) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds a machine ahead with KVM and a tap of the host: needs root, KVM, the tap VIRTAX_TRY_TAP and its subnet's broadcast address VIRTAX_TRY_TAP_BROADCAST"]
 async fn a_vmm_built_ahead_writes_nothing_into_the_machine_s_memory() {
+    virtax_program::logs();
     let directory = tempfile::tempdir().expect("a directory is made");
     let disk = directory.path().join("boot.img");
     std::fs::write(&disk, vec![0u8; 16 << 20]).expect("the disk is made");

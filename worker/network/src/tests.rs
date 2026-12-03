@@ -1226,6 +1226,63 @@ fn the_connections_of_a_machine_are_carried_to_the_worker_it_moves_to() {
             .connections(Ipv4Addr::new(10, 1, 2, 4))
             .expect("the connections of another machine");
         assert_eq!(elsewhere, Connections::default());
+
+        let other = Ipv4Addr::new(10, 1, 2, 4);
+        network
+            .carry(
+                &Connections {
+                    public: vec![PublicFlow {
+                        flow: Flow {
+                            machine: other,
+                            ..flow(81, Transport::Tcp)
+                        },
+                        ingress: INGRESS,
+                    }],
+                    outside: Vec::new(),
+                },
+                hour,
+            )
+            .expect("carried for another machine");
+        let forgotten = network
+            .forget_connections(machine)
+            .expect("the connections are forgotten");
+        assert_eq!(
+            forgotten, 4,
+            "the public flow, two left behind and one opened here"
+        );
+        assert_eq!(
+            network.connections(machine).expect("the connections"),
+            Connections::default(),
+            "a machine that does not come keeps nothing carried for it"
+        );
+        assert_eq!(
+            network
+                .connections(other)
+                .expect("the other's connections")
+                .public
+                .len(),
+            1,
+            "another machine's connections stay"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_tap_of_a_machine_on_its_way_holds_more_frames_a_queue() {
+    isolated("lengthen", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let name = tap("vx-lengthen");
+        network
+            .tap(&name, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        network.lengthen(&name, 10_000).expect("lengthened");
+        let shown = std::process::Command::new("ip")
+            .args(["-o", "link", "show", name.as_str()])
+            .output()
+            .expect("ip runs");
+        let shown = String::from_utf8_lossy(&shown.stdout);
+        assert!(shown.contains("qlen 10000"), "{shown}");
     });
 }
 

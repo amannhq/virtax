@@ -39,6 +39,13 @@ pub enum Asked {
     },
     /// How far a disk of a machine moving here is in the pool: answered once
     /// this worker has followed it there.
+    /// A moving machine is held still where it runs: its packets come here
+    /// from now on. Answered by a task of its own, never behind the machine's
+    /// other jobs.
+    Redirect {
+        request: wire::RedirectRequest,
+        redirected: oneshot::Sender<Result<u64, String>>,
+    },
     Pushed {
         request: wire::PushedRequest,
         followed: oneshot::Sender<Result<wire::PushedAnswer, String>>,
@@ -209,6 +216,30 @@ impl Workers for Peers {
             .map_err(|_| Status::unavailable("this worker stopped before the machine ran"))?
             .map_err(Status::failed_precondition)?;
         Ok(Response::new(wire::RunAnswer { machine, ran_us }))
+    }
+
+    async fn redirect(
+        &self,
+        request: Request<wire::RedirectRequest>,
+    ) -> Result<Response<wire::RedirectAnswer>, Status> {
+        let request = request.into_inner();
+        let machine = request.machine.clone();
+        let (redirected, answered) = oneshot::channel();
+        self.ask(Asked::Redirect {
+            request,
+            redirected,
+        })
+        .await?;
+        let redirected_us = answered
+            .await
+            .map_err(|_| {
+                Status::unavailable("this worker stopped before it took the machine's packets")
+            })?
+            .map_err(Status::failed_precondition)?;
+        Ok(Response::new(wire::RedirectAnswer {
+            machine,
+            redirected_us,
+        }))
     }
 
     async fn pushed(

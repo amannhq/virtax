@@ -86,6 +86,34 @@ fn attach(name: &str, multi: bool) -> io::Result<File> {
 }
 
 impl Queues {
+    /// Reads and drops every frame that waits unread in the queues, and says
+    /// how many there were: what the machine was sent and never received.
+    pub fn unread(&self) -> u64 {
+        let mut buffer = vec![0u8; 65_536 + 64];
+        let mut count = 0;
+        for queue in &self.0 {
+            let fd = queue.as_raw_fd();
+            // SAFETY: F_GETFL takes an open descriptor and returns its flags.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 {
+                continue;
+            }
+            // SAFETY: F_SETFL takes an open descriptor and plain flags.
+            if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+                continue;
+            }
+            while count < 1_000_000 {
+                // SAFETY: the buffer is valid for its length and outlives the call.
+                let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+                if read <= 0 {
+                    break;
+                }
+                count += 1;
+            }
+        }
+        count
+    }
+
     pub fn open(name: &str, wanted: usize) -> io::Result<Self> {
         if let Some(queue) = held().remove(name) {
             let mut queues = vec![queue];

@@ -69,6 +69,13 @@ impl crate::proto::workers_server::Workers for TakesPages {
         self.0.forget(request).await
     }
 
+    async fn redirect(
+        &self,
+        request: Request<crate::proto::RedirectRequest>,
+    ) -> Result<Response<crate::proto::RedirectAnswer>, Status> {
+        self.0.redirect(request).await
+    }
+
     async fn pages(
         &self,
         request: Request<Streaming<crate::proto::PageChunk>>,
@@ -165,6 +172,7 @@ mod overtaken;
 mod pages;
 mod pool;
 mod reaching;
+mod redirect;
 mod refused;
 mod regions;
 mod services;
@@ -422,6 +430,8 @@ struct Held {
     lost: Vec<String>,
     /// How the vmm says its machine is built, when it says.
     built: Option<vmm::AsBuilt>,
+    /// How many times its machine's state was saved.
+    saves: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -898,6 +908,7 @@ impl Vmm for FakeVmm {
     async fn save(&self, _: Request<vmm::SaveRequest>) -> Result<Response<vmm::Saved>, Status> {
         {
             let mut held = self.0.lock().unwrap();
+            held.saves += 1;
             if held
                 .holding
                 .as_ref()
@@ -5227,4 +5238,18 @@ async fn a_machine_carried_on_from_its_point_is_running_once_its_vmm_runs_it_tho
 
     bench.stop.cancel();
     bench.working.await.unwrap().unwrap();
+}
+
+/// Answers a stand-in worker's request to take a moving machine's packets as
+/// taken, and gives back every other request: for the tests of a move that
+/// look at something else.
+fn took_packets(asking: crate::peers::Asking) -> Option<crate::peers::Asking> {
+    match asking.asked {
+        crate::peers::Asked::Redirect { redirected, .. } => {
+            let _ = redirected.send(Ok(0));
+            let _ = asking.answer.send(Ok(()));
+            None
+        }
+        asked => Some(crate::peers::Asking { asked, ..asking }),
+    }
 }

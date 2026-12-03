@@ -199,6 +199,9 @@ async fn a_moving_machines_first_round_names_it_the_round_and_the_layer_its_page
         let comings = comings.clone();
         tokio::spawn(async move {
             while let Some(asking) = asked.recv().await {
+                let Some(asking) = super::took_packets(asking) else {
+                    continue;
+                };
                 if let crate::peers::Asked::Bring(coming) = asking.asked {
                     comings.lock().unwrap().push(coming);
                 }

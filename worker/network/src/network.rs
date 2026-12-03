@@ -218,6 +218,15 @@ impl Network {
         Ok(index)
     }
 
+    /// Lets each queue of tap `name` hold `frames` frames unread before it
+    /// drops what arrives: what a machine on its way waits for.
+    pub fn lengthen(&mut self, name: &TapName, frames: u32) -> Result<(), Error> {
+        let index = system::index(name.as_str()).ok_or_else(|| Error::NoTap(name.clone()))?;
+        self.netlink.set(index, Change::QueueLength(frames))?;
+        info!(tap = %name, frames, "the tap's queues hold more");
+        Ok(())
+    }
+
     pub fn untap(&mut self, name: &TapName) -> Result<(), Error> {
         if let Some(index) = system::index(name.as_str()) {
             let removed = table::<u32, maps::Tap>(&mut self.ebpf, names::TAPS)?.remove(&index);
@@ -380,6 +389,18 @@ impl Network {
         nets.insert(&address.octets(), &entry, 0).map_err(failed)?;
         info!(%address, ?place, at = at.0, "the net moved");
         Ok(())
+    }
+
+    /// Forgets every connection of the machine at `address` this worker
+    /// keeps: what was carried for a machine that does not come after all.
+    /// Says how many were forgotten.
+    pub fn forget_connections(&mut self, address: Ipv4Addr) -> Result<usize, Error> {
+        let machine = address.octets();
+        let forgotten = forget_in::<maps::Through>(&mut self.ebpf, names::FLOWS, machine)?
+            + forget_in::<u64>(&mut self.ebpf, names::OPENED, machine)?
+            + forget_in::<maps::Left>(&mut self.ebpf, names::LEFT, machine)?;
+        info!(%address, forgotten, "the connections carried for a machine are forgotten");
+        Ok(forgotten)
     }
 
     pub fn connections(&mut self, address: Ipv4Addr) -> Result<Connections, Error> {
@@ -906,6 +927,26 @@ fn entries_of<V: Pod>(
         }
     }
     Ok(found)
+}
+
+/// Removes every entry of map `name` that belongs to `machine`; says how many.
+fn forget_in<V: Pod>(
+    ebpf: &mut Ebpf,
+    name: &'static str,
+    machine: Address,
+) -> Result<usize, Error> {
+    let keys: Vec<maps::FlowKey> = entries_of::<V>(ebpf, name, machine)?
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    let mut table = table::<maps::FlowKey, V>(ebpf, name)?;
+    for key in &keys {
+        match table.remove(key) {
+            Ok(()) | Err(MapError::KeyNotFound) => {}
+            Err(source) => return Err(Error::Map { name, source }),
+        }
+    }
+    Ok(keys.len())
 }
 
 fn unpin(path: &Path) -> Result<(), Error> {
