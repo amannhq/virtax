@@ -3,6 +3,9 @@ use super::{
     stored, volume_at,
 };
 use proto::chain_layer::Is;
+use std::collections::HashSet;
+
+use super::pool::Quickly;
 
 struct Digest<'a> {
     hex: &'a str,
@@ -40,36 +43,51 @@ fn old_name(layer: &str) -> bool {
         .is_some_and(|(_, last)| !last.is_empty() && last.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-pub fn settle(state: &mut proto::State) {
-    let chains: Vec<(String, String)> = state
+/// The images' layers that some volume's chain names.
+fn named_images(state: &proto::State) -> HashSet<&str, Quickly> {
+    let layers: HashSet<&str, Quickly> = state
+        .images
+        .iter()
+        .map(|image| image.layer.as_str())
+        .collect();
+    state
         .volumes
         .iter()
-        .flat_map(|volume| {
-            volume
-                .chain
-                .iter()
-                .map(|layer| (volume.name.clone(), layer.layer.clone()))
+        .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.as_str()))
+        .filter(|layer| layers.contains(layer))
+        .collect()
+}
+
+/// The image layers to give a fresh name, each with whether it is an idle
+/// one to reset (else a stuck one whose volumes are moved to the new name).
+fn unsettled(state: &proto::State) -> Vec<(usize, bool)> {
+    let named = named_images(state);
+    state
+        .images
+        .iter()
+        .enumerate()
+        .filter_map(|(at, image)| {
+            let named = named.contains(image.layer.as_str());
+            let idle_reset = !named && (image.made || !image.maker.is_empty());
+            let stuck = named
+                && !image.made
+                && old_name(&image.layer)
+                && !super::pool::has_segments(state, &super::disk_layer(&image.layer))
+                && state.volumes.iter().all(|volume| {
+                    volume.chain.iter().all(|layer| layer.layer != image.layer)
+                        || state.making.iter().any(|making| making.disk == volume.name)
+                });
+            (idle_reset || stuck).then_some((at, idle_reset))
         })
-        .collect();
-    for at in 0..state.images.len() {
-        let image = &state.images[at];
-        let named = chains.iter().any(|(_, layer)| *layer == image.layer);
-        let idle_reset = !named && (image.made || !image.maker.is_empty());
-        let segments = super::pool::has_segments(state, &super::disk_layer(&image.layer));
-        let stuck = named
-            && !image.made
-            && old_name(&image.layer)
-            && !segments
-            && chains.iter().all(|(volume, layer)| {
-                *layer != image.layer || state.making.iter().any(|making| making.disk == *volume)
-            });
-        if !idle_reset && !stuck {
-            continue;
-        }
-        let Ok(digest) = Digest::parse(&image.digest) else {
+        .collect()
+}
+
+pub fn settle(state: &mut proto::State) {
+    for (at, idle_reset) in unsettled(state) {
+        let Ok(digest) = Digest::parse(&state.images[at].digest) else {
             continue;
         };
-        let old = image.layer.clone();
+        let old = state.images[at].layer.clone();
         let fresh = mint(&mut state.image_names, &digest.stem());
         let image = &mut state.images[at];
         image.layer.clone_from(&fresh);
@@ -93,24 +111,20 @@ pub fn settle(state: &mut proto::State) {
 }
 
 pub fn forget_unmade(state: &mut proto::State) {
-    let named: std::collections::HashSet<&str> = state
-        .volumes
-        .iter()
-        .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.as_str()))
-        .collect();
-    let making: std::collections::HashSet<&str> = state
+    let making: HashSet<&str, Quickly> = state
         .making
         .iter()
         .map(|making| making.digest.as_str())
         .collect();
+    let unsure = |image: &proto::ImageLayer| !image.made && !making.contains(image.digest.as_str());
+    if !state.images.iter().any(unsure) {
+        return;
+    }
+    let named = named_images(state);
     let keep: Vec<bool> = state
         .images
         .iter()
-        .map(|image| {
-            image.made
-                || named.contains(image.layer.as_str())
-                || making.contains(image.digest.as_str())
-        })
+        .map(|image| !unsure(image) || named.contains(image.layer.as_str()))
         .collect();
     let mut keeps = keep.into_iter();
     state.images.retain(|_| keeps.next().unwrap_or(true));

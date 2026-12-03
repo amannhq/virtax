@@ -258,8 +258,9 @@ fn generated(history: usize, pool: usize) -> proto::State {
     state
 }
 
-/// The median of `work` over enough runs to fill `budget`, at least five.
-fn median(budget: Duration, mut work: impl FnMut()) -> Duration {
+/// The fastest and the median of `work` over enough runs to fill `budget`,
+/// at least five.
+fn median(budget: Duration, mut work: impl FnMut()) -> (Duration, Duration) {
     let mut runs = Vec::new();
     let began = Instant::now();
     while runs.len() < 5 || (began.elapsed() < budget && runs.len() < 1_000) {
@@ -268,7 +269,7 @@ fn median(budget: Duration, mut work: impl FnMut()) -> Duration {
         runs.push(at.elapsed());
     }
     runs.sort();
-    runs[runs.len() / 2]
+    (runs[0], runs[runs.len() / 2])
 }
 
 fn micros(duration: Duration) -> String {
@@ -299,7 +300,7 @@ fn measure_apply_against_the_state_s_size() {
         change: Some(Change::LeaderElected(Default::default())),
     };
     println!(
-        "shape (history x pool): encoded bytes, volumes, layers over all chains, layers, points, taken, segments; then microseconds, median"
+        "shape (history x pool): encoded bytes, volumes, layers over all chains, layers, points, taken, segments; then microseconds, fastest and median"
     );
     for (history, pool) in shapes() {
         let mut state = generated(history, pool);
@@ -315,7 +316,7 @@ fn measure_apply_against_the_state_s_size() {
             state.taken.len(),
             state.segments.len(),
         );
-        let mut rows: Vec<(String, Duration)> = vec![(
+        let mut rows: Vec<(String, (Duration, Duration))> = vec![(
             String::from("apply, a change that does nothing (all passes)"),
             median(budget, || {
                 apply(&mut state, noop());
@@ -343,8 +344,8 @@ fn measure_apply_against_the_state_s_size() {
                 ))
             }),
         ));
-        for (name, took) in rows {
-            println!("  {name:<48} {:>9}", micros(took));
+        for (name, (fastest, middle)) in rows {
+            println!("  {name:<48} {:>9} {:>9}", micros(fastest), micros(middle));
         }
     }
 }
