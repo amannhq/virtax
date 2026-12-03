@@ -33,7 +33,9 @@
 #               module when that differs, seen to report, undrained and
 #               first-checked; then control once the cluster is quiet; then the
 #               ingress node, its outside answers compared. Only for a commit
-#               of the cluster build the nodes run. A worker that fails stays
+#               of the cluster build the nodes run. Machines labelled
+#               virtax.beside=yes are drained with the others (no --beside
+#               needed), each move's path and hold printed. A worker that fails stays
 #               drained on its old programs; one that does not drain is
 #               undrained, and no machine is ever stopped.
 #   --own=KEY=VALUE  set KEY to the TOML VALUE under [own] in each rolled
@@ -608,7 +610,7 @@ print("%s\tcontrol: membership %s" % ("yes" if r["membership"] == "drained" else
 for key, said in (("on", "machines placed on it"), ("moving", "machines moving to it"), ("volumes", "volumes it opened or still holds")):
     print("%s\tcontrol: %s: %d%s" % ("yes" if not r[key] else "NO", said, len(r[key]), listed(r[key])))
 layers = sorted(r["segment_layers"].items(), key=lambda kv: -kv[1])
-print("%s\tcontrol: pool segments it holds: %d%s" % ("yes" if r["segments"] == 0 else "WARN", r["segments"],
+print("%s\tcontrol: pool segments held by it (a sealed segment belongs to the pool and is not counted): %d%s" % ("yes" if r["segments"] == 0 else "WARN", r["segments"],
     "" if not layers else ", of layers: " + ", ".join("%s (%d)" % kv for kv in layers[:6]) + (" ..." if len(layers) > 6 else "")))
 ' "$record")
     local name count some held_taps="" left
@@ -1765,7 +1767,9 @@ cluster_now() {
 # control says now (CLUSTER, as cluster_now gives it): the cluster build of
 # SHA differs from one a node runs (until the cluster's rules exist, a change
 # of the cluster crate rolls all at once); a member is not alive or not
-# serving; machines this tool did not make run, without --beside; a worker to
+# serving; machines this tool did not make run, without --beside (a machine
+# labelled virtax.beside=yes is beside the roll on purpose: it is drained with
+# the others and needs no --beside); a worker to
 # roll has more machines than the others have room for, as control's
 # placement counts room (free memory, and memory given under the
 # overcommit, 2 when none is said).
@@ -1790,7 +1794,8 @@ for name, m in members.items():
     if m.get("membership", "serving") != "serving":
         print("%s %s is %s: a roll one by one starts with every worker serving" % (m.get("kind"), name, m.get("membership")))
 live = [x for x in machines if x.get("wanted") in ("running", "paused") or x.get("phase") in ("running", "paused")]
-others = [x for x in live if not (x.get("name") or "").startswith(ours)]
+beside_label = [x for x in live if (x.get("labels") or {}).get("virtax.beside") == "yes"]
+others = [x for x in live if not (x.get("name") or "").startswith(ours) and x not in beside_label]
 if others and not beside:
     print("%d machines this tool did not make run, and draining moves every one of them (--beside to go on anyway): %s" % (len(others), " ".join("%s@%s" % (x.get("name") or x["id"], x.get("on") or "-") for x in others[:12])))
 workers = [n for n, m in members.items() if m.get("kind") == "worker"]
@@ -1861,6 +1866,40 @@ for x in json.load(sys.stdin).get("machines", []):
         print("  %s  %s -> %s%s%s%s" % (x.get("name") or x["id"], x.get("phase"), x.get("wanted"),
             "  moving to " + x["moving"] if x.get("moving") else "", "  waits: " + x["waiting"] if x.get("waiting") else "",
             "  called off: " + json.dumps(x["calledOff"]) if x.get("calledOff") else ""))' "$worker" || :
+}
+
+# The machines labelled virtax.beside=yes that run on WORKER, one per line as
+# "id name" (CLUSTER as cluster_now gives it).
+beside_on() {
+    python3 -c '
+import json, sys
+c = json.loads(sys.argv[1])
+for x in c["machines"]:
+    if x.get("on") == sys.argv[2] and (x.get("labels") or {}).get("virtax.beside") == "yes" and (x.get("wanted") in ("running", "paused") or x.get("phase") in ("running", "paused")):
+        print(x["id"], x.get("name") or x["id"])' "$1" "$2"
+}
+
+# For each machine labelled virtax.beside=yes that ran on WORKER when its
+# drain began (BESIDE, as beside_on gave it), the worker it is on now and the
+# path and hold of its move, from WORKER's own lines since SINCE (WORKER's
+# clock): a switch with the time the machine was held still, or a point.
+beside_moves() {
+    local sha=$1 worker=$2 since=$3 beside=$4 id name lines on still held why
+    [ -n "$beside" ] || return 0
+    while read -r id name; do
+        on=$(vx_on_control "$sha" --json machine get "$id" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("on") or "-")' 2>/dev/null) || on="?"
+        lines=$(ssh "$worker" "sudo sed 's/\x1b\[[0-9;]*m//g' $node_dir/run/$worker/worker/worker.log | awk '\$1 >= \"$since\"' | grep -F '$id'") || lines=""
+        still=$(grep -F "the move's switch, step by step" <<<"$lines" | grep -o 'still_us=[0-9]*' | tail -n 1 | cut -d= -f2)
+        held=$(grep -F "the move's switch, step by step" <<<"$lines" | grep -o 'held_us=[0-9]*' | tail -n 1 | cut -d= -f2)
+        if grep -qF 'the move switches through a point' <<<"$lines"; then
+            why=$(grep -F 'the move switches through a point' <<<"$lines" | grep -o 'why=.*' | tail -n 1 | cut -c5-160)
+            say "beside the roll: $name ($id) moved $worker -> $on through a POINT (${why:-why not logged})"
+        elif [ -n "$still" ] || [ -n "$held" ]; then
+            say "beside the roll: $name ($id) moved $worker -> $on by a switch, held still $(awk -v us="${still:-$held}" 'BEGIN { printf "%.1f", us / 1000 }') ms"
+        else
+            say "beside the roll: $name ($id) is on $on; $worker logged no switch and no point for it since $since"
+        fi
+    done <<<"$beside"
 }
 
 # Undrains WORKER after a step that did not go on, and stops the roll.
@@ -1968,11 +2007,17 @@ roll_one_by_one() {
             printf '  vx node drain %s; until control records it drained (3 min with no machine leaving, 15 min in all: then undrain and stop)\n' "$worker"
             printf '  rollout drained %s, twice 15 s apart, within 2 min (any proof failing: undrain and stop; never rmmod, never a signal to a vmm)\n' "$worker"
         else
+            local beside since_drain
+            beside=$(beside_on "$(cluster_now "$sha")" "$worker") || beside=""
+            since_drain=$(ssh "$worker" date -u +%Y-%m-%dT%H:%M:%S)
+            [ -z "$beside" ] || say "beside the roll on $worker, drained by a live move with the others: $(cut -d' ' -f2- <<<"$beside" | tr '\n' ' ')"
             vx_on_control "$sha" node drain "$worker" | sed 's/^/  /' || fail "control did not take the drain of $worker"
             if ! drain_settled "$worker"; then
+                beside_moves "$sha" "$worker" "$since_drain" "$beside"
                 left_on "$sha" "$worker" >&2
                 undrain_and_stop "$sha" "$worker" "$worker did not drain"
             fi
+            beside_moves "$sha" "$worker" "$since_drain" "$beside"
             local proven="" passes=0
             for _ in $(seq 8); do
                 if (drained "$worker") >/tmp/rollout-drained-$$ 2>&1; then
