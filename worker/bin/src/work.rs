@@ -2054,25 +2054,6 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .remove(id);
     }
 
-    /// Waits until `done` holds of this node's view of the cluster and of
-    /// what the storage server said; the view is made again each time the
-    /// cluster changes, so a wait that needs only what was heard takes
-    /// [`Shared::until_heard`] instead.
-    async fn until(
-        &self,
-        patience: Duration,
-        what: &str,
-        of: impl Fn(&Order) -> bool,
-        done: impl Fn(&State, &Heard) -> bool,
-    ) -> anyhow::Result<()> {
-        let heard = &self.parts.link.heard;
-        self.waiting(patience, what, of, Wakes::AlsoOnTheCluster, || {
-            let state = self.parts.cluster.state();
-            heard.read(|heard| done(&state, heard))
-        })
-        .await
-    }
-
     /// Waits until `done` holds of what the storage server said, without
     /// this node's view of the cluster: it wakes only when the storage server
     /// says something, and makes no view.
@@ -2088,6 +2069,41 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             heard.read(&done)
         })
         .await
+    }
+
+    /// Waits until `done` holds of what the storage server said and of what
+    /// the cluster says, asked through [`Cluster`]'s questions: it wakes when
+    /// either changes and makes no view of the cluster.
+    async fn until_cluster(
+        &self,
+        patience: Duration,
+        what: &str,
+        of: impl Fn(&Order) -> bool,
+        done: impl Fn(&Heard) -> bool,
+    ) -> anyhow::Result<()> {
+        let heard = &self.parts.link.heard;
+        self.waiting(patience, what, of, Wakes::AlsoOnTheCluster, || {
+            heard.read(&done)
+        })
+        .await
+    }
+
+    /// Whether the cluster has every layer of `layers` whole in the pool.
+    fn whole(&self, layers: &[MemoryLayerName]) -> bool {
+        layers.iter().all(|layer| {
+            self.parts
+                .cluster
+                .memory_layer(layer)
+                .is_some_and(|found| found.whole)
+        })
+    }
+
+    /// Whether the cluster has `point` taken.
+    fn taken(&self, point: &PointId) -> bool {
+        self.parts
+            .cluster
+            .point_facts(point)
+            .is_some_and(|found| found.taken)
     }
 
     async fn waiting(
@@ -3843,15 +3859,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     self.parts.link.order(Order::Save(layer.clone()));
                 }
             }
-            self.until(
+            self.until_cluster(
                 SAVING,
                 "its merged layer of memory to be in the pool",
                 |order| matches!(order, Order::Save(layer) if unsaved.contains(layer)),
-                |state, _| {
-                    unsaved
-                        .iter()
-                        .all(|layer| state.memory.get(layer).is_some_and(|found| found.whole))
-                },
+                |_| self.whole(&unsaved),
             )
             .await?;
         }
@@ -4013,19 +4025,19 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// Waits, at most [`HANDED`], until this worker's view of the cluster
     /// shows `done`; the machine `id` says meanwhile that it waits for
     /// `what`.
-    async fn in_view(
+    async fn in_cluster(
         &self,
         id: Option<&MachineId>,
         what: &str,
-        done: impl Fn(&State) -> bool,
+        done: impl Fn() -> bool,
     ) -> anyhow::Result<()> {
-        if done(&self.parts.cluster.state()) {
+        if done() {
             return Ok(());
         }
         if let Some(id) = id {
             waiting::says(id, waiting::Source::Worker, format!("it waits for {what}"));
         }
-        self.until(HANDED, what, |_| false, |state, _| done(state))
+        self.until_cluster(HANDED, what, |_| false, |_| done())
             .await
     }
 
@@ -4033,10 +4045,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// storage server that answers that it is not whole yet is asked again,
     /// for [`HANDED`] at most.
     async fn fetch_whole(&self, id: Option<&MachineId>, point: &PointId) -> anyhow::Result<Saved> {
-        self.in_view(id, "its point's state to be in the pool", |state| {
-            state
-                .points
-                .get(point)
+        self.in_cluster(id, "its point's state to be in the pool", || {
+            self.parts
+                .cluster
+                .point_facts(point)
                 .is_some_and(|found| found.kept_in_pool)
         })
         .await?;
@@ -4062,11 +4074,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     ) -> anyhow::Result<()> {
         let node = self.node();
         let memory = Arc::clone(&self.parts.memory);
-        self.in_view(id, "its memory to be in the pool", |state| {
-            layers.iter().all(|layer| match state.memory.get(layer) {
-                Some(found) => found.here.contains(&node) || found.whole,
-                None => memory.held(layer).is_ok(),
-            })
+        self.in_cluster(id, "its memory to be in the pool", || {
+            layers
+                .iter()
+                .all(|layer| match self.parts.cluster.memory_layer(layer) {
+                    Some(found) => found.here.contains(&node) || found.whole,
+                    None => memory.held(layer).is_ok(),
+                })
         })
         .await?;
         let shared = Arc::clone(&self.shared);
@@ -4167,15 +4181,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             self.parts.link.order(Order::Bring(ordered));
         }
         let brought = self
-            .until(
+            .until_cluster(
                 BRINGING,
                 "its memory to come from the pool",
                 |order| matches!(order, Order::Bring(brought) if brought.iter().any(|layer| names.contains(layer))),
-                |state, _| {
+                |_| {
                     names.iter().all(|layer| {
-                        state
-                            .memory
-                            .get(layer)
+                        self.parts
+                            .cluster
+                            .memory_layer(layer)
                             .is_some_and(|found| found.here.contains(&node))
                     })
                 },
@@ -4205,11 +4219,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let mut prepared = None;
         let from = match &wanted.from {
             Some(point) => {
-                self.in_view(Some(id), &format!("point {point} to be taken"), |state| {
-                    state
-                        .points
-                        .get(point)
-                        .is_some_and(|found| found.taken.is_some())
+                self.in_cluster(Some(id), &format!("point {point} to be taken"), || {
+                    self.taken(point)
                 })
                 .await
                 .with_context(|| {
@@ -4959,11 +4970,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             matches!(order, Order::Save(layer) if layers.contains(layer))
                 || matches!(order, Order::Keep { point: kept, .. } if *kept == point)
         };
-        let kept = |state: &State, heard: &Heard| {
+        let kept = |heard: &Heard| {
             heard.kept.contains(&point)
-                || state
-                    .points
-                    .get(&point)
+                || self
+                    .parts
+                    .cluster
+                    .point_facts(&point)
                     .is_some_and(|found| found.kept_in_pool)
         };
         let shared = Arc::clone(&self.shared);
@@ -4972,15 +4984,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             id,
             unless_stopped(
                 &self.stopping,
-                self.until(
+                self.until_cluster(
                     SAVING,
                     "its memory and state to be in the pool",
                     ordered,
-                    |state, heard| {
+                    |heard| {
                         layers.iter().all(|layer| {
-                            heard.saved.contains(layer)
-                                || state.memory.get(layer).is_some_and(|held| held.whole)
-                        }) && kept(state, heard)
+                            heard.saved.contains(layer) || self.whole(std::slice::from_ref(layer))
+                        }) && kept(heard)
                     },
                 ),
             ),
@@ -5007,16 +5018,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 id,
                 unless_stopped(
                     &self.stopping,
-                    self.until(
+                    self.until_cluster(
                         SAVING,
                         "the cluster to agree that its memory and state are in the pool",
                         ordered,
-                        |state, heard| {
-                            layers
-                                .iter()
-                                .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
-                                && kept(state, heard)
-                        },
+                        |heard| self.whole(&layers) && kept(heard),
                     ),
                 ),
                 || String::from(
@@ -5301,14 +5307,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         };
         let moved_on = self
-            .until(
+            .until_cluster(
                 MOVING_ON,
                 "the worker the machine moved to to run it",
                 |_| false,
-                |state, _| {
-                    state.machines.get(id).is_some_and(|machine| {
-                        machine.on.as_ref() == Some(to) && machine.phase == wanted.wanted
-                    })
+                |_| {
+                    self.parts
+                        .cluster
+                        .placed_where(id)
+                        .is_some_and(|(on, phase)| {
+                            on.as_ref() == Some(to) && phase == wanted.wanted
+                        })
                 },
             )
             .await;
@@ -5437,16 +5446,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 )
             })??;
             last = Some((collected, sent, ready_us, still.elapsed()));
-            self.until(
+            self.until_cluster(
                 at_most.saturating_sub(still.elapsed()),
                 "its point to be taken in the cluster",
                 |_| false,
-                |state, _| {
-                    state
-                        .points
-                        .get(point)
-                        .is_some_and(|found| found.taken.is_some())
-                },
+                |_| self.taken(point),
             )
             .await
             .with_context(|| {
@@ -5458,19 +5462,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         } else {
             saying(
                 id,
-                self.until(
+                self.until_cluster(
                     at_most.saturating_sub(still.elapsed()),
                     "its memory and state to be in the pool",
                     |order| {
                         matches!(order, Order::Save(layer) if layers.contains(layer))
                             || matches!(order, Order::Keep { point: kept, .. } if kept == point)
                     },
-                    |state, heard| {
-                        layers
-                            .iter()
-                            .all(|layer| state.memory.get(layer).is_some_and(|held| held.whole))
-                            && heard.kept.contains(point)
-                    },
+                    |heard| self.whole(&layers) && heard.kept.contains(point),
                 ),
                 || format!("it is held still while its memory and state are saved in the pool: {}", progress()),
             )

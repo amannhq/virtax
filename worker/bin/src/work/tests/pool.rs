@@ -23,6 +23,7 @@ use crate::state::{AnyLayer, PIECE, Stretch};
 
 mod held_back;
 mod pile;
+mod questions;
 mod switch_barrier;
 
 const PATIENCE: Duration = Duration::from_secs(120);

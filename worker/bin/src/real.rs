@@ -1281,6 +1281,48 @@ impl Cluster for Real {
         self.view_of(&self.views, light)
     }
 
+    fn memory_layer(&self, layer: &MemoryLayerName) -> Option<crate::cluster::MemoryFacts> {
+        let light = self.cluster.repository().merged_light();
+        light
+            .layers
+            .iter()
+            .find(|stored| {
+                matches!(layer_name(stored.layer.as_ref()), Some(AnyLayer::Memory(name)) if name == *layer)
+            })
+            .map(|stored| crate::cluster::MemoryFacts {
+                whole: stored.whole,
+                here: stored.here.iter().map(|node| node.as_str().into()).collect(),
+            })
+    }
+
+    fn point_facts(&self, point: &PointId) -> Option<crate::cluster::PointFacts> {
+        let light = self.cluster.repository().merged_light();
+        let carrier = light
+            .carried
+            .get(point.0.as_str())
+            .map_or(point.0.as_str(), String::as_str);
+        let taken = light.taken.iter().find(|taken| taken.point == carrier);
+        let known = taken.is_some() || light.points.iter().any(|found| found.id == point.0);
+        known.then(|| crate::cluster::PointFacts {
+            taken: taken.is_some_and(|taken| taken.taken.is_some()),
+            kept_in_pool: taken.is_some_and(|taken| taken.kept),
+        })
+    }
+
+    fn placed_where(&self, id: &MachineId) -> Option<(Option<NodeName>, Phase)> {
+        let light = self.cluster.repository().merged_light();
+        light
+            .machines
+            .iter()
+            .find(|placed| placed.id == id.0)
+            .map(|placed| {
+                (
+                    placed.on.as_deref().map(NodeName::from),
+                    phase(placed.phase),
+                )
+            })
+    }
+
     fn granted_to(&self, layer: &AnyLayer) -> Vec<Placed> {
         let granted = self.granted.lock().expect("the grants are not poisoned");
         granted.to.get(layer).map_or_else(Vec::new, |places| {
