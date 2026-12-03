@@ -164,7 +164,7 @@ run_kept() {
         systemctl stop "$unit" 2>/dev/null || :
         systemctl reset-failed "$unit" 2>/dev/null || :
         systemd-run --quiet --unit="$unit" --collect \
-            -p Restart=always -p RestartSec=2 -p KillMode=process -p "TimeoutStopSec=${stop_within:-15}" \
+            -p Restart=always -p RestartSec=2 -p KillMode=process -p "TimeoutStopSec=${stop_within:-60}" \
             -p StandardInput=null -p "StandardOutput=append:$log" -p "StandardError=append:$log" \
             --setenv=VIRTAX_LOG="${VIRTAX_LOG:-info}" -- "$@"
         systemctl show -p MainPID --value "$unit" >"$pidfile"
