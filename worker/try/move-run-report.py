@@ -13,6 +13,7 @@ Targets come from the environment: RUN_HELD_TARGET_MS (100), RUN_BIGDISK_TARGET_
 (2000), RUN_KNOWN (more known ERROR/WARN patterns, regular expressions joined by |).
 """
 
+import json
 import os
 import re
 import sys
@@ -176,7 +177,14 @@ def redirect_lines(pass_dir, label):
             if num(value) is not None:
                 figures.setdefault(key, []).append(num(value))
     if not figures:
-        return [f"  [{label}] the judge read no redirect line (a build before it, or a judge before this one)"]
+        for line in read(os.path.join(pass_dir, "still-lines.txt")).splitlines():
+            if "packets go to the worker it moves to" in line:
+                for key in ("redirect_us", "told_us", "taken_us", "flows"):
+                    m = re.search(r"\b%s=(\d+)" % key, line)
+                    if m:
+                        figures.setdefault(key, []).append(float(m.group(1)))
+    if not figures:
+        return [f"  [{label}] no redirect line read (a build before it)"]
     return [f"  [{label}] medians over {max(len(v) for v in figures.values())} moves: "
             + " ".join(f"{k}={median(v):.0f}" for k, v in figures.items())]
 
@@ -400,6 +408,74 @@ def exec_lines(pass_dir, label):
     return out
 
 
+def stall_lines(pass_dir, label):
+    """Every round that stalled and was sent again, with its move and what the move did next: switched (its
+    packets went to the other worker) or was called off, and why."""
+    names = {}
+    for script in ("judge", "flows", "pg"):
+        directory = notes(pass_dir, script)
+        for file in os.listdir(directory) if os.path.isdir(directory) else []:
+            if file.endswith(".id"):
+                names[read(os.path.join(directory, file)).strip()] = file[:-3]
+    events = []
+    for line in read(os.path.join(pass_dir, "still-lines.txt")).splitlines():
+        worker, _, text = line.partition("\t")
+        ident = re.search(r"\bid=(mch_[0-9a-f]+)", text)
+        if not ident:
+            continue
+        to = re.search(r"\bto=(\S+)", text)
+        if "a round of the move stalled" in text:
+            kind = "stalled"
+        elif "packets go to the worker it moves to" in text:
+            kind = "switched"
+        elif "the move is called off" in text:
+            kind = "called off"
+        else:
+            continue
+        events.append((text.split()[0], ident.group(1), worker, to.group(1) if to else "?", kind, text))
+    events.sort()
+    out = []
+    for n, (at, ident, worker, to, kind, text) in enumerate(events):
+        if kind != "stalled":
+            continue
+        round_ = re.search(r"\bround=(\d+)", text)
+        then = next(((k, t) for a, i, w, _, k, t in events[n + 1:] if i == ident and k != "stalled"), None)
+        if then is None:
+            outcome = "nothing after it in the window"
+        elif then[0] == "switched":
+            outcome = "then SWITCHED"
+        else:
+            outcome = "then CALLED OFF: " + re.sub(r".*the move is called off: ", "", then[1]).split(" id=")[0]
+        why = re.sub(r".*sent again on fresh ones: ", "", text).split(" id=")[0][:160]
+        out.append(f"  [{label}] {at} {names.get(ident, ident)} {worker}>{to} round {round_.group(1) if round_ else '?'} "
+                   f"stalled and was sent again ({why}); {outcome}")
+    return out or [f"  [{label}] no round stalled"]
+
+
+def bigdisk_lines(pass_dir, label):
+    """judge-bigdisk's disk read back with its writer paused: before its first move, after each move, and every
+    chunk after the last."""
+    directory = notes(pass_dir, "judge")
+    files = sorted((f for f in os.listdir(directory) if f.startswith("bigdisk-verify-")) if os.path.isdir(directory) else [],
+                   key=lambda f: os.path.getmtime(os.path.join(directory, f)))
+    out = []
+    for file in files:
+        lines = read(os.path.join(directory, file)).splitlines()
+        last = lines[-1] if lines else "{}"
+        try:
+            said = json.loads(last)
+        except ValueError:
+            said = {}
+        what = file[len("bigdisk-verify-"):-len(".jsonl")].replace("-", " ")
+        if said.get("paused") is not True:
+            out.append(f"  [{label}] after {what}: WRITER NOT SEEN PAUSED, not read: {last[:200]}")
+            continue
+        out.append(f"  [{label}] after {what}: {said.get('checked')} chunks read, bad {said.get('bad')}"
+                   f" (through the cache only {said.get('bad_through_the_cache_only')}), writer paused at rewrite "
+                   f"{said.get('rewrites_when_paused')}" + ("  <-- BAD CHUNKS LISTED IN " + file if said.get("bad") else ""))
+    return out or [f"  [{label}] no read-back (a judge before #730, or no judge-bigdisk)"]
+
+
 def census(pass_dir):
     known = {name: 0 for name, _ in KNOWN}
     other = {}
@@ -465,12 +541,20 @@ def report(directory):
                 ("taking the state", state_lines),
                 ("connections across the moves", silence_lines), ("taps", tap_lines),
                 ("differing pages (must be zero)", differ_lines),
-                ("called off", called_off_lines), ("execs refused as 'no such machine' after a move", exec_lines), ("ERROR and WARN not on the known list", census_lines)]
+                ("called off", called_off_lines), ("rounds that stalled and were sent again", stall_lines),
+                ("judge-bigdisk's disk read back, writer paused", bigdisk_lines),
+                ("execs refused as 'no such machine' after a move", exec_lines), ("ERROR and WARN not on the known list", census_lines)]
+    compare = os.environ.get("RUN_COMPARE", "")
+    compared = {"the redirect at the hold (judge)", "the switch's steps", "the arrival's steps",
+                "the disks' three figures", "taking the state", "held still per machine"}
     for title, lines in sections:
         out.append("")
         out.append(f"-- {title}")
         for p in ps:
             out.extend(lines(os.path.join(directory, p), p[5:]))
+        if compare and title in compared and os.path.isdir(compare):
+            for p in passes(compare):
+                out.extend(lines(os.path.join(compare, p), "earlier " + os.path.basename(compare.rstrip("/")) + " " + p[5:]))
     for p in ps:
         pd = os.path.join(directory, p)
         for script, program in SCRIPTS:
