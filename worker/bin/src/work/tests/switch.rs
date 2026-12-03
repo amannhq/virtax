@@ -331,6 +331,7 @@ async fn a_moving_machines_disk_is_followed_from_round_0_and_handed_over_where_i
             sequence: 7,
             newest_slot: Some(1),
             newest_at: Some(4096),
+            held: Vec::new(),
         }),
         "the live layer, its next batch and its newest checkpoint, as released"
     );

@@ -571,3 +571,132 @@ fn a_released_volume_is_given_up_by_a_drop_and_never_frozen() {
     scribble(&mut model, &warmed, 16, 100);
     model.check(&warmed);
 }
+
+/// A worker's view of the cluster that does not name some places yet, as a
+/// view behind the grants another worker reported.
+struct Behind {
+    inner: Arc<View>,
+    hidden: Mutex<Vec<(PoolName, u64)>>,
+}
+
+impl Cluster for Behind {
+    fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>> {
+        let (record, mut segments) = self.inner.volume(volume)?;
+        let hidden = self.hidden.lock().expect("hidden");
+        segments.retain(|segment| !hidden.contains(&(segment.on.clone(), segment.at)));
+        Ok((record, segments))
+    }
+
+    fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        self.inner.segment(layer)
+    }
+
+    fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
+        self.inner.layer(layer)
+    }
+
+    fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        self.inner.state(point)
+    }
+
+    fn tell(&self, told: Told) {
+        self.inner.tell(told);
+    }
+}
+
+/// The places the worker that writes a live layer names as it lets it go
+/// are read by the worker following it, whose view does not have them yet:
+/// it reads up to where the layer was let go and takes it over from there,
+/// every byte as written. A place named that is not the layer's is passed
+/// over; without the places named, the follower stops where its view does.
+#[test]
+fn a_follower_behind_the_grants_reads_on_from_the_places_the_writer_named() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 1, 100);
+    disk.flush().expect("a flush");
+    let behind = Arc::new(Behind {
+        inner: place.record.view("worker-1"),
+        hidden: Mutex::new(Vec::new()),
+    });
+    let destination = Engine::new(EngineConfig {
+        node: NodeName::from("worker-1"),
+        local: place.dir.path().join("worker-1"),
+        pools: HashMap::from([(
+            PoolName::from("pool-a"),
+            Arc::clone(&place.pool) as Arc<dyn PoolIo>,
+        )]),
+        chunk: place.chunk,
+        segment: place.segment,
+        cluster: Arc::clone(&behind) as Arc<dyn Cluster>,
+        pieces: virtax_storage::engine::PIECES,
+    })
+    .expect("an engine");
+    let first = destination
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("a follow");
+    overwrite(&mut model, &disk, 2, 3 * MIB);
+    disk.flush().expect("a flush");
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    let pool = std::fs::File::open(place.dir.path().join("pool")).expect("the pool's file");
+    let log_ordinal = |at: u64| -> Option<u64> {
+        use std::os::unix::fs::FileExt;
+        let mut block = vec![0u8; 4096];
+        pool.read_exact_at(&mut block, at).ok()?;
+        let layer_len = usize::from(u16::from_le_bytes([block[40], block[41]]));
+        let log = &block[..4] == b"VXSG" && block[6] == 1 && &block[48..48 + layer_len] == b"v-0";
+        log.then(|| {
+            u64::from(u32::from_le_bytes([
+                block[8], block[9], block[10], block[11],
+            ]))
+        })
+    };
+    let unseen: Vec<(PoolName, u64)> = released
+        .held
+        .iter()
+        .filter(|(_, at)| {
+            log_ordinal(*at).is_some_and(|ordinal| ordinal > first.at / place.segment)
+        })
+        .cloned()
+        .collect();
+    assert!(
+        !unseen.is_empty(),
+        "the log reached segments past where it was first followed"
+    );
+    behind.hidden.lock().expect("hidden").extend(unseen);
+    let short = destination
+        .follow(&volume, Some(released.tail.end))
+        .expect("a follow");
+    assert!(
+        short.at < released.tail.end,
+        "without the places named, it stops where its view does: {short:?} {:?}",
+        released.tail
+    );
+    let mut named = released.held.clone();
+    named.push((PoolName::from("pool-a"), 0));
+    let followed = destination
+        .follow_carrying(&volume, Some(released.tail.end), &named)
+        .expect("a follow with the places named");
+    assert_eq!(
+        (followed.at, followed.seq),
+        (released.tail.end, released.tail.seq),
+        "read exactly up to where it was let go"
+    );
+    switched(&place, "v-0", "worker-0", "worker-1");
+    behind.hidden.lock().expect("hidden").clear();
+    let taken = destination
+        .take_over(&volume, &released.tail)
+        .expect("a take over, once the view has the switch and the grants before it");
+    model.check(&taken);
+    source.give_up_volume(&volume).expect("given up");
+    destination.stop();
+    source.stop();
+}

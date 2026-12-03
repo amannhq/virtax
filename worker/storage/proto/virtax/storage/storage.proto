@@ -431,6 +431,12 @@ message OrderFollow {
 message OrderFollowTo {
   string volume = 1;
   uint64 through = 2;
+  // Places of the pool the worker that writes the live layer said its log
+  // holds, as it let the layer go: read for the layer's segments before this
+  // worker's view of the cluster has their grants. Only a segment whose own
+  // header names the layer is taken from them; the cluster's view decides
+  // the rest, as without them.
+  repeated Segment held = 3;
 }
 
 // Open a followed volume here, its live layer still live, from where the

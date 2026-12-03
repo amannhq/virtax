@@ -306,6 +306,7 @@ async fn a_switched_machine_s_disk_handed_over_is_taken_over_and_not_warmed() {
                 sequence: 0,
                 newest_slot: None,
                 newest_at: None,
+                ..Default::default()
             }),
         })
         .await
@@ -374,6 +375,7 @@ async fn a_disk_not_read_up_to_where_it_was_let_go_is_refused_and_warmed_whole_a
                 sequence: 3,
                 newest_slot: None,
                 newest_at: None,
+                ..Default::default()
             }),
         })
         .await;
@@ -393,5 +395,50 @@ async fn a_disk_not_read_up_to_where_it_was_let_go_is_refused_and_warmed_whole_a
         );
         assert!(here.warmed.len() > warmed_before, "{:?}", here.warmed);
     }
+    coming.end().await;
+}
+
+/// Where the worker a machine moves from let a disk go comes with the places
+/// its log holds there, and the disk is read up to there with them: the
+/// storage server here reads them before this worker's view has the grants.
+#[tokio::test]
+async fn a_disk_let_go_is_read_on_with_the_places_its_writer_named() {
+    let mut coming = coming_built(Some(built())).await;
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    coming
+        .client
+        .pushed(crate::proto::PushedRequest {
+            machine: "m".into(),
+            volume: "m.root".into(),
+            through: 4096,
+            at: 0,
+            left: Some(crate::proto::DiskLeft {
+                live: "m.root.live".into(),
+                sequence: 0,
+                held: vec![
+                    crate::proto::HeldPlace {
+                        pool: "storage-1".into(),
+                        at: 64 << 20,
+                    },
+                    crate::proto::HeldPlace {
+                        pool: "storage-2".into(),
+                        at: 128 << 20,
+                    },
+                ],
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("the disk is read up to where it was let go");
+    let followed_with = coming.here.lock().unwrap().followed_with.clone();
+    assert_eq!(
+        followed_with.last(),
+        Some(&vec![
+            ("storage-1".to_owned(), 64 << 20),
+            ("storage-2".to_owned(), 128 << 20)
+        ]),
+        "read on with the places named: {followed_with:?}"
+    );
     coming.end().await;
 }

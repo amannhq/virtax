@@ -266,6 +266,16 @@ message DiskLeft {
   // wrote whole.
   optional uint32 newest_slot = 3;
   optional uint64 newest_at = 4;
+  // Every place of the pool the live layer's log holds, as the worker it
+  // leaves let it go: the follower here reads them before its view of the
+  // cluster has their grants. A worker that does not know this field
+  // follows as before, from its view alone.
+  repeated HeldPlace held = 5;
+}
+
+message HeldPlace {
+  string pool = 1;
+  uint64 at = 2;
 }
 
 message PushedAnswer {

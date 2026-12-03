@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::super::EngineError;
-use super::super::cluster::{AnyLayer, LayerName, PoolName, Segment, VolumeName};
+use super::super::cluster::{AnyLayer, LayerName, NodeName, PoolName, Segment, Use, VolumeName};
 use super::super::disk::{Chain, Disk};
 use super::super::format::{BLOCK_U64, tag};
 use super::super::layer::{
@@ -60,6 +60,11 @@ struct Following {
     log: BTreeMap<u32, PoolPlace>,
     checkpoint: BTreeMap<u32, PoolPlace>,
     known: BTreeSet<(PoolName, u64)>,
+    /// Places the worker that writes the live layer said its log holds as it
+    /// let the layer go, that this worker's view of the cluster does not
+    /// name yet: read as the layer's until the view names them, and then as
+    /// the view says. Only what a place's own header says is taken from it.
+    carried: BTreeSet<(PoolName, u64)>,
 }
 
 impl Follower {
@@ -73,6 +78,38 @@ impl Follower {
 }
 
 impl Following {
+    /// Takes up `places` the writer named, and lets go of every carried place
+    /// the view now names, for this layer or another: the view decides those.
+    fn carry(&mut self, places: &[(PoolName, u64)], segments: &[Segment]) {
+        let named: BTreeSet<(&PoolName, u64)> = segments
+            .iter()
+            .filter(|segment| segment.layer().is_some())
+            .map(|segment| (&segment.on, segment.at))
+            .collect();
+        self.carried.extend(places.iter().cloned());
+        self.carried.retain(|(on, at)| !named.contains(&(on, *at)));
+    }
+
+    /// The view's segments, with each carried place as a segment of `live`
+    /// held by `writer`.
+    fn with_carried(
+        &self,
+        live: &LayerName,
+        writer: &NodeName,
+        segments: &[Segment],
+    ) -> Vec<Segment> {
+        let mut all = segments.to_vec();
+        all.extend(self.carried.iter().map(|(on, at)| Segment {
+            on: on.clone(),
+            at: *at,
+            usage: Use::Held {
+                by: writer.clone(),
+                layer: AnyLayer::Disk(live.clone()),
+            },
+        }));
+        all
+    }
+
     fn followed(&self) -> Followed {
         Followed {
             at: self.replay.at,
@@ -130,6 +167,21 @@ impl Engine {
         volume: &VolumeName,
         through: Option<u64>,
     ) -> Result<Followed, EngineError> {
+        self.follow_carrying(volume, through, &[])
+    }
+
+    /// As [`Engine::follow`], with `carried`: the places the worker that
+    /// writes the live layer said its log holds as it let the layer go, read
+    /// for the layer's segments before this worker's view has their grants.
+    /// A carried place is read only for what its own header says (a segment
+    /// of another layer or place is passed over), and each batch is taken
+    /// only when its tag, sequence and checksum are the layer's, as always.
+    pub fn follow_carrying(
+        &self,
+        volume: &VolumeName,
+        through: Option<u64>,
+        carried: &[(PoolName, u64)],
+    ) -> Result<Followed, EngineError> {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
@@ -163,6 +215,7 @@ impl Engine {
                         log,
                         checkpoint,
                         known,
+                        carried: BTreeSet::new(),
                     }),
                 });
                 tracing::info!(%volume, %live, frozen = record.chain.frozen.len(), "a volume open on another worker is followed here");
@@ -186,6 +239,13 @@ impl Engine {
                 Err(error) => return Err(error),
             }
         }
+        following.carry(carried, &segments);
+        let segments = match &record.open {
+            Some(writer) if writer != &self.shared.pools.node => {
+                following.with_carried(&live, writer, &segments)
+            }
+            _ => segments,
+        };
         self.learn(&live, following, &segments)?;
         self.catch_up(&live, following, through, &segments)?;
         let followed = following.followed();
@@ -242,7 +302,14 @@ impl Engine {
         }
         let mut guard = follower.state();
         let following: &mut Following = &mut guard;
-        let (_, segments) = self.shared.cluster.volume(volume)?;
+        let (record, segments) = self.shared.cluster.volume(volume)?;
+        following.carry(&[], &segments);
+        let segments = match &record.open {
+            Some(writer) if writer != &self.shared.pools.node => {
+                following.with_carried(&tail.live, writer, &segments)
+            }
+            _ => segments,
+        };
         for (at, name) in follower.frozen.iter().enumerate() {
             if following.frozen[at].is_none() {
                 following.frozen[at] = Some(self.frozen_layer(name, &segments)?);
