@@ -400,6 +400,29 @@ pub(super) fn still_for(held: Duration, ran_ago_us: u64) -> u64 {
         .saturating_sub(ran_ago_us)
 }
 
+/// This worker's own mapping of a coming machine's memory, through which its
+/// pages were laid, let go when this is dropped. A machine carried on from
+/// what came straight keeps it until it runs here, and it is let go on a
+/// thread of its own: unmapping takes time that grows with the pages mapped
+/// (about 95 ms for 2 GiB on staging), and is then no part of the switch.
+struct Mapped {
+    memory: Arc<dyn Memory>,
+    name: String,
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        let memory = Arc::clone(&self.memory);
+        let name = std::mem::take(&mut self.name);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || memory.unmap(&name));
+            }
+            Err(_) => memory.unmap(&name),
+        }
+    }
+}
+
 /// Microseconds from `from` to `to`, below zero when `to` came first.
 fn signed_us(from: Instant, to: Instant) -> i64 {
     let us = |duration: Duration| i64::try_from(duration.as_micros()).unwrap_or(i64::MAX);
@@ -3092,7 +3115,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// The regions and the state of a machine whose last came straight, taken
     /// out of what was made for its pages, for its carry-on here.
-    async fn last_here(&self, id: &MachineId) -> Option<(Saved, Vec<HeldRegion>, Prepared)> {
+    async fn last_here(
+        &self,
+        id: &MachineId,
+    ) -> Option<(Saved, Vec<HeldRegion>, Prepared, Mapped)> {
         let mut told = {
             let receiving = self.receiving.lock().await;
             let found = receiving.get(id)?;
@@ -3110,8 +3136,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             )),
         };
         let received = self.receiving.lock().await.remove(id)?;
-        self.parts.memory.unmap(&memory_name(id));
-        Some((received.state?, received.regions, prepared))
+        let mapped = Mapped {
+            memory: Arc::clone(&self.parts.memory),
+            name: memory_name(id),
+        };
+        Some((received.state?, received.regions, prepared, mapped))
     }
 
     /// The regions a machine carried on here is made of, with what its pages
@@ -4395,6 +4424,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let seen = Instant::now();
         let mut adopted = None;
         let mut prepared = None;
+        let mut mapped: Option<Mapped> = None;
         let from = match &wanted.from {
             Some(point) => {
                 self.in_cluster(Some(id), &format!("point {point} to be taken"), || {
@@ -4415,7 +4445,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         anyhow!("it starts from point {point}, which has not been taken yet")
                     })?;
                 match self.last_here(id).await {
-                    Some((last, regions, ready)) => {
+                    Some((last, regions, ready, mapping)) => {
+                        mapped = Some(mapping);
                         taken.state = last;
                         adopted = Some(self.adopt(id, wanted, regions)?);
                         prepared = Some(ready);
@@ -4432,8 +4463,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let _landed = Landed(Arc::clone(&self.shared.landing), id.clone());
         let mut switched = None;
         if wanted.from.is_none()
-            && let Some((last, regions, ready)) = self.last_here(id).await
+            && let Some((last, regions, ready, mapping)) = self.last_here(id).await
         {
+            mapped = Some(mapping);
             tracing::info!(%id, "the machine was switched here with no point: it is carried on from what came straight");
             adopted = Some(self.adopt(id, wanted, regions)?);
             prepared = Some(ready);
@@ -4542,6 +4574,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     regions: held.regions.iter().map(HeldRegion::region).collect(),
                 });
                 tracing::info!(%id, "the machine runs");
+                drop(mapped.take());
                 Ok(())
             }
             Err(error) => {
