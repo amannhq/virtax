@@ -13,7 +13,11 @@
 #   2. ra-a moves to WORKER_B and is captured (point ra-point); RA_MORE_GIB (1) more is written the same way.
 #   3. The cluster's record of ra-a's two volumes is read from control's kept state (restart-alone-records.py).
 #   4. WORKER_B's program is started again (sudo systemctl restart RA_UNIT, never the storage unit), then WORKER_A's;
-#      each time the test waits until the worker found its machines again, then RA_AFTER (120) s more.
+#      each time the test waits until the worker found its machines again, then RA_AFTER (120) s more. From 10 s
+#      before each restart to the end of its window ra-a also runs the load writer beside the slow writer: up to
+#      RA_LOAD_MB (20) 1 MiB writes a second to the data disk, each fsynced and timed, into the part of the disk
+#      after the checksummed pieces (so it needs pool segments); its bytes are not in the final compare. The worker
+#      ra-a runs on must grant at least one segment in each window, and no single write may take over RA_STALL s.
 #   5. Over each restart and RA_AFTER after it (by byte offsets taken before it and by time, never a whole log):
 #      both workers' and both storage servers' logs and control's, counted by kind (see the table). Every 5 s
 #      through both restarts `vx node list` must show every node alive, serving and on the control's build. The
@@ -23,7 +27,8 @@
 #      writer's last line must hold at least the counter it had said before the stop. Everything ra- is removed
 #      (RA_KEEP=1 keeps it).
 # PASS: no record changed, no node stopped following, no stall over RA_STALL, no line of the kinds counted in a
-# restart's window, every checksum equal. The table, then PASS or FAIL.
+# restart's window, segments granted in each window where ra-a runs, no load write over RA_STALL, every checksum
+# equal. The tables, then PASS or FAIL.
 #
 # usage: restart-alone [WORKER_A] [WORKER_B]        (worker-0 and worker-1 unless given)
 # needs: vx (VX=...), jq, ssh with sudo -n to both workers, ssh to the control host. vx runs here with VIRTAX_API
@@ -31,7 +36,7 @@
 # RA_CONTROL (ctl-0): the control host; RA_STATE (/var/tmp/virtax-control/ctl-0/control/state.sqlite) and
 # RA_CONTROL_LOG (/var/tmp/virtax-control/ctl-0.log) on it. RA_UNIT (virtax-worker-%s, %s the worker's name).
 # RA_IMAGE (docker.io/library/alpine:3.20), RA_DATA_GIB (8), RA_FIRST_GIB (4), RA_MORE_GIB (1), RA_AFTER (120),
-# RA_STALL (3), RA_WAIT (300 s for a stop, start, move or a worker to find its machines), RA_KEEP=1.
+# RA_STALL (3), RA_LOAD_MB (20), RA_WAIT (300 s for a stop, start, move or a worker to find its machines), RA_KEEP=1.
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -50,11 +55,12 @@ first=$((${RA_FIRST_GIB:-4} * 16))
 more=$((${RA_MORE_GIB:-1} * 16))
 after=${RA_AFTER:-120}
 stall=${RA_STALL:-3}
+load_mb=${RA_LOAD_MB:-20}
 wait_for=${RA_WAIT:-300}
 records=$(cat "$here/restart-alone-records.py")
 state=$(mktemp -d /tmp/restart-alone.XXXXXX)
 began=$(date -u +%Y-%m-%dT%H:%M:%S)
-touch "$state/made" "$state/failures" "$state/pieces" "$state/windows.tsv" "$state/nodes.tsv"
+touch "$state/made" "$state/failures" "$state/pieces" "$state/windows.tsv" "$state/nodes.tsv" "$state/load-windows"
 
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 failed() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >>"$state/failures"; say "FAILURE: $*"; }
@@ -178,8 +184,14 @@ watch_nodes() {
 # Restarts WORKER's program alone and waits until it found its machines again (ra-a, when ra-a is on it; else the
 # host service it adopts), then AFTER s; the window is counted.
 restart_worker() {
-    local worker=$1 unit since found_at log offset until
+    local worker=$1 unit since found_at log offset until ra_on
     unit=$(printf "$unit_of" "$worker")
+    ra_on=$(placed "$ra" | cut -d' ' -f2)
+    inside "echo \$((\$(date +%s) + $((wait_for + after + 120)))) restart-$worker >/ra-load-until; sync" 30 >/dev/null ||
+        failed "$worker: the load writer is not started in ra-a"
+    echo "restart-$worker $ra_on" >>"$state/load-windows"
+    say "the load writer runs in ra-a on $ra_on; restarting in 10 s"
+    sleep 10
     offsets >"$state/offsets-$worker"
     log=$([ "$worker" = "$a" ] && echo "$a_worker_log" || echo "$b_worker_log")
     offset=$(awk -F'\t' -v h="$worker" '$1 == h && $2 == "worker" { print $4 }' "$state/offsets-$worker")
@@ -207,6 +219,7 @@ restart_worker() {
     echo "$worker $since $found_at" >>"$state/restarts"
     sleep "$after"
     until=$(stamp)
+    inside 'echo 0 - >/ra-load-until; sync' 30 >/dev/null || failed "$worker: the load writer is not stopped in ra-a"
     count_window "restart $worker" "$state/offsets-$worker" "$since" "$until"
 }
 
@@ -257,9 +270,13 @@ data=$(json disk create --name ra-data "${data_gib}G" | jq -r '.id // empty')
 [ -n "$boot" ] && [ -n "$data" ] || { say "ra-a's disks are not made"; exit 2; }
 vx disk wait "$boot" >/dev/null && vx disk wait "$data" >/dev/null || { say "ra-a's disks are not ready"; exit 2; }
 volumes=("$boot" "$data")
+load_from=$(((first + more) * 64 + 64))
+load_span=$((data_gib * 1024 - load_from))
+[ "$load_span" -ge 1024 ] || { say "the data disk leaves ${load_span} MiB after the pieces for the load writer; it needs 1024"; exit 2; }
+load='d=; k=0; last=0; c=0; while :; do u=0; w=-; [ -f /ra-load-until ] && read u w </ra-load-until; now=$(date +%s); [ "$now" = "$last" ] || { last=$now; c=0; }; if [ "$now" -lt "${u:-0}" ] && [ $c -ge '$load_mb' ]; then sleep 0.05; elif [ "$now" -lt "${u:-0}" ]; then c=$((c + 1)); if [ ! -b "$d" ]; then for b in /sys/block/*; do [ "$(cat $b/size 2>/dev/null)" = '$((data_gib << 21))' ] && d=/dev/${b##*/}; done; fi; o=$(('$load_from' + k % '$load_span')); k=$((k + 1)); t0=$(cut -d" " -f1 /proc/uptime); dd if=/dev/urandom of=$d bs=1M count=1 seek=$o conv=notrunc,fsync 2>/dev/null; r=$?; t1=$(cut -d" " -f1 /proc/uptime); echo "$w $t0 $t1 $r" >>/ra-load.log; else sleep 1; fi; done'
 writer='f=/ra-writer.log; i=$(tail -n 1 $f 2>/dev/null | cut -d" " -f1); i=${i:-0}; while :; do i=$((i + 1)); echo "$i $(cut -d" " -f1 /proc/uptime) $(date +%s)" >>$f; sync $f 2>/dev/null || sync; sleep 1; done'
 made=$(json machine create --name ra-a --on "$a" --cpus 2 --memory 2G --net "eth0=$network" --block "data=$data" \
-    --when-it-ends restart --command sh --command=-c --command "$writer" "$boot" 2>&1)
+    --when-it-ends restart --command sh --command=-c --command "($load) & $writer" "$boot" 2>&1)
 ra=$(jq -r '.id // empty' <<<"$made" 2>/dev/null)
 [ -n "$ra" ] || { say "ra-a is not made: $(tr '\n' ' ' <<<"$made" | cut -c1-300)"; exit 2; }
 echo "machine $ra" >>"$state/made"
@@ -308,6 +325,19 @@ for volume in "${volumes[@]}"; do
     fi
 done
 
+# The load writer's writes in each window, and the grants where ra-a ran.
+inside 'cat /ra-load.log' 120 | grep -E '^restart-[^ ]+ [0-9.]+ [0-9.]+ [0-9]+$' >"$state/load"
+while read -r window ra_on; do
+    read -r n longest rate bad <<<"$(awk -v w="$window" '$1 == w { n++; d = $3 - $2; if (d > max) max = d; if (!s || $2 < s) s = $2; if ($3 > e) e = $3; if ($4 != 0) bad++ }
+        END { printf "%d %.2f %.1f %d\n", n, max, (e > s ? n * 1.048576 / (e - s) : 0), bad }' "$state/load")"
+    granted=$(awk -F'\t' -v w="restart ${window#restart-}" -v l="$ra_on worker" '$1 == w && $2 == l { print $7 }' "$state/windows.tsv")
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$window" "$ra_on" "$n" "$rate" "$longest" "$bad" "${granted:-?}" >>"$state/load.tsv"
+    [ "$n" -gt 0 ] || failed "$window: the load writer wrote nothing"
+    [ "$bad" -eq 0 ] || failed "$window: $bad load writes failed"
+    awk -v x="$longest" -v s="$stall" 'BEGIN { exit !(x > s) }' && failed "$window: a load write took $longest s"
+    [[ "${granted:-}" =~ ^[0-9]+$ ]] && [ "$granted" -ge 1 ] || failed "$window: $ra_on granted ${granted:-no} segments while ra-a wrote"
+done <"$state/load-windows"
+
 # 7. Stop, start, back to WORKER_A, and every piece read again.
 last_said=$(inside 'tail -n 1 /ra-writer.log' 30 | tail -n 1 | awk '{ print $1 }')
 stopped_at=$(date +%s)
@@ -339,6 +369,11 @@ echo
 {
     printf 'window\tlog\tfreeze refused\tnot warm here\treports pile up\tgrant trouble\tgranted\twaited on bound\ttoo large\tother ERROR\n'
     cut -f1-10 "$state/windows.tsv"
+} | column -t -s $'\t'
+echo
+{
+    printf 'load window\tra-a on\twrites\tMB/s\tlongest write s\tfailed writes\tgranted there\n'
+    cat "$state/load.tsv" 2>/dev/null
 } | column -t -s $'\t'
 echo
 printf '%-34s %s\n' "volume" "live layer before -> after (layers)"
