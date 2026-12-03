@@ -120,6 +120,56 @@ fn the_same_files_make_the_same_image_once() {
     assert_ne!(assets.image(cache.path()).expect("made"), first);
 }
 
+/// Sets the times of every entry under `root`, `root` itself included, to
+/// `seconds` after the epoch and `nanos` more.
+fn touched(root: &Path, seconds: u64, nanos: u32) {
+    let at = std::time::UNIX_EPOCH + std::time::Duration::new(seconds, nanos);
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let kind = fs::symlink_metadata(&path).expect("metadata").file_type();
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            for entry in fs::read_dir(&path).expect("a directory") {
+                pending.push(entry.expect("an entry").path());
+            }
+        }
+        fs::File::open(&path)
+            .expect("opened")
+            .set_times(fs::FileTimes::new().set_modified(at).set_accessed(at))
+            .expect("times set");
+    }
+}
+
+/// Two workers given the same files at different times, as a rollout copies
+/// them, make the same assets byte for byte and under the same name.
+#[test]
+fn the_same_files_copied_at_different_times_make_the_same_image_under_the_same_name() {
+    let early = tempfile::tempdir().expect("a directory");
+    let late = tempfile::tempdir().expect("a directory");
+    sample(early.path());
+    sample(late.path());
+    touched(early.path(), 1_764_771_092, 846_213_783);
+    touched(late.path(), 1_764_771_533, 435_858_769);
+    let (early_cache, early_image) = image_of(&[early.path().to_path_buf()]);
+    let (late_cache, late_image) = image_of(&[late.path().to_path_buf()]);
+    assert_eq!(
+        fs::read(&early_image).expect("read"),
+        fs::read(&late_image).expect("read"),
+        "the same files make the same image, whenever they came"
+    );
+    let names = |cache: &Path| -> Vec<_> {
+        let mut names: Vec<_> = fs::read_dir(cache.join("seen"))
+            .expect("the seen images")
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(early_cache.path()), names(late_cache.path()));
+}
+
 #[test]
 fn a_later_directory_wins_a_clash() {
     let first = tempfile::tempdir().expect("a directory");
