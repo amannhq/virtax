@@ -28,8 +28,8 @@ use virtax_control_api::cluster::cluster_server::{Cluster, ClusterServer};
 use virtax_control_api::cluster::{
     DiskReady, DrainRequest, Event, EventsRequest, LeadershipAnswer, LeadershipRequest,
     MachineCalledOff, MachinePhase, NodeAnswer, NodeRequest, NodesAnswer, NodesRequest,
-    PointFailed, PoolAnswer, PoolHandedTo, PoolRequest, PoolVolumeSeen, VersionAnswer,
-    VersionRequest, event, machine_called_off, node_answer,
+    PointFailed, PoolAnswer, PoolHandedTo, PoolRequest, PoolVolumeSeen, Raise, RaiseWaitsFor,
+    VersionAnswer, VersionRequest, event, machine_called_off, node_answer,
 };
 use virtax_control_api::disk::disk_server::{Disk, DiskServer};
 use virtax_control_api::disk::{
@@ -115,6 +115,20 @@ impl Cluster for Answers {
         Ok(Response::new(VersionAnswer {
             build: "b-1".to_owned(),
             differing: vec!["w-2".to_owned(), "i-1".to_owned()],
+            rules: 1,
+            raise: Some(Raise {
+                to: 2,
+                waits_for: vec![
+                    RaiseWaitsFor {
+                        node: "w-2".to_owned(),
+                        applies: Some(virtax_cluster::proto::Applies { from: 1, to: 1 }),
+                    },
+                    RaiseWaitsFor {
+                        node: "i-1".to_owned(),
+                        applies: None,
+                    },
+                ],
+            }),
         }))
     }
 

@@ -1,5 +1,14 @@
 pub const BUILD: &str = env!("VIRTAX_CLUSTER_BUILD");
 
+/// The rules this build can apply changes by, oldest to newest.
+pub const APPLIES: proto::Applies = proto::Applies { from: 1, to: 1 };
+
+/// The rules `state` names; a state from before there were numbered rules
+/// names none, and is at the first.
+pub fn rules_of(state: &proto::State) -> u32 {
+    state.rules.max(1)
+}
+
 pub mod apply;
 pub mod configuration;
 pub mod heard;
@@ -10,6 +19,7 @@ pub mod proposer;
 pub mod raft;
 pub mod replica;
 pub mod repository;
+pub mod rules;
 mod sizes;
 mod traced;
 

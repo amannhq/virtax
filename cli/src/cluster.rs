@@ -68,6 +68,7 @@ struct Row {
     placement: Option<&'static str>,
     health: Option<&'static str>,
     build: Option<String>,
+    applies: Option<model::Applies>,
     cpus: Option<u32>,
     memory: Option<u64>,
     memory_in_use: Option<u64>,
@@ -116,6 +117,7 @@ fn control_row(control: &model::Control) -> Row {
         placement: None,
         health: None,
         build: control.build.clone(),
+        applies: control.applies,
         cpus: None,
         memory: None,
         memory_in_use: None,
@@ -152,6 +154,7 @@ fn member_row(member: &model::Member) -> Row {
         placement: placement(member),
         health: health(member),
         build: member.build.clone(),
+        applies: member.applies,
         cpus: member.cpus.filter(|_| kind == Kind::Worker),
         memory: member.memory_total.filter(|_| kind == Kind::Worker),
         memory_in_use: member.memory_in_use.filter(|_| kind == Kind::Worker),
@@ -195,6 +198,17 @@ fn build(node: &Row) -> Shown {
     node.build.as_deref().map_or(Shown::None, Shown::from)
 }
 
+/// Nothing when the node has not said what it applies; the one number when
+/// it applies the same rules as oldest and newest; otherwise the oldest, a
+/// dash and the newest, as in 3-4.
+fn rules(applies: Option<model::Applies>) -> Shown {
+    match applies {
+        None => Shown::None,
+        Some(applies) if applies.from == applies.to => applies.to.to_string().into(),
+        Some(applies) => format!("{}-{}", applies.from, applies.to).into(),
+    }
+}
+
 fn node_table(nodes: &[Row]) -> View {
     View::Table(Table {
         headings: vec![
@@ -205,6 +219,7 @@ fn node_table(nodes: &[Row]) -> View {
             "PLACEMENT",
             "HEALTH",
             "BUILD",
+            "RULES",
         ],
         rows: nodes
             .iter()
@@ -217,6 +232,7 @@ fn node_table(nodes: &[Row]) -> View {
                     shown(node.placement),
                     shown(node.health),
                     build(node),
+                    rules(node.applies),
                 ]
             })
             .collect(),
@@ -264,6 +280,7 @@ fn node_item(node: &Row) -> View {
             ),
             ("Overcommit", node.overcommit.clone().into()),
             ("Build", build(node)),
+            ("Applies rules", rules(node.applies)),
         ],
     })
 }
@@ -620,6 +637,25 @@ fn version(answer: &api::VersionAnswer) -> View {
             answer.differing.join(", ")
         )));
     }
+    lines.push(View::Text(format!(
+        "It applies changes by rules {}.",
+        answer.rules.max(1)
+    )));
+    if let Some(raise) = &answer.raise {
+        let waiting: Vec<String> = raise
+            .waits_for
+            .iter()
+            .map(|one| match one.applies {
+                Some(applies) => format!("{}, which applies up to {}", one.node, applies.to),
+                None => format!("{}, which has not said what it applies", one.node),
+            })
+            .collect();
+        lines.push(View::Text(format!(
+            "A raise to rules {} waits for: {}.",
+            raise.to,
+            waiting.join("; ")
+        )));
+    }
     View::Column(lines)
 }
 
@@ -704,5 +740,21 @@ impl Cluster {
             Ok::<u8, crate::failure::Failure>(0)
         };
         interruptible(streamed).await.unwrap_or(Ok(INTERRUPTED))
+    }
+}
+
+#[cfg(test)]
+mod rules_shown_tests {
+    use super::*;
+
+    #[test]
+    fn rules_show_nothing_unsaid_one_number_or_oldest_dash_newest() {
+        let shown = |applies| match rules(applies) {
+            Shown::One(one) => one,
+            other => format!("{other:?}"),
+        };
+        assert_eq!(shown(None), "None");
+        assert_eq!(shown(Some(model::Applies { from: 3, to: 3 })), "3");
+        assert_eq!(shown(Some(model::Applies { from: 3, to: 4 })), "3-4");
     }
 }

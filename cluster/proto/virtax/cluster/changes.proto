@@ -711,9 +711,16 @@ message RangeHeld {
   repeated virtax.machine.PortRange only = 5;
 }
 
+// The rules a build can apply changes by: every one from `from` to `to`.
+message Applies {
+  uint32 from = 1;
+  uint32 to = 2;
+}
+
 message Built {
   string node = 1;
   string build = 2;
+  Applies applies = 3;
 }
 
 message Capacity {

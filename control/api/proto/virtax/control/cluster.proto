@@ -3,6 +3,7 @@ syntax = "proto3";
 package virtax.control.cluster;
 
 import "google/protobuf/timestamp.proto";
+import "virtax/cluster/changes.proto";
 import "virtax/cluster/cluster.proto";
 import "virtax/machine/machine.proto";
 
@@ -86,6 +87,24 @@ message VersionRequest {}
 message VersionAnswer {
   string build = 1;
   repeated string differing = 2;
+  // The rules the cluster applies changes by now.
+  uint32 rules = 3;
+  // There while some node's build applies newer rules than the agreed ones
+  // and others hold the raise back.
+  optional Raise raise = 4;
+}
+
+message Raise {
+  // The newest rules that the build of some node applies.
+  uint32 to = 1;
+  // The nodes that cannot apply those rules, or have not said that they can.
+  repeated RaiseWaitsFor waits_for = 2;
+}
+
+message RaiseWaitsFor {
+  string node = 1;
+  // What its build applies; not there when the node has not said.
+  optional virtax.cluster.Applies applies = 2;
 }
 
 message LeadershipRequest {}

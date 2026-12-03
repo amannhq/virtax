@@ -22,6 +22,7 @@ pub fn here(from: &NodeName, config: &IngressConfig) -> HereRequest {
         }),
         build: virtax_cluster::BUILD.to_owned(),
         held: None,
+        applies: Some(virtax_cluster::APPLIES),
     }
 }
 
