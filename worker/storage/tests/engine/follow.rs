@@ -278,3 +278,51 @@ fn a_volume_no_longer_followed_keeps_nothing_here() {
         "nothing of the live layer is kept by the follower"
     );
 }
+
+fn left_at(place: &Place, live: &str, end: u64, sequence: u64) {
+    let mut state = place.record.state.lock().expect("record");
+    if let Some(volume) = state.volumes.get_mut(&VolumeName::from("v")) {
+        volume.left = Some(virtax_storage::engine::LiveLeft {
+            layer: LayerName::from(live),
+            end,
+            sequence,
+        });
+    }
+}
+
+#[test]
+fn a_worker_restarted_after_a_take_over_opens_the_disk_from_the_pool_only_with_all_that_was_left() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 11, 300);
+    let destination = place.worker("worker-1");
+    destination.follow(&volume, None).expect("a follow");
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    left_at(&place, "v-0", released.tail.end, released.tail.seq);
+    destination
+        .take_over(&volume, &released.tail)
+        .expect("a take over");
+    source.give_up_volume(&volume).expect("given up");
+    destination.stop();
+    let again = place.worker("worker-1");
+    model.check(&again.warm(&volume).expect("warm again after a restart"));
+    again.stop();
+    left_at(&place, "v-0", released.tail.end, released.tail.seq + 1);
+    place
+        .record
+        .put_left_kept("v", SIZE, &[], Some("v-0"), Some("worker-2"));
+    let third = place.worker("worker-2");
+    assert!(
+        third.warm(&volume).is_err(),
+        "a disk the pool has less of than was left is not opened"
+    );
+}

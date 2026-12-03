@@ -231,6 +231,19 @@ impl Engine {
             Some(name) => Some(self.live_layer(name, &segments)?),
             None => None,
         };
+        if let (Some(live), Some(left)) = (&live, &record.left)
+            && live.name == left.layer
+            && live.next_seq() < left.sequence
+        {
+            tracing::error!(%volume, layer = %left.layer, read = live.next_seq(), left = left.sequence, end = left.end, "the pool has less of a live layer than the worker that had it left at a switch; the volume is not opened");
+            return Err(EngineError::Invalid(format!(
+                "the pool has live layer {} of volume {volume} up to batch {}, and the worker that had it left it at batch {} (at {})",
+                left.layer,
+                live.next_seq(),
+                left.sequence,
+                left.end
+            )));
+        }
         let extents: usize = frozen
             .iter()
             .chain(live.iter())

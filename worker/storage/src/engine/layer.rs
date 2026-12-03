@@ -1033,6 +1033,11 @@ impl Layer {
         log.end.saturating_sub(log.pushed)
     }
 
+    /// The sequence of the next batch of the log.
+    pub fn next_seq(&self) -> u64 {
+        self.log().seq
+    }
+
     pub fn written(&self) -> bool {
         self.log().end > BLOCK_U64
     }

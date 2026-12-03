@@ -74,6 +74,34 @@ impl Record {
             .insert(volume.name.clone(), volume);
     }
 
+    /// As [`Self::put`], keeping where the volume's live layer was left.
+    fn put_left_kept(
+        &self,
+        name: &str,
+        size: u64,
+        frozen: &[&str],
+        live: Option<&str>,
+        open: Option<&str>,
+    ) {
+        let left = self
+            .state
+            .lock()
+            .expect("record")
+            .volumes
+            .get(&VolumeName::from(name))
+            .and_then(|volume| volume.left.clone());
+        self.put(name, size, frozen, live, open);
+        if let Some(volume) = self
+            .state
+            .lock()
+            .expect("record")
+            .volumes
+            .get_mut(&VolumeName::from(name))
+        {
+            volume.left = left;
+        }
+    }
+
     fn free(&self, pool: &str, from: u64, to: u64, segment: u64) {
         let mut state = self.state.lock().expect("record");
         state
