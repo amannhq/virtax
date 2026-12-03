@@ -1467,13 +1467,32 @@ worker_up() {
     for _ in $(seq 100); do ip -4 addr show virtax-net0 2>/dev/null | grep -q inet && break; sleep 0.1; done
     ip -4 addr show virtax-net0 2>/dev/null | grep -q inet || { echo "the worker of $host listens but virtax-net0 has no address" >&2; return 1; }
     if sed -n '/^\[own\]/,/^\[/p' "$run/worker/node.toml" | grep -qE '^put_away[[:space:]]*='; then
-        local away=""
-        for _ in $(seq 60); do
-            away=$(tail -c +"$((from + 1))" "$run/worker/worker.log" | sed 's/\x1b\[[0-9;]*m//g' | grep -a "machines' memory beyond what they may hold is put away" | tail -n 1)
+        # A put-away file that was never written whole is written once with
+        # zeros before the worker gives it to the module (a progress line
+        # every 10 s): the wait goes on while those lines come, at most 30
+        # minutes in all and 60 s without a new one.
+        local away="" lines progress="" seen="" began=$SECONDS changed=$SECONDS
+        while :; do
+            lines=$(tail -c +"$((from + 1))" "$run/worker/worker.log" | sed 's/\x1b\[[0-9;]*m//g' |
+                grep -aE "being written once|made and written once|kept as it was|puts memory away already|memory beyond what they may hold is put away" || :)
+            away=$(grep -a "machines' memory beyond what they may hold is put away" <<<"$lines" | tail -n 1 || :)
             [ -n "$away" ] && break
-            sleep 1
+            progress=$(grep -a "being written once" <<<"$lines" | tail -n 1 || :)
+            if [ "$progress" != "$seen" ]; then
+                seen=$progress
+                changed=$SECONDS
+                echo "  $host writes its put-away file: $(grep -o 'written=[0-9]*' <<<"$progress") of $(grep -o 'size=[0-9]*' <<<"$progress" | cut -d= -f2) after $(grep -o 'took_s=[0-9]*' <<<"$progress" | cut -d= -f2) s"
+            fi
+            if [ $((SECONDS - began)) -ge 1800 ] || [ $((SECONDS - changed)) -ge 60 ]; then
+                echo "the worker of $host has put_away in its [own] and did not say it puts memory away: $([ $((SECONDS - began)) -ge 1800 ] && echo "30 minutes passed" || echo "no new line of writing its file for 60 s")" >&2
+                tail -c +"$((from + 1))" "$run/worker/worker.log" | grep -aE 'ERROR|WARN' | tail -n 5 | cut -c1-300 >&2
+                return 1
+            fi
+            sleep 2
         done
-        [ -n "$away" ] || { echo "the worker of $host has put_away in its [own] and did not say within 60 s that it puts memory away" >&2; tail -c +"$((from + 1))" "$run/worker/worker.log" | grep -aE 'ERROR|WARN' | tail -n 5 | cut -c1-300 >&2; return 1; }
+        local prepared
+        prepared=$(grep -aE "made and written once|kept as it was|puts memory away already" <<<"$lines" | tail -n 1 || :)
+        [ -z "$prepared" ] || echo "$host's put-away file: ${prepared:0:400} (waited $((SECONDS - began)) s in all)"
         echo "$host puts memory away: ${away:0:300}"
     fi
     systemctl show -p MainPID --value "virtax-storage-$host" >"$run/storage.pid"
