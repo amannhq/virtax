@@ -19,6 +19,35 @@ pub fn keep(put_away: &PutAway, memory: u64) -> u64 {
         .map_or_else(|| memory.saturating_sub(reserve(memory)), |keep| keep.0)
 }
 
+/// How the file to put memory away in was found at a start with nothing put
+/// away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prepared {
+    /// A file of the size asked for was at the path, and is kept as it is,
+    /// written already.
+    Kept,
+    /// The file was made anew, its room taken and every byte of it written
+    /// once, in `took`.
+    Made { took: std::time::Duration },
+}
+
+/// Makes the file to put memory away in ready: kept when one of `size` bytes
+/// is at `file` already, else made anew and written once with zeros. A file
+/// whose room is only taken (fallocate) has extents not written yet, and on
+/// xfs every write into such a range converts it, a journal transaction at
+/// each write's end, which slows putting memory away a lot.
+pub fn prepared(file: &Path, size: u64) -> anyhow::Result<Prepared> {
+    if std::fs::metadata(file).is_ok_and(|found| found.is_file() && found.len() == size) {
+        return Ok(Prepared::Kept);
+    }
+    let started = std::time::Instant::now();
+    made(file, size)?;
+    written(file, size)?;
+    Ok(Prepared::Made {
+        took: started.elapsed(),
+    })
+}
+
 fn made(file: &Path, size: u64) -> anyhow::Result<()> {
     if let Some(directory) = file.parent() {
         std::fs::create_dir_all(directory)?;
@@ -41,6 +70,61 @@ fn made(file: &Path, size: u64) -> anyhow::Result<()> {
             std::io::Error::from_raw_os_error(failed)
         );
     }
+    Ok(())
+}
+
+/// How much is written at once when a file to put memory away in is written.
+const WRITTEN_AT_ONCE: usize = 8 << 20;
+
+/// A page-aligned run of zeros, as direct writes need.
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+struct Page([u8; 4096]);
+
+/// Writes every byte of `file`, `size` long, once with zeros, past the page
+/// cache where the file system allows it, so as not to crowd out machines'
+/// memory, saying how far it is every 10 seconds.
+fn written(file: &Path, size: u64) -> anyhow::Result<()> {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    let direct = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(file);
+    let writing = match direct {
+        Ok(opened) => opened,
+        Err(_) => OpenOptions::new()
+            .write(true)
+            .open(file)
+            .with_context(|| format!("the file to put memory away in, {}", file.display()))?,
+    };
+    let pages = vec![Page([0; 4096]); WRITTEN_AT_ONCE / 4096];
+    // SAFETY: the pages are plain bytes laid out one after the other, live through every use of the slice, and never written through it.
+    let zeros: &[u8] =
+        unsafe { std::slice::from_raw_parts(pages.as_ptr().cast::<u8>(), WRITTEN_AT_ONCE) };
+    let whole = size - size % 4096;
+    let started = std::time::Instant::now();
+    let mut told = started;
+    let mut at = 0;
+    while at < whole {
+        let length = usize::try_from((whole - at).min(WRITTEN_AT_ONCE as u64))?;
+        writing
+            .write_all_at(&zeros[..length], at)
+            .with_context(|| format!("{} cannot be written at {at}", file.display()))?;
+        at += length as u64;
+        if told.elapsed() >= std::time::Duration::from_secs(10) {
+            told = std::time::Instant::now();
+            tracing::info!(file = %file.display(), written = at, size, took_s = started.elapsed().as_secs(), "the file to put memory away in is being written once");
+        }
+    }
+    if whole < size {
+        let tail = OpenOptions::new().write(true).open(file)?;
+        let length = usize::try_from(size - whole)?;
+        tail.write_all_at(&zeros[..length], whole)?;
+        tail.sync_data()?;
+    }
+    writing
+        .sync_data()
+        .with_context(|| format!("{} cannot be synced", file.display()))?;
     Ok(())
 }
 
@@ -74,7 +158,19 @@ pub fn settle(put_away: &PutAway, memory: u64) -> anyhow::Result<()> {
         .held()
         .context("the host module does not say what it holds")?;
     match held.put_away.0 + held.room.0 {
-        0 => made(&put_away.file, put_away.size.0)?,
+        0 => match prepared(&put_away.file, put_away.size.0)? {
+            Prepared::Kept => tracing::info!(
+                file = %put_away.file.display(),
+                size = put_away.size.0,
+                "the file to put memory away in is kept as it was: a file of its size is at its path, written already"
+            ),
+            Prepared::Made { took } => tracing::info!(
+                file = %put_away.file.display(),
+                size = put_away.size.0,
+                took_s = took.as_secs(),
+                "the file to put memory away in is made and written once with zeros"
+            ),
+        },
         _ => tracing::info!(
             file = %put_away.file.display(),
             put_away = held.put_away.0,
@@ -210,5 +306,40 @@ mod abi_tests {
         );
         refuse_an_older_module(Some(2)).expect("version 2");
         refuse_an_older_module(Some(3)).expect("a later version");
+    }
+
+    #[test]
+    fn a_file_of_its_size_is_kept_as_it_is_and_another_is_made_anew_and_written_once() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let file = directory.path().join("away/memory");
+        let size = 3 * (1 << 20) + 3 * 4096 + 100;
+        assert!(matches!(
+            prepared(&file, size).expect("made"),
+            Prepared::Made { .. }
+        ));
+        let made = std::fs::read(&file).expect("read");
+        assert_eq!(made.len() as u64, size);
+        assert!(made.iter().all(|byte| *byte == 0), "written with zeros");
+
+        let mut marked = made;
+        marked[4096] = 7;
+        std::fs::write(&file, &marked).expect("a mark");
+        assert_eq!(prepared(&file, size).expect("kept"), Prepared::Kept);
+        assert_eq!(
+            std::fs::read(&file).expect("read")[4096],
+            7,
+            "a file of its size is kept as it is"
+        );
+
+        assert!(matches!(
+            prepared(&file, size + 4096).expect("made anew"),
+            Prepared::Made { .. }
+        ));
+        let anew = std::fs::read(&file).expect("read");
+        assert_eq!(anew.len() as u64, size + 4096);
+        assert!(
+            anew.iter().all(|byte| *byte == 0),
+            "a file of another size is made anew"
+        );
     }
 }
