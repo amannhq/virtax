@@ -717,6 +717,12 @@ message Applies {
   uint32 to = 2;
 }
 
+// The cluster's rules are raised to `to`: every change agreed after this one
+// is applied by them. The leader proposes it by itself once every node can.
+message RaiseRules {
+  uint32 to = 1;
+}
+
 message Built {
   string node = 1;
   string build = 2;

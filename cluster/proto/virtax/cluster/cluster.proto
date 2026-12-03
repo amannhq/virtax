@@ -197,6 +197,7 @@ message Change {
     AcmeAccount acme_account = 93;
     Prove prove = 94;
     Proved proved = 95;
+    RaiseRules raise_rules = 116;
   }
 }
 

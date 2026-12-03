@@ -463,6 +463,7 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
     match change {
         Change::HoldAddresses(hold) => hold_addresses(state, hold),
         Change::Built(built) => self::built(state, built),
+        Change::RaiseRules(raise) => raise_rules(state, &raise),
         Change::Capacity(change) => place::capacity(state, change),
         Change::CreateCredential(change) => registries::create(state, change),
         Change::UpdateCredential(change) => registries::change(state, change),
@@ -1317,6 +1318,21 @@ fn built(state: &mut proto::State, built: proto::Built) -> Applied {
     }
     Ok(Answer::of(&proto::Noted {}))
 }
+
+/// The cluster's rules are raised: from this change on every node applies
+/// changes by them. They are never lowered, and raising them to what is
+/// agreed already changes nothing.
+fn raise_rules(state: &mut proto::State, raise: &proto::RaiseRules) -> Applied {
+    let agreed = crate::rules_of(state);
+    if raise.to <= agreed {
+        return Err(malformed("rules newer than the agreed ones"));
+    }
+    state.rules = raise.to;
+    noted()
+}
+
+#[cfg(test)]
+mod raise_tests;
 
 #[cfg(test)]
 mod built_tests;
