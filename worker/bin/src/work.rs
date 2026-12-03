@@ -979,6 +979,28 @@ fn kept_arriving(path: &std::path::Path) -> BTreeSet<MachineId> {
 }
 
 impl<C: Cluster, P: Processes> Shared<C, P> {
+    /// Lets go of every machine kept as arriving here that the state no
+    /// longer has on this worker, or moving to it, wanted running or paused:
+    /// a move called off while this worker was down leaves none behind to
+    /// refuse a later start here.
+    fn prune_arriving(&self, state: &State) {
+        let node = self.node();
+        let stale: Vec<MachineId> = lock(&self.arriving)
+            .iter()
+            .filter(|id| {
+                !state.machines.get(*id).is_some_and(|machine| {
+                    (machine.on.as_ref() == Some(&node) || machine.moving.as_ref() == Some(&node))
+                        && matches!(machine.wanted, Phase::Running | Phase::Paused)
+                })
+            })
+            .cloned()
+            .collect();
+        for id in stale {
+            tracing::info!(%id, "a machine kept as arriving here is no longer on its way here: it is let go");
+            self.arriving(&id, false);
+        }
+    }
+
     /// Keeps `id` as arriving here, or no longer, across restarts.
     fn arriving(&self, id: &MachineId, arriving: bool) {
         let mut kept = lock(&self.arriving);
@@ -991,9 +1013,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
         let ids: Vec<&str> = kept.iter().map(|id| id.0.as_str()).collect();
         let path = arriving_path(&self.parts.paths.held);
+        let fresh = path.with_extension("json.new");
         let written = serde_json::to_vec(&ids)
             .map_err(std::io::Error::other)
-            .and_then(|bytes| std::fs::write(&path, bytes));
+            .and_then(|bytes| std::fs::write(&fresh, bytes))
+            .and_then(|()| std::fs::rename(&fresh, &path));
         if let Err(error) = written {
             tracing::warn!(%id, path = %path.display(), "the machines arriving here are not kept: {error}");
         }
@@ -1655,10 +1679,21 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         .seen
                         .as_ref()
                         .is_some_and(|seen| seen.phase == Phase::Paused)
-                    && (here.contains(*id) || moved_away(state, id, node).is_some())
+                    && (here.contains(*id)
+                        || moved_away(state, id, node).is_some()
+                        || (self.copies.contains_key(*id)
+                            && placed_elsewhere(state, id, node).is_some()))
                     && (!here.contains(*id) || self.copies.contains_key(*id))
             })
-            .map(|(id, _)| (id.clone(), moved_away(state, id, node)))
+            .map(|(id, _)| {
+                let on = moved_away(state, id, node).or_else(|| {
+                    self.copies
+                        .contains_key(id)
+                        .then(|| placed_elsewhere(state, id, node))
+                        .flatten()
+                });
+                (id.clone(), on)
+            })
             .collect();
         self.copies
             .retain(|id, _| found.iter().any(|(found, _)| found == id));
@@ -1696,6 +1731,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 continue;
             }
             tracing::warn!(%id, %on, "this vmm holds the still copy of a machine that moved to {on}: it is kept paused and never resumed, until {on} says the machine runs there");
+            if let Some(wanted) = state
+                .machines
+                .get(&id)
+                .map(|machine| machine.wanted)
+                .filter(|wanted| !matches!(wanted, Phase::Running | Phase::Paused))
+            {
+                tracing::warn!(%id, %on, %wanted, "a machine wanted otherwise is still on its way to {on}: its only copy here is kept until {on} runs it");
+            }
             crate::waiting::says(
                 &id,
                 crate::waiting::Source::Moved,
@@ -1988,6 +2031,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         #[cfg(test)]
         self.passes.fetch_add(1, Ordering::SeqCst);
         self.reap().await;
+        self.shared
+            .prune_arriving(&self.shared.parts.cluster.state());
         if ticked && let Some(network) = &self.shared.parts.network {
             let drops = network
                 .lock()
@@ -3592,16 +3637,28 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     }
                     continue;
                 }
-                let here = self
+                if lock(&self.arriving).contains(id) {
+                    return Err(anyhow!(
+                        "machine {id} moved here and what was sent of it is not here any more (this worker started again after its last came): it does not run here"
+                    ));
+                }
+                let held_here = self
                     .parts
-                    .cluster
-                    .state()
-                    .machines
-                    .get(id)
-                    .is_some_and(|machine| {
-                        machine.on.as_ref() == Some(&node)
-                            && matches!(machine.phase, Phase::Running | Phase::Paused)
-                    });
+                    .sockets
+                    .read()
+                    .expect("the sockets are not poisoned")
+                    .contains_key(id);
+                let here = held_here
+                    && self
+                        .parts
+                        .cluster
+                        .state()
+                        .machines
+                        .get(id)
+                        .is_some_and(|machine| {
+                            machine.on.as_ref() == Some(&node)
+                                && matches!(machine.phase, Phase::Running | Phase::Paused)
+                        });
                 if here {
                     return Ok(());
                 }
@@ -7218,6 +7275,16 @@ fn moved_away(state: &State, id: &MachineId, node: &NodeName) -> Option<NodeName
         .machines
         .get(id)
         .filter(|machine| matches!(machine.wanted, Phase::Running | Phase::Paused))
+        .and_then(|machine| machine.on.clone())
+        .filter(|on| on != node)
+}
+
+/// The worker the state places `id` on, when it is another than `node`,
+/// whatever the machine is wanted as.
+fn placed_elsewhere(state: &State, id: &MachineId, node: &NodeName) -> Option<NodeName> {
+    state
+        .machines
+        .get(id)
         .and_then(|machine| machine.on.clone())
         .filter(|on| on != node)
 }

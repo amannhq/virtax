@@ -199,6 +199,22 @@ async fn a_machine_the_other_worker_does_not_run_after_its_switch_is_kept_held_s
     assert!(kept.ended, "it is let go once worker-1 runs it");
 }
 
+/// A machine kept held still after its switch, because the worker it moved
+/// to has not run it, keeps its only copy when someone wants it hibernated
+/// meanwhile: nothing is given up until that worker runs it.
+#[tokio::test]
+async fn a_kept_copy_wanted_hibernated_meanwhile_is_not_given_up() {
+    let Handed { kept, .. } =
+        hand_over_named("prepared-never-runs-hibernated", Some(built())).await;
+    let kept = kept.expect("the bench looked at what worker-0 kept");
+    assert_eq!(
+        kept.held_wanted_otherwise,
+        Some(vec![i32::from(machine::Phase::Paused)]),
+        "its only copy is still held still here: {kept:?}"
+    );
+    assert!(kept.ended, "it is let go once worker-1 runs it");
+}
+
 /// A switch refused for a reason that then stops holding, while an earlier
 /// copy of the same switch is still on its way to the cluster: the move's
 /// call-off is agreed before the machine runs on here, so the late copy is

@@ -74,6 +74,8 @@ enum Settled {
     Here,
     /// On the worker it moved to: an earlier copy of the switch was agreed.
     There,
+    /// No longer in the cluster at all.
+    Gone,
 }
 
 /// How long each step of an agreed switch took, from the moment the machine
@@ -250,6 +252,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     Settled::Here => {
                         return Switched::CalledOff(anyhow!(
                             "the cluster refused the switch: {why}"
+                        ));
+                    }
+                    Settled::Gone => {
+                        return Switched::CalledOff(anyhow!(
+                            "the cluster refused the switch and no longer has the machine: {why}"
                         ));
                     }
                     Settled::There => {
@@ -570,6 +577,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 Ok(()) => {
                     crate::waiting::over(id, crate::waiting::Source::Moved);
                     break;
+                }
+                Err(refused) if !self.parts.cluster.state().machines.contains_key(id) => {
+                    tracing::warn!(%id, %to, "its switch was refused and the machine is gone from the cluster: nothing of it runs on here ({refused})");
+                    crate::waiting::over(id, crate::waiting::Source::Moved);
+                    return Settled::Gone;
                 }
                 Err(refused) => {
                     if said.elapsed() >= Duration::from_secs(1) {

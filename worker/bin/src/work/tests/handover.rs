@@ -154,6 +154,8 @@ pub(super) struct Handed {
 #[derive(Debug)]
 pub(super) struct Kept {
     pub(super) held: Vec<i32>,
+    /// What worker-0 held of it after it was wanted hibernated meanwhile.
+    pub(super) held_wanted_otherwise: Option<Vec<i32>>,
     pub(super) waiting: Option<String>,
     pub(super) ended: bool,
 }
@@ -510,6 +512,25 @@ pub(super) async fn hand_over_shaped(
         tokio::time::sleep(crate::work::MOVING_ON + Duration::from_secs(4)).await;
         let waiting = crate::waiting::reason(&MachineId::from(name), crate::waiting::Source::Moved);
         let held = held_here(&processes);
+        let mut held_wanted_otherwise = None;
+        if name.contains("hibernated") {
+            local
+                .change(|state| {
+                    if let Some(m) = state.machines.get_mut(&MachineId::from(name)) {
+                        m.wanted = Phase::Hibernated;
+                    }
+                })
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            held_wanted_otherwise = Some(held_here(&processes));
+            local
+                .change(|state| {
+                    if let Some(m) = state.machines.get_mut(&MachineId::from(name)) {
+                        m.wanted = Phase::Running;
+                    }
+                })
+                .unwrap();
+        }
         super::RUNS_NOW.lock().unwrap().insert(name.to_owned());
         let ended = tokio::time::timeout(Duration::from_secs(25), async {
             while !held_here(&processes).is_empty() {
@@ -520,6 +541,7 @@ pub(super) async fn hand_over_shaped(
         .is_ok();
         kept = Some(Kept {
             held,
+            held_wanted_otherwise,
             waiting,
             ended,
         });
