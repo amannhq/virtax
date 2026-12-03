@@ -11,8 +11,10 @@
 #                pages each, and a dirtier writing JUDGE_HEAVY_DIRTY_MB (3072) MB at JUDGE_HEAVY_RATE (1500) MB/s
 #   judge-bigdisk a machine with a JUDGE_BIGDISK_SIZE (50G) disk of which JUDGE_BIGDISK_FILL (20) GiB are filled with
 #                random chunks before the moves, and a writer rewriting chunks at JUDGE_BIGDISK_RATE (20) MiB/s
-#                during them (move-judge-disk.py); moved JUDGE_BIGDISK_MOVES (6) times, and every chunk the writer
-#                rewrote, with JUDGE_BIGDISK_SAMPLE (4096) others, read back after the last move
+#                during them (move-judge-disk.py), beside the pattern writer (so memory and disk are judged
+#                apart); moved JUDGE_BIGDISK_MOVES (6) times. After EACH move its writer is paused (it pauses itself
+#                and says so; its state is read) and every chunk rewritten since the last read is read back, with
+#                O_DIRECT and through the cache; after the last, every chunk. Each bad chunk is listed
 # judge-idle, judge-disk and judge-net are each moved JUDGE_MOVES (20) times back and forth between WORKER_A
 # and WORKER_B, starting from WORKER_A; judge-heavy is made on WORKER_B and moved JUDGE_HEAVY_MOVES (6) times,
 # the first into WORKER_A. One move at a time, each to the worker the machine is not on, also after one called off.
@@ -32,8 +34,11 @@
 # And what taking the machine's state took on the worker it left, step by step (the pause, each device, each
 # processor, the interrupt controllers, the assets, the encoding), as that worker's vmm said it. At the end the table (also $state/moves.tsv), then PASS or
 # FAIL. FAIL is any DIFFERS line, a writer that does not go on, a move refused or not over in JUDGE_WAIT, or
-# a move reader's "differ" WARN in a worker's log. A called-off move is shown with its reason and is not a
-# failure (JUDGE_CALLED_OFF=fail makes it one). Then everything named judge- is removed (JUDGE_KEEP=1 keeps it).
+# a move reader's "differ" WARN in a worker's log, a big disk that does not read back as written, or a writer not seen
+# paused. After damage (DIFFERS, pages differ, a disk that does not read back, a writer that does not go on or is not
+# seen paused) the judge moves nothing more. A called-off move is shown with its reason and is not a
+# failure (JUDGE_CALLED_OFF=fail makes it one). Then everything named judge- is removed (JUDGE_KEEP=1 keeps it);
+# after ANY failure nothing is removed and the judge's machines are paused, for the failure to be read.
 #
 # usage: move-judge [WORKER_A] [WORKER_B]        (worker-0 and worker-1 unless given)
 # needs: vx (or VX=...), jq, VIRTAX_API and VIRTAX_API_KEY, ssh to both workers.
@@ -65,7 +70,6 @@ bigdisk_size=${JUDGE_BIGDISK_SIZE:-50G}
 bigdisk_fill=${JUDGE_BIGDISK_FILL:-20}
 bigdisk_rate=${JUDGE_BIGDISK_RATE:-20}
 bigdisk_moves=${JUDGE_BIGDISK_MOVES:-6}
-bigdisk_sample=${JUDGE_BIGDISK_SAMPLE:-4096}
 point_path_is=${JUDGE_POINT_PATH:-shown}
 disk_program=$(cat "$here/move-judge-disk.py")
 wait_for=${JUDGE_WAIT:-300}
@@ -231,9 +235,15 @@ make_bigdisk() {
     [ -n "$big" ] || { failed "judge-bigdisk: its big disk is not made"; return 1; }
     echo "disk $big" >>"$state/made"
     "$vx" disk wait "$disk" >/dev/null && "$vx" disk wait "$big" >/dev/null || { failed "judge-bigdisk: its disks are not ready"; return 1; }
+    # The machine's main command is its PID 1, and PID 1 ignores SIGSTOP sent from inside its PID namespace (a
+    # vx machine exec): pkill -STOP on it returns 0 and stops nothing. So sh is PID 1 here, the page pattern
+    # (move-judge-inside.py) and the disk writer are its children, and the writer is paused through a file it
+    # watches (move-judge-disk.py verify), never by a signal.
     made=$(json machine create --name judge-bigdisk --on "$on" --memory 2G --net "eth0=$network" --block "big=$big" \
-        --command python3 --command=-c --command "$disk_program" --command run --command big --command 51 \
-        --command "$bigdisk_fill" --command "$bigdisk_rate" "$disk" 2>&1)
+        --env "SEED=61" --env "CPU_PAGES=$pages" \
+        --command sh --command=-c --command 'python3 -c "$1" & python3 -c "$2" run big 51 "$3" "$4" & wait' \
+        --command sh --command "$inside" --command "$disk_program" --command "$bigdisk_fill" --command "$bigdisk_rate" \
+        "$disk" 2>&1)
     jq -e .id <<<"$made" >/dev/null 2>&1 || { failed "judge-bigdisk: not made: $(tr '\n' ' ' <<<"$made" | cut -c1-300)"; return 1; }
     jq -r .id <<<"$made" >"$state/judge-bigdisk.id"
     echo "machine $(id_of judge-bigdisk)" >>"$state/made"
@@ -244,6 +254,23 @@ disk_writes() {
     exec_in --timeout 30s "$1" -- sh -c 'cat /tmp/judge-disk-writes 2>/dev/null || echo 0' 2>/dev/null | tail -n 1
 }
 
+# Reads judge-bigdisk's disk back with its writer paused (move-judge-disk.py verify): the chunks rewritten since
+# the last read, or every chunk with WHOLE=all. Every line goes to $state/bigdisk-verify-<what>.jsonl; a bad chunk,
+# or a writer not seen paused, is a failure named by WHAT.
+verified() {
+    local what=$1 whole=$2 file last
+    file="$state/bigdisk-verify-${what// /-}.jsonl"
+    exec_in --timeout 3600s "$(id_of judge-bigdisk)" -- python3 -c "$disk_program" verify big 51 "$bigdisk_fill" \
+        "$bigdisk_rate" $whole >"$file" 2>&1
+    last=$(tail -n 1 "$file")
+    say "judge-bigdisk's disk read back after $what: $last"
+    if ! jq -e '.paused == true' <<<"$last" >/dev/null 2>&1; then
+        failed "judge-bigdisk after $what: its writer was not seen paused, so its disk is not read back: $(tail -n 3 "$file" | tr '\n' ' ' | cut -c1-400)"
+    elif ! jq -e '.bad == 0 and .bad_through_the_cache_only == 0' <<<"$last" >/dev/null 2>&1; then
+        failed "judge-bigdisk after $what: its big disk does not read back as written: $last; every bad chunk in $file: $(grep '"chunk"' "$file" | head -n 3 | tr '\n' ' ' | cut -c1-600)"
+    fi
+}
+
 # Waits until NAME's first writer has said it is alive.
 alive() {
     local id until=$((SECONDS + 900))
@@ -251,7 +278,8 @@ alive() {
     if [ "$1" = judge-bigdisk ]; then
         until=$((SECONDS + 3600))
         while [ $SECONDS -lt $until ]; do
-            exec_in --timeout 30s "$id" -- test -e /tmp/judge-disk-filled >/dev/null 2>&1 && return 0
+            exec_in --timeout 30s "$id" -- test -e /tmp/judge-disk-filled >/dev/null 2>&1 &&
+                [[ "$(inside_says "$id")" == *"alive who=w0"* ]] && return 0
             sleep 10
         done
         return 1
@@ -353,10 +381,11 @@ judge_move() {
     local differs gen_before gen_after
     if [ "$name" = judge-bigdisk ]; then
         after=$(disk_writes "$id")
-        differs=-
+        differs=$(awk '{ print $1 }' <<<"$(inside_says "$id")")
         gen_before=$before gen_after=$after
         [[ "$gen_before" =~ ^[0-9]+$ ]] || gen_before=""
         [[ "$gen_after" =~ ^[0-9]+$ ]] || gen_after=""
+        verified "move $n" ""
     else
         after=$(inside_says "$id")
         differs=$(awk '{ print $1 }' <<<"$after")
@@ -402,6 +431,13 @@ judge_move() {
 
 cleanup() {
     [ "${JUDGE_KEEP:-0}" = 1 ] && { say "kept: $(tr '\n' ' ' <"$state/made")"; return; }
+    if [ -s "$state/failures" ]; then
+        while read -r id <&3; do
+            "$vx" machine pause "$id" --wait >/dev/null 2>&1 || say "not paused: machine $id"
+        done 3< <(awk '$1 == "machine" { print $2 }' "$state/made")
+        say "KEPT AND PAUSED, as the run failed: nothing it made is removed ($(tr '\n' ' ' <"$state/made"); image disk ${base:-none})"
+        return
+    fi
     while read -r id <&3; do
         "$vx" machine stop "$id" --force --wait >/dev/null 2>&1
         "$vx" machine remove "$id" >/dev/null 2>&1 || say "not removed: machine $id"
@@ -468,13 +504,28 @@ if [[ " ${names[*]} " == *" judge-net "* ]]; then
 fi
 [ -s "$state/failures" ] && { say "the machines are not ready; no move is judged"; cat "$state/failures"; exit 1; }
 
+damage="DIFFERS|does not read back|pages differ|does not go on|not seen paused"
+damaged=""
 first=1
 for name in "${names[@]}"; do
     count=$moves to=$b
     [ "$name" = judge-heavy ] && count=$heavy_moves to=$a
     [ "$name" = judge-bigdisk ] && count=$bigdisk_moves
+    if [ "$name" = judge-bigdisk ]; then
+        verified "the time before its first move" ""
+        if grep -qE "$damage" "$state/failures"; then
+            damaged=1
+            say "damage before judge-bigdisk's first move: the judge moves nothing more, and keeps and pauses its machines"
+            break
+        fi
+    fi
     for n in $(seq 1 "$count"); do
         judge_move "$name" "$to" "$n"
+        if grep -qE "$damage" "$state/failures"; then
+            damaged=1
+            say "damage after $name's move $n: the judge moves nothing more, and keeps and pauses its machines"
+            break 2
+        fi
         on=$(on_of "$(id_of "$name")")
         to=$([ "$on" = "$a" ] && echo "$b" || echo "$a")
     done
@@ -486,14 +537,8 @@ for name in "${names[@]}"; do
     first=0
 done
 
-if [[ " ${names[*]} " == *" judge-bigdisk "* ]]; then
-    id=$(id_of judge-bigdisk)
-    exec_in --timeout 30s "$id" -- sh -c 'pkill -STOP -f "judge-disk-wr[i]tes"' >/dev/null 2>&1
-    checked=$(exec_in --timeout 1800s "$id" -- python3 -c "$disk_program" check big 51 "$bigdisk_fill" "$bigdisk_sample" 2>&1 | tail -n 1)
-    say "judge-bigdisk's disk read back: $checked"
-    if ! jq -e '.bad == 0' <<<"$checked" >/dev/null 2>&1; then
-        failed "judge-bigdisk: its big disk does not read back as written after the moves: $checked"
-    fi
+if [ -z "$damaged" ] && [[ " ${names[*]} " == *" judge-bigdisk "* ]]; then
+    verified "the last move, every chunk" all
 fi
 
 {
