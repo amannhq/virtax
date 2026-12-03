@@ -30,6 +30,7 @@
 #        move-run --still DIR     works out each move's approximate stillness from the workers' logs (the destination's
 #                                 "runs" time minus the source's pause, two clocks) for a run that did not, and the report
 # needs: what the three scripts need (vx or VX=..., jq, python3, ssh to both workers and to ctl-0).
+# RUN_COMPARE (another run's DIR: its steps, arrival and redirect shown beside this run's),
 # MOVE_RUN_WORKERS ("worker-0 worker-1"), TRY_ALLOWED, TRY_BESIDE_OTHERS, MOVE_RUN_BUILD (the build every node
 # must run), RUN_HELD_TARGET_MS (100: a machine with a net and a small disk), RUN_BIGDISK_TARGET_MS (150),
 # RUN_HEAVY_TARGET_MBPS (2000), RUN_KNOWN (more known ERROR/WARN, a regular expression), MOVE_RUN_HISTORY
@@ -124,11 +125,12 @@ census() {
 }
 
 # The approximate stillness of every move of the pass PASS (destination's "runs" minus source's pause, two clocks):
-# both workers' redirect and arrival lines from SINCE to UNTIL, paired into PASS/still-approx.tsv.
+# both workers' redirect and arrival lines from SINCE to UNTIL, paired into PASS/still-approx.tsv; with them the
+# stalled rounds and the called-off moves, kept in PASS/still-lines.txt for the report.
 stillness() {
     local pass=$1 since=$2 until=$3 worker
     for worker in "$a" "$b"; do
-        on_host "$worker" "$(worker_dir "$worker"); sudo -n grep -a -E 'packets go to the worker it moves to|runs here, step by step|the moved machine runs in the vmm built ahead' \"\$dir/worker.log\"" 2>/dev/null |
+        on_host "$worker" "$(worker_dir "$worker"); sudo -n grep -a -E 'packets go to the worker it moves to|runs here, step by step|the moved machine runs in the vmm built ahead|a round of the move stalled|the move is called off' \"\$dir/worker.log\"" 2>/dev/null |
             sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$since" -v u="$until" -v w="$worker" '$1 >= s && $1 <= u { print w "\t" $0 }'
     done >"$pass/still-lines.txt"
     python3 -I "$here/move-run-report.py" still-approx "$pass" "$pass/still-lines.txt"
