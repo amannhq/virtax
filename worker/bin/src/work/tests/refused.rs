@@ -52,3 +52,161 @@ async fn a_freeze_the_storage_server_refused_is_not_ordered_again_for_the_same_l
     );
     bench.end().await;
 }
+
+/// A volume this worker has open for a machine it runs, whose live layer a
+/// copy freezes after one pass saw the volume open nowhere (the view behind
+/// the machine's Running report, as right after a start): the freeze the
+/// state names is still ordered here.
+#[tokio::test]
+async fn a_freeze_after_a_pass_that_saw_the_volume_open_nowhere_is_still_ordered() {
+    let bench = Bench::new().await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    let node = bench.local.node().clone();
+    let open_on = |on: Option<NodeName>| {
+        bench
+            .local
+            .change(|state| {
+                if let Some(volume) = state.volumes.get_mut(&VolumeName::from("m.root")) {
+                    volume.open = on;
+                }
+            })
+            .unwrap();
+    };
+    open_on(None);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    open_on(Some(node));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before = bench.here.lock().unwrap().freezes;
+    state_freezes(&bench, "m.root.copied");
+    until_freezes(&bench, before + 1).await;
+    bench.end().await;
+}
+
+/// A worker started again beside a machine still running here knows nothing
+/// of the live layer its storage server writes for the machine's disk; a
+/// copy then freezes that disk in the state: the worker orders the freeze.
+#[tokio::test]
+async fn a_worker_started_again_beside_a_running_machine_freezes_what_a_copy_froze() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let serving_stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let lives: Arc<Mutex<BTreeMap<String, String>>> = Arc::default();
+    {
+        let (at, stop, storage) = (
+            link_at.clone(),
+            serving_stop.clone(),
+            FakeStorage {
+                cluster: local.clone(),
+                kept: Arc::default(),
+                here: Arc::default(),
+                lives: lives.clone(),
+            },
+        );
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        });
+    }
+    let memory = FakeMemory::default();
+    let processes = Arc::new(FakeProcesses::default());
+    let start = |sockets: Sockets| {
+        Worker::new(Parts {
+            cluster: local.clone(),
+            link: Link::open(link_at.clone(), local.clone()),
+            memory: Arc::new(memory.clone()),
+            processes: processes.clone(),
+            paths: Paths {
+                vmm: "virtax-vmm".into(),
+                vmms: directory.path().join("vmm"),
+                blocks: directory.path().join("blocks.sock"),
+                held: directory.path().join("held.json"),
+                taps: "vx".into(),
+            },
+            spare: 0,
+            sockets,
+            maker: None,
+            network: None,
+            nets: nets(),
+        })
+        .unwrap()
+    };
+    want(
+        &local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: Vec::new(),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+        },
+    )
+    .await;
+    let stop = CancellationToken::new();
+    let working = tokio::spawn(start(Sockets::default()).work(stop.clone()));
+    want(&local, phase_of("m", Phase::Running)).await;
+    stop.cancel();
+    working.await.unwrap().unwrap();
+
+    let sockets = Sockets::default();
+    let stop = CancellationToken::new();
+    let working = tokio::spawn(start(sockets.clone()).work(stop.clone()));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !sockets.read().unwrap().contains_key(&MachineId::from("m")) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the restarted worker finds its machine again");
+    local
+        .change(|state| {
+            state.apply(&Change::Frozen {
+                volume: "m.root".into(),
+                live: "m.root.copied".into(),
+            })
+        })
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while lives.lock().unwrap().get("m.root").map(String::as_str) != Some("m.root.copied") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the freeze a copy made in the state is ordered by the worker started again");
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    serving_stop.cancel();
+}
