@@ -70,10 +70,13 @@ pub enum Order {
     /// Gives up a released volume another worker has now.
     GiveUp(VolumeName),
     /// Gets a volume open on another worker ready to be opened here, read as
-    /// far as the pool has it, or up to `through`.
+    /// far as the pool has it, or up to `through`; with `held`, the places
+    /// the worker that writes it said its log holds, read before this
+    /// worker's view has their grants.
     Follow {
         volume: VolumeName,
         through: Option<u64>,
+        held: Vec<(PoolVolumeName, u64)>,
     },
     /// Opens a followed volume here from where the worker it leaves let it
     /// go.
@@ -139,13 +142,23 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
             Order::Follow {
                 volume,
                 through: None,
+                ..
             } => O::Follow(wire::OrderFollow { volume: volume.0 }),
             Order::Follow {
                 volume,
                 through: Some(through),
+                held,
             } => O::FollowTo(wire::OrderFollowTo {
                 volume: volume.0,
                 through,
+                held: held
+                    .into_iter()
+                    .map(|(on, at)| wire::Segment {
+                        on: on.0,
+                        at,
+                        r#use: None,
+                    })
+                    .collect(),
             }),
             Order::TakeOver {
                 volume,
@@ -204,10 +217,16 @@ impl TryFrom<wire::Ordered> for Order {
             O::Follow(follow) => Order::Follow {
                 volume: follow.volume.into(),
                 through: None,
+                held: Vec::new(),
             },
             O::FollowTo(follow) => Order::Follow {
                 volume: follow.volume.into(),
                 through: Some(follow.through),
+                held: follow
+                    .held
+                    .into_iter()
+                    .map(|segment| (segment.on.into(), segment.at))
+                    .collect(),
             },
             O::TakeOver(take) => Order::TakeOver {
                 volume: take.volume.into(),

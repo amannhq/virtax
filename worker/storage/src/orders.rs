@@ -8,7 +8,7 @@ use virtax_machine::VolumeName;
 
 use crate::blocks::Blocks;
 use crate::engine::{
-    Engine, EngineError, LayerName, LocalLayer, PointId, Refused, SeenFile, Tail, Told,
+    Engine, EngineError, LayerName, LocalLayer, PointId, PoolName, Refused, SeenFile, Tail, Told,
 };
 use crate::link::Link;
 use crate::memory::Module;
@@ -53,6 +53,7 @@ enum Job {
     Follow {
         volume: VolumeName,
         through: Option<u64>,
+        held: Vec<(PoolName, u64)>,
     },
     TakeOver {
         volume: VolumeName,
@@ -136,15 +137,25 @@ impl Job {
                 Self::Follow {
                     volume,
                     through: None,
+                    ..
                 } => crate::ordered::Order::Follow(crate::OrderFollow {
                     volume: volume.as_str().to_owned(),
                 }),
                 Self::Follow {
                     volume,
                     through: Some(through),
+                    held,
                 } => crate::ordered::Order::FollowTo(crate::OrderFollowTo {
                     volume: volume.as_str().to_owned(),
                     through: *through,
+                    held: held
+                        .iter()
+                        .map(|(on, at)| crate::Segment {
+                            on: on.as_str().to_owned(),
+                            at: *at,
+                            r#use: None,
+                        })
+                        .collect(),
                 }),
                 Self::TakeOver { volume, tail } => {
                     crate::ordered::Order::TakeOver(crate::OrderTakeOver {
@@ -261,10 +272,16 @@ impl Orders {
             Order::Follow(volume) => vec![Job::Follow {
                 volume,
                 through: None,
+                held: Vec::new(),
             }],
-            Order::FollowTo { volume, through } => vec![Job::Follow {
+            Order::FollowTo {
+                volume,
+                through,
+                held,
+            } => vec![Job::Follow {
                 volume,
                 through: Some(through),
+                held,
             }],
             Order::TakeOver { volume, tail } => vec![Job::TakeOver { volume, tail }],
             Order::Unfollow(volume) => vec![Job::Unfollow(volume)],
@@ -391,8 +408,12 @@ impl Orders {
                 self.blocks.let_go(volume);
                 self.engine.give_up_volume(volume)?;
             }
-            Job::Follow { volume, through } => {
-                let followed = self.engine.follow(volume, *through)?;
+            Job::Follow {
+                volume,
+                through,
+                held,
+            } => {
+                let followed = self.engine.follow_carrying(volume, *through, held)?;
                 self.link.tell(Told::Followed {
                     volume: volume.clone(),
                     followed,

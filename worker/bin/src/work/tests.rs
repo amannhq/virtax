@@ -1436,6 +1436,9 @@ struct Here {
     /// The disk orders of a move, in the order given: what, and of which
     /// volume.
     disks: Vec<(&'static str, String)>,
+    /// The places each read on up to a point was given, as the worker that
+    /// writes the disk named them.
+    followed_with: Vec<Vec<(String, u64)>>,
     grown: Vec<(String, u64)>,
     warming_slowly: BTreeSet<String>,
     bringing_slowly: bool,
@@ -1600,11 +1603,16 @@ impl FakeStorage {
                 }))]
             }
             O::FollowTo(follow) => {
-                self.here
-                    .lock()
-                    .unwrap()
-                    .disks
-                    .push(("follow to", follow.volume.clone()));
+                let mut here = self.here.lock().unwrap();
+                here.disks.push(("follow to", follow.volume.clone()));
+                here.followed_with.push(
+                    follow
+                        .held
+                        .iter()
+                        .map(|segment| (segment.on.clone(), segment.at))
+                        .collect(),
+                );
+                drop(here);
                 vec![told(wire::told::Told::Followed(wire::TellFollowed {
                     volume: follow.volume,
                     at: follow.through,

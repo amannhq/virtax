@@ -379,6 +379,8 @@ pub enum Order {
     FollowTo {
         volume: VolumeName,
         through: u64,
+        /// Places the worker that writes the live layer said its log holds.
+        held: Vec<(PoolName, u64)>,
     },
     TakeOver {
         volume: VolumeName,
@@ -437,6 +439,11 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
         Some(crate::ordered::Order::FollowTo(follow)) => Ok(Order::FollowTo {
             volume: volume_name(follow.volume)?,
             through: follow.through,
+            held: follow
+                .held
+                .into_iter()
+                .map(|segment| (PoolName::from(segment.on), segment.at))
+                .collect(),
         }),
         Some(crate::ordered::Order::TakeOver(take)) => Ok(Order::TakeOver {
             volume: volume_name(take.volume)?,

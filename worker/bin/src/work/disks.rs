@@ -225,6 +225,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                             sequence: released.sequence,
                             newest_slot: released.newest.map(|(slot, _)| slot),
                             newest_at: released.newest.map(|(_, at)| at),
+                            held: released
+                                .held
+                                .iter()
+                                .map(|(pool, at)| wire::HeldPlace {
+                                    pool: pool.0.clone(),
+                                    at: *at,
+                                })
+                                .collect(),
                         }),
                     })
                     .await
@@ -292,6 +300,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             self.parts.link.order(Order::Follow {
                 volume: volume.clone(),
                 through: None,
+                held: Vec::new(),
             });
         }
     }
@@ -331,6 +340,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             self.parts.link.order(Order::Follow {
                 volume: volume.clone(),
                 through: (request.through > 0).then_some(request.through),
+                held: request.left.as_ref().map_or_else(Vec::new, |left| {
+                    left.held
+                        .iter()
+                        .map(|place| (PoolVolumeName::from(place.pool.as_str()), place.at))
+                        .collect()
+                }),
             });
             self.until_heard(
                 DISKS,
