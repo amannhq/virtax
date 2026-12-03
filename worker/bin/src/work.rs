@@ -2092,7 +2092,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// of this worker's own is never taken for one it is behind on. A freeze
     /// the storage server refused is not ordered again for the same live
     /// layer: a refusal changes what was heard, and ordering it again would
-    /// go round at full speed.
+    /// go round at full speed. Nor is one it has not answered yet: the
+    /// unanswered orders are read before the refusals, and the link records
+    /// a refusal before it marks the order answered, so no pass between the
+    /// order and its refusal orders it again.
     fn freeze_what_the_state_froze(&self, state: &State) {
         let node = self.shared.node();
         let open: BTreeSet<VolumeName> = self
@@ -2110,6 +2113,18 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .collect();
         let mut lives = lock(&self.shared.lives);
         lives.retain(|volume, _| open.contains(volume));
+        let unanswered: BTreeSet<(VolumeName, LayerName)> = self
+            .shared
+            .parts
+            .link
+            .heard
+            .unanswered(&|order| matches!(order, Order::Freeze { .. }))
+            .into_iter()
+            .filter_map(|order| match order {
+                Order::Freeze { volume, live } => Some((volume, live)),
+                _ => None,
+            })
+            .collect();
         let (heard, refused) = self.shared.parts.link.heard.read(|heard| {
             let refused: BTreeSet<(VolumeName, LayerName)> = heard
                 .failed
@@ -2135,7 +2150,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             })
             .collect();
         for (volume, live) in behind {
-            if refused.contains(&(volume.clone(), live.clone())) {
+            let ordered = (volume.clone(), live.clone());
+            if refused.contains(&ordered) || unanswered.contains(&ordered) {
                 continue;
             }
             tracing::info!(%volume, %live, "the state names a new live layer for a volume open here: it is frozen here too");
