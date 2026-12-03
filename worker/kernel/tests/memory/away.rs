@@ -2,10 +2,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use virtax_host_module::{Control, Held, PAGE, Storage};
+use virtax_host_module::{Control, Held, Memory, PAGE, Pages, Storage};
 use virtax_machine::{Bytes, HostFile};
 
-use crate::common::{away_directory, forgotten, freeze, frozen_layer, mapped, read_out, removed};
+use crate::common::{
+    away_directory, forgotten, freeze, frozen_layer, mapped, memory, own, pages, read_out, removed,
+};
 use crate::mapping::{Address, Mapping};
 
 const MIB: u64 = 1 << 20;
@@ -935,6 +937,558 @@ fn a_merge_over_pages_put_away_keeps_every_byte() {
     );
     removed(&control, vec![(region, mapping)]);
     forgotten(&control, [&merged]);
+    assert_eq!(
+        held(&control).put_away,
+        Bytes(0),
+        "nothing is left put away"
+    );
+    stop_putting_away(&control);
+}
+
+/// Pages laid as zeros share the module's one zero page: eviction, which puts
+/// runs of a layer's pages away in batches, skips them, so every page reads
+/// as laid afterwards and the zero page still reads as zeros everywhere.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn runs_laid_as_zeros_are_never_put_away_and_the_zero_page_stays_zeros() {
+    const REGION: u64 = 32 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("zeros", 128 * MIB);
+    let zeros = |index: u64| index.is_multiple_of(4) || (index / 64) % 8 == 3;
+    let region = control
+        .create(Bytes(REGION * PAGE), &[], &own())
+        .unwrap()
+        .unwrap();
+    let name = memory(&format!("away-zeros-{run}"));
+    control.map(&region.name, &name, Bytes(0)).unwrap().unwrap();
+    let away = put_away(&control, &file, 8 * MIB);
+    for index in 0..REGION {
+        let from = Bytes(index * PAGE);
+        let answer = if zeros(index) {
+            control
+                .write_zeros(
+                    &region.name,
+                    Pages {
+                        from,
+                        size: Bytes(PAGE),
+                    },
+                )
+                .unwrap()
+        } else {
+            control
+                .write(&region.name, from, &pattern(5, index))
+                .unwrap()
+        };
+        assert_eq!(answer, Ok(Bytes(PAGE)), "page {index} is laid");
+    }
+    let now = settled(&control, |held| held.in_memory.0 <= 8 * MIB);
+    assert!(
+        now.put_away.0 >= 8 * MIB,
+        "pages laid beyond keep are put away: {now:?}"
+    );
+    let laid = (0..REGION).filter(|index| !zeros(*index)).count() as u64;
+    assert!(
+        now.put_away.0 <= laid * PAGE,
+        "only pages laid as bytes are put away, never the zero page: {now:?}, {laid} pages laid as bytes"
+    );
+    let mapping = Mapping::of(Memory::take(&name).unwrap().unwrap());
+    let wrong = (0..REGION)
+        .filter(|&index| {
+            let page = mapping.page(index);
+            if zeros(index) {
+                page.iter().any(|byte| *byte != 0)
+            } else {
+                page != pattern(5, index).as_slice()
+            }
+        })
+        .count();
+    assert_eq!(wrong, 0, "every page reads as laid, zeros and bytes");
+    let (fresh, fresh_mapping) = mapped(&control, 64, &[], &format!("away-zeros-fresh-{run}"));
+    assert!(
+        (0..64).all(|index| fresh_mapping.page(index).iter().all(|byte| *byte == 0)),
+        "a region never written still reads as zeros: the zero page was never freed or reused"
+    );
+    println!(
+        "virtax-try: {} MiB laid as bytes and zeros with keep 8 MiB: {} MiB put away, none of it the zero page; every page read as laid",
+        REGION * PAGE / MIB,
+        now.put_away.0 / MIB
+    );
+    removed(&control, vec![(fresh, fresh_mapping)]);
+    drop(mapping);
+    assert_eq!(
+        control.remove(&region.name).unwrap(),
+        Ok(region.name.clone())
+    );
+    drop(away);
+    assert_eq!(
+        held(&control).put_away,
+        Bytes(0),
+        "nothing is left put away"
+    );
+    stop_putting_away(&control);
+}
+
+fn minor_faults() -> i64 {
+    // SAFETY: getrusage fills the struct it is given.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: RUSAGE_THREAD and a valid struct to fill.
+    let answer = unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) };
+    assert_eq!(answer, 0);
+    usage.ru_minflt
+}
+
+/// A fault that brings a run back from the file maps the run's other pages
+/// too, read only. Such a neighbour is like any page read before: written,
+/// it is told written and copied into the own layer, and the frozen layer
+/// under it keeps its bytes; a second process's reads through the kernel's
+/// get_user_pages (as KVM's) see it whole.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_neighbour_mapped_with_a_page_brought_back_is_told_written_once_written_and_its_frozen_layer_keeps_its_bytes()
+ {
+    const REGION: u64 = 16 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let storage = Storage::open().unwrap();
+    let file = File::made("neighbours", 128 * MIB);
+    let (region, mapping) = mapped(&control, REGION, &[], &format!("away-neighbours-{run}"));
+    for index in 0..REGION {
+        fill(&mapping, 3, index);
+    }
+    assert_eq!(
+        pages(&control.written(&region.name, region.size).unwrap().unwrap()),
+        vec![(0, REGION)],
+        "every page written is told"
+    );
+    let region = freeze(&control, &region);
+    let frozen = frozen_layer(&region);
+    assert_eq!(
+        control.written(&region.name, region.size).unwrap().unwrap(),
+        vec![],
+        "nothing is written since it was told and frozen"
+    );
+    let away = put_away(&control, &file, 2 * MIB);
+    let now = settled(&control, |held| held.put_away.0 >= 12 * MIB);
+    assert!(
+        now.put_away.0 >= 12 * MIB,
+        "the frozen layer's pages are put away: {now:?}"
+    );
+    // The run 64..128 is away: reading its first page brings it back and maps the rest.
+    let first = 64;
+    assert!(
+        reads_as(mapping.page(first), 3, first),
+        "the page brought back reads as written"
+    );
+    let before = minor_faults();
+    let neighbours_right = (first + 1..first + 64)
+        .filter(|&index| reads_as(mapping.page(index), 3, index))
+        .count();
+    let faulted = minor_faults() - before;
+    assert_eq!(neighbours_right, 63, "the neighbours read as written");
+    let mut through_gup = vec![0u8; (63 * PAGE) as usize];
+    let local = libc::iovec {
+        iov_base: through_gup.as_mut_ptr().cast(),
+        iov_len: through_gup.len(),
+    };
+    let remote = libc::iovec {
+        iov_base: mapping.page(first + 1).as_ptr() as *mut libc::c_void,
+        iov_len: through_gup.len(),
+    };
+    // SAFETY: both vectors name live memory of this process, of the same length.
+    let read = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+    assert_eq!(
+        read,
+        through_gup.len() as isize,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    assert!(
+        through_gup
+            .chunks(PAGE as usize)
+            .enumerate()
+            .all(|(offset, page)| reads_as(page, 3, first + 1 + offset as u64)),
+        "get_user_pages reads the neighbours as written"
+    );
+    let written = first + 5;
+    mapping.write(written, 0x99);
+    assert_eq!(
+        pages(&control.written(&region.name, region.size).unwrap().unwrap()),
+        vec![(written, 1)],
+        "the neighbour written is told written, and only it"
+    );
+    assert_eq!(
+        mapping.page(written)[100],
+        0x99,
+        "the machine sees its write"
+    );
+    let frozen_bytes = read_out(&storage, &frozen);
+    let kept = frozen_bytes
+        .iter()
+        .find(|(index, _)| *index == written)
+        .map(|(_, page)| page.as_slice());
+    assert!(
+        kept.is_some_and(|page| reads_as(page, 3, written)),
+        "the frozen layer keeps the neighbour's bytes from before the write"
+    );
+    println!(
+        "virtax-try: a run brought back maps its 63 neighbours ({faulted} faults reading them); a neighbour written is told written, and the frozen layer keeps its bytes; get_user_pages reads them whole"
+    );
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, [&frozen]);
+    drop(away);
+    assert_eq!(
+        held(&control).put_away,
+        Bytes(0),
+        "nothing is left put away"
+    );
+    stop_putting_away(&control);
+}
+
+/// The module's read of a region and a merge of its layers, each right after
+/// its pages begin to be put away, so that a page may be in memory, in a
+/// batch not yet written back, or in the file: each reads as written.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn the_module_reader_and_a_merge_read_pages_put_away_whatever_state_their_batch_is_in() {
+    const REGION: u64 = 32 * MIB / PAGE;
+    const ROUNDS: u64 = 5;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("batches", 512 * MIB);
+    let (mut region, mapping) = mapped(&control, REGION, &[], &format!("away-batches-{run}"));
+    let mut frozen = Vec::new();
+    let mut away = None;
+    let mut seen = vec![0u8; (REGION * PAGE) as usize];
+    for round in 0..ROUNDS {
+        let pages = (0..REGION).filter(|index| index % ROUNDS >= round);
+        for index in pages {
+            fill(&mapping, 10 + round, index);
+        }
+        region = freeze(&control, &region);
+        frozen.push(frozen_layer(&region));
+        if away.is_none() {
+            away = Some(put_away(&control, &file, 4 * MIB));
+        }
+        let zeros = control
+            .read(
+                &region.name,
+                Pages {
+                    from: Bytes(0),
+                    size: Bytes(REGION * PAGE),
+                },
+                &mut seen,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(zeros, vec![], "no page of round {round} reads as zeros");
+        let wrong = seen
+            .chunks(PAGE as usize)
+            .enumerate()
+            .filter(|(index, page)| {
+                let index = *index as u64;
+                !reads_as(page, 10 + (index % ROUNDS).min(round), index)
+            })
+            .count();
+        assert_eq!(
+            wrong, 0,
+            "the module reads every page of round {round} as written"
+        );
+    }
+    let now = held(&control);
+    assert!(now.put_away.0 > 0, "pages were put away: {now:?}");
+    let merged = virtax_host_module::MemoryLayerName::try_from(
+        format!("away-batches-merged-{run}").as_str(),
+    )
+    .unwrap();
+    control
+        .merge(&region.name, &frozen, &merged)
+        .expect("the test machine can do this")
+        .expect("the layers lie one on the other");
+    forgotten(&control, frozen.iter());
+    let wrong = (0..REGION)
+        .filter(|&index| {
+            !reads_as(
+                mapping.page(index),
+                10 + (index % ROUNDS).min(ROUNDS - 1),
+                index,
+            )
+        })
+        .count();
+    assert_eq!(wrong, 0, "every page of the merged layers reads as written");
+    println!(
+        "virtax-try: {ROUNDS} rounds read through the module while their pages were being put away, then merged: every page read as written ({} MiB put away)",
+        now.put_away.0 / MIB
+    );
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, [&merged]);
+    drop(away);
+    assert_eq!(
+        held(&control).put_away,
+        Bytes(0),
+        "nothing is left put away"
+    );
+    stop_putting_away(&control);
+}
+
+/// Freezes (each write-protecting the region's writable runs a stretch at a
+/// time) while threads write and pages are put away all along, eviction
+/// zapping them: each frozen layer reads out the same before and after the
+/// writes go on, and every page written is told written.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn freezes_beside_eviction_keep_frozen_layers_unchanged_and_tell_every_page_written() {
+    const BUSY: u64 = 8192;
+    const THREADS: u64 = 4;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let storage = Storage::open().unwrap();
+    let file = File::made("freezes", 256 * MIB);
+    let (mut region, mapping) = mapped(&control, BUSY, &[], &format!("away-freezes-{run}"));
+    for index in 0..BUSY {
+        mapping.write(index, 1);
+    }
+    let away = put_away(&control, &file, 8 * MIB);
+    let stop = AtomicBool::new(false);
+    let mut frozen = Vec::new();
+    let mut reported = std::collections::BTreeSet::new();
+    std::thread::scope(|scope| {
+        for thread in 0..THREADS {
+            let (address, stop) = (mapping.address(), &stop);
+            scope.spawn(move || {
+                let mut pass = 1u8;
+                while !stop.load(Ordering::Relaxed) {
+                    pass = pass.wrapping_add(1);
+                    for index in (thread..BUSY).step_by(THREADS as usize) {
+                        address.write(index, pass);
+                    }
+                }
+            });
+        }
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_millis(50));
+            for run in control.written(&region.name, region.size).unwrap().unwrap() {
+                reported.extend(run.from.0 / PAGE..(run.from.0 + run.size.0) / PAGE);
+            }
+            region = freeze(&control, &region);
+            let shared = frozen_layer(&region);
+            let first = read_out(&storage, &shared);
+            frozen.push((shared, first));
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    for (shared, first) in &frozen {
+        assert!(!first.is_empty());
+        assert_eq!(
+            &read_out(&storage, shared),
+            first,
+            "{shared} never changes once frozen"
+        );
+    }
+    for run in control.written(&region.name, region.size).unwrap().unwrap() {
+        reported.extend(run.from.0 / PAGE..(run.from.0 + run.size.0) / PAGE);
+    }
+    assert_eq!(
+        reported.len() as u64,
+        BUSY,
+        "every page written was told written"
+    );
+    let now = held(&control);
+    assert!(now.put_away.0 > 0, "pages were put away all along: {now:?}");
+    println!(
+        "virtax-try: 6 freezes while {THREADS} threads wrote with keep 8 MiB ({} MiB put away): each frozen layer read out the same before and after, every page told written",
+        now.put_away.0 / MIB
+    );
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, frozen.iter().rev().map(|(shared, _)| shared));
+    drop(away);
+    assert_eq!(
+        held(&control).put_away,
+        Bytes(0),
+        "nothing is left put away"
+    );
+    stop_putting_away(&control);
+}
+
+/// What the module tells written is what the machine wrote, put away or not:
+/// a page written and put away before it was told is told; a page put away,
+/// or read back in through the module's read or through a mapping, is not
+/// told written for that, so the rounds of a move never send again what
+/// they only pulled in.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn written_tells_what_was_written_and_nothing_put_away_or_read_back_in() {
+    const REGION: u64 = 16 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("written", 128 * MIB);
+    let (region, mapping) = mapped(&control, REGION, &[], &format!("away-written-{run}"));
+    let told = || pages(&control.written(&region.name, region.size).unwrap().unwrap());
+    for index in 0..REGION {
+        fill(&mapping, 20, index);
+    }
+    assert_eq!(told(), vec![(0, REGION)], "every page written is told");
+    assert_eq!(told(), vec![], "and told once");
+    let again: Vec<u64> = (0..REGION).step_by(7).collect();
+    for &index in &again {
+        fill(&mapping, 21, index);
+    }
+    let away = put_away(&control, &file, 2 * MIB);
+    let now = settled(&control, |held| held.put_away.0 >= 12 * MIB);
+    assert!(
+        now.put_away.0 >= 12 * MIB,
+        "the region's pages are put away: {now:?}"
+    );
+    let expected: Vec<(u64, u64)> = again.iter().map(|&index| (index, 1)).collect();
+    assert_eq!(
+        told(),
+        expected,
+        "pages written and put away before they were told are told, and no other"
+    );
+    assert_eq!(told(), vec![], "putting pages away tells nothing written");
+    let tag = |index: u64| if index.is_multiple_of(7) { 21 } else { 20 };
+    let mut seen = vec![0u8; (REGION * PAGE) as usize];
+    control
+        .read(
+            &region.name,
+            Pages {
+                from: Bytes(0),
+                size: Bytes(REGION * PAGE),
+            },
+            &mut seen,
+        )
+        .unwrap()
+        .unwrap();
+    let wrong = seen
+        .chunks(PAGE as usize)
+        .enumerate()
+        .filter(|(index, page)| !reads_as(page, tag(*index as u64), *index as u64))
+        .count();
+    assert_eq!(wrong, 0, "the module reads every page put away as written");
+    assert_eq!(
+        told(),
+        vec![],
+        "reading pages put away through the module tells nothing written"
+    );
+    let wrong = (0..REGION)
+        .filter(|&index| !reads_as(mapping.page(index), tag(index), index))
+        .count();
+    assert_eq!(
+        wrong, 0,
+        "every page read back in through the mapping reads as written"
+    );
+    assert_eq!(
+        told(),
+        vec![],
+        "reading pages back in through a mapping tells nothing written"
+    );
+    let now = settled(&control, |held| held.put_away.0 >= 12 * MIB);
+    assert_eq!(
+        told(),
+        vec![],
+        "putting pages read back in away again tells nothing written ({now:?})"
+    );
+    mapping.write(3, 0x55);
+    assert_eq!(
+        told(),
+        vec![(3, 1)],
+        "a page read back in and then written is told"
+    );
+    println!(
+        "virtax-try: written told the {} pages written before they went away, and nothing for pages put away, read back through the module or a mapping, or put away again",
+        again.len()
+    );
+    removed(&control, vec![(region, mapping)]);
+    drop(away);
+    assert_eq!(
+        held(&control).put_away,
+        Bytes(0),
+        "nothing is left put away"
+    );
+    stop_putting_away(&control);
+}
+
+/// A move's last is laid into the destination's region with write(): past
+/// keep each page laid puts another away, and with the file full laying
+/// waits, then goes on once there is room, every byte as laid.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn laying_past_keep_puts_pages_away_and_with_the_file_full_waits_and_goes_on_once_there_is_room() {
+    const REGION: u64 = 12 * MIB / PAGE;
+    const CHUNK: u64 = 16;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("laying", 8 * MIB);
+    let keep = 8 * MIB;
+    let away = put_away(&control, &file, keep);
+    let (first, first_mapping) = mapped(&control, REGION, &[], &format!("laying-1-{run}"));
+    for index in 0..REGION {
+        fill(&first_mapping, 1, index);
+    }
+    let destination = control
+        .create(Bytes(REGION * PAGE), &[], &own())
+        .unwrap()
+        .unwrap();
+    let name = memory(&format!("laying-2-{run}"));
+    control
+        .map(&destination.name, &name, Bytes(0))
+        .unwrap()
+        .unwrap();
+    let laid = std::sync::atomic::AtomicU64::new(0);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (control, destination, laid, done) = (&control, &destination, &laid, &done);
+        let layer = scope.spawn(move || {
+            for chunk in (0..REGION).step_by(CHUNK as usize) {
+                let bytes: Vec<u8> = (chunk..chunk + CHUNK)
+                    .flat_map(|index| pattern(2, index))
+                    .collect();
+                let answer = control
+                    .write(&destination.name, Bytes(chunk * PAGE), &bytes)
+                    .unwrap();
+                assert_eq!(answer, Ok(Bytes(CHUNK * PAGE)), "chunk {chunk} is laid");
+                laid.store(chunk + CHUNK, Ordering::Release);
+            }
+            done.store(true, Ordering::Release);
+        });
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            !done.load(Ordering::Acquire),
+            "laying waits for room: the file is full"
+        );
+        let full = held(control);
+        assert_eq!(full.room, Bytes(0), "the file is full: {full:?}");
+        assert!(full.in_memory.0 <= keep, "{full:?}");
+        let waited_at = laid.load(Ordering::Acquire);
+        let released = first_mapping
+            .memory
+            .release(0, REGION)
+            .expect("the test machine can do this");
+        assert_eq!(released, REGION);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done.load(Ordering::Acquire) {
+            if Instant::now() > deadline {
+                eprintln!("virtax-try: laying did not go on once there was room");
+                std::process::abort();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        layer.join().expect("laying goes on");
+        println!(
+            "virtax-try: laying {} MiB past keep waited with the file full after {} MiB, and went on once pages were given back",
+            REGION * PAGE / MIB,
+            waited_at * PAGE / MIB
+        );
+    });
+    let mapping = Mapping::of(Memory::take(&name).unwrap().unwrap());
+    assert_eq!(whole(&mapping, 2, REGION), 0, "every page reads as laid");
+    removed(&control, vec![(first, first_mapping)]);
+    drop(mapping);
+    assert_eq!(
+        control.remove(&destination.name).unwrap(),
+        Ok(destination.name.clone())
+    );
+    drop(away);
     assert_eq!(
         held(&control).put_away,
         Bytes(0),
