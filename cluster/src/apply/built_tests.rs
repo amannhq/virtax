@@ -45,8 +45,7 @@ fn telling(node: &str, from: u32, to: u32) -> proto::Change {
 }
 
 #[test]
-fn what_a_node_s_build_applies_is_kept_beside_its_build_and_an_older_build_saying_nothing_leaves_it()
- {
+fn what_a_node_s_build_applies_is_kept_beside_its_build() {
     let mut state = proto::State::default();
     apply(
         &mut state,
@@ -68,14 +67,39 @@ fn what_a_node_s_build_applies_is_kept_beside_its_build_and_an_older_build_sayin
         state.control_applies.get("ctl-0"),
         Some(&proto::Applies { from: 1, to: 3 })
     );
-    apply(&mut state, built("w1", "older"));
-    assert_eq!(
-        state.members[0].applies,
-        Some(proto::Applies { from: 1, to: 2 })
-    );
     assert_eq!(
         crate::rules_of(&state),
         1,
         "a state that names no rules is at the first"
     );
+}
+
+#[test]
+fn a_node_given_another_build_that_says_nothing_of_rules_applies_nothing_known() {
+    let mut state = proto::State::default();
+    apply(
+        &mut state,
+        proto::Change {
+            change: Some(Change::Join(proto::JoinNode {
+                name: String::from("w1"),
+                at: String::from("10.0.0.1"),
+                kind: proto::NodeKind::Worker as i32,
+            })),
+        },
+    );
+    apply(&mut state, telling("w1", 1, 2));
+    apply(&mut state, telling("ctl-0", 1, 2));
+    apply(&mut state, built("w1", "b"));
+    assert_eq!(
+        state.members[0].applies,
+        Some(proto::Applies { from: 1, to: 2 }),
+        "the same build saying nothing more leaves what it said"
+    );
+    apply(&mut state, built("w1", "older"));
+    apply(&mut state, built("ctl-0", "older"));
+    assert_eq!(
+        state.members[0].applies, None,
+        "another build that says nothing applies nothing known"
+    );
+    assert_eq!(state.control_applies.get("ctl-0"), None);
 }

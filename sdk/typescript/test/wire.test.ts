@@ -195,19 +195,24 @@ test("a machine says what it is waiting for, when it is", async () => {
 
 test("the cluster says its build and which nodes run another; a node and a range carry theirs", async () => {
   await serve({
-    "Cluster.Version": () => ({ build: "3f2c1ab", differing: ["worker-2"] }),
+    "Cluster.Version": () => ({ build: "3f2c1ab", differing: ["worker-2"], rules: 1, raise: { to: 2, waits_for: [{ node: "worker-2", applies: { from: 1, to: 1 } }, { node: "ingress-1" }] } }),
     "Cluster.Nodes": () => ({
-      controls: [{ name: "control-1", at: "10.0.0.1", build: "3f2c1ab" }],
-      members: [{ node: { worker: { name: "worker-2", at: "10.0.0.12" } }, membership: "MEMBERSHIP_SERVING", health: "HEALTH_ALIVE", build: "9e8d7c6" }],
+      controls: [{ name: "control-1", at: "10.0.0.1", build: "3f2c1ab", applies: { from: 1, to: 2 } }],
+      members: [{ node: { worker: { name: "worker-2", at: "10.0.0.12" } }, membership: "MEMBERSHIP_SERVING", health: "HEALTH_ALIVE", build: "9e8d7c6", applies: { from: 1, to: 1 } }],
       leader: "control-1",
     }),
     "Range.Get": () => ({ name: "ports", use: "RANGE_USE_PORTS", blocks: ["192.0.2.10/32"], only: [{ from: 20000, to: 20999 }, { from: 443, to: 443 }], held: [] }),
   });
   const c = await client();
-  expect(await c.cluster.version()).toEqual({ build: "3f2c1ab", differing: ["worker-2"] });
-  expect((await c.node.list()).map((node) => [node.name, node.build])).toEqual([
-    ["control-1", "3f2c1ab"],
-    ["worker-2", "9e8d7c6"],
+  expect(await c.cluster.version()).toEqual({
+    build: "3f2c1ab",
+    differing: ["worker-2"],
+    rules: 1,
+    raise: { to: 2, waitsFor: [{ node: "worker-2", applies: { from: 1, to: 1 } }, { node: "ingress-1" }] },
+  });
+  expect((await c.node.list()).map((node) => [node.name, node.build, node.applies])).toEqual([
+    ["control-1", "3f2c1ab", { from: 1, to: 2 }],
+    ["worker-2", "9e8d7c6", { from: 1, to: 1 }],
   ]);
   expect((await c.range.get("ports")).only).toEqual([
     { from: 20000, to: 20999 },

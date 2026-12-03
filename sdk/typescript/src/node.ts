@@ -15,6 +15,12 @@ export interface Usage {
   readonly at?: Date;
 }
 
+/** The rules a build can apply changes by: every one from the oldest it still knows to the newest it knows. */
+export interface Applies {
+  readonly from: number;
+  readonly to: number;
+}
+
 export interface Node {
   readonly kind: NodeKind;
   readonly name: NodeName;
@@ -27,6 +33,8 @@ export interface Node {
   readonly addresses?: readonly string[];
   /** The build of virtax the node runs, once it has said. */
   readonly build?: string;
+  /** The rules the node's build can apply, as it last said; absent when it has not said. */
+  readonly applies?: Applies;
   /** What holds the node up while it is alive, in plain words, as it says itself; absent when nothing does. */
   readonly held?: string;
   /** A worker's processors, once it has said them. */
@@ -64,6 +72,15 @@ export interface Version {
   readonly build: string;
   /** The nodes that run another build, if any. */
   readonly differing: readonly NodeName[];
+  /** The rules the cluster applies changes by now. */
+  readonly rules: number;
+  /** There while some node's build applies newer rules than the agreed ones and others hold the raise back. */
+  readonly raise?: {
+    /** The newest rules that the build of some node applies. */
+    readonly to: number;
+    /** The nodes that cannot apply those rules, or have not said that they can, with what each build applies when it has said. */
+    readonly waitsFor: readonly { readonly node: NodeName; readonly applies?: Applies }[];
+  };
 }
 
 export interface Nodes {

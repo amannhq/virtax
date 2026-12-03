@@ -1270,14 +1270,21 @@ fn built(state: &mut proto::State, built: proto::Built) -> Applied {
     match member_at(state, &built.node) {
         Ok(at) => {
             let member = &mut state.members[at];
-            member.build = Some(built.build);
-            if built.applies.is_some() {
+            if member.build.as_deref() != Some(built.build.as_str()) || built.applies.is_some() {
                 member.applies = built.applies;
             }
+            member.build = Some(built.build);
         }
         Err(_) => {
-            if let Some(applies) = built.applies {
-                state.control_applies.insert(built.node.clone(), applies);
+            let changed = state.control_builds.get(&built.node) != Some(&built.build);
+            match built.applies {
+                Some(applies) => {
+                    state.control_applies.insert(built.node.clone(), applies);
+                }
+                None if changed => {
+                    state.control_applies.remove(&built.node);
+                }
+                None => {}
             }
             state.control_builds.insert(built.node, built.build);
         }

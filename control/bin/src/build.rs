@@ -17,15 +17,16 @@ pub async fn tell(api: Api, stop: CancellationToken) {
         let state = api.state();
         let recorded = state.control_builds.get(&own).cloned();
         let applies = state.control_applies.get(&own).copied();
-        if recorded.as_deref() == Some(virtax_cluster::BUILD)
-            && applies == Some(virtax_cluster::APPLIES)
+        let told = virtax_cluster::rules::all_run(&state, virtax_cluster::BUILD)
+            .then_some(virtax_cluster::APPLIES);
+        if recorded.as_deref() == Some(virtax_cluster::BUILD) && (told.is_none() || applies == told)
         {
             continue;
         }
         let change = Change::Built(Built {
             node: own.clone(),
             build: String::from(virtax_cluster::BUILD),
-            applies: Some(virtax_cluster::APPLIES),
+            applies: told,
         });
         if let Err(status) = api.propose::<Noted>(change).await {
             tracing::debug!(%status, "this control node's build is not recorded yet");

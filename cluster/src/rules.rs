@@ -73,5 +73,18 @@ pub fn raisable(state: &proto::State, controls: &[String]) -> Option<u32> {
     (newest > agreed && nodes.iter().all(|(_, applies)| can(*applies, newest))).then_some(newest)
 }
 
+/// Whether every node that runs, each control node and each member that is
+/// alive, has said it runs `build`. Only then may a change carry what only
+/// this build knows: a node of another build would apply it without that
+/// part, and its copy of the state would differ from the others for good.
+pub fn all_run(state: &proto::State, build: &str) -> bool {
+    state
+        .members
+        .iter()
+        .filter(|member| member.health() == proto::Health::Alive)
+        .all(|member| member.build.as_deref() == Some(build))
+        && state.control_builds.values().all(|theirs| theirs == build)
+}
+
 #[cfg(test)]
 mod tests;

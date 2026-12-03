@@ -1,6 +1,6 @@
 import type { Cancel, Described, KeyId, MachineId, Matching, NodeName, Ref, ServiceName } from "../common.js";
 import type { Machine } from "../machine.js";
-import type { Cluster, Health, Membership, Node, NodeKind, Nodes, Pool, Totals, Version } from "../node.js";
+import type { Applies, Cluster, Health, Membership, Node, NodeKind, Nodes, Pool, Totals, Version } from "../node.js";
 import type { ClusterEvent, Events } from "../events.js";
 import type { Access, ApiKey, Person } from "../access.js";
 import type { GuestService, GuestServices, Hook, HostService, HostServices } from "../services.js";
@@ -13,8 +13,13 @@ import { notInApi, type Wire } from "./wire.js";
 
 type W = Record<string, any>;
 
+function appliesOut(wire: W | undefined): Applies | undefined {
+  return wire ? { from: wire["from"] ?? 0, to: wire["to"] ?? 0 } : undefined;
+}
+
 function controlOut(wire: W, leader: string | undefined): Node {
-  return { kind: "control", name: wire["name"], at: wire["at"], leading: wire["name"] === leader, ...(wire["build"] ? { build: wire["build"] } : {}) };
+  const applies = appliesOut(wire["applies"]);
+  return { kind: "control", name: wire["name"], at: wire["at"], leading: wire["name"] === leader, ...(wire["build"] ? { build: wire["build"] } : {}), ...(applies ? { applies } : {}) };
 }
 
 function memberOut(wire: W): Node {
@@ -30,6 +35,8 @@ function memberOut(wire: W): Node {
   };
   if (kind === "worker" && present(wire, "placement")) node.placement = word(wire["placement"], "placement") as "included" | "excluded";
   if (wire["build"]) node.build = wire["build"];
+  const applies = appliesOut(wire["applies"]);
+  if (applies) node.applies = applies;
   if (wire["held"]) node.held = wire["held"];
   if (kind === "worker") {
     for (const [field, from] of workerNumbers) if (present(wire, from)) node[field] = Number(wire[from]);
@@ -141,7 +148,23 @@ export class Cluster$ implements Cluster {
 
   async version(): Promise<Version> {
     const answer = await this.wire.unary("Cluster", "Version", {});
-    return { build: answer["build"] ?? "", differing: answer["differing"] ?? [] };
+    const raise = answer["raise"];
+    return {
+      build: answer["build"] ?? "",
+      differing: answer["differing"] ?? [],
+      rules: Math.max(1, answer["rules"] ?? 0),
+      ...(raise
+        ? {
+            raise: {
+              to: raise["to"] ?? 0,
+              waitsFor: (raise["waits_for"] ?? []).map((one: W) => {
+                const applies = appliesOut(one["applies"]);
+                return { node: one["node"], ...(applies ? { applies } : {}) };
+              }),
+            },
+          }
+        : {}),
+    };
   }
 
   async totals(): Promise<Totals> {
