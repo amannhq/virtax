@@ -36,6 +36,11 @@ impl Cluster for Peered {
         switch: crate::state::Switch,
         by: std::time::Instant,
     ) -> Result<u64, crate::cluster::Unswitched> {
+        if switch.machine.0.starts_with("prepared-refused") {
+            return Err(crate::cluster::Unswitched::Refused(String::from(
+                "the cluster is not as the switch expects it",
+            )));
+        }
         self.local.switch(switch, by).await
     }
 

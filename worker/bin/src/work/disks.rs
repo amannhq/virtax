@@ -4,11 +4,6 @@
 //! disks are let go as they are, still live, the other worker reads the
 //! little written since and opens each one from exactly where it was left.
 
-#![expect(
-    dead_code,
-    reason = "the move's call sites come with the switch's next pull request"
-)]
-
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -385,6 +380,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             ready: followed.ready,
             sequence: followed.sequence,
         })
+    }
+
+    /// Whether the worker a machine moved from said where it let each of
+    /// `volumes` go, so that each is taken over from there.
+    pub(super) fn disks_left_here(&self, volumes: &[VolumeName]) -> bool {
+        let known = lock(&self.disks_left);
+        !volumes.is_empty() && volumes.iter().all(|volume| known.contains_key(volume))
     }
 
     /// Opens each disk of a machine whose move here is agreed from where the

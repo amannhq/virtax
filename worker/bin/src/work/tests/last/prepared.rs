@@ -285,3 +285,46 @@ async fn a_machine_switched_here_with_no_point_is_restored_from_its_last_and_its
     coming.memory_as_sent();
     coming.end().await;
 }
+
+/// A machine switched here whose disk the worker it left handed over is
+/// opened from where it was let go: taken over, not warmed.
+#[tokio::test]
+async fn a_switched_machine_s_disk_handed_over_is_taken_over_and_not_warmed() {
+    let mut coming = coming_built(Some(built())).await;
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    coming
+        .client
+        .pushed(crate::proto::PushedRequest {
+            machine: "m".into(),
+            volume: "m.root".into(),
+            through: 0,
+            at: 0,
+            left: Some(crate::proto::DiskLeft {
+                live: "m.root.live".into(),
+                sequence: 0,
+                newest_slot: None,
+                newest_at: None,
+            }),
+        })
+        .await
+        .expect("the disk is read up to where it was let go");
+    let warmed_before = coming.here.lock().unwrap().warmed.len();
+    coming.switched(Phase::Running);
+    coming.told_to_run().await;
+    {
+        let here = coming.here.lock().unwrap();
+        assert!(
+            here.disks.contains(&("take over", String::from("m.root"))),
+            "{:?}",
+            here.disks
+        );
+        assert_eq!(
+            here.warmed.len(),
+            warmed_before,
+            "the disk is not warmed: {:?}",
+            here.warmed
+        );
+    }
+    coming.end().await;
+}
