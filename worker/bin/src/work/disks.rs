@@ -387,6 +387,21 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         self.takes(to).runs
     }
 
+    /// Keeps the client machine `id`'s rounds reach the other worker with,
+    /// for its last to go over the same connection.
+    pub(super) fn keep_move_peer(&self, id: &MachineId, peer: crate::peers::Client) {
+        lock(&self.move_peers).insert(id.clone(), peer);
+        #[cfg(test)]
+        lock(&super::tests::MOVE_PEERS_KEPT).insert(id.0.clone());
+    }
+
+    /// Lets go of that client, and its connection, once the move is over.
+    pub(super) fn drop_move_peer(&self, id: &MachineId) {
+        lock(&self.move_peers).remove(id);
+        #[cfg(test)]
+        lock(&super::tests::MOVE_PEERS_KEPT).remove(&id.0);
+    }
+
     /// What worker `to` said it takes of a move.
     pub(super) fn takes(&self, to: &NodeName) -> super::straight::Takes {
         lock(&self.takes).get(to).copied().unwrap_or_default()

@@ -361,6 +361,7 @@ impl Sent {
 /// [`STREAMS`] calls of `peer.pages`; the round is held when every call has
 /// answered. The first chunk of each call names the machine and the round,
 /// and in round 0 the frozen layers its pages stand for.
+#[expect(clippy::too_many_arguments, reason = "the parts of one round")]
 pub async fn send_round(
     peer: &crate::peers::Client,
     memory: Arc<dyn PagesOut>,
@@ -369,6 +370,7 @@ pub async fn send_round(
     round: u32,
     over: &str,
     takes_runs: bool,
+    attempt: &str,
 ) -> anyhow::Result<Sent> {
     let started = Instant::now();
     let units = Arc::new(units);
@@ -412,7 +414,7 @@ pub async fn send_round(
             Arc::clone(&memory),
         );
         let (scanned, blocked) = (Arc::clone(&scanned), Arc::clone(&blocked));
-        let (machine, over) = (machine.to_owned(), over.to_owned());
+        let (machine, over, attempt) = (machine.to_owned(), over.to_owned(), attempt.to_owned());
         calls.spawn(async move {
             let mut first = true;
             let mut packer = Packer::new(takes_runs);
@@ -457,6 +459,7 @@ pub async fn send_round(
                     };
                     if first {
                         chunk.machine.clone_from(&machine);
+                        chunk.attempt.clone_from(&attempt);
                         chunk.round = round;
                         if round == 0 {
                             chunk.over.clone_from(&over);
@@ -477,6 +480,7 @@ pub async fn send_round(
             if first {
                 let chunk = crate::proto::PageChunk {
                     machine,
+                    attempt,
                     round,
                     over: if round == 0 { over } else { String::new() },
                     ..Default::default()
@@ -518,6 +522,7 @@ pub async fn send_last(
     machine: &str,
     state: Vec<u8>,
     takes: Takes,
+    attempt: &str,
 ) -> anyhow::Result<(Sent, u64)> {
     let started = Instant::now();
     let parts = match takes.parts {
@@ -541,6 +546,7 @@ pub async fn send_last(
         });
         let first = crate::proto::LastChunk {
             machine: machine.to_owned(),
+            attempt: attempt.to_owned(),
             state: match part {
                 0 => state.take().unwrap_or_default(),
                 _ => Vec::new(),

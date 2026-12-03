@@ -7,6 +7,30 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 
+use super::{Cluster, Processes, Shared, lock};
+use crate::names::MachineId;
+
+impl<C: Cluster, P: Processes> Shared<C, P> {
+    /// The attempt machine `id`'s move is expected under here.
+    pub(super) fn attempt_of(&self, id: &MachineId) -> Attempt {
+        Arc::clone(lock(&self.attempts).entry(id.clone()).or_default())
+    }
+
+    /// Has machine `id`'s move expected under `attempt` from now on, or
+    /// under none once it is forgotten: a call of another attempt lays no
+    /// chunk after this returns, nor one of any once it is forgotten.
+    pub(super) fn expect_attempt(&self, id: &MachineId, attempt: Option<String>) {
+        let expected = self.attempt_of(id);
+        let forgotten = attempt.is_none();
+        *expected
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = attempt;
+        if forgotten {
+            lock(&self.attempts).remove(id);
+        }
+    }
+}
+
 /// One chunk as a call reads it: its data at `at`, or `zeros` bytes of zeros
 /// there, or, when `runs` is not empty, each of its runs in turn.
 pub struct Chunk {
@@ -23,6 +47,11 @@ pub struct Laid {
     pub took: Duration,
 }
 
+/// The attempt of a coming machine's move whose pages may be laid here now:
+/// none once the move is forgotten. A new attempt takes it for writing, so a
+/// call of an earlier attempt lays no chunk once the new one has begun.
+pub type Attempt = Arc<std::sync::RwLock<Option<String>>>;
+
 /// The laying of one call's chunks, on a thread of its own.
 pub struct Laying {
     sending: tokio::sync::mpsc::Sender<Chunk>,
@@ -33,11 +62,29 @@ pub struct Laying {
 const AHEAD: usize = 2;
 
 impl Laying {
-    pub fn start(memory: Arc<dyn crate::memory::Memory>, name: String) -> Self {
+    /// Lays a call's chunks into memory `name` while `attempt` is the
+    /// attempt the move is expected under, which the call named as `ours`.
+    /// A call that names no attempt, from a worker older than attempts on
+    /// pages, is laid as before.
+    pub fn start(
+        memory: Arc<dyn crate::memory::Memory>,
+        name: String,
+        attempt: Attempt,
+        ours: String,
+    ) -> Self {
         let (sending, mut chunks) = tokio::sync::mpsc::channel::<Chunk>(AHEAD);
         let thread = tokio::task::spawn_blocking(move || {
             let mut laid = Laid::default();
             while let Some(chunk) = chunks.blocking_recv() {
+                let expected = attempt
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !ours.is_empty() && expected.as_deref() != Some(ours.as_str()) {
+                    bail!(
+                        "attempt {ours:?} of the move is not the one expected here ({:?}): its pages are not laid",
+                        *expected
+                    );
+                }
                 let started = Instant::now();
                 let into = Named {
                     memory: memory.as_ref(),
@@ -45,6 +92,7 @@ impl Laying {
                 };
                 laid.bytes += lay(&into, chunk)?;
                 laid.took += started.elapsed();
+                drop(expected);
             }
             Ok(laid)
         });
