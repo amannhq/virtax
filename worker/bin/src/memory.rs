@@ -728,6 +728,9 @@ impl Memory for Module {
         Ok(runs.iter().map(|run| run.size.0).sum())
     }
 
+    /// The pages written since last asked. An error here is fatal to a move
+    /// that reads in rounds: the module may have taken marks it could not
+    /// tell (EFAULT), and those pages are never told again.
     fn written(&self, region: &RegionName, size: u64) -> anyhow::Result<Vec<(u64, u64)>> {
         let asked = std::time::Instant::now();
         let runs = control()?
