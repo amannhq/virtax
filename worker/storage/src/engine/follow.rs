@@ -329,10 +329,12 @@ impl Engine {
 
     /// Takes a released volume back: its live layer goes on here, as the
     /// switch did not happen.
+    /// A volume not open here was never let go here: nothing to take back.
     pub fn resume(&self, volume: &VolumeName) -> Result<(), EngineError> {
-        let disk = self
-            .disk(volume)
-            .ok_or_else(|| EngineError::NotWarm(volume.clone()))?;
+        let Some(disk) = self.disk(volume) else {
+            tracing::info!(%volume, "a volume not open here is taken back: nothing of it was let go here");
+            return Ok(());
+        };
         if let Some(live) = disk.chain().live.clone() {
             live.resume();
             tracing::info!(%volume, live = %live.name, "a released volume is taken back and goes on here");
