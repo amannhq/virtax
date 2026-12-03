@@ -96,7 +96,7 @@ pub fn free(state: &mut proto::State, layer: &proto::StoredLayerName, release: R
 /// A hash for the sets the collection only asks "is it in?", which is many
 /// times faster than the default one over the names of every segment's layer.
 #[derive(Default, Clone, Copy)]
-struct Quick(u64);
+pub(super) struct Quick(u64);
 
 impl Hasher for Quick {
     fn write(&mut self, bytes: &[u8]) {
@@ -113,7 +113,7 @@ impl Hasher for Quick {
     }
 }
 
-type Quickly = BuildHasherDefault<Quick>;
+pub(super) type Quickly = BuildHasherDefault<Quick>;
 
 struct Referenced {
     disks: HashSet<String, Quickly>,
