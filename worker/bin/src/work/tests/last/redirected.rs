@@ -29,6 +29,7 @@ async fn a_coming_machines_packets_come_here_when_it_is_held_still_and_go_back_w
     coming
         .client
         .forget(crate::proto::ForgetRequest {
+            attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
         })

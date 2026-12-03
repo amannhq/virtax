@@ -156,6 +156,7 @@ impl Destination {
         self.client
             .clone()
             .expect(tonic::Request::new(crate::proto::ExpectRequest {
+                attempt: String::new(),
                 machine: "m".into(),
                 from: "worker-0".into(),
                 built: None,
@@ -215,6 +216,7 @@ async fn a_layer_the_pool_is_slow_to_give_is_waited_for_and_the_machine_is_expec
         tokio::spawn(async move {
             client
                 .expect(tonic::Request::new(crate::proto::ExpectRequest {
+                    attempt: String::new(),
                     machine: "m".into(),
                     from: "worker-0".into(),
                     built: None,
@@ -482,6 +484,7 @@ async fn a_machine_moved_here_again_soon_after_a_move_was_forgotten_has_its_laye
         .client
         .clone()
         .forget(crate::proto::ForgetRequest {
+            attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
         })

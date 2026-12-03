@@ -73,6 +73,7 @@ async fn a_worker_answers_another_while_its_spare_vmms_are_still_starting() {
     let asked_at = std::time::Instant::now();
     peers
         .forget(tonic::Request::new(crate::proto::ForgetRequest {
+            attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
         }))

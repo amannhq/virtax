@@ -397,6 +397,9 @@ enum Prepared {
 
 struct Expected {
     from: NodeName,
+    /// Which attempt of the move it is expected under; empty when the worker
+    /// it moves from did not say.
+    attempt: String,
     /// How the machine is built where it runs now, as its vmm there says.
     built: Option<vmm::AsBuilt>,
     nets: Vec<(String, std::net::Ipv4Addr)>,
@@ -631,6 +634,9 @@ struct Hand<C, P> {
     triggered: Option<crate::triggers::Triggered>,
     /// Held from the moment this work holds the machine still to its end.
     still: Option<stopping::Still>,
+    /// The attempt of the move this work makes, named to the worker the
+    /// machine moves to; empty when it makes no move.
+    attempt: String,
 }
 
 fn raft_position(triggered: Option<&crate::triggers::Triggered>, at: u64) -> i64 {
@@ -1072,7 +1078,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             tracing::info!(%id, %from, "a machine expected here is no longer moving here in this worker's view: it is forgotten");
             let (answer, _) = tokio::sync::oneshot::channel();
             queued.push_back(crate::peers::Asking {
-                asked: crate::peers::Asked::Forget { machine: id, from },
+                asked: crate::peers::Asked::Forget {
+                    machine: id,
+                    from,
+                    attempt: None,
+                },
                 answer,
                 since: Instant::now(),
             });
@@ -1336,6 +1346,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             at,
             triggered: None,
             still: None,
+            attempt: String::new(),
         };
         let (id, state) = (id.clone(), Arc::clone(state));
         slot.busy = Some(tokio::spawn(async move {
@@ -3104,10 +3115,23 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 machine,
                 from,
                 built,
-            } => self.expect(&machine, from, built).await,
+                attempt,
+            } => self.expect(&machine, from, built, attempt).await,
             Asked::Bring(coming) => self.bring_coming(coming).await,
-            Asked::Forget { machine, from } => {
-                self.forget_coming(&machine, &from).await;
+            Asked::Forget {
+                machine,
+                from,
+                attempt,
+            } => {
+                let expected = lock(&self.expecting)
+                    .get(&machine)
+                    .map(|expected| expected.attempt.clone());
+                match (attempt, expected) {
+                    (Some(attempt), Some(expected)) if attempt != expected => {
+                        tracing::info!(%machine, %from, called_off = attempt, expected, "a move's attempt that is no longer the one expected is called off: the one expected is kept");
+                    }
+                    _ => self.forget_coming(&machine, &from).await,
+                }
                 Ok(())
             }
             Asked::Last(_) | Asked::Run { .. } | Asked::Pushed { .. } | Asked::Redirect { .. } => {
@@ -3124,6 +3148,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         id: &MachineId,
         from: NodeName,
         built: Option<vmm::AsBuilt>,
+        attempt: String,
     ) -> anyhow::Result<()> {
         let state = self.parts.cluster.state();
         let machine = state
@@ -3135,13 +3160,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         let earlier = lock(&self.expecting)
             .get(id)
-            .map(|expected| expected.from.clone());
+            .map(|expected| (expected.from.clone(), expected.attempt.clone()));
         match earlier {
-            Some(earlier) if earlier == from => {
+            Some((earlier, before)) if earlier == from && before == attempt => {
                 tracing::info!(%id, %from, "a machine expected here already is expected again: nothing more is made for it");
                 return Ok(());
             }
-            Some(earlier) => self.forget_coming(id, &earlier).await,
+            Some((earlier, before)) => {
+                tracing::info!(%id, %from, before, attempt, "a machine expected here is expected under another attempt of its move: what was made for the earlier one is given up, and it starts over");
+                self.forget_coming(id, &earlier).await;
+            }
             None => {}
         }
         let volumes: Vec<VolumeName> = machine
@@ -3194,6 +3222,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             id.clone(),
             Expected {
                 from,
+                attempt,
                 built,
                 nets,
                 vmm: Some(socket),
@@ -5093,6 +5122,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         to: &NodeName,
     ) -> anyhow::Result<()> {
         let point = PointId::from(fresh(&id.0));
+        self.attempt = fresh(&id.0);
         self.progress(id, to, crate::progress::Step::Preparing);
         let built = self.as_built().await;
         if let Some(mut peer) = self.parts.cluster.peer(to) {
@@ -5104,6 +5134,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         machine: id.0.clone(),
                         from: self.shared.node().0,
                         built: built.clone(),
+                        attempt: self.attempt.clone(),
                     }),
                 )
                 .await
@@ -5770,12 +5801,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             self.report(id, Phase::Paused);
         }
         if let Some(mut peer) = self.parts.cluster.peer(to) {
-            let (id, to, from) = (id.clone(), to.clone(), self.shared.node().0);
+            let (id, to, from, attempt) = (
+                id.clone(),
+                to.clone(),
+                self.shared.node().0,
+                self.attempt.clone(),
+            );
             tokio::spawn(async move {
                 let forgotten = peer
                     .forget(crate::proto::ForgetRequest {
                         machine: id.0.clone(),
                         from,
+                        attempt,
                     })
                     .await;
                 if let Err(status) = forgotten {

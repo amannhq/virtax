@@ -219,6 +219,9 @@ struct Module {
     counter: u64,
     written: Vec<u64>,
     pages: BTreeMap<(String, u64), Vec<u8>>,
+    /// The memory each region is mapped into; removing the region takes the
+    /// pages written there with it.
+    mapped: BTreeMap<RegionName, String>,
     unmapped: Vec<String>,
     in_use: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// A write at this place in the machine's memory waits until its gate is
@@ -300,9 +303,13 @@ impl Memory for FakeMemory {
         })
     }
 
-    fn map(&self, region: &RegionName, _: &str, _: u64) -> anyhow::Result<()> {
-        match self.0.lock().unwrap().regions.contains_key(region) {
-            true => Ok(()),
+    fn map(&self, region: &RegionName, memory: &str, _: u64) -> anyhow::Result<()> {
+        let mut module = self.0.lock().unwrap();
+        match module.regions.contains_key(region) {
+            true => {
+                module.mapped.insert(region.clone(), memory.to_owned());
+                Ok(())
+            }
             false => bail!("no such region {region}"),
         }
     }
@@ -415,7 +422,12 @@ impl Memory for FakeMemory {
             return Ok(Outcome::InUse);
         }
         Ok(match module.regions.remove(region) {
-            Some(_) => Outcome::Done,
+            Some(_) => {
+                if let Some(memory) = module.mapped.remove(region) {
+                    module.pages.retain(|(of, _), _| *of != memory);
+                }
+                Outcome::Done
+            }
             None => Outcome::Missing,
         })
     }
@@ -4111,6 +4123,7 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
     use crate::proto::workers_server::Workers;
     let expect = || {
         tonic::Request::new(crate::proto::ExpectRequest {
+            attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
             built: None,
@@ -4168,6 +4181,7 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
         .expect("its packets are taken here when it is held still");
     peers
         .forget(tonic::Request::new(crate::proto::ForgetRequest {
+            attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
         }))
@@ -5158,6 +5172,7 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         at: 0,
         triggered: None,
         still: None,
+        attempt: String::new(),
     };
     hand.bring(None, std::slice::from_ref(&layer))
         .await
