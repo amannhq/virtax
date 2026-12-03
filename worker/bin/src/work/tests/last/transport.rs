@@ -67,7 +67,9 @@ fn mb_per_s(bytes: u64, took: Duration) -> f64 {
 async fn how_fast_a_moves_last_and_rounds_travel_scattered_against_in_one_piece() {
     let mut coming = coming().await;
     coming.sent().await;
-    let peer = peer_of(&coming);
+    let shared = vec![peer_of(&coming)];
+    let each: Vec<crate::peers::Client> =
+        (0..straight::STREAMS).map(|_| peer_of(&coming)).collect();
     let memory = Patterned::new(64 * MIB);
     let mut figures = Vec::new();
     let one = straight::Takes::default();
@@ -79,23 +81,31 @@ async fn how_fast_a_moves_last_and_rounds_travel_scattered_against_in_one_piece(
         runs: true,
         parts: true,
     };
-    for (shape, runs, takes) in [
-        ("scattered, one run a chunk", scattered(), one),
-        ("contiguous, one run a chunk", contiguous(), one),
-        ("scattered, runs packed", scattered(), packed),
-        ("contiguous, runs packed", contiguous(), packed),
-        ("scattered, runs packed, last in parts", scattered(), parted),
+    for (shape, runs, takes, peers) in [
+        ("scattered, one run a chunk", scattered(), one, &shared),
+        ("contiguous, one run a chunk", contiguous(), one, &shared),
+        ("scattered, runs packed", scattered(), packed, &shared),
+        ("contiguous, runs packed", contiguous(), packed, &shared),
+        ("scattered, last in parts", scattered(), parted, &shared),
+        ("contiguous, last in parts", contiguous(), parted, &shared),
         (
-            "contiguous, runs packed, last in parts",
+            "scattered, last in parts, a connection each",
+            scattered(),
+            parted,
+            &each,
+        ),
+        (
+            "contiguous, last in parts, a connection each",
             contiguous(),
             parted,
+            &each,
         ),
     ] {
         let units = straight::units(&runs);
         let messages_hint = units.len();
         let started = Instant::now();
         let (sent, ready_us) = straight::send_last(
-            &peer,
+            peers,
             Arc::clone(&memory) as Arc<dyn crate::memory::PagesOut>,
             units.clone(),
             "m",
@@ -108,7 +118,7 @@ async fn how_fast_a_moves_last_and_rounds_travel_scattered_against_in_one_piece(
         let last_took = started.elapsed();
         assert_eq!(sent.data, SENT);
         let round = straight::send_round(
-            &peer,
+            peers,
             Arc::clone(&memory) as Arc<dyn crate::memory::PagesOut>,
             units,
             "m",

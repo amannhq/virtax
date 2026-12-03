@@ -534,6 +534,21 @@ pub struct Own {
     /// Read at start.
     #[serde(default)]
     pub move_way: MoveWay,
+    /// How a move's calls reach the worker the machine moves to: "shared",
+    /// every call of a round and of the last on one connection, or "each",
+    /// a connection of its own for each; "shared" unless given. Read at
+    /// start.
+    #[serde(default)]
+    pub move_connections: MoveConnections,
+}
+
+/// How a move's calls reach the worker the machine moves to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MoveConnections {
+    #[default]
+    Shared,
+    Each,
 }
 
 /// How a machine moves away from a worker.
@@ -929,6 +944,14 @@ mod tests {
         const BASE: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\n\n[own]\nname = \"worker-0\"\nat = \"10.0.0.2\"\n";
         let plain: Configuration = toml::from_str(BASE).unwrap();
         assert_eq!(plain.own.move_way, MoveWay::Straight);
+        assert_eq!(plain.own.move_connections, MoveConnections::Shared);
+        let each: Configuration =
+            toml::from_str(&format!("{BASE}move_connections = \"each\"\n")).unwrap();
+        assert_eq!(each.own.move_connections, MoveConnections::Each);
+        assert!(
+            toml::from_str::<Configuration>(&format!("{BASE}move_connections = \"many\"\n"))
+                .is_err()
+        );
         let pool: Configuration = toml::from_str(&format!("{BASE}move_way = \"pool\"\n")).unwrap();
         assert_eq!(pool.own.move_way, MoveWay::Pool);
         let straight: Configuration =

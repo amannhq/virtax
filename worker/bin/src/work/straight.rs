@@ -363,7 +363,7 @@ impl Sent {
 /// and in round 0 the frozen layers its pages stand for.
 #[expect(clippy::too_many_arguments, reason = "the parts of one round")]
 pub async fn send_round(
-    peer: &crate::peers::Client,
+    peers: &[crate::peers::Client],
     memory: Arc<dyn PagesOut>,
     units: Vec<Run>,
     machine: &str,
@@ -383,9 +383,12 @@ pub async fn send_round(
     let waited_most = Arc::new(AtomicU64::new(0));
     let laid_most = Arc::new(AtomicU64::new(0));
     let mut calls = tokio::task::JoinSet::new();
-    for _ in 0..STREAMS.min(units.len().max(1)) {
+    let first_peer = peers
+        .first()
+        .ok_or_else(|| anyhow!("no client reaches the other worker"))?;
+    for call in 0..STREAMS.min(units.len().max(1)) {
         let (sending, chunks) = tokio::sync::mpsc::channel::<crate::proto::PageChunk>(4);
-        let mut peer = peer.clone();
+        let mut peer = peers.get(call % peers.len()).unwrap_or(first_peer).clone();
         let told = Arc::clone(&prepared);
         let (waited, laid) = (Arc::clone(&waited_most), Arc::clone(&laid_most));
         calls.spawn(async move {
@@ -516,7 +519,7 @@ pub async fn send_round(
 /// Answers what it sent and how long the other worker says it took to have
 /// the machine ready, every part laid.
 pub async fn send_last(
-    peer: &crate::peers::Client,
+    peers: &[crate::peers::Client],
     memory: Arc<dyn PagesOut>,
     units: Vec<Run>,
     machine: &str,
@@ -536,9 +539,12 @@ pub async fn send_last(
     let mut state = Some(state);
     let mut calls = tokio::task::JoinSet::new();
     let mut sending = tokio::task::JoinSet::new();
+    let first_peer = peers
+        .first()
+        .ok_or_else(|| anyhow!("no client reaches the other worker"))?;
     for part in 0..parts {
         let (chunks_out, chunks) = tokio::sync::mpsc::channel::<crate::proto::LastChunk>(8);
-        let mut peer = peer.clone();
+        let mut peer = peers.get(part % peers.len()).unwrap_or(first_peer).clone();
         calls.spawn(async move {
             peer.last(tokio_stream::wrappers::ReceiverStream::new(chunks))
                 .await
