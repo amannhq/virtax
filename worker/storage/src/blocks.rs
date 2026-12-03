@@ -55,6 +55,9 @@ impl Ending {
 struct Attachment {
     pid: Pid,
     generation: u64,
+    /// The number the last Attach of this vmm was answered, which a Detach
+    /// names: a new one at every Attach, also by a vmm that has the volume.
+    number: u64,
     ending: Arc<Ending>,
     thread: Option<JoinHandle<()>>,
     watcher: Option<tokio::task::AbortHandle>,
@@ -235,7 +238,7 @@ impl Blocks {
                 vhost,
                 queues,
                 attached: Mutex::new(HashMap::new()),
-                generations: AtomicU64::new(0),
+                generations: AtomicU64::new(started_numbering()),
                 changing: tokio::sync::Mutex::new(()),
             }),
         }
@@ -286,7 +289,10 @@ impl Blocks {
     }
 
     /// Serves `volume` to the vmm `pid` and answers the attachment's number:
-    /// its generation and one, so that it is never 0.
+    /// never 0, and greater than any answered before, also by this storage
+    /// server before it was started again. A vmm that has the volume already
+    /// keeps its link and gets a new number, so that a Detach of the number it
+    /// had, still on its way, lets go of nothing.
     async fn attach(&self, pid: Pid, volume: VolumeName, block: BlockName) -> Result<u64, Refused> {
         let engine = self.inner.engine.clone();
         let warming = volume.clone();
@@ -301,8 +307,12 @@ impl Blocks {
         let _changing = self.inner.changing.lock().await;
         let earlier = {
             let mut attached = locked(&self.inner.attached);
-            match attached.get(&volume) {
-                Some(attachment) if attachment.pid == pid => return Ok(attachment.generation + 1),
+            match attached.get_mut(&volume) {
+                Some(attachment) if attachment.pid == pid => {
+                    attachment.number = self.inner.generations.fetch_add(1, Ordering::Relaxed) + 1;
+                    tracing::info!(%volume, %pid, attachment = attachment.number, "the vmm attaches again: the same link is served under a new number");
+                    return Ok(attachment.number);
+                }
                 Some(_) => attached.remove(&volume),
                 None => None,
             }
@@ -356,6 +366,7 @@ impl Blocks {
             Attachment {
                 pid,
                 generation,
+                number: generation + 1,
                 ending,
                 thread: Some(thread),
                 watcher: Some(watcher),
@@ -372,7 +383,7 @@ impl Blocks {
         let _changing = self.inner.changing.lock().await;
         let attachment = {
             let mut attached = locked(&self.inner.attached);
-            let current = attached.get(&volume).map(|attachment| attachment.generation + 1);
+            let current = attached.get(&volume).map(|attachment| attachment.number);
             if named != 0 && current != Some(named) {
                 tracing::info!(%volume, %pid, named, ?current, "a detach of an attachment a later one superseded lets nothing go");
                 return Ok(true);
@@ -392,6 +403,16 @@ impl Blocks {
         }
         Ok(false)
     }
+}
+
+/// Where this storage server's attachment numbers begin: the time in
+/// nanoseconds since the epoch, so that they go on growing across a restart.
+fn started_numbering() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |since| {
+            u64::try_from(since.as_nanos()).unwrap_or(u64::MAX / 2)
+        })
 }
 
 fn watch(
