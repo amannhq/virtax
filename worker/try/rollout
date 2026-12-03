@@ -143,6 +143,11 @@ for line in sys.stdin:
             if key == "VIRTAX_CLUSTER_BUILD":
                 print(value)')
     [ "$(wc -l <<<"$cluster")" = 1 ] && [ -n "$cluster" ] || fail "the cluster crate did not give one cluster build: '$cluster'"
+    # The rules this build applies changes by, as its cluster crate says
+    # (APPLIES); a commit from before numbered rules says none and applies
+    # the first rules only.
+    local rules
+    rules=$(sed -n 's/.*pub const APPLIES: proto::Applies = proto::Applies { from: \([0-9]*\), to: \([0-9]*\) };.*/\1-\2/p' "$src/cluster/src/lib.rs")
     read -r headers release < <(kernel_tree) || :
     [ -n "${headers:-}" ] && [ -n "${release:-}" ] || fail "no prepared kernel tree for the host module"
     local module_dir
@@ -171,6 +176,7 @@ for line in sys.stdin:
         echo "srcversion=$(modinfo -F srcversion "$out.part/virtax_host.ko")"
         echo "library=$library"
         echo "cluster=$cluster"
+        [ -z "$rules" ] || echo "rules=$rules"
     } >"$out.part/manifest"
     (cd "$out.part" && find . -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum >SHA256SUMS)
     rm -rf "$out" && mv "$out.part" "$out"
@@ -264,6 +270,29 @@ manifest_value() {
     else
         ssh "$control_host" "sed -n 's/^$key=//p' /var/tmp/virtax-$sha/manifest 2>/dev/null"
     fi
+}
+
+# Refuses SHA when its build cannot apply the rules the cluster agreed, as
+# `vx cluster version` says them (1 when it says none): the build applies the
+# rules its manifest's rules=FROM-TO names, and the first rules only when the
+# manifest names none. A node given such a build would apply nothing more,
+# and a build from before held nodes would apply on by the wrong rules.
+rules_check() {
+    local sha=$1 applies agreed from to
+    applies=$(manifest_value "$sha" rules)
+    agreed=$(vx_on_control "$sha" --json cluster version 2>/dev/null | python3 -c 'import json, sys; print(max(int(json.load(sys.stdin).get("rules") or 1), 1))') ||
+        fail "control does not say which rules the cluster applies (vx cluster version)"
+    from=${applies%-*}
+    to=${applies#*-}
+    [ -n "$applies" ] || { from=1; to=1; }
+    if [ "$from" -le "$agreed" ] && [ "$agreed" -le "$to" ]; then
+        say "the cluster applies changes by rules $agreed; ${sha:0:12}'s build applies rules $from to $to$([ -z "$applies" ] && echo ' (its manifest names none: the first only)')"
+        return 0
+    fi
+    printf 'rollout: refused: the cluster applies changes by rules %s, and %s'"'"'s build applies rules %s to %s%s: a node given it would apply nothing more (or, built before held nodes, apply on by the wrong rules)\n' \
+        "$agreed" "${sha:0:12}" "$from" "$to" "$([ -z "$applies" ] && echo ' (its manifest names none: the first only)')" >&2
+    [ -n "$dry_run" ] || exit 1
+    echo "rollout: (dry run: the roll would stop here)" >&2
 }
 
 # The figures control has from WORKER's reports, as one JSON object: only
@@ -1737,6 +1766,7 @@ roll() {
         ssh "$host" "cd /var/tmp/virtax-$sha 2>/dev/null && sha256sum --check --quiet SHA256SUMS" || fail "$sha is not staged on $host: rollout stage $sha"
     done
     find_control_vx "$sha"
+    rules_check "$sha"
     guard "$sha" "${nodes[@]}"
     say "$verb ${nodes[*]} onto $sha$([ -n "$dry_run" ] && echo ' (dry run: nothing runs)')"
     local rolling=() cluster_order=""
@@ -2071,6 +2101,7 @@ roll_one_by_one() {
         ssh "$host" "cd /var/tmp/virtax-$sha 2>/dev/null && sha256sum --check --quiet SHA256SUMS" || fail "$sha is not staged on $host: rollout stage $sha"
     done
     find_control_vx "$sha"
+    rules_check "$sha"
     local expected cluster refusals rolling=()
     expected=$(manifest_value "$sha" cluster)
     for node in "${nodes[@]}"; do case "$node" in worker-*) rolling+=("$node") ;; esac; done
