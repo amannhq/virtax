@@ -216,6 +216,11 @@ on_worker_host() {
     printf '  module srcversion %s, bin/virtax_host.ko %s\n' "$(cat /sys/module/virtax_host/srcversion 2>/dev/null || echo 'not loaded')" \
         "$(sha256sum "$node_dir/bin/virtax_host.ko" 2>/dev/null | cut -c1-16)"
     printf '  assets %s (one digest of every file under bin/assets)\n' "$(cd "$node_dir/bin/assets" && find . -type f | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -c1-16)"
+    local pointer
+    pointer=$(stat -c '%Y %n' /run/virtax/assets/*.seen 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2)
+    if [ -n "$pointer" ]; then
+        printf '  newest seen assets: %s -> %s (the vmm'"'"'s name of the image last built here)\n' "$(basename "$pointer" .seen | cut -c1-16)" "$(head -c 64 "$pointer" | cut -c1-16)"
+    fi
     printf '  library %s\n' "$(systemctl show -p ExecStart --value "virtax-worker-$host" | grep -o -- '--library [0-9a-f]*' | cut -d' ' -f2 | cut -c1-16)"
     printf '  [own] move_* keys: %s\n' "$(sed -n '/^\[own\]/,/^\[/p' "$run/worker/node.toml" | grep -E '^move_' | tr '\n' ' ' || :)"
     if sed -n '/^\[own\]/,/^\[/p' "$run/worker/node.toml" | grep -qE '^put_away'; then
@@ -388,7 +393,7 @@ worker_swap() {
     # guest maps its own image, never this directory.
     cp -a "$bin/assets" "$kept/assets"
     rm -rf "$bin/assets.new" && cp -a "$new/assets" "$bin/assets.new"
-    (cd "$bin/assets/init" && find . -maxdepth 1 -name '[0-9a-f]*' -exec cp -an {} "$bin/assets.new/init/" \;)
+    (cd "$bin/assets/init" && find . -maxdepth 1 -name '[0-9a-f]*' -exec cp -a --update=none {} "$bin/assets.new/init/" \;)
     rm -rf "$bin/assets.old" && mv "$bin/assets" "$bin/assets.old" && mv "$bin/assets.new" "$bin/assets" && rm -rf "$bin/assets.old"
     if [ -n "$module" ] && ! cmp -s "$new/virtax_host.ko" "$bin/virtax_host.ko"; then
         rmmod virtax_host
@@ -505,7 +510,7 @@ worker_restore() {
     fi
     if [ -d "$kept/assets" ]; then
         rm -rf "$bin/assets.restore" && cp -a "$kept/assets" "$bin/assets.restore"
-        (cd "$bin/assets" && find init -maxdepth 1 -name '[0-9a-f]*' -exec cp -an {} "$bin/assets.restore/init/" \;)
+        (cd "$bin/assets" && find init -maxdepth 1 -name '[0-9a-f]*' -exec cp -a --update=none {} "$bin/assets.restore/init/" \;)
         rm -rf "$bin/assets" && mv "$bin/assets.restore" "$bin/assets"
     fi
     worker_up "$host" "$node_dir" "$sha" before
@@ -668,6 +673,7 @@ fc_remote() {
             { echo "first-check $name: FAIL: no file written"; return 1; }
         port=$(timeout 120 "$vx" --json port allocate public tcp --name "$name" --to "$machine:eth0:8080" | get id)
         echo "boot=$boot data=$data net=$net machine=$machine port=$port" >"$state"
+        echo "machine $machine"
         check "written on $worker" || return 1
         [ -n "$port" ] && echo "port $(timeout 60 "$vx" --json port get "$port" | python3 -c 'import json,sys; p=json.load(sys.stdin); print(p.get("address", ""), p.get("port", ""))')" ;;
     sha)
@@ -855,7 +861,24 @@ first_check() {
         fi
         return "$answered"
     }
-    local failed="" address="" port="" expected=""
+    local failed="" address="" port="" expected="" machine_id=""
+    # Which path a move from SOURCE took since SINCE (that host's clock), from
+    # the source worker's own lines: a point on a uniform cluster fails.
+    path_of() {
+        local source=$1 since=$2 lines why still
+        lines=$(ssh "$source" "sudo sed 's/\x1b\[[0-9;]*m//g' $node_dir/run/$source/worker/worker.log | awk '\$1 >= \"$since\"' | grep -F '$machine_id'") || :
+        still=$(grep -F "the move's switch, step by step" <<<"$lines" | grep -o 'still_us=[0-9]*' | tail -n 1)
+        if grep -qF 'the move switches through a point' <<<"$lines"; then
+            why=$(grep -F 'the move switches through a point' <<<"$lines" | grep -o 'why=.*' | tail -n 1 | cut -c1-200)
+            echo "first-check $name: FAIL: the move from $source went through a POINT (${why:-why not logged}), ${still:-still_us not logged}"
+            failed=1
+        elif grep -qF 'held still for the switch, with no point' <<<"$lines"; then
+            echo "first-check $name: the move from $source was a switch, ${still:-still_us not logged}"
+        else
+            echo "first-check $name: FAIL: $source logged neither a switch nor a point for $machine_id since $since"
+            failed=1
+        fi
+    }
     fetched() {
         [ -n "$address" ] || { echo "first-check $name: FAIL: no public port"; failed=1; return; }
         local got
@@ -870,7 +893,8 @@ first_check() {
     local begun since
     since=$(date -u +%Y-%m-%dT%H:%M:%S)
     begun=$(remote begin) || failed=1
-    printf '%s\n' "$begun" | grep -vE '^(port|disks) ' || :
+    printf '%s\n' "$begun" | grep -vE '^(port|disks|machine) ' || :
+    machine_id=$(sed -n 's/^machine //p' <<<"$begun")
     if grep -q '^disks ' <<<"$begun"; then
         local ids host worked=""
         ids=$(grep '^disks ' <<<"$begun" | cut -d' ' -f2- | tr ' ' '|')
@@ -893,9 +917,14 @@ first_check() {
         remote hibernate || failed=1
         fetched "after hibernate and wake"
         if [ "$moves" = moves ]; then
+            local since
+            since=$(ssh "$worker" date -u +%Y-%m-%dT%H:%M:%S)
             remote away || failed=1
+            path_of "$worker" "$since"
             fetched "on $other"
+            since=$(ssh "$other" date -u +%Y-%m-%dT%H:%M:%S)
             remote back || failed=1
+            path_of "$other" "$since"
             fetched "back on $worker"
         fi
         remote restart || failed=1
@@ -981,9 +1010,8 @@ roll() {
     if [ -n "$cluster_order" ]; then
         # A change of the cluster crate: every worker to roll goes down first,
         # then the ingress node, then control rolls; then the ingress node and
-        # the workers come up, one worker at a time, the first checked alone (no
-        # move: the others are down) with a public port before the next is
-        # swapped and started.
+        # the workers come up, one at a time; then each worker has a
+        # first-check with a public port and a move each way.
         # The ingress node is a learner: it must never apply changes of the
         # new build with the old code, so it is down while control rolls and
         # comes up on the new program once control answers.
@@ -1010,16 +1038,16 @@ roll() {
         fi
         [ -z "$with_ingress" ] || on "$control_host" "program_up virtax-ingress $sha"
         [ -n "$dry_run" ] || { sleep 3; vx_on_control "$sha" node list | sed 's/^/  /'; }
-        local first=1
+        # Every worker comes up, verified by its own lines, before any
+        # first-check: a disk made from an image is made by a worker the
+        # cluster picks, and is never made while that worker is down.
         for node in "${rolling[@]}"; do
             on "$node" "worker_swap $node $node_dir $sha '$module'; worker_up $node $node_dir $sha new || { worker_restore $node $node_dir $sha; exit 1; }" ||
                 fail "$node did not come up on ${sha:0:12} and is back on its old programs; control and the ingress node are NOT rolled back: rollout back"
-            if [ -n "$first" ]; then
-                first_check "$sha" "$node" stay || fail "the first-check on $node failed: nothing more is rolled"
-                first=""
-            else
-                first_check "$sha" "$node" moves || fail "the first-check on $node failed"
-            fi
+        done
+        [ -n "$dry_run" ] || vx_on_control "$sha" node list | sed 's/^/  /'
+        for node in "${rolling[@]}"; do
+            first_check "$sha" "$node" moves || fail "the first-check on $node failed"
         done
         return 0
     fi
