@@ -46,6 +46,10 @@ pub const heap = struct {
     }
 };
 
+extern fn virtax_nap() void;
+/// Sleeps a millisecond or so.
+pub const nap = virtax_nap;
+
 pub const lock = struct {
     extern fn virtax_lock() void;
     extern fn virtax_unlock() void;

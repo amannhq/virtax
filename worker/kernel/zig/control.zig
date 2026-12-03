@@ -252,14 +252,16 @@ fn writePages(argument: *abi.Write) c_int {
         return failed(argument, .no_such_region);
     };
     if (region.memory) |memory| {
-        if (memory.isTaken()) {
+        if (memory.isSealed()) {
             kernel.lock.release();
             return failed(argument, .region_in_use);
         }
+        memory.beginLaying();
     }
     region.pin();
     kernel.lock.release();
     defer region.unpin();
+    defer if (region.memory) |memory| memory.endLaying();
     var no_room = false;
     const answer = write.pages(region, argument.from / kernel.page_size, argument.size / kernel.page_size, argument.buffer, &argument.written, &no_room);
     if (answer != 0) return answer;

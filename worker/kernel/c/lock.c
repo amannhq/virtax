@@ -1,3 +1,4 @@
+#include <linux/delay.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
 
@@ -40,4 +41,9 @@ void virtax_bucket_lock(struct mutex *table, u32 bucket)
 void virtax_bucket_unlock(struct mutex *table, u32 bucket)
 {
 	mutex_unlock(&table[bucket]);
+}
+
+void virtax_nap(void)
+{
+	usleep_range(500, 1000);
 }

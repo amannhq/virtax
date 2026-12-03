@@ -211,7 +211,7 @@ pub const Take = extern struct {
     memory: Name,
     size: u64,
     failure: Failure,
-    reserved: u32,
+    mode: u32,
 };
 
 const kind = 'x';

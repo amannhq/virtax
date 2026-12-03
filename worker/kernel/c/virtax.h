@@ -14,8 +14,12 @@
 
 int virtax_host_ready(void);
 int virtax_control_ioctl(unsigned int command, void *argument);
-void *virtax_memory_take(const char *name, u64 *size, void **inode);
-void virtax_memory_give(void *memory);
+void *virtax_memory_take(const char *name, u64 *size, void **inode, bool open);
+void virtax_memory_give(void *memory, bool open);
+void virtax_memory_sealed(void *memory);
+void virtax_memory_laid(void *memory);
+void virtax_nap(void);
+void *virtax_taken_memory(struct file *file);
 int virtax_fault(void *memory, u64 offset, struct vm_fault *vmf, bool write, struct page *current_page);
 u64 virtax_release(void *memory, u64 first, u64 count);
 int virtax_storage_open(const char *name, bool incoming, void **layer, u64 *size);

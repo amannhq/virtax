@@ -447,3 +447,139 @@ fn the_module_says_the_abi_number_this_build_knows() {
         crate::abi::VERSION
     );
 }
+
+/// A memory taken open, as a vmm built ahead of a move's last takes it, is
+/// laid into with write() while taken; the taker's mapping sees each page
+/// laid; once the taker seals it, write() is refused, and the seal returns
+/// only after every write() begun before it has ended.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_memory_taken_open_is_laid_into_until_its_taker_seals_it_and_the_seal_waits_for_writes_in_flight()
+ {
+    const SIZE: u64 = 64 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let region = control
+        .create(Bytes(SIZE * PAGE), &[], &own())
+        .unwrap()
+        .unwrap();
+    let name = memory(&format!("open-{run}"));
+    control.map(&region.name, &name, Bytes(0)).unwrap().unwrap();
+    let taken = Memory::take_open(&name).unwrap().unwrap();
+    let vmm = Mapping::of(Memory::take_open(&name).unwrap().unwrap());
+    let first = vec![0x31u8; PAGE as usize];
+    assert_eq!(
+        control.write(&region.name, Bytes(0), &first).unwrap(),
+        Ok(Bytes(PAGE)),
+        "a memory taken open is laid into"
+    );
+    assert_eq!(
+        vmm.page(0)[100],
+        0x31,
+        "the taker's mapping sees the page laid"
+    );
+    let second = vec![0x32u8; PAGE as usize];
+    control
+        .write(&region.name, Bytes(0), &second)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        vmm.page(0)[100],
+        0x32,
+        "and the page laid again in its place, mapped before"
+    );
+    let whole = vec![0x33u8; (SIZE * PAGE) as usize];
+    let started = std::time::Instant::now();
+    let writes = std::sync::Mutex::new(Vec::new());
+    let sealed_at = std::thread::scope(|scope| {
+        let (control, region, whole, writes) = (&control, &region, &whole, &writes);
+        let writer = scope.spawn(move || {
+            loop {
+                let began = started.elapsed();
+                let answer = control.write(&region.name, Bytes(0), whole).unwrap();
+                let ended = started.elapsed();
+                let refused = matches!(answer, Err(WriteFailure::RegionInUse(_)));
+                writes.lock().unwrap().push((began, ended, refused));
+                if refused {
+                    break;
+                }
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(vmm.memory.seal().unwrap(), virtax_host_module::Sealed::Now);
+        let sealed_at = started.elapsed();
+        writer.join().unwrap();
+        sealed_at
+    });
+    let writes = writes.into_inner().unwrap();
+    let laid: Vec<_> = writes.iter().filter(|(_, _, refused)| !refused).collect();
+    assert!(
+        !laid.is_empty(),
+        "writes were laid before the seal: {writes:?}"
+    );
+    assert!(
+        laid.iter().all(|(_, ended, _)| *ended <= sealed_at),
+        "the seal returned only after every write laid had ended: sealed at {sealed_at:?}, {writes:?}"
+    );
+    assert!(
+        writes.last().is_some_and(|(_, _, refused)| *refused),
+        "after the seal write() is refused"
+    );
+    assert!(
+        matches!(
+            control.write(&region.name, Bytes(0), &first).unwrap(),
+            Err(WriteFailure::RegionInUse(_))
+        ),
+        "a sealed memory is refused"
+    );
+    assert_eq!(
+        vmm.page(SIZE - 1)[100],
+        0x33,
+        "the taker sees what was laid before the seal"
+    );
+    assert_eq!(
+        vmm.memory.seal().unwrap(),
+        virtax_host_module::Sealed::Already,
+        "sealing again changes nothing and says so"
+    );
+    println!(
+        "virtax-try: {} writes of 64 MiB laid into a memory taken open; the seal at {:.0} ms returned after the last of them ended, and write() was refused after it",
+        laid.len(),
+        sealed_at.as_secs_f64() * 1000.0
+    );
+    drop(vmm);
+    drop(taken);
+    assert_eq!(
+        control.remove(&region.name).unwrap(),
+        Ok(region.name.clone())
+    );
+    let region = control
+        .create(Bytes(64 * PAGE), &[], &own())
+        .unwrap()
+        .unwrap();
+    let name = memory(&format!("open-gone-{run}"));
+    control.map(&region.name, &name, Bytes(0)).unwrap().unwrap();
+    let plain = Memory::take(&name).unwrap().unwrap();
+    assert_eq!(
+        plain.seal().unwrap(),
+        virtax_host_module::Sealed::Already,
+        "a plain take is sealed"
+    );
+    drop(plain);
+    let gone = Memory::take_open(&name).unwrap().unwrap();
+    control
+        .write(&region.name, Bytes(0), &first)
+        .unwrap()
+        .unwrap();
+    drop(gone);
+    assert_eq!(
+        control.write(&region.name, Bytes(PAGE), &first).unwrap(),
+        Ok(Bytes(PAGE)),
+        "a memory taken open and let go unsealed is no one's"
+    );
+    assert_eq!(
+        control.remove(&region.name).unwrap(),
+        Ok(region.name.clone()),
+        "and its region is removed like any other"
+    );
+}

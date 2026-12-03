@@ -237,8 +237,11 @@ pub struct Take {
     pub memory: Name,
     pub size: u64,
     pub failure: u32,
-    pub reserved: u32,
+    pub mode: u32,
 }
+
+/// Takes a memory open: write() may lay into it until the taker seals it.
+pub const TAKE_OPEN: u32 = 1;
 
 nix::ioctl_readwrite!(import, b'x', 1, Import);
 nix::ioctl_readwrite!(create, b'x', 2, Create);
@@ -258,6 +261,7 @@ nix::ioctl_readwrite!(write, b'x', 15, Write);
 nix::ioctl_readwrite!(regions, b'x', 16, Regions);
 nix::ioctl_readwrite!(take, b'x', 1, Take);
 nix::ioctl_readwrite!(release, b'x', 2, Release);
+nix::ioctl_none!(seal, b'x', 3);
 nix::ioctl_readwrite!(outgoing, b'x', 1, Open);
 nix::ioctl_readwrite!(incoming, b'x', 2, Open);
 nix::ioctl_readwrite!(pages, b'x', 3, Runs);

@@ -17,7 +17,7 @@ pub use failures::{
     LayerIncomplete, MergeFailure, NoRoom, NoSuchLayer, NoSuchMemory, NoSuchRegion, NotShared,
     NotTogether, OutgoingFailure, RegionInUse, RemoveFailure, Unencodable, WriteFailure,
 };
-pub use memory::Memory;
+pub use memory::{Memory, Sealed};
 pub use names::{BadName, MemoryLayerName, MemoryName, RegionName};
 pub use pages::Pages;
 pub use region::{Chain, Region, Under};
