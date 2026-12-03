@@ -210,3 +210,45 @@ async fn a_worker_started_again_beside_a_running_machine_freezes_what_a_copy_fro
     working.await.unwrap().unwrap();
     serving_stop.cancel();
 }
+
+#[test]
+fn a_volume_whose_storage_server_is_behind_by_several_layers_is_frozen_one_layer_at_a_time() {
+    let layers = |names: &[&str]| -> Vec<LayerName> {
+        names.iter().map(|name| LayerName::from(*name)).collect()
+    };
+    let frozen = layers(&["base", "l0", "l1"]);
+    let named = LayerName::from("l2");
+    assert_eq!(
+        crate::work::next_live(&frozen, &"l0".into(), &named),
+        "l1".into()
+    );
+    assert_eq!(crate::work::next_live(&frozen, &"l1".into(), &named), named);
+    assert_eq!(
+        crate::work::next_live(&frozen, &"elsewhere".into(), &named),
+        named,
+        "a layer not in the chain goes to the state's live one"
+    );
+}
+
+/// A freeze its storage server refused for a reason that passes (its live
+/// layer let go for a switch that was then called off) is ordered again a
+/// while later, and the layer the state named is then frozen.
+#[tokio::test]
+async fn a_freeze_refused_for_a_reason_that_passes_is_ordered_again_later() {
+    let bench = Bench::new().await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.here.lock().unwrap().freezing_fails = true;
+    state_freezes(&bench, "m.root.copied");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.here.lock().unwrap().refused_freezes == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the freeze is ordered and refused");
+    let before = bench.here.lock().unwrap().freezes;
+    bench.here.lock().unwrap().freezing_fails = false;
+    until_freezes(&bench, before + 1).await;
+    bench.end().await;
+}

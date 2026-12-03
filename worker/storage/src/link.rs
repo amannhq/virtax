@@ -28,7 +28,9 @@ struct Waiting {
 /// listened is told once more, to the next worker that opens the link.
 #[derive(Default)]
 struct Said {
-    warm: BTreeSet<VolumeName>,
+    /// The volumes warm here, each with the layer its writes went to when it
+    /// was warmed; a freeze since is in `frozen`.
+    warm: BTreeMap<VolumeName, Option<LayerName>>,
     unheard_drops: BTreeSet<VolumeName>,
     kept: BTreeSet<PointId>,
     fetched: BTreeMap<PointId, (Vec<u8>, Option<SeenFile>)>,
@@ -56,8 +58,8 @@ impl Said {
     /// the worker reports only what the cluster does not show already.
     fn remember(&mut self, told: &Told, heard: bool) {
         match told {
-            Told::Warm(volume) => {
-                self.warm.insert(volume.clone());
+            Told::Warm { volume, live } => {
+                self.warm.insert(volume.clone(), live.clone());
                 self.unheard_drops.remove(volume);
                 self.released.remove(volume);
             }
@@ -145,8 +147,10 @@ impl Said {
         let served = self
             .warm
             .iter()
-            .cloned()
-            .map(Told::Warm)
+            .map(|(volume, live)| Told::Warm {
+                volume: volume.clone(),
+                live: self.frozen.get(volume).cloned().or_else(|| live.clone()),
+            })
             .chain(self.unheard_drops.iter().cloned().map(Told::Dropped));
         let kept = self.kept.iter().cloned().map(Told::Kept);
         let fetched = self

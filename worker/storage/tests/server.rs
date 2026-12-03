@@ -586,10 +586,17 @@ async fn a_freeze_is_told_frozen_and_what_was_told_is_told_again_on_a_new_link()
         volume: "disk-c".to_owned(),
     }));
     worker.answer_volume("disk-c", 1 << 20).await;
-    let warm = told::Told::Warm(virtax_storage::TellWarm {
-        volume: "disk-c".to_owned(),
-    });
-    assert_eq!(worker.told().await, warm);
+    let warm = |live: &str| {
+        told::Told::Warm(virtax_storage::TellWarm {
+            volume: "disk-c".to_owned(),
+            live: live.to_owned(),
+        })
+    };
+    assert_eq!(
+        worker.told().await,
+        warm("disk-c-live"),
+        "warm, with the layer its writes go to"
+    );
     worker.order(ordered::Order::Freeze(virtax_storage::OrderFreeze {
         volume: "disk-c".to_owned(),
         live: "disk-c-live-2".to_owned(),
@@ -602,7 +609,11 @@ async fn a_freeze_is_told_frozen_and_what_was_told_is_told_again_on_a_new_link()
     drop(worker);
 
     let mut again = server.talk().await;
-    assert_eq!(again.told().await, warm);
+    assert_eq!(
+        again.told().await,
+        warm("disk-c-live-2"),
+        "warm again, with the layer of its last freeze"
+    );
     assert_eq!(again.told().await, frozen);
     drop(again);
     server.stop().await;

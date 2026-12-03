@@ -126,6 +126,9 @@ message TellFrozen {
 
 message TellWarm {
   string volume = 1;
+  // The layer this storage server writes the volume's writes to; empty from
+  // a storage server of a build before, which does not say.
+  string live = 2;
 }
 
 message TellKept {

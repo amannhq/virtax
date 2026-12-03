@@ -152,7 +152,11 @@ impl Segment {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Told {
-    Warm(VolumeName),
+    /// The volume is warm here, and the layer its writes go to.
+    Warm {
+        volume: VolumeName,
+        live: Option<LayerName>,
+    },
     Frozen {
         volume: VolumeName,
         live: LayerName,

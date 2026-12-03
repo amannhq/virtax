@@ -118,6 +118,12 @@ const PREPARED_WAIT: Duration = Duration::from_secs(1);
 /// How long a freeze ordered for a volume open here is left to its answer
 /// before the state's live layer is ordered again.
 const FREEZE_ANSWERED_WITHIN: Duration = Duration::from_secs(5);
+/// How long a freeze the storage server refused waits before it is ordered
+/// again.
+#[cfg(not(test))]
+const FREEZE_REFUSED_AGAIN: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const FREEZE_REFUSED_AGAIN: Duration = Duration::from_secs(2);
 
 /// The longest a move's rounds go on, once they would end, for this worker's
 /// view to have each of the machine's volumes open here: a view behind the
@@ -2260,12 +2266,19 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// a refusal before it marks the order answered, so no pass between the
     /// order and its refusal orders it again. A freeze is given once only,
     /// so one lost with a conversation that broke stays unanswered: after
-    /// that while it is ordered again. The live layer the storage server
-    /// writes is known from its start here or from its last freeze, and kept
-    /// as long as the machine has its slot, whatever the view says of the
-    /// volume meanwhile: a view behind the machine's Running report sees it
-    /// open nowhere. Where it is not known, as for a machine found running
-    /// again after this worker restarted, the state's live layer is ordered:
+    /// that while it is ordered again; one refused, after
+    /// [`FREEZE_REFUSED_AGAIN`], since the reason may pass (a live layer let
+    /// go for a switch that is then called off). The live layer the storage
+    /// server writes is known only from what it said (its last freeze, or the
+    /// layer it named with the volume warm), else from the machine's start
+    /// here, and kept as long as the machine has its slot, whatever the view
+    /// says of the volume meanwhile: a view behind the machine's Running
+    /// report sees it open nowhere. Ordering a freeze changes nothing here
+    /// until the storage server says it froze. Where the state names several
+    /// layers past it, they are frozen one at a time, each in a pass of its
+    /// own, so that every layer the state named is made, sealed and whole.
+    /// Where it is not known at all, as from a storage server of a build
+    /// before after this worker restarted, the state's live layer is ordered:
     /// a freeze to the layer the storage server already writes makes none.
     fn freeze_what_the_state_froze(&self, state: &State) {
         let node = self.shared.node();
@@ -2295,7 +2308,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let mut lives = lock(&self.shared.lives);
         lives.retain(|volume, _| ours.contains(volume));
         let mut ordered = lock(&self.shared.freezes_ordered);
-        ordered.retain(|_, at| at.elapsed() < FREEZE_ANSWERED_WITHIN);
+        ordered.retain(|_, at| at.elapsed() < FREEZE_REFUSED_AGAIN);
         let unanswered: BTreeSet<(VolumeName, LayerName)> = self
             .shared
             .parts
@@ -2307,9 +2320,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 Order::Freeze { volume, live } => Some((volume, live)),
                 _ => None,
             })
-            .filter(|freeze| ordered.contains_key(freeze))
             .collect();
-        let (heard, refused) = self.shared.parts.link.heard.read(|heard| {
+        let (frozen, told, refused) = self.shared.parts.link.heard.read(|heard| {
             let refused: BTreeSet<(VolumeName, LayerName)> = heard
                 .failed
                 .iter()
@@ -2318,11 +2330,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     _ => None,
                 })
                 .collect();
-            (heard.frozen.clone(), refused)
+            (heard.frozen.clone(), heard.lives.clone(), refused)
         });
-        for (volume, live) in heard {
-            if ours.contains(&volume) {
-                lives.insert(volume, live);
+        for volume in &ours {
+            if let Some(live) = frozen.get(volume).or_else(|| told.get(volume)) {
+                lives.insert(volume.clone(), live.clone());
             }
         }
         let now = self.shared.parts.cluster.state();
@@ -2330,32 +2342,37 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .iter()
             .filter(|volume| warm.contains(*volume))
             .filter_map(|volume| {
-                let named = now.volumes.get(volume)?.live.clone()?;
+                let found = now.volumes.get(volume)?;
+                let named = found.live.clone()?;
                 match lives.get(volume) {
                     Some(here) if *here == named => None,
-                    here => Some((volume.clone(), named, here.is_some())),
+                    Some(here) => {
+                        Some((volume.clone(), next_live(&found.frozen, here, &named), true))
+                    }
+                    None => Some((volume.clone(), named, false)),
                 }
             })
             .collect();
         for (volume, live, known) in behind {
             let freeze = (volume.clone(), live.clone());
-            if refused.contains(&freeze) || unanswered.contains(&freeze) {
+            let since = ordered.get(&freeze).map(Instant::elapsed);
+            let waits = since.is_some_and(|since| {
+                (unanswered.contains(&freeze) && since < FREEZE_ANSWERED_WITHIN)
+                    || refused.contains(&freeze)
+            });
+            if waits {
                 continue;
             }
             ordered.insert(freeze, Instant::now());
             match known {
                 true => {
-                    tracing::info!(%volume, %live, "the state names a new live layer for a volume open here: it is frozen here too")
+                    tracing::info!(%volume, %live, "the state names a newer live layer for a volume open here: the next one is frozen here too")
                 }
                 false => {
                     tracing::info!(%volume, %live, "this worker does not know which live layer its storage server writes for a volume open here: the state's is ordered, which changes nothing if it is that one")
                 }
             }
-            self.shared.parts.link.order(Order::Freeze {
-                volume: volume.clone(),
-                live: live.clone(),
-            });
-            lives.insert(volume, live);
+            self.shared.parts.link.order(Order::Freeze { volume, live });
         }
     }
 
@@ -7348,6 +7365,18 @@ fn runs_elsewhere_by_mistake(state: &State, id: &MachineId, phase: Phase) -> boo
         && state.machines.get(id).is_some_and(|machine| {
             matches!(machine.wanted, Phase::Running | Phase::Paused) && machine.on.is_some()
         })
+}
+
+/// The layer to freeze a volume to next, its storage server writing to
+/// `here` and the state naming `frozen` below `named`: the layer right after
+/// `here` in the chain, else the state's live one.
+fn next_live(frozen: &[LayerName], here: &LayerName, named: &LayerName) -> LayerName {
+    frozen
+        .iter()
+        .position(|layer| layer == here)
+        .and_then(|at| frozen.get(at + 1))
+        .unwrap_or(named)
+        .clone()
 }
 
 fn idle_volumes(

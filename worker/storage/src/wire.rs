@@ -243,8 +243,12 @@ pub fn seen_in(seen: crate::Seen) -> SeenFile {
 pub fn told(told: &Told) -> crate::Told {
     crate::Told {
         told: Some(match told {
-            Told::Warm(volume) => crate::told::Told::Warm(crate::TellWarm {
+            Told::Warm { volume, live } => crate::told::Told::Warm(crate::TellWarm {
                 volume: volume.as_str().to_owned(),
+                live: live
+                    .as_ref()
+                    .map(|live| live.as_str().to_owned())
+                    .unwrap_or_default(),
             }),
             Told::Kept(point) => crate::told::Told::Kept(crate::TellKept {
                 point: point.as_str().to_owned(),
