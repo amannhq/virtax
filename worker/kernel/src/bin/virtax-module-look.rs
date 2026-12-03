@@ -11,7 +11,9 @@ use virtax_host_module::{Control, module_abi};
 
 fn held(control: &Control) -> Result<String, String> {
     let held = control.held().map_err(|error| format!("held: {error}"))?;
-    let abi = module_abi().map_err(|error| format!("abi: {error}"))?;
+    let abi = module_abi()
+        .map_err(|error| format!("abi: {error}"))?
+        .map_or("null".into(), |abi| abi.to_string());
     Ok(format!(
         "{{\"abi\":{abi},\"in_memory\":{},\"put_away\":{},\"room\":{},\"layers\":{},\"regions\":{}}}",
         held.in_memory.0, held.put_away.0, held.room.0, held.layers, held.regions
