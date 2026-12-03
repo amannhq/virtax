@@ -92,6 +92,8 @@ pub(super) struct Handed {
     pub(super) state: Arc<State>,
     /// The phase each of worker-0's vmms says its machine is in, then.
     pub(super) phases: Vec<i32>,
+    /// What worker-0's host module was asked and read, in order.
+    pub(super) asked: Vec<Seen>,
     /// Each time worker-1 was asked to take the machine's packets: the
     /// request, and the phase of worker-0's vmm and how many times it had
     /// saved the machine's state at that moment.
@@ -116,6 +118,17 @@ pub(super) async fn hand_over_ending(
     name: &str,
     built: Option<vmm::AsBuilt>,
     ends_on: &str,
+) -> Handed {
+    hand_over_shaped(name, built, ends_on, |_| {}).await
+}
+
+/// As [`hand_over_ending`], with worker-0's host module shaped by `shape`
+/// before the machine moves.
+pub(super) async fn hand_over_shaped(
+    name: &str,
+    built: Option<vmm::AsBuilt>,
+    ends_on: &str,
+    shape: impl FnOnce(&mut Module),
 ) -> Handed {
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
@@ -247,6 +260,7 @@ pub(super) async fn hand_over_ending(
     };
     let memory = FakeMemory::default();
     memory.0.lock().unwrap().written = vec![512 << 20, 1 << 20];
+    let mut shape = Some(shape);
     let sockets = Sockets::default();
     want(
         &local,
@@ -308,6 +322,9 @@ pub(super) async fn hand_over_ending(
     want(&local, phase_of(name, Phase::Running)).await;
     for (_, vmm) in processes.running.lock().unwrap().values() {
         vmm.0.lock().unwrap().built.clone_from(&built);
+    }
+    if let Some(shape) = shape.take() {
+        shape(&mut memory.0.lock().unwrap());
     }
 
     local
@@ -389,6 +406,7 @@ pub(super) async fn hand_over_ending(
         here,
         state: local.state(),
         phases,
+        asked: memory.0.lock().unwrap().seen.clone(),
         redirects,
     }
 }

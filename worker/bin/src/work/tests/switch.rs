@@ -1,4 +1,4 @@
-use super::handover::{Handed, hand_over_ending, hand_over_named};
+use super::handover::{Handed, hand_over_ending, hand_over_named, hand_over_shaped};
 use super::*;
 
 fn built() -> vmm::AsBuilt {
@@ -416,4 +416,37 @@ async fn a_switch_whose_block_is_lost_is_called_off_before_any_disk_is_let_go() 
         state.machines[&MachineId::from(name)].on,
         Some("worker-0".into())
     );
+}
+
+/// A round whose ask for what was written fails, as one whose copy to the
+/// worker fails, calls the move off: the marks that ask took are gone, so
+/// nothing is asked or read again for that move, and the machine runs on
+/// here.
+#[tokio::test]
+async fn a_round_whose_ask_for_what_was_written_fails_calls_the_move_off() {
+    let Handed {
+        state,
+        phases,
+        asked,
+        ..
+    } = hand_over_shaped("m-efault", None, "worker-0", |module| {
+        module.own_holds = vec![(0, 4096)];
+        module.failing_ask = Some(1);
+    })
+    .await;
+    let failed = asked
+        .iter()
+        .position(|seen| *seen == Seen::WrittenFailed)
+        .expect("the ask after round 0 failed");
+    assert!(
+        asked[failed + 1..]
+            .iter()
+            .all(|seen| !matches!(seen, Seen::Written(_) | Seen::Read { .. })),
+        "nothing is asked or read for the move after the failed ask: {asked:?}"
+    );
+    assert_eq!(
+        state.machines[&MachineId::from("m-efault")].on,
+        Some("worker-0".into())
+    );
+    assert_eq!(phases, vec![machine::Phase::Running as i32]);
 }
