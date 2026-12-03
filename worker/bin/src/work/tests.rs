@@ -126,6 +126,7 @@ impl crate::proto::workers_server::Workers for TakesPages {
                 data: chunk.data,
                 zeros: chunk.zeros,
                 over: String::new(),
+                runs: Vec::new(),
             });
         }
         Ok(Response::new(crate::proto::LastReady {

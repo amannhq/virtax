@@ -50,6 +50,18 @@ message ExpectRequest {
 
 message ExpectAnswer {
   string expecting = 1;
+  // This worker takes chunks that carry several runs of pages (`runs` in
+  // PageChunk and LastChunk). A worker that does not say so is sent one run
+  // a chunk, as before.
+  bool runs = 2;
+}
+
+// One run of a chunk that carries several: `len` bytes from `at`, which are
+// all zeros and only named, or the next `len` bytes of the chunk's data.
+message Run {
+  uint64 at = 1;
+  uint64 len = 2;
+  bool zeros = 3;
 }
 
 enum Transport {
@@ -127,6 +139,10 @@ message PageChunk {
   // round 0 sends, one per region of the machine's memory, joined by commas,
   // which the pages kept on the worker the machine moves to stand for.
   string over = 6;
+  // Instead of `at` and `zeros`, several runs, to a worker that said it
+  // takes them: `data` holds the bytes of each run that is not zeros, one
+  // after the other.
+  repeated Run runs = 7;
 }
 
 message PagesHeld {
@@ -153,6 +169,8 @@ message LastChunk {
   uint64 at = 3;
   bytes data = 4;
   uint64 zeros = 5;
+  // As in PageChunk.
+  repeated Run runs = 6;
 }
 
 message LastReady {

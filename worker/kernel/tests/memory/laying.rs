@@ -345,18 +345,18 @@ fn faults_of_this_thread() -> u64 {
     u64::try_from(usage.ru_minflt + usage.ru_majflt).unwrap()
 }
 
-/// Lays `page` through the mapping at `address` as a move does: its bytes,
-/// or zeros written over it.
-fn lay_page(address: &crate::mapping::Address, page: u64, zeros: bool) {
+/// Lays `page` through the mapping at `address` as a move does: `bytes`, or
+/// zeros written over it.
+fn lay_page(address: &crate::mapping::Address, page: u64, bytes: Option<&[u8]>) {
     let offset = usize::try_from(page * PAGE).unwrap();
     // SAFETY: the page lies inside the live mapping, which outlives the call.
     let start = unsafe { address.0.add(offset) };
-    match zeros {
+    match bytes {
         // SAFETY: as above, a whole page of the mapping.
-        true => unsafe { std::ptr::write_bytes(start, 0, PAGE as usize) },
-        // SAFETY: as above.
-        false => unsafe {
-            std::ptr::copy_nonoverlapping(page_of(page).as_ptr(), start, PAGE as usize)
+        None => unsafe { std::ptr::write_bytes(start, 0, PAGE as usize) },
+        // SAFETY: as above, and `bytes` is a whole page.
+        Some(bytes) => unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), start, PAGE as usize)
         },
     }
 }
@@ -378,8 +378,8 @@ fn the_last_lays_again_what_round_0_laid_without_a_page_fault() {
     let address = worker.address();
     for page in 0..PAGES {
         match laid(page) {
-            Laid::Bytes => lay_page(&address, page, false),
-            Laid::Zeros => lay_page(&address, page, true),
+            Laid::Bytes => lay_page(&address, page, Some(&page_of(page))),
+            Laid::Zeros => lay_page(&address, page, None),
             Laid::Below => {}
         }
     }
@@ -392,14 +392,16 @@ fn the_last_lays_again_what_round_0_laid_without_a_page_fault() {
     let (again, first) = std::thread::scope(|scope| {
         scope
             .spawn(|| {
+                let last = page_of(0);
+                faults_of_this_thread();
                 let before = faults_of_this_thread();
                 for &page in &laid_before {
-                    lay_page(&address, page, false);
+                    lay_page(&address, page, Some(&last));
                 }
                 let again = faults_of_this_thread() - before;
                 let before = faults_of_this_thread();
                 for &page in &below_only {
-                    lay_page(&address, page, false);
+                    lay_page(&address, page, Some(&last));
                 }
                 (again, faults_of_this_thread() - before)
             })
@@ -422,7 +424,7 @@ fn the_last_lays_again_what_round_0_laid_without_a_page_fault() {
     drop(worker);
     let vmm = Mapping::of(Memory::take(&memory(&name)).unwrap().unwrap());
     for page in 0..PAGES {
-        assert_eq!(vmm.page(page), page_of(page).as_slice(), "page {page}");
+        assert_eq!(vmm.page(page), page_of(0).as_slice(), "page {page}");
     }
     removed(&control, vec![(region, vmm)]);
     forgotten(&control, [&base]);

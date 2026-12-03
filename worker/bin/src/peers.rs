@@ -128,7 +128,10 @@ impl Workers for Peers {
             built,
         })
         .await?;
-        Ok(Response::new(wire::ExpectAnswer { expecting: machine }))
+        Ok(Response::new(wire::ExpectAnswer {
+            expecting: machine,
+            runs: true,
+        }))
     }
 
     async fn bring(

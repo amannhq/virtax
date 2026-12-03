@@ -8,6 +8,7 @@ fn chunk(round: u32, at: u64, data: Vec<u8>, zeros: u64) -> crate::proto::PageCh
         data: data.into(),
         zeros,
         over: String::new(),
+        runs: Vec::new(),
     }
 }
 
