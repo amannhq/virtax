@@ -475,7 +475,7 @@ impl Orders {
     async fn politely(&self, grace: Duration) -> Result<Option<Response<proto::Busy>>, Status> {
         let run = self
             .blocking(move |shared| {
-                let holding = shared.settled();
+                let holding = shared.settled("a stop asked gently");
                 let Holding::Busy(held) = &*holding else {
                     return Err(unoccupied());
                 };
@@ -788,14 +788,23 @@ impl Shared {
 
     /// What this vmm holds, once a machine that ended itself is stopped:
     /// while its disks are let go this waits, and lets go of `holding`
-    /// meanwhile.
-    fn settled(&self) -> std::sync::MutexGuard<'_, Holding> {
+    /// meanwhile. `who` is said in the log when it waited.
+    fn settled(&self, who: &str) -> std::sync::MutexGuard<'_, Holding> {
+        let began = std::time::Instant::now();
         let mut holding = lock(&self.holding);
+        let mut waited = false;
         while matches!(&*holding, Holding::Busy(held) if held.ending) {
+            waited = true;
             holding = self
                 .ended
                 .wait(holding)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if waited {
+            tracing::info!(
+                waited_ms = began.elapsed().as_millis(),
+                "{who} waited for the disks of a machine that ended itself to be let go"
+            );
         }
         holding
     }
@@ -998,7 +1007,7 @@ impl vmm_server::Vmm for Orders {
         let runtime = tokio::runtime::Handle::current();
         self.blocking(move |shared| {
             let _entered = runtime.enter();
-            let mut holding = shared.settled();
+            let mut holding = shared.settled("a start");
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
@@ -1163,7 +1172,7 @@ impl vmm_server::Vmm for Orders {
             return Ok(answer);
         }
         self.blocking(|shared| {
-            let mut holding = shared.settled();
+            let mut holding = shared.settled("a stop");
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };

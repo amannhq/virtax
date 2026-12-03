@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use tokio::runtime::Handle;
 use tonic::Code;
@@ -10,11 +11,16 @@ use virtax_program::telemetry::grpc::{GrpcClientService, always_traced, traced_c
 use virtax_storage::storage_client::StorageClient;
 use virtax_storage::{AttachRequest, DetachRequest};
 
+/// The longest a vmm waits for the storage server to answer that it let a
+/// volume go: past it the vmm goes on, and its end closes the volume's link.
+pub const DETACH_BOUND: Duration = Duration::from_secs(10);
+
 #[derive(Clone)]
 pub struct Storage {
     client: StorageClient<GrpcClientService<Channel>>,
     vhost: PathBuf,
     runtime: Handle,
+    detach_bound: Duration,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -87,7 +93,15 @@ impl Storage {
             client,
             vhost,
             runtime,
+            detach_bound: DETACH_BOUND,
         }
+    }
+
+    /// The same storage server, waited on at most `bound` for a detach.
+    #[must_use]
+    pub fn with_detach_bound(mut self, bound: Duration) -> Self {
+        self.detach_bound = bound;
+        self
     }
 
     pub fn attach(&self, volume: &VolumeName, block: &BlockName) -> Result<Lease, Refused> {
@@ -134,15 +148,22 @@ impl Drop for Lease {
             volume: self.volume.to_string(),
             attachment: self.attachment,
         };
-        match wait(&self.storage.runtime, client.detach(request)) {
-            Ok(answer) if answer.get_ref().superseded => {
+        let bound = self.storage.detach_bound;
+        let answered = wait(&self.storage.runtime, async move {
+            tokio::time::timeout(bound, client.detach(request)).await
+        });
+        match answered {
+            Ok(Ok(answer)) if answer.get_ref().superseded => {
                 tracing::info!(volume = %self.volume, attachment = self.attachment, "the storage server had given the volume a later attachment: this one let nothing go");
             }
-            Ok(_) => {
+            Ok(Ok(_)) => {
                 tracing::debug!(volume = %self.volume, attachment = self.attachment, "detached")
             }
-            Err(status) => {
+            Ok(Err(status)) => {
                 tracing::warn!(volume = %self.volume, %status, "cannot detach");
+            }
+            Err(_) => {
+                tracing::warn!(volume = %self.volume, bound_ms = bound.as_millis(), "the storage server did not answer the detach in time; the vmm goes on, and its end closes the volume's link");
             }
         }
     }
@@ -151,6 +172,29 @@ impl Drop for Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A storage server that takes the attach and then a detach it never answers.
+    struct Hung;
+
+    #[tonic::async_trait]
+    impl virtax_storage::storage_server::Storage for Hung {
+        async fn attach(
+            &self,
+            request: tonic::Request<AttachRequest>,
+        ) -> Result<tonic::Response<virtax_storage::AttachAnswer>, tonic::Status> {
+            Ok(tonic::Response::new(virtax_storage::AttachAnswer {
+                attached: request.into_inner().volume,
+                attachment: 1,
+            }))
+        }
+
+        async fn detach(
+            &self,
+            _request: tonic::Request<DetachRequest>,
+        ) -> Result<tonic::Response<virtax_storage::DetachAnswer>, tonic::Status> {
+            std::future::pending().await
+        }
+    }
 
     /// A storage server that numbers the attachment 42 and keeps what each
     /// detach named, answering it superseded.
@@ -204,7 +248,7 @@ mod tests {
             let (at, stopping) = (blocks.clone(), stop.clone());
             tokio::spawn(async move { virtax_program::serve_unix(router, &at, stopping).await });
             while !blocks.exists() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         });
         let storage = Storage::new(&blocks, runtime.handle().clone());
@@ -214,6 +258,47 @@ mod tests {
         drop(lease);
         assert_eq!(*server.named.lock().expect("not poisoned"), vec![42]);
         stop.cancel();
+    }
+
+    #[test]
+    fn a_lease_whose_detach_the_storage_server_never_answers_is_let_go_within_the_bound() {
+        let (done, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            let directory = tempfile::tempdir().expect("a directory");
+            let blocks = directory.path().join("blocks.sock");
+            let stop = tokio_util::sync::CancellationToken::new();
+            runtime.block_on(async {
+                let router = tonic::transport::Server::builder()
+                    .add_service(virtax_storage::storage_server::StorageServer::new(Hung));
+                let (at, stopping) = (blocks.clone(), stop.clone());
+                tokio::spawn(
+                    async move { virtax_program::serve_unix(router, &at, stopping).await },
+                );
+                while !blocks.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            let storage = Storage::new(&blocks, runtime.handle().clone())
+                .with_detach_bound(Duration::from_millis(500));
+            let lease = storage
+                .attach(&VolumeName::from("v"), &BlockName::from("b"))
+                .expect("attached");
+            let began = std::time::Instant::now();
+            drop(lease);
+            let _ = done.send(began.elapsed());
+            stop.cancel();
+        });
+        let took = said
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the lease was let go: the vmm waited for good on a detach never answered");
+        assert!(
+            took < Duration::from_secs(3),
+            "letting the lease go took {took:?}"
+        );
     }
 
     #[test]

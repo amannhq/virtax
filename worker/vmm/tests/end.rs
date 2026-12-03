@@ -87,6 +87,7 @@ struct StandIn {
     serving: Arc<Mutex<bool>>,
     detaching: Arc<tokio::sync::Notify>,
     detached: Arc<Mutex<Option<Instant>>>,
+    never: bool,
 }
 
 impl StandIn {
@@ -144,6 +145,9 @@ impl storage_server::Storage for StandIn {
         request: Request<DetachRequest>,
     ) -> Result<Response<DetachAnswer>, Status> {
         self.detaching.notify_one();
+        if self.never {
+            std::future::pending::<()>().await;
+        }
         tokio::time::sleep(DETACHING).await;
         *self.detached.lock().expect("not poisoned") = Some(Instant::now());
         Ok(Response::new(DetachAnswer {
@@ -184,6 +188,20 @@ fn phase_of(answer: &HoldingAnswer) -> Option<machine::Phase> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "boots a machine from a vhost-user-blk disk: needs KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
 async fn a_machine_that_powers_itself_off_while_its_vmm_is_looked_at_reaches_stopped() {
+    powers_off(false).await;
+}
+
+/// The storage server takes the detach and never answers: the vmm waits for
+/// it no longer than its bound, and the machine, and a stop that waited for
+/// it, reach stopped all the same.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine from a vhost-user-blk disk: needs KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
+async fn a_machine_whose_storage_server_never_answers_the_detach_reaches_stopped_within_the_bound()
+{
+    powers_off(true).await;
+}
+
+async fn powers_off(never: bool) {
     let program =
         std::env::var("VIRTAX_TRY_VMM").unwrap_or_else(|_| env!("CARGO_BIN_EXE_virtax-vmm").into());
     let directory = tempfile::tempdir().unwrap();
@@ -205,6 +223,7 @@ async fn a_machine_that_powers_itself_off_while_its_vmm_is_looked_at_reaches_sto
         serving: Arc::default(),
         detaching: Arc::default(),
         detached: Arc::default(),
+        never,
     };
     let stop = CancellationToken::new();
     {
@@ -310,10 +329,11 @@ async fn a_machine_that_powers_itself_off_while_its_vmm_is_looked_at_reaches_sto
     let let_go = tokio::time::timeout(Duration::from_secs(20), stand_in.detaching.notified())
         .await
         .is_ok();
+    let asked_stop = Instant::now();
     let stop_answered = {
         let mut vmm = VmmClient::new(channel.clone());
         let answered = tokio::time::timeout(
-            Duration::from_secs(10),
+            virtax_vmm::storage::DETACH_BOUND + Duration::from_secs(10),
             vmm.stop(StopRequest { grace: None }),
         )
         .await
@@ -322,7 +342,10 @@ async fn a_machine_that_powers_itself_off_while_its_vmm_is_looked_at_reaches_sto
         Instant::now()
     };
     let detached = *stand_in.detached.lock().expect("not poisoned");
-    let stop_waited = detached.is_some_and(|detached| stop_answered >= detached);
+    let stop_waited = match never {
+        false => detached.is_some_and(|detached| stop_answered >= detached),
+        true => stop_answered.duration_since(asked_stop) >= virtax_vmm::storage::DETACH_BOUND / 2,
+    };
     let asked = Instant::now();
     let mut stopped = false;
     while asked.elapsed() < Duration::from_secs(20) {
@@ -361,4 +384,11 @@ async fn a_machine_that_powers_itself_off_while_its_vmm_is_looked_at_reaches_sto
         longest < DETACHING + Duration::from_secs(2),
         "a look at the vmm waited {longest:?} while its machine ended"
     );
+    if never {
+        assert!(
+            asked_stop.elapsed() < virtax_vmm::storage::DETACH_BOUND + Duration::from_secs(10),
+            "the machine took {:?} to stop with its detach never answered",
+            asked_stop.elapsed()
+        );
+    }
 }
