@@ -136,6 +136,10 @@ pub enum Piece {
     Zeros { at: u64, len: u64 },
 }
 
+fn nanos(took: Duration) -> u64 {
+    u64::try_from(took.as_nanos()).unwrap_or(u64::MAX)
+}
+
 fn all_zero(page: &[u8]) -> bool {
     page.iter().all(|byte| *byte == 0)
 }
@@ -191,6 +195,14 @@ pub struct Sent {
     /// Whether the other worker said, holding the round, that a vmm is built
     /// ahead there for the machine.
     pub prepared: bool,
+    /// Time the senders spent telling zero pages from the rest, and waiting
+    /// for room on their calls, all senders together.
+    pub scanned: Duration,
+    pub blocked: Duration,
+    /// What the other worker said of its calls: the longest any waited for
+    /// chunks and the longest any spent laying them.
+    pub waited_most: Duration,
+    pub laid_most: Duration,
 }
 
 impl Sent {
@@ -223,18 +235,26 @@ pub async fn send_round(
     let data = Arc::new(AtomicU64::new(0));
     let zeros = Arc::new(AtomicU64::new(0));
     let prepared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let scanned = Arc::new(AtomicU64::new(0));
+    let blocked = Arc::new(AtomicU64::new(0));
+    let waited_most = Arc::new(AtomicU64::new(0));
+    let laid_most = Arc::new(AtomicU64::new(0));
     let mut calls = tokio::task::JoinSet::new();
     for _ in 0..STREAMS.min(units.len().max(1)) {
         let (sending, chunks) = tokio::sync::mpsc::channel::<crate::proto::PageChunk>(4);
         let mut peer = peer.clone();
         let told = Arc::clone(&prepared);
+        let (waited, laid) = (Arc::clone(&waited_most), Arc::clone(&laid_most));
         calls.spawn(async move {
             peer.pages(tokio_stream::wrappers::ReceiverStream::new(chunks))
                 .await
                 .map(|held| {
-                    if held.into_inner().prepared {
+                    let held = held.into_inner();
+                    if held.prepared {
                         told.store(true, Ordering::Relaxed);
                     }
+                    waited.fetch_max(held.waited_us, Ordering::Relaxed);
+                    laid.fetch_max(held.laid_us, Ordering::Relaxed);
                 })
                 .map_err(|status| {
                     anyhow!(
@@ -250,6 +270,7 @@ pub async fn send_round(
             Arc::clone(&zeros),
             Arc::clone(&memory),
         );
+        let (scanned, blocked) = (Arc::clone(&scanned), Arc::clone(&blocked));
         let (machine, over) = (machine.to_owned(), over.to_owned());
         calls.spawn(async move {
             let mut first = true;
@@ -261,7 +282,10 @@ pub async fn send_round(
                 };
                 let bytes = &mut buffer[..unit.len as usize];
                 memory.read(unit.at, bytes)?;
-                for piece in pieces(unit.at, bytes) {
+                let scanning = Instant::now();
+                let cut = pieces(unit.at, bytes);
+                scanned.fetch_add(nanos(scanning.elapsed()), Ordering::Relaxed);
+                for piece in cut {
                     let mut chunk = crate::proto::PageChunk::default();
                     if first {
                         chunk.machine.clone_from(&machine);
@@ -283,10 +307,12 @@ pub async fn send_round(
                             chunk.zeros = len;
                         }
                     }
+                    let sent_at = Instant::now();
                     sending
                         .send(chunk)
                         .await
                         .map_err(|_| anyhow!("the call that carries round {round} ended early"))?;
+                    blocked.fetch_add(nanos(sent_at.elapsed()), Ordering::Relaxed);
                 }
             }
             if first {
@@ -313,6 +339,10 @@ pub async fn send_round(
         zeros: zeros.load(Ordering::Relaxed),
         took: started.elapsed(),
         prepared: prepared.load(Ordering::Relaxed),
+        scanned: Duration::from_nanos(scanned.load(Ordering::Relaxed)),
+        blocked: Duration::from_nanos(blocked.load(Ordering::Relaxed)),
+        waited_most: Duration::from_micros(waited_most.load(Ordering::Relaxed)),
+        laid_most: Duration::from_micros(laid_most.load(Ordering::Relaxed)),
     })
 }
 

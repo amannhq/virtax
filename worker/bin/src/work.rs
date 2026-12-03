@@ -74,9 +74,13 @@ const MOVING_ON: Duration = Duration::from_secs(120);
 /// The longest a move's rounds go on for its disks to be ready for the
 /// switch, before it switches through a point instead.
 const DISKS_READY: Duration = Duration::from_secs(60);
-/// How long the rounds wait before another round while only the disks hold
-/// the switch back.
-const DISKS_AGAIN: Duration = Duration::from_millis(20);
+/// How long the rounds wait before another round while only the disks, or
+/// the vmm the other worker builds ahead, hold the switch back.
+const SWITCH_AGAIN: Duration = Duration::from_millis(20);
+/// The longest a move's rounds go on, once they would end, for the other
+/// worker to say it has built its vmm ahead, while the machine runs: past
+/// that it switches through a point.
+const PREPARED_WAIT: Duration = Duration::from_secs(1);
 const ASK_WAITED: Duration = Duration::from_millis(250);
 const LEFT_BEHIND: Duration = Duration::from_secs(3600);
 /// How long a machine whose work failed waits before it is tried again,
@@ -2018,7 +2022,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         self: &Arc<Self>,
         first: crate::proto::PageChunk,
         mut rest: tonic::Streaming<crate::proto::PageChunk>,
-    ) -> anyhow::Result<(u64, bool)> {
+    ) -> anyhow::Result<crate::peers::Held> {
         let id = MachineId::from(first.machine.as_str());
         let round = first.round;
         let started = Instant::now();
@@ -2039,9 +2043,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             receiving.over.extend(over);
         }
         let memory = memory_name(&id);
+        let made = started.elapsed();
         let mut bytes = 0;
+        let (mut waited, mut laid) = (Duration::ZERO, Duration::ZERO);
         let mut next = Some(first);
         loop {
+            let waiting = Instant::now();
             let chunk = match next.take() {
                 Some(chunk) => chunk,
                 None => match rest.message().await? {
@@ -2049,6 +2056,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     None => break,
                 },
             };
+            let laying = Instant::now();
+            waited += laying.duration_since(waiting);
             bytes += lay(
                 &self.parts.memory,
                 &memory,
@@ -2057,6 +2066,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 chunk.zeros,
             )
             .await?;
+            laid += laying.elapsed();
         }
         let prepared = self
             .receiving
@@ -2064,8 +2074,23 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .await
             .get(&id)
             .is_some_and(|receiving| matches!(*receiving.prepared.borrow(), Some(Prepared::Ready)));
-        tracing::info!(%id, round, bytes, prepared, took_us = started.elapsed().as_micros(), "a round's pages from one sender are held");
-        Ok((bytes, prepared))
+        tracing::info!(
+            %id,
+            round,
+            bytes,
+            prepared,
+            made_us = made.as_micros(),
+            waited_us = waited.as_micros(),
+            laid_us = laid.as_micros(),
+            took_us = started.elapsed().as_micros(),
+            "a round's pages from one sender are held"
+        );
+        Ok(crate::peers::Held {
+            bytes,
+            prepared,
+            waited_us: u64::try_from(waited.as_micros()).unwrap_or(u64::MAX),
+            laid_us: u64::try_from(laid.as_micros()).unwrap_or(u64::MAX),
+        })
     }
 
     /// What a vmm is handed with a machine: the machine as the vmm sees it,
@@ -4740,7 +4765,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         }
         let rounds = match self.move_way {
-            virtax_cluster::configuration::MoveWay::Straight => self.rounds(id, wanted, to).await,
+            virtax_cluster::configuration::MoveWay::Straight => {
+                self.rounds(id, wanted, to, built.is_some()).await
+            }
             virtax_cluster::configuration::MoveWay::Pool => {
                 tracing::info!(%id, %to, way = "pool", "the machine moves through the pool, with no rounds, as this worker's configuration says: the move goes to the switch");
                 Ok(Rounds::none())
@@ -5057,6 +5084,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         id: &MachineId,
         wanted: &Machine,
         to: &NodeName,
+        built_ahead: bool,
     ) -> anyhow::Result<Rounds> {
         let deepest = lock(&self.held)
             .0
@@ -5156,6 +5184,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let mut prepared: bool;
         let disks = Arc::clone(&self.shared).tell_disks(id, wanted, to);
         let mut disks_ready;
+        let mut would_end: Option<Instant> = None;
         let rounds_began = Instant::now();
         loop {
             let units = straight::units(&runs);
@@ -5193,6 +5222,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 zero_bytes = sent.zeros,
                 ms = sent.took.as_millis(),
                 read_us = reader.took().as_micros(),
+                scan_us = sent.scanned.as_micros(),
+                blocked_us = sent.blocked.as_micros(),
+                streams = straight::STREAMS,
+                to_waited_us_most = sent.waited_most.as_micros(),
+                to_laid_us_most = sent.laid_most.as_micros(),
                 mb_per_s = format!("{:.0}", sent.rate() / 1e6),
                 left_bytes = left,
                 "a round of the move went straight to the other worker"
@@ -5212,18 +5246,27 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
                 straight::Next::Switch(why) => {
                     disks_ready = disks.ready();
-                    match &disks_ready {
-                        Err(waits) if rounds_began.elapsed() < DISKS_READY => {
-                            tracing::info!(%id, %to, round, waits, "the rounds would end, and go on while its disks are not ready for the switch");
-                            before = Some(left);
-                            round += 1;
-                            tokio::time::sleep(DISKS_AGAIN).await;
-                            continue;
-                        }
-                        Err(waits) => {
-                            tracing::warn!(%id, %to, rounds = round + 1, waits, "its disks are not ready for the switch within {} s: it switches through a point", DISKS_READY.as_secs());
-                        }
-                        Ok(()) => {}
+                    let ended = *would_end.get_or_insert_with(Instant::now);
+                    let unprepared = built_ahead && !prepared;
+                    let waits = match &disks_ready {
+                        Err(waits) if rounds_began.elapsed() < DISKS_READY => Some(waits.clone()),
+                        _ if unprepared && ended.elapsed() < PREPARED_WAIT => Some(String::from(
+                            "the other worker has not built its vmm ahead yet",
+                        )),
+                        _ => None,
+                    };
+                    if let Some(waits) = waits {
+                        tracing::info!(%id, %to, round, waits, "the rounds would end, and go on while the switch is not ready");
+                        before = Some(left);
+                        round += 1;
+                        tokio::time::sleep(SWITCH_AGAIN).await;
+                        continue;
+                    }
+                    if let Err(waits) = &disks_ready {
+                        tracing::warn!(%id, %to, rounds = round + 1, waits, "its disks are not ready for the switch within {} s: it switches through a point", DISKS_READY.as_secs());
+                    }
+                    if unprepared {
+                        tracing::warn!(%id, %to, rounds = round + 1, "the other worker did not build its vmm ahead within {} ms of the rounds' end: it switches through a point", PREPARED_WAIT.as_millis());
                     }
                     tracing::info!(%id, %to, rounds = round + 1, left_bytes = left, why, disks_ready = disks_ready.is_ok(), "the move's rounds end");
                     break;

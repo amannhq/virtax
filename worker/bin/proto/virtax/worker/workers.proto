@@ -122,6 +122,11 @@ message PagesHeld {
   // moves from said it is built: then its state is all it still lacks, and
   // the move may switch without a point.
   bool prepared = 4;
+  // How long this call waited for its next chunk, and how long it spent
+  // laying chunks into the machine's memory, in microseconds: one after the
+  // other, so their sum is about the call's time here.
+  uint64 waited_us = 5;
+  uint64 laid_us = 6;
 }
 
 // The last of a moving machine: its state in the first chunk, then the pages

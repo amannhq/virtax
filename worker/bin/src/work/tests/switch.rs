@@ -174,3 +174,24 @@ async fn a_refused_switch_takes_its_disk_back_and_the_machine_runs_on_here() {
     );
     assert_eq!(phases, vec![machine::Phase::Running as i32]);
 }
+
+/// A destination that builds its vmm ahead only after the rounds would have
+/// ended still gets the switch with no point: the rounds go on, with the
+/// machine running, until it says so.
+#[tokio::test]
+async fn a_vmm_built_ahead_late_is_waited_for_and_the_move_still_switches_with_no_point() {
+    let Handed { here, state, .. } = hand_over_named("late-prepared-m", Some(built())).await;
+    let here = here.lock().unwrap();
+    assert_eq!(
+        here.released,
+        vec![String::from("late-prepared-m.root")],
+        "the disk is let go as it is: the switch with no point"
+    );
+    assert!(
+        state
+            .points
+            .values()
+            .all(|point| point.of != MachineId::from("late-prepared-m")),
+        "no point of the machine is taken"
+    );
+}

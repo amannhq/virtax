@@ -73,10 +73,12 @@ impl crate::proto::workers_server::Workers for TakesPages {
             self.1.lock().unwrap().push(chunk);
         }
         Ok(Response::new(crate::proto::PagesHeld {
-            prepared: machine.starts_with("prepared"),
+            prepared: machine.starts_with("prepared")
+                || (machine.starts_with("late-prepared") && round >= 3),
             machine,
             round,
             bytes,
+            ..Default::default()
         }))
     }
 
