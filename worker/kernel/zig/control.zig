@@ -1,3 +1,4 @@
+const std = @import("std");
 const abi = @import("abi.zig");
 const Away = @import("Away.zig");
 const freeze = @import("freeze.zig");
@@ -145,6 +146,46 @@ fn writtenPages(argument: *abi.Written) c_int {
     return done(argument);
 }
 
+/// The most regions told in one call, so that the module's buffer for them
+/// stays small (about 1.5 MiB): a caller asks again from where it got to.
+const most_listed = 4096;
+
+/// Lists the regions from `from` on, at most `capacity` of them, and says how
+/// many there are in all: each one taken under the module's lock, so that no
+/// region is removed nor frozen while it is read, and copied to the caller
+/// once that lock is released, since the copy may fault.
+fn listRegions(argument: *abi.Regions) c_int {
+    const most = @min(argument.capacity, most_listed);
+    const listed: ?[*]abi.Listed = if (most == 0) null else kernel.heap.many(abi.Listed, most) orelse return -E.NOMEM;
+    defer if (listed) |made| kernel.heap.free(made);
+    var total: u64 = 0;
+    var count: u64 = 0;
+    kernel.lock.hold();
+    var at = Region.all;
+    while (at) |region| : (at = region.next) {
+        defer total += 1;
+        if (total < argument.from or count >= most) continue;
+        const entry = &listed.?[count];
+        const own = region.chain.top();
+        entry.* = std.mem.zeroes(abi.Listed);
+        entry.region = region.name;
+        entry.own = own.name;
+        entry.size = region.pages * kernel.page_size;
+        kernel.store.counts(own.store, &entry.held, &entry.away);
+        if (region.memory) |memory| {
+            entry.memory = memory.name;
+            entry.taken = @intFromBool(memory.isTaken());
+            entry.mapped = @intFromBool(kernel.inode.mapped(memory.inode));
+        }
+        count += 1;
+    }
+    kernel.lock.release();
+    if (count != 0 and kernel.heap.copyToUser(argument.entries, listed.?, count * @sizeOf(abi.Listed)) != 0) return -E.FAULT;
+    argument.count = count;
+    argument.total = total;
+    return 0;
+}
+
 /// Finds the layer under the module's lock and holds it, then tells its
 /// runs without that lock, as `writtenPages` does.
 fn holdsLayer(argument: *abi.Holds) c_int {
@@ -219,8 +260,10 @@ fn writePages(argument: *abi.Write) c_int {
     region.pin();
     kernel.lock.release();
     defer region.unpin();
-    const answer = write.pages(region, argument.from / kernel.page_size, argument.size / kernel.page_size, argument.buffer, &argument.written);
+    var no_room = false;
+    const answer = write.pages(region, argument.from / kernel.page_size, argument.size / kernel.page_size, argument.buffer, &argument.written, &no_room);
     if (answer != 0) return answer;
+    if (no_room) return failed(argument, .no_room);
     return done(argument);
 }
 
@@ -233,6 +276,7 @@ export fn virtax_control_ioctl(command: u32, argument: [*]u8) callconv(.c) c_int
     if (command == abi.control.write) return writePages(@ptrCast(@alignCast(argument)));
     if (command == abi.control.written) return writtenPages(@ptrCast(@alignCast(argument)));
     if (command == abi.control.holds) return holdsLayer(@ptrCast(@alignCast(argument)));
+    if (command == abi.control.regions) return listRegions(@ptrCast(@alignCast(argument)));
     kernel.lock.hold();
     defer kernel.lock.release();
     return switch (command) {

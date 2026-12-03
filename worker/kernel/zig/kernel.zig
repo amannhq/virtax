@@ -37,6 +37,10 @@ pub const heap = struct {
         return @ptrCast(@alignCast(virtax_alloc(@sizeOf(T)) orelse return null));
     }
 
+    pub fn many(comptime T: type, count: u64) ?[*]T {
+        return @ptrCast(@alignCast(virtax_alloc(@sizeOf(T) * count) orelse return null));
+    }
+
     pub fn words(count: u64) ?[*]u64 {
         return @ptrCast(@alignCast(virtax_alloc(count * 8) orelse return null));
     }
@@ -58,6 +62,8 @@ pub const lock = struct {
 };
 
 pub const store = struct {
+    extern fn virtax_store_counts(of: *Store, held: *u64, away: *u64) void;
+    pub const counts = virtax_store_counts;
     extern fn virtax_store_new() ?*Store;
     extern fn virtax_store_free(of: *Store) void;
     extern fn virtax_store_get(of: *Store, index: u64) ?*Page;
@@ -158,6 +164,8 @@ pub const inode = struct {
     extern fn virtax_inode_free(which: *Inode) void;
     extern fn virtax_zap(of: *Inode, first: u64, count: u64) void;
     extern fn virtax_protect(of: *Inode, first: u64, count: u64) void;
+    extern fn virtax_inode_mapped(of: *Inode) bool;
+    pub const mapped = virtax_inode_mapped;
     pub const new = virtax_inode_new;
     pub const free = virtax_inode_free;
     pub const zap = virtax_zap;

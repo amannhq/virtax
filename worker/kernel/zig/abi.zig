@@ -2,7 +2,7 @@ pub const name_size = 64;
 pub const path_size = 4096;
 pub const most_layers = 64;
 /// The number of this ABI, as abi.h and src/abi.rs say it.
-pub const version: u32 = 1;
+pub const version: u32 = 2;
 
 pub const Name = [name_size]u8;
 pub const Path = [path_size]u8;
@@ -18,6 +18,7 @@ pub const Failure = enum(u32) {
     region_in_use = 7,
     layer_incomplete = 8,
     not_together = 9,
+    no_room = 10,
 };
 
 pub const Is = enum(u32) {
@@ -171,6 +172,28 @@ pub const Held = extern struct {
     regions: u64,
 };
 
+/// One region, as the regions listing tells it: its own layer's pages in
+/// memory and put away, whether its memory is taken (by a vmm or the
+/// worker) and whether any mapping of that memory exists.
+pub const Listed = extern struct {
+    region: Name,
+    own: Name,
+    memory: Name,
+    size: u64,
+    held: u64,
+    away: u64,
+    taken: u32,
+    mapped: u32,
+};
+
+pub const Regions = extern struct {
+    entries: u64,
+    capacity: u64,
+    from: u64,
+    count: u64,
+    total: u64,
+};
+
 pub const Open = extern struct {
     layer: Name,
     size: u64,
@@ -217,6 +240,7 @@ pub const control = struct {
     pub const merge = readWrite(13, Merge);
     pub const read = readWrite(14, Read);
     pub const write = readWrite(15, Write);
+    pub const regions = readWrite(16, Regions);
 };
 
 pub const memory = struct {

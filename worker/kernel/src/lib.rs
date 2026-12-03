@@ -11,11 +11,11 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
-pub use control::{Control, Held, Keeping, Told};
+pub use control::{Control, Held, Keeping, Listed, Told};
 pub use failures::{
     CreateFailure, Error, ExportFailure, ForgetFailure, FreezeFailure, LayerExists, LayerInUse,
-    LayerIncomplete, MergeFailure, NoSuchLayer, NoSuchMemory, NoSuchRegion, NotShared, NotTogether,
-    OutgoingFailure, RegionInUse, RemoveFailure, Unencodable, WriteFailure,
+    LayerIncomplete, MergeFailure, NoRoom, NoSuchLayer, NoSuchMemory, NoSuchRegion, NotShared,
+    NotTogether, OutgoingFailure, RegionInUse, RemoveFailure, Unencodable, WriteFailure,
 };
 pub use memory::Memory;
 pub use names::{BadName, MemoryLayerName, MemoryName, RegionName};
@@ -32,8 +32,10 @@ const COPIES_OUTSIDE_LOCKS: &str = "/sys/module/virtax_host/parameters/copies_ou
 /// Where the loaded host module says the number of the ABI it speaks.
 pub const ABI_PARAMETER: &str = "/sys/module/virtax_host/parameters/abi";
 
-/// The numbers of the module's ABI this build can use.
-pub const KNOWN_ABIS: &[u32] = &[abi::VERSION];
+/// The numbers of the module's ABI this build can use: 2, and 1, which has
+/// no regions listing ([`Control::regions`] says None) and lays past keep
+/// with no bound (no [`NoRoom`]).
+pub const KNOWN_ABIS: &[u32] = &[1, abi::VERSION];
 
 /// The number of the ABI the loaded host module speaks. A module from
 /// before it said one speaks ABI 1, as does a host with no module loaded.

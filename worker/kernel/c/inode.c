@@ -84,3 +84,9 @@ void virtax_inodes_exit(void)
 {
 	kern_unmount(virtax_mount);
 }
+
+/* Whether any mapping of the memory whose inode this is exists, of any region in it. */
+bool virtax_inode_mapped(struct inode *inode)
+{
+	return mapping_mapped(inode->i_mapping);
+}

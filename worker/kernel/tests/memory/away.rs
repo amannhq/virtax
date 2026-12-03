@@ -1407,3 +1407,166 @@ fn written_tells_what_was_written_and_nothing_put_away_or_read_back_in() {
     );
     stop_putting_away(&control);
 }
+
+/// The module lists its regions: each one's own layer, the memory it lies
+/// in, whether that memory is taken and mapped, and its own layer's pages in
+/// memory and put away, which add up to what it wrote.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn the_module_lists_its_regions_with_their_pages_in_memory_and_put_away() {
+    const REGION: u64 = 16 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("listed", 128 * MIB);
+    let (busy, mapping) = mapped(&control, REGION, &[], &format!("listed-busy-{run}"));
+    let resting = control
+        .create(Bytes(64 * PAGE), &[], &own())
+        .unwrap()
+        .unwrap();
+    let resting_memory = memory(&format!("listed-resting-{run}"));
+    control
+        .map(&resting.name, &resting_memory, Bytes(0))
+        .unwrap()
+        .unwrap();
+    let bare = control
+        .create(Bytes(64 * PAGE), &[], &own())
+        .unwrap()
+        .unwrap();
+    let away = put_away(&control, &file, 4 * MIB);
+    for index in 0..REGION {
+        fill(&mapping, 30, index);
+    }
+    let now = settled(&control, |held| held.put_away.0 >= 8 * MIB);
+    let listed = control
+        .regions()
+        .unwrap()
+        .expect("an ABI 2 module lists its regions");
+    let find = |name: &virtax_host_module::RegionName| {
+        listed
+            .iter()
+            .find(|entry| &entry.region == name)
+            .unwrap_or_else(|| panic!("{name} is listed"))
+            .clone()
+    };
+    let told = find(&busy.name);
+    assert_eq!(told.own, busy.chain.own, "its own layer");
+    assert_eq!(told.size, Bytes(REGION * PAGE));
+    assert!(
+        told.memory.is_some() && told.taken && told.mapped,
+        "{told:?}"
+    );
+    assert_eq!(
+        told.held.0 + told.away.0,
+        REGION * PAGE,
+        "its pages in memory and put away add up to what it wrote: {told:?}"
+    );
+    assert!(
+        told.away.0 > 0,
+        "some of its pages are put away: {told:?} {now:?}"
+    );
+    let told = find(&resting.name);
+    assert_eq!(told.memory, Some(resting_memory.clone()));
+    assert!(!told.taken && !told.mapped, "{told:?}");
+    assert_eq!((told.held, told.away), (Bytes(0), Bytes(0)));
+    let told = find(&bare.name);
+    assert_eq!(told.memory, None, "{told:?}");
+    println!(
+        "virtax-try: {} regions listed; the busy one with {} MiB in memory and {} MiB put away, taken and mapped; one in a memory not taken; one in none",
+        listed.len(),
+        find(&busy.name).held.0 / MIB,
+        find(&busy.name).away.0 / MIB
+    );
+    removed(&control, vec![(busy, mapping)]);
+    for region in [&resting, &bare] {
+        assert_eq!(
+            control.remove(&region.name).unwrap(),
+            Ok(region.name.clone())
+        );
+    }
+    drop(away);
+    assert_eq!(
+        held(&control).put_away,
+        Bytes(0),
+        "nothing is left put away"
+    );
+    stop_putting_away(&control);
+}
+
+/// Laying with write() past keep puts pages away; with the file full it
+/// waits for room at most two seconds and answers NoRoom with what it laid,
+/// and once there is room the rest is laid, every byte as written.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn laying_with_the_file_full_answers_no_room_within_its_bound_and_goes_on_once_there_is_room() {
+    const REGION: u64 = 12 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("no-room", 8 * MIB);
+    let keep = 8 * MIB;
+    let away = put_away(&control, &file, keep);
+    let (first, first_mapping) = mapped(&control, REGION, &[], &format!("no-room-1-{run}"));
+    for index in 0..REGION {
+        fill(&first_mapping, 1, index);
+    }
+    let destination = control
+        .create(Bytes(REGION * PAGE), &[], &own())
+        .unwrap()
+        .unwrap();
+    let name = memory(&format!("no-room-2-{run}"));
+    control
+        .map(&destination.name, &name, Bytes(0))
+        .unwrap()
+        .unwrap();
+    let bytes: Vec<u8> = (0..REGION).flat_map(|index| pattern(2, index)).collect();
+    let started = Instant::now();
+    let answer = control.write(&destination.name, Bytes(0), &bytes).unwrap();
+    let took = started.elapsed();
+    let laid = match answer {
+        Err(virtax_host_module::WriteFailure::NoRoom(no_room)) => no_room.laid.0,
+        other => panic!("laying with the file full answers NoRoom, not {other:?}"),
+    };
+    assert!(
+        took < Duration::from_secs(5),
+        "NoRoom comes within the bound: {took:?}"
+    );
+    assert!(laid < REGION * PAGE, "not everything was laid: {laid}");
+    let full = held(&control);
+    assert_eq!(full.room, Bytes(0), "the file is full: {full:?}");
+    let released = first_mapping
+        .memory
+        .release(0, REGION)
+        .expect("the test machine can do this");
+    assert_eq!(released, REGION);
+    let rest = control
+        .write(
+            &destination.name,
+            Bytes(laid),
+            &bytes[usize::try_from(laid).unwrap()..],
+        )
+        .unwrap();
+    assert_eq!(
+        rest,
+        Ok(Bytes(REGION * PAGE - laid)),
+        "the rest is laid once there is room"
+    );
+    let mapping = Mapping::of(Memory::take(&name).unwrap().unwrap());
+    assert_eq!(whole(&mapping, 2, REGION), 0, "every page reads as laid");
+    println!(
+        "virtax-try: laying 12 MiB with the file full answered NoRoom after {:.0} ms with {} MiB laid; the rest went in once pages were given back",
+        took.as_secs_f64() * 1000.0,
+        laid / MIB
+    );
+    removed(&control, vec![(first, first_mapping)]);
+    drop(mapping);
+    assert_eq!(
+        control.remove(&destination.name).unwrap(),
+        Ok(destination.name.clone())
+    );
+    drop(away);
+    assert_eq!(
+        held(&control).put_away,
+        Bytes(0),
+        "nothing is left put away"
+    );
+    stop_putting_away(&control);
+}

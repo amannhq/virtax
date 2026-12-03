@@ -351,6 +351,24 @@ fn makeRoom(need: u64) bool {
     return true;
 }
 
+/// How long a caller that cannot fail softly (not a fault) waits for room
+/// before it is told there is none.
+pub const room_bound_ms = 2000;
+
+/// Room for NEED more pages within `bound_ms`, waiting for it, or false:
+/// for the module's calls, which may answer that there is no room, where a
+/// fault may not.
+pub fn roomWithin(need: u64, bound_ms: u64) bool {
+    const began = kernel.away.now();
+    while (true) {
+        if (kernel.away.dying()) return false;
+        const seen = kernel.away.seen();
+        if (makeRoom(need)) return true;
+        if (kernel.away.now() -% began >= bound_ms) return false;
+        if (kernel.away.wait(seen) != 0) return false;
+    }
+}
+
 /// Room for NEED more pages now, evicting what it needs, or false with no
 /// wait.
 pub fn roomNow(need: u64) bool {
