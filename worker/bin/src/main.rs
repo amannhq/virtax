@@ -782,6 +782,7 @@ async fn serve<C: cluster::Cluster>(
         dns::serve(gateway, upstream, cluster.clone(), stop.clone())
     });
     let move_reader = own.move_reader()?;
+    let move_self_check = own.move_self_check()?;
     let putting_away = match &own.put_away {
         Some(put_away) => {
             anyhow::ensure!(
@@ -809,7 +810,7 @@ async fn serve<C: cluster::Cluster>(
         link,
         memory: Arc::new(memory::Module::new(
             move_reader,
-            own.move_self_check,
+            move_self_check,
             putting_away,
         )),
         processes,

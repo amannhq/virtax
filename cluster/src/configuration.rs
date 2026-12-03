@@ -676,7 +676,27 @@ impl Own {
             (None, None) => Ok(MoveReader::Mapping),
         }
     }
+
+    /// Whether the host module's reads of a moving machine's memory are
+    /// checked against a mapping of it. With memory put away they are not:
+    /// the check reads its samples through a mapping, which would bring every
+    /// sampled page that is put away back into memory, under the hold for the
+    /// move's last.
+    pub fn move_self_check(&self) -> Result<bool, SelfCheckPutAway> {
+        match (self.move_self_check, &self.put_away) {
+            (true, Some(_)) => Err(SelfCheckPutAway),
+            (checked, _) => Ok(checked),
+        }
+    }
 }
+
+/// A worker told to put memory away and to check the module's reads of a
+/// moving machine's memory against a mapping of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "[own] put_away is set and move_self_check is on: the check reads its samples through a mapping of the machine's memory, which would bring every sampled page that is put away back into memory, under the hold for a move's last. Leave move_self_check out or set it to false"
+)]
+pub struct SelfCheckPutAway;
 
 /// A worker told to put memory away and to read a moving machine's memory
 /// through a mapping of it.
@@ -986,16 +1006,34 @@ mod tests {
                 .move_reader()
         };
         assert_eq!(read(""), Ok(MoveReader::Module), "the module unless told");
-        assert_eq!(
-            read("move_reader = \"module\"\n"),
-            Ok(MoveReader::Module)
-        );
+        assert_eq!(read("move_reader = \"module\"\n"), Ok(MoveReader::Module));
         let refused = read("move_reader = \"mapping\"\n");
         assert_eq!(refused, Err(MappingPutAway));
         let said = refused.unwrap_err().to_string();
         assert!(
             said.contains("put_away") && said.contains("move_reader"),
             "the reason names both settings: {said}"
+        );
+    }
+
+    #[test]
+    fn a_worker_that_puts_memory_away_does_not_check_the_modules_reads_against_a_mapping() {
+        const BASE: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\n\n[own]\nname = \"worker-0\"\nat = \"10.0.0.2\"\n";
+        const AWAY: &str = "[own.put_away]\nfile = \"/var/lib/virtax/away\"\nsize = 1073741824\n";
+        let checked = |check: &str, away: &str| {
+            toml::from_str::<Configuration>(&format!("{BASE}{check}{away}"))
+                .unwrap()
+                .own
+                .move_self_check()
+        };
+        assert_eq!(checked("move_self_check = true\n", ""), Ok(true));
+        assert_eq!(checked("", AWAY), Ok(false));
+        let refused = checked("move_self_check = true\n", AWAY);
+        assert_eq!(refused, Err(SelfCheckPutAway));
+        let said = refused.unwrap_err().to_string();
+        assert!(
+            said.contains("put_away") && said.contains("move_self_check"),
+            "{said}"
         );
     }
 

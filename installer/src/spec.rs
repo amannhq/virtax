@@ -460,6 +460,12 @@ impl ClusterSpec {
                         node.name
                     );
                 }
+                if node.move_self_check == Some(true) {
+                    bail!(
+                        "worker '{}' sets put_away and move_self_check = true: the check reads its samples through a mapping, which would bring pages put away back into memory; leave move_self_check out or set it to false",
+                        node.name
+                    );
+                }
             }
             if let Some(target) = &node.storage.target {
                 if target.paths.is_empty() {
