@@ -696,55 +696,173 @@ fn an_unplugged_disk_stays_held_by_its_worker_until_it_lets_it_go_and_no_other_w
     );
 }
 
-/// A disk its worker still holds after its machine stopped may still have
-/// writes not in the pool: a copy freezes its live layer as it is, under the
-/// name that worker writes it by, and never renames it; the copy is ready
-/// only once that layer is whole.
+fn transition(state: &mut proto::State, sequence: u64, to: Phase) {
+    done(apply(
+        state,
+        report(
+            "w1",
+            sequence,
+            Reported::Transition(proto::Transition {
+                machine: String::from("m1"),
+                to: to as i32,
+                on: String::new(),
+            }),
+        ),
+    ));
+}
+
+fn copy_of(id: &str, disk: &str) -> proto::Change {
+    change(Change::CopyDisk(proto::CopyDisk {
+        id: String::from(id),
+        made: None,
+        disk: String::from(disk),
+        described: None,
+        live: format!("{id}-live"),
+        source_live: format!("{id}-source-live"),
+    }))
+}
+
+fn chain_of(state: &proto::State, volume: &str) -> Vec<(String, Is)> {
+    volume_of(state, volume)
+        .chain
+        .iter()
+        .map(|layer| (layer.layer.clone(), layer.is()))
+        .collect()
+}
+
+fn not_let_go(outcome: &Outcome, disk: &str) {
+    let Outcome::Refused(refusal) = outcome else {
+        panic!("not refused: {outcome:?}");
+    };
+    assert_eq!(refusal.detail_type, "virtax.machine.DiskNotLetGo");
+    let named: model::DiskNotLetGo = refusal.decode().expect("the failure's fields");
+    assert_eq!((named.disk.as_str(), named.worker.as_str()), (disk, "w1"));
+}
+
+fn copied(outcome: Outcome) -> model::Disk {
+    done(outcome).decode().expect("a disk")
+}
+
+/// The untouched data disk of a machine stopped a moment ago: its worker
+/// still holds it and nothing of its live layer is in the pool, so a copy
+/// is refused naming that worker, and changes nothing; once the worker lets
+/// it go the same copy is made, ready at once, the live layer renamed.
 #[test]
-fn a_disk_still_held_after_its_machine_stopped_is_frozen_for_a_copy_never_renamed() {
+fn a_copy_of_the_untouched_disk_of_a_machine_stopped_a_moment_ago_waits_for_its_worker_to_let_it_go()
+ {
+    let mut state = plugged();
+    transition(&mut state, 3, Phase::Stopped);
+    let d2 = volume_of(&state, "d2");
+    assert_eq!((d2.open.as_deref(), d2.held.as_deref()), (None, Some("w1")));
+    let before = state.clone();
+    let outcome = apply(&mut state, copy_of("c1", "d2"));
+    not_let_go(&outcome, "d2");
+    assert_eq!(state, before);
+    dropped(&mut state, "w1", 4, "d2");
+    let copy = copied(apply(&mut state, copy_of("c1", "d2")));
+    assert!(copy.ready, "nothing is left to wait for: {copy:?}");
+    let chain = chain_of(&state, "d2");
+    assert!(
+        !chain.iter().any(|(layer, _)| layer == "d2-live"),
+        "the empty live layer is renamed, never frozen: {chain:?}"
+    );
+    assert_eq!(
+        chain.last(),
+        Some(&(String::from("c1-source-live"), Is::Live)),
+        "{chain:?}"
+    );
+}
+
+/// A second copy of a disk right after the first, while its worker still
+/// holds it: the first freezes the live layer that has segments and is
+/// ready once that layer is whole; the second finds a fresh live layer with
+/// nothing in the pool and is refused naming the worker until it lets the
+/// disk go, then made, ready at once.
+#[test]
+fn a_second_copy_right_after_the_first_while_its_worker_still_holds_the_disk_waits_for_it_to_let_go()
+ {
     let mut state = plugged();
     done(apply(
         &mut state,
         report(
             "w1",
             3,
-            Reported::Transition(proto::Transition {
-                machine: String::from("m1"),
-                to: Phase::Stopped as i32,
-                on: String::new(),
+            Reported::Granted(proto::reported::Granted {
+                granted: Some(place(11)),
+                to: Some(disk_layer("d2-live")),
+                by: String::from("w1"),
+                also: Vec::new(),
             }),
         ),
     ));
-    let d2 = volume_of(&state, "d2");
-    assert_eq!((d2.open.as_deref(), d2.held.as_deref()), (None, Some("w1")));
-    let copied = done(apply(
-        &mut state,
-        change(Change::CopyDisk(proto::CopyDisk {
-            id: String::from("c1"),
-            made: None,
-            disk: String::from("d2"),
-            described: None,
-            live: String::from("c1-live"),
-            source_live: String::from("d2-next"),
-        })),
-    ));
-    let copy: model::Disk = copied.decode().unwrap();
+    transition(&mut state, 4, Phase::Stopped);
+    let first = copied(apply(&mut state, copy_of("c1", "d2")));
     assert!(
-        !copy.ready,
+        !first.ready,
         "not ready while w1 may still write the layer it copies"
     );
-    let chain: Vec<(String, Is)> = volume_of(&state, "d2")
-        .chain
-        .iter()
-        .map(|layer| (layer.layer.clone(), layer.is()))
-        .collect();
     assert!(
-        chain.contains(&(String::from("d2-live"), Is::Frozen)),
-        "the layer w1 writes is frozen as it is: {chain:?}"
+        chain_of(&state, "d2").contains(&(String::from("d2-live"), Is::Frozen)),
+        "the layer w1 writes is frozen as it is, never renamed"
     );
+    let before = state.clone();
+    let outcome = apply(&mut state, copy_of("c2", "d2"));
+    not_let_go(&outcome, "d2");
+    assert_eq!(state, before);
+    done(apply(
+        &mut state,
+        report("w1", 5, Reported::Whole(disk_layer("d2-live"))),
+    ));
+    let first = state
+        .disks
+        .iter()
+        .find(|disk| disk.id == "c1")
+        .expect("the first copy");
+    assert!(first.ready, "ready once the layer it copies is whole");
+    dropped(&mut state, "w1", 6, "d2");
+    let second = copied(apply(&mut state, copy_of("c2", "d2")));
+    assert!(second.ready, "{second:?}");
     assert_eq!(
-        chain.last(),
-        Some(&(String::from("d2-next"), Is::Live)),
-        "{chain:?}"
+        chain_of(&state, "d2").last(),
+        Some(&(String::from("c2-source-live"), Is::Live))
     );
+}
+
+/// A point of a hibernated machine while its worker has not let its disks go
+/// is refused naming the worker for the disk whose live layer has nothing in
+/// the pool, and changes nothing; once the worker lets them go the same
+/// capture goes through.
+#[test]
+fn a_point_of_a_hibernated_machine_waits_for_its_worker_to_let_its_disks_go() {
+    let mut state = plugged();
+    done(apply(
+        &mut state,
+        change(Change::HibernateMachine(proto::HibernateMachine {
+            machine: String::from("m1"),
+        })),
+    ));
+    transition(&mut state, 3, Phase::Hibernated);
+    let capture = || {
+        change(Change::CaptureMachine(proto::CaptureMachine {
+            machine: String::from("m1"),
+            point: String::from("p1"),
+            disks: [(BOOT_BLOCK, "p1-boot"), ("extra", "p1-extra")]
+                .into_iter()
+                .map(|(name, disk)| proto::CapturedDisk {
+                    name: String::from(name),
+                    disk: String::from(disk),
+                    live: format!("{disk}-live"),
+                })
+                .collect(),
+            ..Default::default()
+        }))
+    };
+    let before = state.clone();
+    let outcome = apply(&mut state, capture());
+    not_let_go(&outcome, "d2");
+    assert_eq!(state, before);
+    dropped(&mut state, "w1", 4, "d1");
+    dropped(&mut state, "w1", 5, "d2");
+    done(apply(&mut state, capture()));
+    assert!(state.points.iter().any(|point| point.id == "p1"));
 }

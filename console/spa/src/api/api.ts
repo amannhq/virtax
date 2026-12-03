@@ -151,7 +151,7 @@ export type Api = {
       request: { image: ImageName; credentials?: CredentialId | { username: string; password: string | SecretRef } } & Described,
     ): Answer<Disk | NoSuchSecret | NoSuchCredential | OtherRegistry | NoLeader>;
     fromUrl(request: { url: string } & Described): Answer<Disk | NoLeader>;
-    copy(request: { disk: DiskId } & Described): Answer<Disk | NoSuchDisk | NotReady | NoLeader>;
+    copy(request: { disk: DiskId } & Described): Answer<Disk | NoSuchDisk | NotReady | DiskNotLetGo | NoLeader>;
     grow(request: { disk: DiskId; size: Bytes }): Answer<Disk | NoSuchDisk | NotSmaller | DiskFrozen | NoLeader>;
     get(request: { disk: DiskId }): Answer<Disk | NoSuchDisk>;
     list(request: { frozen?: boolean; unused?: boolean } & Matching): Answer<{ disks: Disk[] }>;
@@ -193,7 +193,7 @@ export type Api = {
     resume(request: { machine: MachineId }): Answer<Wanted | NoSuchMachine | WrongPhase | NoLeader>;
     hibernate(request: { machine: MachineId }): Answer<Wanted | NoSuchMachine | WrongPhase | NoLeader>;
     wake(request: { machine: MachineId }): Answer<Wanted | NoSuchMachine | WrongPhase | NoRoom | NoLeader>;
-    capture(request: { machine: MachineId } & Described): Answer<Point | NoSuchMachine | WrongPhase | NoLeader>;
+    capture(request: { machine: MachineId } & Described): Answer<Point | NoSuchMachine | WrongPhase | DiskNotLetGo | NoLeader>;
     move(request: { machine: MachineId; to?: NodeName }): Answer<Placed | NoSuchMachine | NoSuchNode | NotWorker | WrongPhase | NoRoom | NoLeader>;
     resize(request: { machine: MachineId; cpus?: number; memory?: Bytes }): Answer<Placed | NoSuchMachine | WrongPhase | OverMost | NoLeader>;
     plug(

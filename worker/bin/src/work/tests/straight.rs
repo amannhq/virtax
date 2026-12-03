@@ -772,8 +772,8 @@ async fn a_moving_machines_first_round_names_it_the_round_and_the_layer_its_page
         "a page written after round 0's ask, while round 0 reads, reaches the other worker in a round after round 0 or the last"
     );
     assert!(
-        carried(12 << 20, &|round| round == u32::MAX),
-        "a page written while the final round read the machine's memory, and never again, reaches the other worker with the last"
+        carried(12 << 20, &|round| round >= 1) && !carried(12 << 20, &|round| round == 0),
+        "a page written while a round after round 0 read the machine's memory, and never again, reaches the other worker with the last, or in a round that goes on while the switch is not ready"
     );
     assert!(
         Recorded::stopped(&seen, "m").is_empty(),

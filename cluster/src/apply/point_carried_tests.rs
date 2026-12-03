@@ -35,6 +35,18 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
+/// The worker lets the machine's disk go after its hibernation, as it does
+/// once it dropped the volume.
+fn lets_go(state: &mut proto::State, disk: &str) {
+    done::<proto::Noted>(report(
+        state,
+        Reported::Dropped(proto::reported::Dropped {
+            node: String::from("w1"),
+            volumes: vec![String::from(disk)],
+        }),
+    ));
+}
+
 fn cluster() -> proto::State {
     let mut state = proto::State::default();
     done::<proto::Member>(apply(
@@ -147,6 +159,7 @@ fn hibernated_again(state: &mut proto::State, hidden: &str, at: u64) {
     ));
     done::<proto::Noted>(report(state, Reported::Kept(String::from(hidden))));
     transition(state, "m1", Phase::Hibernated);
+    lets_go(state, "d1");
 }
 
 fn woken(state: &mut proto::State) {

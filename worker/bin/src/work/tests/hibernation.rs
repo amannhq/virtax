@@ -647,13 +647,14 @@ impl Staged {
         })
         .await
         .expect("the control node leads");
-        control
-            .learns(&Learner::Worker(virtax_cluster::Worker {
+        learns(
+            &control,
+            &Learner::Worker(virtax_cluster::Worker {
                 name: NodeName::from("worker-0".to_owned()),
                 at: NodeAddress::from(worker_at.to_string()),
-            }))
-            .await
-            .unwrap();
+            }),
+        )
+        .await;
         let states = Arc::new(States::default());
         let processes = Arc::new(FakeProcesses {
             states: Some(Arc::clone(&states)),
@@ -763,6 +764,11 @@ impl Staged {
                 match self.control.proposer().propose(proposed.clone()).await {
                     Ok((_, Some(virtax_cluster::apply::Outcome::Done(answer)))) => {
                         return answer.bytes;
+                    }
+                    Ok((_, Some(virtax_cluster::apply::Outcome::Refused(refusal))))
+                        if refusal.detail_type == "virtax.machine.DiskNotLetGo" =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                     Ok((_, Some(virtax_cluster::apply::Outcome::Refused(refusal)))) => {
                         panic!("the cluster refused {proposed:?}: {}", refusal.reason)
@@ -1730,4 +1736,23 @@ async fn a_point_captured_while_its_machine_was_hibernated_outlives_the_machine_
         .start_from("mch-stopped-new", "pnt-stopped", &saved)
         .await;
     staged.down().await;
+}
+
+/// Has the control node take `learner` in, asking again while the leader
+/// has not yet committed its first entry of its term: a membership change
+/// waits for that, and a test's control node has only just been elected.
+pub(super) async fn learns(control: &Nodes, learner: &Learner) {
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            match control.learns(learner).await {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::info!("the control node does not take the worker in yet: {error:#}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the control node takes the worker in");
 }

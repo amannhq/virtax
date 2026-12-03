@@ -679,11 +679,9 @@ async fn hear<C: Cluster>(
         }) => {
             let unknown = matches!(&failed.order, Some(wire::Ordered { order: None, .. }));
             let failed_order = failed.order.map(Order::try_from);
-            if let Some(Ok(order)) = &failed_order {
-                heard.answered(|waiting| waiting.same(order));
-            }
             match failed_order {
                 Some(Ok(order @ (Order::Forget(_) | Order::Local))) => {
+                    heard.answered(|waiting| waiting.same(&order));
                     tracing::warn!(?order, why = failed.why, "the storage server kept layers");
                 }
                 Some(Ok(order)) => {
@@ -692,7 +690,9 @@ async fn hear<C: Cluster>(
                         why = failed.why,
                         "the storage server says an order failed"
                     );
+                    let answered = order.clone();
                     heard.change(|heard| heard.failed.push((order, failed.why)));
+                    heard.answered(|waiting| waiting.same(&answered));
                 }
                 _ if unknown => {
                     let releases = heard.unanswered(&|order| matches!(order, Order::Release(_)));
