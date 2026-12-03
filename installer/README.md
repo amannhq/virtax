@@ -10,10 +10,10 @@ This repository provides two installers and a release pipeline backed by Google 
 ### On the pinned Ubuntu x86_64 build host
 
 ```sh
-./release/build 0.1.0
+./release/build 0.1.1
 ```
 
-This writes `dist/0.1.0/` containing:
+This writes `dist/0.1.1/` containing:
 - `virtax-server-linux-x86_64.tar.gz` — `virtax-{control,console,worker,vmm,ingress}`, `virtax_host.ko`, `install-node.sh`, and systemd unit files
 - `virtax-guest-x86_64.tar.gz` — guest `bzImage`, `assets/` (`virtax-init`, `libvirtax_init.so`, `virtax_guest.ko`), `firmware.fd`, and `manifest`
 - `vx-linux-x86_64.tar.gz` and `virtax-install-linux-x86_64`
@@ -23,10 +23,10 @@ This writes `dist/0.1.0/` containing:
 
 ### Optional: add macOS client binaries
 
-On a macOS machine (or CI runner) with the same repo checkout and `dist/0.1.0/` directory:
+On a macOS machine (or CI runner) with the same repo checkout and `dist/0.1.1/` directory:
 
 ```sh
-./release/build-cli 0.1.0
+./release/build-cli 0.1.1
 ```
 
 This adds `vx-darwin-<arch>.tar.gz` and `virtax-install-darwin-<arch>` and updates `SHA256SUMS`.
@@ -34,10 +34,10 @@ This adds `vx-darwin-<arch>.tar.gz` and `virtax-install-darwin-<arch>` and updat
 ### Publish to GCS
 
 ```sh
-./release/publish 0.1.0
+./release/publish 0.1.1
 ```
 
-This uploads `dist/0.1.0/*` to `gs://virtax-releases/releases/0.1.0/`, updates `releases/latest`, `latest/virtax-install-*`, the static npm registry at `gs://virtax-releases/npm/@virtax/sdk`, and the static Cargo sparse registry at `gs://virtax-releases/cargo/`, and publishes `install-vx.sh` configured for `https://storage.googleapis.com/virtax-releases`. Pass an explicit second argument (`./release/publish 0.1.0 gs://other-bucket`) to publish elsewhere.
+This uploads `dist/0.1.1/*` to `gs://virtax-releases/releases/0.1.1/`, updates `releases/latest`, `latest/virtax-install-*`, the static npm registry at `gs://virtax-releases/npm/@virtax/sdk`, and the static Cargo sparse registry at `gs://virtax-releases/cargo/`, and publishes `install-vx.sh` configured for `https://storage.googleapis.com/virtax-releases`. Pass an explicit second argument (`./release/publish 0.1.1 gs://other-bucket`) to publish elsewhere.
 
 ## 2. Installing the `vx` CLI
 
@@ -46,7 +46,7 @@ curl -fsSL https://storage.googleapis.com/virtax-releases/install-vx.sh | sh
 ```
 
 Environment overrides:
-- `VIRTAX_VERSION=0.1.0` — install a specific version instead of `latest`
+- `VIRTAX_VERSION=0.1.1` — install a specific version instead of `latest`
 - `VIRTAX_INSTALL_DIR=/usr/local/bin` — override the default `~/.local/bin`
 
 ## 2b. Installing the `@virtax/sdk` TypeScript SDK

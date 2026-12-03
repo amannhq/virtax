@@ -98,6 +98,17 @@ print(sdk_version)
 PY
 )
 
+# The SDK says its own version (sdkVersion, src/version.ts and its build in
+# dist/): the one its package.json is published with.
+stamped=0
+for file in "$stage/src/version.ts" "$stage/dist/version.js"; do
+    [ -f "$file" ] || continue
+    grep -q '^export const sdkVersion = "[^"]*";$' "$file" || { echo "release: $file does not say sdkVersion as expected" >&2; exit 1; }
+    sed -i.orig "s/^export const sdkVersion = \"[^\"]*\";\$/export const sdkVersion = \"$sdk_version\";/" "$file" && rm -f "$file.orig"
+    stamped=$((stamped + 1))
+done
+[ "$stamped" -gt 0 ] || { echo "release: the SDK has no version.ts or version.js to say its version" >&2; exit 1; }
+
 tarball_name="virtax-sdk-${sdk_version}.tgz"
 tarball_path="$out/$tarball_name"
 COPYFILE_DISABLE=1 tar -C "$scratch" -czf "$tarball_path" package
