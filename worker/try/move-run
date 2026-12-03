@@ -84,17 +84,19 @@ worker_facts() {
 }
 
 # What is left on the cluster that a run made, or a machine that was not there at the start: one line each, and
-# a line saying so when the lists cannot be read. What is labelled virtax.beside=yes is never counted (alone.sh).
+# a line saying so when the lists cannot be read. What is labelled virtax.beside=yes is never counted (alone.sh),
+# nor anything that was there when the pass began (START, and START with its kind for disks, networks and ports).
 dirt() {
     local start=$1
     {
         json machine list | jq -er --rawfile start "$start" '
             ($start | split("\n")) as $there | .machines | arrays
             | map(select(((.labels // {})["virtax.beside"]) != "yes"))
-            | map(select((.name // "" | test("^(judge|flows|pg)-")) or ((.labels // {}) | has("virtax.test")) or ((.id as $id | $there | index($id)) == null))
+            | map(select((.id as $id | $there | index($id)) == null)
                 | "machine \(.name) \(.id)") | join("\n")' || echo "the machines cannot be read"
         for kind in disk network port; do
-            json "$kind" list | jq -er --arg kind "$kind" '.[$kind + "s"] | arrays
+            json "$kind" list | jq -er --arg kind "$kind" --rawfile start "$start-${kind}s" '($start | split("\n")) as $there | .[$kind + "s"] | arrays
+                | map(select((.id as $id | $there | index($id)) == null))
                 | map(select(((.labels // {})["virtax.beside"]) != "yes"))
                 | map(select((.name // "" | test("^(judge|flows|pg)-")) or ((.labels // {}) | has("virtax.test")))
                     | "\($kind) \(.name) \(.id)") | join("\n")' || echo "the ${kind}s cannot be read"
@@ -185,6 +187,10 @@ if [ -n "${MOVE_RUN_BUILD:-}" ]; then
 fi
 machines=$(json machine list) || { say "the cluster's machines cannot be read: $machines"; exit 2; }
 jq -er '.machines | map(.id) | join("\n")' <<<"$machines" >"$pass/start-machines" || { say "the machines' ids cannot be read"; exit 2; }
+for kind in disk network port; do
+    json "$kind" list | jq -er --arg kind "$kind" '.[$kind + "s"] | map(.id) | join("\n")' >"$pass/start-machines-${kind}s" ||
+        { say "the ${kind}s' ids cannot be read"; exit 2; }
+done
 
 began=$(date -u +%Y-%m-%dT%H:%M:%S)
 echo "$began" >"$pass/window"
