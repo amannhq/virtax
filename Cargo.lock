@@ -5217,6 +5217,8 @@ dependencies = [
  "prost-reflect",
  "serde",
  "serde_json",
+ "tempfile",
+ "thiserror",
  "tokio",
  "tokio-stream",
  "tonic",

@@ -2,20 +2,53 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use virtax_client::api::proof::Proof;
 use virtax_cluster::Configuration;
 use virtax_cluster::configuration::TelemetryOnly;
 use virtax_console::{Api, Proving, Token};
 
 #[derive(Parser)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+struct Started {
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[command(flatten)]
+    flags: Flags,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Read the control node's configuration as a start does, kek included, and say "ok" or why it cannot be used, with none of its values
+    CheckConfig {
+        #[arg(long)]
+        config: PathBuf,
+    },
+}
+
+#[derive(clap::Args)]
 struct Flags {
     #[arg(long, default_value = "[::]:7480")]
     listen: SocketAddr,
-    #[arg(long)]
-    control: virtax_client::ApiName,
+    #[arg(long, required = true)]
+    control: Option<virtax_client::ApiName>,
     #[arg(long)]
     config: Option<PathBuf>,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Unusable {
+    #[error(transparent)]
+    Unreadable(#[from] virtax_cluster::configuration::Unreadable),
+    #[error("{} names no kek, which seals what browsers carry", .0.display())]
+    NoKek(PathBuf),
+}
+
+fn checked(config: &Path) -> Result<(), Unusable> {
+    match Configuration::load(config)?.common.kek {
+        Some(_) => Ok(()),
+        None => Err(Unusable::NoKek(config.to_owned())),
+    }
 }
 
 enum Read {
@@ -55,7 +88,10 @@ fn read(config: Option<&Path>, tried: bool) -> anyhow::Result<Read> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let flags = Flags::parse();
+    let Started { command, flags } = Started::parse();
+    if let Some(Command::CheckConfig { config }) = command {
+        return virtax_program::checked::config_checked(checked(&config));
+    }
     let tried = std::env::var_os(TRY_KEY);
     let read = match read(flags.config.as_deref(), tried.is_some()) {
         Ok(read) => read,
@@ -116,7 +152,11 @@ fn proving(
 
 async fn run(flags: Flags, tried: Option<std::ffi::OsString>, read: Read) -> anyhow::Result<()> {
     let proving = proving(tried, read, flags.config.as_deref())?;
-    let services = virtax_client::reach(&flags.control, None).await?;
+    let control = flags
+        .control
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("--control names the cluster's API"))?;
+    let services = virtax_client::reach(control, None).await?;
     let console = virtax_console::console(Api::new(services.route()), proving);
     let stop = virtax_program::stop_on_signals()?;
     let listener = tokio::net::TcpListener::bind(flags.listen).await?;
