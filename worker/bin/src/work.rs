@@ -1755,12 +1755,49 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .remove(id);
     }
 
+    /// Waits until `done` holds of this node's view of the cluster and of
+    /// what the storage server said; the view is made again each time the
+    /// cluster changes, so a wait that needs only what was heard takes
+    /// [`Shared::until_heard`] instead.
     async fn until(
         &self,
         patience: Duration,
         what: &str,
         of: impl Fn(&Order) -> bool,
         done: impl Fn(&State, &Heard) -> bool,
+    ) -> anyhow::Result<()> {
+        let heard = &self.parts.link.heard;
+        self.waiting(patience, what, of, Wakes::AlsoOnTheCluster, || {
+            let state = self.parts.cluster.state();
+            heard.read(|heard| done(&state, heard))
+        })
+        .await
+    }
+
+    /// Waits until `done` holds of what the storage server said, without
+    /// this node's view of the cluster: it wakes only when the storage server
+    /// says something, and makes no view.
+    async fn until_heard(
+        &self,
+        patience: Duration,
+        what: &str,
+        of: impl Fn(&Order) -> bool,
+        done: impl Fn(&Heard) -> bool,
+    ) -> anyhow::Result<()> {
+        let heard = &self.parts.link.heard;
+        self.waiting(patience, what, of, Wakes::OnWhatIsHeard, || {
+            heard.read(&done)
+        })
+        .await
+    }
+
+    async fn waiting(
+        &self,
+        patience: Duration,
+        what: &str,
+        of: impl Fn(&Order) -> bool,
+        wakes: Wakes,
+        done: impl Fn() -> bool,
     ) -> anyhow::Result<()> {
         let mut changes = self.parts.cluster.changes();
         let mut failed = self.parts.link.heard.changes();
@@ -1771,8 +1808,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             loop {
                 changes.mark_unchanged();
                 failed.mark_unchanged();
-                let state = self.parts.cluster.state();
-                if heard.read(|heard| done(&state, heard)) {
+                if done() {
                     return Ok(());
                 }
                 if let Some((_, why)) = heard.failure(&of) {
@@ -1816,8 +1852,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 if heard.silent_for() < silence {
                     silences = 0;
                 }
+                let cluster_changed = async {
+                    match wakes {
+                        Wakes::AlsoOnTheCluster => {
+                            let _ = changes.changed().await;
+                        }
+                        Wakes::OnWhatIsHeard => std::future::pending::<()>().await,
+                    }
+                };
                 tokio::select! {
-                    _ = changes.changed() => {}
+                    () = cluster_changed => {}
                     _ = failed.changed() => {}
                     () = tokio::time::sleep(silence.saturating_sub(quiet)) => {}
                 }
@@ -1835,11 +1879,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             self.parts.link.order(Order::Warm(volume.clone()));
         }
         let warmed = self
-            .until(
+            .until_heard(
                 WARMING,
                 "its disks to be ready",
                 |order| matches!(order, Order::Warm(volume) if volumes.contains(volume)),
-                |_, heard| volumes.iter().all(|volume| heard.warm.contains(volume)),
+                |heard| volumes.iter().all(|volume| heard.warm.contains(volume)),
             )
             .await;
         if warmed.is_err() {
@@ -1854,11 +1898,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         for volume in volumes {
             self.parts.link.order(Order::Drop(volume.clone()));
         }
-        self.until(
+        self.until_heard(
             DROPPING,
             "its disks to be let go",
             |order| matches!(order, Order::Drop(volume) if volumes.contains(volume)),
-            |_, heard| volumes.iter().all(|volume| heard.dropped.contains(volume)),
+            |heard| volumes.iter().all(|volume| heard.dropped.contains(volume)),
         )
         .await
     }
@@ -1894,11 +1938,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             point: point.clone(),
             seen: false,
         });
-        self.until(
+        self.until_heard(
             FETCHING,
             "the state of its point to come from the pool",
             |order| matches!(order, Order::Fetch { point: fetched, .. } if fetched == point),
-            |_, heard| heard.fetched.contains_key(point),
+            |heard| heard.fetched.contains_key(point),
         )
         .await?;
         self.parts
@@ -1915,11 +1959,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             point: point.clone(),
             seen: true,
         });
-        self.until(
+        self.until_heard(
             FETCHING,
             "the assets of its point to come from the pool",
             |order| matches!(order, Order::Fetch { point: fetched, .. } if fetched == point),
-            |_, heard| heard.fetched.contains_key(point),
+            |heard| heard.fetched.contains_key(point),
         )
         .await?;
         self.parts
@@ -4297,11 +4341,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             });
         }
         let waited = self
-            .until(
+            .until_heard(
                 FREEZING,
                 "its disks to be frozen",
                 |order| matches!(order, Order::Freeze { live, .. } if lives.iter().any(|(_, ours)| ours == live)),
-                |_, heard| {
+                |heard| {
                     lives
                         .iter()
                         .all(|(volume, live)| heard.frozen.get(volume) == Some(live))
@@ -4405,11 +4449,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         let cluster = Arc::clone(&self.parts.cluster);
         let agreed = self
-            .until(
+            .waiting(
                 KNOWING,
                 "the cluster to agree that its point was taken",
                 |_| false,
-                |_, _| {
+                Wakes::AlsoOnTheCluster,
+                || {
                     cluster
                         .agreed()
                         .points
@@ -5737,6 +5782,13 @@ impl Started {
     fn first(&mut self, disk: &VolumeName, stage: Stage) -> bool {
         self.0.insert((disk.clone(), stage))
     }
+}
+
+/// What wakes a wait besides what the storage server says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wakes {
+    AlsoOnTheCluster,
+    OnWhatIsHeard,
 }
 
 /// What a machine is held still for: a point it is captured or hibernated

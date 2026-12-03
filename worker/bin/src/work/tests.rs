@@ -173,6 +173,7 @@ mod stocking;
 mod stood_in;
 mod straight;
 mod switch;
+mod waits;
 mod way;
 
 const MIB: u64 = 1 << 20;

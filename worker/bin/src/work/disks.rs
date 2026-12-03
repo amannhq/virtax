@@ -261,11 +261,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         for volume in volumes {
             self.parts.link.order(Order::Resume(volume.clone()));
         }
-        self.until(
+        self.until_heard(
             DISKS,
             "its disks to be taken back",
             |order| matches!(order, Order::Resume(volume) if volumes.contains(volume)),
-            |_, heard| volumes.iter().all(|volume| heard.resumed.contains(volume)),
+            |heard| volumes.iter().all(|volume| heard.resumed.contains(volume)),
         )
         .await
     }
@@ -276,11 +276,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         for volume in volumes {
             self.parts.link.order(Order::GiveUp(volume.clone()));
         }
-        self.until(
+        self.until_heard(
             DISKS,
             "its disks to be given up",
             |order| matches!(order, Order::GiveUp(volume) if volumes.contains(volume)),
-            |_, heard| volumes.iter().all(|volume| heard.dropped.contains(volume)),
+            |heard| volumes.iter().all(|volume| heard.dropped.contains(volume)),
         )
         .await
     }
@@ -332,11 +332,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 volume: volume.clone(),
                 through: (request.through > 0).then_some(request.through),
             });
-            self.until(
+            self.until_heard(
                 DISKS,
                 "the disk to be followed",
                 |order| matches!(order, Order::Follow { volume: ordered, .. } if *ordered == volume),
-                |_, heard| heard.followed.contains_key(&volume),
+                |heard| heard.followed.contains_key(&volume),
             )
             .await
             .with_context(|| format!("disk {volume} is not followed here"))?;
@@ -417,11 +417,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 newest: left.newest,
             });
         }
-        self.until(
+        self.until_heard(
             DISKS,
             "its disks to be opened from where they were let go",
             |order| matches!(order, Order::TakeOver { volume, .. } if volumes.contains(volume)),
-            |_, heard| volumes.iter().all(|volume| heard.warm.contains(volume)),
+            |heard| volumes.iter().all(|volume| heard.warm.contains(volume)),
         )
         .await
     }
