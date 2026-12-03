@@ -411,6 +411,80 @@ async fn a_still_copy_is_ended_once_the_worker_it_moved_to_says_it_runs() {
     worker.end().await;
 }
 
+/// The still copy a move left, found after this worker started again, is
+/// sent again, whole, when the worker the machine moved to says it lost what
+/// was sent of it, and is ended once that worker runs it; it is never
+/// resumed meanwhile.
+#[tokio::test]
+async fn a_still_copy_whose_machine_the_other_worker_lost_is_sent_again_and_then_ended() {
+    let mut worker = Restartable::new().await;
+    let worker_1 = worker.serve_worker_1();
+    a_still_copy(&mut worker, "copy-forgot-once").await;
+    for n in 0..40 {
+        if holders(&worker.processes, "copy-forgot-once") == 0 {
+            break;
+        }
+        assert_eq!(
+            worker.in_vmm("copy-forgot-once"),
+            Some(i32::from(machine::Phase::Paused)),
+            "the copy is never resumed"
+        );
+        worker.nudge(&format!("copy-forgot-once-nudge-{n}")).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let sent = super::LASTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(machine, part, _)| machine == "copy-forgot-once" && *part == 0)
+        .count();
+    assert_eq!(sent, 1, "its state was sent again once");
+    assert_eq!(
+        holders(&worker.processes, "copy-forgot-once"),
+        0,
+        "the copy is ended once worker-1 runs the machine"
+    );
+    worker_1.cancel();
+    worker.end().await;
+}
+
+/// A still copy whose machine the worker it moved to loses every time it is
+/// sent is sent again twice in all, then kept held still: the count of its
+/// sendings outlives the passes that skip it while it is being sent.
+#[tokio::test]
+async fn a_still_copy_lost_every_time_it_is_sent_is_sent_again_twice_then_kept_held() {
+    let mut worker = Restartable::new().await;
+    let worker_1 = worker.serve_worker_1();
+    a_still_copy(&mut worker, "copy-lost-each-time").await;
+    let sent = || {
+        super::LASTS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(machine, part, _)| machine == "copy-lost-each-time" && *part == 0)
+            .count()
+    };
+    for n in 0..40 {
+        assert_eq!(
+            worker.in_vmm("copy-lost-each-time"),
+            Some(i32::from(machine::Phase::Paused)),
+            "the copy is never resumed"
+        );
+        worker
+            .nudge(&format!("copy-lost-each-time-nudge-{n}"))
+            .await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(sent(), 2, "its state was sent again twice, and no more");
+    assert_eq!(
+        holders(&worker.processes, "copy-lost-each-time"),
+        1,
+        "the copy is kept held still"
+    );
+    worker_1.cancel();
+    worker.end().await;
+}
+
 /// The stop's gate: once it is closed nothing is held still anew and no vmm
 /// is ended, but by the work of a move whose machine runs where it moved;
 /// the stop waits for the work that holds a machine still, and only for it.

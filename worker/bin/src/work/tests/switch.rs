@@ -241,6 +241,43 @@ async fn a_machine_the_other_worker_lost_after_its_switch_is_sent_again_and_runs
     );
 }
 
+/// A machine wanted hibernated while its move still asks the worker it
+/// moved to to run it, before its copy here was ever looked at as a still
+/// copy, keeps that copy: its only memory is not given up in the gap.
+#[tokio::test]
+async fn a_machine_wanted_hibernated_before_its_copy_is_looked_at_keeps_it() {
+    let Handed { kept, .. } =
+        hand_over_named("prepared-never-runs-early-hibernated", Some(built())).await;
+    let kept = kept.expect("the bench looked at what worker-0 kept");
+    assert_eq!(
+        kept.held,
+        vec![i32::from(machine::Phase::Paused)],
+        "its only copy is still held still here: {kept:?}"
+    );
+    assert!(kept.ended, "it is let go once worker-1 runs it");
+}
+
+/// A machine whose worker-1 lost what was sent of it, and then refuses to
+/// take it again (the first attempt's regions are still mapped there), is
+/// sent again only as many times as a move may, and stays held still here,
+/// whole, never lost.
+#[tokio::test]
+async fn a_machine_sent_again_and_refused_each_time_stays_held_whole() {
+    let Handed { kept, .. } =
+        hand_over_named("prepared-never-runs-forgot-always", Some(built())).await;
+    let kept = kept.expect("the bench looked at what worker-0 kept");
+    assert_eq!(
+        kept.held,
+        vec![i32::from(machine::Phase::Paused)],
+        "its only copy is still held still here: {kept:?}"
+    );
+    assert!(
+        kept.waiting.is_some(),
+        "and says what it waits for: {kept:?}"
+    );
+    assert!(kept.ended, "it is let go once worker-1 runs it");
+}
+
 /// A machine kept held still after its switch, because the worker it moved
 /// to has not run it, keeps its only copy when someone wants it hibernated
 /// meanwhile: nothing is given up until that worker runs it.
