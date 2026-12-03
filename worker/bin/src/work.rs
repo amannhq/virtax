@@ -2260,24 +2260,40 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// a refusal before it marks the order answered, so no pass between the
     /// order and its refusal orders it again. A freeze is given once only,
     /// so one lost with a conversation that broke stays unanswered: after
-    /// that while it is ordered again.
+    /// that while it is ordered again. The live layer the storage server
+    /// writes is known from its start here or from its last freeze, and kept
+    /// as long as the machine has its slot, whatever the view says of the
+    /// volume meanwhile: a view behind the machine's Running report sees it
+    /// open nowhere. Where it is not known, as for a machine found running
+    /// again after this worker restarted, the state's live layer is ordered:
+    /// a freeze to the layer the storage server already writes makes none.
     fn freeze_what_the_state_froze(&self, state: &State) {
         let node = self.shared.node();
-        let open: BTreeSet<VolumeName> = self
+        let ours: BTreeSet<VolumeName> = self
             .slots
             .iter()
             .filter(|(_, slot)| slot.busy.is_some() || slot.seen.is_some())
             .filter_map(|(id, _)| state.machines.get(id))
             .flat_map(|machine| machine.disks.iter().map(|disk| disk.volume.clone()))
+            .collect();
+        let warm: BTreeSet<VolumeName> = self
+            .shared
+            .parts
+            .link
+            .heard
+            .read(|heard| heard.warm.difference(&heard.dropped).cloned().collect());
+        let open: BTreeSet<VolumeName> = ours
+            .iter()
             .filter(|volume| {
                 state
                     .volumes
-                    .get(volume)
+                    .get(*volume)
                     .is_some_and(|found| found.open.as_ref() == Some(&node))
             })
+            .cloned()
             .collect();
         let mut lives = lock(&self.shared.lives);
-        lives.retain(|volume, _| open.contains(volume));
+        lives.retain(|volume, _| ours.contains(volume));
         let mut ordered = lock(&self.shared.freezes_ordered);
         ordered.retain(|_, at| at.elapsed() < FREEZE_ANSWERED_WITHIN);
         let unanswered: BTreeSet<(VolumeName, LayerName)> = self
@@ -2305,25 +2321,36 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             (heard.frozen.clone(), refused)
         });
         for (volume, live) in heard {
-            if open.contains(&volume) {
+            if ours.contains(&volume) {
                 lives.insert(volume, live);
             }
         }
         let now = self.shared.parts.cluster.state();
-        let behind: Vec<(VolumeName, LayerName)> = lives
+        let behind: Vec<(VolumeName, LayerName, bool)> = open
             .iter()
-            .filter_map(|(volume, here)| {
+            .filter(|volume| warm.contains(*volume))
+            .filter_map(|volume| {
                 let named = now.volumes.get(volume)?.live.clone()?;
-                (named != *here).then(|| (volume.clone(), named))
+                match lives.get(volume) {
+                    Some(here) if *here == named => None,
+                    here => Some((volume.clone(), named, here.is_some())),
+                }
             })
             .collect();
-        for (volume, live) in behind {
+        for (volume, live, known) in behind {
             let freeze = (volume.clone(), live.clone());
             if refused.contains(&freeze) || unanswered.contains(&freeze) {
                 continue;
             }
             ordered.insert(freeze, Instant::now());
-            tracing::info!(%volume, %live, "the state names a new live layer for a volume open here: it is frozen here too");
+            match known {
+                true => {
+                    tracing::info!(%volume, %live, "the state names a new live layer for a volume open here: it is frozen here too")
+                }
+                false => {
+                    tracing::info!(%volume, %live, "this worker does not know which live layer its storage server writes for a volume open here: the state's is ordered, which changes nothing if it is that one")
+                }
+            }
             self.shared.parts.link.order(Order::Freeze {
                 volume: volume.clone(),
                 live: live.clone(),

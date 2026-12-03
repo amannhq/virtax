@@ -1475,6 +1475,9 @@ struct Here {
     /// worker that talks to it, as a storage server tells a worker started
     /// again what it holds.
     released_on_connect: Vec<String>,
+    /// Volumes warmed, in order: those warmed more often than dropped are
+    /// told warm to every worker that talks to it, as a storage server tells
+    /// a worker started again.
     warmed: Vec<String>,
     /// The disk orders of a move, in the order given: what, and of which
     /// volume.
@@ -1864,6 +1867,28 @@ impl StorageLink for FakeStorage {
                     live,
                     ..Default::default()
                 })))
+                .await
+                .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        }
+        let warm: Vec<String> = {
+            let here = storage.here.lock().unwrap();
+            let mut warm: Vec<String> = here
+                .warmed
+                .iter()
+                .filter(|volume| {
+                    let warmed = here.warmed.iter().filter(|each| each == volume).count();
+                    let dropped = here.dropped.iter().filter(|each| each == volume).count();
+                    warmed > dropped
+                })
+                .cloned()
+                .collect();
+            warm.sort();
+            warm.dedup();
+            warm
+        };
+        for volume in warm {
+            saying
+                .send(told(wire::told::Told::Warm(wire::TellWarm { volume })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
         }
