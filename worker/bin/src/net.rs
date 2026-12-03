@@ -129,6 +129,7 @@ pub fn routes(
                     },
                 };
                 Some(NetRoute {
+                    owner: machine.id.clone(),
                     address: address(net.address.as_deref()?)?,
                     network: NetworkId::new(net.network.as_str()),
                     place,

@@ -581,3 +581,16 @@ async fn a_machine_the_cluster_does_not_have_running_yet_is_reported_before_it_m
         "and went with no point"
     );
 }
+
+/// A move's connections go to the other worker while the machine still runs,
+/// ahead of its hold; at the hold its packets are only pointed there; and
+/// once it runs there they are carried once more, so that those made in
+/// between are not lost.
+#[tokio::test]
+async fn a_moves_connections_go_ahead_of_its_hold_and_are_caught_up_after_it_runs() {
+    hand_over_named("prepared-carried", Some(built())).await;
+    assert_eq!(
+        super::carried::of("prepared-carried"),
+        vec!["carried", "redirected", "carried"]
+    );
+}

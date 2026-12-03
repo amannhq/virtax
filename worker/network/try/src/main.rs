@@ -222,6 +222,7 @@ fn routes(host: &Host) -> anyhow::Result<Routes> {
             .iter()
             .map(|net| {
                 Ok(NetRoute {
+                    owner: String::new(),
                     address: net.address,
                     network: NetworkId::new(net.network.clone()),
                     place: match &net.place {

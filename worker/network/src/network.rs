@@ -17,8 +17,8 @@ use crate::netlink::{Change, Kind, Netlink};
 use crate::outside;
 use crate::system;
 use crate::{
-    CardName, Connections, Edge, Error, HostKind, OutsideFlow, Place, Position, PublicFlow, Routes,
-    Settings, TapName,
+    CardName, Connections, Edge, Error, HostKind, NetRoute, OutsideFlow, Place, Position,
+    PublicFlow, Routes, Settings, TapName,
 };
 
 pub const TUNNEL: &str = "virtax-net-tun";
@@ -103,6 +103,32 @@ pub struct Network {
     pub(crate) netlink: Netlink,
     tunnel: u32,
     device: u32,
+    /// The machine each address belonged to at the last apply.
+    owners: HashMap<Ipv4Addr, String>,
+}
+
+/// The addresses whose connections are to be forgotten once `routes` apply
+/// over `before`: those that no longer have a net in the routes, and those
+/// whose net now belongs to another machine. An owner nobody named is
+/// never taken for a change.
+pub(crate) fn no_longer_theirs(
+    before: &HashMap<Ipv4Addr, String>,
+    routes: &[NetRoute],
+) -> Vec<Ipv4Addr> {
+    let now: HashMap<Ipv4Addr, &str> = routes
+        .iter()
+        .map(|net| (net.address, net.owner.as_str()))
+        .collect();
+    let mut gone: Vec<Ipv4Addr> = before
+        .iter()
+        .filter(|(address, owner)| match now.get(*address) {
+            None => true,
+            Some(now) => !now.is_empty() && !owner.is_empty() && now != owner,
+        })
+        .map(|(address, _)| *address)
+        .collect();
+    gone.sort();
+    gone
 }
 
 impl Network {
@@ -143,6 +169,7 @@ impl Network {
             tunnel,
             device,
             settings,
+            owners: HashMap::new(),
         };
         network.configure()?;
         attach(
@@ -329,6 +356,17 @@ impl Network {
             .map(|address| (address.octets(), 1))
             .collect();
         bring(&mut self.ebpf, names::NETS, &nets, entries::replaces)?;
+        let gone = no_longer_theirs(&self.owners, &routes.nets);
+        if !gone.is_empty() {
+            let forgotten = self.forget_connections_of(&gone)?;
+            info!(addresses = ?gone, forgotten, "the connections of addresses that left their machine are forgotten");
+        }
+        self.owners = routes
+            .nets
+            .iter()
+            .filter(|net| !net.owner.is_empty())
+            .map(|net| (net.address, net.owner.clone()))
+            .collect();
         bring(&mut self.ebpf, names::EGRESS, &egresses, entries::always)?;
         bring(&mut self.ebpf, names::HOSTS, &hosts, entries::always)?;
         bring(
@@ -411,6 +449,18 @@ impl Network {
         nets.insert(&address.octets(), &entry, 0).map_err(failed)?;
         info!(%address, ?place, at = at.0, "the net moved");
         Ok(())
+    }
+
+    /// Forgets every connection this worker keeps for the machines at
+    /// `addresses`: its public flows, the flows it opened, and those left
+    /// behind. Says how many entries went.
+    pub fn forget_connections_of(&mut self, addresses: &[Ipv4Addr]) -> Result<usize, Error> {
+        let machines: Vec<Address> = addresses.iter().map(Ipv4Addr::octets).collect();
+        Ok(
+            forget_in::<maps::Through>(&mut self.ebpf, names::FLOWS, &machines)?
+                + forget_in::<u64>(&mut self.ebpf, names::OPENED, &machines)?
+                + forget_in::<maps::Left>(&mut self.ebpf, names::LEFT, &machines)?,
+        )
     }
 
     pub fn connections(&mut self, address: Ipv4Addr) -> Result<Connections, Error> {
@@ -989,6 +1039,33 @@ fn nanos(at: Duration) -> u64 {
     u64::try_from(at.as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// Removes every entry of map `name` whose machine is one of `machines`;
+/// says how many.
+fn forget_in<V: Pod>(
+    ebpf: &mut Ebpf,
+    name: &'static str,
+    machines: &[Address],
+) -> Result<usize, Error> {
+    let mut table = table::<maps::FlowKey, V>(ebpf, name)?;
+    let mut keys = Vec::new();
+    for entry in table.keys() {
+        match entry {
+            Ok(key) if machines.contains(&key.machine) => keys.push(key),
+            Ok(_) | Err(MapError::KeyNotFound) => {}
+            Err(source) => return Err(Error::Map { name, source }),
+        }
+    }
+    let mut forgotten = 0;
+    for key in &keys {
+        match table.remove(key) {
+            Ok(()) => forgotten += 1,
+            Err(MapError::KeyNotFound) => {}
+            Err(source) => return Err(Error::Map { name, source }),
+        }
+    }
+    Ok(forgotten)
+}
+
 fn entries_of<V: Pod>(
     ebpf: &mut Ebpf,
     name: &'static str,
@@ -1017,3 +1094,7 @@ fn unpin(path: &Path) -> Result<(), Error> {
         }),
     }
 }
+
+#[cfg(test)]
+#[path = "owners_tests.rs"]
+mod owners_tests;

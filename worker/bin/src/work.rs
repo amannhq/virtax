@@ -771,6 +771,7 @@ fn asked_about(asked: &crate::peers::Asked) -> MachineId {
         Asked::Run { machine, .. } => machine.clone(),
         Asked::Pushed { request, .. } => MachineId::from(request.machine.as_str()),
         Asked::Redirect { request, .. } => MachineId::from(request.machine.as_str()),
+        Asked::Carry { request, .. } => MachineId::from(request.machine.as_str()),
     }
 }
 
@@ -1138,6 +1139,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             } => Box::pin(async move {
                 let done = shared.redirected_here(&request);
                 let _ = redirected.send(done.map_err(|error| format!("{error:#}")));
+            }),
+            Asked::Carry { request, carried } => Box::pin(async move {
+                let done = shared.carried_here(&request);
+                let _ = carried.send(done.map_err(|error| format!("{error:#}")));
             }),
             Asked::Run { machine, ran } => Box::pin(async move {
                 let done = shared.runs_here(&machine).await;
@@ -3341,7 +3346,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
                 Ok(())
             }
-            Asked::Last(_) | Asked::Run { .. } | Asked::Pushed { .. } | Asked::Redirect { .. } => {
+            Asked::Last(_)
+            | Asked::Run { .. }
+            | Asked::Pushed { .. }
+            | Asked::Redirect { .. }
+            | Asked::Carry { .. } => {
                 bail!(
                     "a moving machine's last, its run, its disks and its packets are handled by tasks of their own"
                 )
@@ -4865,7 +4874,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .map_err(refused("pause"))?;
         }
         if let HeldFor::Move(to, by) = &held_for {
-            self.shared.redirect(id, &found, to, *by).await?;
+            self.shared
+                .redirect(id, &found, to, *by, redirect::Carrying::AtTheHold)
+                .await?;
         }
         let memory = self.shared.parts.memory.clone();
         let still = async {

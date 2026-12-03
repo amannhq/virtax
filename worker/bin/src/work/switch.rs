@@ -12,7 +12,7 @@ use virtax_vmm as vmm;
 
 use super::{
     Cluster, Hand, Leaving, MOVING_ON, Phase, Processes, STILL_AFTER, TELLING_RUN, disks, lock,
-    memory_name, refused, straight,
+    memory_name, redirect, refused, straight,
 };
 use crate::link::Order;
 use crate::names::*;
@@ -144,11 +144,19 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         built: Option<vmm::AsBuilt>,
         disks: Option<disks::DisksTold>,
     ) -> anyhow::Result<()> {
+        let carrying = match self.shared.carry_ahead(id, wanted, to).await {
+            Ok(Some(_)) => redirect::Carrying::Ahead,
+            Ok(None) => redirect::Carrying::AtTheHold,
+            Err(error) => {
+                tracing::warn!(%id, %to, "the machine's connections are not carried ahead; they go at its hold: {error:#}");
+                redirect::Carrying::AtTheHold
+            }
+        };
         let still = Instant::now();
         self.progress(id, to, crate::progress::Step::SwitchingOver);
         tracing::info!(%id, %to, "moving the machine: it is held still for the switch, with no point");
         match self
-            .switch_over(id, wanted, to, still, left, built, disks)
+            .switch_over(id, wanted, to, still, left, built, disks, carrying)
             .await
         {
             Switched::Agreed(took) => {
@@ -204,10 +212,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         left: Vec<straight::Run>,
         built: Option<vmm::AsBuilt>,
         disks: Option<disks::DisksTold>,
+        carrying: redirect::Carrying,
     ) -> Switched {
         let at_most = wanted.held_still_at_most.unwrap_or(STILL_AFTER);
         let ready = match self
-            .ready_to_switch(id, wanted, to, still, at_most, left, built, disks)
+            .ready_to_switch(id, wanted, to, still, at_most, left, built, disks, carrying)
             .await
         {
             Ok(ready) => ready,
@@ -247,6 +256,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         tracing::info!(%id, %to, at, agreed_us = agreed.as_micros(), "the move's switch is agreed: the machine is the other worker's");
         let ran = self.tell_run(id, to, at).await;
         let held = still.elapsed();
+        if ran.is_some() && carrying == redirect::Carrying::Ahead {
+            self.shared.catch_up(id, wanted, to).await;
+        }
         let still_us = ran
             .and_then(|ran| ran.ran_ago_us)
             .map(|ago| super::still_for(held, ago));
@@ -309,6 +321,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         left: Vec<straight::Run>,
         built: Option<vmm::AsBuilt>,
         disks: Option<disks::DisksTold>,
+        carrying: redirect::Carrying,
     ) -> anyhow::Result<Ready> {
         let remaining = || at_most.saturating_sub(still.elapsed());
         let peers = self.move_clients_of(id, to);
@@ -340,7 +353,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .map_err(refused("pause"))?;
         }
         self.shared
-            .redirect(id, wanted, to, still + at_most)
+            .redirect(id, wanted, to, still + at_most, carrying)
             .await?;
         let state = running
             .orders
