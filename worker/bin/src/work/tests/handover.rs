@@ -463,6 +463,15 @@ pub(super) async fn hand_over_shaped(
     .await
     .expect("the move ends");
     let took = asked_to_move.elapsed();
+    if name.contains("early-hibernated") {
+        local
+            .change(|state| {
+                if let Some(m) = state.machines.get_mut(&MachineId::from(name)) {
+                    m.wanted = Phase::Hibernated;
+                }
+            })
+            .unwrap();
+    }
     if ends_on != "worker-1" {
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
             let forgotten = format!("worker-1: {name} forgotten");

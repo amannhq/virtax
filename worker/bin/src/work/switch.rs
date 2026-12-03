@@ -613,11 +613,29 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 
+    /// Whether the cluster wants `id` stopped now, or has it no more.
+    fn wanted_stopped(&self, id: &MachineId) -> bool {
+        self.parts
+            .cluster
+            .state()
+            .machines
+            .get(id)
+            .is_none_or(|machine| machine.wanted == Phase::Stopped)
+    }
+
     /// Sends the machine held still here, whole, to `to` once more, as the
     /// worker it moved to lost what was sent (it started again after the
     /// last came): under a fresh attempt, every page it holds in one round,
     /// then its state saved anew in a last; nothing new is agreed.
-    async fn send_again(&mut self, id: &MachineId, to: &NodeName, why: &str) -> anyhow::Result<()> {
+    pub(super) async fn send_again(
+        &mut self,
+        id: &MachineId,
+        to: &NodeName,
+        why: &str,
+    ) -> anyhow::Result<()> {
+        if self.wanted_stopped(id) {
+            anyhow::bail!("it is wanted stopped: it is not sent again");
+        }
         crate::waiting::says(
             id,
             crate::waiting::Source::Moved,
@@ -708,6 +726,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         )
         .await
         .context("its pages did not reach the worker it moved to again")?;
+        if self.wanted_stopped(id) {
+            anyhow::bail!("it is wanted stopped: its state is not sent again");
+        }
         let running = self
             .running
             .as_mut()
@@ -749,6 +770,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let mut gap = Duration::from_millis(50);
         let mut sent_again = 0;
         loop {
+            if self.wanted_stopped(id) {
+                tracing::info!(%id, %to, "the machine is wanted stopped: it is no longer told to run there");
+                return None;
+            }
             let Some(mut peer) = self.parts.cluster.peer(to) else {
                 tracing::warn!(%id, %to, "the worker the machine moved to cannot be told to run it");
                 return None;

@@ -891,3 +891,63 @@ async fn a_worker_that_lost_a_machines_last_runs_it_once_it_is_sent_again() {
     stop.cancel();
     let _ = working.await;
 }
+
+/// A machine whose last came here and that is then wanted stopped, before it
+/// ever ran here, leaves nothing of its coming here: no vmm holds its taps,
+/// no tap is left, its regions are gone and it is no longer kept as arriving.
+#[tokio::test]
+async fn a_machine_stopped_before_it_ran_here_leaves_nothing_of_its_coming() {
+    let mut coming = coming().await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
+    coming.sent().await;
+    let tap = crate::vmm::tap_name("vx", "m", "eth0");
+    assert!(
+        coming.processes.taps.lock().unwrap().contains(&tap),
+        "the coming machine's tap is made"
+    );
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.on = Some("worker-1".into());
+                m.moving = None;
+                m.from = None;
+                m.wanted = Phase::Stopped;
+                m.phase = Phase::Stopped;
+            }
+        })
+        .unwrap();
+    let kept = coming._directory.path().join("arriving.json");
+    let processes = coming.processes.clone();
+    let memory = coming.memory.clone();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let holding_taps = processes
+                .running
+                .lock()
+                .unwrap()
+                .values()
+                .any(|(_, vmm)| vmm.0.lock().unwrap().held_taps.contains(&tap));
+            let tapped = processes.taps.lock().unwrap().contains(&tap);
+            let regions = !memory.0.lock().unwrap().regions.is_empty();
+            let arriving = std::fs::read_to_string(&kept)
+                .unwrap_or_default()
+                .contains("\"m\"");
+            if !holding_taps && !tapped && !regions && !arriving {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("nothing of its coming is left once it is wanted stopped before it ran");
+    assert!(processes.taken_states().is_empty(), "it was never started");
+    coming.end().await;
+}

@@ -47,6 +47,9 @@ static LASTS: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
 /// and how many runs the chunk carried.
 static CHUNKS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
 
+/// Machines a fake worker-1 expected once, and refuses to expect again.
+static EXPECTED_ONCE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
 /// Machines a fake worker-1 said it lost what was sent of, once.
 static LOST: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
@@ -80,6 +83,23 @@ impl crate::proto::workers_server::Workers for TakesPages {
         request: Request<crate::proto::ExpectRequest>,
     ) -> Result<Response<crate::proto::ExpectAnswer>, Status> {
         let older = request.get_ref().machine.starts_with("older");
+        let machine = request.get_ref().machine.clone();
+        if machine.contains("forgot-always")
+            && !EXPECTED_ONCE.lock().unwrap().insert(machine.clone())
+        {
+            return Err(Status::failed_precondition(format!(
+                "regions made for an earlier attempt's pages of machine {machine} are still in use (region-1): this attempt's are not made over them"
+            )));
+        }
+        if request.get_ref().machine.starts_with("copy-forgot-once")
+            || request.get_ref().machine.starts_with("copy-lost-each-time")
+        {
+            return Ok(Response::new(crate::proto::ExpectAnswer {
+                expecting: request.into_inner().machine,
+                runs: true,
+                parts: true,
+            }));
+        }
         let mut answer = self.0.expect(request).await?;
         if older {
             answer.get_mut().runs = false;
@@ -182,6 +202,9 @@ impl crate::proto::workers_server::Workers for TakesPages {
                 again: chunk.again,
             });
         }
+        if machine.contains("lost-each-time") {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
         Ok(Response::new(crate::proto::LastReady {
             machine,
             ready_us: 1,
@@ -193,8 +216,18 @@ impl crate::proto::workers_server::Workers for TakesPages {
         request: Request<crate::proto::RunRequest>,
     ) -> Result<Response<crate::proto::RunAnswer>, Status> {
         let machine = request.into_inner().machine;
+        if machine.contains("forgot-always") && !RUNS_NOW.lock().unwrap().contains(&machine) {
+            return Err(Status::not_found(
+                "what was sent of it is not here any more: this worker started again",
+            ));
+        }
         if machine.contains("never-runs") && !RUNS_NOW.lock().unwrap().contains(&machine) {
             return Err(Status::unavailable("this worker cannot run the machine"));
+        }
+        if machine.contains("lost-each-time") {
+            return Err(Status::not_found(
+                "what was sent of it is not here any more: this worker started again",
+            ));
         }
         if machine.contains("forgot-once") && LOST.lock().unwrap().insert(machine.clone()) {
             return Err(Status::not_found(
@@ -3201,11 +3234,11 @@ fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
         "a machine found paused that the state has on another worker is the still copy of a move, not a mistake"
     );
     assert_eq!(
-        moved_away(&state, &id("moved"), &NodeName::from("worker-0")),
+        still_elsewhere(&state, &id("moved"), &NodeName::from("worker-0")),
         Some(NodeName::from("worker-1"))
     );
     assert_eq!(
-        moved_away(&state, &id("stopping"), &NodeName::from("worker-0")),
+        still_elsewhere(&state, &id("stopping"), &NodeName::from("worker-0")),
         None
     );
     assert!(!runs_elsewhere_by_mistake(

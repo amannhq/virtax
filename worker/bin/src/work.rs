@@ -690,6 +690,9 @@ pub struct Worker<C, P> {
     /// The still copies of machines that moved away, and what their workers
     /// were asked: see `still_copies`.
     copies: BTreeMap<MachineId, Copy>,
+    /// Still copies to send again, each to the worker that lost what was sent
+    /// of it, and what it said.
+    send_again: BTreeMap<MachineId, (NodeName, String)>,
     /// Machines running here whose view has a volume of theirs not open here,
     /// and how often their phase was reported again for it.
     healing: BTreeMap<MachineId, Healing>,
@@ -709,6 +712,11 @@ struct Copy {
     on: NodeName,
     asking: Option<tokio::task::JoinHandle<()>>,
     runs_there: Arc<AtomicBool>,
+    /// What the worker it moved to said when it lost what was sent of it
+    /// (it started again): the copy is then sent again.
+    lost: Arc<Mutex<Option<String>>>,
+    /// How many times this copy was sent again.
+    sent_again: u32,
 }
 
 /// One machine of this worker: its vmm while nothing works on it, what was
@@ -786,6 +794,12 @@ struct Back {
 enum Job {
     Ask(crate::peers::Asking),
     Leave,
+    /// The still copy of a machine that moved to `to`, which lost what was
+    /// sent of it: sent again, whole.
+    SendAgain {
+        to: NodeName,
+        why: String,
+    },
     Reconcile {
         wanted: Box<Machine>,
         captures: Vec<(PointId, Point)>,
@@ -1309,6 +1323,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             woken,
             unanswered: BTreeSet::new(),
             copies: BTreeMap::new(),
+            send_again: BTreeMap::new(),
             healing: BTreeMap::new(),
             #[cfg(test)]
             passes: Arc::default(),
@@ -1733,24 +1748,16 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         .seen
                         .as_ref()
                         .is_some_and(|seen| seen.phase == Phase::Paused)
-                    && (here.contains(*id)
-                        || moved_away(state, id, node).is_some()
-                        || (self.copies.contains_key(*id)
-                            && placed_elsewhere(state, id, node).is_some()))
+                    && (here.contains(*id) || still_elsewhere(state, id, node).is_some())
                     && (!here.contains(*id) || self.copies.contains_key(*id))
             })
-            .map(|(id, _)| {
-                let on = moved_away(state, id, node).or_else(|| {
-                    self.copies
-                        .contains_key(id)
-                        .then(|| placed_elsewhere(state, id, node))
-                        .flatten()
-                });
-                (id.clone(), on)
-            })
+            .map(|(id, _)| (id.clone(), still_elsewhere(state, id, node)))
             .collect();
-        self.copies
-            .retain(|id, _| found.iter().any(|(found, _)| found == id));
+        let slots = &self.slots;
+        self.copies.retain(|id, _| {
+            found.iter().any(|(found, _)| found == id)
+                || slots.get(id).is_some_and(|slot| slot.busy.is_some())
+        });
         let mut copies = BTreeMap::new();
         for (id, on) in found {
             let Some(on) = on else {
@@ -1763,13 +1770,27 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 on: on.clone(),
                 asking: None,
                 runs_there: Arc::default(),
+                lost: Arc::default(),
+                sent_again: 0,
             });
             if copy.on != on {
                 *copy = Copy {
                     on: on.clone(),
                     asking: None,
                     runs_there: Arc::default(),
+                    lost: Arc::default(),
+                    sent_again: 0,
                 };
+            }
+            if let Some(why) = lock(&copy.lost).take() {
+                if copy.sent_again < SENT_AGAIN_AT_MOST {
+                    copy.sent_again += 1;
+                    tracing::warn!(%id, %on, times = copy.sent_again, "{on} lost what was sent of the machine: its still copy here is sent again ({why})");
+                    self.send_again.insert(id.clone(), (on.clone(), why));
+                    copies.insert(id, false);
+                    continue;
+                }
+                tracing::warn!(%id, %on, "{on} lost what was sent of the machine, which was sent again {SENT_AGAIN_AT_MOST} times already: its still copy is kept held still here ({why})");
             }
             if copy
                 .asking
@@ -1802,6 +1823,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 let peer = self.shared.parts.cluster.peer(&on);
                 let machine = id.0.clone();
                 let runs_there = Arc::clone(&copy.runs_there);
+                let lost = Arc::clone(&copy.lost);
                 copy.asking = Some(tokio::spawn(async move {
                     let Some(mut peer) = peer else {
                         return;
@@ -1814,8 +1836,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         }),
                     )
                     .await;
-                    if matches!(told, Ok(Ok(_))) {
-                        runs_there.store(true, Ordering::Release);
+                    match told {
+                        Ok(Ok(_)) => runs_there.store(true, Ordering::Release),
+                        Ok(Err(status)) if status.code() == tonic::Code::NotFound => {
+                            *lock(&lost) = Some(status.message().to_owned());
+                        }
+                        _ => {}
                     }
                 }));
             }
@@ -2040,7 +2066,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let slot = self.slots.entry(id.clone()).or_default();
         slot.trying = match &job {
             Job::Reconcile { wanted, .. } => Some(Box::new(asked(wanted))),
-            Job::Ask(_) | Job::Leave => None,
+            Job::Ask(_) | Job::Leave | Job::SendAgain { .. } => None,
         };
         slot.stopping = CancellationToken::new();
         let done = Arc::new(AtomicBool::new(false));
@@ -2181,7 +2207,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         {
             slot.stopping.cancel();
         }
-        let ids: BTreeSet<MachineId> = here.iter().chain(&gone).chain(&asked).cloned().collect();
+        let sending: Vec<MachineId> = self.send_again.keys().cloned().collect();
+        let ids: BTreeSet<MachineId> = here
+            .iter()
+            .chain(&gone)
+            .chain(&asked)
+            .chain(&sending)
+            .cloned()
+            .collect();
         for id in ids {
             if let Some(slot) = self.slots.get(&id)
                 && slot.busy.is_some()
@@ -2203,6 +2236,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             let job = match self.asks.get_mut(&id).and_then(VecDeque::pop_front) {
                 Some(asking) => Job::Ask(asking),
+                None if self.send_again.contains_key(&id) => {
+                    let Some((to, why)) = self.send_again.remove(&id) else {
+                        continue;
+                    };
+                    Job::SendAgain { to, why }
+                }
                 None if gone.contains(&id) => {
                     tracing::info!(%id, "the machine is no longer on this worker");
                     Job::Leave
@@ -3975,6 +4014,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Job::Leave => {
                 if let Err(error) = self.give_up_machine(id, Leaving::Leaves).await {
                     tracing::error!(%id, "{error:#}");
+                }
+            }
+            Job::SendAgain { to, why } => {
+                if let Err(error) = self.send_again(id, &to, &why).await {
+                    tracing::warn!(%id, %to, "the still copy is not sent again; it is kept held still and asked for again: {error:#}");
                 }
             }
             Job::Reconcile { wanted, captures } => {
@@ -7394,23 +7438,15 @@ fn failed_again(
     }
 }
 
-/// The worker a machine that is not placed here moved to, when the state has
-/// it wanted running or paused there.
-fn moved_away(state: &State, id: &MachineId, node: &NodeName) -> Option<NodeName> {
+/// The worker the state places `id` on, when it is another than `node` and
+/// the machine is not wanted stopped: a paused vmm of it here is its still
+/// copy, whatever else it is wanted as (a hibernation waits on the worker it
+/// moved to until it runs there); a machine wanted stopped is stopped on both.
+fn still_elsewhere(state: &State, id: &MachineId, node: &NodeName) -> Option<NodeName> {
     state
         .machines
         .get(id)
-        .filter(|machine| matches!(machine.wanted, Phase::Running | Phase::Paused))
-        .and_then(|machine| machine.on.clone())
-        .filter(|on| on != node)
-}
-
-/// The worker the state places `id` on, when it is another than `node`,
-/// whatever the machine is wanted as.
-fn placed_elsewhere(state: &State, id: &MachineId, node: &NodeName) -> Option<NodeName> {
-    state
-        .machines
-        .get(id)
+        .filter(|machine| machine.wanted != Phase::Stopped)
         .and_then(|machine| machine.on.clone())
         .filter(|on| on != node)
 }
