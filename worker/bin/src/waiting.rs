@@ -32,6 +32,9 @@ pub enum Source {
     /// The machine's processors were slowed for a move and its vmm has not
     /// yet let them run freely again, though the worker keeps asking.
     Slowed,
+    /// A disk of the machine is not open on this worker in the cluster's
+    /// state: the machine cannot move until it is.
+    Open,
 }
 
 const BETWEEN: &str = "; ";

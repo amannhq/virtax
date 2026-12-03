@@ -5329,19 +5329,19 @@ impl Bench {
 async fn a_disk_of_a_machine_running_here_not_open_here_is_put_right_without_touching_the_machine()
 {
     let bench = Bench::new().await;
-    bench.create("m", "10.64.0.3").await;
-    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench.create("heal-open", "10.64.0.3").await;
+    want(&bench.local, phase_of("heal-open", Phase::Running)).await;
     bench
         .local
         .change(|state| {
-            if let Some(volume) = state.volumes.get_mut(&VolumeName::from("m.root")) {
+            if let Some(volume) = state.volumes.get_mut(&VolumeName::from("heal-open.root")) {
                 volume.open = None;
             }
         })
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let open = bench.local.state().volumes[&VolumeName::from("m.root")]
+            let open = bench.local.state().volumes[&VolumeName::from("heal-open.root")]
                 .open
                 .clone();
             if open == Some("worker-0".into()) {
@@ -5352,7 +5352,11 @@ async fn a_disk_of_a_machine_running_here_not_open_here_is_put_right_without_tou
     })
     .await
     .expect("the disk is open here again");
-    assert_eq!(bench.phase("m"), Phase::Running, "the machine runs on");
+    assert_eq!(
+        bench.phase("heal-open"),
+        Phase::Running,
+        "the machine runs on"
+    );
     assert!(
         bench
             .processes
@@ -5368,6 +5372,47 @@ async fn a_disk_of_a_machine_running_here_not_open_here_is_put_right_without_tou
                 .as_ref()
                 .is_none_or(|(_, phase)| *phase == machine::Phase::Running as i32)),
         "never paused"
+    );
+    assert_eq!(
+        waiting::reason(&MachineId::from("heal-open"), waiting::Source::Open),
+        None,
+        "nothing waits once the disk is open here"
+    );
+    bench.end().await;
+}
+
+/// A disk of a machine running here that another worker still holds is not
+/// taken from it by reporting the machine's phase again: the machine's
+/// waiting reason says which worker has it, and the disk stays as it is.
+#[tokio::test]
+async fn a_disk_another_worker_still_holds_is_not_taken_from_it_and_the_machine_says_so() {
+    let bench = Bench::new().await;
+    bench.create("heal-held", "10.64.0.5").await;
+    want(&bench.local, phase_of("heal-held", Phase::Running)).await;
+    bench
+        .local
+        .change(|state| {
+            if let Some(volume) = state.volumes.get_mut(&VolumeName::from("heal-held.root")) {
+                volume.open = None;
+                volume.held = Some("worker-9".into());
+            }
+        })
+        .unwrap();
+    let id = MachineId::from("heal-held");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !waiting::reason(&id, waiting::Source::Open)
+            .is_some_and(|why| why.contains("worker-9"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine says which worker still has its disk");
+    let volume = bench.local.state().volumes[&VolumeName::from("heal-held.root")].clone();
+    assert_eq!(
+        (volume.open, volume.held),
+        (None, Some("worker-9".into())),
+        "the disk is not taken from the worker that has it"
     );
     bench.end().await;
 }

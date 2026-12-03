@@ -1188,11 +1188,18 @@ fn freeze(volume: &mut proto::Volume, live: &str) {
     }
 }
 
+/// Whether a worker has the volume, or may still write to it: one has it
+/// open, or still holds it after its machine stopped or it was unplugged,
+/// until it says it let it go, with writes that may not be in the pool yet.
+fn written_by_a_worker(volume: &proto::Volume) -> bool {
+    volume.open.is_some() || volume.held.is_some()
+}
+
 fn frozen_layers(state: &mut proto::State, disk: &str, live: &str) -> Vec<proto::ChainLayer> {
     let Some(at) = volume_at(state, disk) else {
         return Vec::new();
     };
-    let empty = state.volumes[at].open.is_none()
+    let empty = !written_by_a_worker(&state.volumes[at])
         && state.volumes[at]
             .chain
             .last()
@@ -1396,7 +1403,8 @@ fn copy_disk(state: &mut proto::State, change: proto::CopyDisk) -> Applied {
     if !source.frozen {
         given(&change.source_live, "the disk's new live layer")?;
     }
-    let open = volume_at(state, &source.id).is_some_and(|at| state.volumes[at].open.is_some());
+    let open =
+        volume_at(state, &source.id).is_some_and(|at| written_by_a_worker(&state.volumes[at]));
     let mut chain = frozen_layers(state, &source.id, &change.source_live);
     chain.push(chain_layer(&change.live, Is::Live));
     let disk = model::Disk {

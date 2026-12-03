@@ -1699,9 +1699,19 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// nothing working on it and nothing moving it, reported again when its
     /// view has a volume of it not open here: the cluster then opens its
     /// volumes here, as any transition does, and the machine can move again.
-    /// Every [`HEALING_EVERY`] at most and [`HEALING_TRIES`] times; past that
-    /// it is said once, as an error, and left until the worker starts again.
+    /// Only when this worker's storage server has each such volume open and
+    /// no other worker holds it, since a transition makes this worker the
+    /// holder of every disk of the machine; otherwise the machine's waiting
+    /// reason says what keeps it. Every [`HEALING_EVERY`] at most and
+    /// [`HEALING_TRIES`] times; past that it is said, in the machine's waiting
+    /// reason too, and left until the worker starts again.
     fn heal_open(&mut self, state: &State, node: &NodeName) {
+        let warm = self
+            .shared
+            .parts
+            .link
+            .heard
+            .read(|heard| heard.warm.clone());
         let mut seen = BTreeSet::new();
         for (id, slot) in &self.slots {
             let Some(phase) = slot.seen.as_ref().map(|seen| seen.phase) else {
@@ -1722,6 +1732,33 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 continue;
             }
             seen.insert(id.clone());
+            let held_elsewhere: Vec<(VolumeName, NodeName)> = not_open
+                .iter()
+                .filter_map(|volume| {
+                    let holder = state.volumes.get(volume)?.held.clone()?;
+                    (holder != *node).then(|| (volume.clone(), holder))
+                })
+                .collect();
+            let not_here: Vec<VolumeName> = not_open
+                .iter()
+                .filter(|volume| !warm.contains(*volume))
+                .cloned()
+                .collect();
+            if !held_elsewhere.is_empty() || !not_here.is_empty() {
+                let why = match held_elsewhere.is_empty() {
+                    false => format!(
+                        "its disks {not_open:?} are not open on this worker in the cluster's state, and another worker still has some of them ({held_elsewhere:?}): it cannot move until they are let go and open here"
+                    ),
+                    true => format!(
+                        "its disks {not_open:?} are not open on this worker in the cluster's state, and this worker's storage server does not have {not_here:?} open: it cannot move until they are"
+                    ),
+                };
+                if waiting::reason(id, waiting::Source::Open).as_deref() != Some(why.as_str()) {
+                    tracing::warn!(%id, volumes = ?not_open, held = ?held_elsewhere, not_here = ?not_here, "{why}");
+                }
+                waiting::says(id, waiting::Source::Open, why);
+                continue;
+            }
             let healing = self.healing.entry(id.clone()).or_insert(Healing {
                 tries: 0,
                 next: Instant::now(),
@@ -1732,11 +1769,28 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             healing.tries += 1;
             healing.next = Instant::now() + HEALING_EVERY;
             if healing.tries == HEALING_TRIES {
-                tracing::error!(%id, volumes = ?not_open, tries = healing.tries, "the cluster does not have these volumes of a machine running here open here, after its phase was reported again this many times: it cannot move until they are; it is not asked again until this worker starts again");
+                let why = format!(
+                    "its disks {not_open:?} are not open on this worker in the cluster's state after its phase was reported again {} times: it cannot move until this worker starts again",
+                    healing.tries
+                );
+                tracing::error!(%id, volumes = ?not_open, "{why}");
+                waiting::says(id, waiting::Source::Open, why);
             } else {
                 tracing::warn!(%id, volumes = ?not_open, ?phase, try_ = healing.tries, "volumes of a machine running here are not open here in the cluster's view: its phase is reported again, so that they are");
+                waiting::says(
+                    id,
+                    waiting::Source::Open,
+                    format!(
+                        "its disks {not_open:?} are not open on this worker in the cluster's state yet: its phase is reported again so that they are"
+                    ),
+                );
             }
             self.shared.report(id, phase);
+        }
+        for id in self.slots.keys().filter(|id| !seen.contains(*id)) {
+            if waiting::reason(id, waiting::Source::Open).is_some() {
+                waiting::over(id, waiting::Source::Open);
+            }
         }
         self.healing
             .retain(|id, healing| seen.contains(id) || healing.tries >= HEALING_TRIES);
