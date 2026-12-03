@@ -211,6 +211,8 @@ pub struct Local {
     usage: Mutex<Option<Usage>>,
     #[cfg(test)]
     stayed: Mutex<Vec<(MachineId, String)>>,
+    #[cfg(test)]
+    registered: Mutex<Vec<Change>>,
 }
 
 impl Local {
@@ -232,7 +234,18 @@ impl Local {
             usage: Mutex::new(None),
             #[cfg(test)]
             stayed: Mutex::default(),
+            #[cfg(test)]
+            registered: Mutex::default(),
         })
+    }
+
+    /// Every change registered here, in order.
+    #[cfg(test)]
+    pub fn registered(&self) -> Vec<Change> {
+        self.registered
+            .lock()
+            .expect("the changes are not poisoned")
+            .clone()
     }
 
     /// Why each move or hibernation reported called off was, in order.
@@ -260,6 +273,7 @@ impl Local {
             changed: Arc::clone(&self.changed),
             usage: Mutex::new(None),
             stayed: Mutex::default(),
+            registered: Mutex::default(),
         }
     }
 
@@ -328,6 +342,11 @@ impl Cluster for Local {
 
     fn register(&self, change: Change) {
         proposing(&reported::reporting(&change));
+        #[cfg(test)]
+        self.registered
+            .lock()
+            .expect("the changes are not poisoned")
+            .push(change.clone());
         #[cfg(test)]
         if let Change::Stayed { machine, why, .. } = &change {
             self.stayed
