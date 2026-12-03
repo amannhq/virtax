@@ -511,6 +511,7 @@ struct Shared<C, P> {
     landing: Arc<Mutex<BTreeSet<MachineId>>>,
     longest: usize,
     move_way: virtax_cluster::configuration::MoveWay,
+    move_connections: virtax_cluster::configuration::MoveConnections,
     /// Set once this worker's storage server could not let a disk go as it
     /// is: from then on a move switches the old way, through a point.
     cannot_release: AtomicBool,
@@ -521,7 +522,7 @@ struct Shared<C, P> {
     takes: Mutex<BTreeMap<NodeName, straight::Takes>>,
     /// The client each machine's rounds reach the worker it moves to with,
     /// whose connection its last goes over.
-    move_peers: Mutex<BTreeMap<MachineId, crate::peers::Client>>,
+    move_peers: Mutex<BTreeMap<MachineId, Vec<crate::peers::Client>>>,
     /// How many parts of each coming machine's last, but its first, are
     /// laid here: its first part waits for the others before the machine is
     /// ready.
@@ -887,6 +888,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 landing: Arc::default(),
                 longest: LONGEST,
                 move_way: virtax_cluster::configuration::MoveWay::default(),
+                move_connections: virtax_cluster::configuration::MoveConnections::default(),
                 cannot_release: AtomicBool::new(false),
                 disks_left: Mutex::new(BTreeMap::new()),
                 takes: Mutex::new(BTreeMap::new()),
@@ -934,6 +936,16 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// given.
     pub fn with_move_way(mut self, way: virtax_cluster::configuration::MoveWay) -> Self {
         self.shared_mut().move_way = way;
+        self
+    }
+
+    /// How a move's calls reach the worker the machine moves to: all on one
+    /// connection unless given.
+    pub fn with_move_connections(
+        mut self,
+        connections: virtax_cluster::configuration::MoveConnections,
+    ) -> Self {
+        self.shared_mut().move_connections = connections;
         self
     }
 
@@ -5420,9 +5432,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             );
             format!("{} of {} GiB", gib(done), gib(all))
         };
-        let peer = self.move_peer(id, to);
+        let peers = self.move_clients_of(id, to);
         let mut last = None;
-        if let Some(peer) = &peer {
+        if !peers.is_empty() {
             let held = lock(&self.held)
                 .0
                 .get(id)
@@ -5452,7 +5464,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let (sent, ready_us) = tokio::time::timeout(
                 at_most.saturating_sub(still.elapsed()),
                 straight::send_last(
-                    peer,
+                    &peers,
                     reader,
                     straight::units(&runs),
                     &id.0,
@@ -5547,7 +5559,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .map_err(|refused| anyhow!("the cluster refused the move: {refused}"))?;
         let agreed = still.elapsed();
         let mut ran_us = 0;
-        if let Some(mut peer) = peer {
+        if let Some(mut peer) = peers.first().cloned() {
             let at = self.parts.cluster.position();
             let told = tokio::time::timeout(
                 TELLING_RUN,
@@ -5614,7 +5626,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let Some(peer) = self.parts.cluster.peer(to) else {
             return Ok(Rounds::none());
         };
-        self.keep_move_peer(id, peer.clone());
+        let peers = self.move_clients(peer.clone(), to);
+        self.keep_move_peer(id, peers.clone());
         let memory = self.parts.memory.clone();
         let regions_before: Vec<(RegionName, u64)> = lock(&self.held)
             .0
@@ -5704,7 +5717,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let sent = tokio::time::timeout(
                 bound,
                 straight::send_round(
-                    &peer,
+                    &peers,
                     Arc::clone(&reader),
                     units,
                     &id.0,

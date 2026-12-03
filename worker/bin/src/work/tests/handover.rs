@@ -341,6 +341,10 @@ pub(super) async fn hand_over_shaped(
     })
     .unwrap();
     let working_stop = CancellationToken::new();
+    let worker = match name.starts_with("prepared-each") {
+        true => worker.with_move_connections(virtax_cluster::configuration::MoveConnections::Each),
+        false => worker,
+    };
     let mut working = tokio::spawn(worker.work(working_stop.clone()));
     want(&local, phase_of(name, Phase::Running)).await;
     let run_held = name.starts_with("prepared-stopped").then(|| {

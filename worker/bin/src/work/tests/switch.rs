@@ -544,3 +544,21 @@ async fn a_move_keeps_no_client_of_the_other_worker_once_it_is_over() {
         );
     }
 }
+
+/// A worker whose configuration gives each of a move's calls a connection
+/// of its own moves a machine as one with them all on one: the switch with
+/// no point.
+#[tokio::test]
+async fn a_move_with_a_connection_for_each_call_switches_with_no_point() {
+    let name = "prepared-each";
+    let Handed { here, state, .. } = hand_over_named(name, Some(built())).await;
+    assert_eq!(
+        state.machines[&MachineId::from(name)].on,
+        Some("worker-1".into())
+    );
+    assert_eq!(
+        here.lock().unwrap().released,
+        vec![format!("{name}.root")],
+        "the disk is let go as it is: the switch with no point"
+    );
+}

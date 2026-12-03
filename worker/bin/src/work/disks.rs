@@ -387,10 +387,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         self.takes(to).runs
     }
 
-    /// Keeps the client machine `id`'s rounds reach the other worker with,
-    /// for its last to go over the same connection.
-    pub(super) fn keep_move_peer(&self, id: &MachineId, peer: crate::peers::Client) {
-        lock(&self.move_peers).insert(id.clone(), peer);
+    /// Keeps the clients machine `id`'s rounds reach the other worker with,
+    /// for its last to go over the same connections.
+    pub(super) fn keep_move_peer(&self, id: &MachineId, peers: Vec<crate::peers::Client>) {
+        lock(&self.move_peers).insert(id.clone(), peers);
         #[cfg(test)]
         lock(&super::tests::MOVE_PEERS_KEPT).insert(id.0.clone());
     }
@@ -407,14 +407,43 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         lock(&self.takes).get(to).copied().unwrap_or_default()
     }
 
-    /// The client machine `id`'s rounds reached `to` with, so that its last
-    /// goes over the connection the rounds opened; a new one when there were
-    /// no rounds.
-    pub(super) fn move_peer(&self, id: &MachineId, to: &NodeName) -> Option<crate::peers::Client> {
-        lock(&self.move_peers)
+    /// Every client machine `id`'s move reaches `to` with: those its rounds
+    /// opened, else new ones as this worker's configuration says.
+    pub(super) fn move_clients_of(
+        &self,
+        id: &MachineId,
+        to: &NodeName,
+    ) -> Vec<crate::peers::Client> {
+        if let Some(peers) = lock(&self.move_peers)
             .get(id)
-            .cloned()
-            .or_else(|| self.parts.cluster.peer(to))
+            .filter(|peers| !peers.is_empty())
+        {
+            return peers.clone();
+        }
+        match self.parts.cluster.peer(to) {
+            Some(peer) => self.move_clients(peer, to),
+            None => Vec::new(),
+        }
+    }
+
+    /// The clients a move's calls go over: `first` alone, its calls sharing
+    /// one connection, or with this worker's configuration saying "each",
+    /// as many as a round has calls, each on a connection of its own.
+    pub(super) fn move_clients(
+        &self,
+        first: crate::peers::Client,
+        to: &NodeName,
+    ) -> Vec<crate::peers::Client> {
+        let mut clients = vec![first];
+        if self.move_connections == virtax_cluster::configuration::MoveConnections::Each {
+            while clients.len() < super::straight::STREAMS {
+                match self.parts.cluster.peer(to) {
+                    Some(peer) => clients.push(peer),
+                    None => break,
+                }
+            }
+        }
+        clients
     }
 
     /// Whether the worker a machine moved from said where it let each of

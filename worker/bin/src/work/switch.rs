@@ -307,9 +307,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         disks: Option<disks::DisksTold>,
     ) -> anyhow::Result<Ready> {
         let remaining = || at_most.saturating_sub(still.elapsed());
-        let peer = self
-            .move_peer(id, to)
-            .ok_or_else(|| anyhow!("{to} cannot be reached for the switch"))?;
+        let peers = self.move_clients_of(id, to);
+        if peers.is_empty() {
+            bail!("{to} cannot be reached for the switch");
+        }
         let held = lock(&self.held)
             .0
             .get(id)
@@ -384,7 +385,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let sent = tokio::time::timeout(
                 remaining(),
                 straight::send_last(
-                    &peer,
+                    &peers,
                     reader,
                     straight::units(&runs),
                     &id.0,
