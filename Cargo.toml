@@ -25,6 +25,7 @@ members = [
     "worker/network/try",
     "worker/storage",
     "worker/storage/pool",
+    "worker/storage/pool/read",
     "worker/storage/pool/try",
     "worker/try/stand-in",
     "worker/vmm",

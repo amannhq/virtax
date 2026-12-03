@@ -5495,6 +5495,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-poolread"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "crc32c",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "virtax-program"
 version = "0.0.0"
 dependencies = [
