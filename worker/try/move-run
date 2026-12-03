@@ -84,16 +84,18 @@ worker_facts() {
 }
 
 # What is left on the cluster that a run made, or a machine that was not there at the start: one line each, and
-# a line saying so when the lists cannot be read.
+# a line saying so when the lists cannot be read. What is labelled virtax.beside=yes is never counted (alone.sh).
 dirt() {
     local start=$1
     {
         json machine list | jq -er --rawfile start "$start" '
             ($start | split("\n")) as $there | .machines | arrays
+            | map(select(((.labels // {})["virtax.beside"]) != "yes"))
             | map(select((.name // "" | test("^(judge|flows|pg)-")) or ((.labels // {}) | has("virtax.test")) or ((.id as $id | $there | index($id)) == null))
                 | "machine \(.name) \(.id)") | join("\n")' || echo "the machines cannot be read"
         for kind in disk network port; do
             json "$kind" list | jq -er --arg kind "$kind" '.[$kind + "s"] | arrays
+                | map(select(((.labels // {})["virtax.beside"]) != "yes"))
                 | map(select((.name // "" | test("^(judge|flows|pg)-")) or ((.labels // {}) | has("virtax.test")))
                     | "\($kind) \(.name) \(.id)") | join("\n")' || echo "the ${kind}s cannot be read"
         done
@@ -195,6 +197,7 @@ build=$(jq -r '[(.controls // [])[], (.members // [])[]] | map(.build) | unique 
     done
     echo "settings: $(env | grep -E '^(JUDGE|RUN|MOVE_RUN|TRY)_' | grep -v -E '^(JUDGE_SSH)=' | sort | tr '\n' ' ')"
     echo "machines allowed to stay (TRY_ALLOWED): ${TRY_ALLOWED-check (unless set)}; beside others (TRY_BESIDE_OTHERS): ${TRY_BESIDE_OTHERS:-0}"
+    echo "beside: ${alone_beside:-none} (labelled virtax.beside=yes; never moved, stopped, removed or counted)"
 } >"$pass/nodes.txt"
 say "pass $(basename "$pass") of $dir begins on $build"
 cat "$pass/nodes.txt" >&2
