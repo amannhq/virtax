@@ -303,6 +303,22 @@ def heavy_lines(pass_dir, label):
     return out or [f"  judge-heavy    [{label}] no moved round to read"]
 
 
+def round_rate_lines(pass_dir, label):
+    """Each machine's rounds as the sender says, into each worker: round 0 apart from the later rounds."""
+    rates = {}
+    for r in judge_rows(pass_dir):
+        into = col(r, 2).split(">")[-1]
+        for piece in col(r, 5).split():
+            m = re.match(r"(\d+):(\d+)MB@([\d.]+)", piece)
+            if m and int(m.group(2)) > 0:
+                kind = "round 0" if m.group(1) == "0" else "later rounds"
+                rates.setdefault((r[0], into, kind), []).append(float(m.group(3)))
+    out = []
+    for (machine, into, kind), xs in sorted(rates.items()):
+        out.append(f"  {machine:14} [{label}] into {into}, {kind}: {spread(xs, unit='MB/s')}")
+    return out or [f"  [{label}] no round read"]
+
+
 def path_lines(pass_dir, label):
     out = []
     by = {}
@@ -534,7 +550,7 @@ def report(directory):
         pd = os.path.join(directory, p)
         out.append(f"  [{label}] " + ", ".join(f"{script} {verdict(pd, script)}" for script, _ in SCRIPTS))
     sections = [("held still per machine", held_lines), ("the heavy machine's rounds", heavy_lines),
-                ("the path each move took", path_lines), ("the redirect at the hold (judge)", redirect_lines),
+                ("the rounds' rates per machine", round_rate_lines), ("the path each move took", path_lines), ("the redirect at the hold (judge)", redirect_lines),
                 ("the switch's steps", lambda pd, l: step_lines(pd, l, 24, "switch steps")),
                 ("the arrival's steps", lambda pd, l: step_lines(pd, l, 25, "arrival steps")),
                 ("the disks' three figures", lambda pd, l: step_lines(pd, l, 26, "disks")),
@@ -545,7 +561,7 @@ def report(directory):
                 ("judge-bigdisk's disk read back, writer paused", bigdisk_lines),
                 ("execs refused as 'no such machine' after a move", exec_lines), ("ERROR and WARN not on the known list", census_lines)]
     compare = os.environ.get("RUN_COMPARE", "")
-    compared = {"the redirect at the hold (judge)", "the switch's steps", "the arrival's steps",
+    compared = {"the rounds' rates per machine", "the heavy machine's rounds", "the redirect at the hold (judge)", "the switch's steps", "the arrival's steps",
                 "the disks' three figures", "taking the state", "held still per machine"}
     for title, lines in sections:
         out.append("")
