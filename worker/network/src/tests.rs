@@ -1,4 +1,5 @@
 mod edge;
+mod flows_cost;
 mod geneve;
 
 use std::ffi::CString;
