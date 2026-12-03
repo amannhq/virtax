@@ -38,7 +38,25 @@ static vm_fault_t virtax_memory_mkwrite(struct vm_fault *vmf)
 	return virtax_installed(virtax_fault(vmf->vma->vm_file->private_data, vmf->pgoff, vmf, true, vmf->page));
 }
 
+/*
+ * Maps nothing: a fault goes on to ->fault. Its being here is what counts.
+ * The kernel lets ->fault and ->page_mkwrite run under the per-VMA lock only
+ * for vm_ops with a ->map_pages (vmf_can_call_fault); without one, every
+ * fault on a region's mapping is retried under the process's mmap_lock, so a
+ * fault that waits (for room to put pages away, or for a layer's file) holds
+ * up every mmap writer of the process, and every fault queued behind that
+ * writer. The fault path takes no mmap_lock and looks at no mm or other VMA:
+ * after the VMA's lock it takes the bucket and global mutexes, i_mmap_rwsem
+ * (read) for zaps and the page table lock, in that order. Fault-around calls
+ * this under rcu_read_lock, so it must not sleep.
+ */
+static vm_fault_t virtax_memory_map_pages(struct vm_fault *vmf, pgoff_t start, pgoff_t end)
+{
+	return 0;
+}
+
 const struct vm_operations_struct virtax_memory_vm_operations = {
 	.fault = virtax_memory_fault,
+	.map_pages = virtax_memory_map_pages,
 	.page_mkwrite = virtax_memory_mkwrite,
 };

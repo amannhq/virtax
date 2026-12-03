@@ -46,7 +46,7 @@ impl File {
         Self(path)
     }
 
-    fn host(&self) -> HostFile {
+    pub(crate) fn host(&self) -> HostFile {
         HostFile::from(self.0.clone())
     }
 }

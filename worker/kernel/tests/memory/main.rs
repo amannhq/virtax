@@ -4,6 +4,7 @@ mod abi;
 mod away;
 mod common;
 mod dirty;
+mod fault_lock;
 mod faults;
 mod freeze;
 mod handing;
