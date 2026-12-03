@@ -594,3 +594,121 @@ async fn a_machine_whose_last_came_before_this_worker_started_again_is_never_sta
     stop.cancel();
     let _ = working.await;
 }
+
+/// A worker that started again after a machine's last came, asked to run it
+/// once its switch is agreed, never says that it runs: what was sent is gone,
+/// and the worker it moved from must keep its copy.
+#[tokio::test]
+async fn a_worker_that_started_again_after_a_machines_last_came_never_says_it_runs() {
+    let mut coming = coming().await;
+    coming.sent().await;
+    coming.stop.cancel();
+    (&mut coming.working).await.unwrap().unwrap();
+    let directory = coming._directory.path().to_owned();
+    let stop = CancellationToken::new();
+    let (peers, asked) = crate::peers::peers();
+    let at = directory.join("workers-again.sock");
+    {
+        let (at, stop) = (at.clone(), stop.clone());
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder()
+                    .add_service(crate::proto::workers_server::WorkersServer::new(peers)),
+                &at,
+                stop,
+            )
+            .await
+        });
+    }
+    let worker = Worker::new(Parts {
+        cluster: coming.local.clone(),
+        link: Link::open(directory.join("link.sock"), coming.local.clone()),
+        memory: Arc::new(coming.memory.clone()),
+        processes: coming.processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.join("vmm"),
+            blocks: directory.join("blocks.sock"),
+            held: directory.join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 0,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap()
+    .answering(asked);
+    let working = tokio::spawn(worker.work(stop.clone()));
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.on = Some("worker-1".into());
+                m.moving = None;
+                m.from = None;
+                m.wanted = Phase::Running;
+                m.phase = Phase::Running;
+            }
+        })
+        .unwrap();
+    let mut client =
+        crate::proto::workers_client::WorkersClient::new(virtax_program::unix_channel(at));
+    let told = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.run(crate::proto::RunRequest {
+            machine: "m".into(),
+            at: coming.local.position(),
+        }),
+    )
+    .await
+    .expect("the run is answered");
+    let status = told.expect_err("it does not say the machine runs here");
+    assert!(
+        status.message().contains("does not run here"),
+        "it says why: {}",
+        status.message()
+    );
+    assert!(
+        coming.processes.taken_states().is_empty(),
+        "nothing was started"
+    );
+    stop.cancel();
+    let _ = working.await;
+}
+
+/// A machine kept as arriving here whose move was called off while this
+/// worker was down is let go at the next pass: nothing of it is kept to
+/// refuse a later start here.
+#[tokio::test]
+async fn a_machine_kept_as_arriving_whose_move_was_called_off_is_let_go() {
+    let mut coming = coming().await;
+    coming.sent().await;
+    let kept = coming._directory.path().join("arriving.json");
+    assert!(
+        std::fs::read_to_string(&kept)
+            .unwrap_or_default()
+            .contains("\"m\""),
+        "the machine is kept as arriving once its last came"
+    );
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.moving = None;
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while std::fs::read_to_string(&kept)
+            .unwrap_or_default()
+            .contains("\"m\"")
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("it is let go once the state no longer has it on its way here");
+    coming.end().await;
+}
