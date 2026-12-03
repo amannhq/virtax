@@ -672,6 +672,12 @@ size = "32GiB"
         .expect_err("put_away with move_reader = \"mapping\" must fail");
     assert!(err.to_string().contains("move_reader"), "{err}");
 
+    let checked_put_away =
+        mapping_put_away.replace("move_reader = \"mapping\"", "move_self_check = true");
+    let err = ClusterSpec::parse(&checked_put_away)
+        .expect_err("put_away with move_self_check = true must fail");
+    assert!(err.to_string().contains("move_self_check"), "{err}");
+
     let bad_header_name = r#"
 [cluster.telemetry]
 endpoint = "https://otel.example.com:4317"
