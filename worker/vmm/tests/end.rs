@@ -204,7 +204,7 @@ async fn a_machine_whose_storage_server_never_answers_the_detach_reaches_stopped
 async fn powers_off(never: bool) {
     let program =
         std::env::var("VIRTAX_TRY_VMM").unwrap_or_else(|_| env!("CARGO_BIN_EXE_virtax-vmm").into());
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("a directory for the try");
     let disk = directory.path().join("root.ext4");
     std::fs::copy(wanted("VIRTAX_TRY_ROOT"), &disk).expect("the try is set up");
     let blocks = directory.path().join("blocks.sock");
@@ -240,11 +240,11 @@ async fn powers_off(never: bool) {
         &program,
         &[
             "--orders",
-            orders.to_str().unwrap(),
+            orders.to_str().expect("the orders socket has a name"),
             "--storage",
-            blocks.to_str().unwrap(),
+            blocks.to_str().expect("the storage socket has a name"),
             "--assets",
-            cache.to_str().unwrap(),
+            cache.to_str().expect("the assets cache has a name"),
         ],
     );
     let channel = unix(&mut running, &orders).await;
