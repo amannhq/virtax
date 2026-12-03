@@ -1647,3 +1647,140 @@ fn with_the_file_full_the_module_answers_held_at_once_while_a_fault_waits_for_ro
     );
     stop_putting_away(&control);
 }
+
+fn fail_writebacks(count: u32) {
+    std::fs::write(
+        "/sys/module/virtax_host/parameters/fail_writebacks",
+        format!("{count}\n"),
+    )
+    .expect("the module takes the test's write-back failures");
+}
+
+fn writebacks_left_to_fail() -> u32 {
+    std::fs::read_to_string("/sys/module/virtax_host/parameters/fail_writebacks")
+        .expect("the module says its write-back failures left")
+        .trim()
+        .parse()
+        .expect("the module says a number")
+}
+
+/// What the kernel log has said since the test began, from /dev/kmsg.
+fn kernel_said(since: &str) -> bool {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut log = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open("/dev/kmsg")
+        .expect("the kernel log opens");
+    let mut said = String::new();
+    let mut record = [0u8; 8192];
+    while let Ok(length) = log.read(&mut record) {
+        said.push_str(&String::from_utf8_lossy(&record[..length]));
+    }
+    said.contains(since)
+}
+
+/// A batch whose write-back fails loses nothing: its pages go back into
+/// memory where they were, a page read meanwhile reads as written, nothing
+/// is told written for it, the module says so, and later batches go out.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_batch_whose_write_back_fails_loses_nothing_and_its_pages_go_back_into_memory() {
+    const REGION: u64 = 32 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("writeback-fails", 128 * MIB);
+    let (region, mapping) = mapped(
+        &control,
+        REGION,
+        &[],
+        &format!("away-writeback-fails-{run}"),
+    );
+    for index in 0..REGION {
+        fill(&mapping, 40, index);
+    }
+    let told = || pages(&control.written(&region.name, region.size).unwrap().unwrap());
+    assert_eq!(told(), vec![(0, REGION)]);
+    fail_writebacks(3);
+    let away = put_away(&control, &file, 4 * MIB);
+    let stop = AtomicBool::new(false);
+    let wrong = std::thread::scope(|scope| {
+        let (stop, at) = (&stop, mapping.address().0 as usize);
+        let reader = scope.spawn(move || {
+            let mut wrong = 0u64;
+            let mut index = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                index = (index + 7919) % REGION;
+                let offset = usize::try_from(index * PAGE).unwrap();
+                // SAFETY: the page lies inside the live mapping.
+                let page = unsafe {
+                    std::slice::from_raw_parts((at + offset) as *const u8, PAGE as usize)
+                };
+                if !reads_as(page, 40, index) {
+                    wrong += 1;
+                }
+                // Slow enough that most pages stay cold and are put away,
+                // so that some reads meet pages in a batch.
+                std::thread::sleep(Duration::from_micros(500));
+            }
+            wrong
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while writebacks_left_to_fail() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let now = settled(&control, |held| held.put_away.0 >= 16 * MIB);
+        stop.store(true, Ordering::Release);
+        let wrong = reader.join().unwrap();
+        assert_eq!(
+            writebacks_left_to_fail(),
+            0,
+            "three write-backs were tried and failed"
+        );
+        assert!(
+            now.put_away.0 >= 16 * MIB,
+            "later batches went out: {now:?}"
+        );
+        wrong
+    });
+    assert_eq!(wrong, 0, "no page read wrong while write-backs failed");
+    assert!(
+        kernel_said("virtax_host: writing"),
+        "the module said that a write-back failed and its pages went back into memory"
+    );
+    let mut seen = vec![0u8; (REGION * PAGE) as usize];
+    control
+        .read(
+            &region.name,
+            Pages {
+                from: Bytes(0),
+                size: Bytes(REGION * PAGE),
+            },
+            &mut seen,
+        )
+        .unwrap()
+        .unwrap();
+    let wrong = seen
+        .chunks(PAGE as usize)
+        .enumerate()
+        .filter(|(index, page)| !reads_as(page, 40, *index as u64))
+        .count();
+    assert_eq!(wrong, 0, "every page reads as written through the module");
+    let wrong = (0..REGION)
+        .filter(|&index| !reads_as(mapping.page(index), 40, index))
+        .count();
+    assert_eq!(wrong, 0, "and through the mapping");
+    assert_eq!(told(), vec![], "a failed write-back tells nothing written");
+    println!(
+        "virtax-try: 3 batches' write-backs failed: every page went back into memory and read as written, nothing was told written, and later batches went out"
+    );
+    removed(&control, vec![(region, mapping)]);
+    drop(away);
+    assert_eq!(
+        held(&control).put_away,
+        Bytes(0),
+        "nothing is left put away"
+    );
+    stop_putting_away(&control);
+}

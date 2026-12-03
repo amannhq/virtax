@@ -161,15 +161,36 @@ struct page *virtax_store_offer(struct xarray *store, u64 index, struct page *pa
 	return xa_is_value(old) ? NULL : old;
 }
 
+/*
+ * Puts the page in the slot's place. The store's reference to the page goes
+ * to the caller, which keeps the page until the slot's batch is written
+ * back, and drops it then, or puts it back with virtax_store_restore.
+ */
 bool virtax_store_put_away(struct xarray *store, u64 index, struct page *page, u64 slot)
 {
 	void *old = xa_cmpxchg(store, index, page, xa_mk_value(slot + 1), GFP_KERNEL);
 
 	if (old != page)
 		return false;
-	put_page(page);
 	virtax_gone(store, virtax_counted(page));
 	virtax_away_counted(store, 1);
+	return true;
+}
+
+/*
+ * Puts a kept page back in its slot's place, its batch's write-back having
+ * failed, taking the caller's reference; false when the entry is no longer
+ * that slot (brought back or taken meanwhile), and the reference stays the
+ * caller's.
+ */
+bool virtax_store_restore(struct xarray *store, u64 index, u64 slot, struct page *page)
+{
+	void *old = xa_cmpxchg(store, index, xa_mk_value(slot + 1), page, GFP_KERNEL);
+
+	if (old != xa_mk_value(slot + 1))
+		return false;
+	virtax_holds(store, 1);
+	virtax_away_counted(store, -1);
 	return true;
 }
 

@@ -79,6 +79,8 @@ pub const store = struct {
     extern fn virtax_store_export(of: *Store, to: *File) c_int;
     extern fn virtax_store_slot(of: *Store, index: u64) u64;
     extern fn virtax_store_put_away(of: *Store, index: u64, page: *Page, slot: u64) bool;
+    extern fn virtax_store_restore(of: *Store, index: u64, slot: u64, page: *Page) bool;
+    pub const restore = virtax_store_restore;
     extern fn virtax_store_bring(of: *Store, index: u64, slot: u64, page: *Page, brought: *bool) ?*Page;
     extern fn virtax_store_drop(of: *Store, index: u64, page: *Page) bool;
     extern fn virtax_store_next_page(of: *Store, index: *u64) bool;
@@ -192,6 +194,18 @@ pub const fault = struct {
 };
 
 pub const away = struct {
+    extern fn virtax_kept_add(slot: u64, page: *Page) void;
+    extern fn virtax_kept_get(slot: u64) ?*Page;
+    extern fn virtax_kept_take(slot: u64) ?*Page;
+    extern fn virtax_kept_copy(slot: u64, into: *Page) bool;
+    extern fn virtax_fail_writeback() bool;
+    extern fn virtax_away_report_failed(failure: c_int, pages: u64, restored: u64) void;
+    pub const keptAdd = virtax_kept_add;
+    pub const keptGet = virtax_kept_get;
+    pub const keptTake = virtax_kept_take;
+    pub const keptCopy = virtax_kept_copy;
+    pub const failWriteback = virtax_fail_writeback;
+    pub const reportFailed = virtax_away_report_failed;
     extern fn virtax_held_pages() u64;
     extern fn virtax_away_kick() void;
     extern fn virtax_away_flush_soon() void;

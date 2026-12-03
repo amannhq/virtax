@@ -16,9 +16,22 @@ var slots: u64 = 0;
 var states: ?[*]u64 = null;
 var used: u64 = 0;
 var flushing: u64 = 0;
-var pending: [batch]u64 = undefined;
+/// A slot of a batch not yet written back: the layer and index its page
+/// came from, with a reference to the layer, when the page was put away in
+/// it (the page itself is kept by slot until the batch is written back).
+const Entry = struct {
+    slot: u64,
+    layer: ?*Layer = null,
+    index: u64 = 0,
+};
+
+var pending: [batch]Entry = undefined;
 var pending_len: u64 = 0;
-var draining: [batch]u64 = undefined;
+var draining: [batch]Entry = undefined;
+var sorted: [batch]u64 = undefined;
+/// When a batch's write-back last failed: eviction rests a second after it.
+var failed_at: u64 = 0;
+const rest_ms = 1000;
 var draining_len: u64 = 0;
 var first_slots: [batch]u64 = undefined;
 var last_slots: [batch]u64 = undefined;
@@ -175,13 +188,14 @@ fn launch() void {
     kernel.lock.hold();
     const count = pending_len;
     @memcpy(draining[0..count], pending[0..count]);
+    for (draining[0..count], sorted[0..count]) |entry, *slot| slot.* = entry.slot;
     pending_len = 0;
     draining_len = count;
     drain_active = count != 0;
     kernel.lock.release();
     ranges = 0;
     if (count == 0) return;
-    const launched = draining[0..count];
+    const launched = sorted[0..count];
     std.mem.sort(u64, launched, {}, lessSlot);
     var first = launched[0];
     var last = first;
@@ -202,12 +216,60 @@ fn launch() void {
     for (first_slots[0..ranges], last_slots[0..ranges]) |from, to| _ = kernel.file.start(target, from, to);
 }
 
+/// Lets go of what a batch's entry keeps: its page and its layer.
+fn release(entry: Entry) void {
+    if (kernel.away.keptTake(entry.slot)) |page| kernel.page.put(page);
+    if (entry.layer) |layer| layer.put();
+}
+
+/// A slot of a batch whose write-back failed is free again, used by nothing.
+fn undone(slot: u64) void {
+    if (change(slot, .unflushed, .free) or change(slot, .abandoned, .free)) {
+        _ = @atomicRmw(u64, &flushing, .Sub, 1, .acq_rel);
+    }
+}
+
+/// Waits for the draining batch's write-back. Written: its kept pages are
+/// dropped and its slots are used. Failed: each kept page goes back into
+/// its layer in place of its slot, while it is still kept (so that a slot
+/// read meanwhile is copied from it, never from the file), and the slots are
+/// free again: nothing is lost, the module says so, and eviction rests.
 fn finish() void {
     const target = file orelse return;
     if (draining_len == 0) return;
-    for (first_slots[0..ranges], last_slots[0..ranges]) |from, to| _ = kernel.file.finish(target, from, to);
+    var failure: c_int = 0;
+    for (first_slots[0..ranges], last_slots[0..ranges]) |from, to| {
+        const answer = kernel.file.finish(target, from, to);
+        if (answer < 0 and failure == 0) failure = answer;
+    }
+    if (failure == 0 and kernel.away.failWriteback()) failure = -E.IO;
     kernel.lock.hold();
-    for (draining[0..draining_len]) |slot| _ = drained(slot);
+    if (failure != 0) {
+        var restored: u64 = 0;
+        for (draining[0..draining_len]) |entry| {
+            if (entry.layer) |layer| {
+                if (kernel.away.keptGet(entry.slot)) |page| {
+                    if (kernel.store.restore(layer.store, entry.index, entry.slot, page)) {
+                        restored += 1;
+                    } else {
+                        kernel.page.put(page);
+                    }
+                }
+            }
+            if (kernel.away.keptTake(entry.slot)) |page| kernel.page.put(page);
+            undone(entry.slot);
+        }
+        kernel.away.reportFailed(failure, draining_len, restored);
+        failed_at = kernel.away.now();
+    } else {
+        for (draining[0..draining_len]) |entry| {
+            if (kernel.away.keptTake(entry.slot)) |page| kernel.page.put(page);
+            _ = drained(entry.slot);
+        }
+    }
+    for (draining[0..draining_len]) |entry| {
+        if (entry.layer) |layer| layer.put();
+    }
     draining_len = 0;
     kernel.file.tidy(target, pending_len);
     ranges = 0;
@@ -231,6 +293,7 @@ export fn virtax_away_listed() callconv(.c) bool {
 }
 
 export fn virtax_away_read(slot: u64, into: *kernel.Page) callconv(.c) c_int {
+    if (kernel.away.keptCopy(slot, into)) return 0;
     const cached = switch (stateOf(slot)) {
         .unflushed, .abandoned => true,
         .free, .used => false,
@@ -452,6 +515,7 @@ fn cacheLeft() u64 {
 
 fn evictOne(patient: bool, want: u64) Evicted {
     if (pending_len >= batch or cacheLeft() == 0) return .full;
+    if (failed_at != 0 and kernel.away.now() -% failed_at < rest_ms) return .later;
     // With the file full, every page tried would scan the whole slot map
     // for nothing, all under the module's lock: say so at once.
     if (roomPages() == 0) return .no_room;
@@ -569,8 +633,9 @@ fn evict(layer: *Layer, index: u64, most: u64) error{Unwritten}!u64 {
     const target = file orelse return 0;
     var taken: u64 = 0;
     const first = takeRun(found, &taken) orelse return 0;
+    const listed = pending_len;
     for (0..taken) |offset| {
-        pending[pending_len] = first + offset;
+        pending[pending_len] = .{ .slot = first + offset };
         pending_len += 1;
     }
     for (regions[0..count]) |region| region.zap(index, taken);
@@ -581,6 +646,9 @@ fn evict(layer: *Layer, index: u64, most: u64) error{Unwritten}!u64 {
     var evicted: u64 = 0;
     for (pages[0..taken], 0..) |page, offset| {
         if (kernel.store.putAway(layer.store, index + offset, page, first + offset)) {
+            layer.hold();
+            pending[listed + offset] = .{ .slot = first + offset, .layer = layer, .index = index + offset };
+            kernel.away.keptAdd(first + offset, page);
             evicted += 1;
         } else {
             _ = change(first + offset, .unflushed, .abandoned);
@@ -667,6 +735,8 @@ pub fn close() void {
     file = null;
     if (states) |map| kernel.heap.free(map);
     states = null;
+    for (pending[0..pending_len]) |entry| release(entry);
+    for (draining[0..draining_len]) |entry| release(entry);
     pending_len = 0;
     draining_len = 0;
     slots = 0;
