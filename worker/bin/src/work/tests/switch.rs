@@ -29,6 +29,7 @@ async fn a_move_to_a_worker_with_a_vmm_built_ahead_switches_as_one_change_with_n
         state,
         ..
     } = hand_over_named("prepared-m", Some(built())).await;
+    disk_orders_come_to(&here, "prepared-m", &["give up"]).await;
     let here = here.lock().unwrap();
     assert_eq!(
         here.released,
@@ -193,5 +194,220 @@ async fn a_vmm_built_ahead_late_is_waited_for_and_the_move_still_switches_with_n
             .values()
             .all(|point| point.of != MachineId::from("late-prepared-m")),
         "no point of the machine is taken"
+    );
+}
+
+fn volume_of(machine: &str) -> String {
+    format!("{machine}.root")
+}
+
+/// Waits until the disk orders of `machine` are `wanted`: those after the
+/// switch is agreed may be given just after the state shows the machine on
+/// the other worker.
+async fn disk_orders_come_to(here: &Arc<Mutex<Here>>, machine: &str, wanted: &[&str]) {
+    let came = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if disk_orders(&here.lock().unwrap(), machine) == wanted {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        came.is_ok(),
+        "the disk orders of {machine} are {:?}, not {wanted:?}",
+        disk_orders(&here.lock().unwrap(), machine)
+    );
+}
+
+fn disk_orders(here: &Here, machine: &str) -> Vec<&'static str> {
+    here.disks
+        .iter()
+        .filter(|(_, volume)| *volume == volume_of(machine))
+        .map(|(what, _)| *what)
+        .collect()
+}
+
+/// A straight move tells the other worker how far its disk is from round 0
+/// on, and after the switch's release tells it, once, exactly where the disk
+/// was let go: the end and the sequence of its live layer's log and its
+/// newest checkpoint, as the storage server answered the release. The disk is
+/// given up once the switch is agreed, never taken back.
+#[tokio::test]
+async fn a_moving_machines_disk_is_followed_from_round_0_and_handed_over_where_it_was_let_go() {
+    let name = "prepared-told";
+    let Handed { here, state, .. } = hand_over_named(name, Some(built())).await;
+    let pushed = pushed_of(name);
+    let (during, handed): (Vec<_>, Vec<_>) = pushed.iter().partition(|told| told.left.is_none());
+    assert!(
+        !during.is_empty(),
+        "the other worker is told of the disk while the rounds run: {pushed:?}"
+    );
+    let [handed] = handed.as_slice() else {
+        panic!("the disk is handed over once: {pushed:?}");
+    };
+    assert_eq!(
+        pushed.last().map(|told| told.left.is_some()),
+        Some(true),
+        "nothing of the disk is told after where it was let go: {pushed:?}"
+    );
+    let live = state.volumes[&VolumeName::from(volume_of(name).as_str())]
+        .live
+        .clone()
+        .expect("a live layer");
+    assert_eq!(handed.volume, volume_of(name));
+    assert_eq!(handed.through, 9 * 4096, "the end of the log as released");
+    assert_eq!(
+        handed.left,
+        Some(crate::proto::DiskLeft {
+            live: live.0.clone(),
+            sequence: 7,
+            newest_slot: Some(1),
+            newest_at: Some(4096),
+        }),
+        "the live layer, its next batch and its newest checkpoint, as released"
+    );
+    disk_orders_come_to(&here, name, &["give up"]).await;
+    assert_eq!(
+        state.machines[&MachineId::from(name)].on,
+        Some("worker-1".into())
+    );
+}
+
+/// A switch whose disk the other worker does not read up to where it was let
+/// go is called off before the change: the disk is taken back and the
+/// machine runs on here.
+#[tokio::test]
+async fn a_switch_whose_disk_is_not_read_where_it_was_let_go_is_called_off_and_takes_it_back() {
+    let name = "prepared-unhanded";
+    let Handed {
+        here,
+        state,
+        phases,
+        ..
+    } = hand_over_ending(name, Some(built()), "worker-0").await;
+    let here = here.lock().unwrap();
+    assert_eq!(here.released, vec![volume_of(name)]);
+    assert_eq!(
+        disk_orders(&here, name),
+        vec!["resume"],
+        "taken back, not given up"
+    );
+    assert_eq!(
+        state.machines[&MachineId::from(name)].on,
+        Some("worker-0".into())
+    );
+    assert_eq!(
+        state.volumes[&VolumeName::from(volume_of(name).as_str())].open,
+        Some("worker-0".into())
+    );
+    assert_eq!(phases, vec![machine::Phase::Running as i32]);
+}
+
+/// A switch that is never proposed, its earlier reports not decided in
+/// time, takes the disk back and the machine runs on here.
+#[tokio::test]
+async fn a_switch_never_proposed_takes_its_disk_back_and_the_machine_runs_on_here() {
+    let name = "prepared-unproposed";
+    let Handed {
+        here,
+        state,
+        phases,
+        ..
+    } = hand_over_ending(name, Some(built()), "worker-0").await;
+    let here = here.lock().unwrap();
+    assert_eq!(disk_orders(&here, name), vec!["resume"]);
+    assert_eq!(
+        state.machines[&MachineId::from(name)].on,
+        Some("worker-0".into())
+    );
+    assert_eq!(phases, vec![machine::Phase::Running as i32]);
+}
+
+/// A switch whose outcome the worker did not hear, refused when proposed
+/// again because the cluster already has the machine on the other worker, is
+/// agreed: the disk is given up and never taken back, so that two workers
+/// never write its live layer.
+#[tokio::test]
+async fn a_switch_agreed_unheard_and_refused_when_proposed_again_gives_its_disk_up() {
+    let name = "prepared-reproposed";
+    let Handed { here, state, .. } = hand_over_named(name, Some(built())).await;
+    disk_orders_come_to(&here, name, &["give up"]).await;
+    assert_eq!(
+        state.machines[&MachineId::from(name)].on,
+        Some("worker-1".into())
+    );
+}
+
+/// A release the storage server answers only after the switch was called
+/// off, the stillness spent, is taken back all the same: the disk is never
+/// left let go while the machine runs on here.
+#[tokio::test]
+async fn a_disk_let_go_after_its_switch_was_called_off_is_taken_back() {
+    let name = "prepared-late";
+    let Handed {
+        here,
+        state,
+        phases,
+        ..
+    } = hand_over_ending(name, Some(built()), "worker-0").await;
+    let here = here.lock().unwrap();
+    assert!(
+        disk_orders(&here, name).contains(&"resume"),
+        "a disk whose release was still under way is taken back: {:?}",
+        here.disks
+    );
+    assert!(!disk_orders(&here, name).contains(&"give up"));
+    assert_eq!(
+        state.machines[&MachineId::from(name)].on,
+        Some("worker-0".into())
+    );
+    assert_eq!(phases, vec![machine::Phase::Running as i32]);
+}
+
+/// A disk whose queues still run when the switch lets it go (a block whose
+/// vmm could not stop it) is refused its release by the storage server: the
+/// switch is called off before the change and the machine runs on here.
+#[tokio::test]
+async fn a_switch_whose_disk_still_takes_requests_is_called_off_before_the_change() {
+    let name = "prepared-serving";
+    let Handed {
+        here,
+        state,
+        phases,
+        ..
+    } = hand_over_ending(name, Some(built()), "worker-0").await;
+    let here = here.lock().unwrap();
+    assert!(here.released.is_empty(), "{:?}", here.released);
+    assert!(!disk_orders(&here, name).contains(&"give up"));
+    assert_eq!(
+        state.machines[&MachineId::from(name)].on,
+        Some("worker-0".into())
+    );
+    assert!(
+        pushed_of(name).iter().all(|told| told.left.is_none()),
+        "nothing is handed over"
+    );
+    assert_eq!(phases, vec![machine::Phase::Running as i32]);
+}
+
+/// A block whose queues the vmm could not stop when it saved the machine
+/// (lost to the storage server) calls the switch off before any disk is let
+/// go: the machine runs on here.
+#[tokio::test]
+async fn a_switch_whose_block_is_lost_is_called_off_before_any_disk_is_let_go() {
+    let name = "prepared-lost";
+    let Handed { here, state, .. } = hand_over_ending(name, Some(built()), "worker-0").await;
+    let here = here.lock().unwrap();
+    assert!(
+        here.released.is_empty(),
+        "no disk is let go: {:?}",
+        here.released
+    );
+    assert!(!disk_orders(&here, name).contains(&"give up"));
+    assert_eq!(
+        state.machines[&MachineId::from(name)].on,
+        Some("worker-0".into())
     );
 }

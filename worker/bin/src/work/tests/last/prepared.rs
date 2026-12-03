@@ -328,3 +328,69 @@ async fn a_switched_machine_s_disk_handed_over_is_taken_over_and_not_warmed() {
     }
     coming.end().await;
 }
+
+/// A machine expected here has its disks followed from then on, before any
+/// of its memory comes.
+#[tokio::test]
+async fn a_machine_expected_here_has_its_disk_followed_at_once() {
+    let coming = coming_built(Some(built())).await;
+    let followed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if coming
+                .here
+                .lock()
+                .unwrap()
+                .disks
+                .contains(&("follow", String::from("m.root")))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(followed.is_ok(), "{:?}", coming.here.lock().unwrap().disks);
+    coming.end().await;
+}
+
+/// A disk handed over whose live layer this worker cannot read up to where
+/// it was let go is refused, and the machine switched here then opens it
+/// whole from the pool rather than from where it was followed.
+#[tokio::test]
+async fn a_disk_not_read_up_to_where_it_was_let_go_is_refused_and_warmed_whole_at_the_run() {
+    let mut coming = coming_built(Some(built())).await;
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    let refused = coming
+        .client
+        .pushed(crate::proto::PushedRequest {
+            machine: "m".into(),
+            volume: "m.root".into(),
+            through: 4096,
+            at: 0,
+            left: Some(crate::proto::DiskLeft {
+                live: "m.root.live".into(),
+                sequence: 3,
+                newest_slot: None,
+                newest_at: None,
+            }),
+        })
+        .await;
+    assert!(
+        refused.is_err(),
+        "the storage server read up to batch 0, not 3: {refused:?}"
+    );
+    let warmed_before = coming.here.lock().unwrap().warmed.len();
+    coming.switched(Phase::Running);
+    coming.told_to_run().await;
+    {
+        let here = coming.here.lock().unwrap();
+        assert!(
+            !here.disks.contains(&("take over", String::from("m.root"))),
+            "{:?}",
+            here.disks
+        );
+        assert!(here.warmed.len() > warmed_before, "{:?}", here.warmed);
+    }
+    coming.end().await;
+}

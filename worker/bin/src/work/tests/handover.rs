@@ -41,6 +41,17 @@ impl Cluster for Peered {
                 "the cluster is not as the switch expects it",
             )));
         }
+        if switch.machine.0.starts_with("prepared-unproposed") {
+            return Err(crate::cluster::Unswitched::NotProposed(String::from(
+                "the reports this worker made before it are not decided in time",
+            )));
+        }
+        if switch.machine.0.starts_with("prepared-reproposed") {
+            self.local.switch(switch, by).await?;
+            return Err(crate::cluster::Unswitched::Refused(String::from(
+                "the machine is not on the worker it leaves",
+            )));
+        }
         self.local.switch(switch, by).await
     }
 
@@ -245,6 +256,9 @@ pub(super) async fn hand_over_ending(
         .change(|state| {
             if let Some(m) = state.machines.get_mut(&MachineId::from(name)) {
                 m.moving = Some("worker-1".into());
+                if name.starts_with("prepared-late") {
+                    m.held_still_at_most = Some(Duration::from_millis(600));
+                }
             }
         })
         .unwrap();
@@ -261,6 +275,24 @@ pub(super) async fn hand_over_ending(
     })
     .await
     .expect("the move ends");
+    if ends_on == "worker-1" && name.starts_with("prepared") {
+        let volume = format!("{name}.root");
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if here
+                    .lock()
+                    .unwrap()
+                    .disks
+                    .iter()
+                    .any(|(what, of)| *what == "give up" && *of == volume)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
 
     let phases = processes
         .running

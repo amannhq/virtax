@@ -326,3 +326,137 @@ fn a_worker_restarted_after_a_take_over_opens_the_disk_from_the_pool_only_with_a
         "a disk the pool has less of than was left is not opened"
     );
 }
+
+/// Writes one sector of zeros at every `stride`-th sector from `offset`, over
+/// `threads` threads at once, so that the writes are batched as a busy
+/// guest's are: one extent each.
+fn sprinkle(disk: &Arc<Disk>, size: u64, stride: u64, offset: u64, threads: u64) {
+    let sectors = size / 512;
+    thread::scope(|scope| {
+        for part in 0..threads {
+            let disk = Arc::clone(disk);
+            scope.spawn(move || {
+                let mut sector = offset + part * stride;
+                while sector < sectors {
+                    disk.write_zeroes(sector * 512, 512).expect("a write");
+                    sector += stride * threads;
+                }
+            });
+        }
+    });
+}
+
+fn env_or(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+/// How long a disk shaped like staging's busiest takes to be followed ready
+/// and to be taken over: VIRTAX_FOLLOW_LAYERS frozen layers (9) of about
+/// VIRTAX_FOLLOW_EXTENTS extents each (1 M), and a live layer of
+/// VIRTAX_FOLLOW_LIVE extents (500 k), in 64 MiB segments of a file pool.
+/// For comparison, how long today's warm of the same disk takes on a third
+/// worker. Prints the figures; checks only that the disk reads the same.
+#[test]
+#[ignore = "a measurement: builds millions of extents"]
+fn how_long_a_disk_shaped_like_stagings_busiest_takes_to_follow_and_take_over() {
+    let layers = env_or("VIRTAX_FOLLOW_LAYERS", 9);
+    let extents = env_or("VIRTAX_FOLLOW_EXTENTS", 1 << 20);
+    let live_extents = env_or("VIRTAX_FOLLOW_LIVE", 500_000);
+    let segment = 64 * MIB;
+    let place = Place::new(64 * 1024 * MIB, segment, 2 * MIB);
+    let size = (extents.max(live_extents) * 2 * 512).next_multiple_of(MIB);
+    let volume = VolumeName::from("v");
+    let names: Vec<String> = (0..=layers).map(|at| format!("v-{at}")).collect();
+    place
+        .record
+        .put("v", size, &[], Some(&names[0]), Some("worker-0"));
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let built = Instant::now();
+    for at in 0..layers as usize {
+        sprinkle(&disk, size, 2, at as u64 % 2, 8);
+        disk.flush().expect("a flush");
+        source
+            .freeze(&volume, LayerName::from(names[at + 1].as_str()))
+            .expect("a freeze");
+        settle(&source);
+        let frozen: Vec<&str> = names[..=at].iter().map(String::as_str).collect();
+        place
+            .record
+            .put("v", size, &frozen, Some(&names[at + 1]), Some("worker-0"));
+        eprintln!("layer {at} frozen whole after {:?}", built.elapsed());
+    }
+    let live_stride = (size / 512 / live_extents).max(2);
+    sprinkle(&disk, size, live_stride, 1, 8);
+    disk.flush().expect("a flush");
+    settle(&source);
+    let live = names[layers as usize].as_str();
+    eprintln!(
+        "built {layers} frozen layers and the live one in {:?}; live log {:?}",
+        built.elapsed(),
+        stats(&source, live)
+    );
+
+    let destination = place.worker("worker-1");
+    let started = Instant::now();
+    let followed = destination.follow(&volume, None).expect("a follow");
+    let follow_took = started.elapsed();
+    assert!(followed.ready);
+    let started = Instant::now();
+    let again = destination
+        .follow(&volume, Some(stats(&source, live).pushed))
+        .expect("a follow on");
+    let follow_on_took = started.elapsed();
+
+    sprinkle(&disk, size, live_stride * 7, 3, 8);
+    disk.flush().expect("a flush");
+    let started = Instant::now();
+    let released = source
+        .release(&volume, Duration::from_secs(60))
+        .expect("a release");
+    let release_took = started.elapsed();
+    let started = Instant::now();
+    let handed = destination
+        .follow(&volume, Some(released.tail.end))
+        .expect("read up to where it was let go");
+    let hand_took = started.elapsed();
+    assert_eq!(handed.seq, released.tail.seq);
+    switched(&place, live, "worker-0", "worker-1");
+    let started = Instant::now();
+    let taken = destination
+        .take_over(&volume, &released.tail)
+        .expect("a take over");
+    let take_over_took = started.elapsed();
+    let mut whole = vec![0u8; size as usize];
+    disk.read(0, &mut whole).expect("the source reads its disk");
+    let mut there = vec![0u8; size as usize];
+    taken
+        .read(0, &mut there)
+        .expect("the destination reads the disk");
+    assert!(whole == there, "the disk reads the same on both workers");
+    source.give_up_volume(&volume).expect("given up");
+    settle(&destination);
+    destination.stop();
+
+    place.record.put(
+        "v",
+        size,
+        &names[..layers as usize]
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        Some(live),
+        Some("worker-2"),
+    );
+    let third = place.worker("worker-2");
+    let started = Instant::now();
+    third.warm(&volume).expect("warm on a third worker");
+    let warm_took = started.elapsed();
+    eprintln!(
+        "FIGURES layers={layers} extents_per_layer~{extents} live_extents~{live_extents} follow={follow_took:?} follow_on={follow_on_took:?} (at {} seq {}) release={release_took:?} hand={hand_took:?} take_over={take_over_took:?} todays_warm={warm_took:?}",
+        again.at, again.seq
+    );
+}
