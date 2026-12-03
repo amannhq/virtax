@@ -47,6 +47,8 @@
 # RA_CONTROL (ctl-0): the control host; RA_STATE (/var/tmp/virtax-control/ctl-0/control/state.sqlite) and
 # RA_CONTROL_LOG (/var/tmp/virtax-control/ctl-0.log) on it. RA_UNIT (virtax-worker-%s, %s the worker's name).
 # RA_IMAGE (docker.io/library/alpine:3.20), RA_DATA_GIB (8), RA_FIRST_GIB (4), RA_MORE_GIB (1), RA_AFTER (120),
+# RA_ALLOWED (check): the names of the machines that may be on the cluster beside the run's own; any other machine,
+# or a machine list that cannot be read, makes the run refuse to start, and stops it before a restart.
 # RA_MOVE=1, RA_PUBLIC_RANGE (public), RA_STALL (3), RA_LOAD_MB (20), RA_WAIT (300 s for a stop, start, move or a worker to find its machines), RA_KEEP=1.
 set -uo pipefail
 
@@ -72,6 +74,9 @@ public_range=${RA_PUBLIC_RANGE:-public}
 wait_for=${RA_WAIT:-300}
 records=$(cat "$here/restart-alone-records.py")
 state=$(mktemp -d /tmp/restart-alone.XXXXXX)
+# Everything the run makes carries this label, so that its cleanup finds it even when the run was cut short.
+run_label="restart-alone=${state##*.}"
+allowed=" ${RA_ALLOWED:-check} "
 began=$(date -u +%Y-%m-%dT%H:%M:%S)
 touch "$state/made" "$state/failures" "$state/pieces" "$state/windows.tsv" "$state/nodes.tsv" "$state/load-windows"
 
@@ -220,6 +225,7 @@ watch_nodes() {
 restart_worker() {
     local worker=$1 unit since found_at log offset until ra_on
     unit=$(printf "$unit_of" "$worker")
+    alone || { failed "$worker is not restarted: the cluster is not the run's alone"; return 1; }
     ra_on=$(placed "$ra" | cut -d' ' -f2)
     inside "echo \$((\$(date +%s) + $((wait_for + after + 120)))) restart-$worker >/ra-load-until; sync" 30 >/dev/null ||
         failed "$worker: the load writer is not started in ra-a"
@@ -257,26 +263,58 @@ restart_worker() {
     count_window "restart $worker" "$state/offsets-$worker" "$since" "$until"
 }
 
+# The ids of the things of KIND (machine, point, port, disk, network) that carry this run's label.
+labelled() {
+    json "$1" list 2>/dev/null | jq -r --arg k "${run_label%%=*}" --arg v "${run_label#*=}" \
+        '(if type == "array" then . else (.[keys[0]] // []) end)[]? | select((.labels // {})[$k] == $v) | .id' 2>/dev/null
+}
+
+# Removes one thing, again for up to two minutes while the cluster still refuses (a disk a point or machine being
+# removed still has); says what vx answered last when it never goes.
+remove_again() {
+    local what=$1 id=$2 answer until=$((SECONDS + 120))
+    shift 2
+    while :; do
+        answer=$(vx "$@" "$id" 2>&1) && return 0
+        [ $SECONDS -ge $until ] && { say "$what $id not removed: $(tr '\n' ' ' <<<"$answer" | cut -c1-200)"; return 1; }
+        sleep 5
+    done
+}
+
 cleanup() {
     touch "$state/stop-watching"
     if [ ! -e "$state/finished" ]; then
         echo "FAIL: the test ended before its table (notes in $state)"
         cat "$state/failures"
     fi
-    [ "${RA_KEEP:-0}" = 1 ] && { say "kept: $(tr '\n' ' ' <"$state/made")"; return; }
-    awk '$1 == "port" { print $2 }' "$state/made" | while read -r id; do vx port release "$id" >/dev/null 2>&1 || say "port $id not released"; done
-    awk '$1 == "machine" { print $2 }' "$state/made" | while read -r id; do
+    [ "${RA_KEEP:-0}" = 1 ] && { say "kept: $(tr '\n' ' ' <"$state/made") (label $run_label)"; return; }
+    of() { { awk -v k="$1" '$1 == k { print $2 }' "$state/made"; labelled "$1"; } | sort -u; }
+    of port | while read -r id; do remove_again port "$id" port release; done
+    of machine | while read -r id; do
         vx_within "$wait_for" machine stop --wait "$id" >/dev/null 2>&1
-        vx machine remove "$id" >/dev/null 2>&1 || say "ra-a ($id) not removed"
+        remove_again machine "$id" machine remove
     done
-    awk '$1 == "point" { print $2 }' "$state/made" | while read -r id; do vx point remove "$id" >/dev/null 2>&1 || say "point $id not removed"; done
-    sleep 5
-    awk '$1 == "disk" { print $2 }' "$state/made" | while read -r id; do vx disk remove "$id" >/dev/null 2>&1 || say "disk $id not removed"; done
-    awk '$1 == "network" { print $2 }' "$state/made" | while read -r id; do
-        for _ in 1 2 3 4 5 6; do vx network remove "$id" >/dev/null 2>&1 && break; sleep 5; done
-    done
+    of point | while read -r id; do remove_again point "$id" point remove; done
+    of disk | while read -r id; do remove_again disk "$id" disk remove; done
+    of network | while read -r id; do remove_again network "$id" network remove; done
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+# Refuses to go on beside machines this run did not make: any machine on the cluster that is neither this run's nor
+# named in RA_ALLOWED stops it, and so does a machine list that cannot be read (the check fails closed).
+alone() {
+    local listed others
+    listed=$(json machine list 2>&1) || { say "refused: the cluster's machines cannot be listed: $(tr '\n' ' ' <<<"$listed" | cut -c1-200)"; return 1; }
+    others=$(jq -r --arg k "${run_label%%=*}" --arg v "${run_label#*=}" --arg allowed "$allowed" \
+        '(if type == "array" then . else .machines end) as $m | if ($m | type) != "array" then error("no list of machines") else
+            $m[] | select((.labels // {})[$k] != $v) | .name as $n | select(($allowed | contains(" " + $n + " ")) | not) | "\($n) (\(.id))" end' \
+        <<<"$listed" 2>&1) || { say "refused: the machine list cannot be read: $(tr '\n' ' ' <<<"$others" | cut -c1-200)"; return 1; }
+    [ -z "$others" ] && return 0
+    say "refused: machines this run did not make are on the cluster ($(grep -c . <<<"$others")): $(head -n 5 <<<"$others" | tr '\n' ' ')"
+    return 1
+}
+alone || exit 2
 
 for worker in "$a" "$b"; do
     on "$worker" 'sudo -n true' 2>/dev/null || { say "ssh $worker with sudo -n does not work"; exit 2; }
@@ -291,16 +329,16 @@ build=$(json node list | jq -r '.controls[0].build // empty')
 say "every node should be on $build; logs: $a $a_worker_log, $b $b_worker_log"
 
 # 1. ra-a on WORKER_A, its first pieces, and the baseline stop and start.
-network=$(json network create --name ra-net | jq -r '.id // empty')
+network=$(json network create --name ra-net --label "$run_label" | jq -r '.id // empty')
 [ -n "$network" ] || { say "ra-net is not made"; exit 2; }
 echo "network $network" >>"$state/made"
-base=$(json disk from-image "$image" --name ra-image | jq -r '.id // empty')
+base=$(json disk from-image "$image" --name ra-image --label "$run_label" | jq -r '.id // empty')
 [ -n "$base" ] || { say "the image disk is not made"; exit 2; }
 echo "disk $base" >>"$state/made"
 vx disk wait "$base" >/dev/null || { say "the image disk is not ready"; exit 2; }
-boot=$(json disk copy --name ra-boot "$base" | jq -r '.id // empty')
+boot=$(json disk copy --name ra-boot --label "$run_label" "$base" | jq -r '.id // empty')
 [ -n "$boot" ] && echo "disk $boot" >>"$state/made"
-data=$(json disk create --name ra-data "${data_gib}G" | jq -r '.id // empty')
+data=$(json disk create --name ra-data --label "$run_label" "${data_gib}G" | jq -r '.id // empty')
 [ -n "$data" ] && echo "disk $data" >>"$state/made"
 [ -n "$boot" ] && [ -n "$data" ] || { say "ra-a's disks are not made"; exit 2; }
 vx disk wait "$boot" >/dev/null && vx disk wait "$data" >/dev/null || { say "ra-a's disks are not ready"; exit 2; }
@@ -316,7 +354,7 @@ if [ "$moving" = 1 ]; then
     answering='printf "#!/bin/sh\necho pong\n" >/ra-pong.sh; chmod +x /ra-pong.sh; exec nc -lk -p 8080 -e /ra-pong.sh'
     command="($dirtier) & ($answering) & ($load) & $writer"
 fi
-made=$(json machine create --name ra-a --on "$a" --cpus 2 --memory 2G --net "eth0=$network" --block "data=$data" \
+made=$(json machine create --name ra-a --label "$run_label" --on "$a" --cpus 2 --memory 2G --net "eth0=$network" --block "data=$data" \
     --when-it-ends restart --command sh --command=-c --command "$command" "$boot" 2>&1)
 ra=$(jq -r '.id // empty' <<<"$made" 2>/dev/null)
 [ -n "$ra" ] || { say "ra-a is not made: $(tr '\n' ' ' <<<"$made" | cut -c1-300)"; exit 2; }
@@ -324,7 +362,7 @@ echo "machine $ra" >>"$state/made"
 phase_is "$ra" running "$a" || exit 1
 say "ra-a is $ra on $a, boot $boot, data $data, net $network"
 if [ "$moving" = 1 ]; then
-    allocated=$(json port allocate "$public_range" tcp --name ra-port --to "$ra:eth0:8080" 2>&1)
+    allocated=$(json port allocate "$public_range" tcp --name ra-port --label "$run_label" --to "$ra:eth0:8080" 2>&1)
     port_id=$(jq -r '.id // empty' <<<"$allocated" 2>/dev/null)
     public="$(jq -r '.address // empty' <<<"$allocated" 2>/dev/null):$(jq -r '.port // empty' <<<"$allocated" 2>/dev/null)"
     [ -n "$port_id" ] && [ "$public" != ":" ] || { say "no public port: $(tr '\n' ' ' <<<"$allocated" | cut -c1-300)"; exit 2; }
@@ -344,7 +382,7 @@ move_ra "$a" || exit 1
 # 2. To WORKER_B, a point, and more pieces.
 move_ra "$b" || exit 1
 say "ra-a moved to $b"
-point=$(json machine capture "$ra" --name ra-point | jq -r '.id // empty')
+point=$(json machine capture "$ra" --name ra-point --label "$run_label" | jq -r '.id // empty')
 [ -n "$point" ] && echo "point $point" >>"$state/made"
 [ -n "$point" ] && vx point wait "$point" >/dev/null || failed "ra-point is not made or not ready"
 write_pieces "$first" $((first + more)) || exit 1
@@ -464,6 +502,7 @@ settled_on() {
 # One case: moves ra-a FROM -> TO, restarts FROM's program on PATTERN, and judges what is left.
 move_case() {
     local name=$1 from=$2 to=$3 pattern=$4 dirty=$5 log offset trigger restarted hit landed copy answered again=no
+    alone || { failed "$name: $from is not restarted: the cluster is not the run's alone"; return 1; }
     log=$([ "$from" = "$a" ] && echo "$a_worker_log" || echo "$b_worker_log")
     offset=$(size_of "$from" "$log")
     [ "$dirty" = yes ] && { inside "echo \$((\$(date +%s) + 600)) >/ra-dirty-until; sync" 30 >/dev/null || failed "$name: the dirtier is not started"; }
