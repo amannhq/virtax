@@ -528,3 +528,46 @@ fn how_long_the_point_paths_warm_takes_after_a_follow_against_cold() {
         "FIGURES layers={layers} extents_per_layer~{extents} live_extents~{live_extents} follow={follow_took:?} warm_after_follow={followed_warm_took:?} cold_warm={cold_warm_took:?}"
     );
 }
+
+/// A volume let go for a switch is never frozen: a drop gives its live layer
+/// up as it is, with nothing sealed or made whole in the pool, since the
+/// worker it went to may write that layer now; a freeze is refused. Taking
+/// back a volume not open here changes nothing.
+#[test]
+fn a_released_volume_is_given_up_by_a_drop_and_never_frozen() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 15, 200);
+    source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    assert!(
+        source.freeze(&volume, LayerName::from("v-1")).is_err(),
+        "a released volume is not frozen"
+    );
+    source.drop_volume(&volume).expect("dropped");
+    assert!(source.disk(&volume).is_none());
+    assert!(
+        !place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))),
+        "the live layer is not made whole by the drop"
+    );
+    assert!(place.record.told().contains(&Told::Dropped(volume.clone())));
+    source
+        .resume(&VolumeName::from("not-here"))
+        .expect("taking back a volume not open here changes nothing");
+    source.stop();
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let warmed = other.warm(&volume).expect("warm where it went");
+    model.check(&warmed);
+    scribble(&mut model, &warmed, 16, 100);
+    model.check(&warmed);
+}

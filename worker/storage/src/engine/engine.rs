@@ -802,6 +802,12 @@ impl Engine {
         let Some(old) = chain.live.clone() else {
             return Err(EngineError::NoLiveLayer(volume.clone()));
         };
+        if old.is_released() {
+            return Err(EngineError::Invalid(format!(
+                "the live layer {} of volume {volume} is let go for a switch: it is taken back or given up, never frozen",
+                old.name
+            )));
+        }
         if old.name == live {
             self.shared.tell(Told::Frozen {
                 volume: volume.clone(),
@@ -885,6 +891,14 @@ impl Engine {
                 return Ok(());
             }
             self.warm(volume)?;
+        }
+        if self
+            .disk(volume)
+            .and_then(|disk| disk.chain().live.clone())
+            .is_some_and(|live| live.is_released())
+        {
+            tracing::warn!(%volume, "a volume let go for a switch is dropped: its live layer is given up as it is, never frozen, as another worker may write it now");
+            return self.give_up_volume(volume);
         }
         if let Some(disk) = self.disk(volume)
             && let Some(live) = disk.chain().live.clone()
