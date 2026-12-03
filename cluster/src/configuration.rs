@@ -538,8 +538,8 @@ pub struct Own {
     pub move_reader: Option<MoveReader>,
     /// Whether reads through the host module are checked against a mapping
     /// of the same memory, a sample of pages each read, counted and logged
-    /// without ever holding a move up; off unless given, and refused by the
-    /// worker for now.
+    /// without ever holding a move up; off unless given, and refused with
+    /// `put_away`.
     #[serde(default)]
     pub move_self_check: bool,
     /// How a machine moves away from this worker: "straight", its memory sent
@@ -548,9 +548,9 @@ pub struct Own {
     /// Read at start.
     #[serde(default)]
     pub move_way: MoveWay,
-    /// How a move's calls reach the worker the machine moves to: "shared",
-    /// every call of a round and of the last on one connection, or "each",
-    /// a connection of its own for each; "shared" unless given. Read at
+    /// How a move's calls reach the worker the machine moves to: "each", a
+    /// connection of its own for each call of a round and of the last, or
+    /// "shared", every call on one connection; "each" unless given. Read at
     /// start.
     #[serde(default)]
     pub move_connections: MoveConnections,
@@ -560,8 +560,8 @@ pub struct Own {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MoveConnections {
-    #[default]
     Shared,
+    #[default]
     Each,
 }
 
@@ -1042,10 +1042,14 @@ mod tests {
         const BASE: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\n\n[own]\nname = \"worker-0\"\nat = \"10.0.0.2\"\n";
         let plain: Configuration = toml::from_str(BASE).unwrap();
         assert_eq!(plain.own.move_way, MoveWay::Straight);
-        assert_eq!(plain.own.move_connections, MoveConnections::Shared);
-        let each: Configuration =
-            toml::from_str(&format!("{BASE}move_connections = \"each\"\n")).unwrap();
-        assert_eq!(each.own.move_connections, MoveConnections::Each);
+        assert_eq!(
+            plain.own.move_connections,
+            MoveConnections::Each,
+            "a connection for each call unless told otherwise"
+        );
+        let shared: Configuration =
+            toml::from_str(&format!("{BASE}move_connections = \"shared\"\n")).unwrap();
+        assert_eq!(shared.own.move_connections, MoveConnections::Shared);
         assert!(
             toml::from_str::<Configuration>(&format!("{BASE}move_connections = \"many\"\n"))
                 .is_err()

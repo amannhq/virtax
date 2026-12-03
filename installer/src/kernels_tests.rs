@@ -100,24 +100,18 @@ fn the_manifest_lists_kernels_and_still_reads_an_older_one() {
 }
 
 /// The worker preflight's kernel check, run with a stand-in `uname` that answers `running`.
+/// What the release's kernel check says on a host that runs `running`. The
+/// host's `uname` is a shell function, not a file written and then run: a
+/// file just written can be refused as busy (ETXTBSY) while a test running
+/// beside this one forks a child that still holds it open for writing.
 pub(crate) fn checked(running: &str, kernels: &[&str]) -> (bool, String) {
-    let bin = TempDir::new().expect("a directory");
-    let uname = bin.path().join("uname");
-    std::fs::write(&uname, format!("#!/bin/sh\necho {running}\n")).expect("a uname");
-    std::fs::set_permissions(&uname, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .expect("an executable uname");
     let kernels: Vec<String> = kernels.iter().map(|kernel| (*kernel).to_owned()).collect();
     let output = Command::new("sh")
         .arg("-c")
-        .arg(kernel_check("r2", &kernels))
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.path().display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        )
+        .arg(format!(
+            "uname() {{ echo {running}; }}\n{}",
+            kernel_check("r2", &kernels)
+        ))
         .output()
         .expect("sh runs");
     (

@@ -97,6 +97,37 @@ pub fn settle(put_away: &PutAway, memory: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A worker whose configuration puts no memory away turns the host module's
+/// putting away off, if a configuration before had it on and nothing is put
+/// away; with pages put away still, it says so and leaves the module as it
+/// is, as those pages come back only as their machines touch them or end.
+pub fn stop_if_unused() {
+    let Ok(control) = Control::open() else {
+        return;
+    };
+    let Ok(held) = control.held() else {
+        return;
+    };
+    if held.put_away.0 + held.room.0 == 0 {
+        return;
+    }
+    if held.put_away.0 != 0 {
+        tracing::warn!(
+            put_away = held.put_away.0,
+            "this worker's configuration puts no memory away, and the host module still holds pages put away: it goes on putting memory away until they are all back, and is turned off at a start after that"
+        );
+        return;
+    }
+    match control.put_away(None, None) {
+        Ok(_) => tracing::info!(
+            "this worker's configuration puts no memory away: the host module no longer does"
+        ),
+        Err(error) => tracing::warn!(
+            "this worker's configuration puts no memory away, and the host module goes on: {error}"
+        ),
+    }
+}
+
 pub fn held() -> Option<(u64, u64)> {
     let held = Control::open().and_then(|control| control.held()).ok()?;
     Some((held.put_away.0, held.room.0))

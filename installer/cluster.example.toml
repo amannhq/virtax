@@ -190,9 +190,12 @@ outside = "eth0"
 spare = 2
 # Optional: memory overcommit multiplier (>= 1.0) or "disabled" (defaults to 2.0).
 # overcommit = 2.0
-# Optional: host-module swap file for cold guest memory pages. Once machines hold
-# more than `keep` bytes of RAM (defaults to host RAM minus max(2 GiB, RAM/16)),
-# untouched pages spill into `file` (preallocated to `size`).
+# Optional: host-module swap file for cold guest memory pages (off when left out).
+# Once machines hold more than `keep` bytes of RAM (defaults to host RAM minus
+# max(2 GiB, RAM/16)), untouched pages spill into `file`, which the worker creates
+# and preallocates to `size` at its start (the disk must have that room). Needs the
+# host module of this release (ABI 2); refuses move_reader = "mapping" and
+# move_self_check = true. Remove it and restart the worker to turn it off.
 # put_away = { file = "/var/lib/virtax/put-away", size = "64GiB" }
 # # put_away = { file = "/var/lib/virtax/put-away", size = "64GiB", keep = "100GiB" }
 # Optional: max memory layer chain length per region before background merge (defaults to 8).
@@ -201,6 +204,13 @@ spare = 2
 #   - "straight" (default): live migration sending memory pages in rounds while running.
 #   - "pool": pause and hand over through the shared storage pool with no rounds.
 # move_way = "straight"
+# Optional: how a move's calls reach the worker the machine moves to:
+#   - "each" (default): a connection of its own for each call.
+#   - "shared": every call on one connection.
+# move_connections = "each"
+# Optional: how a moving machine's memory is read: "mapping" (default) or "module"
+# (default, and the only choice, with put_away).
+# move_reader = "mapping"
 # Optional: scratch directory for OCI image conversion (defaults to /var/lib/virtax/worker/scratch).
 # scratch = "/var/lib/virtax/worker/scratch"
 # Optional: VMM assets cache directory (`--vmm-assets`).

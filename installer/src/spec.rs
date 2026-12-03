@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use virtax_cluster::Overcommit;
-use virtax_cluster::configuration::{MoveReader, MoveWay, PutAway, Size};
+use virtax_cluster::configuration::{MoveConnections, MoveReader, MoveWay, PutAway, Size};
 
 pub const DEFAULT_RELEASE_URL: &str = "https://storage.googleapis.com/virtax-releases";
 
@@ -243,10 +243,15 @@ pub struct WorkerNode {
     pub longest: Option<u32>,
     /// How machines move away from this worker: `"straight"` (live rounds, default) or `"pool"`
     pub move_way: Option<MoveWay>,
-    /// How a moving machine's memory is read: `"mapping"` (default) or `"module"`
+    /// How a moving machine's memory is read: `"mapping"` or `"module"`; `"mapping"` unless
+    /// given, and `"module"` unless given when `put_away` is set (which refuses `"mapping"`)
     pub move_reader: Option<MoveReader>,
-    /// Whether host-module move reads are cross-checked against a mapping (default false)
+    /// Whether host-module move reads are cross-checked against a mapping (default false;
+    /// refused with `put_away`)
     pub move_self_check: Option<bool>,
+    /// How a move's calls reach the worker the machine moves to: `"each"` (a connection of
+    /// its own for each call, default) or `"shared"` (all of them on one connection)
+    pub move_connections: Option<MoveConnections>,
     /// Optional directory for OCI image conversion scratch files (`--scratch`)
     pub scratch: Option<String>,
     /// Optional directory for VMM assets cache (`--vmm-assets`)

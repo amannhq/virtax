@@ -845,7 +845,10 @@ async fn serve<C: cluster::Cluster>(
             away::settle(put_away, measure::host_memory())?;
             true
         }
-        None => false,
+        None => {
+            away::stop_if_unused();
+            false
+        }
     };
     let move_still = seconds(nodes.common().move_still, "move_still")?;
     let move_still_at_most = seconds(nodes.common().move_still_at_most, "move_still_at_most")?;

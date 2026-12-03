@@ -47,6 +47,46 @@ The ratio is how far a worker is overcommitted, because machines seldom use all 
 
 A stopped or hibernated machine is on no worker and uses nothing of any.
 
+## A worker's settings
+
+Each `[[worker]]` in `cluster.toml` may set these; left out, a worker runs the default. `virtax-install` writes only what is set into the worker's configuration.
+
+| Setting | Default | What it is |
+| --- | --- | --- |
+| `spare` | `2` | vmm processes started ahead, so that a machine starts without waiting for one |
+| `overcommit` | `2.0` | how far placement may promise the worker's memory past what it has (a number no less than 1, or `"disabled"`) |
+| `longest` | `8` | how many layers a region of a machine's memory may have before the worker merges some |
+| `move_way` | `"straight"` | `"straight"`: a moving machine's memory goes to the other worker in rounds while it runs; `"pool"`: it is held still and handed over through the pool |
+| `move_connections` | `"each"` | `"each"`: every call of a move has a connection of its own; `"shared"`: all of them go over one |
+| `move_reader` | `"mapping"` | `"mapping"`: a moving machine's memory is read through a mapping of it; `"module"`: region by region through the host module. `"module"` is the default, and the only choice, with `put_away` |
+| `move_self_check` | `false` | whether the host module's reads are checked against a mapping; refused with `put_away` |
+| `put_away` | none | the swap file, below |
+
+### Putting memory away (the swap file)
+
+A worker whose machines are promised more memory than it has can put their coldest pages in a file on its own disk, and bring them back when they are touched:
+
+```toml
+[[worker]]
+name = "worker-1"
+# ...
+put_away = { file = "/var/lib/virtax/away/memory", size = "512G", keep = "32G" }
+```
+
+- `file` is the path of the file on the worker host.
+- `size` is how large it is: how much memory can be put away. Sizes are bytes, or a number followed by `K`, `M`, `G`, `T` (or `KiB` ... `TiB`), powers of 1024.
+- `keep` is how much memory the worker's machines may hold before their pages are put away. Left out, it is the host's memory less 2 GiB or a sixteenth of it, whichever is more.
+
+The worker makes the file when it starts: it creates the directory, and makes the file `size` long with all its room taken on the disk at once, so the disk must have that much free. A file that is there already is made anew. If the room is not there, the worker does not start and says `room for … cannot be kept in …`. When the worker is started again while the host module still has pages put away, the file is left as it is.
+
+It needs the host module of this release: a worker with `put_away` refuses to start on an older module (`… speaks ABI 1 … needs ABI 2 or later`) or with none loaded. It also refuses `move_reader = "mapping"` and `move_self_check = true`, as both would bring every page put away back into memory; `virtax-install` refuses the same in `cluster.toml`.
+
+When the file is full, a machine that must bring a page back waits for room, and a machine moving to the worker is refused there (`the put-away file of this worker is full`).
+
+To turn it off, remove `put_away` and run `virtax-install up` again (the worker is restarted). Once no page is put away any more, the worker turns the host module's putting away off at that start; while some still are, it says so in its log and the module goes on until they are all back.
+
+To see it working, `vx node get worker-1` shows `Memory put away` and `Room to put away` as the worker reports them, and the worker logs `machines' memory beyond what they may hold is put away`, with the file, `keep` and the room, when it starts.
+
 ## Taking a worker out of service
 
 ```text
