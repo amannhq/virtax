@@ -366,6 +366,9 @@ pub(super) async fn hand_over_shaped(
         .change(|state| {
             if let Some(m) = state.machines.get_mut(&MachineId::from(name)) {
                 m.moving = Some("worker-1".into());
+                if name.contains("-lagging") {
+                    m.phase = Phase::Stopped;
+                }
                 if name.starts_with("prepared-late") {
                     m.held_still_at_most = Some(Duration::from_millis(600));
                 }

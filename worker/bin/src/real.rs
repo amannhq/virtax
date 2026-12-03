@@ -1172,7 +1172,7 @@ impl Cluster for Real {
             Unswitched::NotProposed(String::from("the worker's reports are no longer proposed"))
         })?;
         let settling = std::time::Instant::now();
-        let (incarnation, sequence) = tokio::time::timeout_at(by.into(), settled)
+        let (stamped_incarnation, stamped_sequence) = tokio::time::timeout_at(by.into(), settled)
             .await
             .map_err(|_| {
                 Unswitched::NotProposed(String::from(
@@ -1185,12 +1185,15 @@ impl Cluster for Real {
                 ))
             })?;
         let settled_us = settling.elapsed().as_micros();
+        let (incarnation, sequence) = self.agreed_reports();
         tracing::info!(
             settled_us,
             in_flight,
+            stamped_incarnation,
+            stamped_sequence,
             incarnation,
             sequence,
-            "every report before the switch is decided"
+            "every report before the switch is decided; the switch names the last the cluster applied"
         );
         let change = cluster::Change {
             change: Some(cluster::change::Change::Switch(switch_wire(
@@ -1218,20 +1221,39 @@ impl Cluster for Real {
         let propose_us = proposing.elapsed().as_micros();
         let reaching = std::time::Instant::now();
         self.cluster.repository().reached(at).await;
-        tracing::info!(
-            settled_us,
-            in_flight,
-            propose_us,
-            reached_us = reaching.elapsed().as_micros(),
-            at = at.0,
-            "the switch is agreed: the reports before it decided, control's answer, and this worker's own view of it"
-        );
+        let reached_us = reaching.elapsed().as_micros();
         self.changed.send_modify(|generation| *generation += 1);
         match outcome {
             Some(virtax_cluster::apply::Outcome::Refused(refusal)) => {
-                Err(Unswitched::Refused(refusal.reason))
+                let why =
+                    <cluster::NotSwitched as prost::Message>::decode(refusal.detail.as_slice())
+                        .map(|not| not.why)
+                        .unwrap_or_default();
+                tracing::warn!(
+                    settled_us,
+                    in_flight,
+                    propose_us,
+                    reached_us,
+                    at = at.0,
+                    why,
+                    "the switch is refused by the cluster"
+                );
+                Err(Unswitched::Refused(match why.is_empty() {
+                    true => refusal.reason,
+                    false => format!("{}: {why}", refusal.reason),
+                }))
             }
-            Some(virtax_cluster::apply::Outcome::Done(_)) | None => Ok(at.0),
+            Some(virtax_cluster::apply::Outcome::Done(_)) | None => {
+                tracing::info!(
+                    settled_us,
+                    in_flight,
+                    propose_us,
+                    reached_us,
+                    at = at.0,
+                    "the switch is agreed: the reports before it decided, control's answer, and this worker's own view of it"
+                );
+                Ok(at.0)
+            }
         }
     }
 

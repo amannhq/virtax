@@ -3725,6 +3725,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             (Some(phase @ (Phase::Running | Phase::Paused)), wanted_phase)
                 if phase == wanted_phase
+                    && wanted.phase == phase
                     && wanted
                         .moving
                         .as_ref()
