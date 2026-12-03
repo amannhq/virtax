@@ -583,6 +583,7 @@ impl Nodes {
         let Some((recorded, recorded_applies)) = recorded else {
             return;
         };
+        let applies = applies.filter(|_| crate::rules::all_run(&state, crate::BUILD));
         let applies_known = applies.is_none() || recorded_applies == applies;
         if !leading || (recorded == Some(build) && applies_known) {
             return;
