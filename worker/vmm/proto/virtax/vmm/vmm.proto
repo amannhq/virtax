@@ -71,6 +71,8 @@ message AsBuilt {
   bool reporting = 6;
   // Each disk's device, by the block's name, and its count of queues.
   repeated BlockQueues blocks = 7;
+  // The name of the assets the machine sees, when it has any.
+  optional string assets = 8;
 }
 
 message BlockQueues {
