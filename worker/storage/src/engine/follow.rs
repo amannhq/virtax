@@ -220,6 +220,21 @@ impl Engine {
         }
         let _opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
         let started = Instant::now();
+        let slot = self.slot(volume)?;
+        let mut slot = slot.lock().map_err(|_| EngineError::Stopped)?;
+        if let Some(disk) = slot.as_ref() {
+            if disk
+                .chain()
+                .live
+                .as_ref()
+                .is_some_and(|live| live.name == tail.live)
+            {
+                return Ok(Arc::clone(disk));
+            }
+            return Err(EngineError::Invalid(format!(
+                "volume {volume} is open here already"
+            )));
+        }
         let follower =
             self.followers().get(volume).cloned().ok_or_else(|| {
                 EngineError::Invalid(format!("volume {volume} is not followed here"))
@@ -230,33 +245,16 @@ impl Engine {
                 follower.live, tail.live
             )));
         }
-        let slot = self.slot(volume)?;
-        let mut slot = slot.lock().map_err(|_| EngineError::Stopped)?;
-        if slot.is_some() {
-            return Err(EngineError::Invalid(format!(
-                "volume {volume} is open here already"
-            )));
-        }
         let mut guard = follower.state();
         let following: &mut Following = &mut guard;
-        let caught = {
-            let pooled = Pooled {
-                places: &following.log,
-                segment: self.shared.segment,
-            };
-            let stopped = following.replay.up_to(&pooled, tail.end)?;
-            stopped == Stopped::Caught && following.replay.seq == tail.seq
-        };
-        if !caught || following.frozen.iter().any(Option::is_none) {
-            let (_, segments) = self.shared.cluster.volume(volume)?;
-            for (at, name) in follower.frozen.iter().enumerate() {
-                if following.frozen[at].is_none() {
-                    following.frozen[at] = Some(self.frozen_layer(name, &segments)?);
-                }
+        let (_, segments) = self.shared.cluster.volume(volume)?;
+        for (at, name) in follower.frozen.iter().enumerate() {
+            if following.frozen[at].is_none() {
+                following.frozen[at] = Some(self.frozen_layer(name, &segments)?);
             }
-            self.learn(&tail.live, following, &segments)?;
-            self.catch_up(&tail.live, following, Some(tail.end), &segments)?;
         }
+        self.learn(&tail.live, following, &segments)?;
+        self.catch_up(&tail.live, following, Some(tail.end), &segments)?;
         if following.replay.seq != tail.seq || following.replay.at < tail.end {
             return Err(EngineError::Invalid(format!(
                 "the pool has live layer {} of volume {volume} up to batch {} at {}, and the worker it left wrote up to batch {} at {}",

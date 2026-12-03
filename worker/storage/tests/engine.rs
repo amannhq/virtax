@@ -3251,6 +3251,9 @@ mod grouped;
 #[path = "engine/starved.rs"]
 mod starved;
 
+#[path = "engine/follow.rs"]
+mod follow;
+
 struct LosingGivenBack {
     inner: Arc<View>,
     losing: Arc<AtomicBool>,

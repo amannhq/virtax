@@ -200,6 +200,10 @@ enum Failed {
     Engine(#[from] EngineError),
     #[error("the host module's storage device refused")]
     Module(#[source] std::io::Error),
+    #[error(
+        "volume {volume} still takes requests: {rings} of its queues run, and it is let go only once its vmm has stopped them"
+    )]
+    Serving { volume: VolumeName, rings: usize },
 }
 
 pub struct Orders {
@@ -362,7 +366,21 @@ impl Orders {
                 self.engine.freeze(volume, live.clone())?;
             }
             Job::Release(volume) => {
+                let serving = || -> Result<(), Failed> {
+                    match self.blocks.rings(volume) {
+                        0 => Ok(()),
+                        rings => Err(Failed::Serving {
+                            volume: volume.clone(),
+                            rings,
+                        }),
+                    }
+                };
+                serving()?;
                 let released = self.engine.release(volume, RELEASING)?;
+                if let Err(still) = serving() {
+                    self.engine.resume(volume)?;
+                    return Err(still);
+                }
                 self.link.tell(Told::Released(released));
             }
             Job::Resume(volume) => {

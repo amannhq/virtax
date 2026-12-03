@@ -11,19 +11,36 @@ struct Held {
 }
 
 /// The machine's memory as the storage server maps it from its vmm: let go at
-/// once when the vmm is gone, whatever is still in flight.
+/// once when the vmm is gone, whatever is still in flight. It also counts the
+/// queues that run on it: a volume whose queues run takes requests.
 #[derive(Default)]
-pub struct Mapped(Mutex<Held>);
+pub struct Mapped {
+    held: Mutex<Held>,
+    rings: std::sync::atomic::AtomicUsize,
+}
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Mapped {
+    /// How many of the device's queues run now, taking requests.
+    pub fn rings(&self) -> usize {
+        self.rings.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(super) fn ring_started(&self) {
+        self.rings.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn ring_stopped(&self) {
+        self.rings.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Keeps the memory the vmm gave, to let go of later; says false when the
     /// vmm is gone already, and the memory is let go of at once.
     pub(super) fn hold(&self, memory: Arc<GuestMemoryMmap>) -> bool {
-        let mut held = locked(&self.0);
+        let mut held = locked(&self.held);
         if held.gone {
             drop(held);
             replace(&memory);
@@ -38,7 +55,7 @@ impl Mapped {
     /// A request still in flight reads and writes that memory of its own.
     pub fn let_go(&self) {
         let memory = {
-            let mut held = locked(&self.0);
+            let mut held = locked(&self.held);
             held.gone = true;
             held.memory.clone()
         };

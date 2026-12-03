@@ -251,6 +251,14 @@ impl Blocks {
         }
     }
 
+    /// How many queues of `volume`'s vmm run now, taking requests: none
+    /// when no vmm has it.
+    pub fn rings(&self, volume: &VolumeName) -> usize {
+        locked(&self.inner.attached)
+            .get(volume)
+            .map_or(0, |attachment| attachment.ending.mapped.rings())
+    }
+
     pub fn let_go(&self, volume: &VolumeName) {
         let attachment = locked(&self.inner.attached).remove(volume);
         if let Some(attachment) = attachment {
