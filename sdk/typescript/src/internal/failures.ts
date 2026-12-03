@@ -163,6 +163,7 @@ const known = new Set([
   "disk-in-use",
   "disk-frozen",
   "disk-held-by-point",
+  "disk-not-let-go",
   "not-ready",
   "point-failed",
   "wrong-phase",

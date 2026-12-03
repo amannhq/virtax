@@ -63,6 +63,26 @@ test("a failure's detail message named by the server gives its code", async () =
   expect((error as VirtaxError).failure).toEqual({ class: "conflict", code: "disk-held-by-point", disk: "dsk_d1", point: "pnt_p1", message: "a point still has the disk" });
 });
 
+test("a disk another worker has not let go of names that worker", async () => {
+  await serve({
+    "Machine.Plug": () => {
+      throw new Failed("conflict", "another worker has not let the disk go yet", { disk: "dsk_d1", worker: "worker-1" }, "virtax.machine.DiskNotLetGo");
+    },
+  });
+  const machines = (await client()).machine;
+  const error = await machines
+    .addDevice("mch_m1", machines.device.block({ disk: "dsk_d1", name: "extra" }))
+    .catch((caught: unknown) => caught);
+  expect(failed(error, "conflict")).toBe(true);
+  expect((error as VirtaxError).failure).toEqual({
+    class: "conflict",
+    code: "disk-not-let-go",
+    disk: "dsk_d1",
+    worker: "worker-1",
+    message: "another worker has not let the disk go yet",
+  });
+});
+
 test("a failure without details takes its code from its reason", async () => {
   await serve({
     "Machine.Wake": () => {

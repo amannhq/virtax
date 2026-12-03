@@ -26,6 +26,7 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "disk-in-use"; disk: DiskId; machine: MachineId }
   | { class: "conflict"; code: "disk-frozen"; disk: DiskId }
   | { class: "conflict"; code: "disk-held-by-point"; disk: DiskId; point: PointId }
+  | { class: "conflict"; code: "disk-not-let-go"; disk: DiskId; worker: NodeName }
   | { class: "conflict"; code: "not-ready"; disk?: DiskId; point?: PointId }
   | { class: "conflict"; code: "point-failed"; point: PointId; why: string }
   | { class: "conflict"; code: "wrong-phase"; phase: Phase }

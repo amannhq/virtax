@@ -553,3 +553,165 @@ fn a_block_another_worker_still_has_open_is_not_plugged_until_it_lets_it_go() {
     done(apply(&mut state, plug()));
     assert_eq!(state.volumes[d2].held.as_deref(), Some("w1"));
 }
+
+/// The machine m1 running on w1, with the disk d2 plugged into it as block
+/// "extra": open and held on w1, nothing of its live layer in the pool yet.
+fn plugged() -> proto::State {
+    let mut state = moving();
+    state.machines[0].moving = None;
+    done(apply(
+        &mut state,
+        change(Change::CreateDisk(proto::CreateDisk {
+            id: String::from("d2"),
+            made: None,
+            size: 1 << 26,
+            described: None,
+            live: String::from("d2-live"),
+            base: String::from("d2-base"),
+        })),
+    ));
+    done(apply(
+        &mut state,
+        change(Change::Reported(proto::Reported {
+            reported: Some(Reported::Ready(proto::ReadyDisk {
+                disk: String::from("d2"),
+                size: 0,
+                says: None,
+            })),
+            ..Default::default()
+        })),
+    ));
+    done(apply(&mut state, plug_d2()));
+    state
+}
+
+fn plug_d2() -> proto::Change {
+    change(Change::PlugDevice(proto::PlugDevice {
+        machine: String::from("m1"),
+        device: Some(proto::NewDevice {
+            kind: Some(proto::new_device::Kind::Block(model::BlockDevice {
+                name: String::from("extra"),
+                disk: String::from("d2"),
+                ..Default::default()
+            })),
+        }),
+    }))
+}
+
+fn volume_of<'a>(state: &'a proto::State, name: &str) -> &'a proto::Volume {
+    state
+        .volumes
+        .iter()
+        .find(|volume| volume.name == name)
+        .expect("the volume")
+}
+
+fn dropped(state: &mut proto::State, by: &str, sequence: u64, volume: &str) {
+    done(apply(
+        state,
+        report(
+            by,
+            sequence,
+            Reported::Dropped(proto::reported::Dropped {
+                node: String::from(by),
+                volumes: vec![String::from(volume)],
+            }),
+        ),
+    ));
+}
+
+#[test]
+fn an_unplugged_disk_stays_held_by_its_worker_until_it_lets_it_go_and_no_other_worker_has_it_before()
+ {
+    let mut state = plugged();
+    done(apply(
+        &mut state,
+        change(Change::UnplugDevice(proto::UnplugDevice {
+            machine: String::from("m1"),
+            name: String::from("extra"),
+        })),
+    ));
+    let d2 = volume_of(&state, "d2");
+    assert_eq!(
+        (d2.open.as_deref(), d2.held.as_deref()),
+        (None, Some("w1")),
+        "open goes, held stays until w1 lets it go"
+    );
+    done(apply(
+        &mut state,
+        change(Change::MoveMachine(proto::MoveMachine {
+            machine: String::from("m1"),
+            to: String::from("w2"),
+            held_still_at_most: None,
+        })),
+    ));
+    done(apply(&mut state, change(Change::Switch(switch(&[7, 9])))));
+    assert_eq!(state.machines[0].on.as_deref(), Some("w2"));
+    let before = state.clone();
+    let outcome = apply(&mut state, plug_d2());
+    assert!(
+        matches!(&outcome, Outcome::Refused(refusal) if refusal.detail_type == "virtax.machine.DiskNotLetGo"),
+        "not plugged on w2 while w1 still has it: {outcome:?}"
+    );
+    assert_eq!(state, before);
+    dropped(&mut state, "w1", 3, "d2");
+    done(apply(&mut state, plug_d2()));
+    let d2 = volume_of(&state, "d2");
+    assert_eq!(
+        (d2.open.as_deref(), d2.held.as_deref()),
+        (Some("w2"), Some("w2"))
+    );
+}
+
+/// A disk its worker still holds after its machine stopped may still have
+/// writes not in the pool: a copy freezes its live layer as it is, under the
+/// name that worker writes it by, and never renames it; the copy is ready
+/// only once that layer is whole.
+#[test]
+fn a_disk_still_held_after_its_machine_stopped_is_frozen_for_a_copy_never_renamed() {
+    let mut state = plugged();
+    done(apply(
+        &mut state,
+        report(
+            "w1",
+            3,
+            Reported::Transition(proto::Transition {
+                machine: String::from("m1"),
+                to: Phase::Stopped as i32,
+                on: String::new(),
+            }),
+        ),
+    ));
+    let d2 = volume_of(&state, "d2");
+    assert_eq!((d2.open.as_deref(), d2.held.as_deref()), (None, Some("w1")));
+    let copied = done(apply(
+        &mut state,
+        change(Change::CopyDisk(proto::CopyDisk {
+            id: String::from("c1"),
+            made: None,
+            disk: String::from("d2"),
+            described: None,
+            live: String::from("c1-live"),
+            source_live: String::from("d2-next"),
+        })),
+    ));
+    let copy: model::Disk = copied.decode().unwrap();
+    assert!(
+        !copy.ready,
+        "not ready while w1 may still write the layer it copies"
+    );
+    let chain: Vec<(String, Is)> = volume_of(&state, "d2")
+        .chain
+        .iter()
+        .map(|layer| (layer.layer.clone(), layer.is()))
+        .collect();
+    assert!(
+        chain.contains(&(String::from("d2-live"), Is::Frozen)),
+        "the layer w1 writes is frozen as it is: {chain:?}"
+    );
+    assert_eq!(
+        chain.last(),
+        Some(&(String::from("d2-next"), Is::Live)),
+        "{chain:?}"
+    );
+}
