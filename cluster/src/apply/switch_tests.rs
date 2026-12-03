@@ -323,6 +323,39 @@ fn a_switch_that_arrives_after_its_move_was_called_off_is_refused_and_changes_no
 }
 
 #[test]
+fn a_call_off_that_reaches_the_cluster_after_the_switch_was_agreed_is_refused_and_changes_nothing()
+{
+    let mut state = moving();
+    done(apply(&mut state, change(Change::Switch(switch(&[7, 9])))));
+    let switched = state.clone();
+    let outcome = apply(
+        &mut state,
+        report(
+            "w1",
+            3,
+            Reported::Stayed(proto::reported::Stayed {
+                machine: String::from("m1"),
+                why: String::from("the cluster refused its switch"),
+                doing: proto::Doing::Move as i32,
+                ..Default::default()
+            }),
+        ),
+    );
+    let Outcome::Refused(refusal) = outcome else {
+        panic!("a late call-off from the worker the machine left is agreed: {outcome:?}");
+    };
+    assert_eq!(refusal.detail_type, "virtax.cluster.NotItsWorker");
+    let mut without_reports = state.clone();
+    without_reports.reported.clone_from(&switched.reported);
+    assert!(
+        without_reports == switched,
+        "the machine that moved keeps its record: no call-off is written on it"
+    );
+    assert_eq!(state.machines[0].called_off, None);
+    assert!(!state.called_off.contains_key("m1"));
+}
+
+#[test]
 fn after_the_switch_the_worker_it_left_reports_of_the_machine_no_more() {
     let mut state = moving();
     done(apply(&mut state, change(Change::Switch(switch(&[7, 9])))));
