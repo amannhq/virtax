@@ -69,6 +69,9 @@ const STILL_AFTER: Duration = Duration::from_secs(10);
 const STILL_AT_MOST: Duration = Duration::from_secs(1);
 /// How many of its last switches a worker counts on for the rest of the next.
 const SWITCH_RESTS: usize = 8;
+/// The longest rest a worker reads back before it knows its configuration's
+/// stillAtMost, which then drops any longer.
+const STILL_AT_MOST_KEPT: Duration = Duration::from_secs(10);
 /// The longest a stop waits for the work that holds a machine still, whatever
 /// span a move asked for: below the 60 s a worker's installed unit gives its
 /// program to stop.
@@ -583,7 +586,7 @@ struct Shared<C, P> {
     /// again failed, or their work ended with them slowed. Each machine's
     /// next look asks its vmm again until it answers.
     maybe_slowed: Mutex<BTreeSet<MachineId>>,
-    /// This worker's last healthy rounds' rates into each worker, unslowed:
+    /// This worker's last healthy round 0s' rates into each worker, unslowed:
     /// what a move's round 0 into that worker is judged against.
     recent_rates: Mutex<BTreeMap<NodeName, std::collections::VecDeque<f64>>>,
     move_connections: virtax_cluster::configuration::MoveConnections,
@@ -756,6 +759,11 @@ struct Hand<C, P> {
     /// rounds, while it is slowed: it runs freely again on every way out, and
     /// a way out that fails leaves it to the machine's next look.
     slowed: Option<MachineId>,
+    /// How many times this move's stalled rounds were sent again, and how
+    /// many times its rounds went on fresh connections after a sick round:
+    /// each has its own allowance.
+    stalls: u32,
+    fresh: u32,
 }
 
 fn raft_position(triggered: Option<&crate::triggers::Triggered>, at: u64) -> i64 {
@@ -794,7 +802,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .unwrap_or(straight::SWITCH_FIXED)
     }
 
-    /// The median of this worker's last healthy rounds' rates into `to`.
+    /// The median of this worker's last healthy round 0s' rates into `to`.
     fn recent_rate(&self, to: &NodeName) -> Option<f64> {
         let rates = lock(&self.recent_rates);
         let mut sorted: Vec<f64> = rates.get(to)?.iter().copied().collect();
@@ -802,7 +810,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         sorted.get(sorted.len().saturating_sub(1) / 2).copied()
     }
 
-    /// Counts one more healthy round's rate into `to`.
+    /// Counts one more healthy round 0's rate into `to`.
     fn count_rate(&self, to: &NodeName, rate: f64) {
         let mut rates = lock(&self.recent_rates);
         let kept = rates.entry(to.clone()).or_default();
@@ -815,6 +823,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// Counts one more switch's rest, and keeps the rests beside the held
     /// record, for the first move after this worker starts again.
     fn switched(&self, rest: Duration) {
+        if rest.is_zero() || rest >= self.still_at_most {
+            tracing::warn!(
+                rest_us = rest.as_micros(),
+                "a switch's rest out of range is not counted"
+            );
+            return;
+        }
         let mut rests = lock(&self.switch_rests);
         rests.push_back(rest);
         while rests.len() > SWITCH_RESTS {
@@ -883,6 +898,29 @@ fn found_running(
     }
 }
 
+/// The rests a worker kept, read back at its start: those between nothing
+/// and `below`, the newest [`SWITCH_RESTS`]; a file that cannot be read as
+/// rests is ignored, and entries out of range are dropped, each said.
+fn kept_rests(path: &std::path::Path, below: Duration) -> std::collections::VecDeque<Duration> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return std::collections::VecDeque::new();
+    };
+    let Ok(micros) = serde_json::from_slice::<Vec<u64>>(&bytes) else {
+        tracing::warn!(path = %path.display(), "the kept rests of this worker's switches cannot be read: they are ignored, and the first move counts on the constant rest");
+        return std::collections::VecDeque::new();
+    };
+    let all = micros.len();
+    let kept: Vec<Duration> = micros
+        .into_iter()
+        .map(Duration::from_micros)
+        .filter(|rest| !rest.is_zero() && *rest < below)
+        .collect();
+    if kept.len() < all {
+        tracing::warn!(path = %path.display(), dropped = all - kept.len(), "kept rests of this worker's switches out of range are dropped");
+    }
+    kept.into_iter().rev().take(SWITCH_RESTS).rev().collect()
+}
+
 /// Where a worker keeps the rests of its last switches: beside its held
 /// record.
 fn rests_path(held: &std::path::Path) -> PathBuf {
@@ -914,7 +952,7 @@ fn freely(marks: &Mutex<BTreeSet<MachineId>>, id: &MachineId) {
 /// Lets the processors of the machine in a vmm found again run freely: a
 /// worker that slowed it for a move and stopped, or whose work for it was cut,
 /// may have left it slowed, and the vmm's throttle goes on until told.
-async fn run_freely(orders: &mut Orders, id: &MachineId) {
+async fn run_freely(orders: &mut Orders, id: &MachineId, marks: &Mutex<BTreeSet<MachineId>>) {
     match orders.throttle(vmm::ThrottleRequest { share: 1.0 }).await {
         Ok(_) => tracing::debug!(%id, "a machine found again runs freely"),
         Err(status)
@@ -922,9 +960,7 @@ async fn run_freely(orders: &mut Orders, id: &MachineId) {
                 status.code(),
                 tonic::Code::Unimplemented | tonic::Code::FailedPrecondition
             ) => {}
-        Err(status) => {
-            tracing::warn!(%id, "a machine found again may still be slowed: {}", status.message())
-        }
+        Err(status) => maybe_slowed(marks, id, status.message()),
     }
 }
 
@@ -944,7 +980,7 @@ async fn found_again<C: Cluster, P: Processes>(
     let mut orders = crate::vmm::orders(&socket);
     match holding(&mut orders).await {
         Ok(Holding::Machine(held, phase, has, boots, _)) if held == *id => {
-            run_freely(&mut orders, id).await;
+            run_freely(&mut orders, id, &shared.maybe_slowed).await;
             Some(found_running(socket, orders, phase, has, boots))
         }
         Ok(_) | Err(_) => None,
@@ -1072,17 +1108,7 @@ async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
 impl<C: Cluster, P: Processes> Worker<C, P> {
     pub fn new(parts: Parts<C, P>) -> anyhow::Result<Self> {
         let held = Held::load(&parts.paths.held)?;
-        let rests: std::collections::VecDeque<Duration> =
-            std::fs::read(rests_path(&parts.paths.held))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Vec<u64>>(&bytes).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .rev()
-                .take(SWITCH_RESTS)
-                .rev()
-                .map(Duration::from_micros)
-                .collect();
+        let rests = kept_rests(&rests_path(&parts.paths.held), STILL_AT_MOST_KEPT);
         let (wake, woken) = tokio::sync::mpsc::unbounded_channel();
         Ok(Self {
             shared: Arc::new(Shared {
@@ -1178,6 +1204,20 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let shared = self.shared_mut();
         shared.still = still.unwrap_or(straight::STILL);
         shared.still_at_most = at_most.unwrap_or(STILL_AT_MOST);
+        let at_most = shared.still_at_most;
+        let rests = shared
+            .switch_rests
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let before = rests.len();
+        rests.retain(|rest| *rest < at_most);
+        if rests.len() < before {
+            tracing::warn!(
+                dropped = before - rests.len(),
+                at_most_ms = at_most.as_millis(),
+                "kept rests of this worker's switches longer than a machine may be held still are dropped"
+            );
+        }
         self
     }
 
@@ -1623,7 +1663,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             Ok(Holding::Machine(id, phase, has, boots, _)) => {
                 tracing::info!(%id, %phase, socket = %socket.display(), "found a machine running");
-                run_freely(&mut orders, &id).await;
+                run_freely(&mut orders, &id, &self.shared.maybe_slowed).await;
                 self.shared.attach_vmm_telemetry(&socket, orders.clone());
                 self.shared.sockets_insert(&id, &socket);
                 let slot = self.slots.entry(id).or_default();
@@ -1822,6 +1862,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             attempt: String::new(),
             again: 0,
             slowed: None,
+            stalls: 0,
+            fresh: 0,
         };
         let (id, state) = (id.clone(), Arc::clone(state));
         slot.busy = Some(tokio::spawn(async move {
@@ -6323,7 +6365,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 match sending {
                     Ok(sent) => break sent,
                     Err(error)
-                        if error.is::<straight::Stalled>() && self.again < straight::MOST_AGAIN =>
+                        if error.is::<straight::Stalled>()
+                            && self.stalls < straight::MOST_AGAIN =>
                     {
                         let why = format!("round {round} stalled: {error:#}");
                         peers = match self.fresh_connections(id, to, &why) {
@@ -6331,6 +6374,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                             Err(cannot) => return Err(error.context(format!("{cannot:#}"))),
                         };
                         ending.excuse(round_began.elapsed());
+                        self.stalls += 1;
                     }
                     Err(error) => {
                         return Err(error.context(format!(
@@ -6349,7 +6393,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let rest = self.switch_rest();
             let next_of = match switching {
                 Some(why) => {
-                    if straight::still_ends(left, ending.healthy(), straight::budget(still, rest)) {
+                    if straight::still_ends(
+                        left,
+                        ending.waiting_rate(),
+                        straight::budget(still, rest),
+                    ) {
                         straight::Next::Switch(why)
                     } else {
                         tracing::info!(%id, %to, round, left_bytes = left, "a round sent while the switch waited left more than the end allows: the rounds go on as before");
@@ -6372,7 +6420,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     Instant::now(),
                 ),
             };
-            if ending.counted() && share >= 1.0 {
+            if round == 0 && ending.counted() && share >= 1.0 {
                 self.count_rate(to, sent.rate());
             }
             let next = next_of;
@@ -6415,10 +6463,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         "round {round} ran at {:.0} MB/s, far below the rounds before it or the recent rounds into {to}",
                         sent.rate() / 1e6
                     );
-                    match self.fresh_connections(id, to, &why) {
-                        Ok(fresh) => peers = fresh,
-                        Err(cannot) => {
-                            tracing::info!(%id, %to, round, "a sick round is followed by one more round on the same connections: {cannot:#}")
+                    if self.fresh >= straight::MOST_FRESH {
+                        tracing::info!(%id, %to, round, "a sick round is followed by one more round on the same connections: its rounds went on fresh connections {} times already", self.fresh);
+                    } else {
+                        match self.fresh_connections(id, to, &why) {
+                            Ok(fresh) => {
+                                self.fresh += 1;
+                                peers = fresh;
+                            }
+                            Err(cannot) => {
+                                tracing::info!(%id, %to, round, "a sick round is followed by one more round on the same connections: {cannot:#}")
+                            }
                         }
                     }
                     before = Some(left);
@@ -6553,10 +6608,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         to: &NodeName,
         why: &str,
     ) -> anyhow::Result<Vec<crate::peers::Client>> {
-        if self.again >= straight::MOST_AGAIN {
+        if self.again >= straight::MOST_AGAIN + straight::MOST_FRESH {
             bail!(
                 "its calls already changed to fresh connections {} times",
-                straight::MOST_AGAIN
+                self.again
             );
         }
         let first = self
@@ -6620,7 +6675,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .await
         {
             Ok(_) => freely(&self.shared.maybe_slowed, id),
-            Err(status) if status.code() == tonic::Code::FailedPrecondition => {
+            Err(status)
+                if matches!(
+                    status.code(),
+                    tonic::Code::FailedPrecondition | tonic::Code::Unimplemented
+                ) =>
+            {
                 freely(&self.shared.maybe_slowed, id);
             }
             Err(status) => maybe_slowed(&self.shared.maybe_slowed, id, status.message()),
@@ -6719,6 +6779,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Some(still) => still.may_end()?,
             None => self.shared.gate.may_end()?,
         }
+        if lock(&self.shared.maybe_slowed).remove(id) {
+            tracing::info!(%id, "a machine marked as maybe slowed is given up: the mark goes with it");
+        }
+        waiting::over(id, waiting::Source::Slowed);
         if matches!(leaving, Leaving::Leaves) {
             waiting::forget(id);
         }

@@ -67,6 +67,8 @@ fn hand_over(worker: &Worker<Local, FakeProcesses>, socket: &Path) -> Hand<Local
         attempt: String::new(),
         again: 0,
         slowed: None,
+        stalls: 0,
+        fresh: 0,
     }
 }
 
@@ -230,4 +232,72 @@ async fn a_worker_keeps_its_last_healthy_round_rates_into_each_worker() {
         Some(950e6),
         "only the last few count: the old slow one is gone"
     );
+}
+
+/// A fake vmm served for a machine named `slowed`, as a worker finds it again.
+async fn found(worker: &Worker<Local, FakeProcesses>, socket: &Path) -> Option<Running> {
+    let id = MachineId::from("slowed");
+    worker.shared.sockets_insert(&id, socket);
+    found_again(&worker.shared, &id).await
+}
+
+#[tokio::test]
+async fn a_machine_found_again_whose_vmm_does_not_let_it_run_freely_is_marked() {
+    let directory = tempfile::tempdir().unwrap();
+    let (worker, processes, socket) = served(directory.path()).await;
+    refuse_freeing(&processes, true);
+    let running = found(&worker, &socket).await;
+    assert!(running.is_some(), "the machine is found again");
+    let id = MachineId::from("slowed");
+    assert!(
+        lock(&worker.shared.maybe_slowed).contains(&id),
+        "a worker that restarted mid-move and cannot free the machine marks it, for its next look"
+    );
+    assert!(crate::waiting::reason(&id, crate::waiting::Source::Slowed).is_some());
+    refuse_freeing(&processes, false);
+    let mut hand = hand_over(&worker, &socket);
+    hand.free_if_slowed(&id).await;
+    assert!(!lock(&worker.shared.maybe_slowed).contains(&id));
+    assert_eq!(
+        crate::waiting::reason(&id, crate::waiting::Source::Slowed),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_machine_given_up_while_marked_takes_its_mark_and_reason_with_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let (worker, processes, socket) = served(directory.path()).await;
+    let id = MachineId::from("slowed-given-up");
+    let mut hand = hand_over(&worker, &socket);
+    hand.slow(&id, 0.5).await.expect("slowed");
+    refuse_freeing(&processes, true);
+    hand.unslow(&id).await;
+    assert!(lock(&worker.shared.maybe_slowed).contains(&id));
+    hand.give_up_machine(&id, Leaving::Stays)
+        .await
+        .expect("given up");
+    assert!(
+        !lock(&worker.shared.maybe_slowed).contains(&id),
+        "a machine stopped while marked does not keep saying its processors were slowed"
+    );
+    assert_eq!(
+        crate::waiting::reason(&id, crate::waiting::Source::Slowed),
+        None
+    );
+}
+
+#[test]
+fn kept_rests_that_cannot_be_read_are_ignored_and_those_out_of_range_dropped() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("switch-rests.json");
+    std::fs::write(&path, b"not rests").unwrap();
+    assert!(kept_rests(&path, Duration::from_secs(1)).is_empty());
+    std::fs::write(&path, b"[0, 52000, 2000000, 61000, 18446744073709551615]").unwrap();
+    assert_eq!(
+        kept_rests(&path, Duration::from_secs(1)),
+        [Duration::from_millis(52), Duration::from_millis(61)],
+        "nothing, two seconds and the largest number are no rests a switch takes under a second"
+    );
+    assert!(kept_rests(&directory.path().join("none.json"), Duration::from_secs(1)).is_empty());
 }
