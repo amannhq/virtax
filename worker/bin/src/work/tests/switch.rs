@@ -199,6 +199,48 @@ async fn a_machine_the_other_worker_does_not_run_after_its_switch_is_kept_held_s
     assert!(kept.ended, "it is let go once worker-1 runs it");
 }
 
+/// A machine whose switch is agreed and whose worker-1 then says it lost
+/// what was sent (it started again) is sent again, whole, under a fresh
+/// attempt, and runs there; nothing is given up here before it does.
+#[tokio::test]
+async fn a_machine_the_other_worker_lost_after_its_switch_is_sent_again_and_runs_there() {
+    let Handed {
+        state,
+        expected,
+        phases,
+        ..
+    } = hand_over_named("prepared-forgot-once", Some(built())).await;
+    assert_eq!(
+        state.machines[&MachineId::from("prepared-forgot-once")].on,
+        Some("worker-1".into())
+    );
+    assert_eq!(expected.len(), 2, "worker-1 was asked to expect it again");
+    assert_eq!(
+        expected.last(),
+        Some(&None),
+        "the second time, with no vmm built ahead to fit"
+    );
+    let lasts = LASTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(machine, part, _)| machine == "prepared-forgot-once" && *part == 0)
+        .count();
+    assert_eq!(lasts, 2, "its state went twice");
+    assert!(
+        phases.is_empty(),
+        "nothing of it is held here once it runs there"
+    );
+    assert_eq!(
+        crate::waiting::reason(
+            &MachineId::from("prepared-forgot-once"),
+            crate::waiting::Source::Moved
+        ),
+        None,
+        "it waits for nothing any more"
+    );
+}
+
 /// A machine kept held still after its switch, because the worker it moved
 /// to has not run it, keeps its only copy when someone wants it hibernated
 /// meanwhile: nothing is given up until that worker runs it.

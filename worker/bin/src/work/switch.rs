@@ -11,8 +11,8 @@ use anyhow::{Context, anyhow, bail};
 use virtax_vmm as vmm;
 
 use super::{
-    Cluster, Hand, Leaving, MOVING_ON, Phase, Processes, TELLING_RUN, disks, lock, memory_name,
-    redirect, refused, straight,
+    Cluster, EXPECTING, Hand, Leaving, MOVING_ON, Phase, Processes, SENT_AGAIN_AT_MOST,
+    TELLING_RUN, disks, fresh, lock, memory_name, redirect, refused, straight,
 };
 use crate::link::Order;
 use crate::names::*;
@@ -613,9 +613,141 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 
-    async fn tell_run(&self, id: &MachineId, to: &NodeName, at: u64) -> Option<crate::peers::Ran> {
+    /// Sends the machine held still here, whole, to `to` once more, as the
+    /// worker it moved to lost what was sent (it started again after the
+    /// last came): under a fresh attempt, every page it holds in one round,
+    /// then its state saved anew in a last; nothing new is agreed.
+    async fn send_again(&mut self, id: &MachineId, to: &NodeName, why: &str) -> anyhow::Result<()> {
+        crate::waiting::says(
+            id,
+            crate::waiting::Source::Moved,
+            format!("it is sent again to {to}, which lost what was sent ({why})"),
+        );
+        let started = Instant::now();
+        self.attempt = fresh(&id.0);
+        self.again = 0;
+        let mut peer = self
+            .parts
+            .cluster
+            .peer(to)
+            .ok_or_else(|| anyhow!("no client reaches {to}"))?;
+        let answer = tokio::time::timeout(
+            EXPECTING,
+            peer.expect(crate::proto::ExpectRequest {
+                machine: id.0.clone(),
+                from: self.shared.node().0,
+                built: None,
+                attempt: self.attempt.clone(),
+            }),
+        )
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "{to} did not say within {} s that it expects it again",
+                EXPECTING.as_secs()
+            )
+        })?
+        .map_err(|status| anyhow!("{to} does not expect it again: {}", status.message()))?
+        .into_inner();
+        lock(&self.takes).insert(
+            to.clone(),
+            straight::Takes {
+                runs: answer.runs,
+                parts: answer.parts,
+            },
+        );
+        let peers = self.move_clients(peer, to);
+        self.keep_move_peer(id, peers.clone());
+        let held = lock(&self.held)
+            .0
+            .get(id)
+            .cloned()
+            .ok_or_else(|| anyhow!("it has no memory on this worker"))?;
+        let state = self.parts.cluster.state();
+        let memory = self.parts.memory.clone();
+        let mut runs = Vec::new();
+        let mut over = Vec::new();
+        for region in &held.regions {
+            for (from, len) in memory.holds(&region.own)? {
+                runs.push(straight::Run {
+                    at: region.at + from,
+                    len,
+                });
+            }
+            for layer in &region.under {
+                if state.memory.get(layer).is_some_and(|found| found.whole) {
+                    continue;
+                }
+                over.push(layer.0.clone());
+                for (from, len) in memory.holds(layer)? {
+                    runs.push(straight::Run {
+                        at: region.at + from,
+                        len,
+                    });
+                }
+            }
+        }
+        let regions: Vec<(crate::names::RegionName, u64, u64)> = held
+            .regions
+            .iter()
+            .map(|region| (region.name.clone(), region.at, region.size))
+            .collect();
+        let reader = memory.reading(&memory_name(id), &regions)?;
+        let units = straight::units(&runs);
+        let bytes: u64 = units.iter().map(|unit| unit.len).sum();
+        let sent = straight::send_round(
+            &peers,
+            std::sync::Arc::clone(&reader),
+            units,
+            &id.0,
+            0,
+            &over.join(","),
+            self.takes(to).runs,
+            &self.attempt,
+            0,
+        )
+        .await
+        .context("its pages did not reach the worker it moved to again")?;
+        let running = self
+            .running
+            .as_mut()
+            .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
+        let saved = running
+            .orders
+            .save(vmm::SaveRequest {})
+            .await
+            .map_err(refused("save"))?
+            .into_inner();
+        straight::send_last(
+            &peers,
+            reader,
+            Vec::new(),
+            &id.0,
+            saved.bytes,
+            self.takes(to),
+            &self.attempt,
+            0,
+        )
+        .await
+        .context("its state did not reach the worker it moved to again")?;
+        tracing::info!(%id, %to, bytes, sent_bytes = sent.data, took_ms = started.elapsed().as_millis(), "the machine was sent again, whole, to the worker it moved to, which lost what was sent");
+        crate::waiting::says(
+            id,
+            crate::waiting::Source::Moved,
+            super::not_run_there(to, "it was sent again and is asked to run it"),
+        );
+        Ok(())
+    }
+
+    async fn tell_run(
+        &mut self,
+        id: &MachineId,
+        to: &NodeName,
+        at: u64,
+    ) -> Option<crate::peers::Ran> {
         let since = Instant::now();
         let mut gap = Duration::from_millis(50);
+        let mut sent_again = 0;
         loop {
             let Some(mut peer) = self.parts.cluster.peer(to) else {
                 tracing::warn!(%id, %to, "the worker the machine moved to cannot be told to run it");
@@ -636,6 +768,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         ran_us: answer.ran_us,
                         ran_ago_us: answer.ran_ago_us,
                     });
+                }
+                Ok(Err(status))
+                    if status.code() == tonic::Code::NotFound
+                        && sent_again < SENT_AGAIN_AT_MOST =>
+                {
+                    sent_again += 1;
+                    match self.send_again(id, to, status.message()).await {
+                        Ok(()) => continue,
+                        Err(error) => {
+                            tracing::warn!(%id, %to, "the machine is not sent again; it is kept held still here: {error:#}");
+                        }
+                    }
                 }
                 Ok(Err(status)) if since.elapsed() < MOVING_ON => {
                     tracing::warn!(%id, %to, "the worker the machine moved to does not run it yet; it is told again: {}", status.message());
