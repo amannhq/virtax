@@ -112,7 +112,7 @@ fn pages_that_are_all_zeros_are_only_named() {
     let mut bytes = vec![0u8; 4 * 4096];
     bytes[4096] = 1;
     bytes[2 * 4096 + 7] = 2;
-    let pieces = straight::pieces(1 << 20, &bytes);
+    let pieces = straight::pieces(1 << 20, &bytes::Bytes::from(bytes));
     assert_eq!(pieces.len(), 3);
     assert_eq!(
         pieces[0],
@@ -471,4 +471,67 @@ async fn a_round_one_call_of_which_is_refused_ends_at_once_and_lets_the_machines
         "several calls carried the round"
     );
     stop.cancel();
+}
+
+/// How fast a round tells zero pages from the rest and cuts a unit into
+/// pieces: pages a second for a unit of data pages (each page's last byte
+/// set, so the check must read it whole), for one of zeros, and for one
+/// that alternates. Run in release: `cargo test --release -p virtax-worker
+/// --bin virtax-worker -- scanning_speed --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, run by hand in release"]
+fn scanning_speed() {
+    const UNIT: usize = 2 << 20;
+    const UNITS: usize = 256;
+    let page = straight::PAGE as usize;
+    let mut data = vec![0u8; UNIT];
+    for end in (page..=UNIT).step_by(page) {
+        data[end - 1] = 1;
+    }
+    let zeros = vec![0u8; UNIT];
+    let mut mixed = vec![0u8; UNIT];
+    for end in (page..=UNIT).step_by(2 * page) {
+        mixed[end - 1] = 1;
+    }
+    for (what, unit) in [("data", &data), ("zeros", &zeros), ("mixed", &mixed)] {
+        let unit = bytes::Bytes::from(unit.clone());
+        let started = std::time::Instant::now();
+        let mut cut = 0;
+        for at in 0..UNITS {
+            cut += straight::pieces((at * UNIT) as u64, &unit).len();
+        }
+        let took = started.elapsed();
+        let pages = (UNITS * UNIT / page) as f64;
+        println!(
+            "virtax-try: scanning {what}: {:.1} M pages/s, {:.2} GB/s ({cut} pieces)",
+            pages / took.as_secs_f64() / 1e6,
+            (UNITS * UNIT) as f64 / took.as_secs_f64() / 1e9
+        );
+    }
+}
+
+/// A page is told zero only when every byte of it is, wherever in the page
+/// the one byte set lies, and a page's data is the page as it was read.
+#[test]
+fn a_page_with_any_one_byte_set_is_data() {
+    let page = straight::PAGE as usize;
+    for set in [0, 7, 8, 63, 64, 1000, page - 9, page - 1] {
+        let mut bytes = vec![0u8; 2 * page];
+        bytes[page + set] = 0x5a;
+        let pieces = straight::pieces(0, &bytes::Bytes::from(bytes.clone()));
+        assert_eq!(
+            pieces,
+            vec![
+                Piece::Zeros {
+                    at: 0,
+                    len: page as u64
+                },
+                Piece::Data {
+                    at: page as u64,
+                    data: bytes::Bytes::copy_from_slice(&bytes[page..]),
+                },
+            ],
+            "byte {set} of the second page set"
+        );
+    }
 }

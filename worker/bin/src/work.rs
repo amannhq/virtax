@@ -5830,7 +5830,7 @@ async fn lay(
     memory: &Arc<dyn crate::memory::Memory>,
     name: &str,
     at: u64,
-    data: Vec<u8>,
+    data: bytes::Bytes,
     zeros: u64,
 ) -> anyhow::Result<u64> {
     let (memory, name) = (Arc::clone(memory), name.to_owned());

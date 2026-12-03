@@ -38,7 +38,7 @@ fn round_0(over: &str) -> crate::proto::PageChunk {
         machine: "m".into(),
         round: 0,
         at: 0,
-        data: vec![0xab; 4096],
+        data: vec![0xab; 4096].into(),
         zeros: 0,
         over: over.to_owned(),
     }

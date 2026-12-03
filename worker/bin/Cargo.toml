@@ -12,6 +12,7 @@ hickory-proto.workspace = true
 libc.workspace = true
 nix = { workspace = true, features = ["signal", "process", "socket"] }
 prost.workspace = true
+bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
