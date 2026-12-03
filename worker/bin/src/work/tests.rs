@@ -272,6 +272,7 @@ mod refused;
 mod regions;
 mod services;
 mod signed;
+mod slowed;
 mod stocking;
 mod stood_in;
 mod stopping;
@@ -591,6 +592,8 @@ struct Held {
     saves: usize,
     /// The shares its machine's processors were told to run, in order.
     throttles: Vec<f64>,
+    /// Whether it refuses to let its machine's processors run freely again.
+    refuses_freeing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -816,11 +819,13 @@ impl Vmm for FakeVmm {
         &self,
         request: Request<vmm::ThrottleRequest>,
     ) -> Result<Response<vmm::Busy>, Status> {
-        self.0
-            .lock()
-            .unwrap()
-            .throttles
-            .push(request.into_inner().share);
+        let share = request.into_inner().share;
+        let mut held = self.0.lock().unwrap();
+        held.throttles.push(share);
+        if share >= 1.0 && held.refuses_freeing {
+            return Err(Status::unavailable("this vmm does not answer"));
+        }
+        drop(held);
         self.busy()
     }
 
@@ -5591,7 +5596,7 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         still: None,
         attempt: String::new(),
         again: 0,
-        throttled: false,
+        slowed: None,
     };
     hand.bring(None, std::slice::from_ref(&layer))
         .await

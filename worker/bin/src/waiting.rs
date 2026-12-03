@@ -29,6 +29,9 @@ pub enum Source {
     /// A disk's writes wait for what the disk holds in the pool to come
     /// within its bound.
     PoolRoom,
+    /// The machine's processors were slowed for a move and its vmm has not
+    /// yet let them run freely again, though the worker keeps asking.
+    Slowed,
 }
 
 const BETWEEN: &str = "; ";
