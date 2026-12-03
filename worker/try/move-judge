@@ -25,7 +25,8 @@
 # needs: vx (or VX=...), jq, VIRTAX_API and VIRTAX_API_KEY, ssh to both workers.
 # JUDGE_NETWORK (the first network), JUDGE_ONLY (idle disk net heavy), JUDGE_MOVES (20), JUDGE_HEAVY_MOVES (6),
 # JUDGE_WAIT (300 s a move may take), JUDGE_SETTLE (5 s after a move before the machine is read; 20 for heavy),
-# JUDGE_IMAGE (docker.io/library/python:3.12-alpine), JUDGE_KEEP=1, JUDGE_CALLED_OFF=fail.
+# JUDGE_IMAGE (docker.io/library/python:3.12-alpine), JUDGE_KEEP=1, JUDGE_CALLED_OFF=fail,
+# JUDGE_SSH ("worker-0=ubuntu@10.0.0.1 worker-1=..."): where ssh reaches each worker, when not by its node name.
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -56,11 +57,18 @@ now() { date +%s.%N; }
 failed() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >>"$state/failures"; say "FAILURE: $*"; }
 id_of() { cat "$state/$1.id"; }
 on_of() { json machine get "$1" 2>/dev/null | jq -r '.on // "-"'; }
+ssh_to() {
+    local pair
+    for pair in ${JUDGE_SSH:-}; do
+        [ "${pair%%=*}" = "$1" ] && { echo "${pair#*=}"; return; }
+    done
+    echo "$1"
+}
 field() { grep -o "$1=[^ ]*" <<<"$2" | head -1 | cut -d= -f2- | tr -d '"'; }
 
 # The lines of WORKER's log that name machine ID, from SINCE (UTC) on, without colours.
 lines_of() {
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$1" "config=\$(ps -eo args | grep -o '[v]irtax-worker --config [^ ]*' | head -1 | awk '{print \$3}'); [ -n \"\$config\" ] && sudo -n grep -a '$2' \"\$(dirname \"\$config\")/worker.log\"" 2>/dev/null |
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(ps -eo args | grep -o '[v]irtax-worker --config [^ ]*' | head -1 | awk '{print \$3}'); [ -n \"\$config\" ] && sudo -n grep -a '$2' \"\$(dirname \"\$config\")/worker.log\"" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$3" '$1 >= s'
 }
 
@@ -99,7 +107,7 @@ alive() {
 }
 
 address_of() {
-    json machine get "$1" | jq -r '[.nets // [] | .. | strings | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$"))][0] // empty'
+    json machine get "$1" | jq -r '[.. | strings | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$"))][0] // empty'
 }
 
 judge_move() {
@@ -179,6 +187,11 @@ trap cleanup EXIT
 
 network=${JUDGE_NETWORK:-$(json network list | jq -r '(.networks // .)[0].id // empty')}
 [ -n "$network" ] || { say "no network to put the machines on (JUDGE_NETWORK)"; exit 2; }
+say "the machines go on network $network, between $a and $b"
+for worker in "$a" "$b"; do
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$worker")" 'sudo -n true' 2>/dev/null ||
+        { say "cannot read $worker's log: ssh $(ssh_to "$worker") with sudo -n does not work (JUDGE_SSH)"; exit 2; }
+done
 base=$(json disk from-image "$image" --name judge-image | jq -r '.id // empty')
 [ -n "$base" ] || { say "the image disk is not made"; exit 2; }
 "$vx" disk wait "$base" >/dev/null || { say "the image disk is not ready"; exit 2; }
