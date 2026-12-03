@@ -37,7 +37,7 @@
 # a move reader's "differ" WARN in a worker's log, a big disk that does not read back as written, or a writer not seen
 # paused. After damage (DIFFERS, pages differ, a disk that does not read back, a writer that does not go on or is not
 # seen paused) the judge moves nothing more. A called-off move is shown with its reason and is not a
-# failure (JUDGE_CALLED_OFF=fail makes it one). Then everything named judge- is removed (JUDGE_KEEP=1 keeps it);
+# failure (JUDGE_CALLED_OFF=fail makes it one). Then everything the run made is removed, from its own list of ids, never by a name (JUDGE_KEEP=1 keeps it);
 # after ANY failure nothing is removed and the judge's machines are paused, for the failure to be read.
 #
 # usage: move-judge [WORKER_A] [WORKER_B]        (worker-0 and worker-1 unless given)

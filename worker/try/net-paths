@@ -49,8 +49,9 @@
 # Every machine's command stays (its servers, then sleep): a command that ends at once must never be part of it.
 #
 # usage: net-paths [NET_A] [NET_B]        (worker-0 and worker-1 unless given)
-#        net-paths --sweep                 ends a run under way and removes everything labelled virtax.test=net-paths,
-#                                          and the outside servers on NET_OUTSIDE_SSH (the switch for a rollout)
+#        net-paths --sweep                 ends a run under way and removes what the runs on this host made, from each
+#                                          run's own list of ids (never by a name or a label), and the outside servers
+#                                          on NET_OUTSIDE_SSH (the switch for a rollout)
 # needs: vx (or VX=...), jq, python3, curl, ssh, ssh-keygen; NET_IPERF3, an iperf3 binary that runs here and on the
 # outside host (a static one); ssh to both workers, the ingress node and the outside host. It refuses to start beside
 # machines it did not make (alone.sh); what is labelled virtax.beside=yes is not counted.
@@ -92,22 +93,28 @@ if [ "${1:-}" = --sweep ]; then
         rm -f "$f"
     done
     sleep 2
-    labelled() { "$vx" --json "$1" list | jq -r --arg k "$1s" '.[$k][]? | select((.labels // {})["virtax.test"] == "net-paths") | .id'; }
-    for id in $(labelled port); do "$vx" port release "$id" >/dev/null 2>&1 && say "port $id released"; done
-    for id in $(labelled gateway); do "$vx" gateway remove "$id" >/dev/null 2>&1 && say "gateway $id removed"; done
-    for id in $(labelled host); do "$vx" host remove "$id" >/dev/null 2>&1 && say "host $id removed"; done
-    for id in $(labelled machine); do
-        ("$vx" machine stop "$id" --force --wait >/dev/null 2>&1; "$vx" machine remove "$id" >/dev/null 2>&1 && say "machine $id removed") &
-    done
-    wait
-    for id in $(labelled disk); do "$vx" disk remove "$id" >/dev/null 2>&1 && say "disk $id removed"; done
-    for id in $(labelled network); do
-        for _ in 1 2 3 4 5 6; do "$vx" network remove "$id" >/dev/null 2>&1 && { say "network $id removed"; break; }; sleep 5; done
+    # Only what the runs here made, from each run's own list of ids: never by a name or a label.
+    left=0
+    for made in /tmp/net-paths.*/made; do
+        [ -f "$made" ] || continue
+        while read -r kind id <&3; do
+            case $kind in
+            port) "$vx" port release "$id" >/dev/null 2>&1 && say "port $id released" ;;
+            gateway) "$vx" gateway remove "$id" >/dev/null 2>&1 && say "gateway $id removed" ;;
+            host) "$vx" host remove "$id" >/dev/null 2>&1 && say "host $id removed" ;;
+            machine) "$vx" machine stop "$id" --force --wait >/dev/null 2>&1
+                "$vx" machine remove "$id" >/dev/null 2>&1 && say "machine $id removed" ;;
+            disk) sleep 1; "$vx" disk remove "$id" >/dev/null 2>&1 && say "disk $id removed" ;;
+            network) for _ in 1 2 3 4 5 6; do "$vx" network remove "$id" >/dev/null 2>&1 && { say "network $id removed"; break; }; sleep 5; done ;;
+            esac
+        done 3< <(tac "$made")
+        while read -r kind id <&3; do
+            "$vx" --json "$kind" get "$id" >/dev/null 2>&1 && { say "still there: $kind $id"; left=$((left + 1)); }
+        done 3< <(cat "$made")
     done
     ssh -o BatchMode=yes -o ConnectTimeout=10 "${NET_OUTSIDE_SSH:-ctl-0}" 'for d in /tmp/net-paths.*; do [ -f "$d/pids" ] && for p in $(cat "$d/pids"); do kill $p 2>/dev/null; done; rm -rf "$d"; done' </dev/null &&
         say "the outside servers are ended and their directories removed"
-    left=$(for kind in machine disk network port gateway host; do labelled "$kind"; done | wc -l)
-    say "left labelled virtax.test=net-paths: $left"
+    say "left of what the runs here made: $left"
     [ "$left" = 0 ]
     exit
 fi
