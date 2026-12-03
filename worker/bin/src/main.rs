@@ -781,8 +781,14 @@ async fn serve<C: cluster::Cluster>(
             .collect();
         dns::serve(gateway, upstream, cluster.clone(), stop.clone())
     });
+    let move_reader = own.move_reader()?;
     let putting_away = match &own.put_away {
         Some(put_away) => {
+            anyhow::ensure!(
+                virtax_host_module::copies_outside_locks()
+                    .context("the host module's parameters do not read")?,
+                "[own] put_away is set and the loaded host module holds its locks while it copies to the worker: a move, a capture and a hibernation read memory put away only through a module that copies outside its locks"
+            );
             away::settle(put_away, measure::host_memory())?;
             true
         }
@@ -801,7 +807,11 @@ async fn serve<C: cluster::Cluster>(
     let worker = work::Worker::new(work::Parts {
         cluster: cluster.clone(),
         link,
-        memory: Arc::new(memory::Module::new(own.move_reader, own.move_self_check)),
+        memory: Arc::new(memory::Module::new(
+            move_reader,
+            own.move_self_check,
+            putting_away,
+        )),
         processes,
         paths,
         spare: usize::try_from(own.worker().spare)?,

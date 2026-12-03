@@ -44,7 +44,26 @@ fn made(file: &Path, size: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The oldest ABI of the host module a worker that puts memory away runs
+/// on: one whose writes make room themselves and say when the file is full.
+pub const PUT_AWAY_ABI: u32 = 2;
+
+/// Refuses a worker told to put memory away on a host module whose ABI is
+/// older than [`PUT_AWAY_ABI`], naming where it read the module's ABI and
+/// both numbers.
+pub fn refuse_an_older_module(abi: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        abi >= PUT_AWAY_ABI,
+        "[own] put_away is set and the loaded host module speaks ABI {abi} ({}, 1 when it says nothing): putting memory away needs ABI {PUT_AWAY_ABI} or later",
+        virtax_host_module::ABI_PARAMETER
+    );
+    Ok(())
+}
+
 pub fn settle(put_away: &PutAway, memory: u64) -> anyhow::Result<()> {
+    refuse_an_older_module(
+        virtax_host_module::module_abi().context("the host module's ABI does not read")?,
+    )?;
     let control = Control::open().context("the host module's control device does not open")?;
     let held = control
         .held()
@@ -131,5 +150,24 @@ mod tests {
         );
         assert!(put_away(r#"put_away = { file = "/away", size = "lots" }"#).is_err());
         assert!(put_away(r#"put_away = { file = "/away" }"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod abi_tests {
+    use super::*;
+
+    #[test]
+    fn a_worker_puts_memory_away_only_on_a_module_of_abi_2_or_later() {
+        let refused = refuse_an_older_module(1).expect_err("version 1 is refused");
+        let said = refused.to_string();
+        assert!(
+            said.contains(virtax_host_module::ABI_PARAMETER)
+                && said.contains("ABI 1")
+                && said.contains("ABI 2"),
+            "{said}"
+        );
+        refuse_an_older_module(2).expect("version 2");
+        refuse_an_older_module(3).expect("a later version");
     }
 }

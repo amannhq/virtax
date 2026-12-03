@@ -6426,8 +6426,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
             tracing::info!(%id, %to, carried_bytes = carried, written_bytes = written_since, "the last carries what the rounds left and what was written since");
+            let regions: Vec<(RegionName, u64, u64)> = held
+                .regions
+                .iter()
+                .map(|region| (region.name.clone(), region.at, region.size))
+                .collect();
             let reader = memory
-                .reader(&memory_name(id))
+                .reading_last(&memory_name(id), &regions)
                 .context("the machine's memory cannot be read to be sent")?;
             let collected = still.elapsed();
             let (sent, ready_us) = tokio::time::timeout(

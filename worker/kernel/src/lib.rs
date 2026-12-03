@@ -29,7 +29,8 @@ pub const STORAGE: &str = "/dev/virtax-storage";
 pub const PAGE: u64 = 4096;
 
 const COPIES_OUTSIDE_LOCKS: &str = "/sys/module/virtax_host/parameters/copies_outside_locks";
-const ABI: &str = "/sys/module/virtax_host/parameters/abi";
+/// Where the loaded host module says the number of the ABI it speaks.
+pub const ABI_PARAMETER: &str = "/sys/module/virtax_host/parameters/abi";
 
 /// The numbers of the module's ABI this build can use.
 pub const KNOWN_ABIS: &[u32] = &[abi::VERSION];
@@ -37,7 +38,7 @@ pub const KNOWN_ABIS: &[u32] = &[abi::VERSION];
 /// The number of the ABI the loaded host module speaks. A module from
 /// before it said one speaks ABI 1, as does a host with no module loaded.
 pub fn module_abi() -> io::Result<u32> {
-    match std::fs::read_to_string(ABI) {
+    match std::fs::read_to_string(ABI_PARAMETER) {
         Ok(value) => value
             .trim()
             .parse()

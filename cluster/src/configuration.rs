@@ -533,10 +533,9 @@ pub struct Own {
     pub longest: Option<u32>,
     /// How a moving machine's memory is read on this worker: "mapping",
     /// through a mapping of it, or "module", region by region through the
-    /// host module, which the worker refuses for now; "mapping" unless given.
-    /// Read at start.
-    #[serde(default)]
-    pub move_reader: MoveReader,
+    /// host module; "module" unless given when `put_away` is set, "mapping"
+    /// unless given otherwise. Read at start; see [`Own::move_reader`].
+    pub move_reader: Option<MoveReader>,
     /// Whether reads through the host module are checked against a mapping
     /// of the same memory, a sample of pages each read, counted and logged
     /// without ever holding a move up; off unless given, and refused by the
@@ -663,7 +662,29 @@ impl Own {
     pub fn longest(&self) -> u32 {
         self.longest.unwrap_or(8)
     }
+
+    /// How a moving machine's memory is read. With memory put away, a move,
+    /// a capture and a hibernation take a machine's memory whole, what is
+    /// put away included, without bringing it back into memory: only the
+    /// host module reads it so, and a mapping would bring every page put
+    /// away back in.
+    pub fn move_reader(&self) -> Result<MoveReader, MappingPutAway> {
+        match (self.move_reader, &self.put_away) {
+            (Some(MoveReader::Mapping), Some(_)) => Err(MappingPutAway),
+            (Some(reader), _) => Ok(reader),
+            (None, Some(_)) => Ok(MoveReader::Module),
+            (None, None) => Ok(MoveReader::Mapping),
+        }
+    }
 }
+
+/// A worker told to put memory away and to read a moving machine's memory
+/// through a mapping of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "[own] put_away is set and move_reader is \"mapping\": with memory put away, a move, a capture and a hibernation read a machine's memory through the host module, which takes what is put away as it is; a mapping would bring every page put away back into memory. Leave move_reader out or set it to \"module\""
+)]
+pub struct MappingPutAway;
 
 fn everywhere() -> IpAddr {
     IpAddr::V6(Ipv6Addr::UNSPECIFIED)
@@ -937,20 +958,44 @@ mod tests {
         const BASE: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\n\n[own]\nname = \"worker-0\"\nat = \"10.0.0.2\"\n";
         let plain: Configuration = toml::from_str(BASE).unwrap();
         assert_eq!(
-            (plain.own.move_reader, plain.own.move_self_check),
-            (MoveReader::Mapping, false)
+            (plain.own.move_reader(), plain.own.move_self_check),
+            (Ok(MoveReader::Mapping), false)
         );
         let told: Configuration = toml::from_str(&format!(
             "{BASE}move_reader = \"module\"\nmove_self_check = true\n"
         ))
         .unwrap();
         assert_eq!(
-            (told.own.move_reader, told.own.move_self_check),
-            (MoveReader::Module, true)
+            (told.own.move_reader(), told.own.move_self_check),
+            (Ok(MoveReader::Module), true)
         );
         assert!(
             toml::from_str::<Configuration>(&format!("{BASE}move_reader = \"vmm\"\n")).is_err(),
             "a reader the worker does not know is refused"
+        );
+    }
+
+    #[test]
+    fn a_worker_that_puts_memory_away_reads_it_through_the_module_and_refuses_a_mapping() {
+        const BASE: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\n\n[own]\nname = \"worker-0\"\nat = \"10.0.0.2\"\n";
+        const AWAY: &str = "[own.put_away]\nfile = \"/var/lib/virtax/away\"\nsize = 1073741824\n";
+        let read = |reader: &str| {
+            toml::from_str::<Configuration>(&format!("{BASE}{reader}{AWAY}"))
+                .unwrap()
+                .own
+                .move_reader()
+        };
+        assert_eq!(read(""), Ok(MoveReader::Module), "the module unless told");
+        assert_eq!(
+            read("move_reader = \"module\"\n"),
+            Ok(MoveReader::Module)
+        );
+        let refused = read("move_reader = \"mapping\"\n");
+        assert_eq!(refused, Err(MappingPutAway));
+        let said = refused.unwrap_err().to_string();
+        assert!(
+            said.contains("put_away") && said.contains("move_reader"),
+            "the reason names both settings: {said}"
         );
     }
 

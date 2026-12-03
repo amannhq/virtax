@@ -87,6 +87,19 @@ pub trait Memory: Send + Sync + 'static {
         self.reader(memory)
     }
 
+    /// The memory of a machine held still, to read what it wrote since the
+    /// last round out of: as [`Memory::reader`] does, unless the worker puts
+    /// memory away, where it is read as [`Memory::reading`] does, so that
+    /// nothing put away since is brought back while the machine waits.
+    fn reading_last(
+        &self,
+        memory: &str,
+        regions: &[(RegionName, u64, u64)],
+    ) -> anyhow::Result<std::sync::Arc<dyn PagesOut>> {
+        let _ = regions;
+        self.reader(memory)
+    }
+
     /// Writes `data` into the memory named `memory` at `at`, through this
     /// worker's own mapping of it: what is written becomes the own layer of
     /// the region that lies there.
@@ -564,6 +577,7 @@ pub struct Module {
     mapped: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Writable>>>,
     reader: MoveReader,
     check: bool,
+    put_away: bool,
 }
 
 pub use virtax_cluster::configuration::MoveReader;
@@ -666,11 +680,14 @@ fn effective(reader: MoveReader, copies_outside_locks: bool) -> MoveReader {
 
 impl Module {
     /// The host module, a moving machine's memory read as `reader` says and,
-    /// with `check`, the module's reads checked against a mapping.
-    pub fn new(reader: MoveReader, check: bool) -> Self {
+    /// with `check`, the module's reads checked against a mapping. With
+    /// `put_away`, a move reads through the module or not at all: a mapping
+    /// would bring every page put away back into memory.
+    pub fn new(reader: MoveReader, check: bool, put_away: bool) -> Self {
         Self {
             reader,
             check,
+            put_away,
             ..Self::default()
         }
     }
@@ -851,6 +868,18 @@ impl Memory for Module {
         Ok(std::sync::Arc::new(Mapped::take(memory)?))
     }
 
+    fn reading_last(
+        &self,
+        memory: &str,
+        regions: &[(RegionName, u64, u64)],
+    ) -> anyhow::Result<std::sync::Arc<dyn PagesOut>> {
+        if self.put_away {
+            self.reading(memory, regions)
+        } else {
+            self.reader(memory)
+        }
+    }
+
     fn reading(
         &self,
         memory: &str,
@@ -869,6 +898,10 @@ impl Memory for Module {
             false
         });
         if effective(self.reader, copies_outside_locks) == MoveReader::Mapping {
+            anyhow::ensure!(
+                !self.put_away,
+                "the loaded host module holds its locks while it copies to the worker, and this worker puts memory away: a moving machine's memory is read through the module or not at all"
+            );
             tracing::warn!(
                 memory,
                 reader = "mapping",
@@ -898,6 +931,10 @@ impl Memory for Module {
                 Ok(std::sync::Arc::new(by_region))
             }
             None => {
+                anyhow::ensure!(
+                    !self.put_away,
+                    "the host module does not read a region, and this worker puts memory away: a moving machine's memory is read through the module or not at all"
+                );
                 tracing::info!(
                     memory,
                     reader = "mapping",
@@ -987,6 +1024,24 @@ mod tests {
         assert_eq!(effective(MoveReader::Mapping, true), MoveReader::Mapping);
         assert_eq!(effective(MoveReader::Mapping, false), MoveReader::Mapping);
         assert_eq!(effective(MoveReader::default(), true), MoveReader::Mapping);
+    }
+
+    #[test]
+    fn a_worker_that_puts_memory_away_never_reads_a_moving_machine_through_a_mapping() {
+        if module::copies_outside_locks().unwrap_or(false) {
+            return;
+        }
+        let regions = [(RegionName::from("region-1"), 0, 8 * PAGE)];
+        let module = Module::new(MoveReader::Module, false, true);
+        let refused = module
+            .reading("no-such-memory", &regions)
+            .err()
+            .expect("no mapping is taken instead of the module");
+        assert!(
+            format!("{refused:#}").contains("through the module or not at all"),
+            "{refused:#}"
+        );
+        assert!(module.reading_last("no-such-memory", &regions).is_err());
     }
 
     #[test]
@@ -1236,7 +1291,7 @@ mod tests {
         let run = std::process::id();
         let memory = format!("selfcheck-{run}");
         let own: MemoryLayerName = format!("selfcheck-own-{run}").into();
-        let module = std::sync::Arc::new(Module::new(MoveReader::Module, true));
+        let module = std::sync::Arc::new(Module::new(MoveReader::Module, true, false));
         let made = module.create(SIZE, &[], &own).expect("the region is made");
         module
             .map(&made.name, &memory, 0)

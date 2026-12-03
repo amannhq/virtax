@@ -454,6 +454,12 @@ impl ClusterSpec {
                         node.name
                     );
                 }
+                if node.move_reader == Some(MoveReader::Mapping) {
+                    bail!(
+                        "worker '{}' sets put_away and move_reader = \"mapping\": a worker that puts memory away reads it for a move through the host module; leave move_reader out or set it to \"module\"",
+                        node.name
+                    );
+                }
             }
             if let Some(target) = &node.storage.target {
                 if target.paths.is_empty() {

@@ -466,7 +466,7 @@ overcommit = 3.5
 put_away = { file = "/var/lib/virtax/put-away", size = "64GiB", keep = "96GiB" }
 longest = 12
 move_way = "pool"
-move_reader = "mapping"
+move_reader = "module"
 move_self_check = false
 scratch = "/mnt/nvme/scratch"
 vmm_assets = "/mnt/nvme/vmm-assets"
@@ -518,7 +518,7 @@ size = "32GiB"
     );
     assert_eq!(w0_cfg.own.longest, Some(12));
     assert_eq!(w0_cfg.own.move_way, MoveWay::Pool);
-    assert_eq!(w0_cfg.own.move_reader, MoveReader::Mapping);
+    assert_eq!(w0_cfg.own.move_reader, Some(MoveReader::Module));
     assert!(!w0_cfg.own.move_self_check);
 
     assert!(!rendered.workers[0].worker_env.contains("--outside"));
@@ -650,6 +650,27 @@ size = "32GiB"
 "#;
     let err = ClusterSpec::parse(zero_put_away).expect_err("put_away.size = 0 must fail");
     assert!(err.to_string().contains("put_away.size"));
+
+    let mapping_put_away = r#"
+[[control]]
+name = "ctl-0"
+ssh = "ubuntu@10.0.0.1"
+at = "10.0.0.1"
+
+[[worker]]
+name = "worker-0"
+ssh = "ubuntu@10.0.0.2"
+at = "10.0.0.2"
+put_away = { file = "/var/lib/virtax/put-away", size = "64GiB" }
+move_reader = "mapping"
+
+[worker.storage.pools.local-file]
+file = "/var/lib/virtax/pool.img"
+size = "32GiB"
+"#;
+    let err = ClusterSpec::parse(mapping_put_away)
+        .expect_err("put_away with move_reader = \"mapping\" must fail");
+    assert!(err.to_string().contains("move_reader"), "{err}");
 
     let bad_header_name = r#"
 [cluster.telemetry]
