@@ -9,6 +9,12 @@ fn raise(to: u32) -> proto::Change {
 #[test]
 fn the_rules_are_raised_from_the_change_on_and_never_lowered_or_raised_to_what_is_agreed() {
     let mut state = proto::State::default();
+    state
+        .control_builds
+        .insert(String::from("ctl-0"), String::from("b"));
+    state
+        .control_applies
+        .insert(String::from("ctl-0"), proto::Applies { from: 1, to: 9 });
     assert_eq!(crate::rules_of(&state), 1);
     let refused = |state: &mut proto::State, to: u32| {
         let before = state.clone();
@@ -27,4 +33,35 @@ fn the_rules_are_raised_from_the_change_on_and_never_lowered_or_raised_to_what_i
     refused(&mut state, 2);
     assert!(matches!(apply(&mut state, raise(4)), Outcome::Done(_)));
     assert_eq!(state.rules, 4);
+}
+
+#[test]
+fn a_raise_past_a_node_the_state_knows_cannot_follow_is_refused_as_it_is_applied() {
+    let mut state = proto::State::default();
+    state
+        .control_builds
+        .insert(String::from("ctl-0"), String::from("b"));
+    state
+        .control_applies
+        .insert(String::from("ctl-0"), proto::Applies { from: 1, to: 2 });
+    apply(
+        &mut state,
+        proto::Change {
+            change: Some(Change::Join(proto::JoinNode {
+                name: String::from("w1"),
+                at: String::from("10.0.0.1"),
+                kind: proto::NodeKind::Worker as i32,
+            })),
+        },
+    );
+    let before = state.clone();
+    let outcome = apply(&mut state, raise(2));
+    assert!(
+        matches!(outcome, Outcome::Refused(_)),
+        "a member that joined in the instant before, and has not said what it applies, is not passed: {outcome:?}"
+    );
+    assert!(state == before);
+    state.members[0].applies = Some(proto::Applies { from: 1, to: 2 });
+    assert!(matches!(apply(&mut state, raise(2)), Outcome::Done(_)));
+    assert_eq!(crate::rules_of(&state), 2);
 }

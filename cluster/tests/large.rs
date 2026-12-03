@@ -115,7 +115,8 @@ async fn propose(cluster: &Cluster, change: Change) -> Position {
 async fn reached(cluster: &Cluster, at: Position) {
     tokio::time::timeout(PATIENCE, cluster.repository().reached(at))
         .await
-        .expect("the change reaches the node in time");
+        .expect("the change reaches the node in time")
+        .expect("the node is not held up");
 }
 
 async fn joined(common: &Common, keep: &Path, at: Ipv4Addr) -> (Up, Up) {

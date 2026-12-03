@@ -188,7 +188,8 @@ async fn raft_metrics_follow_the_log_and_only_the_leader_says_how_far_behind_oth
     let at = propose(&leader.cluster, network("net-0"), None).await;
     tokio::time::timeout(PATIENCE, leader.cluster.repository().reached(at))
         .await
-        .expect("applied in time");
+        .expect("applied in time")
+        .expect("the node is not held up");
     let points = tokio::time::timeout(PATIENCE, async {
         loop {
             let points = collect();

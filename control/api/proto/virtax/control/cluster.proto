@@ -37,6 +37,16 @@ message NotWorker {
 
 message JoinRequest {
   virtax.cluster.Learner node = 1;
+  // The rules the node's build can apply; the first rules only when not
+  // given.
+  optional virtax.cluster.Applies applies = 2;
+}
+
+// The answer to a node that asks to join with a build that could not apply
+// the cluster's changes: it is not let in.
+message CannotFollow {
+  virtax.cluster.Applies applies = 1;
+  uint32 agreed = 2;
 }
 
 message DrainRequest {

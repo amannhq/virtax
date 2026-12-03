@@ -32,7 +32,7 @@ pub use node::{Control, Ingress, Learner, Member, Node, NodeAddress, NodeName, W
 use openraft::BasicNode;
 use openraft::async_runtime::watch::WatchReceiver;
 pub use proposer::{Helds, NotProposed, Proposer, Seen, Usage, Usages, never_proposed};
-pub use repository::{Moves, Repository};
+pub use repository::{Held, Moves, Repository};
 pub use sizes::{LARGEST_CHANGE, LARGEST_MESSAGE};
 
 use crate::proof::NodeProof;

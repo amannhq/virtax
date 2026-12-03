@@ -55,7 +55,11 @@ impl Api {
             })
             .await
             .map_err(|error| failure::not_proposed(&error))?;
-        self.cluster.repository().reached(at).await;
+        self.cluster
+            .repository()
+            .reached(at)
+            .await
+            .map_err(|held| Status::unavailable(held.to_string()))?;
         match outcome {
             Some(Outcome::Done(answer)) => answer
                 .decode::<A>()
