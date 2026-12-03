@@ -7,12 +7,14 @@
 use super::redirect::Toward;
 use super::{Cluster, Hand, Processes};
 use crate::names::*;
-use crate::state::{Change, Machine};
+use crate::state::{Change, Doing, Machine};
 
 impl<C: Cluster, P: Processes> Hand<C, P> {
-    /// Whether `id`, paused here, may be the machine of a switch cut short:
-    /// the cluster has it moving elsewhere, or the storage server says one of
-    /// its disks is let go as it is.
+    /// Whether `id`, paused here, is the machine of a switch cut short: the
+    /// storage server says one of its disks is let go as it is, or it is
+    /// wanted running and the cluster has it moving elsewhere. A machine
+    /// wanted paused that moves is paused by its owner, not by a switch, and
+    /// moves as any machine does.
     pub(super) fn half_switched(&self, id: &MachineId, wanted: &Machine) -> bool {
         let _ = id;
         let node = self.node();
@@ -23,53 +25,63 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .iter()
                 .any(|disk| heard.released.contains_key(&disk.volume))
         });
-        moving_away || released
+        released || (moving_away && wanted.wanted == crate::state::Phase::Running)
     }
 
-    /// Undoes what a switch cut short left: first learns from the cluster
-    /// whether the switch was agreed, by having a report of this worker's
-    /// own agreed and its view reach it. When the machine is on another
-    /// worker now, it is the still copy and nothing is undone: false. Else
-    /// every disk the storage server says is let go is taken back as it was,
-    /// each net's packets come here again, and the other worker is told to
-    /// forget the machine: true, and the machine may run on here.
+    /// Undoes what a switch cut short left: first settles in the cluster
+    /// whether the switch was agreed, by having it agree that the move is
+    /// called off; then exactly one of the two is in its log first. A switch
+    /// the stopped program had already handed to the leader is either before
+    /// it, and the machine is on another worker now: the still copy, nothing
+    /// is undone, false; or after it, and is refused, since the machine moves
+    /// nowhere any more. Then every disk of the machine is taken back as it
+    /// was let go (a Release still under way included; a disk never let go
+    /// is unchanged), each net's packets come here again, and the other
+    /// worker is told to forget it: true, and it may run on here.
     pub(super) async fn undo_half_switch(
         &mut self,
         id: &MachineId,
         wanted: &Machine,
     ) -> anyhow::Result<bool> {
-        self.parts
-            .cluster
-            .decide(Change::Waiting {
-                machine: id.clone(),
-                why: Some(String::from(
-                    "a move of it was cut short: it is taken back here",
-                )),
-            })
-            .await
-            .map_err(|refused| anyhow::anyhow!("the cluster did not hear of it: {refused}"))?;
-        let node = self.node();
-        let on = self
+        let stayed = self
             .parts
             .cluster
-            .state()
-            .machines
-            .get(id)
-            .and_then(|machine| machine.on.clone());
+            .decide(Change::Stayed {
+                machine: id.clone(),
+                why: String::from("a move of it was cut short: it is taken back here"),
+                doing: Doing::Move,
+                point: None,
+            })
+            .await;
+        if let Err(refused) = &stayed {
+            tracing::info!(%id, "the cluster did not take the move's call-off: {refused}; where it has the machine now decides");
+        }
+        let node = self.node();
+        let placed = self.parts.cluster.state().machines.get(id).map(|machine| {
+            (
+                machine.on.clone(),
+                machine.moving.clone().filter(|to| *to != node),
+            )
+        });
+        let (on, moving) = placed.unwrap_or_default();
+        if on.as_ref() == Some(&node)
+            && let Some(to) = moving
+        {
+            anyhow::bail!(
+                "the cluster still has it moving to {to}: its move's call-off is not agreed yet, so nothing is taken back"
+            );
+        }
         if on.as_ref() != Some(&node) {
             tracing::info!(%id, on = ?on, "a machine paused here whose switch was cut short is on another worker now: it is the still copy, and nothing is taken back");
             return Ok(false);
         }
-        let released: Vec<VolumeName> = self.parts.link.heard.read(|heard| {
-            wanted
-                .disks
-                .iter()
-                .map(|disk| disk.volume.clone())
-                .filter(|volume| heard.released.contains_key(volume))
-                .collect()
-        });
-        if !released.is_empty() {
-            self.resume_disks(&released).await?;
+        let disks: Vec<VolumeName> = wanted
+            .disks
+            .iter()
+            .map(|disk| disk.volume.clone())
+            .collect();
+        if !disks.is_empty() {
+            self.resume_disks(&disks).await?;
         }
         for (tap, address) in self.nets_of(id, wanted) {
             if let Err(error) = self.point(id, address, &Toward::Tap(tap)) {
@@ -93,7 +105,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             });
         }
-        tracing::info!(%id, disks = released.len(), "a switch cut short is undone: its disks are taken back and its packets come here; it runs on here");
+        tracing::info!(%id, disks = disks.len(), "a switch cut short is undone: its disks are taken back and its packets come here; it runs on here");
         Ok(true)
     }
 }
