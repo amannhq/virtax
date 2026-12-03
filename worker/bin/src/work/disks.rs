@@ -4,6 +4,11 @@
 //! disks are let go as they are, still live, the other worker reads the
 //! little written since and opens each one from exactly where it was left.
 
+#![expect(
+    dead_code,
+    reason = "the move's call sites come with the switch's next pull request"
+)]
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

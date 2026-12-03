@@ -491,7 +491,7 @@ impl Engine {
                 match through {
                     Some(through) => following.replay.up_to(&pooled, through)?,
                     None => {
-                        following.replay.to_end(&pooled)?;
+                        following.replay.through_end(&pooled)?;
                         Stopped::Caught
                     }
                 }

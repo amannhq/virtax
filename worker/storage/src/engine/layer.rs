@@ -1189,7 +1189,7 @@ impl Replay {
     /// Reads on while the log holds batches that read back whole: up to where
     /// its writer stopped, which it finds by a batch missing in a segment and
     /// in the next.
-    pub fn to_end(&mut self, log: &dyn LogBytes) -> Result<(), StoreError> {
+    pub fn through_end(&mut self, log: &dyn LogBytes) -> Result<(), StoreError> {
         let mut turned = false;
         loop {
             match self.batch(log, None)? {
@@ -1256,7 +1256,7 @@ pub fn replay(
     from: Option<&Checkpoint>,
 ) -> Result<Replayed, StoreError> {
     let mut replay = Replay::starting(layer_tag, store.segment_size(), from);
-    replay.to_end(store)?;
+    replay.through_end(store)?;
     Ok(replay.replayed())
 }
 
