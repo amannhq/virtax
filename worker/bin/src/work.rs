@@ -99,6 +99,19 @@ const SWITCH_AGAIN: Duration = Duration::from_millis(20);
 /// worker to say it has built its vmm ahead, while the machine runs: past
 /// that it switches through a point.
 const PREPARED_WAIT: Duration = Duration::from_secs(1);
+/// The longest a move's rounds go on, once they would end, for this worker's
+/// view to have each of the machine's volumes open here: a view behind the
+/// cluster catches up within it. Past it the switch would be refused, and the
+/// move is called off before the machine is held still.
+#[cfg(not(test))]
+const OPEN_WAIT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const OPEN_WAIT: Duration = Duration::from_secs(1);
+/// How often, and how many times, a machine running here whose view has one
+/// of its volumes open elsewhere or nowhere has its phase reported again, so
+/// that the cluster opens its volumes here as a transition does.
+const HEALING_EVERY: Duration = Duration::from_secs(10);
+const HEALING_TRIES: u32 = 5;
 const ASK_WAITED: Duration = Duration::from_millis(250);
 const LEFT_BEHIND: Duration = Duration::from_secs(3600);
 /// How long a machine whose work failed waits before it is tried again,
@@ -619,8 +632,18 @@ pub struct Worker<C, P> {
     /// The still copies of machines that moved away, and what their workers
     /// were asked: see `still_copies`.
     copies: BTreeMap<MachineId, Copy>,
+    /// Machines running here whose view has a volume of theirs not open here,
+    /// and how often their phase was reported again for it.
+    healing: BTreeMap<MachineId, Healing>,
     #[cfg(test)]
     passes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// How many times a machine's phase was reported again so that its volumes
+/// are open here, and when it may be again.
+struct Healing {
+    tries: u32,
+    next: Instant,
 }
 
 /// The still copy of a machine that moved to `on`.
@@ -1029,6 +1052,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             woken,
             unanswered: BTreeSet::new(),
             copies: BTreeMap::new(),
+            healing: BTreeMap::new(),
             #[cfg(test)]
             passes: Arc::default(),
         })
@@ -1585,6 +1609,53 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         }
     }
 
+    /// Has the phase of each machine that runs or is paused here, with
+    /// nothing working on it and nothing moving it, reported again when its
+    /// view has a volume of it not open here: the cluster then opens its
+    /// volumes here, as any transition does, and the machine can move again.
+    /// Every [`HEALING_EVERY`] at most and [`HEALING_TRIES`] times; past that
+    /// it is said once, as an error, and left until the worker starts again.
+    fn heal_open(&mut self, state: &State, node: &NodeName) {
+        let mut seen = BTreeSet::new();
+        for (id, slot) in &self.slots {
+            let Some(phase) = slot.seen.as_ref().map(|seen| seen.phase) else {
+                continue;
+            };
+            let settled = slot.busy.is_none()
+                && matches!(phase, Phase::Running | Phase::Paused)
+                && state.machines.get(id).is_some_and(|machine| {
+                    machine.on.as_ref() == Some(node)
+                        && machine.moving.is_none()
+                        && machine.phase == phase
+                });
+            if !settled {
+                continue;
+            }
+            let not_open = self.shared.not_open_here(state, id);
+            if not_open.is_empty() {
+                continue;
+            }
+            seen.insert(id.clone());
+            let healing = self.healing.entry(id.clone()).or_insert(Healing {
+                tries: 0,
+                next: Instant::now(),
+            });
+            if healing.tries >= HEALING_TRIES || Instant::now() < healing.next {
+                continue;
+            }
+            healing.tries += 1;
+            healing.next = Instant::now() + HEALING_EVERY;
+            if healing.tries == HEALING_TRIES {
+                tracing::error!(%id, volumes = ?not_open, tries = healing.tries, "the cluster does not have these volumes of a machine running here open here, after its phase was reported again this many times: it cannot move until they are; it is not asked again until this worker starts again");
+            } else {
+                tracing::warn!(%id, volumes = ?not_open, ?phase, try_ = healing.tries, "volumes of a machine running here are not open here in the cluster's view: its phase is reported again, so that they are");
+            }
+            self.shared.report(id, phase);
+        }
+        self.healing
+            .retain(|id, healing| seen.contains(id) || healing.tries >= HEALING_TRIES);
+    }
+
     /// Hands `job` for `id` to a task of the machine's own, with the vmm it
     /// has. The work is woken when the task ends, so that what follows from
     /// it, and what was wanted of the machine meanwhile, is done then; a
@@ -1655,6 +1726,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         lock(&self.shared.expecting).retain(|id, _| !present.contains(id));
         lock(&self.shared.arrivals).retain(|_, arrival| arrival.ran.elapsed() < ARRIVALS);
         let here: BTreeSet<MachineId> = state.here(&node).map(|(id, _)| id.clone()).collect();
+        self.heal_open(&state, &node);
         self.shared
             .parts
             .cluster
@@ -2257,6 +2329,25 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 Arc::clone(&self.telemetry_attached),
             );
         }
+    }
+
+    /// The volumes of machine `id`, as `state` has it, that `state` does not
+    /// have open on this worker.
+    fn not_open_here(&self, state: &State, id: &MachineId) -> Vec<VolumeName> {
+        let node = self.node();
+        state
+            .machines
+            .get(id)
+            .into_iter()
+            .flat_map(|machine| &machine.disks)
+            .filter(|disk| {
+                state
+                    .volumes
+                    .get(&disk.volume)
+                    .is_none_or(|volume| volume.open.as_ref() != Some(&node))
+            })
+            .map(|disk| disk.volume.clone())
+            .collect()
     }
 
     fn report(&self, machine: &MachineId, to: Phase) {
@@ -6170,7 +6261,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     disks_ready = disks.ready();
                     let ended = *would_end.get_or_insert_with(Instant::now);
                     let unprepared = built_ahead && !prepared;
+                    let not_open = self.not_open_here(&self.parts.cluster.state(), id);
+                    if !not_open.is_empty() && ended.elapsed() >= OPEN_WAIT {
+                        bail!(
+                            "its volumes {not_open:?} are not open on this worker in its view of the cluster within {} s of the rounds' end: the switch would be refused, so the move is called off before the machine is held still",
+                            OPEN_WAIT.as_secs()
+                        );
+                    }
                     let waits = match &disks_ready {
+                        _ if !not_open.is_empty() => Some(format!(
+                            "its volumes {not_open:?} are not open on this worker in its view of the cluster yet"
+                        )),
                         Err(waits) if rounds_began.elapsed() < DISKS_READY => Some(waits.clone()),
                         _ if unprepared && ended.elapsed() < PREPARED_WAIT => Some(String::from(
                             "the other worker has not built its vmm ahead yet",

@@ -376,6 +376,13 @@ pub(super) async fn hand_over_shaped(
                     m.held_still_at_most = Some(Duration::from_millis(300));
                 }
             }
+            if name.contains("-not-open")
+                && let Some(volume) = state
+                    .volumes
+                    .get_mut(&VolumeName::from(format!("{name}.root").as_str()))
+            {
+                volume.open = None;
+            }
         })
         .unwrap();
     let asked_to_move = Instant::now();

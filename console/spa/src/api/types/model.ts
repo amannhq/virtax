@@ -1,4 +1,5 @@
 import type { Conflict, Exhausted, Invalid, Missing, Rfc3339 } from "./failures";
+import type { NodeName } from "./cluster";
 import type { AddressBlock, PortNumber, Ports } from "./ingress";
 import type { ImageName } from "./images";
 import type { BlockName, Bytes, MachineAddress, MachineId, NetName, VolumeName } from "./machine";
@@ -132,6 +133,7 @@ export type NoSuchDisk = Missing<"no such disk", { disk: DiskId }>;
 export type NoSuchPoint = Missing<"no such point", { point: PointId }>;
 export type NetworkInUse = Conflict<"machines still have nets on the network", { network: NetworkId }>;
 export type DiskInUse = Conflict<"a machine has the disk as a block", { disk: DiskId; machine: MachineId }>;
+export type DiskNotLetGo = Conflict<"another worker has not let the disk go yet", { disk: DiskId; worker: NodeName }>;
 export type DiskFrozen = Conflict<"a frozen disk can be copied, and no machine can have it as a block", { disk: DiskId }>;
 export type DiskHeld = Conflict<"a point still has the disk", { disk: DiskId; point: PointId }>;
 export type NotReady = Conflict<"it is still being made", { disk: DiskId } | { point: PointId }>;

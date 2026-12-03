@@ -5317,6 +5317,56 @@ impl Bench {
     }
 }
 
+/// A machine running here whose disk the cluster's state does not have open
+/// here is put right by this worker itself: its phase is reported again, and
+/// the disk is open here, with the machine neither stopped nor paused.
+#[tokio::test]
+async fn a_disk_of_a_machine_running_here_not_open_here_is_put_right_without_touching_the_machine()
+{
+    let bench = Bench::new().await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench
+        .local
+        .change(|state| {
+            if let Some(volume) = state.volumes.get_mut(&VolumeName::from("m.root")) {
+                volume.open = None;
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let open = bench.local.state().volumes[&VolumeName::from("m.root")]
+                .open
+                .clone();
+            if open == Some("worker-0".into()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the disk is open here again");
+    assert_eq!(bench.phase("m"), Phase::Running, "the machine runs on");
+    assert!(
+        bench
+            .processes
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .all(|(_, vmm)| vmm
+                .0
+                .lock()
+                .unwrap()
+                .holding
+                .as_ref()
+                .is_none_or(|(_, phase)| *phase == machine::Phase::Running as i32)),
+        "never paused"
+    );
+    bench.end().await;
+}
+
 #[tokio::test]
 async fn a_start_waiting_for_its_disk_holds_up_no_other_machine_and_what_is_wanted_meanwhile_follows()
  {
