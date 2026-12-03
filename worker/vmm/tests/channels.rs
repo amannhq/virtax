@@ -328,11 +328,31 @@ async fn gains_files_into_the_assets_of_a_machine_not_yet_started() {
         let detail: AlreadyThere = failure_detail(&status, "virtax.vmm.AlreadyThere").unwrap();
         assert_eq!(detail.at, taken);
     }
-    let images: Vec<_> = std::fs::read_dir(cache.join("seen"))
+    let mut images: Vec<_> = std::fs::read_dir(cache.join("seen"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
-    assert_eq!(images.len(), 1, "{images:?}");
+    images.sort();
+    let pointers: Vec<_> = std::fs::read_dir(&cache)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "seen")
+        })
+        .collect();
+    let [pointer] = pointers.as_slice() else {
+        panic!("one library is made into assets: {pointers:?}");
+    };
+    let shared = cache.join("seen").join(format!(
+        "{}.assets",
+        std::fs::read_to_string(pointer).unwrap().trim()
+    ));
+    let gained = images.iter().filter(|image| **image != shared).count();
+    assert!(
+        images.contains(&shared) && gained == 1,
+        "the library's own assets stay for every machine that takes them, and the machine's assets with what it gained are kept beside them at once: {images:?}"
+    );
 
     drop(vmm);
     assert!(running.stop().await.success());
