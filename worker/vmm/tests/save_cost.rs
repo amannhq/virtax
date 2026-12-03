@@ -148,7 +148,10 @@ impl storage_server::Storage for Served {
                 .await
                 .expect("the try is set up");
         }
-        Ok(Response::new(AttachAnswer { attached: volume }))
+        Ok(Response::new(AttachAnswer {
+            attached: volume,
+            ..Default::default()
+        }))
     }
 
     async fn detach(
@@ -157,6 +160,7 @@ impl storage_server::Storage for Served {
     ) -> Result<Response<DetachAnswer>, Status> {
         Ok(Response::new(DetachAnswer {
             detached: request.into_inner().volume,
+            ..Default::default()
         }))
     }
 }

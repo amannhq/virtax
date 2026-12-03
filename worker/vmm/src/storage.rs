@@ -127,6 +127,7 @@ impl Drop for Lease {
         let mut client = self.storage.client.clone();
         let request = DetachRequest {
             volume: self.volume.to_string(),
+            attachment: 0,
         };
         match wait(&self.storage.runtime, client.detach(request)) {
             Ok(_) => tracing::debug!(volume = %self.volume, "detached"),

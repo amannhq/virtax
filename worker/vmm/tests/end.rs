@@ -133,7 +133,10 @@ impl storage_server::Storage for StandIn {
         })
         .await
         .expect("the try is set up");
-        Ok(Response::new(AttachAnswer { attached: volume }))
+        Ok(Response::new(AttachAnswer {
+            attached: volume,
+            ..Default::default()
+        }))
     }
 
     async fn detach(
@@ -145,6 +148,7 @@ impl storage_server::Storage for StandIn {
         *self.detached.lock().expect("not poisoned") = Some(Instant::now());
         Ok(Response::new(DetachAnswer {
             detached: request.into_inner().volume,
+            ..Default::default()
         }))
     }
 }

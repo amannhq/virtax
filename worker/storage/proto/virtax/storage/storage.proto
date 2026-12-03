@@ -383,14 +383,24 @@ message AttachRequest {
 
 message AttachAnswer {
   string attached = 1;
+  // This attachment's number, never 0 and greater than any number answered
+  // before for the volume: a Detach names it to let go of this attachment
+  // and of no later one.
+  uint64 attachment = 2;
 }
 
 message DetachRequest {
   string volume = 1;
+  // The attachment to let go of, as its AttachAnswer numbered it; 0 lets go
+  // of the volume's current attachment, as a vmm of a build before asks.
+  uint64 attachment = 2;
 }
 
 message DetachAnswer {
   string detached = 1;
+  // The attachment named is not the volume's current one: nothing was let
+  // go, as a later attachment has the volume.
+  bool superseded = 2;
 }
 
 // A released volume was taken back: it is served here again, its live layer

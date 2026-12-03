@@ -90,3 +90,78 @@ async fn a_vmm_that_attaches_again_after_a_drop_that_was_called_off_is_served_at
     drop(worker);
     server.stop().await;
 }
+
+/// A detach that names an earlier attachment of the volume, arriving after
+/// the same vmm let go and attached it again, lets go of nothing and says
+/// it was superseded; one that names the current attachment, or none, lets
+/// it go.
+#[tokio::test]
+async fn a_late_detach_of_an_earlier_attachment_lets_go_of_no_later_one() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
+        volume: "disk-twice".to_owned(),
+    }));
+    worker.answer_volume("disk-twice", 1 << 20).await;
+    assert!(matches!(worker.told().await, told::Told::Warm(_)));
+    let mut storage = server.storage();
+    let attach = |storage: &mut StorageClient<Channel>| {
+        let mut storage = storage.clone();
+        async move {
+            storage
+                .attach(AttachRequest {
+                    volume: "disk-twice".to_owned(),
+                    r#as: "data".to_owned(),
+                })
+                .await
+                .expect("served")
+                .into_inner()
+                .attachment
+        }
+    };
+    let detach = |storage: &mut StorageClient<Channel>, attachment: u64| {
+        let mut storage = storage.clone();
+        async move {
+            storage
+                .detach(DetachRequest {
+                    volume: "disk-twice".to_owned(),
+                    attachment,
+                })
+                .await
+        }
+    };
+    let first = attach(&mut storage).await;
+    assert_ne!(first, 0, "an attachment is never numbered 0");
+    assert_eq!(
+        attach(&mut storage).await,
+        first,
+        "the same vmm attached already"
+    );
+    let socket = virtax_storage::vhost_socket(&server.blocks(), &"disk-twice".into());
+    assert!(
+        !detach(&mut storage, first)
+            .await
+            .unwrap()
+            .into_inner()
+            .superseded
+    );
+    assert!(!socket.exists());
+    let second = attach(&mut storage).await;
+    assert!(second > first, "{second} after {first}");
+    let late = detach(&mut storage, first).await.unwrap().into_inner();
+    assert!(
+        late.superseded,
+        "the late detach names an attachment that is gone"
+    );
+    assert!(socket.exists(), "the later attachment is still served");
+    assert!(
+        !detach(&mut storage, 0)
+            .await
+            .unwrap()
+            .into_inner()
+            .superseded
+    );
+    assert!(!socket.exists(), "0 lets go of the current attachment");
+    drop(worker);
+    server.stop().await;
+}

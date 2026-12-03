@@ -488,6 +488,7 @@ async fn a_warm_order_asks_for_the_volume_and_a_vmm_then_attaches_without_asking
         .storage()
         .detach(DetachRequest {
             volume: "disk-a".to_owned(),
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -530,6 +531,7 @@ async fn attaching_a_volume_the_worker_does_not_know_is_no_such_volume() {
         .storage()
         .detach(DetachRequest {
             volume: "nowhere".to_owned(),
+            ..Default::default()
         })
         .await
         .unwrap_err();
@@ -820,6 +822,7 @@ async fn a_dropped_volume_is_no_longer_served_and_is_told_dropped() {
         .storage()
         .detach(DetachRequest {
             volume: "disk-d".to_owned(),
+            ..Default::default()
         })
         .await
         .unwrap_err();
@@ -1566,7 +1569,10 @@ async fn a_volume_of_any_name_is_served_on_a_socket_named_after_a_hash_of_the_na
     assert!(socket.exists());
     server
         .storage()
-        .detach(DetachRequest { volume: name })
+        .detach(DetachRequest {
+            volume: name,
+            ..Default::default()
+        })
         .await
         .unwrap();
     assert!(!socket.exists());

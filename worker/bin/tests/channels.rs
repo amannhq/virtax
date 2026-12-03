@@ -168,6 +168,7 @@ async fn the_storage_server_starts_with_its_configuration_answers_and_stops() {
     let refused = storage
         .detach(DetachRequest {
             volume: "nothing".to_owned(),
+            ..Default::default()
         })
         .await
         .unwrap_err();
