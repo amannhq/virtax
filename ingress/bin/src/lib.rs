@@ -104,11 +104,13 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         ))),
         stop.clone(),
     ));
+    let repository = Arc::clone(cluster.repository());
     tokio::spawn(report::report(
         own.name.clone(),
         ingress,
         controls,
         proof,
+        move || repository.held(),
         stop.clone(),
     ));
 

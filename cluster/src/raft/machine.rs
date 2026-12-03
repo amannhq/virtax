@@ -27,6 +27,9 @@ pub struct Current {
 
 pub struct Shared {
     current: watch::Sender<Current>,
+    /// What holds this node up, when its build cannot apply what the cluster
+    /// agreed: it applies nothing from there on.
+    held: watch::Sender<Option<String>>,
     agreed: broadcast::Sender<Agreed>,
     /// Whether the state machine has stopped, its state kept.
     stopped: watch::Sender<bool>,
@@ -43,6 +46,7 @@ impl Shared {
             }),
             agreed: broadcast::Sender::new(16),
             stopped: watch::Sender::new(false),
+            held: watch::Sender::new(None),
         }
     }
 
@@ -56,6 +60,17 @@ impl Shared {
 
     pub fn agreed(&self) -> broadcast::Receiver<Agreed> {
         self.agreed.subscribe()
+    }
+
+    /// What holds this node up, in plain words, while its build cannot apply
+    /// what the cluster agreed; none while nothing does.
+    pub fn held(&self) -> Option<String> {
+        self.held.borrow().clone()
+    }
+
+    /// Follows what holds this node up.
+    pub fn watch_held(&self) -> watch::Receiver<Option<String>> {
+        self.held.subscribe()
     }
 
     /// Waits until the state machine has stopped and kept its state, for at
@@ -122,6 +137,44 @@ pub struct Machine {
     /// How far the log is on disk: an entry is applied only once it is.
     flushed: watch::Receiver<u64>,
     dropper: Dropper,
+    /// The rules this node's build can apply.
+    applies: crate::proto::Applies,
+    /// Why this node applies nothing more, from the entry its build could
+    /// not apply on.
+    held: Option<String>,
+}
+
+/// Whether a build that applies `applies` can work on a state at `rules`.
+fn can_follow(applies: crate::proto::Applies, rules: u32) -> Result<(), String> {
+    if applies.from <= rules && rules <= applies.to {
+        return Ok(());
+    }
+    Err(format!(
+        "the cluster applies changes by rules {rules}, and this node's build applies rules {} to {}: it applies nothing more until it is given a build that can",
+        applies.from, applies.to
+    ))
+}
+
+/// Why this node's build cannot apply `entry`: it is of a kind the build does
+/// not know, or it raises the rules past what the build applies. A part of a
+/// change the build does not know cannot be seen; it is never proposed
+/// before the rules that know it are agreed.
+fn unappliable(applies: crate::proto::Applies, entry: &EntryOf<Types>) -> Option<String> {
+    let EntryPayload::Normal(proposal) = &entry.payload else {
+        return None;
+    };
+    let Ok(change) = Change::decode(proposal.change.as_slice()) else {
+        return None;
+    };
+    match change.change {
+        None if !proposal.change.is_empty() => Some(String::from(
+            "the cluster sent this node a change of a kind its build does not know: it applies nothing more until it is given a build that can",
+        )),
+        Some(crate::proto::change::Change::RaiseRules(raise)) => {
+            can_follow(applies, raise.to).err()
+        }
+        _ => None,
+    }
 }
 
 /// Applies one entry to `kept`: what it came to and, for a change, how it
@@ -159,6 +212,16 @@ impl Machine {
     /// entry of `log` after it, before anything follows the state: the state
     /// a node starts with is what it had applied, never an older one.
     pub async fn open(at: &Path, log: &mut Log) -> io::Result<Self> {
+        Self::open_applying(at, log, crate::APPLIES).await
+    }
+
+    /// `open`, for a build that applies `applies`: it applies nothing from an
+    /// entry it cannot apply on, and says why.
+    pub(crate) async fn open_applying(
+        at: &Path,
+        log: &mut Log,
+        applies: crate::proto::Applies,
+    ) -> io::Result<Self> {
         let connection = Connection::open(at).map_err(io)?;
         connection
             .execute_batch(
@@ -197,7 +260,9 @@ impl Machine {
         let on_disk = kept.applied;
         let committed = log.read_committed().await?;
         let mut replayed = 0;
-        if let Some(committed) = committed
+        let mut held = can_follow(applies, crate::rules_of(&kept.state)).err();
+        if held.is_none()
+            && let Some(committed) = committed
             && kept
                 .applied
                 .as_ref()
@@ -205,6 +270,10 @@ impl Machine {
         {
             let from = kept.applied.as_ref().map_or(0, |applied| applied.index + 1);
             for entry in log.try_get_log_entries(from..=committed.index).await? {
+                if let Some(why) = unappliable(applies, &entry) {
+                    held = Some(why);
+                    break;
+                }
                 applied_one(&mut kept, entry)?;
                 replayed += 1;
             }
@@ -232,6 +301,7 @@ impl Machine {
                 current,
                 agreed,
                 stopped: watch::Sender::new(false),
+                held: watch::Sender::new(held.clone()),
             }),
             on_disk,
             since_kept: 0,
@@ -240,7 +310,12 @@ impl Machine {
             kept_at,
             flushed: log.flushed(),
             dropper: Dropper::start(),
+            applies,
+            held,
         };
+        if let Some(why) = &machine.held {
+            tracing::error!(at = ?machine.kept.applied, "this node is held up: {why}");
+        }
         if replayed > 0 {
             machine.keep()?;
         }
@@ -337,6 +412,19 @@ impl RaftStateMachine<Types> for Machine {
                 .wait_for(|flushed| *flushed > at)
                 .await
                 .map_err(|_| io::Error::other("the log is closed"))?;
+            if self.held.is_none()
+                && let Some(why) = unappliable(self.applies, &entry)
+            {
+                tracing::error!(at, "this node is held up: {why}");
+                self.shared.held.send_replace(Some(why.clone()));
+                self.held = Some(why);
+            }
+            if self.held.is_some() {
+                if let Some(responder) = responder {
+                    answers.push((responder, Applied { at, outcome: None }));
+                }
+                continue;
+            }
             let (outcome, told) = applied_one(&mut self.kept, entry)?;
             agreed.extend(told);
             self.since_kept += 1;
@@ -371,10 +459,17 @@ impl RaftStateMachine<Types> for Machine {
         meta: &SnapshotMetaOf<Types>,
         snapshot: Vec<u8>,
     ) -> Result<(), io::Error> {
+        let state = State::decode(snapshot.as_slice()).map_err(io)?;
+        if let Err(why) = can_follow(self.applies, crate::rules_of(&state)) {
+            tracing::error!(at = ?meta.last_log_id, "this node is held up and installs no snapshot: {why}");
+            self.shared.held.send_replace(Some(why.clone()));
+            self.held = Some(why);
+            return Ok(());
+        }
         self.kept = Kept {
             applied: meta.last_log_id,
             membership: meta.last_membership.clone(),
-            state: State::decode(snapshot.as_slice()).map_err(io)?,
+            state,
         };
         self.keep()?;
         self.publish();
@@ -404,6 +499,9 @@ impl Drop for Machine {
 
 #[cfg(test)]
 mod answered_tests;
+
+#[cfg(test)]
+mod held_tests;
 
 #[cfg(test)]
 mod replay_tests;

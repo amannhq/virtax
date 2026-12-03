@@ -1620,13 +1620,14 @@ impl Cluster for Real {
             .lock()
             .expect("the sizes are not poisoned")
             .clone();
-        let request = usage_request(
+        let mut request = usage_request(
             &self.node,
             &usage,
             self.overcommit(),
             &self.stretches,
             &sizes,
         );
+        request.held = self.cluster.repository().held();
         let Some(control) = self
             .cluster
             .leader()

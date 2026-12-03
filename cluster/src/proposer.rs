@@ -307,11 +307,14 @@ impl Proposer {
 
 pub type Usages = Arc<Mutex<BTreeMap<String, Usage>>>;
 pub type Seen = Arc<Mutex<BTreeMap<String, std::time::Instant>>>;
+/// What holds each node up, as it last said, by name.
+pub type Helds = Arc<Mutex<BTreeMap<String, String>>>;
 
 pub struct Nodes {
     proposer: Arc<Proposer>,
     usage: Usages,
     seen: Seen,
+    helds: Helds,
     ranges: Vec<crate::configuration::RangeConfig>,
     repository: Arc<crate::Repository>,
     builds: Mutex<std::collections::HashSet<(String, String)>>,
@@ -627,6 +630,15 @@ impl Nodes {
             seen.insert(from.to_owned(), std::time::Instant::now());
         }
     }
+
+    fn told_held(&self, from: &str, held: Option<String>) {
+        if let Ok(mut helds) = self.helds.lock() {
+            match held.filter(|held| !held.is_empty()) {
+                Some(held) => helds.insert(from.to_owned(), held),
+                None => helds.remove(from),
+            };
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -705,6 +717,7 @@ impl nodes_server::Nodes for Nodes {
     async fn usage(&self, request: Request<UsageRequest>) -> Result<Response<UsageAnswer>, Status> {
         let request = request.into_inner();
         self.saw(&request.from);
+        self.told_held(&request.from, request.held.clone());
         self.built(&request.from, &request.build);
         self.record_build(&request.from, &request.build, request.applies)
             .await;
@@ -832,6 +845,7 @@ impl nodes_server::Nodes for Nodes {
     async fn here(&self, request: Request<HereRequest>) -> Result<Response<HereAnswer>, Status> {
         let request = request.into_inner();
         self.saw(&request.from);
+        self.told_held(&request.from, request.held.clone());
         self.built(&request.from, &request.build);
         self.record_build(&request.from, &request.build, request.applies)
             .await;
@@ -868,6 +882,7 @@ pub(crate) fn nodes(
     proposer: Arc<Proposer>,
     usage: Usages,
     seen: Seen,
+    helds: Helds,
     ranges: Vec<crate::configuration::RangeConfig>,
     repository: Arc<crate::Repository>,
 ) -> Nodes {
@@ -875,6 +890,7 @@ pub(crate) fn nodes(
         proposer,
         usage,
         seen,
+        helds,
         ranges,
         repository,
         builds: Mutex::default(),

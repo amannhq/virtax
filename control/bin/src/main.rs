@@ -205,6 +205,21 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
     tokio::spawn(world::watch(api.clone(), stop.clone()));
     tokio::spawn(own::keep(api.clone(), stop.clone()));
     tokio::spawn(build::tell(api.clone(), stop.clone()));
+    tokio::spawn(build::raise(api.clone(), stop.clone()));
+    let held: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    if let Some(mut watching) = api.cluster.repository().watch_held() {
+        let (held, stop) = (Arc::clone(&held), stop.clone());
+        tokio::spawn(async move {
+            if let Ok(why) = watching.wait_for(Option::is_some).await {
+                let why = why.clone().unwrap_or_default();
+                tracing::error!("this control node takes no part in the cluster any more: {why}");
+                if let Ok(mut held) = held.lock() {
+                    *held = Some(why);
+                }
+                stop.cancel();
+            }
+        });
+    }
     let cluster = Arc::clone(&api.cluster);
     let served = tokio::try_join!(
         virtax_program::serve_tcp_within(
@@ -249,5 +264,8 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
     );
     cluster.stop().await;
     served?;
+    if let Some(why) = held.lock().ok().and_then(|held| held.clone()) {
+        anyhow::bail!("this control node takes no part in the cluster: {why}");
+    }
     Ok(())
 }

@@ -77,6 +77,19 @@ fn controls(api: &Api) -> Vec<Control> {
         .collect()
 }
 
+impl Api {
+    /// The members, each with what holds it up as it last said.
+    fn with_held(&self, members: Vec<Member>) -> Vec<Member> {
+        members
+            .into_iter()
+            .map(|mut member| {
+                member.held = self.cluster.held_by(member_name(&member));
+                member
+            })
+            .collect()
+    }
+}
+
 type Stream_<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
 #[tonic::async_trait]
@@ -210,7 +223,7 @@ impl Service for Api {
     ) -> Result<Response<NodesAnswer>, Status> {
         Ok(Response::new(NodesAnswer {
             controls: controls(self),
-            members: given(&self.state()),
+            members: self.with_held(given(&self.state())),
             leader: self.cluster.leader().map(|leader| leader.name.to_string()),
         }))
     }
@@ -225,7 +238,7 @@ impl Service for Api {
                 node: Some(node_answer::Node::Control(control)),
             }));
         }
-        given(&self.state())
+        self.with_held(given(&self.state()))
             .into_iter()
             .find(|member| member_name(member) == name)
             .map(|member| {
