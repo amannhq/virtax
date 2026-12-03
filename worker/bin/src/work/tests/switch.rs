@@ -121,10 +121,10 @@ async fn a_move_to_a_worker_with_a_vmm_built_ahead_switches_as_one_change_with_n
 }
 
 /// A move whose first round stalls on its connections, the other worker
-/// taking no chunk, sends the round again once on fresh connections, under
-/// the next count of times sent again, and goes on to its switch.
+/// taking no chunk, sends the round again once, under the next count of
+/// times sent again, and goes on to its switch.
 #[tokio::test]
-async fn a_round_that_stalls_once_is_sent_again_on_fresh_connections_and_the_move_switches() {
+async fn a_round_that_stalls_once_is_sent_again_and_the_move_switches() {
     let Handed { state, .. } = hand_over_named("prepared-stalls-once", Some(built())).await;
     assert_eq!(
         state.machines[&MachineId::from("prepared-stalls-once")].on,

@@ -472,11 +472,15 @@ impl Call {
 
 /// Whether a call's failure is a stall that a fresh connection may cure:
 /// the other worker running out one of its own bounds or its connection
-/// timing out its pings (both Unavailable), or the connection failing under
+/// timing out its pings (both Unavailable), its server cancelling the call's
+/// stream (Cancelled), or the connection failing under
 /// the call (an I/O error under the status). Anything else, a refusal or a
 /// fault in the other worker's handler, is taken as it is.
 fn stalled(status: &tonic::Status) -> bool {
-    if status.code() == tonic::Code::Unavailable {
+    if matches!(
+        status.code(),
+        tonic::Code::Unavailable | tonic::Code::Cancelled
+    ) {
         return true;
     }
     let mut cause = std::error::Error::source(status);

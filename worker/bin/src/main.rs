@@ -636,7 +636,7 @@ async fn serve<C: cluster::Cluster>(
             proto::METHODS,
             virtax_program::telemetry::grpc::metrics_only,
         );
-        tokio::spawn(virtax_program::serve_tcp(
+        tokio::spawn(virtax_program::serve_tcp_watched(
             virtax_program::server()
                 .add_service(
                     peers_layer.layer(WorkersServer::with_interceptor(peers, proof.check())),

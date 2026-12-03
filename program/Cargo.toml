@@ -10,6 +10,7 @@ getrandom = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 http-body = { workspace = true, optional = true }
 hyper-util.workspace = true
+libc.workspace = true
 nix = { workspace = true, features = ["net"] }
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-appender-tracing = { workspace = true, optional = true }

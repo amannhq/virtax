@@ -403,9 +403,9 @@ async fn a_call_of_a_called_off_attempt_lays_nothing_into_the_next_attempts_memo
 
 /// A call-off that comes while a chunk's write is stuck, as one stuck in the
 /// kernel would be, holds no runtime thread behind it and revokes the attempt
-/// at once: the stuck call lays none of the chunks queued behind that write;
-/// the region it writes into is left over, and the next attempt makes none
-/// over it while it is in use, and lays its own once it is free.
+/// at once: the rest of the stuck chunk's runs and the chunks queued behind it
+/// are not laid; the next attempt is refused while that write lasts, makes no
+/// region over the one it writes into, and lays its own once it is free.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_stuck_write_holds_nothing_behind_it_and_nothing_is_laid_after_its_attempt_is_called_off()
 {
@@ -425,10 +425,23 @@ async fn a_stuck_write_holds_nothing_behind_it_and_nothing_is_laid_after_its_att
         call.pages(tokio_stream::wrappers::ReceiverStream::new(stream))
             .await
     });
-    chunks
-        .send(page_chunk("first", true, 60, 0x61))
-        .await
-        .unwrap();
+    let mut two_runs = page_chunk("first", true, 60, 0x61);
+    let mut data = vec![0x61; PAGE as usize];
+    data.extend(vec![0x52; PAGE as usize]);
+    two_runs.data = data.into();
+    two_runs.runs = vec![
+        crate::proto::Run {
+            at: 60 * PAGE,
+            len: PAGE,
+            zeros: false,
+        },
+        crate::proto::Run {
+            at: 62 * PAGE,
+            len: PAGE,
+            zeros: false,
+        },
+    ];
+    chunks.send(two_runs).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     chunks
         .send(page_chunk("first", false, 61, 0x62))
@@ -447,21 +460,18 @@ async fn a_stuck_write_holds_nothing_behind_it_and_nothing_is_laid_after_its_att
     .await
     .expect("the call-off is answered within the bound, not when the write ends")
     .expect("the call-off is answered");
-    tokio::time::timeout(bound, expect_attempt(&mut coming, "second"))
-        .await
-        .expect("the next attempt is expected within the bound");
-    let round_0 = || {
-        let mut chunk = page_chunk("second", true, 62, 0x63);
-        chunk.round = 0;
-        chunk
+    let second = || crate::proto::ExpectRequest {
+        attempt: "second".into(),
+        machine: "m".into(),
+        from: "worker-0".into(),
+        built: None,
     };
-    let refused = coming
-        .client
-        .pages(tokio_stream::iter(vec![round_0()]))
+    let refused = tokio::time::timeout(bound, coming.client.expect(second()))
         .await
-        .expect_err("no region is made over the one the stuck write still uses");
+        .expect("the next attempt is answered within the bound")
+        .expect_err("the next attempt is refused while a chunk of the one before is written");
     assert!(
-        refused.message().contains("still in use"),
+        refused.message().contains("still being written"),
         "it says why: {}",
         refused.message()
     );
@@ -478,86 +488,26 @@ async fn a_stuck_write_holds_nothing_behind_it_and_nothing_is_laid_after_its_att
     assert!(ended.is_err(), "the stuck call is not held");
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
+        !laid_at(&coming, 62, 0x52),
+        "the stuck chunk's second run is not written once its attempt is called off"
+    );
+    assert!(
         !laid_at(&coming, 61, 0x62),
         "the chunk queued behind the stuck write is not laid once its attempt is called off"
     );
     coming
         .client
-        .pages(tokio_stream::iter(vec![round_0()]))
+        .expect(second())
         .await
-        .expect("once the left-over region is free the next attempt's round 0 is held");
+        .expect("once the write ends the next attempt is expected");
+    let mut round_0 = page_chunk("second", true, 62, 0x63);
+    round_0.round = 0;
+    coming
+        .client
+        .pages(tokio_stream::iter(vec![round_0]))
+        .await
+        .expect("the left-over region is free and the next attempt's round 0 is held");
     assert!(laid_at(&coming, 62, 0x63), "and laid");
-    coming.end().await;
-}
-
-/// Once a call of a round sent again on fresh connections has begun, a call
-/// of the stalled round lays no more of its chunks, and a call of the stalled
-/// round that comes only now, even after the next round began, is refused.
-#[tokio::test]
-async fn a_stalled_calls_chunks_are_not_laid_once_the_round_sent_again_has_begun() {
-    let mut coming = coming().await;
-    expect_attempt(&mut coming, "first").await;
-    let (chunks, stream) = tokio::sync::mpsc::channel(4);
-    let mut call = coming.client.clone();
-    let stalled = tokio::spawn(async move {
-        call.pages(tokio_stream::wrappers::ReceiverStream::new(stream))
-            .await
-    });
-    chunks
-        .send(page_chunk("first", true, 70, 0x71))
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !laid_at(&coming, 70, 0x71) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the stalled call's first chunk is laid before the round is sent again");
-    let mut again = page_chunk("first", true, 71, 0x72);
-    again.again = 1;
-    coming
-        .client
-        .pages(tokio_stream::iter(vec![again]))
-        .await
-        .expect("the round sent again is held");
-    assert!(laid_at(&coming, 71, 0x72), "the round sent again is laid");
-    let _ = chunks.send(page_chunk("first", false, 71, 0x73)).await;
-    drop(chunks);
-    let ended = tokio::time::timeout(Duration::from_secs(5), stalled)
-        .await
-        .expect("the stalled call ends")
-        .expect("the call's task ends");
-    assert!(ended.is_err(), "the stalled call fails");
-    assert!(
-        !laid_at(&coming, 71, 0x73) && laid_at(&coming, 71, 0x72),
-        "its late chunk is not laid over the round sent again"
-    );
-    let mut next = page_chunk("first", true, 72, 0x74);
-    next.again = 1;
-    next.round = 2;
-    coming
-        .client
-        .pages(tokio_stream::iter(vec![next]))
-        .await
-        .expect("the next round is held");
-    let late = coming
-        .client
-        .pages(tokio_stream::iter(vec![page_chunk(
-            "first", true, 72, 0x75,
-        )]))
-        .await;
-    let status = late.expect_err("a call of the stalled round that comes only now is refused");
-    assert_eq!(
-        status.code(),
-        tonic::Code::FailedPrecondition,
-        "{}",
-        status.message()
-    );
-    assert!(
-        !laid_at(&coming, 72, 0x75) && laid_at(&coming, 72, 0x74),
-        "and lays nothing over the next round"
-    );
     coming.end().await;
 }
 

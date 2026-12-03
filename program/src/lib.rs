@@ -108,6 +108,36 @@ pub async fn serve_tcp_within(
         })
 }
 
+/// As [`serve_tcp`], each connection taken made a watched one's socket, as
+/// a [`watched_tcp_channel`]'s are, so that what it answers is sent again as
+/// soon as the caller's is.
+pub async fn serve_tcp_watched(
+    router: Router,
+    at: SocketAddr,
+    stop: CancellationToken,
+) -> Result<(), Error> {
+    let listener = TcpListener::bind(at)
+        .await
+        .map_err(|source| Error::Listen {
+            at: at.to_string(),
+            source,
+        })?;
+    tracing::info!(%at, "listening");
+    let accepted = TcpListenerStream::new(listener).map(|stream| {
+        stream.and_then(|stream| {
+            watch_socket(&stream)?;
+            Ok(stream)
+        })
+    });
+    let served = router.serve_with_incoming_shutdown(accepted, stop.clone().cancelled_owned());
+    within_grace(served, &stop, GRACE)
+        .await
+        .map_err(|source| Error::Serve {
+            at: at.to_string(),
+            source,
+        })
+}
+
 pub async fn serve_unix(router: Router, at: &Path, stop: CancellationToken) -> Result<(), Error> {
     let listener = bind_unix(at).map_err(|source| Error::Listen {
         at: at.display().to_string(),
@@ -188,6 +218,49 @@ pub fn tcp_channel(host: &str, port: u16) -> Result<Channel, Error> {
 pub const WATCH_PING: Duration = Duration::from_secs(2);
 pub const WATCH_PING_ANSWER: Duration = Duration::from_secs(5);
 pub const WATCH_UNACKNOWLEDGED: Duration = Duration::from_secs(10);
+/// The least retransmission timeout of a watched connection's socket, where
+/// the kernel takes one per socket: a segment lost between two hosts a tenth
+/// of a millisecond apart is sent again after about this long, not after the
+/// kernel's 200 ms floor, which a moving machine held still would wait out.
+pub const WATCH_RTO_MIN: Duration = Duration::from_millis(5);
+
+/// `TCP_RTO_MIN_US` (Linux 6.15 on): the least retransmission timeout of
+/// one socket, in microseconds.
+const TCP_RTO_MIN_US: libc::c_int = 45;
+
+/// Makes `stream` a watched connection's socket: no Nagle, a TCP user timeout
+/// of [`WATCH_UNACKNOWLEDGED`] and, on a kernel that takes it per socket, a
+/// least retransmission timeout of [`WATCH_RTO_MIN`]; a kernel without it
+/// leaves the socket at its own floor.
+fn watch_socket(stream: &tokio::net::TcpStream) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    stream.set_nodelay(true)?;
+    let unacknowledged = u32::try_from(WATCH_UNACKNOWLEDGED.as_millis()).unwrap_or(u32::MAX);
+    nix::sys::socket::setsockopt(
+        stream,
+        nix::sys::socket::sockopt::TcpUserTimeout,
+        &unacknowledged,
+    )
+    .map_err(io::Error::from)?;
+    let least = libc::c_int::try_from(WATCH_RTO_MIN.as_micros()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: the descriptor is the stream's own open socket, and the value is a c_int that lives through the call.
+    let set = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            TCP_RTO_MIN_US,
+            std::ptr::from_ref(&least).cast(),
+            libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap_or(4),
+        )
+    };
+    if set != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ENOPROTOOPT) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
 
 /// A channel like [`tcp_channel`] whose connection is seen to stop within
 /// seconds: HTTP/2 pings while calls are open, and a TCP user timeout.
@@ -203,15 +276,7 @@ pub fn watched_tcp_channel(host: &str, port: u16) -> Result<Channel, Error> {
             let host = host.clone();
             async move {
                 let stream = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
-                stream.set_nodelay(true)?;
-                let unacknowledged =
-                    u32::try_from(WATCH_UNACKNOWLEDGED.as_millis()).unwrap_or(u32::MAX);
-                nix::sys::socket::setsockopt(
-                    &stream,
-                    nix::sys::socket::sockopt::TcpUserTimeout,
-                    &unacknowledged,
-                )
-                .map_err(io::Error::from)?;
+                watch_socket(&stream)?;
                 Ok::<_, io::Error>(TokioIo::new(stream))
             }
         })))
@@ -288,3 +353,44 @@ pub mod telemetry;
 
 #[cfg(feature = "testing")]
 pub mod testing;
+
+#[cfg(test)]
+mod watched {
+    use std::os::fd::AsRawFd as _;
+
+    /// A watched socket has the least retransmission timeout set, on a kernel
+    /// that takes one per socket.
+    #[tokio::test]
+    async fn a_watched_socket_retransmits_after_its_own_least_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        super::watch_socket(&stream).unwrap();
+        let mut least: libc::c_int = 0;
+        let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap();
+        // SAFETY: the descriptor is the stream's own socket, and the value and its length live through the call.
+        let got = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                super::TCP_RTO_MIN_US,
+                std::ptr::from_mut(&mut least).cast(),
+                &raw mut len,
+            )
+        };
+        if got != 0 {
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ENOPROTOOPT),
+                "only a kernel without the option leaves it unset"
+            );
+            return;
+        }
+        let least = u128::try_from(least).unwrap();
+        assert!(
+            least >= super::WATCH_RTO_MIN.as_micros() && least < 200_000,
+            "the kernel keeps it to its clock's tick, far under its 200 ms floor: {least} µs"
+        );
+    }
+}
