@@ -108,7 +108,7 @@ fn a_change_refused_for_its_size_goes_again_smaller_and_never_as_it_was() {
         "a report that cannot be said in parts is dropped, not sent again"
     );
     assert!(
-        answered.blocking_recv().expect("an answer").is_err(),
+        answered.blocking_recv().expect("an answer").0.is_err(),
         "whoever waits on it is told it was refused"
     );
 }

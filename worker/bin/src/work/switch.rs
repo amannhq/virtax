@@ -14,6 +14,7 @@ use super::{
     Cluster, EXPECTING, Hand, Leaving, MOVING_ON, Phase, Processes, SENT_AGAIN_AT_MOST,
     TELLING_RUN, disks, fresh, lock, memory_name, redirect, refused, straight,
 };
+use crate::cluster::Placement;
 use crate::link::Order;
 use crate::names::*;
 use crate::state::{Change, Doing, Machine, Released, Switch};
@@ -568,53 +569,48 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let mut gap = Duration::from_millis(20);
         let mut said = Instant::now() - Duration::from_secs(1);
         loop {
-            let stayed = self
+            let (stayed, placement) = self
                 .parts
                 .cluster
-                .decide(Change::Stayed {
-                    machine: id.clone(),
-                    why: format!("the cluster refused its switch: {why}"),
-                    doing: Doing::Move,
-                    point: None,
-                })
+                .decide_placing(
+                    Change::Stayed {
+                        machine: id.clone(),
+                        why: format!("the cluster refused its switch: {why}"),
+                        doing: Doing::Move,
+                        point: None,
+                    },
+                    id,
+                )
                 .await;
-            match stayed {
-                Ok(()) => {
-                    crate::waiting::over(id, crate::waiting::Source::Moved);
-                    break;
-                }
-                Err(refused) if !self.parts.cluster.state().machines.contains_key(id) => {
-                    tracing::warn!(%id, %to, "its switch was refused and the machine is gone from the cluster: nothing of it runs on here ({refused})");
+            let refused = match (stayed, placement) {
+                (_, Some(Placement::Gone)) => {
+                    tracing::warn!(%id, %to, "its switch was refused and the machine is gone from the cluster: nothing of it runs on here");
                     crate::waiting::over(id, crate::waiting::Source::Moved);
                     return Settled::Gone;
                 }
-                Err(refused) => {
-                    if said.elapsed() >= Duration::from_secs(1) {
-                        said = Instant::now();
-                        tracing::warn!(%id, %to, "its switch was refused and its call-off is not agreed yet; it stays held still until it is: {refused}");
-                        crate::waiting::says(
-                            id,
-                            crate::waiting::Source::Moved,
-                            format!(
-                                "held still for a move to {to}: control does not answer ({refused})"
-                            ),
-                        );
-                    }
-                    tokio::time::sleep(gap).await;
-                    gap = (gap * 2).min(Duration::from_secs(1));
+                (Ok(()), Some(Placement::On { on, .. })) => {
+                    crate::waiting::over(id, crate::waiting::Source::Moved);
+                    return match on.as_ref() == Some(to) {
+                        true => Settled::There,
+                        false => Settled::Here,
+                    };
                 }
+                (Ok(()), None) => String::from(
+                    "the cluster agreed it and this worker, held up, does not know where the cluster has the machine",
+                ),
+                (Err(refused), _) => refused,
+            };
+            if said.elapsed() >= Duration::from_secs(1) {
+                said = Instant::now();
+                tracing::warn!(%id, %to, "its switch was refused and its call-off is not settled yet; it stays held still until it is: {refused}");
+                crate::waiting::says(
+                    id,
+                    crate::waiting::Source::Moved,
+                    format!("held still for a move to {to}: control does not answer ({refused})"),
+                );
             }
-        }
-        let on = self
-            .parts
-            .cluster
-            .state()
-            .machines
-            .get(id)
-            .and_then(|machine| machine.on.clone());
-        match on.as_ref() == Some(to) {
-            true => Settled::There,
-            false => Settled::Here,
+            tokio::time::sleep(gap).await;
+            gap = (gap * 2).min(Duration::from_secs(1));
         }
     }
 

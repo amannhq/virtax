@@ -14,11 +14,22 @@ const FULL: Duration = Duration::from_secs(30);
 
 /// Keeps this worker's room in the pool: asks the cluster for a piece before
 /// the worker runs dry, and gives back a piece it holds nothing in while it
-/// has more than it needs.
+/// has more than it needs. A worker held up does neither: its view would not
+/// show a piece handed to it, and would still show one it gave back as its
+/// own to grant from.
 pub async fn tend<C: Cluster>(cluster: Arc<C>, stop: CancellationToken) {
     let mut changes = cluster.changes();
     let mut again: Option<(Instant, u64)> = None;
     loop {
+        if let Some(why) = cluster.held() {
+            tracing::debug!(%why, "this worker is held up: it asks for no room and gives none back");
+            tokio::select! {
+                () = stop.cancelled() => return,
+                _ = changes.changed() => {}
+                () = tokio::time::sleep(LOOK) => {}
+            }
+            continue;
+        }
         let node = cluster.node().clone();
         let state = cluster.state();
         let may_ask =
@@ -161,6 +172,40 @@ mod tests {
                 piece.on == placed.on && piece.from <= placed.at && placed.at < piece.to
             })
         }));
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_held_worker_asks_for_no_room_and_gives_none_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let a = Arc::new(
+            Local::open(
+                NodeName::from("worker-a"),
+                directory.path().join("record.json"),
+                || {
+                    let mut state = State::new(GIB, Vec::new());
+                    state.sizes.insert("pool".into(), 6 * PIECE);
+                    state
+                },
+            )
+            .unwrap(),
+        );
+        a.hold(Some("its build cannot apply what the cluster agreed"));
+        let stop = CancellationToken::new();
+        tokio::spawn(tend(a.clone(), stop.clone()));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(pieces(&a), 0, "a held worker asks for no room");
+        a.hold(None);
+        until("it is handed a piece once it follows again", || {
+            pieces(&a) == 1
+        })
+        .await;
+        a.room().await.unwrap();
+        until("it gives back what it does not use", || pieces(&a) == 1).await;
+        a.room().await.unwrap();
+        a.hold(Some("its build cannot apply what the cluster agreed"));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(pieces(&a), 2, "a held worker gives nothing back");
         stop.cancel();
     }
 }
