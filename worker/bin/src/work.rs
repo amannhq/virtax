@@ -457,6 +457,9 @@ struct Shared<C, P> {
     /// Set once this worker's storage server could not let a disk go as it
     /// is: from then on a move switches the old way, through a point.
     cannot_release: AtomicBool,
+    /// Where the worker each disk of a machine moving here comes from let it
+    /// go at the switch, until the disk is opened here from there.
+    disks_left: Mutex<BTreeMap<VolumeName, disks::Left>>,
     silences: Silences,
     sent: Mutex<BTreeMap<PointId, Saved>>,
     guests: crate::services::Guests,
@@ -659,6 +662,7 @@ fn asked_about(asked: &crate::peers::Asked) -> MachineId {
         Asked::Pages(pages) => MachineId::from(pages.first.machine.as_str()),
         Asked::Last(last) => MachineId::from(last.first.machine.as_str()),
         Asked::Run { machine, .. } => machine.clone(),
+        Asked::Pushed { request, .. } => MachineId::from(request.machine.as_str()),
     }
 }
 
@@ -791,6 +795,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 longest: LONGEST,
                 move_way: virtax_cluster::configuration::MoveWay::default(),
                 cannot_release: AtomicBool::new(false),
+                disks_left: Mutex::new(BTreeMap::new()),
                 silences: Silences::default(),
                 sent: Mutex::default(),
                 guests: crate::services::Guests::default(),
@@ -918,6 +923,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         tokio::spawn(async move {
                             let readied = shared.take_last(first, rest).await;
                             let _ = ready.send(readied.map_err(|error| format!("{error:#}")));
+                        });
+                    }
+                    crate::peers::Asked::Pushed { request, followed } => {
+                        let _ = answer.send(Ok(()));
+                        let shared = Arc::clone(&self.shared);
+                        tokio::spawn(async move {
+                            let done = shared.disk_pushed(request).await;
+                            let _ = followed.send(done.map_err(|error| format!("{error:#}")));
                         });
                     }
                     crate::peers::Asked::Run { machine, ran } => {
@@ -2725,8 +2738,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 self.forget_coming(&machine, &from).await;
                 Ok(())
             }
-            Asked::Last(_) | Asked::Run { .. } => {
-                bail!("a moving machine's last and its run are handled by tasks of their own")
+            Asked::Last(_) | Asked::Run { .. } | Asked::Pushed { .. } => {
+                bail!(
+                    "a moving machine's last, its run and its disks are handled by tasks of their own"
+                )
             }
             Asked::Pages(_) => bail!("a machine's pages are written by a task of their own"),
         }
@@ -5780,6 +5795,7 @@ mod tests;
 
 mod alter;
 mod built;
+mod disks;
 mod forgotten;
 mod guard;
 mod straight;

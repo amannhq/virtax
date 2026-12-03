@@ -1,0 +1,421 @@
+//! The disks of a moving machine, which need no rounds: while the rounds run,
+//! the worker it leaves tells the worker it moves to how far each disk's live
+//! layer is in the pool, and that worker follows it there; at the switch the
+//! disks are let go as they are, still live, the other worker reads the
+//! little written since and opens each one from exactly where it was left.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, anyhow, bail};
+use tokio_util::sync::CancellationToken;
+
+use super::{Cluster, Processes, Shared, lock};
+use crate::link::Order;
+use crate::names::*;
+use crate::proto as wire;
+use crate::state::{Machine, Released};
+
+/// The most a disk may have that the pool lacks, or that the worker a
+/// machine moves to has not read yet, for the move to go to the switch: at
+/// the switch that much is pushed and read while the machine is held still.
+pub const DISK_TAIL: u64 = 4 << 20;
+
+/// How often the worker a machine leaves looks for how far its disks are in
+/// the pool while the rounds run.
+const TELLING_EVERY: Duration = Duration::from_millis(50);
+
+/// The longest one telling of how far a disk is may take.
+const TELLING: Duration = Duration::from_secs(5);
+
+/// The longest the storage server may take to follow a disk on, to take a
+/// released disk back, to give one up or to open one from where it was left.
+const DISKS: Duration = Duration::from_secs(10);
+
+/// The longest this worker waits for its view of the cluster to reach where
+/// the worker telling it of a disk had come.
+const VIEW: Duration = Duration::from_secs(2);
+
+/// A disk of a machine moving to this worker, as the worker it leaves let it
+/// go at the switch: what this worker opens it from when told to run it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Left {
+    pub live: LayerName,
+    pub end: u64,
+    pub sequence: u64,
+    pub newest: Option<(u32, u64)>,
+}
+
+/// How far one disk of a machine moving away stands, as this worker last
+/// told the other worker and heard back.
+#[derive(Debug, Clone, Default)]
+struct Told {
+    /// How far the disk's live layer is in the pool, and the end of its log
+    /// here then.
+    through: u64,
+    end: u64,
+    /// What the other worker answered last: where it has read the layer's
+    /// log up to, and whether every frozen layer is open there.
+    followed: Option<(u64, bool)>,
+    failed: Option<String>,
+}
+
+/// The telling of a moving machine's disks to the worker it moves to, while
+/// the rounds run. Dropping it stops the telling.
+pub struct DisksTold {
+    told: Arc<Mutex<BTreeMap<VolumeName, Told>>>,
+    stop: CancellationToken,
+}
+
+impl Drop for DisksTold {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+impl DisksTold {
+    /// Whether every disk is ready for the switch: what the pool lacks of it
+    /// and what the other worker has not read yet are each at most
+    /// [`DISK_TAIL`], and every frozen layer of it is open there; why not
+    /// when it is not.
+    pub fn ready(&self) -> Result<(), String> {
+        let told = lock(&self.told);
+        for (volume, disk) in told.iter() {
+            if let Some(why) = &disk.failed {
+                return Err(format!("disk {volume} is not followed there: {why}"));
+            }
+            let unpushed = disk.end.saturating_sub(disk.through);
+            if unpushed > DISK_TAIL {
+                return Err(format!(
+                    "disk {volume} has {unpushed} bytes not yet in the pool"
+                ));
+            }
+            let Some((followed, ready)) = disk.followed else {
+                return Err(format!("disk {volume} is not followed there yet"));
+            };
+            if !ready {
+                return Err(format!(
+                    "a frozen layer of disk {volume} is not open there yet"
+                ));
+            }
+            let behind = disk.through.saturating_sub(followed);
+            if behind > DISK_TAIL {
+                return Err(format!(
+                    "disk {volume} is read there {behind} bytes behind the pool"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<C: Cluster, P: Processes> Shared<C, P> {
+    /// Begins telling `to` how far each disk of `wanted` is in the pool, as
+    /// it gets there, until the returned telling is dropped: `to` follows
+    /// each disk from the first telling on.
+    pub(super) fn tell_disks(
+        self: &Arc<Self>,
+        id: &MachineId,
+        wanted: &Machine,
+        to: &NodeName,
+    ) -> DisksTold {
+        let told: Arc<Mutex<BTreeMap<VolumeName, Told>>> = Arc::new(Mutex::new(
+            wanted
+                .disks
+                .iter()
+                .map(|disk| (disk.volume.clone(), Told::default()))
+                .collect(),
+        ));
+        let stop = CancellationToken::new();
+        let shared = Arc::clone(self);
+        let (id, to, telling, stopped) = (id.clone(), to.clone(), Arc::clone(&told), stop.clone());
+        tokio::spawn(async move {
+            let Some(peer) = shared.parts.cluster.peer(&to) else {
+                return;
+            };
+            let mut sent: BTreeMap<VolumeName, u64> = BTreeMap::new();
+            loop {
+                let volumes: Vec<VolumeName> = lock(&telling).keys().cloned().collect();
+                for volume in volumes {
+                    let state = shared.parts.cluster.state();
+                    let Some(live) = state
+                        .volumes
+                        .get(&volume)
+                        .and_then(|found| found.live.clone())
+                    else {
+                        continue;
+                    };
+                    let (through, end) = shared
+                        .parts
+                        .link
+                        .heard
+                        .read(|heard| heard.pushed.get(&live).copied())
+                        .unwrap_or((0, 0));
+                    if sent.get(&volume).is_some_and(|before| *before >= through) {
+                        continue;
+                    }
+                    let asked = tokio::time::timeout(
+                        TELLING,
+                        peer.clone().pushed(wire::PushedRequest {
+                            machine: id.0.clone(),
+                            volume: volume.0.clone(),
+                            through,
+                            at: shared.parts.cluster.position(),
+                            left: None,
+                        }),
+                    )
+                    .await
+                    .map_err(|_| format!("it did not answer within {} s", TELLING.as_secs()))
+                    .and_then(|answer| answer.map_err(|status| status.message().to_owned()));
+                    let mut told = lock(&telling);
+                    let Some(disk) = told.get_mut(&volume) else {
+                        continue;
+                    };
+                    disk.through = through;
+                    disk.end = end.max(through);
+                    match asked {
+                        Ok(answer) => {
+                            let answer = answer.into_inner();
+                            disk.followed = Some((answer.followed, answer.ready));
+                            disk.failed = None;
+                            sent.insert(volume, through);
+                        }
+                        Err(why) => {
+                            tracing::info!(%id, %to, %volume, through, "the other worker does not follow the disk yet: {why}");
+                            disk.failed = Some(why);
+                        }
+                    }
+                }
+                tokio::select! {
+                    () = stopped.cancelled() => return,
+                    () = tokio::time::sleep(TELLING_EVERY) => {}
+                }
+            }
+        });
+        DisksTold { told, stop }
+    }
+
+    /// Tells `to` where each released disk of `id` was let go, and waits
+    /// until `to` has read each one exactly up to there: it opens them from
+    /// there when told to run the machine.
+    pub(super) async fn hand_disks(
+        &self,
+        id: &MachineId,
+        to: &NodeName,
+        released: &[Released],
+    ) -> anyhow::Result<()> {
+        let Some(peer) = self.parts.cluster.peer(to) else {
+            return Ok(());
+        };
+        let at = self.parts.cluster.position();
+        let mut handing = tokio::task::JoinSet::new();
+        for released in released.iter().cloned() {
+            let mut peer = peer.clone();
+            let (id, to) = (id.clone(), to.clone());
+            handing.spawn(async move {
+                let answer = peer
+                    .pushed(wire::PushedRequest {
+                        machine: id.0.clone(),
+                        volume: released.volume.0.clone(),
+                        through: released.end,
+                        at,
+                        left: Some(wire::DiskLeft {
+                            live: released.live.0.clone(),
+                            sequence: released.sequence,
+                            newest_slot: released.newest.map(|(slot, _)| slot),
+                            newest_at: released.newest.map(|(_, at)| at),
+                        }),
+                    })
+                    .await
+                    .map_err(|status| {
+                        anyhow!(
+                            "{to} did not read disk {} up to where it was let go: {}",
+                            released.volume,
+                            status.message()
+                        )
+                    })?
+                    .into_inner();
+                if answer.followed < released.end || answer.sequence != released.sequence {
+                    bail!(
+                        "{to} read disk {} up to {} (batch {}), and it was let go at {} (batch {})",
+                        released.volume,
+                        answer.followed,
+                        answer.sequence,
+                        released.end,
+                        released.sequence
+                    );
+                }
+                anyhow::Ok(())
+            });
+        }
+        while let Some(handed) = handing.join_next().await {
+            handed.context("handing a disk over stopped")??;
+        }
+        Ok(())
+    }
+
+    /// Takes the released disks back, as the switch did not happen: each
+    /// goes on here from where it was let go.
+    pub(super) async fn resume_disks(&self, volumes: &[VolumeName]) -> anyhow::Result<()> {
+        for volume in volumes {
+            self.parts.link.order(Order::Resume(volume.clone()));
+        }
+        self.until(
+            DISKS,
+            "its disks to be taken back",
+            |order| matches!(order, Order::Resume(volume) if volumes.contains(volume)),
+            |_, heard| volumes.iter().all(|volume| heard.resumed.contains(volume)),
+        )
+        .await
+    }
+
+    /// Gives up the released disks once the cluster agreed they are another
+    /// worker's.
+    pub(super) async fn give_up_disks(&self, volumes: &[VolumeName]) -> anyhow::Result<()> {
+        for volume in volumes {
+            self.parts.link.order(Order::GiveUp(volume.clone()));
+        }
+        self.until(
+            DISKS,
+            "its disks to be given up",
+            |order| matches!(order, Order::GiveUp(volume) if volumes.contains(volume)),
+            |_, heard| volumes.iter().all(|volume| heard.dropped.contains(volume)),
+        )
+        .await
+    }
+
+    /// Begins following `volumes`, open on the worker a machine moves from,
+    /// as far as the pool has them, without waiting.
+    pub(super) fn follow_disks(&self, volumes: &[VolumeName]) {
+        for volume in volumes {
+            self.parts.link.order(Order::Follow {
+                volume: volume.clone(),
+                through: None,
+            });
+        }
+    }
+
+    /// Stops following `volumes`, as the machine does not come.
+    pub(super) fn unfollow_disks(&self, volumes: &[VolumeName]) {
+        let mut left = lock(&self.disks_left);
+        for volume in volumes {
+            left.remove(volume);
+            self.parts.link.order(Order::Unfollow(volume.clone()));
+        }
+    }
+
+    /// How far a disk of a machine moving here is in the pool, as the worker
+    /// it moves from tells: this worker follows it up to there, and answers
+    /// how far it has read. Once the disk was let go, it answers only when it
+    /// has read exactly up to where.
+    pub(super) async fn disk_pushed(
+        &self,
+        request: wire::PushedRequest,
+    ) -> anyhow::Result<wire::PushedAnswer> {
+        let volume = VolumeName::from(request.volume.as_str());
+        let since = tokio::time::Instant::now();
+        while self.parts.cluster.position() < request.at {
+            if since.elapsed() > VIEW {
+                bail!(
+                    "this worker's view of the cluster did not reach position {} within {} s",
+                    request.at,
+                    VIEW.as_secs()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let mut tries = 0;
+        let followed = loop {
+            tries += 1;
+            self.parts.link.order(Order::Follow {
+                volume: volume.clone(),
+                through: (request.through > 0).then_some(request.through),
+            });
+            self.until(
+                DISKS,
+                "the disk to be followed",
+                |order| matches!(order, Order::Follow { volume: ordered, .. } if *ordered == volume),
+                |_, heard| heard.followed.contains_key(&volume),
+            )
+            .await
+            .with_context(|| format!("disk {volume} is not followed here"))?;
+            let followed = self
+                .parts
+                .link
+                .heard
+                .read(|heard| heard.followed.get(&volume).copied())
+                .ok_or_else(|| anyhow!("disk {volume} is not followed here"))?;
+            let Some(left) = &request.left else {
+                break followed;
+            };
+            if followed.at >= request.through && followed.sequence == left.sequence {
+                break followed;
+            }
+            if tries < 2 {
+                continue;
+            }
+            bail!(
+                "disk {volume} is read here up to {} (batch {}), and it was let go at {} (batch {})",
+                followed.at,
+                followed.sequence,
+                request.through,
+                left.sequence
+            );
+        };
+        if let Some(left) = &request.left {
+            lock(&self.disks_left).insert(
+                volume.clone(),
+                Left {
+                    live: LayerName::from(left.live.as_str()),
+                    end: request.through,
+                    sequence: left.sequence,
+                    newest: left.newest_slot.zip(left.newest_at),
+                },
+            );
+        }
+        Ok(wire::PushedAnswer {
+            volume: volume.0,
+            followed: followed.at,
+            ready: followed.ready,
+            sequence: followed.sequence,
+        })
+    }
+
+    /// Opens each disk of a machine whose move here is agreed from where the
+    /// worker it moved from let it go, its live layer still live.
+    pub(super) async fn take_over_disks(&self, volumes: &[VolumeName]) -> anyhow::Result<()> {
+        let left: Vec<(VolumeName, Left)> = {
+            let mut known = lock(&self.disks_left);
+            volumes
+                .iter()
+                .map(|volume| {
+                    known
+                        .remove(volume)
+                        .map(|left| (volume.clone(), left))
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "the worker it moved from did not say where it let disk {volume} go"
+                            )
+                        })
+                })
+                .collect::<anyhow::Result<_>>()?
+        };
+        for (volume, left) in left {
+            self.parts.link.order(Order::TakeOver {
+                volume,
+                live: left.live,
+                end: left.end,
+                sequence: left.sequence,
+                newest: left.newest,
+            });
+        }
+        self.until(
+            DISKS,
+            "its disks to be opened from where they were let go",
+            |order| matches!(order, Order::TakeOver { volume, .. } if volumes.contains(volume)),
+            |_, heard| volumes.iter().all(|volume| heard.warm.contains(volume)),
+        )
+        .await
+    }
+}

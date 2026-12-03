@@ -22,13 +22,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use cluster::{
-    AnyLayer, Asking, Chain, Cluster, DiskUsage, LayerName, LocalLayer, MemoryLayerName,
+    AnyLayer, Asking, Chain, Cluster, DiskUsage, LayerName, LiveLeft, LocalLayer, MemoryLayerName,
     NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName, SeenFile,
     Segment, Told, Use, Volume, VolumeName,
 };
 pub use disk::{Chunks, Disk};
-pub use engine::{Engine, InUse, Refused};
+pub use engine::{Engine, Followed, InUse, Refused, Released, Tail};
 pub use import::Imported;
+pub use layer::NewestCheckpoint;
 pub use layer::{LOG_BOUND_PERCENT, LogStats};
 pub use place::{Readability, readability};
 pub use pool::{FilePool, PoolFailure, PoolIo, ReadDone, WriteDone};

@@ -1203,6 +1203,9 @@ struct Here {
     dropped: Vec<String>,
     released: Vec<String>,
     warmed: Vec<String>,
+    /// The disk orders of a move, in the order given: what, and of which
+    /// volume.
+    disks: Vec<(&'static str, String)>,
     grown: Vec<(String, u64)>,
     warming_slowly: BTreeSet<String>,
     bringing_slowly: bool,
@@ -1315,6 +1318,70 @@ impl FakeStorage {
                     newest_slot: None,
                     newest_at: None,
                 }))]
+            }
+            O::Resume(resume) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .disks
+                    .push(("resume", resume.volume.clone()));
+                vec![told(wire::told::Told::Resumed(wire::TellResumed {
+                    volume: resume.volume,
+                }))]
+            }
+            O::GiveUp(give_up) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .disks
+                    .push(("give up", give_up.volume.clone()));
+                vec![told(wire::told::Told::Dropped(wire::TellDropped {
+                    volume: give_up.volume,
+                }))]
+            }
+            O::Follow(follow) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .disks
+                    .push(("follow", follow.volume.clone()));
+                vec![told(wire::told::Told::Followed(wire::TellFollowed {
+                    volume: follow.volume,
+                    at: 0,
+                    sequence: 0,
+                    ready: true,
+                }))]
+            }
+            O::FollowTo(follow) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .disks
+                    .push(("follow to", follow.volume.clone()));
+                vec![told(wire::told::Told::Followed(wire::TellFollowed {
+                    volume: follow.volume,
+                    at: follow.through,
+                    sequence: 0,
+                    ready: true,
+                }))]
+            }
+            O::TakeOver(take) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .disks
+                    .push(("take over", take.volume.clone()));
+                vec![told(wire::told::Told::Warm(wire::TellWarm {
+                    volume: take.volume,
+                }))]
+            }
+            O::Unfollow(unfollow) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .disks
+                    .push(("unfollow", unfollow.volume));
+                Vec::new()
             }
             O::Drop(drop) => {
                 self.here.lock().unwrap().dropped.push(drop.volume.clone());

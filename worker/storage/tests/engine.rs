@@ -65,6 +65,7 @@ impl Record {
                 live: live.map(LayerName::from),
             },
             open: open.map(NodeName::from),
+            left: None,
         };
         self.state
             .lock()

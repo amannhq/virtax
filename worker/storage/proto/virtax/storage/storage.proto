@@ -33,6 +33,15 @@ message Volume {
   uint64 size = 4;
   repeated Layer chain = 2;
   optional string open = 3;
+  // Where the live layer was left when the volume was last handed to
+  // another worker at a switch.
+  optional LiveLeft left = 5;
+}
+
+message LiveLeft {
+  string layer = 1;
+  uint64 end = 2;
+  uint64 sequence = 3;
 }
 
 message Free {}
@@ -97,6 +106,9 @@ message Asked {
 message TellPushed {
   string layer = 1;
   uint64 through = 2;
+  // The end of the layer's log on this worker when it was pushed through
+  // `through`: what is not in the pool yet is the difference.
+  uint64 end = 3;
 }
 
 message TellWhole {
@@ -162,6 +174,8 @@ message TellSizes {
 
 message Told {
   oneof told {
+    TellResumed resumed = 17;
+    TellFollowed followed = 18;
     TellPushed pushed = 1;
     TellWhole whole = 2;
     TellHere here = 3;
@@ -324,6 +338,12 @@ message TraceContext {
 
 message Ordered {
   oneof order {
+    OrderResume resume = 13;
+    OrderGiveUp give_up = 14;
+    OrderFollow follow = 15;
+    OrderFollowTo follow_to = 16;
+    OrderTakeOver take_over = 17;
+    OrderUnfollow unfollow = 18;
     OrderWarm warm = 1;
     OrderFreeze freeze = 2;
     OrderSave save = 3;
@@ -368,4 +388,66 @@ message DetachRequest {
 
 message DetachAnswer {
   string detached = 1;
+}
+
+// A released volume was taken back: it is served here again, its live layer
+// going on from where it was let go.
+message TellResumed {
+  string volume = 1;
+}
+
+// How far a volume open on another worker is followed here: its live layer's
+// log read from the pool up to `at`, whose next batch is `sequence`, and
+// whether every frozen layer of it is open here.
+message TellFollowed {
+  string volume = 1;
+  uint64 at = 2;
+  uint64 sequence = 3;
+  bool ready = 4;
+}
+
+// Take a released volume back, as its switch did not happen: it is served
+// here again. Answered with TellResumed.
+message OrderResume {
+  string volume = 1;
+}
+
+// Give up a released volume that another worker has now: nothing of its live
+// layer is pushed, cleaned or given back from here any more. Answered with
+// TellDropped.
+message OrderGiveUp {
+  string volume = 1;
+}
+
+// Get a volume open on another worker ready to be opened here: its frozen
+// layers opened and its live layer's log read from the pool as far as the
+// pool has it. Answered with TellFollowed.
+message OrderFollow {
+  string volume = 1;
+}
+
+// Read a followed volume's live layer on, up to `through` and never past it.
+// Answered with TellFollowed.
+message OrderFollowTo {
+  string volume = 1;
+  uint64 through = 2;
+}
+
+// Open a followed volume here, its live layer still live, from where the
+// worker it leaves let it go: read on to `end`, which must be the end of the
+// log the pool has and `sequence` the next batch there, and written on from
+// the next segment, the next checkpoint going into the slot other than
+// `newest_slot`. Answered with TellWarm.
+message OrderTakeOver {
+  string volume = 1;
+  string live = 2;
+  uint64 end = 3;
+  uint64 sequence = 4;
+  optional uint32 newest_slot = 5;
+  optional uint64 newest_at = 6;
+}
+
+// Stop following a volume. Not answered.
+message OrderUnfollow {
+  string volume = 1;
 }

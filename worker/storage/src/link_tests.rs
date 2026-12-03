@@ -119,6 +119,7 @@ fn what_only_the_cluster_needed_and_heard_and_layers_forgotten_here_are_not_told
     link.tell(Told::Pushed {
         layer: LayerName::from("heard.1"),
         through: 4096,
+        end: 4096,
     });
     link.tell(Told::GivenBack {
         layer: crate::engine::AnyLayer::Disk(LayerName::from("heard.1")),
@@ -140,6 +141,7 @@ fn what_only_the_cluster_needed_and_nobody_heard_is_told_to_the_next_worker_once
     link.tell(Told::Pushed {
         layer: LayerName::from("unheard.1"),
         through: 8192,
+        end: 8192,
     });
     assert_eq!(kinds_on_open(&link), vec!["pushed"]);
 }

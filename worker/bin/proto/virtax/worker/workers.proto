@@ -158,8 +158,33 @@ message PushedRequest {
   string volume = 2;
   // The end of the disk's live layer log that is in the pool.
   uint64 through = 3;
+  // The position in the cluster's log the worker telling it had reached:
+  // every place of the layer up to `through` was granted by then, and this
+  // worker reads on once its own view has come that far.
+  uint64 at = 4;
+  // Only once the volume is released for the switch: where the live layer
+  // was let go, `through` being its end. This worker reads up to there, and
+  // answers only once it has exactly that, then opens the volume from there
+  // when told to run the machine.
+  optional DiskLeft left = 5;
+}
+
+message DiskLeft {
+  string live = 1;
+  // The sequence of the next batch of the log after its end.
+  uint64 sequence = 2;
+  // The slot and log position of the checkpoint the worker it leaves last
+  // wrote whole.
+  optional uint32 newest_slot = 3;
+  optional uint64 newest_at = 4;
 }
 
 message PushedAnswer {
   string volume = 1;
+  // Where this worker has read the live layer's log up to.
+  uint64 followed = 2;
+  // Every frozen layer of the volume is open here.
+  bool ready = 3;
+  // The sequence of the next batch after `followed`.
+  uint64 sequence = 4;
 }

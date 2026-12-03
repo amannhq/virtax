@@ -38,6 +38,7 @@ struct Said {
     here: HashSet<MemoryLayerName>,
     saving: HashMap<MemoryLayerName, (u64, u64)>,
     given_back: HashMap<AnyLayer, BTreeSet<(PoolName, u64)>>,
+    released: BTreeMap<VolumeName, crate::engine::Released>,
     failed: Vec<crate::TellFailed>,
     sizes: Option<crate::TellSizes>,
 }
@@ -52,11 +53,21 @@ impl Said {
             Told::Warm(volume) => {
                 self.warm.insert(volume.clone());
                 self.unheard_drops.remove(volume);
+                self.released.remove(volume);
             }
             Told::Dropped(volume) => {
                 self.warm.remove(volume);
                 self.frozen.remove(volume);
+                self.released.remove(volume);
             }
+            Told::Released(released) => {
+                self.released
+                    .insert(released.volume.clone(), released.clone());
+            }
+            Told::Resumed(volume) => {
+                self.released.remove(volume);
+            }
+            Told::Followed { .. } => {}
             Told::Kept(point) => {
                 self.kept.insert(point.clone());
             }
@@ -70,7 +81,7 @@ impl Said {
             Told::Pushed { layer, .. } if heard => {
                 self.pushed.remove(layer);
             }
-            Told::Pushed { layer, through } => {
+            Told::Pushed { layer, through, .. } => {
                 let kept = self.pushed.entry(layer.clone()).or_insert(*through);
                 *kept = (*kept).max(*through);
             }
@@ -109,7 +120,9 @@ impl Said {
         let pushed = self.pushed.iter().map(|(layer, through)| Told::Pushed {
             layer: layer.clone(),
             through: *through,
+            end: *through,
         });
+        let released = self.released.values().cloned().map(Told::Released);
         let whole = self.whole.iter().cloned().map(Told::Whole);
         let here = self.here.iter().cloned().map(Told::Here);
         let saving = self.saving.iter().map(|(layer, (saved, of))| Told::Saving {
@@ -154,6 +167,7 @@ impl Said {
             .chain(kept)
             .chain(fetched)
             .chain(given_back)
+            .chain(released)
             .map(|told| wire::told(&told))
             .chain(failed)
             .chain(sizes)
