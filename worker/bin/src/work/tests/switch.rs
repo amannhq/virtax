@@ -144,6 +144,34 @@ async fn a_round_that_stalls_once_is_sent_again_and_the_move_switches() {
     );
 }
 
+/// A move whose rounds stall twice goes on fresh connections each time, as
+/// many times as a move may, and switches on the last of them.
+#[tokio::test]
+async fn a_round_that_stalls_twice_goes_on_fresh_connections_each_time_and_the_move_switches() {
+    let Handed { state, .. } = hand_over_named("prepared-stalls-twice", Some(built())).await;
+    assert_eq!(
+        state.machines[&MachineId::from("prepared-stalls-twice")].on,
+        Some("worker-1".into()),
+        "the move went on to its switch"
+    );
+    let agains: Vec<u32> = AGAINS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(machine, _)| machine == "prepared-stalls-twice")
+        .map(|(_, again)| *again)
+        .collect();
+    assert!(
+        agains.contains(&0)
+            && agains.contains(&1)
+            && agains.contains(&crate::work::straight::MOST_AGAIN)
+            && agains
+                .iter()
+                .all(|again| *again <= crate::work::straight::MOST_AGAIN),
+        "its calls named none, then once, then the most times a move may: {agains:?}"
+    );
+}
+
 /// A move whose other worker has no vmm built ahead switches as before,
 /// through a point.
 #[tokio::test]

@@ -483,6 +483,10 @@ pub const SLOW_STEP: Duration = Duration::from_secs(1);
 /// How often a round looks at its calls' steps.
 const LOOK: Duration = Duration::from_millis(250);
 
+/// The most times a move's calls change to fresh connections, whatever asks
+/// for it: a stalled round, or a round too slow to judge the rounds by.
+pub const MOST_AGAIN: u32 = 2;
+
 /// A round whose calls stopped making progress, or whose connection broke:
 /// what each call was doing. The round may be sent again on a fresh
 /// connection.
