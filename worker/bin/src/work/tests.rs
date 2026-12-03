@@ -35,6 +35,10 @@ static PUSHED: Mutex<Vec<crate::proto::PushedRequest>> = Mutex::new(Vec::new());
 static RUN_HELD: Mutex<BTreeMap<String, (CancellationToken, CancellationToken)>> =
     Mutex::new(BTreeMap::new());
 
+/// Every chunk of a round a fake worker-1 took, by every test: the machine
+/// and how many runs the chunk carried.
+static CHUNKS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+
 /// What a fake worker-1 was told of machine `machine`'s disks.
 fn pushed_of(machine: &str) -> Vec<crate::proto::PushedRequest> {
     PUSHED
@@ -57,7 +61,12 @@ impl crate::proto::workers_server::Workers for TakesPages {
         &self,
         request: Request<crate::proto::ExpectRequest>,
     ) -> Result<Response<crate::proto::ExpectAnswer>, Status> {
-        self.0.expect(request).await
+        let older = request.get_ref().machine.starts_with("older");
+        let mut answer = self.0.expect(request).await?;
+        if older {
+            answer.get_mut().runs = false;
+        }
+        Ok(answer)
     }
 
     async fn bring(
@@ -96,6 +105,10 @@ impl crate::proto::workers_server::Workers for TakesPages {
                 std::future::pending::<()>().await;
             }
             chunk.round = round;
+            CHUNKS
+                .lock()
+                .unwrap()
+                .push((machine.clone(), chunk.runs.len()));
             bytes += chunk.data.len() as u64 + chunk.zeros;
             self.1.lock().unwrap().push(chunk);
         }
@@ -126,6 +139,7 @@ impl crate::proto::workers_server::Workers for TakesPages {
                 data: chunk.data,
                 zeros: chunk.zeros,
                 over: String::new(),
+                runs: chunk.runs,
             });
         }
         Ok(Response::new(crate::proto::LastReady {

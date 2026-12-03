@@ -503,6 +503,9 @@ struct Shared<C, P> {
     /// Where the worker each disk of a machine moving here comes from let it
     /// go at the switch, until the disk is opened here from there.
     disks_left: Mutex<BTreeMap<VolumeName, disks::Left>>,
+    /// The workers that said, expecting a machine, that they take chunks of
+    /// several runs.
+    takes_runs: Mutex<BTreeSet<NodeName>>,
     silences: Silences,
     sent: Mutex<BTreeMap<PointId, Saved>>,
     guests: crate::services::Guests,
@@ -860,6 +863,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 move_way: virtax_cluster::configuration::MoveWay::default(),
                 cannot_release: AtomicBool::new(false),
                 disks_left: Mutex::new(BTreeMap::new()),
+                takes_runs: Mutex::new(BTreeSet::new()),
                 silences: Silences::default(),
                 sent: Mutex::default(),
                 guests: crate::services::Guests::default(),
@@ -2344,8 +2348,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
         let memory = memory_name(&id);
         let made = started.elapsed();
-        let mut bytes = 0;
-        let (mut waited, mut laid) = (Duration::ZERO, Duration::ZERO);
+        let mut laying = laying::Laying::start(Arc::clone(&self.parts.memory), memory);
+        let mut waited = Duration::ZERO;
         let mut next = Some(first);
         loop {
             let waiting = Instant::now();
@@ -2356,18 +2360,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     None => break,
                 },
             };
-            let laying = Instant::now();
-            waited += laying.duration_since(waiting);
-            bytes += lay(
-                &self.parts.memory,
-                &memory,
-                chunk.at,
-                chunk.data,
-                chunk.zeros,
-            )
-            .await?;
-            laid += laying.elapsed();
+            waited += waiting.elapsed();
+            laying
+                .lay(laying::Chunk {
+                    at: chunk.at,
+                    data: chunk.data,
+                    zeros: chunk.zeros,
+                    runs: chunk.runs,
+                })
+                .await?;
         }
+        let laying::Laid { bytes, took: laid } = laying.done().await?;
         let prepared = self
             .receiving
             .lock()
@@ -2729,7 +2732,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let made = started.elapsed();
         let memory = memory_name(&id);
         let state = Saved(first.state.clone());
-        let mut bytes = 0;
+        let mut laying = laying::Laying::start(Arc::clone(&self.parts.memory), memory);
         let mut next = Some(first);
         loop {
             let chunk = match next.take() {
@@ -2739,15 +2742,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     None => break,
                 },
             };
-            bytes += lay(
-                &self.parts.memory,
-                &memory,
-                chunk.at,
-                chunk.data,
-                chunk.zeros,
-            )
-            .await?;
+            laying
+                .lay(laying::Chunk {
+                    at: chunk.at,
+                    data: chunk.data,
+                    zeros: chunk.zeros,
+                    runs: chunk.runs,
+                })
+                .await?;
         }
+        let bytes = laying.done().await?.bytes;
         let written = started.elapsed();
         match self.receiving.lock().await.get_mut(&id) {
             Some(receiving) => receiving.state = Some(state),
@@ -5120,6 +5124,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     expected => break expected,
                 }
             };
+            if let Ok(answer) = &expected {
+                let mut taking = lock(&self.takes_runs);
+                match answer.get_ref().runs {
+                    true => taking.insert(to.clone()),
+                    false => taking.remove(to),
+                };
+            }
             if let Err(status) = expected {
                 let why = format!("{to} does not expect the machine: {}", status.message());
                 tracing::warn!(%id, %to, "the move is called off: {why}");
@@ -5310,6 +5321,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     straight::units(&runs),
                     &id.0,
                     taken.state.0.clone(),
+                    self.takes_runs(to),
                 ),
             )
             .await
@@ -5563,7 +5575,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             let bound = straight::round_bound(bytes, rounds_began.elapsed());
             let sent = tokio::time::timeout(
                 bound,
-                straight::send_round(&peer, Arc::clone(&reader), units, &id.0, round, &over),
+                straight::send_round(
+                    &peer,
+                    Arc::clone(&reader),
+                    units,
+                    &id.0,
+                    round,
+                    &over,
+                    self.takes_runs(to),
+                ),
             )
             .await
             .map_err(|_| {
@@ -6092,32 +6112,6 @@ fn runs_elsewhere_by_mistake(state: &State, id: &MachineId, phase: Phase) -> boo
         })
 }
 
-/// Lays one chunk of a coming machine's pages into its memory here, off the
-/// threads that read the senders' streams: its data at `at`, or `zeros` bytes
-/// of zeros there when it carries no data. Answers the bytes laid.
-async fn lay(
-    memory: &Arc<dyn crate::memory::Memory>,
-    name: &str,
-    at: u64,
-    data: bytes::Bytes,
-    zeros: u64,
-) -> anyhow::Result<u64> {
-    let (memory, name) = (Arc::clone(memory), name.to_owned());
-    tokio::task::spawn_blocking(move || {
-        if data.is_empty() {
-            if zeros > 0 {
-                memory.zero(&name, at, zeros)?;
-            }
-            Ok(zeros)
-        } else {
-            memory.write(&name, at, &data)?;
-            Ok(data.len() as u64)
-        }
-    })
-    .await
-    .context("laying a chunk of a coming machine's pages ended early")?
-}
-
 fn idle_volumes(
     warm: &BTreeSet<VolumeName>,
     dropped: &BTreeSet<VolumeName>,
@@ -6194,6 +6188,7 @@ mod built;
 mod disks;
 mod forgotten;
 mod guard;
+mod laying;
 mod redirect;
 mod stopping;
 mod straight;

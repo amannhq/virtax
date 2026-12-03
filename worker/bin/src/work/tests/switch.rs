@@ -486,3 +486,28 @@ async fn a_round_whose_ask_for_what_was_written_fails_calls_the_move_off() {
     );
     assert_eq!(phases, vec![machine::Phase::Running as i32]);
 }
+
+/// A worker that does not say, expecting the machine, that it takes chunks
+/// of several runs, as one older than this worker, is sent one run a chunk
+/// all through the move, as before.
+#[tokio::test]
+async fn a_worker_older_than_runs_is_sent_one_run_a_chunk() {
+    let name = "older-m";
+    let Handed { state, .. } = hand_over_named(name, Some(built())).await;
+    assert_eq!(
+        state.machines[&MachineId::from(name)].on,
+        Some("worker-1".into())
+    );
+    let chunks: Vec<usize> = super::CHUNKS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(machine, _)| machine == name)
+        .map(|(_, runs)| *runs)
+        .collect();
+    assert!(!chunks.is_empty(), "the rounds sent it pages");
+    assert!(
+        chunks.iter().all(|runs| *runs == 0),
+        "no chunk carries runs: {chunks:?}"
+    );
+}

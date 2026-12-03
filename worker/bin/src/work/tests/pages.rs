@@ -8,6 +8,7 @@ fn chunk(at: u64, data: Vec<u8>, zeros: u64) -> crate::proto::PageChunk {
         data: data.into(),
         zeros,
         over: String::new(),
+        runs: Vec::new(),
     }
 }
 

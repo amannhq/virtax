@@ -206,6 +206,117 @@ fn piece(at: u64, bytes: &bytes::Bytes, start: usize, end: usize, zero: bool) ->
     }
 }
 
+/// What one chunk carries: a piece alone, at `at`, as data or as `zeros`; or,
+/// to a worker that takes them, several runs whose data lies in `data` one
+/// after the other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Carried {
+    pub at: u64,
+    pub data: bytes::Bytes,
+    pub zeros: u64,
+    pub runs: Vec<crate::proto::Run>,
+}
+
+/// The most data a chunk of several runs carries.
+pub const PACKED: usize = 1 << 20;
+/// The most runs a chunk carries.
+pub const PACKED_RUNS: usize = 512;
+
+/// Gathers a sender's pieces into chunks. To a worker that takes runs, small
+/// pieces go together, up to [`PACKED`] bytes of data or [`PACKED_RUNS`]
+/// runs a chunk, so that scattered pages do not cost a chunk each; a piece of
+/// data half as large as that goes alone, as it is, with no copy. To a worker
+/// that does not take runs, every piece goes alone, as before.
+pub struct Packer {
+    takes_runs: bool,
+    runs: Vec<crate::proto::Run>,
+    data: bytes::BytesMut,
+}
+
+impl Packer {
+    pub fn new(takes_runs: bool) -> Self {
+        Self {
+            takes_runs,
+            runs: Vec::new(),
+            data: bytes::BytesMut::new(),
+        }
+    }
+
+    /// Takes `piece`; answers the chunks ready to go, in order.
+    pub fn push(&mut self, piece: Piece) -> Vec<Carried> {
+        let mut ready = Vec::new();
+        if !self.takes_runs {
+            ready.push(alone(piece));
+            return ready;
+        }
+        match piece {
+            Piece::Data { .. } if piece_len(&piece) >= PACKED / 2 => {
+                ready.extend(self.finish());
+                ready.push(alone(piece));
+            }
+            Piece::Data { at, data } => {
+                if self.runs.len() == PACKED_RUNS || self.data.len() + data.len() > PACKED {
+                    ready.extend(self.finish());
+                }
+                self.runs.push(crate::proto::Run {
+                    at,
+                    len: data.len() as u64,
+                    zeros: false,
+                });
+                self.data.extend_from_slice(&data);
+            }
+            Piece::Zeros { at, len } => {
+                if self.runs.len() == PACKED_RUNS {
+                    ready.extend(self.finish());
+                }
+                self.runs.push(crate::proto::Run {
+                    at,
+                    len,
+                    zeros: true,
+                });
+            }
+        }
+        ready
+    }
+
+    /// The chunk of the runs gathered so far, if any.
+    pub fn finish(&mut self) -> Option<Carried> {
+        if self.runs.is_empty() {
+            return None;
+        }
+        Some(Carried {
+            at: 0,
+            data: std::mem::take(&mut self.data).freeze(),
+            zeros: 0,
+            runs: std::mem::take(&mut self.runs),
+        })
+    }
+}
+
+fn piece_len(piece: &Piece) -> usize {
+    match piece {
+        Piece::Data { data, .. } => data.len(),
+        Piece::Zeros { .. } => 0,
+    }
+}
+
+fn alone(piece: Piece) -> Carried {
+    match piece {
+        Piece::Data { at, data } => Carried {
+            at,
+            data,
+            zeros: 0,
+            runs: Vec::new(),
+        },
+        Piece::Zeros { at, len } => Carried {
+            at,
+            data: bytes::Bytes::new(),
+            zeros: len,
+            runs: Vec::new(),
+        },
+    }
+}
+
 /// What a round carried.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sent {
@@ -248,6 +359,7 @@ pub async fn send_round(
     machine: &str,
     round: u32,
     over: &str,
+    takes_runs: bool,
 ) -> anyhow::Result<Sent> {
     let started = Instant::now();
     let units = Arc::new(units);
@@ -294,17 +406,46 @@ pub async fn send_round(
         let (machine, over) = (machine.to_owned(), over.to_owned());
         calls.spawn(async move {
             let mut first = true;
+            let mut packer = Packer::new(takes_runs);
+            let mut carried = Vec::new();
+            let mut index = next.fetch_add(1, Ordering::Relaxed);
             loop {
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                let Some(unit) = units.get(index).copied() else {
-                    break;
-                };
-                let bytes = read(&*memory, unit)?;
-                let scanning = Instant::now();
-                let cut = pieces(unit.at, &bytes);
-                scanned.fetch_add(nanos(scanning.elapsed()), Ordering::Relaxed);
-                for piece in cut {
-                    let mut chunk = crate::proto::PageChunk::default();
+                let unit = units.get(index).copied();
+                match unit {
+                    Some(unit) => {
+                        let bytes = read(&*memory, unit)?;
+                        let scanning = Instant::now();
+                        let cut = pieces(unit.at, &bytes);
+                        scanned.fetch_add(nanos(scanning.elapsed()), Ordering::Relaxed);
+                        for piece in cut {
+                            match &piece {
+                                Piece::Data { data: pages, .. } => {
+                                    data.fetch_add(pages.len() as u64, Ordering::Relaxed);
+                                }
+                                Piece::Zeros { len, .. } => {
+                                    zeros.fetch_add(*len, Ordering::Relaxed);
+                                }
+                            }
+                            carried.extend(packer.push(piece));
+                        }
+                        index = next.fetch_add(1, Ordering::Relaxed);
+                    }
+                    None => carried.extend(packer.finish()),
+                }
+                for Carried {
+                    at,
+                    data: pages,
+                    zeros: named,
+                    runs,
+                } in carried.drain(..)
+                {
+                    let mut chunk = crate::proto::PageChunk {
+                        at,
+                        data: pages,
+                        zeros: named,
+                        runs,
+                        ..Default::default()
+                    };
                     if first {
                         chunk.machine.clone_from(&machine);
                         chunk.round = round;
@@ -313,24 +454,15 @@ pub async fn send_round(
                         }
                         first = false;
                     }
-                    match piece {
-                        Piece::Data { at, data: pages } => {
-                            data.fetch_add(pages.len() as u64, Ordering::Relaxed);
-                            chunk.at = at;
-                            chunk.data = pages;
-                        }
-                        Piece::Zeros { at, len } => {
-                            zeros.fetch_add(len, Ordering::Relaxed);
-                            chunk.at = at;
-                            chunk.zeros = len;
-                        }
-                    }
                     let sent_at = Instant::now();
                     sending
                         .send(chunk)
                         .await
                         .map_err(|_| anyhow!("the call that carries round {round} ended early"))?;
                     blocked.fetch_add(nanos(sent_at.elapsed()), Ordering::Relaxed);
+                }
+                if unit.is_none() {
+                    break;
                 }
             }
             if first {
@@ -373,6 +505,7 @@ pub async fn send_last(
     units: Vec<Run>,
     machine: &str,
     state: Vec<u8>,
+    takes_runs: bool,
 ) -> anyhow::Result<(Sent, u64)> {
     let started = Instant::now();
     let (sending, chunks) = tokio::sync::mpsc::channel::<crate::proto::LastChunk>(8);
@@ -392,30 +525,46 @@ pub async fn send_last(
         .send(first)
         .await
         .map_err(|_| anyhow!("the call that carries the last of the machine ended early"))?;
-    for unit in units {
-        let bytes = read(&*memory, unit)?;
-        for piece in pieces(unit.at, &bytes) {
-            let chunk = match piece {
-                Piece::Data { at, data } => {
-                    sent.data += data.len() as u64;
-                    crate::proto::LastChunk {
-                        at,
-                        data,
-                        ..Default::default()
+    let mut packer = Packer::new(takes_runs);
+    let mut carried = Vec::new();
+    let mut units = units.into_iter();
+    loop {
+        let unit = units.next();
+        match unit {
+            Some(unit) => {
+                let bytes = read(&*memory, unit)?;
+                for piece in pieces(unit.at, &bytes) {
+                    match &piece {
+                        Piece::Data { data, .. } => sent.data += data.len() as u64,
+                        Piece::Zeros { len, .. } => sent.zeros += len,
                     }
+                    carried.extend(packer.push(piece));
                 }
-                Piece::Zeros { at, len } => {
-                    sent.zeros += len;
-                    crate::proto::LastChunk {
-                        at,
-                        zeros: len,
-                        ..Default::default()
-                    }
-                }
-            };
-            sending.send(chunk).await.map_err(|_| {
-                anyhow!("the call that carries the last of the machine ended early")
-            })?;
+            }
+            None => carried.extend(packer.finish()),
+        }
+        for Carried {
+            at,
+            data,
+            zeros,
+            runs,
+        } in carried.drain(..)
+        {
+            sending
+                .send(crate::proto::LastChunk {
+                    at,
+                    data,
+                    zeros,
+                    runs,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|_| {
+                    anyhow!("the call that carries the last of the machine ended early")
+                })?;
+        }
+        if unit.is_none() {
+            break;
         }
     }
     drop(sending);
