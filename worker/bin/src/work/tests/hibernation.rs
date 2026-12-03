@@ -499,6 +499,7 @@ struct Staged {
     stop: CancellationToken,
     worker: Option<Running>,
     silences: crate::work::Silences,
+    after_waking: Duration,
 }
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -542,6 +543,15 @@ impl Staged {
     }
 
     async fn up_with(place: u8, silences: crate::work::Silences) -> Self {
+        Self::up_lingering(place, silences, Duration::ZERO).await
+    }
+
+    /// A machine's task lingers `after_waking` after it woke the work.
+    async fn up_lingering(
+        place: u8,
+        silences: crate::work::Silences,
+        after_waking: Duration,
+    ) -> Self {
         static LOGS: std::sync::Once = std::sync::Once::new();
         LOGS.call_once(virtax_program::logs);
         let directory = tempfile::tempdir().unwrap();
@@ -671,6 +681,7 @@ impl Staged {
             stop,
             worker: None,
             silences,
+            after_waking,
         };
         staged
             .propose(cluster::change::Change::Join(cluster::JoinNode {
@@ -695,11 +706,12 @@ impl Staged {
 
     fn start_worker(&mut self) {
         let directory = self.directory.path().to_owned();
-        let (real, memories, processes, silences) = (
+        let (real, memories, processes, silences, after_waking) = (
             Arc::clone(&self.real),
             self.memories.clone(),
             Arc::clone(&self.processes),
             self.silences,
+            self.after_waking,
         );
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -733,7 +745,8 @@ impl Staged {
                     network: None,
                     nets: nets(),
                 })?
-                .with_silences(silences);
+                .with_silences(silences)
+                .with_after_waking(after_waking);
                 worker.work(stop).await
             }
         });
@@ -1343,6 +1356,42 @@ async fn a_hibernation_asked_for_the_instant_a_machine_runs_begins_without_waiti
             .until_phase("mch-at-once", model::Phase::Hibernated)
             .await;
         staged.wake_and_compare("mch-at-once").await;
+    }
+    staged.down().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hibernation_asked_as_the_machine_s_last_work_ends_begins_without_waiting_for_a_tick() {
+    let staged = Staged::up_lingering(
+        33,
+        crate::work::Silences {
+            any: Duration::from_secs(30),
+            saving: Duration::from_secs(120),
+        },
+        Duration::from_millis(300),
+    )
+    .await;
+    staged.machine("mch-ending", SMALL).await;
+    for round in 1..=5 {
+        let saves = staged.memories.saves_begun.load(Ordering::SeqCst);
+        let asked = std::time::Instant::now();
+        staged.hibernate("mch-ending").await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while staged.memories.saves_begun.load(Ordering::SeqCst) == saves {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "round {round}: the hibernation has not begun {:?} after it was asked for",
+                asked.elapsed()
+            )
+        });
+        staged
+            .until_phase("mch-ending", model::Phase::Hibernated)
+            .await;
+        staged.wake_and_compare("mch-ending").await;
     }
     staged.down().await;
 }

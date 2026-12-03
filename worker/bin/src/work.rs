@@ -637,6 +637,10 @@ struct Shared<C, P> {
     /// another machine's.
     receives: Mutex<BTreeMap<MachineId, Arc<tokio::sync::Mutex<()>>>>,
     silences: Silences,
+    /// How long a machine's task lingers after it woke the work, in a test
+    /// that makes that moment long on purpose.
+    #[cfg(test)]
+    after_waking: Duration,
     sent: Mutex<BTreeMap<PointId, Saved>>,
     guests: crate::services::Guests,
     library: Option<crate::services::library::Library>,
@@ -695,6 +699,11 @@ struct Slot {
     running: Option<Running>,
     seen: Option<Seen>,
     busy: Option<tokio::task::JoinHandle<Back>>,
+    /// Set by the task in `busy` just before it wakes the work, so that the
+    /// pass it wakes takes the machine back even while the task's handle does
+    /// not yet say it is finished; otherwise that pass would skip the machine
+    /// as busy, and what was wanted of it meanwhile would wait for the tick.
+    done: Arc<AtomicBool>,
     quiet: Option<u64>,
     trying: Option<Box<Asked>>,
     failing: Option<Failing>,
@@ -1210,6 +1219,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 left_over: Mutex::new(left),
                 receives: Mutex::new(BTreeMap::new()),
                 silences: Silences::default(),
+                #[cfg(test)]
+                after_waking: Duration::ZERO,
                 sent: Mutex::default(),
                 guests: crate::services::Guests::default(),
                 library: None,
@@ -1323,6 +1334,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     #[must_use]
     pub fn with_silences(mut self, silences: Silences) -> Self {
         self.shared_mut().silences = silences;
+        self
+    }
+
+    /// How long a machine's task lingers after it woke the work; none unless
+    /// given.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_after_waking(mut self, after: Duration) -> Self {
+        self.shared_mut().after_waking = after;
         self
     }
 
@@ -1769,7 +1789,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             if !slot
                 .busy
                 .as_ref()
-                .is_some_and(tokio::task::JoinHandle::is_finished)
+                .is_some_and(|busy| busy.is_finished() || slot.done.load(Ordering::Acquire))
             {
                 continue;
             }
@@ -1929,6 +1949,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             Job::Ask(_) | Job::Leave => None,
         };
         slot.stopping = CancellationToken::new();
+        let done = Arc::new(AtomicBool::new(false));
+        slot.done = Arc::clone(&done);
         let mut hand = Hand {
             shared: Arc::clone(&self.shared),
             running: slot.running.take(),
@@ -1962,7 +1984,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 && back.captured.is_empty()
                 && shared.parts.cluster.generation() == seen;
             back.quiet = quiet.then_some(seen);
+            done.store(true, Ordering::Release);
             let _ = shared.wake.send(());
+            #[cfg(test)]
+            if !shared.after_waking.is_zero() {
+                tokio::time::sleep(shared.after_waking).await;
+            }
             back
         }));
     }
