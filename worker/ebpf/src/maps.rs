@@ -76,6 +76,16 @@ pub fn is_underlay(address: Address) -> bool {
     UNDERLAYS.get_ptr(&address).is_some()
 }
 
+/// Whether `address` is the underlay of a host of kind `kind`.
+pub fn underlay_is(address: Address, kind: u8) -> bool {
+    // SAFETY: as in net.
+    unsafe {
+        UNDERLAYS
+            .get(&address)
+            .is_some_and(|found| found.kind == kind)
+    }
+}
+
 pub fn is_this_host(address: Address) -> bool {
     SERVICES.get_ptr(&address).is_some()
         || host(address).is_some_and(|host| host.kind == host::THIS)

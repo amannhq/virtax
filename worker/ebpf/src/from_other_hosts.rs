@@ -1,5 +1,5 @@
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::{Address, Config, Net, place, wrapped};
+use virtax_network_maps::{Address, Config, Net, host, place, wrapped};
 
 use crate::decision::{self, Decision, Reason};
 use crate::egress::{self, Leaving};
@@ -63,8 +63,13 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 3]) -> Outcome {
     };
     let here = deliver::here(&net).is_some();
     let through = match wrapping.wrapped {
-        wrapped::PUBLIC => wrapping.source,
-        wrapped::SENT_ON => wrapping.ingress,
+        wrapped::PUBLIC if maps::underlay_is(wrapping.source, host::INGRESS) => wrapping.source,
+        wrapped::SENT_ON
+            if maps::underlay_is(wrapping.source, host::WORKER)
+                && maps::underlay_is(wrapping.ingress, host::INGRESS) =>
+        {
+            wrapping.ingress
+        }
         _ => NO_INGRESS,
     };
     if here
@@ -77,7 +82,13 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 3]) -> Outcome {
         return if wrapping.wrapped == wrapped::SENT_ON {
             Decision::Drop(Reason::SentOnTwice).into()
         } else {
-            sent_on(frame, config, &net, destination, through)
+            sent_on(
+                frame,
+                config,
+                &net,
+                destination,
+                named(&packet, config, through),
+            )
         };
     }
     match maps::net(packet.ip.source) {
@@ -85,6 +96,17 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 3]) -> Outcome {
         _ => deliver::to_net(frame, config, &net, destination, wrapped::NORMAL),
     }
     .into()
+}
+
+/// The ingress node to name on a packet sent on: none when the option would
+/// make it larger than the underlay carries. A flow is entered by its first,
+/// small packet, so a full-size one goes on without it.
+fn named(packet: &Packet, config: &Config, through: Address) -> Address {
+    let length = u16::from_be_bytes(packet.ip.length);
+    match length.saturating_add(wrap::OPTION_BYTES) <= config.mtu {
+        true => through,
+        false => NO_INGRESS,
+    }
 }
 
 /// A packet for a machine that moved, sent on once to the worker it is on;
