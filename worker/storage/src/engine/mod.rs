@@ -54,6 +54,12 @@ pub struct EngineConfig {
     pub pieces: usize,
 }
 
+/// A lock of this storage server that a panic left poisoned: what it holds
+/// may be half changed, and is not answered from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the {0} of this storage server were left half changed by a panic")]
+pub struct Poisoned(pub &'static str);
+
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
     #[error(transparent)]
