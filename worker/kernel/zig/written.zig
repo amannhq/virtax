@@ -5,7 +5,7 @@ const Region = @import("Region.zig");
 const E = kernel.E;
 
 /// The runs of written pages told to the caller, gathered here and copied
-/// to the caller only by `drain` and `finish`, with no lock held: a copy may
+/// to the caller only by `flush` and `finish`, with no lock held: a copy may
 /// fault on the caller's memory, and a fault on the region's mapping takes
 /// the bucket lock the pages are taken under.
 const Runs = struct {
@@ -48,8 +48,8 @@ const Runs = struct {
         runs.end = 0;
     }
 
-    fn drain(runs: *Runs) void {
-        if (runs.pending + per_word + 1 > runs.held.len) runs.flush();
+    fn nearlyFull(runs: *const Runs) bool {
+        return runs.pending + per_word + 1 > runs.held.len;
     }
 
     fn flush(runs: *Runs) void {
@@ -88,7 +88,8 @@ const Streak = struct {
 };
 
 /// Tells the runs of pages written since last asked, from `from` on, and
-/// write-protects them in place. With neither the module's lock nor a bucket
+/// write-protects and cleans them in place, every page before the runs that
+/// hold it are copied to the caller. With neither the module's lock nor a bucket
 /// lock held, and the region pinned so that it stays.
 pub fn list(region: *Region, from: u64, to: u64, capacity: u64, count: *u64, next: *u64) c_int {
     var runs = Runs{ .to = to, .capacity = capacity };
@@ -118,7 +119,10 @@ pub fn list(region: *Region, from: u64, to: u64, capacity: u64, count: *u64, nex
             streak.include(region, word * 64 + @ctz(taken), word * 64 + 63 - @clz(taken));
         }
         kernel.lock.releaseBucket(region.table, bucket);
-        runs.drain();
+        if (runs.nearlyFull()) {
+            streak.close(region);
+            runs.flush();
+        }
     }
     if (!full) next.* = ~@as(u64, 0);
     streak.close(region);
