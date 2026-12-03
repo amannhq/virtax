@@ -1,7 +1,10 @@
+#include <linux/mutex.h>
 #include <linux/uaccess.h>
 
 #include "abi.h"
 #include "virtax.h"
+
+static DEFINE_MUTEX(virtax_taking);
 
 static long virtax_memory_release_pages(struct file *file, unsigned long argument)
 {
@@ -27,15 +30,25 @@ static long virtax_memory_unlocked_ioctl(struct file *file, unsigned int command
 		return -ENOTTY;
 	if (copy_from_user(&take, (void __user *)argument, sizeof(take)))
 		return -EFAULT;
-	if (file->private_data)
+	if (READ_ONCE(file->private_data))
 		return -EBUSY;
 	memory = virtax_memory_take(take.memory, &take.size, &inode);
 	if (memory) {
-		if (cmpxchg(&file->private_data, NULL, memory)) {
+		/*
+		 * The file's mapping is the memory's before the file says it is
+		 * taken: mmap reads private_data with acquire and then links the
+		 * VMA to f_mapping, so a mapping made at once is always the
+		 * memory's, which written, freeze, release and eviction reach.
+		 */
+		mutex_lock(&virtax_taking);
+		if (file->private_data) {
+			mutex_unlock(&virtax_taking);
 			virtax_memory_give(memory);
 			return -EBUSY;
 		}
 		file->f_mapping = ((struct inode *)inode)->i_mapping;
+		smp_store_release(&file->private_data, memory);
+		mutex_unlock(&virtax_taking);
 		take.failure = 0;
 	} else {
 		take.failure = VIRTAX_NO_SUCH_MEMORY;
@@ -45,7 +58,7 @@ static long virtax_memory_unlocked_ioctl(struct file *file, unsigned int command
 
 static int virtax_memory_mmap(struct file *file, struct vm_area_struct *vma)
 {
-	if (!file->private_data || !(vma->vm_flags & VM_SHARED))
+	if (!smp_load_acquire(&file->private_data) || !(vma->vm_flags & VM_SHARED))
 		return -EINVAL;
 	vm_flags_set(vma, VM_DONTEXPAND);
 	vma->vm_ops = &virtax_memory_vm_operations;

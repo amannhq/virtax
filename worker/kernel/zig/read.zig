@@ -44,6 +44,15 @@ fn seen(chain: *const Chain, index: u64, bounce: *?*kernel.Page) Error!?*kernel.
     return null;
 }
 
+/// What one read keeps while it reads, about 3 KiB: on the heap, since the
+/// copy to the caller may fault, and the fault may put pages away and write
+/// a file, all on the same kernel stack.
+const Scratch = struct {
+    bounces: [group]?*kernel.Page,
+    held: [group]?*kernel.Page,
+    writer: runs.Writer,
+};
+
 /// Copies the pages from `first` on, `count` of them, as the region's
 /// machine sees them, each to its place in `buffer`; the runs that are all
 /// zeros are only named, in `zeros`. Each 64 pages are looked up under their
@@ -57,12 +66,15 @@ fn seen(chain: *const Chain, index: u64, bounce: *?*kernel.Page) Error!?*kernel.
 /// its mapping, which a read never kept out.
 pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, zeros: u64, capacity: u64, told: *u64) c_int {
     if (first > region.pages or count > region.pages - first) return -E.INVAL;
-    var bounces: [group]?*kernel.Page = @splat(null);
-    defer for (bounces) |bounce| {
+    const scratch = kernel.heap.make(Scratch) orelse return -E.NOMEM;
+    defer kernel.heap.free(scratch);
+    scratch.* = .{ .bounces = @splat(null), .held = undefined, .writer = .{ .to = zeros, .capacity = capacity } };
+    defer for (scratch.bounces) |bounce| {
         if (bounce) |page| kernel.page.put(page);
     };
-    var held: [group]?*kernel.Page = undefined;
-    var writer = runs.Writer{ .to = zeros, .capacity = capacity };
+    const bounces = &scratch.bounces;
+    const held = &scratch.held;
+    const writer = &scratch.writer;
     var index = first;
     const end = first + count;
     var failed: c_int = 0;

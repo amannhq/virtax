@@ -13,7 +13,10 @@ const group = 64;
 /// from then on whatever the layers below hold. Each page is marked written.
 /// Each 64 pages are copied from the caller into fresh pages first, with no
 /// lock held, since the copy may fault, and then laid under their bucket's
-/// lock, so several writers may lay disjoint runs at once.
+/// lock, so several writers may lay disjoint runs at once. Any mapping of the
+/// pages laid is zapped under the same lock: the region is refused while its
+/// memory is taken, but a take, a mapping and a fault may come after that
+/// check, and its PTE would still show the page replaced.
 pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, written: *u64) c_int {
     if (first > region.pages or count > region.pages - first) return -E.INVAL;
     var fresh: [group]*kernel.Page = undefined;
@@ -52,6 +55,7 @@ pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, written: *u64
             }
             region.markWritten(index + laid);
         }
+        if (laid != 0) region.zap(index, laid);
         kernel.lock.releaseBucket(region.table, bucket);
         if (buffer != 0) for (fresh[laid..copied]) |page| kernel.page.put(page);
         index += laid;

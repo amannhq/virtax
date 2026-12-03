@@ -206,6 +206,11 @@ impl Control {
     /// Every page of the region written since this was last asked, as runs;
     /// asking marks them unwritten again. The pages are told in pieces of
     /// at most [`Control::written_at_most`]'s runs and gathered here.
+    ///
+    /// An error is fatal to whatever reads the region in rounds: the module
+    /// may have taken the marks of pages it could not tell (EFAULT when the
+    /// runs could not be copied out), and nothing tells those pages again,
+    /// so a move must start over from a freeze rather than ask again.
     pub fn written(
         &self,
         region: &RegionName,
@@ -232,6 +237,11 @@ impl Control {
     /// At most `most` runs of the pages written since this was last asked,
     /// from page `from` on, and the page to go on from when more may follow:
     /// the rest is left for the next call, so a round can be cut in pieces.
+    /// When `next` is given, the marks not told were put back, and the round
+    /// goes on by asking again from it. Every page told is write-protected
+    /// and its mapping cleaned before this answers, so a write after the
+    /// answer is told by a later call. An error is fatal to the round, as
+    /// for [`Control::written`].
     pub fn written_at_most(
         &self,
         region: &RegionName,

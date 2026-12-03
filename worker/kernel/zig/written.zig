@@ -120,7 +120,9 @@ const Streak = struct {
 /// hold it are copied to the caller. With neither the module's lock nor a bucket
 /// lock held, and the region pinned so that it stays.
 pub fn list(region: *Region, from: u64, to: u64, capacity: u64, count: *u64, next: *u64) c_int {
-    var runs = Runs{ .to = to, .capacity = capacity };
+    const runs = kernel.heap.make(Runs) orelse return -E.NOMEM;
+    defer kernel.heap.free(runs);
+    runs.* = .{ .to = to, .capacity = capacity };
     const taken_words = kernel.heap.make([streak_words]u64) orelse return -E.NOMEM;
     defer kernel.heap.free(taken_words);
     var streak = Streak{ .taken = taken_words };
