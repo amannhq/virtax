@@ -164,6 +164,21 @@ pub const inode = struct {
     pub const protect = virtax_protect;
 };
 
+/// How a fault that must wait for room may wait, and its answers.
+pub const fault = struct {
+    extern fn virtax_fault_waiting(fault: *VmFault) u32;
+    extern fn virtax_fault_release(fault: *VmFault) void;
+    extern fn virtax_fault_retry() u32;
+    extern fn virtax_fault_nopage() u32;
+    pub const Waiting = enum(u32) { in_place = 0, after_release = 1, not_at_all = 2 };
+    pub fn waiting(of: *VmFault) Waiting {
+        return @fromBackingInt(@intCast(virtax_fault_waiting(of)));
+    }
+    pub const release = virtax_fault_release;
+    pub const retry = virtax_fault_retry;
+    pub const nopage = virtax_fault_nopage;
+};
+
 pub const away = struct {
     extern fn virtax_held_pages() u64;
     extern fn virtax_away_kick() void;

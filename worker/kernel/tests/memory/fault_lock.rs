@@ -380,3 +380,165 @@ fn a_first_touch_waits_little_while_a_fault_of_the_same_process_waits_for_room_b
         touches.worst.as_secs_f64()
     );
 }
+
+/// The same with the waiting access made through get_user_pages, as KVM's
+/// faults on a machine's memory are: a process_vm_readv of pages put away,
+/// with the file full, waits for room with the fault's lock dropped, so the
+/// process's mmap writer is not held up.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_read_through_get_user_pages_that_waits_for_room_holds_up_no_mmap_writer_of_its_process() {
+    const FIRST: u64 = 128 * MIB / PAGE;
+    const READ: usize = MIB as usize;
+    const HOLD: Duration = Duration::from_secs(3);
+    let control = Control::open().expect("the host module is loaded");
+    let file = File::made("gup-waits", 4 * MIB);
+    let keep = control
+        .held()
+        .expect("the test machine can do this")
+        .in_memory
+        .0
+        + 16 * MIB;
+    let away = put_away(&control, &file, keep);
+    let (first, first_memory) = taken(&control, FIRST, &[], "gup-waits-first");
+    let waiting = Mapping::of(first_memory);
+    const SCRATCH: usize = 64 * PAGE as usize;
+    // SAFETY: a fresh private anonymous mapping of SCRATCH bytes, unmapped below.
+    let scratch = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            SCRATCH,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(
+        scratch,
+        libc::MAP_FAILED,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let scratch_at = scratch as usize;
+    let mut into = vec![0u8; READ];
+    let into_at = into.as_mut_ptr() as usize;
+    let host = file.host();
+    let written = AtomicU64::new(0);
+    let go = AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
+    let from_at = waiting.address().0 as usize;
+    let (read_took, protects, held_while) = std::thread::scope(|scope| {
+        let (written, go, stop) = (&written, &go, &stop);
+        let reader = scope.spawn(move || {
+            while !go.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let local = libc::iovec {
+                iov_base: into_at as *mut libc::c_void,
+                iov_len: READ,
+            };
+            let remote = libc::iovec {
+                iov_base: from_at as *mut libc::c_void,
+                iov_len: READ,
+            };
+            let started = Instant::now();
+            // SAFETY: both vectors name live memory of this process, READ bytes each.
+            let read = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+            let took = started.elapsed();
+            assert_eq!(read, READ as isize, "{}", std::io::Error::last_os_error());
+            took
+        });
+        let writer = scope.spawn(move || {
+            let mut protects = Waits::default();
+            let mut writable = false;
+            while !go.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            while !stop.load(Ordering::Acquire) {
+                let protection = if writable {
+                    libc::PROT_READ | libc::PROT_WRITE
+                } else {
+                    libc::PROT_READ
+                };
+                let started = Instant::now();
+                // SAFETY: the second half of the scratch mapping, which this thread alone uses.
+                let answer = unsafe {
+                    libc::mprotect(
+                        (scratch_at + SCRATCH / 2) as *mut libc::c_void,
+                        SCRATCH / 2,
+                        protection,
+                    )
+                };
+                protects.add(started.elapsed());
+                assert_eq!(answer, 0, "{}", std::io::Error::last_os_error());
+                writable = !writable;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            protects
+        });
+        let address = waiting.address();
+        let filler = scope.spawn(move || {
+            for index in 0..FIRST {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                address.write(index, 0x77);
+                written.store(index + 1, Ordering::Release);
+            }
+        });
+        let mut seen = 0;
+        let mut since = Instant::now();
+        while since.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(50));
+            let now = written.load(Ordering::Acquire);
+            assert!(
+                !filler.is_finished(),
+                "the region was written whole: nothing waited for room"
+            );
+            if now != seen {
+                (seen, since) = (now, Instant::now());
+            }
+        }
+        let held_while = control.held().expect("the test machine can do this");
+        go.store(true, Ordering::Release);
+        std::thread::sleep(HOLD);
+        stop.store(true, Ordering::Release);
+        control
+            .put_away(Some(&host), None)
+            .expect("the test machine can do this");
+        let read_took = reader.join().expect("the reader did not fail");
+        let protects = writer.join().expect("the writer did not fail");
+        filler.join().expect("the filler did not fail");
+        (read_took, protects, held_while)
+    });
+    drop(away);
+    println!(
+        "virtax-try: a process_vm_readv of 1 MiB put away waited {:.0} ms for room ({} MiB in memory, {} MiB put away, {} MiB room) while another thread mprotected: {}",
+        read_took.as_secs_f64() * 1000.0,
+        held_while.in_memory.0 / MIB,
+        held_while.put_away.0 / MIB,
+        held_while.room.0 / MIB,
+        protects.said()
+    );
+    assert!(
+        into.chunks(PAGE as usize).all(|page| page[100] == 0x77),
+        "the read gives the pages as written"
+    );
+    drop(waiting);
+    // SAFETY: the scratch mapping made above, no longer used.
+    unsafe { libc::munmap(scratch, SCRATCH) };
+    gone(&control, &first);
+    let _ = control.put_away(None, None);
+    assert!(
+        read_took > HOLD / 2,
+        "the read waited for room ({:.0} ms): the test shows nothing otherwise",
+        read_took.as_secs_f64() * 1000.0
+    );
+    assert!(
+        protects.worst < HOLD / 2,
+        "an mprotect waited {:.3} s, behind the read that waited for room",
+        protects.worst.as_secs_f64()
+    );
+}

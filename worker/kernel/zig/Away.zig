@@ -342,6 +342,12 @@ fn makeRoom(need: u64) bool {
     return true;
 }
 
+/// Room for NEED more pages now, evicting what it needs, or false with no
+/// wait.
+pub fn roomNow(need: u64) bool {
+    return makeRoom(need);
+}
+
 pub fn room(need: u64) c_int {
     while (true) {
         if (kernel.away.dying()) return -E.INTR;

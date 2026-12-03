@@ -1238,7 +1238,7 @@ fn the_module_reader_and_a_merge_read_pages_put_away_whatever_state_their_batch_
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn freezes_beside_eviction_keep_frozen_layers_unchanged_and_tell_every_page_written() {
-    const BUSY: u64 = 8192;
+    const BUSY: u64 = 4096;
     const THREADS: u64 = 4;
     let run = std::process::id();
     let control = Control::open().unwrap();

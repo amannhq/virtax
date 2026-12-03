@@ -38,6 +38,10 @@ struct page *virtax_store_unzero(struct xarray *store, u64 index, struct page *p
 bool virtax_page_is_zero(struct page *page);
 void virtax_resched(void);
 bool virtax_insert_near(struct vm_fault *vmf, long offset, struct page *page);
+u32 virtax_fault_waiting(struct vm_fault *vmf);
+void virtax_fault_release(struct vm_fault *vmf);
+u32 virtax_fault_retry(void);
+u32 virtax_fault_nopage(void);
 void virtax_file_tidy(struct file *file, u64 listed);
 u64 virtax_file_cached(struct file *file);
 int virtax_away_read(u64 slot, struct page *into);

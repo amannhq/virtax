@@ -8,21 +8,56 @@ static vm_fault_t virtax_answer(int answer)
 }
 
 /*
+ * How a fault that must wait for room may wait: 1, with no lock held, when
+ * the kernel lets it drop its lock and be retried (FAULT_FLAG_ALLOW_RETRY, as
+ * user faults have and KVM's get_user_pages); 2, not at all, when it may be
+ * retried but not drop its lock (RETRY_NOWAIT: KVM's asynchronous page
+ * fault); 0, in place, otherwise. page_mkwrite is always called with neither
+ * flag, so it is always 0 there.
+ */
+u32 virtax_fault_waiting(struct vm_fault *vmf)
+{
+	if (!(vmf->flags & FAULT_FLAG_ALLOW_RETRY))
+		return 0;
+	return vmf->flags & FAULT_FLAG_RETRY_NOWAIT ? 2 : 1;
+}
+
+/* Drops the fault's lock (its VMA's, or the mmap_lock), as filemap does before it waits. */
+void virtax_fault_release(struct vm_fault *vmf)
+{
+	release_fault_lock(vmf);
+}
+
+u32 virtax_fault_retry(void)
+{
+	return VM_FAULT_RETRY;
+}
+
+u32 virtax_fault_nopage(void)
+{
+	return VM_FAULT_NOPAGE;
+}
+
+/*
  * Every PTE of a region's mapping is made by served() itself, under the
  * page's bucket lock, with vmf_insert_page_mkwrite: a writable one only right
  * after markWritten, so that `written` and freeze, which take and protect
  * pages under the same lock, never miss it. A fault therefore always answers
- * VM_FAULT_NOPAGE or an error. Were it to answer 0 or VM_FAULT_LOCKED, the
- * kernel would install the PTE itself (finish_mkwrite_fault for
- * page_mkwrite) after the bucket lock is released, and `written` could take,
- * protect and clear the page in between: a writable PTE with neither mark,
- * a lost page. Such an answer is refused here as a bug.
+ * VM_FAULT_NOPAGE, VM_FAULT_RETRY (->fault only, having waited for room with
+ * its lock dropped, or not waited at all) or an error. Were it to answer 0
+ * or VM_FAULT_LOCKED, the kernel would install the PTE itself
+ * (finish_mkwrite_fault for page_mkwrite) after the bucket lock is
+ * released, and `written` could take, protect and clear the page in
+ * between: a writable PTE with neither mark, a lost page. Such an answer is
+ * refused here as a bug, and so is RETRY from page_mkwrite, which the kernel
+ * would take for success.
  */
-static vm_fault_t virtax_installed(int answer)
+static vm_fault_t virtax_installed(int answer, bool may_retry)
 {
 	vm_fault_t fault = virtax_answer(answer);
+	vm_fault_t done = VM_FAULT_NOPAGE | VM_FAULT_ERROR | (may_retry ? VM_FAULT_RETRY : 0);
 
-	if (WARN_ON_ONCE(!(fault & (VM_FAULT_NOPAGE | VM_FAULT_ERROR))))
+	if (WARN_ON_ONCE(!(fault & done)))
 		return VM_FAULT_SIGBUS;
 	return fault;
 }
@@ -30,12 +65,14 @@ static vm_fault_t virtax_installed(int answer)
 static vm_fault_t virtax_memory_fault(struct vm_fault *vmf)
 {
 	return virtax_installed(virtax_fault(vmf->vma->vm_file->private_data, vmf->pgoff, vmf,
-					     vmf->flags & FAULT_FLAG_WRITE, NULL));
+					     vmf->flags & FAULT_FLAG_WRITE, NULL),
+				true);
 }
 
 static vm_fault_t virtax_memory_mkwrite(struct vm_fault *vmf)
 {
-	return virtax_installed(virtax_fault(vmf->vma->vm_file->private_data, vmf->pgoff, vmf, true, vmf->page));
+	return virtax_installed(virtax_fault(vmf->vma->vm_file->private_data, vmf->pgoff, vmf, true, vmf->page),
+				false);
 }
 
 /*
