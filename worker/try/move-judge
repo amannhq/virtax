@@ -9,6 +9,10 @@
 #   judge-net    the writer, and a receiver of the UDP pattern judge-send sends it; judge-send stays on WORKER_B
 #   judge-heavy  a JUDGE_HEAVY_MEMORY (8G) machine: JUDGE_HEAVY_PROCS (4) writers of JUDGE_HEAVY_PAGES (131072)
 #                pages each, and a dirtier writing JUDGE_HEAVY_DIRTY_MB (3072) MB at JUDGE_HEAVY_RATE (1500) MB/s
+#   judge-bigdisk a machine with a JUDGE_BIGDISK_SIZE (50G) disk of which JUDGE_BIGDISK_FILL (20) GiB are filled with
+#                random chunks before the moves, and a writer rewriting chunks at JUDGE_BIGDISK_RATE (20) MiB/s
+#                during them (move-judge-disk.py); moved JUDGE_BIGDISK_MOVES (6) times, and every chunk the writer
+#                rewrote, with JUDGE_BIGDISK_SAMPLE (4096) others, read back after the last move
 # judge-idle, judge-disk and judge-net are each moved JUDGE_MOVES (20) times back and forth between WORKER_A
 # and WORKER_B, starting from WORKER_A; judge-heavy is made on WORKER_B and moved JUDGE_HEAVY_MOVES (6) times,
 # the first into WORKER_A. One move at a time.
@@ -16,14 +20,21 @@
 # Per move: whether it went through or was called off and why (a round past its bound said so), held still,
 # each round's bytes and MB/s as the sender says, each sender's rate as the receiver holds it, the vmm built
 # ahead and restored or taken and started, every step of the switch, and after it the machine's DIFFERS lines
-# (each one damage) and that its writer goes on. At the end the table (also $state/moves.tsv), then PASS or
+# (each one damage) and that its writer goes on. On a build with the switch path also: the PATH the move took
+# (switch, or point with what was not ready), the switch's steps (settled, propose, reached, paused_saved, last,
+# released, handed, agreed, run), the arrival's steps (last_and_prepare, warm, restore_or_take, restored), the
+# disks' three figures (let go on the source, read there up to where let go, taken over live on the
+# destination) and each round's stages (read, scan, blocked, most waited and laid at the other worker). A move
+# that took the point path on such a build is listed with its reason and counted (JUDGE_POINT_PATH=fail makes
+# it a failure). At the end the table (also $state/moves.tsv), then PASS or
 # FAIL. FAIL is any DIFFERS line, a writer that does not go on, a move refused or not over in JUDGE_WAIT, or
 # a move reader's "differ" WARN in a worker's log. A called-off move is shown with its reason and is not a
 # failure (JUDGE_CALLED_OFF=fail makes it one). Then everything named judge- is removed (JUDGE_KEEP=1 keeps it).
 #
 # usage: move-judge [WORKER_A] [WORKER_B]        (worker-0 and worker-1 unless given)
 # needs: vx (or VX=...), jq, VIRTAX_API and VIRTAX_API_KEY, ssh to both workers.
-# JUDGE_NETWORK (a network judge-net the judge makes and removes at the end; never one that is there already), JUDGE_ONLY (idle disk net heavy), JUDGE_MOVES (20), JUDGE_HEAVY_MOVES (6),
+# JUDGE_NETWORK (a network judge-net the judge makes and removes at the end; never one that is there already), JUDGE_ONLY (idle disk net heavy bigdisk), JUDGE_MOVES (20), JUDGE_HEAVY_MOVES (6),
+# JUDGE_POINT_PATH=fail,
 # JUDGE_WAIT (300 s a move may take), JUDGE_SETTLE (5 s after a move before the machine is read; 20 for heavy),
 # JUDGE_IMAGE (docker.io/library/python:3.12-alpine), JUDGE_KEEP=1, JUDGE_CALLED_OFF=fail,
 # JUDGE_HISTORY (~/.cache/virtax/move-judge-held.tsv): each run's held median per machine, with the nodes' build;
@@ -35,7 +46,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 a=${1:-worker-0}
 b=${2:-worker-1}
 vx=${VX:-vx}
-only=" ${JUDGE_ONLY:-idle disk net heavy} "
+only=" ${JUDGE_ONLY:-idle disk net heavy bigdisk} "
 moves=${JUDGE_MOVES:-20}
 heavy_moves=${JUDGE_HEAVY_MOVES:-6}
 pages=${JUDGE_PAGES:-16384}
@@ -44,6 +55,13 @@ heavy_procs=${JUDGE_HEAVY_PROCS:-4}
 heavy_pages=${JUDGE_HEAVY_PAGES:-131072}
 heavy_dirty=${JUDGE_HEAVY_DIRTY_MB:-3072}
 heavy_rate=${JUDGE_HEAVY_RATE:-1500}
+bigdisk_size=${JUDGE_BIGDISK_SIZE:-50G}
+bigdisk_fill=${JUDGE_BIGDISK_FILL:-20}
+bigdisk_rate=${JUDGE_BIGDISK_RATE:-20}
+bigdisk_moves=${JUDGE_BIGDISK_MOVES:-6}
+bigdisk_sample=${JUDGE_BIGDISK_SAMPLE:-4096}
+point_path_is=${JUDGE_POINT_PATH:-shown}
+disk_program=$(cat "$here/move-judge-disk.py")
 wait_for=${JUDGE_WAIT:-300}
 settle=${JUDGE_SETTLE:-5}
 image=${JUDGE_IMAGE:-docker.io/library/python:3.12-alpine}
@@ -82,6 +100,29 @@ lines_of() {
         sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$3" '$1 >= s'
 }
 
+# The lines of WORKER's storage server log that name any of the disks IDS (a|b|c), from SINCE (UTC) on.
+storage_lines_of() {
+    [ -n "$2" ] || return 0
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(ps -eo args | grep -o '[v]irtax-worker --config [^ ]*' | head -1 | awk '{print \$3}'); [ -n \"\$config\" ] && sudo -n grep -a -E '$2' \"\$(dirname \"\$(dirname \"\$config\")\")/storage.log\"" 2>/dev/null |
+        sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$3" '$1 >= s'
+}
+
+# A Debug duration (1.2ms, 830.5µs, 2.1s) in microseconds.
+micros() {
+    awk -v d="$1" 'BEGIN { if (d ~ /µs$/) v = d + 0; else if (d ~ /ns$/) v = d / 1000; else if (d ~ /ms$/) v = d * 1000; else if (d ~ /s$/) v = d * 1000000; else { print "-"; exit }; printf "%d", v }'
+}
+
+# key=value of each named field of LINE, joined by commas; a field the line lacks is left out.
+fields() {
+    local line=$1 out="" key value
+    shift
+    for key in "$@"; do
+        value=$(field "$key" "$line")
+        [ -n "$value" ] && out+="${out:+,}${key%_us}=$value"
+    done
+    echo "${out:--}"
+}
+
 # What the machine's kernel log says of its pattern: "differs alive-line", the count of DIFFERS lines and the
 # last line its first writer said it is alive.
 inside_says() {
@@ -105,10 +146,46 @@ make_machine() {
     echo "machine $(id_of "$name")" >>"$state/made"
 }
 
+# The disks of machine NAME as one pattern for grep -E.
+disks_of() {
+    json machine get "$(id_of "$1")" | jq -r '[.shape.devices[]? | select(.kind == "block") | .disk] | join("|")'
+}
+
+# Makes judge-bigdisk on ON: its boot disk, and the big disk as the block "big", used raw.
+make_bigdisk() {
+    local on=$1 disk big made
+    disk=$(json disk copy --name judge-bigdisk-disk "$base" | jq -r '.id // empty')
+    [ -n "$disk" ] || { failed "judge-bigdisk: no copy of the image disk"; return 1; }
+    echo "disk $disk" >>"$state/made"
+    big=$(json disk create "$bigdisk_size" --name judge-bigdisk-big | jq -r '.id // empty')
+    [ -n "$big" ] || { failed "judge-bigdisk: its big disk is not made"; return 1; }
+    echo "disk $big" >>"$state/made"
+    "$vx" disk wait "$disk" >/dev/null && "$vx" disk wait "$big" >/dev/null || { failed "judge-bigdisk: its disks are not ready"; return 1; }
+    made=$(json machine create --name judge-bigdisk --on "$on" --memory 2G --net "eth0=$network" --block "big=$big" \
+        --command python3 --command=-c --command "$disk_program" --command run --command big --command 51 \
+        --command "$bigdisk_fill" --command "$bigdisk_rate" "$disk" 2>&1)
+    jq -e .id <<<"$made" >/dev/null 2>&1 || { failed "judge-bigdisk: not made: $(tr '\n' ' ' <<<"$made" | cut -c1-300)"; return 1; }
+    jq -r .id <<<"$made" >"$state/judge-bigdisk.id"
+    echo "machine $(id_of judge-bigdisk)" >>"$state/made"
+}
+
+# How many chunks judge-bigdisk's writer has rewritten, or what it says when it cannot be read.
+disk_writes() {
+    "$vx" machine exec --no-terminal --timeout 30s "$1" -- sh -c 'cat /tmp/judge-disk-writes 2>/dev/null || echo 0' 2>/dev/null | tail -n 1
+}
+
 # Waits until NAME's first writer has said it is alive.
 alive() {
     local id until=$((SECONDS + 900))
     id=$(id_of "$1")
+    if [ "$1" = judge-bigdisk ]; then
+        until=$((SECONDS + 3600))
+        while [ $SECONDS -lt $until ]; do
+            "$vx" machine exec --no-terminal --timeout 30s "$id" -- test -e /tmp/judge-disk-filled >/dev/null 2>&1 && return 0
+            sleep 10
+        done
+        return 1
+    fi
     while [ $SECONDS -lt $until ]; do
         [[ "$(inside_says "$id")" == *"alive who=w0"* ]] && return 0
         sleep 3
@@ -124,7 +201,7 @@ judge_move() {
     local name=$1 to=$2 n=$3 id from since t0 t1 answer src dst before after
     id=$(id_of "$name")
     from=$(on_of "$id")
-    before=$(inside_says "$id")
+    if [ "$name" = judge-bigdisk ]; then before=$(disk_writes "$id"); else before=$(inside_says "$id"); fi
     since=$(date -u +%Y-%m-%dT%H:%M:%S)
     t0=$(now)
     answer=$(timeout "$wait_for" "$vx" --json machine move "$id" --to "$to" --wait 2>&1)
@@ -135,6 +212,8 @@ judge_move() {
     local on why=-
     on=$(on_of "$id")
     sleep "$([ "$name" = judge-heavy ] && echo $((settle * 4)) || echo "$settle")"
+    local disks
+    disks=$(cat "$state/$name.disks" 2>/dev/null)
     src=$(lines_of "$from" "$id" "$since")
     dst=$(lines_of "$to" "$id" "$since")
     local off outcome
@@ -156,6 +235,29 @@ judge_move() {
     rounds=$(grep "mb_per_s=" <<<"$src" | while IFS= read -r line; do
         printf '%s:%sMB@%s ' "$(field round "$line")" "$(($(field sent_bytes "$line") >> 20))" "$(field mb_per_s "$line")"
     done)
+    local stages path point settled agreed_line arrival disk_figures let_go handed_disks taken
+    stages=$(grep "mb_per_s=" <<<"$src" | grep "scan_us=" | while IFS= read -r line; do
+        printf '%s:%s ' "$(field round "$line")" "$(fields "$line" read_us scan_us blocked_us to_waited_us_most to_laid_us_most streams | tr ',' '/')"
+    done)
+    point=$(grep "the move switches through a point" <<<"$src" | tail -1)
+    settled=$(grep "every report before the switch is decided" <<<"$src" | tail -1)
+    agreed_line=$(grep "the switch is agreed: the reports before it decided" <<<"$src" | tail -1)
+    if grep "the move's switch, step by step" <<<"$src" | grep -q "paused_saved_us="; then
+        path=switch
+    elif [ -n "$point" ]; then
+        path="point(prepared=$(field prepared "$point"),disks_ready=$(field disks_ready "$point"))"
+        echo "$name move $n $from>$to: $path" >>"$state/point-path"
+        [ "$point_path_is" = fail ] && failed "$name move $n $from>$to took the point path: $path"
+    else
+        path=old
+    fi
+    arrival=$(fields "$(grep "a machine whose last came straight runs here, step by step" <<<"$dst" | tail -1)" \
+        last_and_prepare_us warm_us restore_or_take_us restored seen_to_ran_us)
+    let_go=$(storage_lines_of "$from" "$disks" "$since" | grep "a volume's live layer is let go for a switch" | grep -o 'took=[^ ]*' | cut -d= -f2 | while read -r d; do micros "$d"; echo; done | paste -sd+ -)
+    handed_disks=$(field disks_handed_us "$(grep "its disks were read there up to where they were let go" <<<"$src" | tail -1)")
+    taken=$(storage_lines_of "$to" "$disks" "$since" | grep "a volume is taken over live from where it was followed" | grep -o 'took=[^ ]*' | cut -d= -f2 | while read -r d; do micros "$d"; echo; done | paste -sd+ -)
+    disk_figures="let_go=${let_go:--},read_to_let_go=${handed_disks:--},taken_over=${taken:--}"
+    [ "$disk_figures" = "let_go=-,read_to_let_go=-,taken_over=-" ] && disk_figures=-
     received=$(grep "a round's pages from one sender are held" <<<"$dst" | awk '{ b = 0; t = 0; r = ""
         for (i = 1; i <= NF; i++) { split($i, x, "="); if (x[1] == "bytes") b = x[2]; if (x[1] == "took_us") t = x[2]; if (x[1] == "round") r = x[2] }
         if (t > 0) printf "%s:%.0f ", r, b / t }')
@@ -168,12 +270,22 @@ judge_move() {
     vmm_steps="$(sed -E 's/.*how="([^"]*)".*/\1/' <<<"$made" | tr ' ' '-'):$(sed -nE 's/.*steps_us="([^"]*)".*/\1/p' <<<"$made" | tr ' ' ',')"
     [ -n "$made" ] || vmm_steps=-
     grep -q "WARN.*differ" <<<"$src$dst" && failed "$name move $n: a move reader says pages differ: $(grep "WARN.*differ" <<<"$src$dst" | head -1 | cut -c1-300)"
-    after=$(inside_says "$id")
     local differs gen_before gen_after
-    differs=$(awk '{ print $1 }' <<<"$after")
-    gen_before=$(grep -o 'cpu=[0-9]*' <<<"$before" | cut -d= -f2)
-    gen_after=$(grep -o 'cpu=[0-9]*' <<<"$after" | cut -d= -f2)
-    if ! [[ "$differs" =~ ^[0-9]+$ ]]; then
+    if [ "$name" = judge-bigdisk ]; then
+        after=$(disk_writes "$id")
+        differs=-
+        gen_before=$before gen_after=$after
+        [[ "$gen_before" =~ ^[0-9]+$ ]] || gen_before=""
+        [[ "$gen_after" =~ ^[0-9]+$ ]] || gen_after=""
+    else
+        after=$(inside_says "$id")
+        differs=$(awk '{ print $1 }' <<<"$after")
+        gen_before=$(grep -o 'cpu=[0-9]*' <<<"$before" | cut -d= -f2)
+        gen_after=$(grep -o 'cpu=[0-9]*' <<<"$after" | cut -d= -f2)
+    fi
+    if [ "$differs" = - ]; then
+        :
+    elif ! [[ "$differs" =~ ^[0-9]+$ ]]; then
         failed "$name after move $n: its kernel log cannot be read: $after"
         differs=?
     elif [ "$differs" -gt 0 ]; then
@@ -182,14 +294,17 @@ judge_move() {
     if [ -n "$gen_before" ] && [ -n "$gen_after" ] && [ "$gen_after" -le "$gen_before" ]; then
         failed "$name after move $n: its writer does not go on (pass $gen_before before, $gen_after after)"
     fi
-    printf '%s\t%s\t%s>%s\t%s\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    local steps="-"
+    [ "$path" = switch ] && steps="$(fields "$settled $agreed_line" settled_us in_flight propose_us reached_us),$(fields "$switch" paused_saved_us last_us released_us handed_us agreed_us run_us ran_us)"
+    printf '%s\t%s\t%s>%s\t%s\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$name" "$n" "$from" "$to" "$outcome" "$(awk -v a="$t0" -v b="$t1" 'BEGIN { print (b - a) * 1000 }')" \
         "${rounds:--}" "${received:--}" "$(field took_us "$prepared")" "$(field restored "$straight")" \
         "$(field restored_us "$ran")" "$(field pause_save_freeze_us "$switch")" "$(field collect_us "$switch")" \
         "$(field last_us "$switch")" "$(field last_bytes "$switch")" "$(field ready_us "$switch")" \
         "$(field taken_us "$switch")" "$(field disks_us "$switch")" "$(field handed_over_and_agreed_us "$switch")" \
-        "$(field run_us "$switch")" "$(field held_us "$switch")" "$differs" "$vmm_steps" "$why" >>"$state/moves.tsv"
-    say "$name move $n $from>$to: $outcome, held $(field held_us "$switch") us, restored $(field restored "$straight"), differs $differs${why:+ ($why)}"
+        "$(field run_us "$switch")" "$(field held_us "$switch")" "$differs" "$vmm_steps" "$why" \
+        "$path" "$steps" "$arrival" "$disk_figures" "${stages:--}" >>"$state/moves.tsv"
+    say "$name move $n $from>$to: $outcome by $path, held $(field held_us "$switch") us, restored $(field restored "$straight"), differs $differs${why:+ ($why)}"
 }
 
 cleanup() {
@@ -231,10 +346,14 @@ for kind in idle disk net heavy; do
     net) make_machine judge-net "$a" 1G "SEED=31" "CPU_PAGES=$pages" NET=1 ;;
     heavy) make_machine judge-heavy "$b" "$heavy_memory" "SEED=41" "CPU_PAGES=$heavy_pages" "PROCS=$heavy_procs" \
         "DIRTY_MB=$heavy_dirty" "DIRTY_RATE=$heavy_rate" ;;
+    bigdisk) make_bigdisk "$a" ;;
     esac && names+=("judge-$kind")
 done
 for name in "${names[@]}"; do
-    alive "$name" || failed "$name: its pattern writer does not say it is alive within 15 minutes"
+    disks_of "$name" >"$state/$name.disks"
+done
+for name in "${names[@]}"; do
+    alive "$name" || failed "$name: its pattern writer does not say it is alive (15 minutes; an hour for judge-bigdisk's fill)"
 done
 if [[ " ${names[*]} " == *" judge-net "* ]]; then
     target=$(address_of "$(id_of judge-net)")
@@ -249,15 +368,26 @@ fi
 for name in "${names[@]}"; do
     count=$moves to=$b
     [ "$name" = judge-heavy ] && count=$heavy_moves to=$a
+    [ "$name" = judge-bigdisk ] && count=$bigdisk_moves
     for n in $(seq 1 "$count"); do
         judge_move "$name" "$to" "$n"
         to=$([ "$to" = "$a" ] && echo "$b" || echo "$a")
     done
 done
 
+if [[ " ${names[*]} " == *" judge-bigdisk "* ]]; then
+    id=$(id_of judge-bigdisk)
+    "$vx" machine exec --no-terminal --timeout 30s "$id" -- sh -c 'pkill -STOP -f "judge-disk-wr[i]tes"' >/dev/null 2>&1
+    checked=$("$vx" machine exec --no-terminal --timeout 1800s "$id" -- python3 -c "$disk_program" check big 51 "$bigdisk_fill" "$bigdisk_sample" 2>&1 | tail -n 1)
+    say "judge-bigdisk's disk read back: $checked"
+    if ! jq -e '.bad == 0' <<<"$checked" >/dev/null 2>&1; then
+        failed "judge-bigdisk: its big disk does not read back as written after the moves: $checked"
+    fi
+fi
+
 {
-    printf 'machine\tmove\tway\toutcome\twhole_ms\trounds(round:MB@MB/s)\treceived(round:MB/s per sender)\tprepared_us\trestored\trestored_us\tfreeze_us\tcollect_us\tlast_us\tlast_bytes\tready_us\ttaken_us\tdisks_us\tagreed_us\trun_us\theld_us\tdiffers\tvmm(how:steps_us)\twhy\n'
-    cat "$state/moves.tsv"
+    printf 'machine\tmove\tway\toutcome\twhole_ms\trounds(round:MB@MB/s)\treceived(round:MB/s per sender)\tprepared_us\trestored\trestored_us\tfreeze_us\tcollect_us\tlast_us\tlast_bytes\tready_us\ttaken_us\tdisks_us\tagreed_us\trun_us\theld_us\tdiffers\tvmm(how:steps_us)\twhy\tpath\tswitch_steps_us\tarrival_us\tdisks_us\tround_stages_us\n'
+    awk -F'\t' -v OFS='\t' '{ for (i = 1; i <= NF; i++) if ($i == "") $i = "-"; print }' "$state/moves.tsv"
 } | column -t -s $'\t'
 echo
 awk -F'\t' '{ n[$1]++; o[$1 " " $4]++; if ($20 != "") { h[$1] = h[$1] " " $20 } }
@@ -281,6 +411,10 @@ while IFS=$'\t' read -r machine median <&3; do
     fi
     printf '%s\t%s\t%s\t%s\n' "$began" "${build:-?}" "$machine" "$median" >>"$history"
 done 3<"$state/held"
+if [ -s "$state/point-path" ]; then
+    echo "moves that took the point path on a build with the switch: $(grep -c . "$state/point-path")"
+    cat "$state/point-path"
+fi
 echo "notes in $state (moves.tsv, failures); run began $began UTC"
 if [ -s "$state/failures" ]; then
     echo "FAIL"
