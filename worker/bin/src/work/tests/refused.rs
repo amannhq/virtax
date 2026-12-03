@@ -218,16 +218,18 @@ fn a_volume_whose_storage_server_is_behind_by_several_layers_is_frozen_one_layer
     };
     let frozen = layers(&["base", "l0", "l1"]);
     let named = LayerName::from("l2");
+    let steps = |here: Option<&str>| {
+        crate::work::steps(&frozen, here.map(LayerName::from).as_ref(), &named)
+    };
+    assert_eq!(steps(Some("l0")), layers(&["l1", "l2"]));
+    assert_eq!(steps(Some("l1")), layers(&["l2"]));
+    assert_eq!(steps(Some("l2")), layers(&[]));
     assert_eq!(
-        crate::work::next_live(&frozen, &"l0".into(), &named),
-        "l1".into()
-    );
-    assert_eq!(crate::work::next_live(&frozen, &"l1".into(), &named), named);
-    assert_eq!(
-        crate::work::next_live(&frozen, &"elsewhere".into(), &named),
-        named,
+        steps(Some("elsewhere")),
+        layers(&["l2"]),
         "a layer not in the chain goes to the state's live one"
     );
+    assert_eq!(steps(None), layers(&["l2"]));
 }
 
 /// A freeze its storage server refused for a reason that passes (its live
@@ -250,5 +252,38 @@ async fn a_freeze_refused_for_a_reason_that_passes_is_ordered_again_later() {
     let before = bench.here.lock().unwrap().freezes;
     bench.here.lock().unwrap().freezing_fails = false;
     until_freezes(&bench, before + 1).await;
+    bench.end().await;
+}
+
+/// While a machine's own work is under way here (a hibernation waiting for
+/// its memory to be saved, its disk frozen already), a layer the state names
+/// for its disk is not frozen behind that work's back: the work orders the
+/// freezes it needs itself.
+#[tokio::test]
+async fn nothing_is_frozen_for_a_machine_whose_own_work_is_under_way() {
+    let bench = Bench::new().await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    let before = bench.here.lock().unwrap().freezes;
+    bench.here.lock().unwrap().saving_slowly = true;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    until_freezes(&bench, before + 1).await;
+    let frozen_by_the_work = bench.here.lock().unwrap().freezes;
+    state_freezes(&bench, "m.root.copied");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        bench.here.lock().unwrap().freezes,
+        frozen_by_the_work,
+        "no freeze is ordered while the hibernation is under way"
+    );
+    bench.here.lock().unwrap().saving_slowly = false;
+    want(&bench.local, phase_of("m", Phase::Hibernated)).await;
     bench.end().await;
 }

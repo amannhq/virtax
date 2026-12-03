@@ -300,7 +300,8 @@ pub struct Heard {
     pub seen: BTreeMap<PointId, SeenFile>,
     pub frozen: BTreeMap<VolumeName, LayerName>,
     /// The layer each warm volume's writes went to when its storage server
-    /// last said it was warm; a freeze since is in `frozen`.
+    /// last said it was warm; a freeze since is in `frozen`, which a warm
+    /// that names its layer clears, so the storage server's last word wins.
     pub lives: BTreeMap<VolumeName, LayerName>,
     pub local: Option<Vec<LocalLayer>>,
     pub kept: BTreeSet<PointId>,
@@ -740,11 +741,16 @@ async fn hear<C: Cluster>(
                     heard.change(|heard| {
                         let volume = VolumeName::from(warm.volume);
                         match warm.live.is_empty() {
-                            true => heard.lives.remove(&volume),
-                            false => heard
-                                .lives
-                                .insert(volume.clone(), LayerName::from(warm.live)),
-                        };
+                            true => {
+                                heard.lives.remove(&volume);
+                            }
+                            false => {
+                                heard.frozen.remove(&volume);
+                                heard
+                                    .lives
+                                    .insert(volume.clone(), LayerName::from(warm.live));
+                            }
+                        }
                         heard.warm.insert(volume);
                     });
                 }

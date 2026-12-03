@@ -2313,6 +2313,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// Where it is not known at all, as from a storage server of a build
     /// before after this worker restarted, the state's live layer is ordered:
     /// a freeze to the layer the storage server already writes makes none.
+    /// Nothing is ordered for the disks of a machine whose work is under way
+    /// here: a capture or a hibernation orders the freezes it needs itself,
+    /// stepping through the same layers first.
     fn freeze_what_the_state_froze(&self, state: &State) {
         let node = self.shared.node();
         let ours: BTreeSet<VolumeName> = self
@@ -2370,20 +2373,23 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 lives.insert(volume.clone(), live.clone());
             }
         }
+        let working: BTreeSet<VolumeName> = self
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.busy.is_some())
+            .filter_map(|(id, _)| state.machines.get(id))
+            .flat_map(|machine| machine.disks.iter().map(|disk| disk.volume.clone()))
+            .collect();
         let now = self.shared.parts.cluster.state();
         let behind: Vec<(VolumeName, LayerName, bool)> = open
             .iter()
-            .filter(|volume| warm.contains(*volume))
+            .filter(|volume| warm.contains(*volume) && !working.contains(*volume))
             .filter_map(|volume| {
                 let found = now.volumes.get(volume)?;
                 let named = found.live.clone()?;
-                match lives.get(volume) {
-                    Some(here) if *here == named => None,
-                    Some(here) => {
-                        Some((volume.clone(), next_live(&found.frozen, here, &named), true))
-                    }
-                    None => Some((volume.clone(), named, false)),
-                }
+                let here = lives.get(volume);
+                let next = steps(&found.frozen, here, &named).into_iter().next()?;
+                Some((volume.clone(), next, here.is_some()))
             })
             .collect();
         for (volume, live, known) in behind {
@@ -5719,17 +5725,32 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 return Err(error);
             }
         };
+        let now = self.parts.cluster.state();
+        let mut ordered: Vec<LayerName> = Vec::new();
         for (volume, live) in &lives {
-            self.parts.link.order(Order::Freeze {
-                volume: volume.clone(),
-                live: live.clone(),
-            });
+            let mut through = match now.volumes.get(volume) {
+                Some(found) => match found.live.as_ref() {
+                    Some(named) => steps(&found.frozen, lock(&self.lives).get(volume), named),
+                    None => Vec::new(),
+                },
+                None => Vec::new(),
+            };
+            if through.last() != Some(live) {
+                through.push(live.clone());
+            }
+            for step in through {
+                ordered.push(step.clone());
+                self.parts.link.order(Order::Freeze {
+                    volume: volume.clone(),
+                    live: step,
+                });
+            }
         }
         let waited = self
             .until_heard(
                 FREEZING,
                 "its disks to be frozen",
-                |order| matches!(order, Order::Freeze { live, .. } if lives.iter().any(|(_, ours)| ours == live)),
+                |order| matches!(order, Order::Freeze { live, .. } if ordered.contains(live)),
                 |heard| {
                     lives
                         .iter()
@@ -7422,16 +7443,18 @@ fn runs_elsewhere_by_mistake(state: &State, id: &MachineId, phase: Phase) -> boo
         })
 }
 
-/// The layer to freeze a volume to next, its storage server writing to
-/// `here` and the state naming `frozen` below `named`: the layer right after
-/// `here` in the chain, else the state's live one.
-fn next_live(frozen: &[LayerName], here: &LayerName, named: &LayerName) -> LayerName {
-    frozen
-        .iter()
-        .position(|layer| layer == here)
-        .and_then(|at| frozen.get(at + 1))
-        .unwrap_or(named)
-        .clone()
+/// The layers to freeze a volume to, in turn, its storage server writing to
+/// `here` and the state naming `frozen` below `named`: each layer after
+/// `here` in the chain, then `named`; only `named` when `here` is not in the
+/// chain or not known; none when `here` is `named`.
+fn steps(frozen: &[LayerName], here: Option<&LayerName>, named: &LayerName) -> Vec<LayerName> {
+    if here == Some(named) {
+        return Vec::new();
+    }
+    let after = here
+        .and_then(|here| frozen.iter().position(|layer| layer == here))
+        .map_or(&[][..], |at| &frozen[at + 1..]);
+    after.iter().chain([named]).cloned().collect()
 }
 
 fn idle_volumes(
