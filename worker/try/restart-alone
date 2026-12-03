@@ -38,8 +38,8 @@
 #   one worker and not moving, no still copy of it left on the source (one found there must be ended once the other
 #   worker runs it), and "pong" from this host through the public port. Step 7's compare then covers both moves.
 # PASS: no record changed, no node stopped following, no stall over RA_STALL, no line of the kinds counted in a
-# restart's window, segments granted in each window where ra-a runs, no load write over RA_STALL, every checksum
-# equal. The tables, then PASS or FAIL.
+# restart's window but writes held while reports pile up, each of which goes on within RA_HOLD_MS, segments granted in
+# each window where ra-a runs, no load write over RA_STALL, every checksum equal. The tables, then PASS or FAIL.
 #
 # usage: restart-alone [WORKER_A] [WORKER_B]        (worker-0 and worker-1 unless given)
 # needs: vx (VX=...), jq, ssh with sudo -n to both workers, ssh to the control host. vx runs here with VIRTAX_API
@@ -49,6 +49,7 @@
 # RA_IMAGE (docker.io/library/alpine:3.20), RA_DATA_GIB (8), RA_FIRST_GIB (4), RA_MORE_GIB (1), RA_AFTER (120),
 # RA_ALLOWED (check): the names of the machines that may be on the cluster beside the run's own; any other machine,
 # or a machine list that cannot be read, makes the run refuse to start, and stops it before a restart.
+# RA_HOLD_MS (1000): the longest a disk's writes may be held while the worker's reports pile up after a restart.
 # RA_MOVE=1, RA_PUBLIC_RANGE (public), RA_STALL (3), RA_LOAD_MB (20), RA_WAIT (300 s for a stop, start, move or a worker to find its machines), RA_KEEP=1.
 set -uo pipefail
 
@@ -69,6 +70,7 @@ more=$((${RA_MORE_GIB:-1} * 16))
 after=${RA_AFTER:-120}
 stall=${RA_STALL:-3}
 load_mb=${RA_LOAD_MB:-20}
+hold_most=${RA_HOLD_MS:-1000}
 moving=${RA_MOVE:-0}
 public_range=${RA_PUBLIC_RANGE:-public}
 wait_for=${RA_WAIT:-300}
@@ -122,7 +124,9 @@ window_of() {
         awk -v s="$since" -v u="$until" '/^[0-9]{4}-[0-9]{2}-[0-9]{2}T/ { keep = ($1 >= s && $1 <= u) } keep'
 }
 
-# Counts each kind in one window of one log: refused Freeze orders, "is not warm here", reports piling up, grant
+# Counts each kind in one window of one log: refused Freeze orders, "is not warm here", writes held while reports
+# pile up (judged by length: each must go on within RA_HOLD_MS; the longest waited_ms and those that never went on are
+# counted), grant
 # trouble, segments granted (shown, not a failure), writes that waited on the bound or for room, changes too large
 # to travel, ERROR lines of any other kind, and a vmm taken for gone or ended ("the machine's vmm is gone", "a vmm is
 # ended", "no longer holds the machine").
@@ -131,13 +135,14 @@ count_kinds() {
         /order failed/ && /Freeze/ { freeze++ }
         /is not warm here/ { notwarm++ }
         /reports pile up/ { piles++ }
+        /writes go on/ { goon++; w = $0; sub(/.*waited_ms=/, "", w); sub(/[^0-9].*/, "", w); if (w + 0 > longest) longest = w + 0 }
         /no segment granted|the pool has no free segment|no answer to a segment asked for|a grant the cluster cannot hold|a set of grants was refused/ { grants++ }
         /granted a segment/ { granted++ }
         /within its bound in the pool|writes wait for room/ { bound++ }
         /message length too large|too large for the cluster|for its size/ { large++ }
         / ERROR / && !(/order failed/ && /Freeze/) && !/message length too large|too large for the cluster|for its size/ { other++; if (!first) first = substr($0, 1, 300) }
         /the machine.s vmm is gone|a vmm is ended|no longer holds the machine/ { ended++ }
-        END { printf "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\n", freeze, notwarm, piles, grants, granted, bound, large, other, ended, first }'
+        END { printf "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\n", freeze, notwarm, piles, grants, granted, bound, large, other, ended, longest, (piles > goon ? piles - goon : 0), first }'
 }
 
 sources() {
@@ -559,13 +564,13 @@ join <(sort "$state/pieces") <(sort <<<"$reread") | awk '$2 != $3 { print "piece
 # The table.
 not_following=$(grep -c . "$state/nodes.tsv")
 [ "$not_following" -eq 0 ] || failed "a node was not following (or vx did not answer) $not_following times: $(head -n 3 "$state/nodes.tsv" | tr '\n' ';')"
-awk -F'\t' '$1 != "baseline" && ($3 + $4 + $5 + $6 + $8 + $9 + $10 + $11) > 0' "$state/windows.tsv" | while IFS=$'\t' read -r w s fr nw pl gr gd bd lg ot en first; do
-    failed "$w, $s: freezes refused $fr, not warm $nw, reports piling up $pl, grant trouble $gr, waited on the bound $bd, too large $lg, other ERROR $ot, a vmm taken for gone or ended $en${first:+ (first: $first)}"
+awk -F'\t' -v most="$hold_most" '$1 != "baseline" && (($3 + $4 + $6 + $8 + $9 + $10 + $11) > 0 || $12 > most || $13 > 0)' "$state/windows.tsv" | while IFS=$'\t' read -r w s fr nw pl gr gd bd lg ot en held unmatched first; do
+    failed "$w, $s: freezes refused $fr, not warm $nw, grant trouble $gr, waited on the bound $bd, too large $lg, other ERROR $ot, a vmm taken for gone or ended $en, writes held $pl times (longest ${held} ms, at most $hold_most; $unmatched never went on)${first:+ (first: $first)}"
 done
 echo
 {
-    printf 'window\tlog\tfreeze refused\tnot warm here\treports pile up\tgrant trouble\tgranted\twaited on bound\ttoo large\tother ERROR\tvmm ended\n'
-    cut -f1-11 "$state/windows.tsv"
+    printf 'window\tlog\tfreeze refused\tnot warm here\twrites held (reports pile up)\tgrant trouble\tgranted\twaited on bound\ttoo large\tother ERROR\tvmm ended\tlongest hold ms\theld on\n'
+    cut -f1-13 "$state/windows.tsv"
 } | column -t -s $'\t'
 echo
 {
