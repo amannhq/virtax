@@ -15,7 +15,8 @@
 #   rollout back SHA NODE...     the same, onto an earlier staged SHA
 #   rollout step SHA HOST CALL   one call of a roll's plan on one host, to go
 #                                on with a roll from where it stopped
-#   rollout check SHA WORKER stay|moves   a first-check on WORKER
+#   rollout check SHA WORKER stay|moves|still   a first-check on WORKER
+#                                (still: no move, no hibernate and wake)
 #   rollout drained WORKER       whether WORKER holds nothing, each proof read
 #                                from control's kept state and the node itself
 #   rollout verify SHA           after any roll: each node against SHA's staged
@@ -1483,7 +1484,7 @@ first_check() {
     name=$ours$worker-$(date -u +%H%M%S)
     if [ -n "$dry_run" ]; then
         printf '  first-check %s on %s, a public port fetched from %s, %s\n' "$name" "$worker" "$(hostname)" \
-            "$([ "$moves" = moves ] && echo "hibernate, moves from where the wake starts it to the other worker and back, stop and start" || echo "hibernate, stop and start, no move")"
+            "$(case "$moves" in moves) echo "hibernate, moves from where the wake starts it to the other worker and back, stop and start" ;; still) echo "no hibernate and wake, no move: stop and start" ;; *) echo "hibernate, stop and start, no move" ;; esac)"
         return 0
     fi
     # STEP [FROM TO]: away moves the machine to TO, back to FROM; both are
@@ -1556,8 +1557,16 @@ first_check() {
     if [ -z "$failed" ]; then
         expected=$(remote sha) || { echo "first-check $name: FAIL: the written file's sha256 did not read back"; failed=1; }
         fetched "on $worker"
-        remote hibernate || failed=1
-        fetched "after hibernate and wake"
+        # A wake may start the machine on any worker: while the workers hold
+        # different init libraries (a roll one by one under way), a wake on
+        # one without the machine's library fails for the mixed state, not
+        # for the build, so "still" leaves it out.
+        if [ "$moves" = still ]; then
+            echo "first-check $name: no hibernate and wake: the workers hold different init libraries until the last of them rolls"
+        else
+            remote hibernate || failed=1
+            fetched "after hibernate and wake"
+        fi
         if [ "$moves" = moves ]; then
             # A wake may start the machine on either worker: the moves
             # go from wherever it runs now to the other worker and back.
@@ -2009,10 +2018,10 @@ roll_one_by_one() {
         local moves=moves
         for target in "${workers[@]}"; do
             for host in "${workers[@]}"; do
-                [ "$target" = "$host" ] || [ -z "$(uncovered "$target" "$host")" ] || moves=stay
+                [ "$target" = "$host" ] || [ -z "$(uncovered "$target" "$host")" ] || moves=still
             done
         done
-        [ "$moves" = moves ] || say "the first-check on $worker does not move its machine: the other workers do not hold ${sha:0:12}'s init library yet"
+        [ "$moves" = moves ] || say "the first-check on $worker neither moves its machine nor hibernates and wakes it: the other workers do not hold ${sha:0:12}'s init library yet"
         first_check "$sha" "$worker" "$moves" || fail "the first-check on $worker failed: $worker runs ${sha:0:12} and serves; nothing more is rolled"
     done
     local with_control="" with_ingress=""
