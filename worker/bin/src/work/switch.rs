@@ -245,8 +245,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         };
         let agreed = still.elapsed();
         tracing::info!(%id, %to, at, agreed_us = agreed.as_micros(), "the move's switch is agreed: the machine is the other worker's");
-        let ran_us = self.tell_run(id, to, at).await;
+        let ran = self.tell_run(id, to, at).await;
         let held = still.elapsed();
+        let still_us = ran
+            .and_then(|ran| ran.ran_ago_us)
+            .map(|ago| super::still_for(held, ago));
         tracing::info!(
             %id,
             %to,
@@ -256,8 +259,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             handed_us = ready.handed.saturating_sub(ready.last.max(ready.released_at)).as_micros(),
             agreed_us = agreed.saturating_sub(ready.handed).as_micros(),
             run_us = held.saturating_sub(agreed).as_micros(),
-            ran_us = ?ran_us,
+            ran_us = ?ran.map(|ran| ran.ran_us),
             held_us = held.as_micros(),
+            still_us,
             "the move's switch, step by step"
         );
         let volumes: Vec<VolumeName> = wanted
@@ -272,7 +276,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if let Err(error) = self.give_up_disks(&volumes).await {
             tracing::warn!(%id, %to, "the disks the machine took with it are not given up here yet: {error:#}");
         }
-        if ran_us.is_some()
+        if ran.is_some()
             && let Some(still) = self.still.as_mut()
         {
             still.ran_there();
@@ -497,7 +501,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// Tells `to` that the switch is agreed at `at`, again until it answers
     /// that the machine runs or [`MOVING_ON`] has passed: in microseconds it
     /// took there, when it answered.
-    async fn tell_run(&self, id: &MachineId, to: &NodeName, at: u64) -> Option<u64> {
+    async fn tell_run(&self, id: &MachineId, to: &NodeName, at: u64) -> Option<crate::peers::Ran> {
         let since = Instant::now();
         loop {
             let Some(mut peer) = self.parts.cluster.peer(to) else {
@@ -513,7 +517,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             )
             .await;
             match told {
-                Ok(Ok(answer)) => return Some(answer.into_inner().ran_us),
+                Ok(Ok(answer)) => {
+                    let answer = answer.into_inner();
+                    return Some(crate::peers::Ran {
+                        ran_us: answer.ran_us,
+                        ran_ago_us: answer.ran_ago_us,
+                    });
+                }
                 Ok(Err(status)) if since.elapsed() < MOVING_ON => {
                     tracing::warn!(%id, %to, "the worker the machine moved to does not run it yet; it is told again: {}", status.message());
                 }

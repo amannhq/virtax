@@ -40,7 +40,7 @@ pub enum Asked {
     /// does.
     Run {
         machine: MachineId,
-        ran: oneshot::Sender<Result<u64, String>>,
+        ran: oneshot::Sender<Result<Ran, String>>,
     },
     /// How far a disk of a machine moving here is in the pool: answered once
     /// this worker has followed it there.
@@ -80,6 +80,14 @@ pub struct Pages {
     pub first: wire::PageChunk,
     pub rest: tonic::Streaming<wire::PageChunk>,
     pub held: oneshot::Sender<Result<Held, String>>,
+}
+
+/// A moved machine runs here: microseconds from the call to it running, and
+/// how long it had been running when that was answered, when known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ran {
+    pub ran_us: u64,
+    pub ran_ago_us: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -227,11 +235,15 @@ impl Workers for Peers {
             ran,
         })
         .await?;
-        let ran_us = done
+        let Ran { ran_us, ran_ago_us } = done
             .await
             .map_err(|_| Status::unavailable("this worker stopped before the machine ran"))?
             .map_err(Status::failed_precondition)?;
-        Ok(Response::new(wire::RunAnswer { machine, ran_us }))
+        Ok(Response::new(wire::RunAnswer {
+            machine,
+            ran_us,
+            ran_ago_us,
+        }))
     }
 
     async fn redirect(

@@ -177,6 +177,7 @@ impl crate::proto::workers_server::Workers for TakesPages {
         Ok(Response::new(crate::proto::RunAnswer {
             machine,
             ran_us: 1,
+            ..Default::default()
         }))
     }
 
@@ -4082,6 +4083,230 @@ async fn a_later_stop_with_a_shorter_grace_shortens_the_wait_for_init() {
     stop.cancel();
     working.await.unwrap().unwrap();
     let _ = serving.await;
+}
+
+#[tokio::test]
+async fn every_call_of_another_worker_waiting_is_taken_up_before_the_next_pass() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-1".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let (asking, asked) = tokio::sync::mpsc::channel(16);
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(directory.path().join("link.sock"), local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: Arc::new(FakeProcesses::default()),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 0,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap()
+    .answering(asked);
+    let passes = worker.passes();
+    let mut answers = Vec::new();
+    for _ in 0..8 {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let (redirected, _) = tokio::sync::oneshot::channel();
+        asking
+            .send(crate::peers::Asking {
+                asked: crate::peers::Asked::Redirect {
+                    request: crate::proto::RedirectRequest {
+                        machine: "m".into(),
+                        ..Default::default()
+                    },
+                    redirected,
+                },
+                answer,
+                since: Instant::now(),
+            })
+            .await
+            .unwrap();
+        answers.push(answered);
+    }
+    let stop = CancellationToken::new();
+    let working = tokio::spawn(worker.work(stop.clone()));
+    for answered in answers {
+        tokio::time::timeout(Duration::from_secs(5), answered)
+            .await
+            .expect("every call is taken up")
+            .unwrap()
+            .expect("taken up by a task of its own");
+    }
+    let made = passes.load(Ordering::SeqCst);
+    assert!(
+        made <= 2,
+        "eight calls waiting are taken up together, not one a pass: {made} passes"
+    );
+    stop.cancel();
+    working.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_moving_machine_s_calls_are_taken_up_while_the_work_loop_is_busy() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-1".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(directory.path().join("link.sock"), local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: Arc::new(FakeProcesses::default()),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 0,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let (asking, asked) = tokio::sync::mpsc::channel(16);
+    let stop = CancellationToken::new();
+    let mut forwarded = worker.answer_calls(asked, stop.clone());
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    let (redirected, redirect_done) = tokio::sync::oneshot::channel();
+    asking
+        .send(crate::peers::Asking {
+            asked: crate::peers::Asked::Redirect {
+                request: crate::proto::RedirectRequest {
+                    machine: "m".into(),
+                    ..Default::default()
+                },
+                redirected,
+            },
+            answer,
+            since: Instant::now(),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), answered)
+        .await
+        .expect("taken up with no turn of the work loop")
+        .unwrap()
+        .expect("taken up by a task of its own");
+    tokio::time::timeout(Duration::from_secs(5), redirect_done)
+        .await
+        .expect("its task answers with no turn of the work loop")
+        .unwrap()
+        .expect_err("no machine m is coming here");
+    let (answer, _) = tokio::sync::oneshot::channel();
+    asking
+        .send(crate::peers::Asking {
+            asked: crate::peers::Asked::Forget {
+                machine: "m".into(),
+                from: "worker-0".into(),
+                attempt: None,
+            },
+            answer,
+            since: Instant::now(),
+        })
+        .await
+        .unwrap();
+    let forget = tokio::time::timeout(Duration::from_secs(5), forwarded.recv())
+        .await
+        .expect("a machine's own call goes on to the work loop")
+        .expect("forwarded");
+    assert!(matches!(forget.asked, crate::peers::Asked::Forget { .. }));
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn a_moving_machine_s_call_is_refused_once_the_worker_stops() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-1".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let (asking, asked) = tokio::sync::mpsc::channel(16);
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(directory.path().join("link.sock"), local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: Arc::new(FakeProcesses::default()),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 0,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap()
+    .answering(asked);
+    let stop = CancellationToken::new();
+    let working = tokio::spawn(worker.work(stop.clone()));
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    let (ran, done) = tokio::sync::oneshot::channel();
+    let sent = asking
+        .send(crate::peers::Asking {
+            asked: crate::peers::Asked::Run {
+                machine: "m".into(),
+                ran,
+            },
+            answer,
+            since: Instant::now(),
+        })
+        .await
+        .is_ok();
+    if sent {
+        let answer = tokio::time::timeout(Duration::from_secs(5), answered)
+            .await
+            .expect("a call to a stopping worker is answered or dropped");
+        assert!(
+            !matches!(answer, Ok(Ok(()))),
+            "a stopping worker takes up no moving machine's run"
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), done)
+            .await
+            .is_ok_and(|ran| ran.is_err()),
+        "a run told after the stop is never served"
+    );
+}
+
+#[test]
+fn a_moved_machine_s_stillness_ends_where_it_ran_there_not_at_the_answer() {
+    assert_eq!(still_for(Duration::from_millis(162), 100_000), 62_000);
+    assert_eq!(still_for(Duration::from_millis(50), 0), 50_000);
+    assert_eq!(still_for(Duration::from_millis(5), 9_000), 0);
 }
 
 #[tokio::test]
