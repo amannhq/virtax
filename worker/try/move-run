@@ -27,6 +27,8 @@
 #        move-run --module DIR    the same again into DIR beside the first pass, once move_reader = "module" is
 #                                 set on both workers (it refuses otherwise); the report shows both passes
 #        move-run --report DIR    the report again from what DIR holds
+#        move-run --still DIR     works out each move's approximate stillness from the workers' logs (the destination's
+#                                 "runs" time minus the source's pause, two clocks) for a run that did not, and the report
 # needs: what the three scripts need (vx or VX=..., jq, python3, ssh to both workers and to ctl-0).
 # MOVE_RUN_WORKERS ("worker-0 worker-1"), TRY_ALLOWED, TRY_BESIDE_OTHERS, MOVE_RUN_BUILD (the build every node
 # must run), RUN_HELD_TARGET_MS (100: a machine with a net and a small disk), RUN_BIGDISK_TARGET_MS (150),
@@ -42,6 +44,7 @@ mode=first
 case "${1:-}" in
 --module) mode=module dir=${2:?move-run --module DIR} ;;
 --report) mode=report dir=${2:?move-run --report DIR} ;;
+--still) mode=still dir=${2:?move-run --still DIR} ;;
 "") dir=${MOVE_RUN_DIR:-$HOME/move-runs/$(date -u +%Y%m%dT%H%M%S)} ;;
 *) sed -n '2,/^set /p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2 ;;
 esac
@@ -120,10 +123,31 @@ census() {
     done
 }
 
+# The approximate stillness of every move of the pass PASS (destination's "runs" minus source's pause, two clocks):
+# both workers' redirect and arrival lines from SINCE to UNTIL, paired into PASS/still-approx.tsv.
+stillness() {
+    local pass=$1 since=$2 until=$3 worker
+    for worker in "$a" "$b"; do
+        on_host "$worker" "$(worker_dir "$worker"); sudo -n grep -a -E 'packets go to the worker it moves to|runs here, step by step|the moved machine runs in the vmm built ahead' \"\$dir/worker.log\"" 2>/dev/null |
+            sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$since" -v u="$until" -v w="$worker" '$1 >= s && $1 <= u { print w "\t" $0 }'
+    done >"$pass/still-lines.txt"
+    python3 -I "$here/move-run-report.py" still-approx "$pass" "$pass/still-lines.txt"
+}
+
 write_report() {
     python3 -I "$here/move-run-report.py" report "$dir" >"$dir/report.txt.new" && mv "$dir/report.txt.new" "$dir/report.txt"
 }
 
+if [ "$mode" = still ]; then
+    [ -d "$dir" ] || { echo "no run in $dir" >&2; exit 2; }
+    for pass in "$dir"/pass-*; do
+        read -r since until <"$pass/window"
+        [ -n "${until:-}" ] || { echo "$pass is not over" >&2; continue; }
+        stillness "$pass" "$since" "$until.999999Z"
+    done
+    write_report && cat "$dir/report.txt"
+    exit
+fi
 if [ "$mode" = report ]; then
     [ -d "$dir" ] || { echo "no run in $dir" >&2; exit 2; }
     write_report && cat "$dir/report.txt"
@@ -200,6 +224,7 @@ fi
 ended=$(date -u +%Y-%m-%dT%H:%M:%S)
 echo "$began $ended" >"$pass/window"
 for worker in "$a" "$b"; do census "$worker" "$began" "$ended.999999Z" "$pass/census"; done
+stillness "$pass" "$began" "$ended.999999Z"
 python3 -I "$here/move-run-report.py" held "$pass" | while IFS= read -r line; do
     printf '%s\t%s\t%s\t%s\n' "$began" "$build" "$(basename "$pass" | cut -d- -f2)" "$line"
 done >>"$RUN_HISTORY"

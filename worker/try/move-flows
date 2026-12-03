@@ -215,7 +215,7 @@ judge_move() {
                 failed "move $n $from>$to ($how): the $name flow answered nothing for $(jq -r .longest_ms <<<"$result") ms"
         fi
     done 3< <(flow_list)
-    printf '%s\t%s\n' "$row" "$why" >>"$state/moves.tsv"
+    printf '%s\t%s\t%s\n' "$row" "$why" "$(field still_us "$switch")" >>"$state/moves.tsv"
     say "move $n ($how) $from>$to: $outcome, held $(field held_us "$switch") us; $(cut -f7- <<<"$row" | tr '\t' ' ')"
 }
 
@@ -292,7 +292,7 @@ judge_move "$to" "$((moves + 1))" paused
 {
     printf 'move\thow\tway\toutcome\theld_us\tvmm(how:steps_us)'
     flow_list | awk '{ printf "\t%s", $1 }'
-    printf '\twhy\n'
+    printf '\twhy\tstill_us\n'
     cat "$state/moves.tsv"
 } | column -t -s $'\t'
 echo
