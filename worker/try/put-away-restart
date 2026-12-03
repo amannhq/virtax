@@ -1,0 +1,136 @@
+#!/bin/bash
+# Starts WORKER's program again with the put_away it is asked for, for
+# worker/try/put-away's PUT_AWAY_RESTART_WITH, and returns once it serves:
+#
+#   put-away-restart WORKER SIZE KEEP   the worker with a file of SIZE and a
+#                                       keep of KEEP (beside its own file, as
+#                                       memory-SIZE), and move_reader "module"
+#   put-away-restart WORKER "" ""       the worker's own settings back
+#
+# The worker's own settings are what its [own] said the first time this ran
+# (kept on the worker in /var/tmp/virtax-put-away-own-WORKER.json). When the
+# settings asked for are the ones the worker has, only its program is started
+# again, under its machines (their pages stay where they are). Otherwise the
+# change is a roll one by one of the build the worker runs onto the same
+# worker (worker/try/rollout: drained by moves, proven empty, started with
+# the new [own], undrained); a small file it no longer names is removed once
+# the worker serves without it.
+#
+# Runs where worker/try/rollout runs (the build machine), with ssh and sudo -n
+# to the worker. ROLLOUT (the rollout beside this file).
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+rollout=${ROLLOUT:-$here/rollout}
+node_dir=/mnt/virtax-data/virtax-worker/node
+[ $# -eq 3 ] || { echo "usage: put-away-restart WORKER SIZE KEEP (SIZE and KEEP empty: the worker's own settings)" >&2; exit 2; }
+worker=$1 size=$2 keep=$3
+case "$worker" in worker-0 | worker-1) ;; *) echo "put-away-restart: no worker $worker" >&2; exit 2 ;; esac
+say() { printf 'put-away-restart %s: %s\n' "$(date -u +%H:%M:%S)" "$*"; }
+
+# On the worker: its [own] put_away and move_reader now, and the ones kept as
+# its own (kept the first time), as one JSON line; the build it runs, by its
+# program's sha among the staged builds.
+read -r state < <(ssh "$worker" "sudo python3 - $worker $node_dir" <<'PYTHON'
+import glob, hashlib, json, os, subprocess, sys, tomllib
+worker, node_dir = sys.argv[1], sys.argv[2]
+with open("%s/run/%s/worker/node.toml" % (node_dir, worker), "rb") as f:
+    own = tomllib.load(f).get("own", {})
+now = {"put_away": own.get("put_away"), "move_reader": own.get("move_reader")}
+kept_at = "/var/tmp/virtax-put-away-own-%s.json" % worker
+if not os.path.exists(kept_at):
+    with open(kept_at, "w") as f:
+        json.dump(now, f)
+with open(kept_at) as f:
+    kept = json.load(f)
+pid = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", "virtax-worker-" + worker], capture_output=True, text=True).stdout.strip()
+runs = hashlib.sha256(open("/proc/%s/exe" % pid, "rb").read()).hexdigest() if pid not in ("", "0") else ""
+build = ""
+for manifest in glob.glob("/var/tmp/virtax-*/manifest"):
+    directory = os.path.dirname(manifest)
+    program = os.path.join(directory, "virtax-worker")
+    if runs and os.path.exists(program) and hashlib.sha256(open(program, "rb").read()).hexdigest() == runs:
+        build = os.path.basename(directory)[len("virtax-"):]
+        break
+print(json.dumps({"now": now, "own": kept, "build": build}))
+PYTHON
+)
+build=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["build"])' "$state")
+[ -n "$build" ] || { echo "put-away-restart: $worker runs a program staged nowhere: no roll onto it" >&2; exit 1; }
+
+# The settings asked for, as TOML values (empty: none), and whether they are
+# the worker's now.
+read -r -d '' wanted < <(python3 - "$state" "$size" "$keep" <<'PYTHON'
+import json, os, sys
+state, size, keep = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3]
+now, own = state["now"], state["own"]
+if size or keep:
+    base = (own.get("put_away") or now.get("put_away") or {}).get("file") or "/mnt/virtax-data/virtax-worker/away/memory"
+    want = {"put_away": {"file": os.path.join(os.path.dirname(base), "memory-" + size), "size": size, "keep": keep}, "move_reader": "module"}
+else:
+    want = own
+def toml(value):
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        return "{ " + ", ".join('%s = "%s"' % (k, v) for k, v in value.items()) + " }"
+    return '"%s"' % value
+print("same" if want == now else "change")
+print(toml(want.get("put_away")))
+print(toml(want.get("move_reader")))
+print(((now.get("put_away") or {}).get("file")) or "")
+print(((want.get("put_away") or {}).get("file")) or "")
+PYTHON
+) || :
+mapfile -t asked <<<"$wanted"
+verdict=${asked[0]} put_away=${asked[1]:-} move_reader=${asked[2]:-} old_file=${asked[3]:-} new_file=${asked[4]:-}
+
+if [ "$verdict" = same ]; then
+    say "$worker already has the settings asked for: only its program is started again, under its machines"
+    unit=virtax-worker-$worker
+    # Expanded here on purpose: the worker's paths and unit; \$ is the worker's.
+    # shellcheck disable=SC2087
+    ssh "$worker" "sudo bash -s" <<HOST
+set -euo pipefail
+log=$node_dir/run/$worker/worker/worker.log
+from=\$(stat -c %s "\$log")
+systemctl restart $unit
+for _ in \$(seq 600); do
+    pid=\$(systemctl show -p MainPID --value $unit)
+    [ "\$pid" != 0 ] && ss -tlnp | grep -q "pid=\$pid," && break
+    sleep 0.1
+done
+pid=\$(systemctl show -p MainPID --value $unit)
+ss -tlnp | grep -q "pid=\$pid," || { echo "the worker of $worker does not listen 60 s after its restart" >&2; exit 1; }
+if sed -n '/^\[own\]/,/^\[/p' $node_dir/run/$worker/worker/node.toml | grep -qE '^put_away[[:space:]]*='; then
+    for _ in \$(seq 60); do
+        tail -c +"\$((from + 1))" "\$log" | sed 's/\x1b\[[0-9;]*m//g' | grep -aE "puts memory away|memory beyond what they may hold is put away" | tail -n 1 | grep . && exit 0
+        sleep 1
+    done
+    echo "the worker of $worker serves but did not say within 60 s that it puts memory away" >&2
+    exit 1
+fi
+HOST
+    say "$worker serves again"
+    exit 0
+fi
+
+args=(roll "$build" "$worker" --one-by-one --beside)
+if [ -n "$put_away" ]; then
+    args+=(--put-away "--own=put_away=$put_away")
+    # Back to the worker's own file, which is still there from before.
+    [ -n "$size$keep" ] || args+=(--reuse-file)
+else
+    args+=(--unset=put_away)
+fi
+if [ -n "$move_reader" ]; then
+    args+=("--own=move_reader=$move_reader")
+else
+    args+=(--unset=move_reader)
+fi
+say "$worker gets put_away ${put_away:-none} and move_reader ${move_reader:-none}: $rollout ${args[*]}"
+"$rollout" "${args[@]}"
+if [ -n "$old_file" ] && [ "$old_file" != "$new_file" ] && [ "$(basename "$old_file")" != memory ]; then
+    ssh -n "$worker" "sudo rm -f -- $(printf '%q' "$old_file")" && say "the file $old_file the worker no longer names is removed"
+fi
+say "$worker serves with the settings asked for"
