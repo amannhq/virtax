@@ -503,3 +503,91 @@ fn an_order_never_blocks_a_runtime_worker_while_what_the_vmm_holds_waits_on_the_
         .expect("the vmm deadlocked: an order blocked the runtime's worker while what it holds waited on the runtime");
     assert!(answered, "the look at the vmm failed");
 }
+
+/// The window of `end`: the machine ended itself and its disks are being let
+/// go. A stop or a start in it waits until `end` has said the machine is
+/// stopped, never says so before; a pause, a save or a call says the machine
+/// is ending.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_or_start_in_the_instant_a_machine_ends_itself_waits_until_its_disks_are_let_go() {
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let orders = Arc::new(orders_in(cache.path()));
+    orders
+        .take(Request::new(taking(&two.first, None, None)))
+        .await
+        .expect("taken");
+    {
+        let mut holding = lock(&orders.shared.holding);
+        let Holding::Busy(held) = &mut *holding else {
+            panic!("the machine is taken");
+        };
+        held.phase = Phase::Running;
+        held.run = 1;
+        held.ending = true;
+    }
+    let stopping = orders.clone();
+    let stopped = tokio::spawn(async move {
+        stopping
+            .stop(Request::new(crate::proto::StopRequest { grace: None }))
+            .await
+    });
+    let starting = orders.clone();
+    let started = tokio::spawn(async move {
+        starting
+            .start(Request::new(crate::proto::StartRequest { paused: None }))
+            .await
+    });
+    let paused = orders
+        .pause(Request::new(crate::proto::PauseRequest {}))
+        .await
+        .expect_err("a machine that is ending is not paused");
+    assert!(
+        paused.message().contains("is ending"),
+        "{}",
+        paused.message()
+    );
+    let saved = orders
+        .save(Request::new(crate::proto::SaveRequest {}))
+        .await
+        .expect_err("a machine that is ending is not saved");
+    assert!(saved.message().contains("is ending"), "{}", saved.message());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !stopped.is_finished(),
+        "a stop said the machine is stopped while its disks were still being let go"
+    );
+    assert!(
+        !started.is_finished(),
+        "a start went on while the machine's disks were still being let go"
+    );
+    {
+        let shared = orders.shared.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut holding = lock(&shared.holding);
+            if let Holding::Busy(held) = &mut *holding {
+                held.ending = false;
+                held.phase = Phase::Stopped;
+            }
+            shared.publish(&holding);
+            shared.ended.notify_all();
+        })
+        .await
+        .expect("the end is done");
+    }
+    let stopped = tokio::time::timeout(Duration::from_secs(5), stopped)
+        .await
+        .expect("the stop answers once the machine is stopped")
+        .expect("the stop ended");
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .expect("the start answers once the machine is stopped")
+        .expect("the start ended")
+        .expect_err("this machine's kernel is nowhere, so it does not start");
+    let stopped = stopped.expect_err("the machine was stopped already, by its own end");
+    assert!(
+        stopped.message().contains("phase it is in"),
+        "{}",
+        stopped.message()
+    );
+}

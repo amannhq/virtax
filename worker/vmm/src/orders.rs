@@ -37,6 +37,9 @@ struct Held {
     assets: Option<Shown>,
     channel: Option<(u64, tonic::transport::Channel)>,
     prepared: Option<(Prepared, mpsc::UnboundedReceiver<Ending>)>,
+    /// The machine ended itself and its disks are being let go: it is not
+    /// yet stopped, and nothing more may be done with it until it is.
+    ending: bool,
 }
 
 enum Holding {
@@ -48,6 +51,9 @@ struct Shared {
     storage: Storage,
     assets: PathBuf,
     holding: Mutex<Holding>,
+    /// Told whenever a machine that ended itself is stopped, for what waits
+    /// for that without holding `holding`.
+    ended: std::sync::Condvar,
     changes: watch::Sender<proto::HoldingAnswer>,
     out: mpsc::UnboundedSender<Vec<u8>>,
     runs: std::sync::atomic::AtomicU64,
@@ -175,6 +181,12 @@ fn unoccupied() -> Status {
         "this vmm has no machine",
         "virtax.vmm.Unoccupied",
         &proto::Unoccupied {},
+    )
+}
+
+fn ending() -> Status {
+    Status::failed_precondition(
+        "the machine is ending: it ended itself, and its disks are being let go",
     )
 }
 
@@ -439,6 +451,7 @@ impl Orders {
                 storage,
                 assets,
                 holding: Mutex::new(holding),
+                ended: std::sync::Condvar::new(),
                 changes,
                 out,
                 runs: std::sync::atomic::AtomicU64::new(0),
@@ -462,7 +475,7 @@ impl Orders {
     async fn politely(&self, grace: Duration) -> Result<Option<Response<proto::Busy>>, Status> {
         let run = self
             .blocking(move |shared| {
-                let holding = lock(&shared.holding);
+                let holding = shared.settled();
                 let Holding::Busy(held) = &*holding else {
                     return Err(unoccupied());
                 };
@@ -486,6 +499,7 @@ impl Orders {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let off = self
                 .blocking(move |shared| match &*lock(&shared.holding) {
+                    Holding::Busy(held) if held.ending => Ok(None),
                     Holding::Busy(held) if held.run == run && held.phase == Phase::Running => {
                         Ok(None)
                     }
@@ -713,7 +727,9 @@ impl Shared {
             if held.run != run {
                 return;
             }
-            held.vm.take()
+            let vm = held.vm.take();
+            held.ending = vm.is_some();
+            vm
         };
         let Some(vm) = vm else {
             return;
@@ -721,9 +737,12 @@ impl Shared {
         drop(vm);
         let mut holding = lock(&self.holding);
         let Holding::Busy(held) = &mut *holding else {
+            self.ended.notify_all();
             return;
         };
+        held.ending = false;
         if held.run != run || held.vm.is_some() {
+            self.ended.notify_all();
             return;
         }
         match ending {
@@ -751,6 +770,21 @@ impl Shared {
             }
         }
         self.publish(&holding);
+        self.ended.notify_all();
+    }
+
+    /// What this vmm holds, once a machine that ended itself is stopped:
+    /// while its disks are let go this waits, and lets go of `holding`
+    /// meanwhile.
+    fn settled(&self) -> std::sync::MutexGuard<'_, Holding> {
+        let mut holding = lock(&self.holding);
+        while matches!(&*holding, Holding::Busy(held) if held.ending) {
+            holding = self
+                .ended
+                .wait(holding)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        holding
     }
 }
 
@@ -897,6 +931,7 @@ impl vmm_server::Vmm for Orders {
                 assets,
                 channel: None,
                 prepared: None,
+                ending: false,
             };
             if let Some(sink) = &shared.telemetry {
                 sink.set_machine(Some(held.machine.id.as_str().to_owned()));
@@ -922,7 +957,7 @@ impl vmm_server::Vmm for Orders {
         let runtime = tokio::runtime::Handle::current();
         self.blocking(move |shared| {
             let _entered = runtime.enter();
-            let mut holding = lock(&shared.holding);
+            let mut holding = shared.settled();
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
@@ -1059,6 +1094,9 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &*holding else {
                 return Err(unoccupied());
             };
+            if held.ending {
+                return Err(ending());
+            }
             let (Phase::Running | Phase::Paused, Some(vm)) = (held.phase, &held.vm) else {
                 return Err(wrong_phase(held.phase));
             };
@@ -1084,7 +1122,7 @@ impl vmm_server::Vmm for Orders {
             return Ok(answer);
         }
         self.blocking(|shared| {
-            let mut holding = lock(&shared.holding);
+            let mut holding = shared.settled();
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
@@ -1115,6 +1153,9 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
+            if held.ending {
+                return Err(ending());
+            }
             let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
                 return Err(wrong_phase(held.phase));
             };
@@ -1136,6 +1177,9 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
+            if held.ending {
+                return Err(ending());
+            }
             let (Phase::Paused, Some(vm)) = (held.phase, &held.vm) else {
                 return Err(wrong_phase(held.phase));
             };
@@ -1160,6 +1204,9 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
+            if held.ending {
+                return Err(ending());
+            }
             let (Phase::Paused, Some(vm)) = (held.phase, &held.vm) else {
                 return Err(wrong_phase(held.phase));
             };
@@ -1283,6 +1330,9 @@ impl vmm_server::Vmm for Orders {
                 let Holding::Busy(held) = &mut *holding else {
                     return Err(unoccupied());
                 };
+                if held.ending {
+                    return Err(ending());
+                }
                 let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
                     return Err(wrong_phase(held.phase));
                 };
@@ -1360,6 +1410,9 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
+            if held.ending {
+                return Err(ending());
+            }
             match held.phase {
                 Phase::Stopped | Phase::Running | Phase::Paused => {}
                 Phase::Hibernated => return Err(wrong_phase(held.phase)),
@@ -1387,6 +1440,9 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
+            if held.ending {
+                return Err(ending());
+            }
             let most = held.machine.most;
             if cpus.is_some_and(|cpus| cpus > most.cpus)
                 || memory.is_some_and(|memory| memory > most.memory.0)
@@ -1453,6 +1509,9 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
+            if held.ending {
+                return Err(ending());
+            }
             let running = match (held.phase, &held.vm) {
                 (Phase::Running, Some(vm)) => Some(vm),
                 (Phase::Stopped, _) => None,
@@ -1530,6 +1589,9 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
+            if held.ending {
+                return Err(ending());
+            }
             let running = match (held.phase, &held.vm) {
                 (Phase::Running, Some(vm)) => Some(vm),
                 (Phase::Stopped, _) => None,
