@@ -42,7 +42,8 @@
 # its moves or more were called off),
 # JUDGE_WAIT (300 s a move may take), JUDGE_SETTLE (5 s after a move before the machine is read; 20 for heavy),
 # JUDGE_IMAGE (docker.io/library/python:3.12-alpine), JUDGE_KEEP=1, JUDGE_CALLED_OFF=fail,
-# JUDGE_HISTORY (~/.cache/virtax/move-judge-held.tsv): each run's held median per machine, with the nodes' build;
+# JUDGE_HISTORY (~/.cache/virtax/move-judge-held.tsv): each run's held median per machine, with the nodes' build,
+# and its still median (the machine's real stillness, still_us, on a build that says it; - else);
 # the run's last lines set each machine's median against the run before it,
 # JUDGE_SSH ("worker-0=ubuntu@10.0.0.1 worker-1=..."): where ssh reaches each worker, when not by its node name.
 set -uo pipefail
@@ -164,6 +165,16 @@ storage_lines_of() {
     [ -n "$2" ] || return 0
     ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(systemctl show -p ExecStart virtax-worker-$1.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && sudo -n grep -a -E '$2' \"\$(dirname \"\$(dirname \"\$config\")\")/storage.log\"" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$3" '$1 >= s'
+}
+
+# key=value of every field of LINE whose value is a number, joined by commas, but its id.
+numeric_fields() {
+    grep -oE '[a-z_]+=[0-9]+([.][0-9]+)?( |$)' <<<"$1" | tr -d ' ' | grep -v '^id=' | paste -sd, -
+}
+
+# Seconds since midnight of a log line's UTC timestamp (2026-12-03T14:45:14.595277Z), or nothing.
+seconds_of() {
+    sed -nE 's/^[0-9-]+T([0-9]+):([0-9]+):([0-9.]+)Z.*/\1 \2 \3/p' <<<"$1" | awk '{ printf "%.6f", $1 * 3600 + $2 * 60 + $3 }'
 }
 
 # A Debug duration (1.2ms, 830.5µs, 2.1s) in microseconds.
@@ -365,17 +376,28 @@ judge_move() {
     fi
     local steps="-"
     [ "$path" = switch ] && steps="$(fields "$settled $agreed_line" settled_us in_flight propose_us reached_us),$(fields "$switch" paused_saved_us last_us released_us handed_us agreed_us run_us ran_us)"
-    local state_taken
+    local state_taken still redirect_line redirect arrived_at paused_at still_approx=- catch_up
     state_taken=$(taken_on "$from" "$id" "$since")
-    printf '%s\t%s\t%s>%s\t%s\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    still=$(field still_us "$switch")
+    redirect_line=$(grep "the machine's packets go to the worker it moves to" <<<"$src" | tail -1)
+    redirect=$(numeric_fields "$redirect_line")
+    catch_up=$(numeric_fields "$(grep -iE "caught up|catch-up|catches up" <<<"$src$dst" | tail -1)")
+    [ -n "$catch_up" ] && redirect+="${redirect:+;}catch_up:$catch_up"
+    arrived_at=$(seconds_of "$(grep -E "runs here, step by step|the moved machine runs in the vmm built ahead" <<<"$dst" | tail -1)")
+    paused_at=$(seconds_of "$redirect_line")
+    if [ -n "$arrived_at" ] && [ -n "$paused_at" ] && [ -n "$(field redirect_us "$redirect_line")" ]; then
+        still_approx=$(awk -v a="$arrived_at" -v p="$paused_at" -v r="$(field redirect_us "$redirect_line")" 'BEGIN { printf "%.0f", (a - (p - r / 1000000)) * 1000000 }')
+    fi
+    printf '%s\t%s\t%s>%s\t%s\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$name" "$n" "$from" "$to" "$outcome" "$(awk -v a="$t0" -v b="$t1" 'BEGIN { print (b - a) * 1000 }')" \
         "${rounds:--}" "${received:--}" "$(field took_us "$prepared")" "$(field restored "$straight")" \
         "$(field restored_us "$ran")" "$(field pause_save_freeze_us "$switch")" "$(field collect_us "$switch")" \
         "$(field last_us "$switch")" "$(field last_bytes "$switch")" "$(field ready_us "$switch")" \
         "$(field taken_us "$switch")" "$(field disks_us "$switch")" "$(field handed_over_and_agreed_us "$switch")" \
         "$(field run_us "$switch")" "$(field held_us "$switch")" "$differs" "$vmm_steps" "$why" \
-        "$path" "$steps" "$arrival" "$disk_figures" "${stages:--}" "${tap_figures:--}" "${state_taken:--}" >>"$state/moves.tsv"
-    say "$name move $n $from>$to: $outcome by $path, held $(field held_us "$switch") us, restored $(field restored "$straight"), differs $differs${why:+ ($why)}"
+        "$path" "$steps" "$arrival" "$disk_figures" "${stages:--}" "${tap_figures:--}" "${state_taken:--}" \
+        "${still:--}" "${redirect:--}" "$still_approx" >>"$state/moves.tsv"
+    say "$name move $n $from>$to: $outcome by $path, still ${still:-? (this build does not say)} us, held $(field held_us "$switch") us, approx still $still_approx us, restored $(field restored "$straight"), differs $differs${why:+ ($why)}"
 }
 
 cleanup() {
@@ -475,7 +497,7 @@ if [[ " ${names[*]} " == *" judge-bigdisk "* ]]; then
 fi
 
 {
-    printf 'machine\tmove\tway\toutcome\twhole_ms\trounds(round:MB@MB/s)\treceived(round:MB/s per sender)\tprepared_us\trestored\trestored_us\tfreeze_us\tcollect_us\tlast_us\tlast_bytes\tready_us\ttaken_us\tdisks_us\tagreed_us\trun_us\theld_us\tdiffers\tvmm(how:steps_us)\twhy\tpath\tswitch_steps_us\tarrival_us\tdisks_us\tround_stages_us\ttaps\tstate_taken(total:steps_us)\n'
+    printf 'machine\tmove\tway\toutcome\twhole_ms\trounds(round:MB@MB/s)\treceived(round:MB/s per sender)\tprepared_us\trestored\trestored_us\tfreeze_us\tcollect_us\tlast_us\tlast_bytes\tready_us\ttaken_us\tdisks_us\tagreed_us\trun_us\theld_us\tdiffers\tvmm(how:steps_us)\twhy\tpath\tswitch_steps_us\tarrival_us\tdisks_us\tround_stages_us\ttaps\tstate_taken(total:steps_us)\tstill_us\tredirect\tstill_approx_us(two clocks)\n'
     awk -F'\t' -v OFS='\t' '{ for (i = 1; i <= NF; i++) if ($i == "") $i = "-"; print }' "$state/moves.tsv"
 } | column -t -s $'\t'
 echo
@@ -483,22 +505,30 @@ awk -F'\t' '{ n[$1]++; o[$1 " " $4]++; if ($20 != "") { h[$1] = h[$1] " " $20 } 
     END { for (m in n) { printf "%s: %d moves", m, n[m]; for (k in o) { split(k, x, " "); if (x[1] == m) printf ", %s %d", x[2], o[k] }; print "" } }' "$state/moves.tsv"
 awk -F'\t' '$20 ~ /^[0-9]+$/ { print $1, $20 }' "$state/moves.tsv" | sort -k1,1 -k2,2n | awk '{ v[$1] = v[$1] " " $2; c[$1]++ }
     END { for (m in v) { split(v[m], x, " "); printf "%s held_us: min %s median %s max %s\n", m, x[1], x[int((c[m] + 1) / 2)], x[c[m]] } }'
+for column in 31:still_us 33:still_approx_us; do
+    awk -F'\t' -v c="${column%%:*}" '$c ~ /^[0-9]+$/ { print $1, $c }' "$state/moves.tsv" | sort -k1,1 -k2,2n | awk -v what="${column#*:}" '{ v[$1] = v[$1] " " $2; n[$1]++ }
+        END { for (m in v) { split(v[m], x, " "); printf "%s %s: min %s median %s max %s\n", m, what, x[1], x[int((n[m] + 1) / 2)], x[n[m]] } }'
+done
 history=${JUDGE_HISTORY:-$HOME/.cache/virtax/move-judge-held.tsv}
 mkdir -p "$(dirname "$history")"
 build=$(json node list 2>/dev/null | jq -r '[.members[]? | select(.name == "'"$a"'" or .name == "'"$b"'") | .build] | unique | join("+")')
-awk -F'\t' '$20 ~ /^[0-9]+$/ { print $1 "\t" $20 }' "$state/moves.tsv" | sort -k1,1 -k2,2n |
-    awk -F'\t' '{ v[$1] = v[$1] " " $2; c[$1]++ } END { for (m in v) { split(v[m], x, " "); print m "\t" x[int((c[m] + 1) / 2)] } }' |
-    sort >"$state/held"
-while IFS=$'\t' read -r machine median <&3; do
+median_of() {
+    awk -F'\t' -v c="$1" '$c ~ /^[0-9]+$/ { print $1 "\t" $c }' "$state/moves.tsv" | sort -k1,1 -k2,2n |
+        awk -F'\t' '{ v[$1] = v[$1] " " $2; c[$1]++ } END { for (m in v) { split(v[m], x, " "); print m "\t" x[int((c[m] + 1) / 2)] } }' | sort
+}
+median_of 31 >"$state/still"
+median_of 20 | join -t $'\t' -a 1 -e - -o 0,1.2,2.2 - "$state/still" >"$state/held"
+while IFS=$'\t' read -r machine median still_median <&3; do
     before=$(awk -F'\t' -v m="$machine" '$3 == m { line = $0 } END { print line }' "$history" 2>/dev/null)
     if [ -n "$before" ]; then
-        IFS=$'\t' read -r when was _ held_before <<<"$before"
+        IFS=$'\t' read -r when was _ held_before _ <<<"$before"
         awk -v m="$machine" -v now="$median" -v then="$held_before" -v when="$when" -v was="$was" -v build="${build:-?}" \
             'BEGIN { printf "%s held median %d ms on %s, %d ms on %s (%s): %+d ms (%+.0f%%)\n", m, now / 1000, build, then / 1000, was, when, (now - then) / 1000, (now - then) * 100 / then }'
     else
         printf '%s held median %d ms on %s; no run before it in %s\n' "$machine" "$((median / 1000))" "${build:-?}" "$history"
     fi
-    printf '%s\t%s\t%s\t%s\n' "$began" "${build:-?}" "$machine" "$median" >>"$history"
+    [ "$still_median" != - ] && printf '%s still median %d ms\n' "$machine" "$((still_median / 1000))"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$began" "${build:-?}" "$machine" "$median" "$still_median" >>"$history"
 done 3<"$state/held"
 if [ -s "$state/tap-drops" ]; then
     awk '$4 ~ /^[0-9]+$/ && $4 > 0 { n++ } END { printf "moves whose coming tap dropped frames on the destination: %d\n", n }' "$state/tap-drops"

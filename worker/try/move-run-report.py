@@ -1,7 +1,11 @@
 """The report of a measured run of worker/try/move-run, from what the run keeps in its directory.
 
 usage: move-run-report.py report DIR      the whole report, every pass side by side
-       move-run-report.py held PASS_DIR   one line per machine for the run history: machine, moves, min, median, max (us)
+       move-run-report.py held PASS_DIR   one line per machine for the run history: machine, moves, held min, median,
+                                          max, still min, median, max (us; - where the build does not say still_us)
+       move-run-report.py still-approx PASS_DIR LINES
+                                          pairs the redirect and arrival lines in LINES (worker TAB line) into
+                                          PASS_DIR/still-approx.tsv
 
 Reads, per pass directory DIR/pass-<reader>: window (began ended), nodes.txt, <script>.out, <script>.exit, the
 scripts' notes copied to <script>.notes/, and census/<worker>.<log>.txt (ERROR and WARN lines of the window).
@@ -128,6 +132,92 @@ def held_by_machine(pass_dir):
     return held
 
 
+def by_machine(pass_dir, judge_index, flows_index, pg_index):
+    """machine -> the figure in those columns of each move, in us (judge, flows, pg; None: not there)."""
+    out = {}
+    for rows_of, index, name in ((judge_rows, judge_index, None), (flows_rows, flows_index, "flows-mover"),
+                                 (pg_rows, pg_index, "pg-mover")):
+        if index is None:
+            continue
+        for r in rows_of(pass_dir):
+            if name == "flows-mover" and col(r, 1) == "paused":
+                continue
+            v = num(col(r, index))
+            if v is not None:
+                out.setdefault(name or r[0], []).append(v)
+    return out
+
+
+def still_by_machine(pass_dir):
+    """The machine's real stillness, as the source works it out (still_us), where the build says it."""
+    return by_machine(pass_dir, 30, 11, 8)
+
+
+def approx_by_machine(pass_dir):
+    """The destination's 'runs' time minus the source's pause, from two clocks: the judge's column, else
+    still-approx.tsv (move-still-approx) for a run whose judge did not work it out."""
+    found = by_machine(pass_dir, 32, None, None)
+    from_logs = {}
+    for r in rows(os.path.join(pass_dir, "still-approx.tsv")):
+        v = num(col(r, 3))
+        if v is not None:
+            from_logs.setdefault(r[0], []).append(v)
+    for machine, xs in from_logs.items():
+        found.setdefault(machine, xs)
+    return found
+
+
+def redirect_lines(pass_dir, label):
+    figures = {}
+    for r in judge_rows(pass_dir):
+        for piece in col(r, 31).replace(";", ",").split(","):
+            key, _, value = piece.partition("=")
+            key = key.split(":")[-1]
+            if num(value) is not None:
+                figures.setdefault(key, []).append(num(value))
+    if not figures:
+        return [f"  [{label}] the judge read no redirect line (a build before it, or a judge before this one)"]
+    return [f"  [{label}] medians over {max(len(v) for v in figures.values())} moves: "
+            + " ".join(f"{k}={median(v):.0f}" for k, v in figures.items())]
+
+
+def still_approx(pass_dir, lines_file):
+    """Pairs each redirect line of a machine (on the worker it leaves) with the next 'runs here' line of it on
+    the worker it goes to, and writes still-approx.tsv: machine, way, at, approximate stillness in us."""
+    names = {}
+    for script in ("judge", "flows", "pg"):
+        directory = notes(pass_dir, script)
+        for file in os.listdir(directory) if os.path.isdir(directory) else []:
+            if file.endswith(".id"):
+                names[read(os.path.join(directory, file)).strip()] = file[:-3]
+    stamp = re.compile(r"^\S+T(\d+):(\d+):([\d.]+)Z")
+    redirects, arrivals = [], []
+    for line in read(lines_file).splitlines():
+        worker, _, text = line.partition("\t")
+        m = stamp.match(text)
+        ident = re.search(r"\bid=(mch_[0-9a-f]+)", text)
+        if not m or not ident or ident.group(1) not in names:
+            continue
+        at = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+        if "packets go to the worker it moves to" in text:
+            to = re.search(r"\bto=(\S+)", text)
+            took = re.search(r"\bredirect_us=(\d+)", text)
+            if to and took:
+                redirects.append((at, ident.group(1), worker, to.group(1), int(took.group(1))))
+        elif "runs here, step by step" in text or "the moved machine runs in the vmm built ahead" in text:
+            arrivals.append((at, ident.group(1), worker))
+    arrivals.sort()
+    out = []
+    for at, ident, worker, to, took in sorted(redirects):
+        paused = at - took / 1e6
+        ran = next((a for a, i, w in arrivals if i == ident and w == to and a > at), None)
+        if ran is not None and ran - paused < 30:
+            out.append(f"{names[ident]}\t{worker}>{to}\t{at:.6f}\t{(ran - paused) * 1e6:.0f}")
+    with open(os.path.join(pass_dir, "still-approx.tsv"), "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + ("\n" if out else ""))
+    print(f"{len(out)} moves paired")
+
+
 def window(pass_dir):
     parts = read(os.path.join(pass_dir, "window")).split()
     return (parts + ["", ""])[:2]
@@ -148,15 +238,28 @@ def previous(machine, began):
     return best
 
 
+def against(machine, xs):
+    target = HELD_TARGET if machine in SMALL else BIGDISK_TARGET if machine == "judge-bigdisk" else None
+    if target is None or not xs:
+        return ""
+    over = sum(1 for x in xs if x / 1000 > target)
+    return f"; target {target} ms: median {'met' if median(xs) / 1000 <= target else 'MISSED'}, {over} of {len(xs)} moves over"
+
+
 def held_lines(pass_dir, label):
     began, _ = window(pass_dir)
     out = []
+    stills, approx = still_by_machine(pass_dir), approx_by_machine(pass_dir)
     for machine, hs in sorted(held_by_machine(pass_dir).items()):
-        target = HELD_TARGET if machine in SMALL else BIGDISK_TARGET if machine == "judge-bigdisk" else None
-        line = f"  {machine:14} [{label}] held still {spread(hs, 1000)}"
-        if target is not None:
-            over = sum(1 for h in hs if h / 1000 > target)
-            line += f"; target {target} ms: median {'met' if median(hs) / 1000 <= target else 'MISSED'}, {over} of {len(hs)} moves over"
+        if machine in stills:
+            out.append(f"  {machine:14} [{label}] STILL (pause to running there, the source's clock) {spread(stills[machine], 1000)}"
+                       + against(machine, stills[machine]))
+        elif machine in approx:
+            out.append(f"  {machine:14} [{label}] still, APPROXIMATE (destination's runs minus source's pause, two clocks ~4 ms apart) "
+                       f"{spread(approx[machine], 1000)}" + against(machine, approx[machine]))
+        line = f"  {machine:14} [{label}] held as the source counts it {spread(hs, 1000)}"
+        if machine not in stills and machine not in approx:
+            line += against(machine, hs)
         before = previous(machine, began)
         if before and before[2]:
             change = (median(hs) - before[2]) / before[2] * 100
@@ -283,7 +386,7 @@ def called_off_lines(pass_dir, label):
                 name = r[0] if script == "judge" else script
                 n = r[1] if script == "judge" else r[0]
                 way = col(r, 2) if script != "pg" else col(r, 1)
-                out.append(f"  [{label}] {name} move {n} {way}: {outcome}: {col(r, len(r) - 1) if script != 'judge' else col(r, why)}")
+                out.append(f"  [{label}] {name} move {n} {way}: {outcome}: {col(r, why)}")
                 if outcome == "round-bound" or "did not reach" in " ".join(r):
                     bound += 1
     return [f"  [{label}] rounds past their bound: {bound}"] + (out or [f"  [{label}] no move called off"])
@@ -355,7 +458,7 @@ def report(directory):
         pd = os.path.join(directory, p)
         out.append(f"  [{label}] " + ", ".join(f"{script} {verdict(pd, script)}" for script, _ in SCRIPTS))
     sections = [("held still per machine", held_lines), ("the heavy machine's rounds", heavy_lines),
-                ("the path each move took", path_lines),
+                ("the path each move took", path_lines), ("the redirect at the hold (judge)", redirect_lines),
                 ("the switch's steps", lambda pd, l: step_lines(pd, l, 24, "switch steps")),
                 ("the arrival's steps", lambda pd, l: step_lines(pd, l, 25, "arrival steps")),
                 ("the disks' three figures", lambda pd, l: step_lines(pd, l, 26, "disks")),
@@ -378,9 +481,12 @@ def report(directory):
 
 
 def held(pass_dir):
+    stills = still_by_machine(pass_dir)
     for machine, hs in sorted(held_by_machine(pass_dir).items()):
         hs = sorted(hs)
-        print(f"{machine}\t{len(hs)}\t{hs[0]:.0f}\t{median(hs):.0f}\t{hs[-1]:.0f}")
+        st = sorted(stills.get(machine, []))
+        still = f"{st[0]:.0f}\t{median(st):.0f}\t{st[-1]:.0f}" if st else "-\t-\t-"
+        print(f"{machine}\t{len(hs)}\t{hs[0]:.0f}\t{median(hs):.0f}\t{hs[-1]:.0f}\t{still}")
 
 
 if __name__ == "__main__":
@@ -388,5 +494,7 @@ if __name__ == "__main__":
         sys.stdout.write(report(sys.argv[2]))
     elif len(sys.argv) == 3 and sys.argv[1] == "held":
         held(sys.argv[2])
+    elif len(sys.argv) == 4 and sys.argv[1] == "still-approx":
+        still_approx(sys.argv[2], sys.argv[3])
     else:
         sys.exit(__doc__)
