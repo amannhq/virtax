@@ -1334,6 +1334,7 @@ impl vmm_server::Vmm for Orders {
             shown
                 .gain(std::path::Path::new(&file), &within)
                 .map_err(|error| ungained(&at, error))?;
+            shown.seen(&shared.assets).map_err(unseen)?;
             Ok(Response::new(busy(held)))
         })
         .await
