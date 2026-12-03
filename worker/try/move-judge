@@ -28,7 +28,9 @@
 # that took the point path on such a build is listed with its reason and counted (JUDGE_POINT_PATH=fail makes
 # it a failure). Per move also each of the machine's taps: what the source's vmm left unread on it and what it
 # dropped there (the vmm's last line for the tap), and what the destination's tap has dropped since it was
-# made for the coming machine; the count of moves whose coming tap dropped anything is printed at the end. At the end the table (also $state/moves.tsv), then PASS or
+# made for the coming machine; the count of moves whose coming tap dropped anything is printed at the end.
+# And what taking the machine's state took on the worker it left, step by step (the pause, each device, each
+# processor, the interrupt controllers, the assets, the encoding), as that worker's vmm said it. At the end the table (also $state/moves.tsv), then PASS or
 # FAIL. FAIL is any DIFFERS line, a writer that does not go on, a move refused or not over in JUDGE_WAIT, or
 # a move reader's "differ" WARN in a worker's log. A called-off move is shown with its reason and is not a
 # failure (JUDGE_CALLED_OFF=fail makes it one). Then everything named judge- is removed (JUDGE_KEEP=1 keeps it).
@@ -92,6 +94,14 @@ ssh_to() {
 made_on() {
     ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(ps -eo args | grep -o '[v]irtax-worker --config [^ ]*' | head -1 | awk '{print \$3}'); [ -n \"\$config\" ] && sudo -n find \"\$(dirname \"\$config\")/vmm\" -name '*.log' -newermt '$2' -exec grep -ah 'the machine is made' {} +" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | grep -E 'how="(restored|carried on)"' | awk -v s="$2" -v u="$3" '$1 >= s && $1 <= u' | sort | tail -n 1
+}
+
+# What the vmm of machine ID on WORKER said its last state took, from SINCE (UTC) on: "total:steps", the steps
+# being the pause, each device, each processor, the interrupt controllers, the assets and the encoding.
+taken_on() {
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(ps -eo args | grep -o '[v]irtax-worker --config [^ ]*' | head -1 | awk '{print \$3}'); [ -n \"\$config\" ] && sudo -n find \"\$(dirname \"\$config\")/vmm\" -name '*.log' -newermt '$3' -exec grep -ah 'the machine.s state is taken' {} +" 2>/dev/null |
+        sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$3" '$1 >= s' | grep -F "machine=$2" | sort | tail -n 1 |
+        sed -nE 's/.*total_us=([0-9]+).*steps_us="([^"]*)".*/\1:\2/p' | tr ' ' ','
 }
 
 # What the vmm that let tap TAP go on WORKER said it left unread there and dropped, from SINCE (UTC) on:
@@ -317,14 +327,16 @@ judge_move() {
     fi
     local steps="-"
     [ "$path" = switch ] && steps="$(fields "$settled $agreed_line" settled_us in_flight propose_us reached_us),$(fields "$switch" paused_saved_us last_us released_us handed_us agreed_us run_us ran_us)"
-    printf '%s\t%s\t%s>%s\t%s\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    local state_taken
+    state_taken=$(taken_on "$from" "$id" "$since")
+    printf '%s\t%s\t%s>%s\t%s\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$name" "$n" "$from" "$to" "$outcome" "$(awk -v a="$t0" -v b="$t1" 'BEGIN { print (b - a) * 1000 }')" \
         "${rounds:--}" "${received:--}" "$(field took_us "$prepared")" "$(field restored "$straight")" \
         "$(field restored_us "$ran")" "$(field pause_save_freeze_us "$switch")" "$(field collect_us "$switch")" \
         "$(field last_us "$switch")" "$(field last_bytes "$switch")" "$(field ready_us "$switch")" \
         "$(field taken_us "$switch")" "$(field disks_us "$switch")" "$(field handed_over_and_agreed_us "$switch")" \
         "$(field run_us "$switch")" "$(field held_us "$switch")" "$differs" "$vmm_steps" "$why" \
-        "$path" "$steps" "$arrival" "$disk_figures" "${stages:--}" "${tap_figures:--}" >>"$state/moves.tsv"
+        "$path" "$steps" "$arrival" "$disk_figures" "${stages:--}" "${tap_figures:--}" "${state_taken:--}" >>"$state/moves.tsv"
     say "$name move $n $from>$to: $outcome by $path, held $(field held_us "$switch") us, restored $(field restored "$straight"), differs $differs${why:+ ($why)}"
 }
 
@@ -407,7 +419,7 @@ if [[ " ${names[*]} " == *" judge-bigdisk "* ]]; then
 fi
 
 {
-    printf 'machine\tmove\tway\toutcome\twhole_ms\trounds(round:MB@MB/s)\treceived(round:MB/s per sender)\tprepared_us\trestored\trestored_us\tfreeze_us\tcollect_us\tlast_us\tlast_bytes\tready_us\ttaken_us\tdisks_us\tagreed_us\trun_us\theld_us\tdiffers\tvmm(how:steps_us)\twhy\tpath\tswitch_steps_us\tarrival_us\tdisks_us\tround_stages_us\ttaps\n'
+    printf 'machine\tmove\tway\toutcome\twhole_ms\trounds(round:MB@MB/s)\treceived(round:MB/s per sender)\tprepared_us\trestored\trestored_us\tfreeze_us\tcollect_us\tlast_us\tlast_bytes\tready_us\ttaken_us\tdisks_us\tagreed_us\trun_us\theld_us\tdiffers\tvmm(how:steps_us)\twhy\tpath\tswitch_steps_us\tarrival_us\tdisks_us\tround_stages_us\ttaps\tstate_taken(total:steps_us)\n'
     awk -F'\t' -v OFS='\t' '{ for (i = 1; i <= NF; i++) if ($i == "") $i = "-"; print }' "$state/moves.tsv"
 } | column -t -s $'\t'
 echo
