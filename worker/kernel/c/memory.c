@@ -60,7 +60,14 @@ static int virtax_memory_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	if (!smp_load_acquire(&file->private_data) || !(vma->vm_flags & VM_SHARED))
 		return -EINVAL;
-	vm_flags_set(vma, VM_DONTEXPAND | VM_MIXEDMAP);
+	/*
+	 * VM_MIXEDMAP lets a fault map a run's neighbours with vm_insert_page;
+	 * it also has fork() copy every PTE of the mapping into the child,
+	 * under the parent's mmap lock held for writing (12 ms a GiB mapped).
+	 * A child (a vmm or a helper the worker starts) never uses its parent's
+	 * mapping of a machine's memory: VM_DONTCOPY leaves it out of the child.
+	 */
+	vm_flags_set(vma, VM_DONTEXPAND | VM_MIXEDMAP | VM_DONTCOPY);
 	vma->vm_ops = &virtax_memory_vm_operations;
 	return 0;
 }
