@@ -5513,6 +5513,7 @@ dependencies = [
  "http",
  "http-body",
  "hyper-util",
+ "libc",
  "nix 0.32.0",
  "opentelemetry",
  "opentelemetry-appender-tracing",

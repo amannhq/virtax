@@ -29,10 +29,6 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         attempt: Option<String>,
     ) -> anyhow::Result<()> {
         let expecting = self.attempt_of(id);
-        let forgotten = attempt.is_none();
-        if forgotten {
-            lock(&self.attempts).remove(id);
-        }
         change_within(
             &expecting,
             "the attempt expected here changed, and a chunk laid under the one before may still be written",
@@ -140,6 +136,31 @@ pub async fn begin_again(expected: &Attempt, attempt: &str, again: u32) -> anyho
     .await
 }
 
+/// Waits, on a blocking thread and at most [`LAY_BOUND`], until no chunk is
+/// being written under `expecting`: a new attempt's regions are mapped under
+/// the machine's memory name only then, so that no run of an earlier
+/// attempt's chunk, written by that name, lands in them.
+pub async fn drained(expecting: &Attempt) -> anyhow::Result<()> {
+    let expecting = Arc::clone(expecting);
+    let drained = tokio::task::spawn_blocking(move || {
+        drop(
+            expecting
+                .laying
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    });
+    tokio::time::timeout(LAY_BOUND, drained)
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "a chunk of an earlier attempt's pages is still being written after {} s: no region of this attempt is made under the machine's memory name",
+                LAY_BOUND.as_secs()
+            )
+        })?
+        .map_err(anyhow::Error::from)
+}
+
 /// Changes what a coming machine's move is expected under at once, then
 /// waits, on a blocking thread and at most [`LAY_BOUND`], until no chunk
 /// checked against what it replaced is still being written; past the bound
@@ -210,22 +231,27 @@ impl Laying {
                     .laying
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let expected = attempt.now();
-                if !ours.is_empty()
-                    && (expected.attempt.as_deref() != Some(ours.as_str())
-                        || expected.again != again)
-                {
-                    bail!(
-                        "attempt {ours:?}, sent again {again} times, is not what is expected here ({:?}, sent again {} times): its pages are not laid",
-                        expected.attempt,
-                        expected.again
-                    );
-                }
+                let still = || -> anyhow::Result<()> {
+                    let expected = attempt.now();
+                    if !ours.is_empty()
+                        && (expected.attempt.as_deref() != Some(ours.as_str())
+                            || expected.again != again)
+                    {
+                        bail!(
+                            "attempt {ours:?}, sent again {again} times, is not what is expected here ({:?}, sent again {} times): its pages are not laid",
+                            expected.attempt,
+                            expected.again
+                        );
+                    }
+                    Ok(())
+                };
+                still()?;
                 let started = Instant::now();
                 laying.lays(&chunk, begun);
                 let into = Named {
                     memory: memory.as_ref(),
                     name: &name,
+                    still: &still,
                 };
                 laid.bytes += lay(&into, chunk)?;
                 laying.laid();
@@ -342,14 +368,20 @@ trait Target {
 struct Named<'a> {
     memory: &'a dyn crate::memory::Memory,
     name: &'a str,
+    /// Fails once the chunk's attempt is no longer expected: checked before
+    /// every run, so that the rest of a chunk is not written by the memory's
+    /// name once another attempt may have regions there.
+    still: &'a dyn Fn() -> anyhow::Result<()>,
 }
 
 impl Target for Named<'_> {
     fn write(&self, at: u64, data: &[u8]) -> anyhow::Result<()> {
+        (self.still)()?;
         self.memory.write(self.name, at, data)
     }
 
     fn zero(&self, at: u64, len: u64) -> anyhow::Result<()> {
+        (self.still)()?;
         self.memory.zero(self.name, at, len)
     }
 }

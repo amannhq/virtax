@@ -2732,6 +2732,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             bail!("no machine {id} is on its way here");
         }
         self.remove_left_over(id)?;
+        laying::drained(&self.attempt_of(id)).await?;
         let started = Instant::now();
         let regions: Vec<Region> = self
             .parts
