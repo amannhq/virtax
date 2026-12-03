@@ -109,6 +109,8 @@ pub struct Network {
     /// device it was set up on and the address its net carries. A tap asked
     /// for again as it was set up is left as it is.
     tapped: HashMap<TapName, Tapped>,
+    /// The programs' drops by reason, as last asked.
+    dropped: Vec<u64>,
 }
 
 /// What a tap was set up as: the device's index, its program attached to
@@ -183,6 +185,7 @@ impl Network {
             settings,
             owners: HashMap::new(),
             tapped: HashMap::new(),
+            dropped: Vec::new(),
         };
         network.configure()?;
         attach(
@@ -515,6 +518,37 @@ impl Network {
                 + forget_in::<u64>(&mut self.ebpf, names::OPENED, &machines)?
                 + forget_in::<maps::Left>(&mut self.ebpf, names::LEFT, &machines)?,
         )
+    }
+
+    /// What the packet programs dropped since this was last asked, by the
+    /// reason's name, only the reasons that dropped any; the first answer is
+    /// everything since the programs were loaded.
+    pub fn drops_since(&mut self) -> Vec<(&'static str, u64)> {
+        let most = virtax_network_maps::reason::MOST;
+        let mut now = vec![0_u64; most as usize];
+        for ebpf in std::iter::once(&self.ebpf).chain(self.edge.as_ref()) {
+            let Some(map) = ebpf.map(names::DROPS) else {
+                continue;
+            };
+            let Ok(counts) = aya::maps::PerCpuArray::<_, u64>::try_from(map) else {
+                continue;
+            };
+            for (reason, total) in (0..most).zip(now.iter_mut()) {
+                if let Ok(values) = counts.get(&reason, 0) {
+                    *total += values.iter().sum::<u64>();
+                }
+            }
+        }
+        let before = std::mem::replace(&mut self.dropped, now);
+        self.dropped
+            .iter()
+            .enumerate()
+            .filter_map(|(reason, total)| {
+                let since = total.saturating_sub(before.get(reason).copied().unwrap_or(0));
+                let reason = u32::try_from(reason).ok()?;
+                (since > 0).then(|| (virtax_network_maps::reason::name(reason), since))
+            })
+            .collect()
     }
 
     pub fn connections(&mut self, address: Ipv4Addr) -> Result<Connections, Error> {

@@ -947,6 +947,15 @@ fn kept_rests(path: &std::path::Path, below: Duration) -> std::collections::VecD
 
 /// Where a worker keeps the rests of its last switches: beside its held
 /// record.
+/// Drops by reason as the log says them: `reason=count` each, in order.
+fn said_drops(drops: &[(&str, u64)]) -> String {
+    drops
+        .iter()
+        .map(|(reason, count)| format!("{reason}={count}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn arriving_path(held: &std::path::Path) -> PathBuf {
     held.with_file_name("arriving.json")
 }
@@ -1971,6 +1980,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         #[cfg(test)]
         self.passes.fetch_add(1, Ordering::SeqCst);
         self.reap().await;
+        if ticked && let Some(network) = &self.shared.parts.network {
+            let drops = network
+                .lock()
+                .expect("the network is not poisoned")
+                .drops_since();
+            if !drops.is_empty() {
+                tracing::info!(drops = %said_drops(&drops), "the packet programs dropped packets since the last look");
+            }
+        }
         self.shared.sweep_left_over();
         self.shared.forget_attempts();
         self.shared.forget_receive_locks();
