@@ -140,6 +140,22 @@ fn has(list: &Mutex<Vec<String>>, what: &str) -> bool {
         .any(|one| one == what)
 }
 
+/// The machines each command that has --wait waits on under --json: the
+/// phase each is in before its wait arrives, and the one it is wanted in.
+fn json_wait(machine: &str) -> Option<(model::Phase, model::Phase)> {
+    use model::Phase::{Hibernated, Paused, Running, Stopped};
+    match machine {
+        "m-json-start" => Some((Stopped, Running)),
+        "m-json-stop" => Some((Running, Stopped)),
+        "m-json-pause" => Some((Running, Paused)),
+        "m-json-resume" => Some((Paused, Running)),
+        "m-json-hibernate" => Some((Running, Hibernated)),
+        "m-json-wake" => Some((Hibernated, Running)),
+        "m-json-move" => Some((Running, Running)),
+        _ => None,
+    }
+}
+
 fn waited_for(machine: &str) -> Option<Placed> {
     let arrived = has(&ARRIVED, machine);
     let (phase, wanted, on, moving) = match (machine, arrived) {
@@ -185,6 +201,19 @@ fn waited_for(machine: &str) -> Option<Placed> {
             Some("worker-2"),
             None,
         ),
+        (name, arrived) if json_wait(name).is_some() => {
+            let (from, to) = json_wait(name)?;
+            let at = if arrived { to } else { from };
+            let on = (at != model::Phase::Stopped && at != model::Phase::Hibernated).then_some(
+                if arrived && name == "m-json-move" {
+                    "worker-2"
+                } else {
+                    "worker-1"
+                },
+            );
+            let moving = (name == "m-json-move" && !arrived).then_some("worker-2");
+            (at, to, on, moving)
+        }
         ("m-new", false) => (model::Phase::Stopped, model::Phase::Running, None, None),
         ("m-new", true) => (
             model::Phase::Running,
@@ -263,6 +292,26 @@ impl c::cluster_server::Cluster for Fake {
                         }),
                     ),
                 ],
+                "m-json-move" => vec![event(
+                    7,
+                    c::event::What::MachineMoved(c::MachineMoved {
+                        machine: machine.clone(),
+                        from: "worker-1".to_owned(),
+                        to: "worker-2".to_owned(),
+                    }),
+                )],
+                name if json_wait(name).is_some() => {
+                    let (from, to) =
+                        json_wait(name).unwrap_or((model::Phase::Stopped, model::Phase::Stopped));
+                    vec![event(
+                        7,
+                        c::event::What::MachinePhase(c::MachinePhase {
+                            machine: machine.clone(),
+                            from: from.into(),
+                            to: to.into(),
+                        }),
+                    )]
+                }
                 "m-go" | "m-go-paused" => vec![event(
                     7,
                     c::event::What::MachineMoved(c::MachineMoved {
@@ -429,6 +478,30 @@ impl m::machine_server::Machine for Fake {
     }
 
     async fn start(&self, request: Request<m::StartRequest>) -> Result<Response<Wanted>, Status> {
+        Ok(Response::new(Wanted {
+            machine: request.into_inner().machine,
+            wanted: model::Phase::Running.into(),
+            gently: None,
+        }))
+    }
+
+    async fn pause(&self, request: Request<m::PauseRequest>) -> Result<Response<Wanted>, Status> {
+        Ok(Response::new(Wanted {
+            machine: request.into_inner().machine,
+            wanted: model::Phase::Paused.into(),
+            gently: None,
+        }))
+    }
+
+    async fn resume(&self, request: Request<m::ResumeRequest>) -> Result<Response<Wanted>, Status> {
+        Ok(Response::new(Wanted {
+            machine: request.into_inner().machine,
+            wanted: model::Phase::Running.into(),
+            gently: None,
+        }))
+    }
+
+    async fn wake(&self, request: Request<m::WakeRequest>) -> Result<Response<Wanted>, Status> {
         Ok(Response::new(Wanted {
             machine: request.into_inner().machine,
             wanted: model::Phase::Running.into(),
@@ -1313,4 +1386,50 @@ async fn a_paused_machine_moved_with_wait_ends_once_it_is_there_as_it_was() {
         text(&output.stdout),
         "The machine m-go-paused is on worker-2.\n"
     );
+}
+
+/// With --json, standard output holds the answer and nothing else, on every
+/// command that has --wait: what it says while it waits goes to standard error.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_wait_under_json_prints_one_json_value_and_its_words_on_standard_error() {
+    let api = serve(59).await;
+    let commands: [&[&str]; 8] = [
+        &["machine", "create", "d-1", "--name", "new", "--wait"],
+        &["machine", "start", "m-json-start", "--wait"],
+        &["machine", "stop", "m-json-stop", "--wait"],
+        &["machine", "pause", "m-json-pause", "--wait"],
+        &["machine", "resume", "m-json-resume", "--wait"],
+        &["machine", "hibernate", "m-json-hibernate", "--wait"],
+        &["machine", "wake", "m-json-wake", "--wait"],
+        &["machine", "move", "m-json-move", "--wait"],
+    ];
+    for words in commands {
+        let words: Vec<&str> = std::iter::once("--json")
+            .chain(words.iter().copied())
+            .collect();
+        let output = vx(api, &words, b"").await;
+        let said = format!("vx {}: stderr {}", words.join(" "), text(&output.stderr));
+        assert_eq!(output.status.code(), Some(0), "{said}");
+        let mut values =
+            serde_json::Deserializer::from_slice(&output.stdout).into_iter::<serde_json::Value>();
+        let first = values.next();
+        assert!(
+            matches!(first, Some(Ok(_))),
+            "{said}; stdout is not JSON: {:?}",
+            text(&output.stdout)
+        );
+        assert!(
+            values.next().is_none(),
+            "{said}; stdout holds more than one JSON value: {:?}",
+            text(&output.stdout)
+        );
+        assert!(
+            !text(&output.stdout).contains('\u{2502}'),
+            "{said}; a status line is on stdout"
+        );
+        assert!(
+            text(&output.stderr).contains('\u{2502}'),
+            "{said}; what it said while it waited is on stderr"
+        );
+    }
 }
