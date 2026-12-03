@@ -283,6 +283,9 @@ struct Module {
     /// pages written there with it.
     mapped: BTreeMap<RegionName, String>,
     unmapped: Vec<String>,
+    /// How long letting go of a machine's mapping takes, as unmapping many
+    /// pages does.
+    unmap_takes: Option<Duration>,
     in_use: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// A write at this place in the machine's memory waits until its gate is
     /// opened, as a write that faults its pages in slowly does.
@@ -464,6 +467,10 @@ impl Memory for FakeMemory {
     }
 
     fn unmap(&self, memory: &str) {
+        let takes = self.0.lock().unwrap().unmap_takes;
+        if let Some(takes) = takes {
+            std::thread::sleep(takes);
+        }
         self.0.lock().unwrap().unmapped.push(memory.to_owned());
     }
 

@@ -282,6 +282,10 @@ impl Coming {
     /// The machine runs on the region made for its pages, with its pages and
     /// the state its last carried, and nothing of it came from the pool.
     fn ran_from_its_last(&self) {
+        let letting_go = Instant::now() + Duration::from_secs(5);
+        while self.memory.0.lock().unwrap().unmapped.is_empty() && Instant::now() < letting_go {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let module = self.memory.0.lock().unwrap();
         assert_eq!(
             module.regions.len(),
@@ -322,6 +326,33 @@ impl Coming {
         self.stop.cancel();
         self.working.await.unwrap().unwrap();
     }
+}
+
+/// Letting go of this worker's own mapping of the machine's memory, which
+/// takes long with many pages mapped, waits until the machine runs: the run
+/// is answered without it.
+#[tokio::test]
+async fn a_machine_whose_last_came_runs_before_this_worker_lets_go_of_its_mapping() {
+    let mut coming = coming().await;
+    coming.memory.0.lock().unwrap().unmap_takes = Some(Duration::from_millis(800));
+    coming.sent().await;
+    coming.agreed(Phase::Running);
+    let told = Instant::now();
+    coming
+        .client
+        .run(crate::proto::RunRequest {
+            machine: "m".into(),
+            at: 1,
+        })
+        .await
+        .expect("it runs");
+    assert!(
+        told.elapsed() < Duration::from_millis(600),
+        "the run is answered before the mapping is let go: {:?}",
+        told.elapsed()
+    );
+    coming.ran_from_its_last();
+    coming.end().await;
 }
 
 /// The last, then the run: the machine runs at once on what was sent.
