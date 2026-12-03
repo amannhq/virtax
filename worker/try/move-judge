@@ -23,7 +23,7 @@
 #
 # usage: move-judge [WORKER_A] [WORKER_B]        (worker-0 and worker-1 unless given)
 # needs: vx (or VX=...), jq, VIRTAX_API and VIRTAX_API_KEY, ssh to both workers.
-# JUDGE_NETWORK (the first network), JUDGE_ONLY (idle disk net heavy), JUDGE_MOVES (20), JUDGE_HEAVY_MOVES (6),
+# JUDGE_NETWORK (a network judge-net the judge makes and removes at the end; never one that is there already), JUDGE_ONLY (idle disk net heavy), JUDGE_MOVES (20), JUDGE_HEAVY_MOVES (6),
 # JUDGE_WAIT (300 s a move may take), JUDGE_SETTLE (5 s after a move before the machine is read; 20 for heavy),
 # JUDGE_IMAGE (docker.io/library/python:3.12-alpine), JUDGE_KEEP=1, JUDGE_CALLED_OFF=fail,
 # JUDGE_SSH ("worker-0=ubuntu@10.0.0.1 worker-1=..."): where ssh reaches each worker, when not by its node name.
@@ -182,16 +182,23 @@ cleanup() {
     sleep 5
     awk '$1 == "disk" { print $2 }' "$state/made" | while read -r id; do "$vx" disk remove "$id" >/dev/null 2>&1; done
     [ -n "${base:-}" ] && "$vx" disk remove "$base" >/dev/null 2>&1
+    awk '$1 == "network" { print $2 }' "$state/made" | while read -r id; do
+        for _ in 1 2 3 4 5 6; do "$vx" network remove "$id" >/dev/null 2>&1 && break; sleep 5; done
+    done
 }
 trap cleanup EXIT
 
-network=${JUDGE_NETWORK:-$(json network list | jq -r '(.networks // .)[0].id // empty')}
-[ -n "$network" ] || { say "no network to put the machines on (JUDGE_NETWORK)"; exit 2; }
-say "the machines go on network $network, between $a and $b"
 for worker in "$a" "$b"; do
     ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$worker")" 'sudo -n true' 2>/dev/null ||
         { say "cannot read $worker's log: ssh $(ssh_to "$worker") with sudo -n does not work (JUDGE_SSH)"; exit 2; }
 done
+network=${JUDGE_NETWORK:-}
+if [ -z "$network" ]; then
+    network=$(json network create --name judge-net | jq -r '.id // empty')
+    [ -n "$network" ] || { say "the network judge-net is not made"; exit 2; }
+    echo "network $network" >>"$state/made"
+fi
+say "the machines go on network $network, between $a and $b"
 base=$(json disk from-image "$image" --name judge-image | jq -r '.id // empty')
 [ -n "$base" ] || { say "the image disk is not made"; exit 2; }
 "$vx" disk wait "$base" >/dev/null || { say "the image disk is not ready"; exit 2; }
