@@ -192,16 +192,16 @@ judge_move() {
 
 cleanup() {
     [ "${JUDGE_KEEP:-0}" = 1 ] && { say "kept: $(tr '\n' ' ' <"$state/made")"; return; }
-    awk '$1 == "machine" { print $2 }' "$state/made" | while read -r id; do
+    while read -r id <&3; do
         "$vx" machine stop "$id" --force --wait >/dev/null 2>&1
         "$vx" machine remove "$id" >/dev/null 2>&1 || say "not removed: machine $id"
-    done
+    done 3< <(awk '$1 == "machine" { print $2 }' "$state/made")
     sleep 5
-    awk '$1 == "disk" { print $2 }' "$state/made" | while read -r id; do "$vx" disk remove "$id" >/dev/null 2>&1; done
+    while read -r id <&3; do "$vx" disk remove "$id" >/dev/null 2>&1; done 3< <(awk '$1 == "disk" { print $2 }' "$state/made")
     [ -n "${base:-}" ] && "$vx" disk remove "$base" >/dev/null 2>&1
-    awk '$1 == "network" { print $2 }' "$state/made" | while read -r id; do
+    while read -r id <&3; do
         for _ in 1 2 3 4 5 6; do "$vx" network remove "$id" >/dev/null 2>&1 && break; sleep 5; done
-    done
+    done 3< <(awk '$1 == "network" { print $2 }' "$state/made")
 }
 trap cleanup EXIT
 
