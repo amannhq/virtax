@@ -389,6 +389,8 @@ struct Held {
     restored: Option<Vec<u8>>,
     /// The blocks the vmm says it cannot get back.
     lost: Vec<String>,
+    /// How the vmm says its machine is built, when it says.
+    built: Option<vmm::AsBuilt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -573,6 +575,11 @@ impl FakeVmm {
             phase,
             boots: held.boots,
             lost: held.lost.clone(),
+            built: held
+                .built
+                .clone()
+                .or_else(|| held.prepared.as_ref().map(|(built, _)| built.clone()))
+                .map(Box::new),
             ..Default::default()
         }))
     }
