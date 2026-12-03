@@ -1115,4 +1115,209 @@ mod tests {
             "asking how long reading took starts the count again"
         );
     }
+
+    /// On a host with the module loaded: the worker reads a region through
+    /// the module with its self-check on, on several threads, while its own
+    /// threads write the same memory through its writable mapping and others
+    /// mprotect, and pages are put away so that faults take the module's lock
+    /// too. Every read comes back, every page stamped as written, the check
+    /// finds no page read wrong, and no thread is left stuck.
+    #[test]
+    #[ignore = "needs root and the host module loaded"]
+    fn the_modules_read_and_its_self_check_beside_the_machine_writing_leave_no_thread_stuck() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        const SIZE: u64 = 64 << 20;
+        const PIECE: usize = 4 << 20;
+        const STALLED: Duration = Duration::from_secs(20);
+        let seconds = std::env::var("VIRTAX_TRY_LOCKING_SECONDS")
+            .ok()
+            .and_then(|seconds| seconds.parse().ok())
+            .unwrap_or(60);
+        assert!(
+            module::copies_outside_locks().expect("the module's parameters read"),
+            "the loaded module holds its locks while it copies"
+        );
+        let run = std::process::id();
+        let memory = format!("selfcheck-{run}");
+        let own: MemoryLayerName = format!("selfcheck-own-{run}").into();
+        let module = std::sync::Arc::new(Module::new(MoveReader::Module, true));
+        let made = module.create(SIZE, &[], &own).expect("the region is made");
+        module
+            .map(&made.name, &memory, 0)
+            .expect("the region is mapped");
+        for page in 0..SIZE / PAGE {
+            module
+                .write(&memory, page * PAGE, &page.to_le_bytes())
+                .expect("the worker writes through its mapping");
+        }
+        let away = std::env::temp_dir().join(format!("virtax-selfcheck-away-{run}"));
+        std::fs::File::create(&away)
+            .and_then(|file| file.set_len(2 * SIZE))
+            .expect("the put-away file is made");
+        let putting_away = control().expect("the module is loaded");
+        putting_away
+            .put_away(
+                Some(&virtax_machine::HostFile::from(away.clone())),
+                Some(Bytes(SIZE / 3)),
+            )
+            .expect("pages are put away");
+        let mut by_region = ByRegion::try_new(putting_away, &[(made.name.clone(), 0, SIZE)])
+            .expect("the module reads")
+            .expect("the module reads a region");
+        by_region.memory.clone_from(&memory);
+        by_region.check = Some(Check::new(Box::new(
+            Mapped::take(&memory).expect("the memory is mapped to be read"),
+        )));
+        let reader = std::sync::Arc::new(by_region);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let reads = std::sync::Arc::new(AtomicU64::new(0));
+        let writes = std::sync::Arc::new(AtomicU64::new(0));
+        let protects = std::sync::Arc::new(AtomicU64::new(0));
+        let mut threads = Vec::new();
+        for thread in 0..4u64 {
+            let (reader, stop, reads) = (reader.clone(), stop.clone(), reads.clone());
+            threads.push(std::thread::spawn(move || {
+                let mut into = vec![0u8; PIECE];
+                let mut at = thread * PIECE as u64;
+                while !stop.load(Ordering::Acquire) {
+                    at = (at + 7 * PIECE as u64) % SIZE;
+                    reader.read(at, &mut into).expect("the module reads");
+                    for (index, page) in into.chunks(PAGE as usize).enumerate() {
+                        let stamp = u64::from_le_bytes(page[..8].try_into().expect("8 bytes"));
+                        assert_eq!(
+                            stamp,
+                            at / PAGE + index as u64,
+                            "a page read through the module"
+                        );
+                    }
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+        for thread in 0..2u64 {
+            let (module, memory, stop, writes) =
+                (module.clone(), memory.clone(), stop.clone(), writes.clone());
+            threads.push(std::thread::spawn(move || {
+                let mut page = thread;
+                while !stop.load(Ordering::Acquire) {
+                    page = (page + 4099) % (SIZE / PAGE);
+                    module
+                        .write(&memory, page * PAGE + 100, &[page as u8])
+                        .expect("the worker writes through its mapping");
+                    writes.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            }));
+        }
+        {
+            let (stop, protects) = (stop.clone(), protects.clone());
+            threads.push(std::thread::spawn(move || {
+                const SCRATCH: usize = 64 * 4096;
+                // SAFETY: a fresh private anonymous mapping that only this thread uses.
+                let scratch = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        SCRATCH,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                };
+                assert_ne!(scratch, libc::MAP_FAILED);
+                let mut writable = false;
+                while !stop.load(Ordering::Acquire) {
+                    let protection = if writable {
+                        libc::PROT_READ | libc::PROT_WRITE
+                    } else {
+                        libc::PROT_READ
+                    };
+                    // SAFETY: the second half of the scratch mapping made above.
+                    let answer = unsafe {
+                        libc::mprotect(
+                            scratch.cast::<u8>().add(SCRATCH / 2).cast(),
+                            SCRATCH / 2,
+                            protection,
+                        )
+                    };
+                    assert_eq!(answer, 0);
+                    writable = !writable;
+                    protects.fetch_add(1, Ordering::Relaxed);
+                }
+                // SAFETY: the mapping made above, unmapped once.
+                unsafe { libc::munmap(scratch, SCRATCH) };
+            }));
+        }
+        let counters = [
+            ("reads", &reads),
+            ("writes", &writes),
+            ("mprotects", &protects),
+        ];
+        let mut seen =
+            counters.map(|(_, counter)| (counter.load(Ordering::Relaxed), Instant::now()));
+        let until = Instant::now() + Duration::from_secs(seconds);
+        while Instant::now() < until {
+            std::thread::sleep(Duration::from_secs(1));
+            if threads.iter().any(std::thread::JoinHandle::is_finished) {
+                break;
+            }
+            for ((what, counter), (last, since)) in counters.iter().zip(seen.iter_mut()) {
+                let now = counter.load(Ordering::Relaxed);
+                if now != *last {
+                    (*last, *since) = (now, Instant::now());
+                } else if since.elapsed() >= STALLED {
+                    let stuck: Vec<String> = std::fs::read_dir("/proc/self/task")
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter(|task| {
+                            std::fs::read_to_string(task.path().join("stat")).is_ok_and(|stat| {
+                                stat.rsplit_once(')')
+                                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                                    == Some("D")
+                            })
+                        })
+                        .map(|task| {
+                            std::fs::read_to_string(task.path().join("stack")).unwrap_or_default()
+                        })
+                        .collect();
+                    stop.store(true, Ordering::Release);
+                    panic!(
+                        "no {what} for {} s; threads in D:\n{}",
+                        STALLED.as_secs(),
+                        stuck.join("\n")
+                    );
+                }
+            }
+        }
+        stop.store(true, Ordering::Release);
+        for thread in threads {
+            thread.join().expect("no thread failed");
+        }
+        let checked = reader
+            .check
+            .as_ref()
+            .expect("the reads are checked")
+            .taken();
+        println!(
+            "virtax-try: the worker's module reads with the self-check for {seconds} s beside its own writes and mprotects: {} reads, {} writes, {} mprotects; {checked:?}; no thread stuck",
+            reads.load(Ordering::Relaxed),
+            writes.load(Ordering::Relaxed),
+            protects.load(Ordering::Relaxed),
+        );
+        assert!(checked.compared > 0, "the check compared pages");
+        assert_eq!(checked.differed, 0, "the check found no page read wrong");
+        drop(reader);
+        module.unmap(&memory);
+        assert_eq!(
+            module.remove(&made.name).expect("the region is removed"),
+            Outcome::Done
+        );
+        let stopping = control().expect("the module is loaded");
+        let _ = stopping.put_away(Some(&virtax_machine::HostFile::from(away.clone())), None);
+        let _ = stopping.put_away(None, None);
+        let _ = std::fs::remove_file(&away);
+    }
 }
