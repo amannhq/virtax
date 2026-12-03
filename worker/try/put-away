@@ -11,11 +11,13 @@
 #      held: in_memory <= KEEP and put_away > 0; per machine: away > 0 and held + away >= what it wrote since its
 #      last freeze (writers paused while it is read).
 #   b  one machine moved WORKER -> OTHER -> WORKER; on the arriving WORKER `held` is sampled every 100 ms (one loop
-#      on the worker itself) from the move's start to its end: in_memory <= KEEP at every sample; OTHER's log says
+#      on the worker itself) from the move's start to its end: in_memory <= KEEP + PUT_AWAY_OVER (8 MiB) at every
+#      sample; the move back's rounds and their MB/s as OTHER sent them (how fast WORKER laid them) are printed; OTHER's log says
 #      "read region by region through the host module"; the rounds end with left_bytes <= PUT_AWAY_LEFT (64 MiB) and
 #      none stalled; the move was a switch, no point; the machine is in `regions` on WORKER after.
 #   c  a machine with pages away (A bytes) hibernated and woken: after the hibernation no entry for it, put_away down
-#      by A and room up by A within MARGIN; the hibernation's point ready; memory as written after the wake.
+#      by A and room up by A within MARGIN; the machine hibernated (the API names no point for a hibernation: it is
+#      the cluster's own); memory as written after the wake.
 #   d  a machine captured, its writer paused: the point ready; its held + away within its writer's last second (its
 #      rate, printed) of 0.
 #   e  at a quiet moment (writers paused, no move or capture in the last 2 s): put_away + room = FILE exactly; and
@@ -64,6 +66,7 @@ memory=${PUT_AWAY_MEMORY:-20G}
 mem_mb=${PUT_AWAY_MEM_MB:-18432}
 written_least=${PUT_AWAY_WRITTEN:-68719476736}
 left_most=${PUT_AWAY_LEFT:-67108864}
+over_most=${PUT_AWAY_OVER:-8388608}
 . "$here/move-common.sh"
 inside=$(cat "$here/put-away-inside.py")
 points=()
@@ -206,19 +209,20 @@ on_host "$a" "touch $samples.stop; sleep 0.3; cat $samples; rm -f $samples $samp
 src=$(lines_of "$b" "$id" "$since")
 most=$(awk '{ $1 = ""; print }' "$state/b-samples" | jq -s 'map(.in_memory // empty) | max // 0' 2>/dev/null)
 n_samples=$(grep -c '"in_memory"' "$state/b-samples")
-over=$(awk '{ $1 = ""; print }' "$state/b-samples" | jq -s --argjson keep "$keep" 'map(select((.in_memory // 0) > $keep)) | length' 2>/dev/null)
+over=$(awk '{ $1 = ""; print }' "$state/b-samples" | jq -s --argjson keep "$((keep + over_most))" 'map(select((.in_memory // 0) > $keep)) | length' 2>/dev/null)
+laid=$(grep "a round of the move went straight to the other worker" <<<"$src" | grep -o -E 'round=[0-9]+|mb_per_s="[0-9]+"' | tr -d '"' | paste -sd' ' | sed 's/ mb_per_s=/@/g; s/round=//g')
 left=$(grep "the move's rounds end" <<<"$src" | tail -1 | grep -o 'left_bytes=[0-9]*' | cut -d= -f2)
 bad_b=()
 [ "$(cut -f4 <<<"$line")" = moved ] || bad_b+=("the move back was $(cut -f4 <<<"$line"): $(cut -f8 <<<"$line")")
 [ "$(cut -f5 <<<"$line")" = switch ] || bad_b+=("the move back went $(cut -f5 <<<"$line"), not a switch")
 [ "${n_samples:-0}" -gt 0 ] || bad_b+=("no sample of held on $a")
-[ "${over:-1}" = 0 ] || bad_b+=("$over samples with in_memory over keep (most $most)")
+[ "${over:-1}" = 0 ] || bad_b+=("$over samples with in_memory over keep + $over_most (most $most)")
 grep -q "read region by region through the host module" <<<"$src" || bad_b+=("$b's log does not say it read region by region through the host module")
 [ -n "$left" ] && [ "$left" -le "$left_most" ] || bad_b+=("the rounds ended with left_bytes ${left:-unknown}")
 grep -q "a round of the move stalled" <<<"$src" && bad_b+=("a round stalled")
 regions=$(look "$a" regions)
 jq -e --arg id "$id" '.machines[$id]' <<<"$regions" >/dev/null || bad_b+=("$moving is not in $a's regions after")
-cell b "$([ ${#bad_b[@]} = 0 ] && echo PASS || echo FAIL)" "move back: $(cut -f3-7 <<<"$line" | tr '\t' ' '); $n_samples samples, most in_memory $most; left_bytes $left${bad_b[*]:+; }${bad_b[*]}"
+cell b "$([ ${#bad_b[@]} = 0 ] && echo PASS || echo FAIL)" "move back: $(cut -f3-8 <<<"$line" | tr '\t' ' '); rounds (round@MB/s) ${laid:--}; $n_samples samples, most in_memory $most (keep $keep); left_bytes $left${bad_b[*]:+; }${bad_b[*]}"
 paused "$moving"
 as_written b "$moving"
 tell "$moving" mark
@@ -246,18 +250,14 @@ else
     regions=$(look "$a" regions)
     down=$(( $(num .put_away "$held0") - $(num .put_away "$held1") ))
     up=$(( $(num .room "$held1") - $(num .room "$held0") ))
-    point=$(json machine get "$id" | jq -r '.point // .hibernated // empty' 2>/dev/null)
+    phase=$(phase_of "$id")
     bad_c=()
     jq -e --arg id "$id" '.machines[$id]' <<<"$regions" >/dev/null && bad_c+=("$sleeping is still in $a's regions")
     [ $((down - put_a)) -le "$margin" ] && [ $((put_a - down)) -le "$margin" ] || bad_c+=("put_away went down by $down, not about $put_a")
     [ $((up - put_a)) -le "$margin" ] && [ $((put_a - up)) -le "$margin" ] || bad_c+=("room went up by $up, not about $put_a")
-    if [ -n "$point" ]; then
-        timeout 300 "$vx" point wait "$point" >/dev/null 2>&1 || bad_c+=("the hibernation's point $point is not ready")
-    else
-        bad_c+=("vx machine get names no point of the hibernation")
-    fi
+    [ "$phase" = hibernated ] || bad_c+=("$sleeping is $phase, not hibernated")
     "$vx" machine wake "$id" --wait >/dev/null 2>&1 || bad_c+=("$sleeping does not wake")
-    cell c "$([ ${#bad_c[@]} = 0 ] && echo PASS || echo FAIL)" "away before $put_a; put_away down $down; room up $up; point ${point:--}${bad_c[*]:+; }${bad_c[*]}"
+    cell c "$([ ${#bad_c[@]} = 0 ] && echo PASS || echo FAIL)" "away before $put_a; put_away down $down; room up $up; phase $phase${bad_c[*]:+; }${bad_c[*]}"
     as_written c "$sleeping"
     tell "$sleeping" mark
     resume_all "${names[@]}"

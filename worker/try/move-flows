@@ -15,7 +15,7 @@
 # longest time without an answer within the move and whether its connection broke.
 # FAIL: a kept connection that breaks or answers nothing for longer than JUDGE_GAP (5 s) across a move, the plug
 # taken while the machine moves, a move refused or not over in JUDGE_WAIT, or a flow that does not answer before
-# the moves. Then everything named flows- is removed (JUDGE_KEEP=1 keeps it).
+# the moves. Then everything the run made is removed, from its own list of ids, never by a name (JUDGE_KEEP=1 keeps it).
 #
 # usage: move-flows [WORKER_A] [WORKER_B]        (worker-0 and worker-1 unless given)
 # needs: vx (or VX=...), jq, python3, ssh to both workers and to JUDGE_OUTSIDE_SSH.
