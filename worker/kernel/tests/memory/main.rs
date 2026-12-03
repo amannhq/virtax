@@ -1,9 +1,13 @@
+#[path = "../../src/abi.rs"]
+#[allow(dead_code, unreachable_pub)]
+mod abi;
 mod away;
 mod common;
 mod dirty;
 mod faults;
 mod freeze;
 mod handing;
+mod held;
 mod holds;
 mod layers;
 mod laying;

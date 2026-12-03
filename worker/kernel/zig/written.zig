@@ -67,22 +67,50 @@ const Runs = struct {
 };
 
 const bridged_words = 2;
+const streak_words = 256;
 
+/// Pages taken from the marks, protected together once the streak closes.
+/// Their `writable` bits are cleared only then, after the protect, so that
+/// a freeze in between, which zaps the pages whose `writable` bit is set,
+/// never leaves a writable or dirty PTE on a page of the layer it freezes.
 const Streak = struct {
     first: u64 = 0,
     last: u64 = 0,
+    word: u64 = 0,
+    words: u64 = 0,
     open: bool = false,
+    taken: *[streak_words]u64,
 
-    fn include(streak: *Streak, region: *Region, first: u64, last: u64) void {
-        if (streak.open and first > streak.last + bridged_words * 64) streak.close(region);
-        if (!streak.open) streak.first = first;
-        streak.last = last;
-        streak.open = true;
+    fn include(streak: *Streak, region: *Region, word: u64, taken: u64) void {
+        const first = word * 64 + @ctz(taken);
+        if (streak.open and (first > streak.last + bridged_words * 64 or word >= streak.word + streak_words)) streak.close(region);
+        if (!streak.open) {
+            streak.first = first;
+            streak.word = word;
+            streak.words = 0;
+            streak.open = true;
+        }
+        const at = word - streak.word;
+        while (streak.words <= at) : (streak.words += 1) streak.taken[streak.words] = 0;
+        streak.taken[at] |= taken;
+        streak.last = word * 64 + 63 - @clz(taken);
     }
 
+    /// Write-protects and cleans the streak's pages, then, under each word's
+    /// bucket lock, clears the `writable` bits of the pages taken that no
+    /// write has marked again meanwhile: such a write's fault set both bits
+    /// and made its PTE writable after the protect.
     fn close(streak: *Streak, region: *Region) void {
         if (!streak.open) return;
         region.protect(streak.first, streak.last - streak.first + 1);
+        for (streak.taken[0..streak.words], streak.word..) |taken, word| {
+            if (taken == 0) continue;
+            const bucket = Region.bucketOfWord(word);
+            kernel.lock.holdBucket(region.table, bucket);
+            const again = @atomicLoad(u64, &region.written[word], .monotonic);
+            _ = @atomicRmw(u64, &region.writable[word], .And, ~(taken & ~again), .monotonic);
+            kernel.lock.releaseBucket(region.table, bucket);
+        }
         streak.open = false;
     }
 };
@@ -93,7 +121,9 @@ const Streak = struct {
 /// lock held, and the region pinned so that it stays.
 pub fn list(region: *Region, from: u64, to: u64, capacity: u64, count: *u64, next: *u64) c_int {
     var runs = Runs{ .to = to, .capacity = capacity };
-    var streak = Streak{};
+    const taken_words = kernel.heap.make([streak_words]u64) orelse return -E.NOMEM;
+    defer kernel.heap.free(taken_words);
+    var streak = Streak{ .taken = taken_words };
     var word: u64 = @min(from / 64, region.words);
     var full = false;
     while (word < region.words and !full) : (word += 1) {
@@ -113,12 +143,9 @@ pub fn list(region: *Region, from: u64, to: u64, capacity: u64, count: *u64, nex
             }
             left &= ~(if (length == 64) ~@as(u64, 0) else ((@as(u64, 1) << @intCast(length)) - 1) << low);
         }
-        const taken = bits & ~left;
-        if (taken != 0) {
-            _ = @atomicRmw(u64, &region.writable[word], .And, ~taken, .monotonic);
-            streak.include(region, word * 64 + @ctz(taken), word * 64 + 63 - @clz(taken));
-        }
         kernel.lock.releaseBucket(region.table, bucket);
+        const taken = bits & ~left;
+        if (taken != 0) streak.include(region, word, taken);
         if (runs.nearlyFull()) {
             streak.close(region);
             runs.flush();
