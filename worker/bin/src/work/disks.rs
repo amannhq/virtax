@@ -317,30 +317,27 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// How far a disk of a machine moving here is in the pool, as the worker
     /// it moves from tells: this worker follows it up to there, and answers
     /// how far it has read. Once the disk was let go, it answers only when it
-    /// has read exactly up to where. A disk let go with the places its live
-    /// layer holds is followed at once, the places carried standing in for
-    /// this worker's view; only if that read falls short does it wait for its
-    /// view to reach where the other worker's was, and follow again.
+    /// has read exactly up to where.
     pub(super) async fn disk_pushed(
         &self,
         request: wire::PushedRequest,
     ) -> anyhow::Result<wire::PushedAnswer> {
         let volume = VolumeName::from(request.volume.as_str());
         let since = tokio::time::Instant::now();
-        let carried = request
-            .left
-            .as_ref()
-            .is_some_and(|left| !left.held.is_empty());
-        let mut view_waited = Duration::ZERO;
-        if !carried {
-            view_waited = self.view_reaches(request.at).await?;
+        while self.parts.cluster.position() < request.at {
+            if since.elapsed() > VIEW {
+                bail!(
+                    "this worker's view of the cluster did not reach position {} within {} s",
+                    request.at,
+                    VIEW.as_secs()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
+        let view_waited = since.elapsed();
         let mut tries = 0;
         let followed = loop {
             tries += 1;
-            if tries > 1 && carried {
-                view_waited = self.view_reaches(request.at).await?;
-            }
             self.parts.link.order(Order::Follow {
                 volume: volume.clone(),
                 through: (request.through > 0).then_some(request.through),
@@ -385,7 +382,6 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if request.left.is_some() {
             tracing::info!(
                 %volume,
-                carried,
                 tries,
                 view_waited_ms = view_waited.as_millis(),
                 followed_ms = since.elapsed().as_millis(),
@@ -409,22 +405,6 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             ready: followed.ready,
             sequence: followed.sequence,
         })
-    }
-
-    /// Waits until this worker's view of the cluster reaches position `at`,
-    /// and answers how long that took.
-    async fn view_reaches(&self, at: u64) -> anyhow::Result<Duration> {
-        let since = tokio::time::Instant::now();
-        while self.parts.cluster.position() < at {
-            if since.elapsed() > VIEW {
-                bail!(
-                    "this worker's view of the cluster did not reach position {at} within {} s",
-                    VIEW.as_secs()
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        Ok(since.elapsed())
     }
 
     /// Whether worker `to` said it takes chunks of several runs.
