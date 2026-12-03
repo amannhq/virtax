@@ -58,6 +58,10 @@ const STATE_AGAIN: Duration = Duration::from_secs(30);
 const STATE_AGAIN: Duration = Duration::from_secs(3);
 const LOCAL_EVERY: Duration = Duration::from_secs(60);
 const STILL_AFTER: Duration = Duration::from_secs(10);
+/// The longest a stop waits for the work that holds a machine still, whatever
+/// span a move asked for: below the 60 s a worker's installed unit gives its
+/// program to stop.
+const STOP_WAITS_AT_MOST: Duration = Duration::from_secs(40);
 /// How long a move asks again a worker it moves to that cannot be reached,
 /// as one that is starting up, before the move is called off.
 const REACHING: Duration = Duration::from_secs(5);
@@ -1081,9 +1085,21 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     /// The stop: from now on this worker ends no vmm and holds no machine
     /// still anew. The work that holds a machine still is waited for, at most
-    /// as long as the machine may be held still and its run answered; every
-    /// other work is ended at once. Every vmm is left as it is, for the next
-    /// worker's inventory.
+    /// as long as the machine may be held still and its run answered, and
+    /// never longer than `STOP_WAITS_AT_MOST`; every other work is ended at
+    /// once. Every vmm is left as it is, for the next worker's inventory.
+    ///
+    /// What a cut leaves, by the kind of work: a move cut before its switch
+    /// is agreed leaves the machine paused here, and the next worker resumes
+    /// it; a move cut after its switch is agreed, before the other worker
+    /// says the machine runs there, leaves the still copy, which the next
+    /// worker never resumes and ends once the other worker says the machine
+    /// runs there. A hibernation holds the machine still through saving its
+    /// memory to the pool, which can outlast the wait for a big machine: cut,
+    /// it leaves the machine paused, and the next worker, finding it paused
+    /// and wanted hibernated, hibernates it again: correct, only slower. A
+    /// capture cut leaves the machine paused; the next worker resumes it and
+    /// the point is taken again.
     async fn wind_down(&mut self) {
         let still = self.shared.gate.close();
         let state = self.shared.parts.cluster.state();
@@ -1094,6 +1110,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .max()
             .unwrap_or_default()
             + RUNNING_HERE;
+        if longest > STOP_WAITS_AT_MOST {
+            tracing::warn!(
+                asked_ms = longest.as_millis(),
+                waited_ms = STOP_WAITS_AT_MOST.as_millis(),
+                "a machine held still may be held longer than a stop waits: the stop waits at most {} s",
+                STOP_WAITS_AT_MOST.as_secs()
+            );
+        }
+        let longest = longest.min(STOP_WAITS_AT_MOST);
         tracing::info!(still = ?still, "the worker stops: it ends no vmm from now on; the work that holds a machine still is waited for, every other work is ended");
         for (id, slot) in &self.slots {
             if let Some(busy) = &slot.busy
