@@ -25,6 +25,10 @@ service Workers {
   // to this worker from now on and wait on the taps held for it, and its
   // connections are carried here.
   rpc Redirect(RedirectRequest) returns (RedirectAnswer);
+  // The connections of a machine moving here, carried while it still runs
+  // where it is, ahead of its hold, and once more after it runs here: what
+  // this worker's packet programs need to know of them, with nothing pointed.
+  rpc Carry(CarryRequest) returns (CarryAnswer);
 }
 
 message RedirectRequest {
@@ -32,6 +36,20 @@ message RedirectRequest {
   string from = 2;
   optional Connections connections = 3;
   uint64 left_behind_ms = 4;
+}
+
+message CarryRequest {
+  string machine = 1;
+  string from = 2;
+  Connections connections = 3;
+  uint64 left_behind_ms = 4;
+  // The machine's net addresses.
+  repeated string addresses = 5;
+}
+
+message CarryAnswer {
+  string machine = 1;
+  uint64 carried_us = 2;
 }
 
 message RedirectAnswer {

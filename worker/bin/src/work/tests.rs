@@ -96,6 +96,13 @@ impl crate::proto::workers_server::Workers for TakesPages {
         &self,
         request: Request<crate::proto::RedirectRequest>,
     ) -> Result<Response<crate::proto::RedirectAnswer>, Status> {
+        carried::said(
+            &request.get_ref().machine,
+            match request.get_ref().connections {
+                Some(_) => "redirected with its connections",
+                None => "redirected",
+            },
+        );
         self.0.redirect(request).await
     }
 
@@ -181,6 +188,18 @@ impl crate::proto::workers_server::Workers for TakesPages {
         }))
     }
 
+    async fn carry(
+        &self,
+        request: Request<crate::proto::CarryRequest>,
+    ) -> Result<Response<crate::proto::CarryAnswer>, Status> {
+        let request = request.into_inner();
+        carried::said(&request.machine, "carried");
+        Ok(Response::new(crate::proto::CarryAnswer {
+            machine: request.machine,
+            carried_us: 1,
+        }))
+    }
+
     async fn pushed(
         &self,
         request: Request<crate::proto::PushedRequest>,
@@ -200,6 +219,29 @@ impl crate::proto::workers_server::Workers for TakesPages {
         }))
     }
 }
+/// What the fake worker a machine moves to was asked of its connections and
+/// its packets, per machine, in order.
+mod carried {
+    use std::sync::Mutex;
+
+    static SAID: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
+
+    pub fn said(machine: &str, what: &'static str) {
+        SAID.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((machine.to_owned(), what));
+    }
+
+    pub fn of(machine: &str) -> Vec<&'static str> {
+        SAID.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(of, _)| of == machine)
+            .map(|(_, what)| *what)
+            .collect()
+    }
+}
+
 mod bounded;
 mod brought;
 mod calledoff;

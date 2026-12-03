@@ -81,6 +81,7 @@ pub fn routes(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Routes {
             let worker = at(view.worker(machine.on.as_ref()?)?)?;
             Some(machine.nets.iter().filter_map(move |net| {
                 Some(NetRoute {
+                    owner: String::new(),
                     address: v4(net.address?)?,
                     network: NetworkId::new(net.network.clone()),
                     place: Place::On { worker },
@@ -272,6 +273,7 @@ mod tests {
         assert_eq!(
             routes.nets,
             vec![NetRoute {
+                owner: String::new(),
                 address: Ipv4Addr::new(10, 0, 0, 2),
                 network: NetworkId::new("net_1"),
                 place: Place::On {

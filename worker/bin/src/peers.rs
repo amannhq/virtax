@@ -51,6 +51,12 @@ pub enum Asked {
         request: wire::RedirectRequest,
         redirected: oneshot::Sender<Result<u64, String>>,
     },
+    /// The connections of a machine moving here, carried with nothing
+    /// pointed. Answered by a task of its own.
+    Carry {
+        request: wire::CarryRequest,
+        carried: oneshot::Sender<Result<u64, String>>,
+    },
     Pushed {
         request: wire::PushedRequest,
         followed: oneshot::Sender<Result<wire::PushedAnswer, String>>,
@@ -267,6 +273,26 @@ impl Workers for Peers {
         Ok(Response::new(wire::RedirectAnswer {
             machine,
             redirected_us,
+        }))
+    }
+
+    async fn carry(
+        &self,
+        request: Request<wire::CarryRequest>,
+    ) -> Result<Response<wire::CarryAnswer>, Status> {
+        let request = request.into_inner();
+        let machine = request.machine.clone();
+        let (carried, answered) = oneshot::channel();
+        self.ask(Asked::Carry { request, carried }).await?;
+        let carried_us = answered
+            .await
+            .map_err(|_| {
+                Status::unavailable("this worker stopped before it carried the connections")
+            })?
+            .map_err(Status::failed_precondition)?;
+        Ok(Response::new(wire::CarryAnswer {
+            machine,
+            carried_us,
         }))
     }
 

@@ -335,6 +335,7 @@ fn routes(first: &TapName) -> Routes {
     Routes {
         nets: vec![
             NetRoute {
+                owner: String::new(),
                 address: Ipv4Addr::new(10, 1, 2, 3),
                 network: NetworkId::new("network-a"),
                 place: Place::Here { tap: first.clone() },
@@ -350,6 +351,7 @@ fn routes(first: &TapName) -> Routes {
                 at: Position(5),
             },
             NetRoute {
+                owner: String::new(),
                 address: Ipv4Addr::new(10, 1, 2, 4),
                 network: NetworkId::new("network-a"),
                 place: Place::On { worker: OTHER },
@@ -508,6 +510,7 @@ fn apply_brings_every_map_the_routes_and_the_addresses_to_the_routes_given() {
 
         let older = Routes {
             nets: vec![NetRoute {
+                owner: String::new(),
                 at: Position(4),
                 place: Place::On { worker: OTHER },
                 ..given.nets[0].clone()
@@ -521,6 +524,7 @@ fn apply_brings_every_map_the_routes_and_the_addresses_to_the_routes_given() {
         let missing = Routes {
             nets: vec![
                 NetRoute {
+                    owner: String::new(),
                     address: Ipv4Addr::new(10, 1, 2, 9),
                     place: Place::Here {
                         tap: tap("vx-none"),
