@@ -132,21 +132,41 @@ pub fn units(runs: &[Run]) -> Vec<Run> {
 /// named.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Piece {
-    Data { at: u64, data: Vec<u8> },
+    Data { at: u64, data: bytes::Bytes },
     Zeros { at: u64, len: u64 },
+}
+
+/// One unit read out of the machine's memory into a buffer of its own, which
+/// the unit's pieces then share without another copy.
+fn read(memory: &dyn PagesOut, unit: Run) -> anyhow::Result<bytes::Bytes> {
+    let mut buffer = bytes::BytesMut::zeroed(unit.len as usize);
+    memory.read(unit.at, &mut buffer)?;
+    Ok(buffer.freeze())
 }
 
 fn nanos(took: Duration) -> u64 {
     u64::try_from(took.as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// Whether `page` is all zeros, read 64 bytes at a time: the words of each
+/// block are or-ed together without a branch, which the compiler turns into
+/// vector instructions, and the first block with a bit set ends the check.
 fn all_zero(page: &[u8]) -> bool {
-    page.iter().all(|byte| *byte == 0)
+    let (blocks, rest) = page.as_chunks::<64>();
+    blocks.iter().all(|block| {
+        block
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|word| u64::from_ne_bytes(*word))
+            .fold(0, |seen, word| seen | word)
+            == 0
+    }) && rest.iter().all(|byte| *byte == 0)
 }
 
 /// The pages of `bytes`, which lie at `at`: runs of pages that are not all
 /// zeros as data, and runs that are as zeros.
-pub fn pieces(at: u64, bytes: &[u8]) -> Vec<Piece> {
+pub fn pieces(at: u64, bytes: &bytes::Bytes) -> Vec<Piece> {
     let mut out = Vec::new();
     let page = PAGE as usize;
     let mut start = 0usize;
@@ -171,7 +191,7 @@ pub fn pieces(at: u64, bytes: &[u8]) -> Vec<Piece> {
     out
 }
 
-fn piece(at: u64, bytes: &[u8], start: usize, end: usize, zero: bool) -> Piece {
+fn piece(at: u64, bytes: &bytes::Bytes, start: usize, end: usize, zero: bool) -> Piece {
     let at = at + start as u64;
     if zero {
         Piece::Zeros {
@@ -181,7 +201,7 @@ fn piece(at: u64, bytes: &[u8], start: usize, end: usize, zero: bool) -> Piece {
     } else {
         Piece::Data {
             at,
-            data: bytes[start..end].to_vec(),
+            data: bytes.slice(start..end),
         }
     }
 }
@@ -274,16 +294,14 @@ pub async fn send_round(
         let (machine, over) = (machine.to_owned(), over.to_owned());
         calls.spawn(async move {
             let mut first = true;
-            let mut buffer = vec![0u8; UNIT as usize];
             loop {
                 let index = next.fetch_add(1, Ordering::Relaxed);
                 let Some(unit) = units.get(index).copied() else {
                     break;
                 };
-                let bytes = &mut buffer[..unit.len as usize];
-                memory.read(unit.at, bytes)?;
+                let bytes = read(&*memory, unit)?;
                 let scanning = Instant::now();
-                let cut = pieces(unit.at, bytes);
+                let cut = pieces(unit.at, &bytes);
                 scanned.fetch_add(nanos(scanning.elapsed()), Ordering::Relaxed);
                 for piece in cut {
                     let mut chunk = crate::proto::PageChunk::default();
@@ -374,11 +392,9 @@ pub async fn send_last(
         .send(first)
         .await
         .map_err(|_| anyhow!("the call that carries the last of the machine ended early"))?;
-    let mut buffer = vec![0u8; UNIT as usize];
     for unit in units {
-        let bytes = &mut buffer[..unit.len as usize];
-        memory.read(unit.at, bytes)?;
-        for piece in pieces(unit.at, bytes) {
+        let bytes = read(&*memory, unit)?;
+        for piece in pieces(unit.at, &bytes) {
             let chunk = match piece {
                 Piece::Data { at, data } => {
                     sent.data += data.len() as u64;

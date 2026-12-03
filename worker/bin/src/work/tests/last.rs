@@ -190,7 +190,7 @@ fn page(at: u64, byte: u8) -> crate::proto::PageChunk {
         machine: "m".into(),
         round: 0,
         at,
-        data: vec![byte; 4096],
+        data: vec![byte; 4096].into(),
         zeros: 0,
         over: String::new(),
     }
@@ -202,14 +202,14 @@ fn last(state: &[u8], at: u64, byte: u8) -> Vec<crate::proto::LastChunk> {
             machine: "m".into(),
             state: state.to_vec(),
             at: 0,
-            data: Vec::new(),
+            data: bytes::Bytes::new(),
             zeros: 0,
         },
         crate::proto::LastChunk {
             machine: "m".into(),
             state: Vec::new(),
             at,
-            data: vec![byte; 4096],
+            data: vec![byte; 4096].into(),
             zeros: 0,
         },
     ]
