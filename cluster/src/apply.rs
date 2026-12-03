@@ -1331,40 +1331,47 @@ fn never_ready(disk: &model::Disk) -> Result<(), Refusal> {
 }
 
 fn settle_copies(state: &mut proto::State) {
-    let whole: HashSet<String> = state
+    let making: HashSet<&str> = state
+        .making
+        .iter()
+        .map(|making| making.disk.as_str())
+        .collect();
+    let waiting: Vec<usize> = state
+        .disks
+        .iter()
+        .enumerate()
+        .filter(|(_, disk)| {
+            !disk.ready && disk.failed.is_none() && !making.contains(disk.id.as_str())
+        })
+        .map(|(at, _)| at)
+        .collect();
+    if waiting.is_empty() {
+        return;
+    }
+    let whole: HashSet<&str> = state
         .layers
         .iter()
         .filter(|known| known.whole)
         .filter_map(|known| match known.layer.as_ref()?.name.as_ref()? {
-            proto::stored_layer_name::Name::Disk(name) => Some(name.clone()),
+            proto::stored_layer_name::Name::Disk(name) => Some(name.as_str()),
             _ => None,
         })
         .collect();
-    let making: HashSet<String> = state
-        .making
-        .iter()
-        .map(|making| making.disk.clone())
-        .collect();
-    let ready: Vec<String> = state
-        .disks
-        .iter()
-        .filter(|disk| !disk.ready && disk.failed.is_none() && !making.contains(&disk.id))
-        .filter(|disk| {
-            volume_at(state, &disk.id).is_some_and(|at| {
-                state.volumes[at]
+    let ready: Vec<usize> = waiting
+        .into_iter()
+        .filter(|at| {
+            volume_at(state, &state.disks[*at].id).is_some_and(|volume| {
+                state.volumes[volume]
                     .chain
                     .iter()
                     .rev()
                     .find(|layer| layer.is() == Is::Frozen)
-                    .is_none_or(|layer| whole.contains(&layer.layer))
+                    .is_none_or(|layer| whole.contains(layer.layer.as_str()))
             })
         })
-        .map(|disk| disk.id.clone())
         .collect();
-    for disk in &mut state.disks {
-        if ready.contains(&disk.id) {
-            disk.ready = true;
-        }
+    for at in ready {
+        state.disks[at].ready = true;
     }
 }
 
