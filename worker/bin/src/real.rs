@@ -109,6 +109,8 @@ pub struct Real {
     changed: watch::Sender<u64>,
     reports: tokio::sync::mpsc::UnboundedSender<Queue>,
     switching: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether a batch of this worker's reports is being proposed right now.
+    proposing: Arc<std::sync::atomic::AtomicBool>,
     granting: tokio::sync::Mutex<()>,
     granted: Mutex<Granted>,
     usage: Mutex<BTreeMap<String, Nodes>>,
@@ -271,6 +273,7 @@ impl Real {
         let (reports, queued) = tokio::sync::mpsc::unbounded_channel();
         let held_back = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let switching = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let proposing = Arc::new(std::sync::atomic::AtomicBool::new(false));
         tokio::spawn(report_in_order(
             Arc::clone(&cluster),
             name.clone(),
@@ -278,6 +281,7 @@ impl Real {
             queued,
             Arc::clone(&held_back),
             Arc::clone(&switching),
+            Arc::clone(&proposing),
         ));
         let real = Arc::new(Self {
             node: name,
@@ -287,6 +291,7 @@ impl Real {
             changed,
             reports,
             switching,
+            proposing,
             granting: tokio::sync::Mutex::new(()),
             granted: Mutex::new(Granted::default()),
             usage: Mutex::new(BTreeMap::new()),
@@ -733,6 +738,7 @@ async fn report_in_order(
     mut queued: tokio::sync::mpsc::UnboundedReceiver<Queue>,
     held_back: Arc<std::sync::atomic::AtomicBool>,
     switching: Arc<std::sync::atomic::AtomicBool>,
+    proposing: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let incarnation = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -789,7 +795,10 @@ async fn report_in_order(
             })
             .collect();
         let trace = batch.first().and_then(|report| report.trace.clone());
-        let outcomes = match propose_in_order(&proposer, &repository, stamped, trace).await {
+        proposing.store(true, std::sync::atomic::Ordering::SeqCst);
+        let proposed = propose_in_order(&proposer, &repository, stamped, trace).await;
+        proposing.store(false, std::sync::atomic::Ordering::SeqCst);
+        let outcomes = match proposed {
             Ok(outcomes) => outcomes,
             Err(refused) => {
                 for again in smaller(batch, refused).into_iter().rev() {
@@ -1158,6 +1167,7 @@ impl Cluster for Real {
         }
         let _let_go = LetGo(&self.switching);
         let (answer, settled) = tokio::sync::oneshot::channel();
+        let in_flight = self.proposing.load(std::sync::atomic::Ordering::SeqCst);
         self.reports.send(Queue::Barrier(answer)).map_err(|_| {
             Unswitched::NotProposed(String::from("the worker's reports are no longer proposed"))
         })?;
@@ -1174,8 +1184,10 @@ impl Cluster for Real {
                     "the worker's reports stopped before the switch",
                 ))
             })?;
+        let settled_us = settling.elapsed().as_micros();
         tracing::info!(
-            settled_us = settling.elapsed().as_micros(),
+            settled_us,
+            in_flight,
             incarnation,
             sequence,
             "every report before the switch is decided"
@@ -1188,6 +1200,7 @@ impl Cluster for Real {
             ))),
         };
         let proposer = Arc::clone(self.cluster.proposer());
+        let proposing = std::time::Instant::now();
         let (at, outcome) = loop {
             match proposer.propose(change.clone()).await {
                 Ok(proposed) => break proposed,
@@ -1202,7 +1215,17 @@ impl Cluster for Real {
                 }
             }
         };
+        let propose_us = proposing.elapsed().as_micros();
+        let reaching = std::time::Instant::now();
         self.cluster.repository().reached(at).await;
+        tracing::info!(
+            settled_us,
+            in_flight,
+            propose_us,
+            reached_us = reaching.elapsed().as_micros(),
+            at = at.0,
+            "the switch is agreed: the reports before it decided, control's answer, and this worker's own view of it"
+        );
         self.changed.send_modify(|generation| *generation += 1);
         match outcome {
             Some(virtax_cluster::apply::Outcome::Refused(refusal)) => {
