@@ -26,6 +26,17 @@
 #   7. ra-a is stopped, started and moved back to WORKER_A; every piece's sha256 is read again and compared, and the
 #      writer's last line must hold at least the counter it had said before the stop. Everything ra- is removed
 #      (RA_KEEP=1 keeps it).
+# RA_MOVE=1 adds, after step 6, two restarts of a moving machine's SOURCE worker, for a build with the stop that
+# waits for a machine held still and the still copy (move-fast): ra-a then also answers "pong" on 8080 through a public
+# port (range RA_PUBLIC_RANGE, public), and has a memory dirtier the script switches on so that a move's rounds go on.
+#   M1. ra-a moves WORKER_B -> WORKER_A with the dirtier on; WORKER_B's program is restarted the moment its log says a
+#       round of the move went to the other worker (a trigger on WORKER_B itself). The dirtier goes off; the move must
+#       complete (it is asked again once if it was called off).
+#   M2. ra-a moves back WORKER_A -> WORKER_B; WORKER_A's program is restarted the moment its log says the switch began
+#       ("held still for the switch", or "switches through a point").
+#   After each: what the stopping worker held still when its stop began (rounds or switch), ra-a running on exactly
+#   one worker and not moving, no still copy of it left on the source (one found there must be ended once the other
+#   worker runs it), and "pong" from this host through the public port. Step 7's compare then covers both moves.
 # PASS: no record changed, no node stopped following, no stall over RA_STALL, no line of the kinds counted in a
 # restart's window, segments granted in each window where ra-a runs, no load write over RA_STALL, every checksum
 # equal. The tables, then PASS or FAIL.
@@ -36,7 +47,7 @@
 # RA_CONTROL (ctl-0): the control host; RA_STATE (/var/tmp/virtax-control/ctl-0/control/state.sqlite) and
 # RA_CONTROL_LOG (/var/tmp/virtax-control/ctl-0.log) on it. RA_UNIT (virtax-worker-%s, %s the worker's name).
 # RA_IMAGE (docker.io/library/alpine:3.20), RA_DATA_GIB (8), RA_FIRST_GIB (4), RA_MORE_GIB (1), RA_AFTER (120),
-# RA_STALL (3), RA_LOAD_MB (20), RA_WAIT (300 s for a stop, start, move or a worker to find its machines), RA_KEEP=1.
+# RA_MOVE=1, RA_PUBLIC_RANGE (public), RA_STALL (3), RA_LOAD_MB (20), RA_WAIT (300 s for a stop, start, move or a worker to find its machines), RA_KEEP=1.
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -56,6 +67,8 @@ more=$((${RA_MORE_GIB:-1} * 16))
 after=${RA_AFTER:-120}
 stall=${RA_STALL:-3}
 load_mb=${RA_LOAD_MB:-20}
+moving=${RA_MOVE:-0}
+public_range=${RA_PUBLIC_RANGE:-public}
 wait_for=${RA_WAIT:-300}
 records=$(cat "$here/restart-alone-records.py")
 state=$(mktemp -d /tmp/restart-alone.XXXXXX)
@@ -251,6 +264,7 @@ cleanup() {
         cat "$state/failures"
     fi
     [ "${RA_KEEP:-0}" = 1 ] && { say "kept: $(tr '\n' ' ' <"$state/made")"; return; }
+    awk '$1 == "port" { print $2 }' "$state/made" | while read -r id; do vx port release "$id" >/dev/null 2>&1 || say "port $id not released"; done
     awk '$1 == "machine" { print $2 }' "$state/made" | while read -r id; do
         vx_within "$wait_for" machine stop --wait "$id" >/dev/null 2>&1
         vx machine remove "$id" >/dev/null 2>&1 || say "ra-a ($id) not removed"
@@ -296,13 +310,27 @@ load_span=$((data_gib * 1024 - load_from))
 [ "$load_span" -ge 1024 ] || { say "the data disk leaves ${load_span} MiB after the pieces for the load writer; it needs 1024"; exit 2; }
 load='d=; k=0; last=0; c=0; while :; do u=0; w=-; [ -f /ra-load-until ] && read u w </ra-load-until; now=$(date +%s); [ "$now" = "$last" ] || { last=$now; c=0; }; if [ "$now" -lt "${u:-0}" ] && [ $c -ge '$load_mb' ]; then sleep 0.05; elif [ "$now" -lt "${u:-0}" ]; then c=$((c + 1)); if [ ! -b "$d" ]; then for b in /sys/block/*; do [ "$(cat $b/size 2>/dev/null)" = '$((data_gib << 21))' ] && d=/dev/${b##*/}; done; fi; o=$(('$load_from' + k % '$load_span')); k=$((k + 1)); t0=$(cut -d" " -f1 /proc/uptime); dd if=/dev/urandom of=$d bs=1M count=1 seek=$o conv=notrunc,fsync 2>/dev/null; r=$?; t1=$(cut -d" " -f1 /proc/uptime); echo "$w $t0 $t1 $r" >>/ra-load.log; else sleep 1; fi; done'
 writer='f=/ra-writer.log; i=$(tail -n 1 $f 2>/dev/null | cut -d" " -f1); i=${i:-0}; while :; do i=$((i + 1)); echo "$i $(cut -d" " -f1 /proc/uptime) $(date +%s)" >>$f; sync $f 2>/dev/null || sync; sleep 1; done'
+command="($load) & $writer"
+if [ "$moving" = 1 ]; then
+    dirtier='while :; do u=0; [ -f /ra-dirty-until ] && read u </ra-dirty-until; if [ "$(date +%s)" -lt "${u:-0}" ]; then dd if=/dev/urandom of=/ra-dirty bs=1M count=256 conv=notrunc 2>/dev/null; else sleep 1; fi; done'
+    answering='printf "#!/bin/sh\necho pong\n" >/ra-pong.sh; chmod +x /ra-pong.sh; exec nc -lk -p 8080 -e /ra-pong.sh'
+    command="($dirtier) & ($answering) & ($load) & $writer"
+fi
 made=$(json machine create --name ra-a --on "$a" --cpus 2 --memory 2G --net "eth0=$network" --block "data=$data" \
-    --when-it-ends restart --command sh --command=-c --command "($load) & $writer" "$boot" 2>&1)
+    --when-it-ends restart --command sh --command=-c --command "$command" "$boot" 2>&1)
 ra=$(jq -r '.id // empty' <<<"$made" 2>/dev/null)
 [ -n "$ra" ] || { say "ra-a is not made: $(tr '\n' ' ' <<<"$made" | cut -c1-300)"; exit 2; }
 echo "machine $ra" >>"$state/made"
 phase_is "$ra" running "$a" || exit 1
 say "ra-a is $ra on $a, boot $boot, data $data, net $network"
+if [ "$moving" = 1 ]; then
+    allocated=$(json port allocate "$public_range" tcp --name ra-port --to "$ra:eth0:8080" 2>&1)
+    port_id=$(jq -r '.id // empty' <<<"$allocated" 2>/dev/null)
+    public="$(jq -r '.address // empty' <<<"$allocated" 2>/dev/null):$(jq -r '.port // empty' <<<"$allocated" 2>/dev/null)"
+    [ -n "$port_id" ] && [ "$public" != ":" ] || { say "no public port: $(tr '\n' ' ' <<<"$allocated" | cut -c1-300)"; exit 2; }
+    echo "port $port_id" >>"$state/made"
+    say "ra-a answers on $public"
+fi
 write_pieces 0 "$first" || exit 1
 
 say "baseline: one plain stop and start of ra-a"
@@ -359,6 +387,122 @@ while read -r window ra_on; do
     [[ "${granted:-}" =~ ^[0-9]+$ ]] && [ "$granted" -ge 1 ] || failed "$window: $ra_on granted ${granted:-no} segments while ra-a wrote"
 done <"$state/load-windows"
 
+# M. Restarts of a moving machine's source worker (RA_MOVE=1).
+# Restarts WORKER's program the moment a line of its log from byte OFFSET on matches PATTERN and names ra-a, from a
+# trigger on WORKER itself; prints when it did. Runs in the background; RA_WAIT bounds it.
+restart_on() {
+    local worker=$1 log=$2 offset=$3 pattern=$4 unit script
+    unit=$(printf "$unit_of" "$worker")
+    # tail --pid ends with the shell however the shell ends, so nothing is left following the log.
+    script="re=$(printf '%q' "$pattern")
+coproc follow { exec tail --pid=\$\$ -c +$((offset + 1)) -F $(printf '%q' "$log") 2>/dev/null; }
+while IFS= read -r line <&\"\${follow[0]}\"; do
+    if [[ \$line =~ \$re ]] && [[ \$line == *$ra* ]]; then
+        date -u +%Y-%m-%dT%H:%M:%S.%6NZ
+        systemctl restart $unit
+        exit 0
+    fi
+done
+exit 1"
+    on "$worker" "sudo -n timeout $wait_for bash -c $(printf '%q' "$script")"
+}
+
+# What WORKER's stopping program held still when its stop began, from its log from OFFSET on: "switch" when ra-a
+# was held still, "rounds" when it was not, "-" when the log does not say.
+stop_hit() {
+    local line
+    line=$(on "$1" "sudo -n tail -c +$(($3 + 1)) $(printf '%q' "$2")" 2>/dev/null | sed -E 's/\x1b\[[0-9;]*m//g' | grep -m1 "the worker stops: it ends no vmm")
+    [ -z "$line" ] && { echo -; return; }
+    grep -q "$ra" <<<"$line" && echo switch || echo rounds
+}
+
+# Whether a still copy of ra-a is left on WORKER after its restart: "none" when its program never said it holds one
+# (a machine found paused whose move was not agreed is resumed, not a copy), "ended" when the one it held was ended,
+# "LEFT" when one is still there after RA_WAIT.
+still_copy() {
+    local worker=$1 log=$2 offset=$3 seen until=$((SECONDS + wait_for))
+    while :; do
+        seen=$(on "$worker" "sudo -n tail -c +$((offset + 1)) $(printf '%q' "$log")" 2>/dev/null | sed -E 's/\x1b\[[0-9;]*m//g' | grep -F "$ra")
+        if ! grep -q "holds the still copy" <<<"$seen"; then
+            echo none
+            return
+        fi
+        if grep -q "the still copy of a machine that moved there runs there now: it is ended here" <<<"$seen"; then
+            echo ended
+            return
+        fi
+        [ $SECONDS -ge $until ] && { echo LEFT; return; }
+        sleep 3
+    done
+}
+
+# Whether ra-a answers "pong" through the public port from this host, within 60 s.
+pong() {
+    local until=$((SECONDS + 60)) got
+    while [ $SECONDS -lt $until ]; do
+        got=$(timeout 5 bash -c "exec 3<>/dev/tcp/${public%:*}/${public##*:} && head -c 4 <&3" 2>/dev/null)
+        [ "$got" = pong ] && { echo yes; return; }
+        sleep 2
+    done
+    echo NO
+}
+
+# Waits until ra-a runs, not moving, on one worker; answers that worker.
+settled_on() {
+    local got until=$((SECONDS + wait_for))
+    while [ $SECONDS -lt $until ]; do
+        got=$(json machine get "$ra" 2>/dev/null | jq -r '[((.phase // "stopped") | ascii_downcase | sub("^phase_"; "")), (.on // "-"), (.moving // "-")] | join(" ")')
+        if [[ "$got" == "running "* ]] && [ "${got##* }" = - ]; then
+            echo "${got#running }" | cut -d' ' -f1
+            return
+        fi
+        sleep 2
+    done
+    echo -
+}
+
+# One case: moves ra-a FROM -> TO, restarts FROM's program on PATTERN, and judges what is left.
+move_case() {
+    local name=$1 from=$2 to=$3 pattern=$4 dirty=$5 log offset trigger restarted hit landed copy answered again=no
+    log=$([ "$from" = "$a" ] && echo "$a_worker_log" || echo "$b_worker_log")
+    offset=$(size_of "$from" "$log")
+    [ "$dirty" = yes ] && { inside "echo \$((\$(date +%s) + 600)) >/ra-dirty-until; sync" 30 >/dev/null || failed "$name: the dirtier is not started"; }
+    restart_on "$from" "$log" "$offset" "$pattern" >"$state/trigger-$name" 2>&1 &
+    trigger=$!
+    sleep 1
+    say "$name: ra-a moves $from -> $to; $from's program is restarted at: $pattern"
+    vx machine move "$ra" --to "$to" >/dev/null 2>&1 || failed "$name: the move is not taken"
+    wait "$trigger"
+    restarted=$(grep -m1 -E '^[0-9]{4}-' "$state/trigger-$name")
+    [ -n "$restarted" ] || { failed "$name: $from's program was not restarted (its log never said: $pattern)"; return 1; }
+    say "$name: $from's program restarted at $restarted"
+    on "$from" "systemctl is-active --quiet $(printf "$unit_of" "$from")" || { failed "$name: $(printf "$unit_of" "$from") is not active after its restart"; return 1; }
+    [ "$dirty" = yes ] && { for _ in 1 2 3 4 5 6 7 8 9 10; do inside 'echo 0 >/ra-dirty-until; sync' 30 >/dev/null && break; sleep 3; done; }
+    hit=$(stop_hit "$from" "$log" "$offset")
+    landed=$(settled_on)
+    if [ "$name" = rounds ] && [ "$landed" != "$to" ] && [ "$landed" != - ]; then
+        say "$name: ra-a is on $landed after the restart; the move is asked again"
+        again=yes
+        ra_does "move to $to again" machine move "$ra" --to "$to" --wait || true
+        landed=$(settled_on)
+    fi
+    copy=$(still_copy "$from" "$log" "$offset")
+    answered=$(pong)
+    printf '%s\t%s>%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$from" "$to" "$restarted" "$hit" "$again" "$landed" "$copy" "$answered" >>"$state/moves.tsv"
+    [ "$landed" != - ] || failed "$name: ra-a does not run on one worker, not moving, within $wait_for s"
+    [ "$name" != rounds ] || [ "$landed" = "$to" ] || failed "$name: the move's new attempt did not complete: ra-a is on $landed"
+    [ "$copy" != LEFT ] || failed "$name: a still copy of ra-a is left on $from"
+    [ "$answered" = yes ] || failed "$name: ra-a does not answer pong through $public"
+    say "$name: the stop hit the $hit; ra-a runs on $landed; still copy on $from: $copy; pong: $answered"
+}
+
+if [ "$moving" = 1 ]; then
+    touch "$state/moves.tsv"
+    [ "$(pong)" = yes ] || failed "ra-a does not answer pong through $public before the moves"
+    move_case rounds "$b" "$a" "a round of the move went straight to the other worker" yes
+    move_case switch "$a" "$b" "held still for the switch|switches through a point" no
+fi
+
 # 7. Stop, start, back to WORKER_A, and every piece read again.
 last_said=$(inside 'tail -n 1 /ra-writer.log' 30 | tail -n 1 | awk '{ print $1 }')
 stopped_at=$(date +%s)
@@ -397,6 +541,13 @@ echo
     cat "$state/load.tsv" 2>/dev/null
 } | column -t -s $'\t'
 echo
+if [ "$moving" = 1 ]; then
+    {
+        printf 'move case\tway\tsource restarted\tstop hit\tasked again\truns on\tstill copy\tpong\n'
+        cat "$state/moves.tsv"
+    } | column -t -s $'\t'
+    echo
+fi
 printf '%-34s %s\n' "volume" "live layer before -> after (layers)"
 for volume in "${volumes[@]}"; do
     printf '%-34s %s -> %s (%s -> %s) %s\n' "$volume" \
