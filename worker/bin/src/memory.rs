@@ -406,6 +406,45 @@ impl PagesOut for Zeros {
     }
 }
 
+/// The most of a mapping unmapped at once: this process's lock on its
+/// mappings is let go between pieces, so that letting go of a big machine's
+/// memory does not hold up the worker's other mappings (its allocations
+/// among them) for the whole of it.
+const UNMAP_PIECE: usize = 64 << 20;
+
+/// The pieces a mapping of `size` bytes is unmapped in, in order: where each
+/// starts and how long it is.
+fn pieces(size: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..size)
+        .step_by(UNMAP_PIECE)
+        .map(move |at| (at, (size - at).min(UNMAP_PIECE)))
+}
+
+/// Lets go of the mapping of `size` bytes at `address`, [`UNMAP_PIECE`] at
+/// a time, and says so: the memory's name, what it was mapped for, its size,
+/// the bytes laid or read through it (an upper bound of the pages it had
+/// mapped) and how long unmapping took.
+///
+/// # Safety
+///
+/// `address` and `size` are a mapping's, unmapped once, and nothing reads or
+/// writes through it after.
+unsafe fn unmap(memory: &str, mapped_for: &str, address: *mut u8, size: usize, through: u64) {
+    let started = std::time::Instant::now();
+    for (at, len) in pieces(size) {
+        // SAFETY: a piece of the mapping the caller hands over, each unmapped once.
+        unsafe { libc::munmap(address.add(at).cast(), len) };
+    }
+    tracing::info!(
+        memory,
+        mapped_for,
+        bytes = size,
+        through_bytes = through,
+        took_us = started.elapsed().as_micros(),
+        "a machine's memory is no longer mapped here"
+    );
+}
+
 /// A machine's memory taken from the module and mapped to be read only: a
 /// read fault is served without anything being written.
 pub struct Mapped {
@@ -415,6 +454,8 @@ pub struct Mapped {
     took: Took,
     memory: String,
     bytes: std::sync::atomic::AtomicU64,
+    /// Every byte read through it.
+    through: std::sync::atomic::AtomicU64,
 }
 
 // SAFETY: the mapping is read only and lives as long as the struct; reading
@@ -426,6 +467,7 @@ unsafe impl Sync for Mapped {}
 impl Mapped {
     fn take(memory: &str) -> anyhow::Result<Self> {
         use std::os::fd::AsRawFd;
+        let started = std::time::Instant::now();
         let name = module::MemoryName::try_from(memory)?;
         let taken = module::Memory::take(&name)?
             .map_err(|_| anyhow::anyhow!("the host module has no memory named {memory}"))?;
@@ -447,6 +489,13 @@ impl Mapped {
         }
         let base = std::ptr::NonNull::new(base.cast::<u8>())
             .ok_or_else(|| anyhow::anyhow!("the memory {memory} is mapped at nothing"))?;
+        tracing::info!(
+            memory,
+            mapped_for = "reading",
+            bytes = size,
+            took_us = started.elapsed().as_micros(),
+            "a machine's memory is mapped here"
+        );
         Ok(Self {
             _taken: taken,
             base,
@@ -454,14 +503,24 @@ impl Mapped {
             took: Took::default(),
             memory: memory.to_owned(),
             bytes: std::sync::atomic::AtomicU64::new(0),
+            through: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
 
 impl Drop for Mapped {
     fn drop(&mut self) {
-        // SAFETY: the mapping made in take, of this size, unmapped once.
-        unsafe { libc::munmap(self.base.as_ptr().cast(), self.size) };
+        let through = self.through.load(std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the mapping made in take, of this size, unmapped once, with nothing reading it after.
+        unsafe {
+            unmap(
+                &self.memory,
+                "reading",
+                self.base.as_ptr(),
+                self.size,
+                through,
+            )
+        };
     }
 }
 
@@ -479,6 +538,8 @@ impl PagesOut for Mapped {
         let from = unsafe { std::slice::from_raw_parts(self.base.as_ptr().add(at), into.len()) };
         self.took.timed(|| into.copy_from_slice(from));
         self.bytes
+            .fetch_add(into.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.through
             .fetch_add(into.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
@@ -512,11 +573,15 @@ struct Writable {
     _memory: module::Memory,
     address: usize,
     size: usize,
+    name: String,
+    /// Every byte laid through it.
+    through: std::sync::atomic::AtomicU64,
 }
 
 impl Writable {
-    fn of(memory: module::Memory) -> anyhow::Result<Self> {
+    fn of(name: &str, memory: module::Memory) -> anyhow::Result<Self> {
         use std::os::fd::AsRawFd;
+        let started = std::time::Instant::now();
         let size = usize::try_from(memory.size().0)?;
         // SAFETY: a shared mapping of the memory's descriptor, which the mapping keeps open as long as it lives.
         let address = unsafe {
@@ -535,11 +600,28 @@ impl Writable {
                 std::io::Error::last_os_error()
             );
         }
+        tracing::info!(
+            memory = name,
+            mapped_for = "laying",
+            bytes = size,
+            took_us = started.elapsed().as_micros(),
+            "a machine's memory is mapped here"
+        );
         Ok(Self {
             _memory: memory,
             address: address as usize,
             size,
+            name: name.to_owned(),
+            through: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Where `len` bytes at `at` lie in the mapping, to be laid there.
+    fn laying(&self, at: u64, len: usize) -> anyhow::Result<*mut u8> {
+        let to = self.range(at, len)?;
+        self.through
+            .fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(to)
     }
 
     fn range(&self, at: u64, len: usize) -> anyhow::Result<*mut u8> {
@@ -556,8 +638,17 @@ impl Writable {
 
 impl Drop for Writable {
     fn drop(&mut self) {
-        // SAFETY: the address and size are those mmap gave.
-        unsafe { libc::munmap(self.address as *mut libc::c_void, self.size) };
+        let through = self.through.load(std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the address and size are those mmap gave, unmapped once, with nothing laid through it after.
+        unsafe {
+            unmap(
+                &self.name,
+                "laying",
+                self.address as *mut u8,
+                self.size,
+                through,
+            )
+        };
     }
 }
 
@@ -595,7 +686,10 @@ impl Module {
                 let name = module::MemoryName::try_from(memory)?;
                 let taken = module::Memory::take(&name)?
                     .map_err(|_| anyhow::anyhow!("no memory named {memory}"))?;
-                mapped.insert(memory.to_owned(), std::sync::Arc::new(Writable::of(taken)?));
+                mapped.insert(
+                    memory.to_owned(),
+                    std::sync::Arc::new(Writable::of(memory, taken)?),
+                );
             }
             std::sync::Arc::clone(&mapped[memory])
         };
@@ -697,7 +791,7 @@ impl Memory for Module {
 
     fn write(&self, memory: &str, at: u64, data: &[u8]) -> anyhow::Result<()> {
         self.with_mapped(memory, |mapped| {
-            let to = mapped.range(at, data.len())?;
+            let to = mapped.laying(at, data.len())?;
             // SAFETY: the range lies inside the live, writable mapping, and the source is a whole slice.
             unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len()) };
             Ok(())
@@ -707,7 +801,7 @@ impl Memory for Module {
     fn zero(&self, memory: &str, at: u64, len: u64) -> anyhow::Result<()> {
         let len = usize::try_from(len)?;
         self.with_mapped(memory, |mapped| {
-            let to = mapped.range(at, len)?;
+            let to = mapped.laying(at, len)?;
             // SAFETY: the range lies inside the live, writable mapping.
             unsafe { std::ptr::write_bytes(to, 0, len) };
             Ok(())
@@ -1319,5 +1413,23 @@ mod tests {
         let _ = stopping.put_away(Some(&virtax_machine::HostFile::from(away.clone())), None);
         let _ = stopping.put_away(None, None);
         let _ = std::fs::remove_file(&away);
+    }
+}
+
+#[cfg(test)]
+mod unmapping {
+    use super::*;
+
+    #[test]
+    fn a_mapping_is_let_go_whole_in_pieces_no_larger_than_one_at_a_time() {
+        for size in [4096, UNMAP_PIECE, 3 * UNMAP_PIECE + 3 * 4096, 16 << 30] {
+            let mut end = 0;
+            for (at, len) in pieces(size) {
+                assert_eq!(at, end, "each piece follows the one before");
+                assert!(len > 0 && len <= UNMAP_PIECE, "{len} bytes at {at}");
+                end = at + len;
+            }
+            assert_eq!(end, size, "the whole mapping of {size} bytes");
+        }
     }
 }
