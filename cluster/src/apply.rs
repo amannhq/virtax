@@ -1229,7 +1229,7 @@ pub fn volumes_looked(
     of: Option<&proto::volumes_request::Of>,
 ) -> Vec<proto::VolumeLook> {
     use proto::volumes_request::Of;
-    state
+    let matched: Vec<&proto::Volume> = state
         .volumes
         .iter()
         .filter(|volume| match of {
@@ -1237,6 +1237,26 @@ pub fn volumes_looked(
             Some(Of::Layer(layer)) => volume.chain.iter().any(|known| known.layer == *layer),
             None => true,
         })
+        .collect();
+    let named: HashSet<proto::StoredLayerName> = matched
+        .iter()
+        .flat_map(|volume| volume.chain.iter().map(|known| disk_layer(&known.layer)))
+        .collect();
+    let whole: HashSet<&proto::StoredLayerName> = state
+        .layers
+        .iter()
+        .filter(|stored| stored.whole)
+        .filter_map(|stored| stored.layer.as_ref())
+        .filter(|layer| named.contains(*layer))
+        .collect();
+    let mut segments: HashMap<&proto::StoredLayerName, u32> = HashMap::new();
+    for layer in state.segments.iter().filter_map(pool::layer_of) {
+        if named.contains(layer) {
+            *segments.entry(layer).or_default() += 1;
+        }
+    }
+    matched
+        .into_iter()
         .map(|volume| proto::VolumeLook {
             name: volume.name.clone(),
             open: volume.open.clone(),
@@ -1249,18 +1269,8 @@ pub fn volumes_looked(
                     proto::LayerLook {
                         layer: known.layer.clone(),
                         live: known.is() == Is::Live,
-                        whole: state
-                            .layers
-                            .iter()
-                            .any(|stored| stored.layer.as_ref() == Some(&name) && stored.whole),
-                        segments: u32::try_from(
-                            state
-                                .segments
-                                .iter()
-                                .filter(|segment| pool::layer_of(segment) == Some(&name))
-                                .count(),
-                        )
-                        .unwrap_or(u32::MAX),
+                        whole: whole.contains(&name),
+                        segments: segments.get(&name).copied().unwrap_or(0),
                     }
                 })
                 .collect(),
