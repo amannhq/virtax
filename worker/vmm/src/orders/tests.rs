@@ -591,3 +591,65 @@ async fn a_stop_or_start_in_the_instant_a_machine_ends_itself_waits_until_its_di
         stopped.message()
     );
 }
+
+/// What `end` takes of a machine and drops, here one whose drop panics, as a
+/// device's or a Lease's may.
+struct PanicsOnDrop;
+
+impl Drop for PanicsOnDrop {
+    fn drop(&mut self) {
+        panic!("a device of the machine panics as it is let go");
+    }
+}
+
+/// A panic while `end` lets go of a machine leaves it stopped, and a stop
+/// that waited for the end answers instead of waiting for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panic_while_a_machine_that_ended_itself_is_let_go_leaves_it_stopped_and_nothing_waiting()
+{
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let orders = Arc::new(orders_in(cache.path()));
+    orders
+        .take(Request::new(taking(&two.first, None, None)))
+        .await
+        .expect("taken");
+    {
+        let mut holding = lock(&orders.shared.holding);
+        let Holding::Busy(held) = &mut *holding else {
+            panic!("the machine is taken");
+        };
+        held.phase = Phase::Running;
+        held.run = 1;
+        held.ending = true;
+    }
+    let stopping = orders.clone();
+    let stopped = tokio::spawn(async move {
+        stopping
+            .stop(Request::new(crate::proto::StopRequest { grace: None }))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!stopped.is_finished(), "the stop waits for the end");
+    let shared = orders.shared.clone();
+    let panicked = tokio::task::spawn_blocking(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            shared.let_go(1, PanicsOnDrop);
+        }))
+        .is_err()
+    })
+    .await
+    .expect("the end ran");
+    assert!(panicked, "the drop panicked");
+    tokio::time::timeout(Duration::from_secs(5), stopped)
+        .await
+        .expect("the stop answers after the end panicked")
+        .expect("the stop ended")
+        .expect_err("the machine is stopped already");
+    let holding = lock(&orders.shared.holding);
+    let Holding::Busy(held) = &*holding else {
+        panic!("the machine is still held");
+    };
+    assert!(!held.ending, "the machine is no longer ending");
+    assert_eq!(held.phase, Phase::Stopped);
+}
