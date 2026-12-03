@@ -315,6 +315,15 @@ impl Root {
     }
 
     pub fn save(&mut self) -> anyhow::Result<Vec<saved::Device>> {
+        self.save_timed(&mut Vec::new())
+    }
+
+    /// Saves every device, quieting it first, and adds what each took to
+    /// `steps`, under the device's name.
+    pub fn save_timed(
+        &mut self,
+        steps: &mut Vec<(String, u128)>,
+    ) -> anyhow::Result<Vec<saved::Device>> {
         self.functions
             .iter_mut()
             .enumerate()
@@ -323,7 +332,7 @@ impl Root {
                 let started = std::time::Instant::now();
                 let mut saved = function.save()?;
                 saved.slot = u32::try_from(slot)?;
-                tracing::debug!(took = ?started.elapsed(), "saved a device");
+                steps.push((function.label().name.clone(), started.elapsed().as_micros()));
                 Ok(saved)
             })
             .collect()
