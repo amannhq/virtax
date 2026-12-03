@@ -40,7 +40,7 @@ pub enum Asked {
     /// does.
     Run {
         machine: MachineId,
-        ran: oneshot::Sender<Result<Ran, String>>,
+        ran: oneshot::Sender<Result<Ran, NotRun>>,
     },
     /// How far a disk of a machine moving here is in the pool: answered once
     /// this worker has followed it there.
@@ -68,6 +68,15 @@ pub struct Last {
     pub first: wire::LastChunk,
     pub rest: tonic::Streaming<wire::LastChunk>,
     pub ready: oneshot::Sender<Result<u64, String>>,
+}
+
+/// Why a machine does not run here as asked: refused for now, or what was
+/// sent of it is no longer here, so that the worker it moved from must send
+/// it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotRun {
+    Refused(String),
+    Lost(String),
 }
 
 /// What one call of a round's pages came to here.
@@ -256,7 +265,10 @@ impl Workers for Peers {
         let Ran { ran_us, ran_ago_us } = done
             .await
             .map_err(|_| Status::unavailable("this worker stopped before the machine ran"))?
-            .map_err(Status::failed_precondition)?;
+            .map_err(|not| match not {
+                NotRun::Refused(why) => Status::failed_precondition(why),
+                NotRun::Lost(why) => Status::not_found(why),
+            })?;
         Ok(Response::new(wire::RunAnswer {
             machine,
             ran_us,

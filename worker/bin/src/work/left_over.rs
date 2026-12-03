@@ -89,6 +89,20 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         self.keep_left_over(&left);
     }
 
+    /// No longer keeps `regions` of machine `id` as left over: the machine
+    /// holds them now, having run on what came in them.
+    pub(super) fn not_left_over(&self, id: &MachineId, regions: &[HeldRegion]) {
+        let mut left = lock(&self.left_over);
+        let Some(kept) = left.get_mut(id) else {
+            return;
+        };
+        kept.retain(|region| !regions.iter().any(|held| held.name == region.region));
+        if kept.is_empty() {
+            left.remove(id);
+        }
+        self.keep_left_over(&left);
+    }
+
     /// Removes region `left` of machine `id`, saying how many bytes of its
     /// own its pages held; the host module refuses while anything maps it (a
     /// chunk's write that still goes on through this worker's mapping, or a

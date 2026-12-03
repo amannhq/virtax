@@ -96,6 +96,9 @@ const LAST_PARTS: Duration = Duration::from_secs(30);
 /// copy that every pass goes on asking for until that worker runs it.
 #[cfg(not(test))]
 pub(super) const MOVING_ON: Duration = Duration::from_secs(120);
+/// How many times a move sends its machine again to a worker that lost what
+/// was sent.
+pub(super) const SENT_AGAIN_AT_MOST: u32 = 2;
 #[cfg(test)]
 pub(super) const MOVING_ON: Duration = Duration::from_secs(2);
 /// What the source says in a machine's waiting while it keeps the still copy
@@ -654,6 +657,10 @@ struct Shared<C, P> {
     vmm_telemetry: Option<virtax_program::telemetry::VmmForwarder>,
     telemetry_attached: Arc<Mutex<BTreeSet<PathBuf>>>,
     wake: tokio::sync::mpsc::UnboundedSender<()>,
+    /// Machines whose failing work is tried again at the next pass, whatever
+    /// its pace: one whose memory was sent again here after it could not
+    /// start for want of it.
+    try_now: Mutex<BTreeSet<MachineId>>,
     /// Closed when this worker's stop begins: from then on it ends no vmm and
     /// holds no machine still anew.
     gate: Arc<stopping::Gate>,
@@ -963,6 +970,12 @@ fn kept_rests(path: &std::path::Path, below: Duration) -> std::collections::VecD
 
 /// Where a worker keeps the rests of its last switches: beside its held
 /// record.
+/// What was sent of a moved machine is no longer on this worker: the worker
+/// it moved from must send it again.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct SentLost(String);
+
 /// Drops by reason as the log says them: `reason=count` each, in order.
 fn said_drops(drops: &[(&str, u64)]) -> String {
     drops
@@ -999,7 +1012,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .filter(|id| {
                 !state.machines.get(*id).is_some_and(|machine| {
                     (machine.on.as_ref() == Some(&node) || machine.moving.as_ref() == Some(&node))
-                        && matches!(machine.wanted, Phase::Running | Phase::Paused)
+                        && machine.wanted != Phase::Stopped
                 })
             })
             .cloned()
@@ -1025,8 +1038,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let fresh = path.with_extension("json.new");
         let written = serde_json::to_vec(&ids)
             .map_err(std::io::Error::other)
-            .and_then(|bytes| std::fs::write(&fresh, bytes))
-            .and_then(|()| std::fs::rename(&fresh, &path));
+            .and_then(|bytes| {
+                let mut file = std::fs::File::create(&fresh)?;
+                std::io::Write::write_all(&mut file, &bytes)?;
+                file.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&fresh, &path))
+            .and_then(|()| match path.parent() {
+                Some(directory) => std::fs::File::open(directory)?.sync_all(),
+                None => Ok(()),
+            });
         if let Err(error) = written {
             tracing::warn!(%id, path = %path.display(), "the machines arriving here are not kept: {error}");
         }
@@ -1269,6 +1290,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 telemetry_attached: Arc::new(Mutex::new(BTreeSet::new())),
                 gate: Arc::default(),
                 wake,
+                try_now: Mutex::default(),
             }),
             slots: BTreeMap::new(),
             asks: BTreeMap::new(),
@@ -1541,7 +1563,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }),
             Asked::Run { machine, ran } => Box::pin(async move {
                 let done = shared.runs_here(&machine).await;
-                let _ = ran.send(done.map_err(|error| format!("{error:#}")));
+                let _ = ran.send(done.map_err(|error| {
+                    let why = format!("{error:#}");
+                    match error.is::<SentLost>() {
+                        true => crate::peers::NotRun::Lost(why),
+                        false => crate::peers::NotRun::Refused(why),
+                    }
+                }));
             }),
             asked @ (Asked::Expect { .. } | Asked::Bring(_) | Asked::Forget { .. }) => {
                 return Some(crate::peers::Asking {
@@ -2185,6 +2213,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     {
                         tracing::warn!(%id, unanswered = self.unanswered.len(), "the machine has no vmm known here while a vmm here does not say what it holds: nothing is done for it until that vmm is looked at again");
                         continue;
+                    }
+                    if lock(&self.shared.try_now).remove(&id)
+                        && let Some(slot) = self.slots.get_mut(&id)
+                    {
+                        slot.failing = None;
                     }
                     if let Some(slot) = self.slots.get(&id)
                         && slot.failing.as_ref().is_some_and(|failing| {
@@ -3349,6 +3382,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 "machine {id} is no longer on its way here: the regions made for its pages are let go"
             );
         }
+        for region in &made {
+            self.leave_over(id, region);
+        }
         tracing::info!(%id, regions = made.len(), took_us = started.elapsed().as_micros(), "the regions for a coming machine's pages are made");
         let (prepared, told) = tokio::sync::watch::channel(None);
         self.receiving.lock().await.insert(
@@ -3638,6 +3674,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         lock(&self.landing).insert(id.clone());
         let ready = started.elapsed();
         self.arriving(&id, true);
+        lock(&self.try_now).insert(id.clone());
+        let _ = self.wake.send(());
         tracing::info!(%id, bytes, regions_us = made.as_micros(), written_us = written.as_micros(), ready_us = ready.as_micros(), "the last of a moving machine is here: it is ready to run");
         Ok(u64::try_from(ready.as_micros()).unwrap_or(u64::MAX))
     }
@@ -3665,9 +3703,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     continue;
                 }
                 if lock(&self.arriving).contains(id) {
-                    return Err(anyhow!(
+                    return Err(anyhow::Error::new(SentLost(format!(
                         "machine {id} moved here and what was sent of it is not here any more (this worker started again after its last came): it does not run here"
-                    ));
+                    ))));
                 }
                 let held_here = self
                     .parts
@@ -4059,8 +4097,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .machines
             .get(id)
             .ok_or_else(|| anyhow!("no such machine {id} is on its way here"))?;
-        if machine.moving.as_ref() != Some(&self.node()) {
+        let sent_again = machine.on.as_ref() == Some(&self.node())
+            && machine.moving.is_none()
+            && lock(&self.arriving).contains(id);
+        if machine.moving.as_ref() != Some(&self.node()) && !sent_again {
             bail!("machine {id} is not being moved to this worker");
+        }
+        if sent_again {
+            tracing::info!(%id, %from, "a machine that moved here and whose memory was lost with this worker's restart is sent again");
         }
         let earlier = lock(&self.expecting)
             .get(id)
@@ -4082,7 +4126,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .iter()
             .map(|disk| disk.volume.clone())
             .collect();
-        self.follow_disks(&volumes);
+        match sent_again {
+            false => self.follow_disks(&volumes),
+            true => self.unfollow_disks(&volumes),
+        }
         let mut nets = Vec::new();
         for net in &machine.shape.nets {
             let tap = crate::vmm::tap_name(&self.parts.paths.taps, &id.0, &net.name.0);
@@ -4309,7 +4356,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         id: &MachineId,
         wanted: &Machine,
     ) -> anyhow::Result<()> {
-        if matches!(wanted.wanted, Phase::Stopped | Phase::Hibernated) {
+        if wanted.wanted == Phase::Stopped {
             self.arriving(id, false);
         }
         let local = self.running.as_ref().map(|running| running.phase);
@@ -5208,6 +5255,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 });
                 tracing::info!(%id, "the machine runs");
                 self.arriving(id, false);
+                if let Some(held) = lock(&self.held).0.get(id).cloned() {
+                    self.not_left_over(id, &held.regions);
+                }
                 drop(mapped.take());
                 Ok(())
             }
@@ -5916,6 +5966,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         id: &MachineId,
         wanted: &Machine,
     ) -> anyhow::Result<()> {
+        if lock(&self.arriving).contains(id) {
+            let why = "it has not run here yet: it moved here and its memory is still held whole by the worker it moved from, so it is not hibernated until it runs here";
+            tracing::warn!(%id, "its hibernation waits: {why}");
+            bail!("its hibernation waits: {why}");
+        }
         let own: Vec<&Point> = state
             .points
             .values()

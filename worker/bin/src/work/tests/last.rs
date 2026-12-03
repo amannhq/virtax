@@ -538,6 +538,14 @@ async fn a_called_off_attempt_that_is_no_longer_expected_leaves_the_newer_one() 
 async fn a_machine_whose_last_came_before_this_worker_started_again_is_never_started_from_its_disks()
  {
     let mut coming = coming().await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
     coming.sent().await;
     coming.stop.cancel();
     (&mut coming.working).await.unwrap().unwrap();
@@ -601,6 +609,14 @@ async fn a_machine_whose_last_came_before_this_worker_started_again_is_never_sta
 #[tokio::test]
 async fn a_worker_that_started_again_after_a_machines_last_came_never_says_it_runs() {
     let mut coming = coming().await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
     coming.sent().await;
     coming.stop.cancel();
     (&mut coming.working).await.unwrap().unwrap();
@@ -684,6 +700,14 @@ async fn a_worker_that_started_again_after_a_machines_last_came_never_says_it_ru
 #[tokio::test]
 async fn a_machine_kept_as_arriving_whose_move_was_called_off_is_let_go() {
     let mut coming = coming().await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
     coming.sent().await;
     let kept = coming._directory.path().join("arriving.json");
     assert!(
@@ -711,4 +735,159 @@ async fn a_machine_kept_as_arriving_whose_move_was_called_off_is_let_go() {
     .await
     .expect("it is let go once the state no longer has it on its way here");
     coming.end().await;
+}
+
+/// A worker that started again after a machine's last came, and so lost what
+/// was sent, is sent the machine again by the worker it moved from: it
+/// expects it again though the cluster already has it here, lets go of the
+/// disk it followed for the first sending, and runs the machine from what
+/// came the second time.
+#[tokio::test]
+async fn a_worker_that_lost_a_machines_last_runs_it_once_it_is_sent_again() {
+    let mut coming = coming().await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
+    coming.sent().await;
+    coming.stop.cancel();
+    (&mut coming.working).await.unwrap().unwrap();
+    let directory = coming._directory.path().to_owned();
+    let stop = CancellationToken::new();
+    {
+        let storage = FakeStorage {
+            cluster: coming.local.clone(),
+            kept: Arc::default(),
+            here: coming.here.clone(),
+            lives: Arc::default(),
+        };
+        let (at, stop) = (directory.join("link-again.sock"), stop.clone());
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        });
+    }
+    let (peers, asked) = crate::peers::peers();
+    let at = directory.join("workers-again.sock");
+    {
+        let (at, stop) = (at.clone(), stop.clone());
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder()
+                    .add_service(crate::proto::workers_server::WorkersServer::new(peers)),
+                &at,
+                stop,
+            )
+            .await
+        });
+    }
+    let worker = Worker::new(Parts {
+        cluster: coming.local.clone(),
+        link: Link::open(directory.join("link-again.sock"), coming.local.clone()),
+        memory: Arc::new(coming.memory.clone()),
+        processes: coming.processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.join("vmm"),
+            blocks: directory.join("blocks.sock"),
+            held: directory.join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap()
+    .answering(asked);
+    let working = tokio::spawn(worker.work(stop.clone()));
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.on = Some("worker-1".into());
+                m.moving = None;
+                m.from = None;
+                m.wanted = Phase::Running;
+                m.phase = Phase::Running;
+            }
+        })
+        .unwrap();
+    let mut client =
+        crate::proto::workers_client::WorkersClient::new(virtax_program::unix_channel(at));
+    let lost = client
+        .run(crate::proto::RunRequest {
+            machine: "m".into(),
+            at: coming.local.position(),
+        })
+        .await
+        .expect_err("it does not run what it lost");
+    assert_eq!(lost.code(), tonic::Code::NotFound, "{}", lost.message());
+    client
+        .expect(crate::proto::ExpectRequest {
+            attempt: "again".into(),
+            machine: "m".into(),
+            from: "worker-0".into(),
+            built: None,
+        })
+        .await
+        .expect("it expects the machine again though the cluster has it here");
+    let mut round = page(0, 0xab);
+    round.attempt = "again".into();
+    client
+        .pages(tokio_stream::iter(vec![round]))
+        .await
+        .expect("the pages sent again are held");
+    let mut sent = last(&[7, 7], 4096, 0xcd);
+    sent[0].attempt = "again".into();
+    client
+        .last(tokio_stream::iter(sent))
+        .await
+        .expect("the last sent again is taken");
+    let ran = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let told = client
+                .run(crate::proto::RunRequest {
+                    machine: "m".into(),
+                    at: coming.local.position(),
+                })
+                .await;
+            if told.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(
+        ran.is_ok(),
+        "it runs the machine sent again: {:?}",
+        crate::waiting::reason(&MachineId::from("m"), crate::waiting::Source::Worker)
+    );
+    assert_eq!(
+        coming.processes.taken_states(),
+        vec![vec![7, 7]],
+        "from the state the second sending carried"
+    );
+    assert!(
+        coming
+            .here
+            .lock()
+            .unwrap()
+            .disks
+            .iter()
+            .any(|(what, of)| *what == "unfollow" && *of == "m.root"),
+        "the disk followed for the first sending is let go"
+    );
+    stop.cancel();
+    let _ = working.await;
 }
