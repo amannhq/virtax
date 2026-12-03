@@ -1221,8 +1221,8 @@ fn let_go(state: &proto::State, disk: &str) -> Result<(), Refusal> {
     }
 }
 
-/// The volumes of a disk, or those whose chain has a layer, as `state` has
-/// them: who has each open or still holds it, and each layer of its chain,
+/// The volumes of a disk, those whose chain has a layer, or every volume
+/// when neither is given, as `state` has them: who has each open or still holds it, and each layer of its chain,
 /// live or frozen, whole or not, and how many segments it has.
 pub fn volumes_looked(
     state: &proto::State,
@@ -1235,7 +1235,7 @@ pub fn volumes_looked(
         .filter(|volume| match of {
             Some(Of::Disk(disk)) => volume.name == *disk,
             Some(Of::Layer(layer)) => volume.chain.iter().any(|known| known.layer == *layer),
-            None => false,
+            None => true,
         })
         .map(|volume| proto::VolumeLook {
             name: volume.name.clone(),

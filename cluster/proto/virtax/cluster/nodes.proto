@@ -13,8 +13,9 @@ service Nodes {
   rpc Here(HereRequest) returns (HereAnswer);
   rpc Keys(KeysRequest) returns (KeysAnswer);
   rpc Compact(CompactRequest) returns (CompactAnswer);
-  // The volumes of one disk, or those whose chain has one layer, as this
-  // node's agreed state has them: read only, for the operator.
+  // The volumes of one disk, those whose chain has one layer, or every
+  // volume when neither is given, as this node's agreed state has them:
+  // read only, for the operator.
   rpc Volumes(VolumesRequest) returns (VolumesAnswer);
 }
 

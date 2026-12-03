@@ -924,5 +924,9 @@ fn the_volumes_an_operator_looks_at_say_who_has_them_and_what_each_layer_is() {
     let by_disk = volumes_looked(&state, Some(&Of::Disk(String::from("d2"))));
     assert_eq!(by_disk.len(), 1);
     assert_eq!(by_disk[0].chain.last().map(|layer| layer.segments), Some(0));
-    assert!(volumes_looked(&state, None).is_empty());
+    assert_eq!(
+        volumes_looked(&state, None).len(),
+        state.volumes.len(),
+        "every volume when no disk or layer is named"
+    );
 }
