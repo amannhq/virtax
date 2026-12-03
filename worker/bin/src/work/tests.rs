@@ -119,7 +119,13 @@ impl crate::proto::workers_server::Workers for TakesPages {
         &self,
         request: Request<crate::proto::PushedRequest>,
     ) -> Result<Response<crate::proto::PushedAnswer>, Status> {
-        self.0.pushed(request).await
+        let request = request.into_inner();
+        Ok(Response::new(crate::proto::PushedAnswer {
+            sequence: request.left.as_ref().map_or(0, |left| left.sequence),
+            volume: request.volume,
+            followed: request.through,
+            ready: true,
+        }))
     }
 }
 mod bounded;
@@ -3078,8 +3084,8 @@ async fn a_machine_moving_away_is_held_put_in_the_pool_handed_over_and_let_go_on
     );
     assert_eq!(
         state.volumes[&VolumeName::from("m.root")].frozen.len(),
-        2,
-        "one round froze the disk while the machine ran, and the switch froze it once more"
+        1,
+        "the rounds freeze no disk: only the switch through a point freezes it, once"
     );
     assert!(
         sockets.read().unwrap().contains_key(&MachineId::from("m")),
@@ -4142,8 +4148,8 @@ async fn a_paused_machine_moves_and_is_let_go_once_it_is_paused_there() {
     );
     assert_eq!(
         state.volumes[&VolumeName::from("m.root")].frozen.len(),
-        2,
-        "one round froze the disk while the machine ran, and the switch froze it once more"
+        1,
+        "the rounds freeze no disk: only the switch through a point freezes it, once"
     );
     assert!(
         sockets.read().unwrap().contains_key(&MachineId::from("m")),
@@ -4416,8 +4422,8 @@ async fn a_machine_that_writes_much_is_moved_in_rounds_until_one_leaves_little()
     );
     assert_eq!(
         state.volumes[&VolumeName::from("m.root")].frozen.len(),
-        2,
-        "a moving machine is frozen once before its rounds, which send its memory straight, and once at the switch"
+        1,
+        "the rounds freeze no disk: only the switch through a point freezes it, once"
     );
     assert!(
         sockets.read().unwrap().contains_key(&MachineId::from("m")),

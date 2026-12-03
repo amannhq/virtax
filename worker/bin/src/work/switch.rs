@@ -11,7 +11,7 @@ use anyhow::{Context, anyhow, bail};
 use virtax_vmm as vmm;
 
 use super::{
-    Cluster, Hand, Leaving, MOVING_ON, Phase, Processes, STILL_AFTER, TELLING_RUN, lock,
+    Cluster, Hand, Leaving, MOVING_ON, Phase, Processes, STILL_AFTER, TELLING_RUN, disks, lock,
     memory_name, refused, straight,
 };
 use crate::link::Order;
@@ -36,6 +36,14 @@ pub(super) struct Took {
     pub(super) handed: Duration,
     pub(super) agreed: Duration,
     pub(super) held: Duration,
+}
+
+/// How the disks' part of a switch ended before the change.
+enum Handing {
+    /// Let go as they are and read by the other worker up to there.
+    Handed,
+    /// Not let go: the switch is called off.
+    NotReleased(anyhow::Error),
 }
 
 /// What the switch has ready before it proposes the change.
@@ -67,11 +75,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         to: &NodeName,
         left: Vec<straight::Run>,
         built: Option<vmm::AsBuilt>,
+        disks: Option<disks::DisksTold>,
     ) -> anyhow::Result<()> {
         let still = Instant::now();
         self.progress(id, to, crate::progress::Step::SwitchingOver);
         tracing::info!(%id, %to, "moving the machine: it is held still for the switch, with no point");
-        match self.switch_over(id, wanted, to, still, left, built).await {
+        match self
+            .switch_over(id, wanted, to, still, left, built, disks)
+            .await
+        {
             Switched::Agreed(took) => {
                 self.progress(
                     id,
@@ -95,6 +107,19 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Switched::CalledOff(why) => {
                 let why = format!("{why:#}");
                 tracing::warn!(%id, %to, held_ms = still.elapsed().as_millis(), "the move is called off: {why}");
+                let released: Vec<VolumeName> = self.parts.link.heard.read(|heard| {
+                    wanted
+                        .disks
+                        .iter()
+                        .map(|disk| disk.volume.clone())
+                        .filter(|volume| heard.released.contains_key(volume))
+                        .collect()
+                });
+                if !released.is_empty()
+                    && let Err(error) = self.resume_disks(&released).await
+                {
+                    tracing::error!(%id, %to, "the disks let go for the switch are not taken back: {error:#}");
+                }
                 self.stay(id, wanted, to, &why, None).await;
             }
         }
@@ -103,6 +128,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 
     /// The switch of `id` to `to`, after rounds that left `left` to send:
     /// `built` is how its vmm had it built when `to` was asked to expect it.
+    #[expect(clippy::too_many_arguments, reason = "the steps of one switch")]
     pub(super) async fn switch_over(
         &mut self,
         id: &MachineId,
@@ -111,10 +137,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         still: Instant,
         left: Vec<straight::Run>,
         built: Option<vmm::AsBuilt>,
+        disks: Option<disks::DisksTold>,
     ) -> Switched {
         let at_most = wanted.held_still_at_most.unwrap_or(STILL_AFTER);
         let ready = match self
-            .ready_to_switch(id, wanted, to, still, at_most, left, built)
+            .ready_to_switch(id, wanted, to, still, at_most, left, built, disks)
             .await
         {
             Ok(ready) => ready,
@@ -167,10 +194,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             held_us = held.as_micros(),
             "the move's switch, step by step"
         );
+        let volumes: Vec<VolumeName> = wanted
+            .disks
+            .iter()
+            .map(|disk| disk.volume.clone())
+            .collect();
         if let Some(entry) = lock(&self.held).0.get_mut(id) {
             entry.volumes.clear();
         }
         self.keep_held();
+        if let Err(error) = self.give_up_disks(&volumes).await {
+            tracing::warn!(%id, %to, "the disks the machine took with it are not given up here yet: {error:#}");
+        }
         if let Err(error) = self.give_up_machine(id, Leaving::Leaves).await {
             tracing::warn!(%id, %to, "what this worker had of the machine that moved is not given up yet: {error:#}");
         }
@@ -197,6 +232,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         at_most: Duration,
         left: Vec<straight::Run>,
         built: Option<vmm::AsBuilt>,
+        disks: Option<disks::DisksTold>,
     ) -> anyhow::Result<Ready> {
         let remaining = || at_most.saturating_sub(still.elapsed());
         let peer = self
@@ -237,6 +273,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 "its vmm here has it built otherwise than when {to} was asked to expect it; it runs on here, and the move can be tried again"
             );
         }
+        drop(disks);
         for volume in &volumes {
             self.parts.link.order(Order::Release(volume.clone()));
         }
@@ -281,10 +318,32 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     },
                 )
                 .await;
-            (released, still.elapsed())
+            let released_at = still.elapsed();
+            let handed = match released {
+                Ok(()) => {
+                    let released: Vec<Released> = self.parts.link.heard.read(|heard| {
+                        volumes
+                            .iter()
+                            .filter_map(|volume| heard.released.get(volume).cloned())
+                            .collect()
+                    });
+                    tokio::time::timeout(remaining(), self.hand_disks(id, to, &released))
+                        .await
+                        .map_err(|_| {
+                            anyhow!(
+                                "{to} did not read the disks up to where they were let go within the {} s it may be held still",
+                                at_most.as_secs_f64()
+                            )
+                        })
+                        .and_then(|handed| handed)
+                        .map(|()| Handing::Handed)
+                }
+                Err(error) => Ok(Handing::NotReleased(error)),
+            };
+            (handed, released_at, still.elapsed())
         };
-        let ((sent, last), (released, released_at)) = tokio::join!(sending, releasing);
-        if let Err(error) = released {
+        let ((sent, last), (handed, released_at, disks_handed)) = tokio::join!(sending, releasing);
+        if let Handing::NotReleased(error) = handed? {
             let none = self.parts.link.heard.read(|heard| {
                 volumes
                     .iter()
@@ -303,6 +362,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             )
         })??;
         tracing::info!(%id, %to, last_bytes = sent.data, last_zero_bytes = sent.zeros, ready_us, "the last of the machine is on the other worker");
+        tracing::info!(%id, %to, disks_handed_us = disks_handed.saturating_sub(released_at).as_micros(), "its disks were read there up to where they were let go");
         let released: Vec<Released> = self.parts.link.heard.read(|heard| {
             volumes
                 .iter()

@@ -41,8 +41,19 @@ async fn a_move_to_a_worker_with_a_vmm_built_ahead_switches_as_one_change_with_n
         here.dropped
     );
     assert_eq!(
-        here.freezes, 1,
-        "only the rounds' freeze, none for the switch"
+        here.freezes, 0,
+        "no disk is frozen for the move: its rounds follow the disk instead"
+    );
+    assert!(
+        here.disks
+            .contains(&("give up", String::from("prepared-m.root"))),
+        "the disk is given up here once the switch is agreed: {:?}",
+        here.disks
+    );
+    assert!(
+        !here.disks.iter().any(|(what, _)| *what == "resume"),
+        "{:?}",
+        here.disks
     );
     let machine = &state.machines[&MachineId::from("prepared-m")];
     assert_eq!(machine.on, Some("worker-1".into()));
@@ -133,6 +144,32 @@ async fn a_switch_whose_storage_server_does_not_know_release_is_called_off_at_on
     );
     assert_eq!(
         state.machines[&MachineId::from("prepared-unknown")].on,
+        Some("worker-0".into())
+    );
+    assert_eq!(phases, vec![machine::Phase::Running as i32]);
+}
+
+/// A switch the cluster refuses after the disk was let go takes the disk
+/// back as it was let go, and the machine runs on here.
+#[tokio::test]
+async fn a_refused_switch_takes_its_disk_back_and_the_machine_runs_on_here() {
+    let Handed {
+        here,
+        state,
+        phases,
+        ..
+    } = hand_over_ending("prepared-refused", Some(built()), "worker-0").await;
+    let here = here.lock().unwrap();
+    assert_eq!(here.released, vec![String::from("prepared-refused.root")]);
+    assert!(
+        here.disks
+            .contains(&("resume", String::from("prepared-refused.root"))),
+        "the disk let go is taken back: {:?}",
+        here.disks
+    );
+    assert!(here.dropped.is_empty(), "{:?}", here.dropped);
+    assert_eq!(
+        state.machines[&MachineId::from("prepared-refused")].on,
         Some("worker-0".into())
     );
     assert_eq!(phases, vec![machine::Phase::Running as i32]);
