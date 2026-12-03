@@ -52,11 +52,22 @@ pub struct Last {
     pub ready: oneshot::Sender<Result<u64, String>>,
 }
 
+/// What one call of a round's pages came to here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Held {
+    pub bytes: u64,
+    /// Whether a vmm is built ahead here for the machine.
+    pub prepared: bool,
+    /// How long the call waited for chunks, and laid them, in microseconds.
+    pub waited_us: u64,
+    pub laid_us: u64,
+}
+
 #[derive(Debug)]
 pub struct Pages {
     pub first: wire::PageChunk,
     pub rest: tonic::Streaming<wire::PageChunk>,
-    pub held: oneshot::Sender<Result<(u64, bool), String>>,
+    pub held: oneshot::Sender<Result<Held, String>>,
 }
 
 #[derive(Debug)]
@@ -148,15 +159,17 @@ impl Workers for Peers {
         let (held, written) = oneshot::channel();
         self.ask(Asked::Pages(Box::new(Pages { first, rest, held })))
             .await?;
-        let (bytes, prepared) = written
+        let held = written
             .await
             .map_err(|_| Status::unavailable("this worker stopped before it held the pages"))?
             .map_err(Status::failed_precondition)?;
         Ok(Response::new(wire::PagesHeld {
             machine,
             round,
-            bytes,
-            prepared,
+            bytes: held.bytes,
+            prepared: held.prepared,
+            waited_us: held.waited_us,
+            laid_us: held.laid_us,
         }))
     }
 
