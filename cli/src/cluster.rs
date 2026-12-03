@@ -393,6 +393,7 @@ impl Node {
                 };
                 let request = api::JoinRequest {
                     node: Some(model::Learner { kind: Some(kind) }),
+                    applies: None,
                 };
                 let member = control.join(request).await?.into_inner();
                 let row = member_row(&member);

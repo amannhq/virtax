@@ -13,7 +13,7 @@ use virtax_cluster::proto::{
 use virtax_cluster::{Ingress, NodeAddress, NodeName, Worker};
 use virtax_control_api::cluster::cluster_server::Cluster as Service;
 use virtax_control_api::cluster::{
-    DrainRequest, Event, EventsRequest, ExcludeRequest, IncludeRequest, JoinRequest,
+    CannotFollow, DrainRequest, Event, EventsRequest, ExcludeRequest, IncludeRequest, JoinRequest,
     LeadershipAnswer, LeadershipRequest, LeaveAnswer, LeaveRequest, NoSuchNode, NodeAnswer,
     NodeRequest, NodesAnswer, NodesRequest, PoolAnswer, PoolRequest, Raise, RaiseWaitsFor, Totals,
     TotalsRequest, UndrainRequest, VersionAnswer, VersionRequest, changed, event, node_answer,
@@ -95,13 +95,25 @@ type Stream_<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 #[tonic::async_trait]
 impl Service for Api {
     async fn join(&self, request: Request<JoinRequest>) -> Result<Response<Member>, Status> {
-        let node = request
-            .into_inner()
-            .node
-            .and_then(|node| node.kind)
-            .ok_or_else(|| {
-                Status::invalid_argument("a node that joins is an ingress node or a worker")
-            })?;
+        let request = request.into_inner();
+        let applies = request
+            .applies
+            .unwrap_or(virtax_cluster::proto::Applies { from: 1, to: 1 });
+        let agreed = virtax_cluster::rules_of(&self.state());
+        if !(applies.from <= agreed && agreed <= applies.to) {
+            return Err(failure::failure(
+                Code::FailedPrecondition,
+                "the node's build cannot apply the rules the cluster has agreed to",
+                "virtax.control.cluster.CannotFollow",
+                &CannotFollow {
+                    applies: Some(applies),
+                    agreed,
+                },
+            ));
+        }
+        let node = request.node.and_then(|node| node.kind).ok_or_else(|| {
+            Status::invalid_argument("a node that joins is an ingress node or a worker")
+        })?;
         let (kind, name, at) = match &node {
             learner::Kind::Ingress(ingress) => (NodeKind::Ingress, &ingress.name, &ingress.at),
             learner::Kind::Worker(worker) => (NodeKind::Worker, &worker.name, &worker.at),

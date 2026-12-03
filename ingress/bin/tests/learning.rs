@@ -108,7 +108,8 @@ async fn an_ingress_node_on_an_empty_copy_serves_the_state_a_snapshot_gave_it_wi
         let last = propose(&control.cluster, "net-1").await;
         tokio::time::timeout(PATIENCE, first.cluster.repository().reached(last))
             .await
-            .expect("the ingress node has it all");
+            .expect("the ingress node has it all")
+            .expect("the ingress node is not held up");
         first.stop.cancel();
         drop(first);
         tokio::time::sleep(Duration::from_millis(500)).await;

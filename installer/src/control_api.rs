@@ -168,6 +168,7 @@ impl ControlSession {
         let request = authorized_request(
             JoinRequest {
                 node: Some(learner),
+                applies: None,
             },
             &self.api_key,
         )?;

@@ -599,12 +599,24 @@ struct TooLarge {
     most: usize,
 }
 
+/// How a report this worker waits for is answered when the cluster agreed it
+/// but this worker is held up, so that its own view will never show it: the
+/// change happened, and nothing may be decided from the view.
+pub const AGREED_WHILE_HELD: &str =
+    "the cluster agreed it, and this worker's view will not show it";
+
 async fn propose_in_order(
     proposer: &virtax_cluster::proposer::Proposer,
     repository: &virtax_cluster::repository::Repository,
     stamped: Vec<cluster::Reported>,
     trace: Option<virtax_program::TraceContext>,
-) -> Result<Vec<Option<virtax_cluster::apply::Outcome>>, TooLarge> {
+) -> Result<
+    (
+        Vec<Option<virtax_cluster::apply::Outcome>>,
+        Option<virtax_cluster::Held>,
+    ),
+    TooLarge,
+> {
     let count = stamped.len();
     let change = match <[cluster::Reported; 1]>::try_from(stamped) {
         Ok([one]) => cluster::change::Change::Reported(one),
@@ -613,10 +625,18 @@ async fn propose_in_order(
     let change = cluster::Change {
         change: Some(change),
     };
+    let mut held = None;
     let outcome = loop {
         match proposer.propose_traced(change.clone(), trace.clone()).await {
             Ok((at, outcome)) => {
-                repository.reached(at).await;
+                if let Err(error) = repository.reached(at).await {
+                    tracing::warn!(
+                        at = at.0,
+                        count,
+                        "the cluster answered these reports, and this worker's view will not show them: {error}"
+                    );
+                    held = Some(error);
+                }
                 break outcome;
             }
             Err(virtax_cluster::NotProposed::TooLarge { size, most }) => {
@@ -629,9 +649,9 @@ async fn propose_in_order(
         }
     };
     if count == 1 {
-        return Ok(vec![outcome]);
+        return Ok((vec![outcome], held));
     }
-    Ok(each_outcome(outcome.as_ref(), count))
+    Ok((each_outcome(outcome.as_ref(), count), held))
 }
 
 /// What goes again of a change the cluster refused for its size: a batch as
@@ -799,8 +819,8 @@ async fn report_in_order(
         proposing.store(true, std::sync::atomic::Ordering::SeqCst);
         let proposed = propose_in_order(&proposer, &repository, stamped, trace).await;
         proposing.store(false, std::sync::atomic::Ordering::SeqCst);
-        let outcomes = match proposed {
-            Ok(outcomes) => outcomes,
+        let (outcomes, held) = match proposed {
+            Ok(proposed) => proposed,
             Err(refused) => {
                 for again in smaller(batch, refused).into_iter().rev() {
                     pending.push_front(again);
@@ -849,9 +869,14 @@ async fn report_in_order(
                 }
             }
             if let Some(done) = report.done {
-                let _ = done.send(match outcome {
-                    Some(virtax_cluster::apply::Outcome::Refused(refusal)) => Err(refusal.reason),
-                    Some(virtax_cluster::apply::Outcome::Done(_)) | None => Ok(()),
+                let _ = done.send(match (outcome, &held) {
+                    (Some(virtax_cluster::apply::Outcome::Refused(refusal)), _) => {
+                        Err(refusal.reason)
+                    }
+                    (Some(virtax_cluster::apply::Outcome::Done(_)) | None, None) => Ok(()),
+                    (Some(virtax_cluster::apply::Outcome::Done(_)) | None, Some(held)) => {
+                        Err(format!("{AGREED_WHILE_HELD}: {held}"))
+                    }
                 });
             }
         }
@@ -1108,11 +1133,10 @@ impl Real {
         };
         let proposer = Arc::clone(self.cluster.proposer());
         let mut tries = 0;
-        let outcome = loop {
+        let (outcome, held) = loop {
             match proposer.propose(change.clone()).await {
                 Ok((at, outcome)) => {
-                    self.cluster.repository().reached(at).await;
-                    break outcome;
+                    break (outcome, self.cluster.repository().reached(at).await.err());
                 }
                 Err(error) if tries < NOW_TRIES => {
                     tries += 1;
@@ -1123,9 +1147,12 @@ impl Real {
             }
         };
         self.changed.send_modify(|generation| *generation += 1);
-        match outcome {
-            Some(virtax_cluster::apply::Outcome::Refused(refusal)) => Err(refusal.reason),
-            Some(virtax_cluster::apply::Outcome::Done(_)) | None => Ok(()),
+        match (outcome, held) {
+            (Some(virtax_cluster::apply::Outcome::Refused(refusal)), _) => Err(refusal.reason),
+            (Some(virtax_cluster::apply::Outcome::Done(_)) | None, None) => Ok(()),
+            (Some(virtax_cluster::apply::Outcome::Done(_)) | None, Some(held)) => {
+                Err(format!("{AGREED_WHILE_HELD}: {held}"))
+            }
         }
     }
 
@@ -1240,7 +1267,12 @@ impl Cluster for Real {
         }
         let propose_us = proposing.elapsed().as_micros();
         let reaching = std::time::Instant::now();
-        self.cluster.repository().reached(at).await;
+        if let Err(held) = self.cluster.repository().reached(at).await {
+            tracing::warn!(
+                at = at.0,
+                "the switch is decided by control's answer alone: {held}"
+            );
+        }
         let reached_us = reaching.elapsed().as_micros();
         self.changed.send_modify(|generation| *generation += 1);
         match outcome {

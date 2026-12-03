@@ -370,7 +370,11 @@ impl Pool {
             loop {
                 match self.control.proposer().propose(proposed.clone()).await {
                     Ok((at, Some(virtax_cluster::apply::Outcome::Done(_)))) => {
-                        self.control.repository().reached(at).await;
+                        self.control
+                            .repository()
+                            .reached(at)
+                            .await
+                            .expect("control is not held up");
                         return;
                     }
                     Ok((_, other)) => panic!("{proposed:?} was not taken: {other:?}"),

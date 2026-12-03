@@ -86,5 +86,21 @@ pub fn all_run(state: &proto::State, build: &str) -> bool {
         && state.control_builds.values().all(|theirs| theirs == build)
 }
 
+/// Whether every node the state knows can apply `rules`, judged from the
+/// state alone, as each node does when it applies a raise: every control node
+/// that said its build, and every member, by what it last said. A node that
+/// has not said what its build applies holds the raise back.
+pub fn all_can(state: &proto::State, rules: u32) -> bool {
+    let members = state
+        .members
+        .iter()
+        .all(|member| can(member.applies, rules));
+    let controls = state
+        .control_builds
+        .keys()
+        .all(|name| can(state.control_applies.get(name).copied(), rules));
+    members && controls
+}
+
 #[cfg(test)]
 mod tests;

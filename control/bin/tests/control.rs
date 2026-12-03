@@ -169,9 +169,28 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
                         at: "127.0.0.1".to_owned(),
                     })),
                 }),
+                applies: None,
             })
             .await
             .unwrap();
+
+        let refused = cluster
+            .join(cluster::JoinRequest {
+                node: Some(Learner {
+                    kind: Some(learner::Kind::Worker(Worker {
+                        name: "worker-9".to_owned(),
+                        at: "127.0.0.9".to_owned(),
+                    })),
+                }),
+                applies: Some(virtax_cluster::proto::Applies { from: 2, to: 3 }),
+            })
+            .await
+            .expect_err("a node whose build cannot apply the agreed rules is not let in");
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused:?}");
+        assert!(
+            refused.message().contains("cannot apply the rules"),
+            "{refused:?}"
+        );
 
         let node = |health: Health| {
             let mut cluster = cluster.clone();
