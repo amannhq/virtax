@@ -15,8 +15,9 @@
 #   rollout back SHA NODE...     the same, onto an earlier staged SHA
 #   rollout step SHA HOST CALL   one call of a roll's plan on one host, to go
 #                                on with a roll from where it stopped
-#   rollout check SHA WORKER stay|moves|still   a first-check on WORKER
-#                                (still: no move, no hibernate and wake)
+#   rollout check SHA WORKER stay|moves|still|ends   a first-check on WORKER
+#                                (still: no move, no hibernate and wake; ends:
+#                                machines whose command ends reach stopped)
 #   rollout drained WORKER       whether WORKER holds nothing, each proof read
 #                                from control's kept state and the node itself
 #   rollout verify SHA [NODE...] after any roll: each node (every one when none
@@ -1694,6 +1695,79 @@ first_check() {
     return 1
 }
 
+# One end-check on ctl-0 as its user (vx reads ~/virtax-env there, never
+# printed): machines on WORKER whose command ends at once, and one that ends
+# after 5 s, each must reach stopped within 60 s of its create, never say its
+# vmm does not say what it holds, and be removed; then the disk and the
+# network are removed too. Everything is labelled virtax.test=first-check. At
+# the first machine that does not reach stopped, nothing more is made and
+# that machine is left as it is, with the way out said.
+ends_remote() {
+    local sha=$1 worker=$2 tag=$3 times=$4
+    set -uo pipefail
+    # shellcheck disable=SC1090 # ctl-0's operator environment
+    source ~/virtax-env >/dev/null 2>&1
+    local vx=/var/tmp/virtax-$sha/vx label=virtax.test=first-check
+    get() { python3 -c 'import json,sys; v=json.load(sys.stdin); [v := v.get(k) if isinstance(v, dict) else None for k in sys.argv[1:]]; print("" if v is None else v)' "$@"; }
+    local disk net ready=""
+    disk=$(timeout 300 "$vx" --json disk from-image docker.io/library/alpine:3.20 --name "$tag-boot" --label "$label" | get id)
+    [ -n "$disk" ] || { echo "end-check $tag: FAIL: no disk from alpine:3.20"; return 1; }
+    for _ in $(seq 60); do
+        [ "$(timeout 30 "$vx" --json disk get "$disk" | get ready)" = True ] && { ready=1; break; }
+        sleep 2
+    done
+    [ -n "$ready" ] || { echo "end-check $tag: FAIL: disk $disk not ready after 120 s (it is left; remove it with vx disk remove $disk)"; return 1; }
+    net=$(timeout 120 "$vx" --json network create --name "$tag-net" --label "$label" | get id)
+    [ -n "$net" ] || { echo "end-check $tag: FAIL: no scratch network (disk $disk is left)"; return 1; }
+    # NAME, then the --command words: creates the machine, waits for stopped,
+    # removes it; answers 1 and leaves it when it does not stop.
+    one() {
+        local name=$1 id began phase waiting said="" stopped=""
+        shift
+        began=$(date +%s)
+        id=$(timeout 120 "$vx" --json machine create "$disk" --on "$worker" --memory 512M --net "eth0=$net" --label "$label" --name "$tag-$name" "$@" | get id)
+        [ -n "$id" ] || { echo "end-check $tag: FAIL: $name was not created on $worker"; return 1; }
+        while [ $(($(date +%s) - began)) -lt 60 ]; do
+            read -r phase waiting < <(timeout 30 "$vx" --json machine get "$id" | python3 -c 'import json,sys; m=json.load(sys.stdin); print(m.get("phase") or "-", (m.get("waiting") or "").replace("\n", " "))') || phase="?"
+            case "$waiting" in *"its vmm does not say what it holds"*) said=$waiting ;; esac
+            [ "$phase" = stopped ] && { stopped=1; break; }
+            sleep 1
+        done
+        if [ -z "$stopped" ] || [ -n "$said" ]; then
+            echo "end-check $tag: FAIL: $name ($id, $*) on $worker: $([ -z "$stopped" ] && echo "not stopped within 60 s of its create (phase $phase)" || echo "stopped")$([ -n "$said" ] && echo ", and its waiting said: $said")"
+            echo "end-check $tag: $id is LEFT AS IT IS on $worker, with disk $disk and network $net. If its vmm hangs: find the vmm in the worker unit's cgroup.procs whose /proc/P/fd/1 names vmm/vmm.<id>.log ending in 'the machine asks to end', kill -KILL that pid only, then vx machine stop $id"
+            return 1
+        fi
+        local removed=""
+        for _ in $(seq 15); do timeout 60 "$vx" machine remove "$id" >/dev/null 2>&1 && { removed=1; break; }; sleep 2; done
+        [ -n "$removed" ] || { echo "end-check $tag: FAIL: $name ($id) stopped but is not removed"; return 1; }
+        echo "end-check $tag: $name ($*) stopped within $(($(date +%s) - began)) s of its create and is removed"
+    }
+    local at failed=""
+    for at in $(seq "$times"); do
+        one "false-$at" --command false || { failed=1; break; }
+    done
+    [ -n "$failed" ] || one "sleep" --command sh --command=-c --command 'sleep 5' || failed=1
+    [ -z "$failed" ] || return 1
+    local gone=""
+    for _ in $(seq 30); do timeout 60 "$vx" disk remove "$disk" >/dev/null 2>&1 && { gone=1; break; }; sleep 2; done
+    [ -n "$gone" ] || { echo "end-check $tag: FAIL: disk $disk is not removable"; return 1; }
+    for _ in $(seq 15); do timeout 60 "$vx" network remove "$net" >/dev/null 2>&1 && break; sleep 2; done
+    echo "end-check $tag: PASS ($times machines that end at once and one that ends after 5 s reached stopped on $worker; the disk and network are removed)"
+}
+
+# The end-check on WORKER: machines whose command ends at once must reach
+# stopped (a build where a vmm can hang at a guest's own end fails it).
+end_check() {
+    local sha=$1 worker=$2 tag
+    tag=rollout-ends-$worker-$(date -u +%H%M%S)
+    if [ -n "$dry_run" ]; then
+        printf '  end-check %s on %s: alpine:3.20 disk, a scratch network, 5 machines with --command false and one with sh -c "sleep 5", each stopped within 60 s and removed; label virtax.test=first-check\n' "$tag" "$worker"
+        return 0
+    fi
+    ssh "$control_host" "bash -s" <<<"$(declare -f ends_remote); ends_remote $sha $worker $tag 5"
+}
+
 # Refuses while machines this tool did not make run on staging (unless
 # --beside), and always while any machine runs on a worker about to roll.
 guard() {
@@ -1835,6 +1909,7 @@ roll() {
         done
         for node in "${rolling[@]}"; do
             first_check "$sha" "$node" moves || fail "the first-check on $node failed"
+            end_check "$sha" "$node" || fail "the end-check on $node failed"
         done
         return 0
     fi
@@ -1846,6 +1921,7 @@ roll() {
             fail "$node did not come up on ${sha:0:12}; it is back on the programs it had"
         reported "$sha" "$node" "$figures_before" || fail "the first-check on $node is not tried: control has not heard from it; nothing more is rolled"
         first_check "$sha" "$node" moves || fail "the first-check on $node failed: nothing more is rolled"
+        end_check "$sha" "$node" || fail "the end-check on $node failed: nothing more is rolled"
     done
 }
 
@@ -2173,6 +2249,7 @@ roll_one_by_one() {
         done
         [ "$moves" = moves ] || say "the first-check on $worker neither moves its machine nor hibernates and wakes it: the other workers do not hold ${sha:0:12}'s init library yet"
         first_check "$sha" "$worker" "$moves" || fail "the first-check on $worker failed: $worker runs ${sha:0:12} and serves; nothing more is rolled"
+        end_check "$sha" "$worker" || fail "the end-check on $worker failed: $worker runs ${sha:0:12} and serves; nothing more is rolled"
     done
     local with_control="" with_ingress=""
     for node in "${nodes[@]}"; do case "$node" in control) with_control=1 ;; ingress) with_ingress=1 ;; esac; done
@@ -2267,7 +2344,10 @@ check)
     [ $# -eq 4 ] || usage
     find_control_vx "$(full_sha "$2")"
     reported "$(full_sha "$2")" "$3" || fail "the first-check on $3 is not tried: control has not heard from it"
-    first_check "$(full_sha "$2")" "$3" "$4" || fail "the first-check on $3 failed"
+    case "$4" in
+    ends) end_check "$(full_sha "$2")" "$3" || fail "the end-check on $3 failed" ;;
+    *) first_check "$(full_sha "$2")" "$3" "$4" || fail "the first-check on $3 failed" ;;
+    esac
     ;;
 build) [ $# -eq 2 ] || usage; build "$2" ;;
 build-now) build_now "$2" ;;
