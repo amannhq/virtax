@@ -1191,20 +1191,23 @@ impl Vm {
             (root.save_timed(&mut steps)?, root.address())
         };
         let present = self.processors.present();
-        let processors = self
+        let started = std::time::Instant::now();
+        let mut processors = Vec::new();
+        for (id, vcpu) in self
             .processors
             .vcpus()
             .iter()
             .enumerate()
             .filter(|(id, _)| present.get(*id).copied().unwrap_or(false))
-            .map(|(id, vcpu)| {
-                let started = std::time::Instant::now();
-                let saved = arch::save_processor(&lock(vcpu), &self.host)
-                    .with_context(|| format!("cannot save processor {id}"));
-                steps.push((format!("cpu{id}"), started.elapsed().as_micros()));
-                saved
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        {
+            let reading = std::time::Instant::now();
+            processors.push(
+                arch::save_processor(&lock(vcpu), &self.host)
+                    .with_context(|| format!("cannot save processor {id}"))?,
+            );
+            steps.push((format!("cpu{id}"), reading.elapsed().as_micros()));
+        }
+        steps.push((String::from("processors"), started.elapsed().as_micros()));
         let started = std::time::Instant::now();
         let chips = arch::save_chips(&self.vm)?;
         steps.push((String::from("chips"), started.elapsed().as_micros()));
