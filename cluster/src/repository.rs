@@ -104,6 +104,18 @@ impl Repository {
         }
     }
 
+    /// What holds this node up while its build cannot apply what the
+    /// cluster agreed, in plain words; none while nothing does.
+    pub fn held(&self) -> Option<String> {
+        self.shared.as_ref().and_then(|shared| shared.held())
+    }
+
+    /// Follows what holds this node up; none for a repository without a
+    /// state machine.
+    pub fn watch_held(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
+        self.shared.as_ref().map(|shared| shared.watch_held())
+    }
+
     pub fn agreed(&self) -> (Position, Arc<State>) {
         self.shared.as_ref().map_or_else(
             || (Position(0), Arc::new(State::default())),

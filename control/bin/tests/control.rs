@@ -252,6 +252,35 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
             "{raise:?}"
         );
 
+        for held in [Some("its build cannot apply rules 3"), None] {
+            up.usage(UsageRequest {
+                from: "worker-0".to_owned(),
+                build: virtax_cluster::BUILD.to_owned(),
+                held: held.map(String::from),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let shown = match cluster
+                .clone()
+                .node(cluster::NodeRequest {
+                    node: "worker-0".to_owned(),
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .node
+            {
+                Some(cluster::node_answer::Node::Member(member)) => member.held,
+                other => panic!("worker-0 is a member: {other:?}"),
+            };
+            assert_eq!(
+                shown.as_deref(),
+                held,
+                "a member shows what holds it up as it last said"
+            );
+        }
+
         up.here(HereRequest {
             from: "ingress-0".to_owned(),
             config: Some(IngressConfig {
