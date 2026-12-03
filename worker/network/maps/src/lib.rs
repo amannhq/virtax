@@ -18,6 +18,17 @@ pub mod wrapped {
     pub const LEFT: u32 = 4;
 }
 
+/// The Geneve option a worker adds to a public packet it sends on to the
+/// worker a machine moved to: the ingress node the packet came through, so
+/// that the flow is entered there with it. Not critical: a program that
+/// does not know it ignores it.
+pub mod option {
+    pub const CLASS: u16 = 0xff01;
+    pub const INGRESS: u8 = 1;
+    /// The option's data, in four-byte words.
+    pub const WORDS: u8 = 1;
+}
+
 pub mod place {
     pub const HERE: u8 = 1;
     pub const THERE: u8 = 2;
@@ -226,6 +237,8 @@ pub struct Trace {
     pub remote: Address,
     pub wrapped: u32,
     pub reason: u32,
+    /// The ingress node a wrapped packet was said to have come through.
+    pub ingress: Address,
 }
 
 #[cfg(feature = "user")]
