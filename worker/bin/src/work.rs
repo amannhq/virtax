@@ -696,6 +696,9 @@ pub struct Worker<C, P> {
     /// Machines running here whose view has a volume of theirs not open here,
     /// and how often their phase was reported again for it.
     healing: BTreeMap<MachineId, Healing>,
+    /// Why this worker is held up, as its last pass found it, and the
+    /// machines it told that they wait for it.
+    held: Option<(String, BTreeSet<MachineId>)>,
     #[cfg(test)]
     passes: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -1325,6 +1328,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             copies: BTreeMap::new(),
             send_again: BTreeMap::new(),
             healing: BTreeMap::new(),
+            held: None,
             #[cfg(test)]
             passes: Arc::default(),
         })
@@ -1592,6 +1596,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     }
                 }));
             }),
+            Asked::Expect { .. } if let Some(why) = shared.parts.cluster.held() => {
+                let _ = answer.send(Err(format!(
+                    "this worker cannot follow the cluster, so no machine moves to it: {why}"
+                )));
+                return None;
+            }
             asked @ (Asked::Expect { .. } | Asked::Bring(_) | Asked::Forget { .. }) => {
                 return Some(crate::peers::Asking {
                     asked,
@@ -1904,6 +1914,33 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     /// Takes back each machine whose task has ended: its vmm, and the points
     /// it captured.
+    /// The pass of a worker held up, whose view stays where it was while the
+    /// cluster goes on: nothing is decided from that view. What runs here
+    /// runs on and what is paused stays paused; no machine is started,
+    /// stopped, moved, hibernated or captured, no still copy is ended, no
+    /// freeze, disk, route or layer is ordered from the state, and every
+    /// machine here says that it waits for its worker. What was under way
+    /// ends by the cluster's answers alone.
+    fn held_pass(&mut self, why: String) {
+        let node = self.shared.node();
+        let state = self.shared.parts.cluster.state();
+        let machines: BTreeSet<MachineId> = state
+            .here(&node)
+            .map(|(id, _)| id.clone())
+            .chain(self.slots.keys().cloned())
+            .collect();
+        let says = format!("it waits for its worker, which cannot follow the cluster: {why}");
+        for id in &machines {
+            crate::waiting::says(id, crate::waiting::Source::Worker, says.clone());
+        }
+        if self.held.as_ref().is_none_or(|(was, _)| *was != why) {
+            tracing::warn!(%why, machines = machines.len(), "this worker is held up: it decides nothing from its view, keeps what runs here running and starts, stops or moves nothing until it follows the cluster again");
+        }
+        let mut told = self.held.take().map(|(_, told)| told).unwrap_or_default();
+        told.extend(machines);
+        self.held = Some((why, told));
+    }
+
     async fn reap(&mut self) {
         for (id, slot) in &mut self.slots {
             if !slot
@@ -2118,6 +2155,22 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         #[cfg(test)]
         self.passes.fetch_add(1, Ordering::SeqCst);
         self.reap().await;
+        if let Some(why) = self.shared.parts.cluster.held() {
+            self.held_pass(why);
+            return;
+        }
+        if let Some((_, told)) = self.held.take() {
+            tracing::info!(
+                machines = told.len(),
+                "this worker follows the cluster again: its machines are looked at anew"
+            );
+            for id in &told {
+                crate::waiting::over(id, crate::waiting::Source::Worker);
+                if let Some(slot) = self.slots.get_mut(id) {
+                    slot.quiet = None;
+                }
+            }
+        }
         self.shared
             .prune_arriving(&self.shared.parts.cluster.state());
         if ticked && let Some(network) = &self.shared.parts.network {
@@ -5660,6 +5713,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         kept: &Kept,
         held_for: HeldFor,
     ) -> anyhow::Result<Taken> {
+        if let Some(why) = self.parts.cluster.held() {
+            bail!(
+                "this worker cannot follow the cluster, so no machine is held still on it: {why}"
+            );
+        }
         let state = self.parts.cluster.state();
         let found = state
             .machines

@@ -986,10 +986,7 @@ mod tests {
                 .move_reader()
         };
         assert_eq!(read(""), Ok(MoveReader::Module), "the module unless told");
-        assert_eq!(
-            read("move_reader = \"module\"\n"),
-            Ok(MoveReader::Module)
-        );
+        assert_eq!(read("move_reader = \"module\"\n"), Ok(MoveReader::Module));
         let refused = read("move_reader = \"mapping\"\n");
         assert_eq!(refused, Err(MappingPutAway));
         let said = refused.unwrap_err().to_string();

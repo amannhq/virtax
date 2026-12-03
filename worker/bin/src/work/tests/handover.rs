@@ -6,13 +6,46 @@ pub(super) struct Peered {
     pub(super) peer: PathBuf,
 }
 
+/// The workers a test holds up, by the path their peer is served at: why,
+/// and the view each keeps while the cluster goes on without it.
+static HELD: Mutex<BTreeMap<PathBuf, (String, Arc<State>)>> = Mutex::new(BTreeMap::new());
+
+impl Peered {
+    /// Holds worker-0 up as a node whose build cannot follow: its view stays
+    /// as it is now, while what it decides is still applied to the cluster.
+    fn hold(&self, why: &str) {
+        HELD.lock()
+            .unwrap()
+            .insert(self.peer.clone(), (why.to_owned(), self.local.state()));
+    }
+
+    fn held_view(&self) -> Option<(String, Arc<State>)> {
+        HELD.lock().unwrap().get(&self.peer).cloned()
+    }
+}
+
 impl Cluster for Peered {
     fn node(&self) -> &NodeName {
         self.local.node()
     }
 
     fn state(&self) -> Arc<State> {
-        self.local.state()
+        match self.held_view() {
+            Some((_, view)) => view,
+            None => self.local.state(),
+        }
+    }
+
+    fn held(&self) -> Option<String> {
+        self.held_view().map(|(why, _)| why)
+    }
+
+    async fn decide_placing(
+        &self,
+        change: Change,
+        machine: &MachineId,
+    ) -> (Result<(), String>, Option<crate::cluster::Placement>) {
+        self.local.decide_placing(change, machine).await
     }
 
     fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -38,7 +71,11 @@ impl Cluster for Peered {
     }
 
     async fn decide(&self, change: Change) -> Result<(), String> {
-        self.local.decide(change).await
+        let decided = self.local.decide(change).await;
+        match (decided, self.held()) {
+            (Ok(()), Some(held)) => Err(format!("{}: {held}", crate::real::AGREED_WHILE_HELD)),
+            (decided, _) => decided,
+        }
     }
 
     async fn switch(
@@ -46,6 +83,15 @@ impl Cluster for Peered {
         switch: crate::state::Switch,
         by: std::time::Instant,
     ) -> Result<u64, crate::cluster::Unswitched> {
+        if switch.machine.0.contains("held-at-switch") {
+            self.hold("held as its switch was proposed");
+        }
+        if switch.machine.0.contains("held-refused-at-switch") {
+            self.hold("held as its switch was proposed");
+            return Err(crate::cluster::Unswitched::Refused(String::from(
+                "the cluster refused the switch while this worker was held",
+            )));
+        }
         if switch.machine.0.starts_with("prepared-stopped-refused") {
             let held = RUN_HELD.lock().unwrap().get(&switch.machine.0).cloned();
             if let Some((told, released)) = held {
@@ -554,6 +600,20 @@ pub(super) async fn hand_over_shaped(
             waiting,
             ended,
         });
+    }
+    if name.contains("held-") {
+        for n in 0..8 {
+            want(
+                &local,
+                Want::Volume {
+                    volume: format!("{name}-nudge-{n}").as_str().into(),
+                    size: 64 * MIB,
+                    over: Vec::new(),
+                },
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
     let phases = processes
         .running

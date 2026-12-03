@@ -6,6 +6,7 @@
 
 use super::redirect::Toward;
 use super::{Cluster, Hand, Processes};
+use crate::cluster::Placement;
 use crate::names::*;
 use crate::state::{Change, Doing, Machine};
 
@@ -43,27 +44,32 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         id: &MachineId,
         wanted: &Machine,
     ) -> anyhow::Result<bool> {
-        let stayed = self
+        let (stayed, placement) = self
             .parts
             .cluster
-            .decide(Change::Stayed {
-                machine: id.clone(),
-                why: String::from("a move of it was cut short: it is taken back here"),
-                doing: Doing::Move,
-                point: None,
-            })
+            .decide_placing(
+                Change::Stayed {
+                    machine: id.clone(),
+                    why: String::from("a move of it was cut short: it is taken back here"),
+                    doing: Doing::Move,
+                    point: None,
+                },
+                id,
+            )
             .await;
         if let Err(refused) = &stayed {
             tracing::info!(%id, "the cluster did not take the move's call-off: {refused}; where it has the machine now decides");
         }
         let node = self.node();
-        let placed = self.parts.cluster.state().machines.get(id).map(|machine| {
-            (
-                machine.on.clone(),
-                machine.moving.clone().filter(|to| *to != node),
-            )
-        });
-        let (on, moving) = placed.unwrap_or_default();
+        let Some(placement) = placement else {
+            anyhow::bail!(
+                "this worker cannot follow the cluster and was not told where the cluster has it: nothing is taken back"
+            );
+        };
+        let (on, moving) = match placement {
+            Placement::On { on, moving } => (on, moving.filter(|to| *to != node)),
+            Placement::Gone => (None, None),
+        };
         if on.as_ref() == Some(&node)
             && let Some(to) = moving
         {

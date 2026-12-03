@@ -470,9 +470,13 @@ enum Queue {
 struct Queued {
     reported: cluster::Reported,
     registered: Vec<cluster::Change>,
-    done: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    done: Option<tokio::sync::oneshot::Sender<Decided>>,
     trace: Option<virtax_program::TraceContext>,
 }
+
+/// How a report someone waits for was decided, and the cluster's own answer
+/// to it when it gave one.
+type Decided = (Result<(), String>, Option<virtax_cluster::apply::Outcome>);
 
 fn stamped(
     reported: &cluster::Reported,
@@ -707,10 +711,13 @@ fn smaller(mut batch: Vec<Queued>, refused: TooLarge) -> Vec<Queued> {
         _ => {
             tracing::error!(report = ?report.reported, size = refused.size, most = refused.most, "the cluster refused a report for its size, and it cannot be said in parts: it is dropped");
             if let Some(done) = report.done {
-                let _ = done.send(Err(format!(
-                    "the report is {} bytes, over the {} a change may be",
-                    refused.size, refused.most
-                )));
+                let _ = done.send((
+                    Err(format!(
+                        "the report is {} bytes, over the {} a change may be",
+                        refused.size, refused.most
+                    )),
+                    None,
+                ));
             }
             Vec::new()
         }
@@ -869,15 +876,16 @@ async fn report_in_order(
                 }
             }
             if let Some(done) = report.done {
-                let _ = done.send(match (outcome, &held) {
+                let decided = match (&outcome, &held) {
                     (Some(virtax_cluster::apply::Outcome::Refused(refusal)), _) => {
-                        Err(refusal.reason)
+                        Err(refusal.reason.clone())
                     }
                     (Some(virtax_cluster::apply::Outcome::Done(_)) | None, None) => Ok(()),
                     (Some(virtax_cluster::apply::Outcome::Done(_)) | None, Some(held)) => {
                         Err(format!("{AGREED_WHILE_HELD}: {held}"))
                     }
-                });
+                };
+                let _ = done.send((decided, outcome));
             }
         }
         for follow in follows.into_iter().rev() {
@@ -1158,20 +1166,60 @@ impl Real {
 
     /// Proposes `reported` and waits until the cluster has taken or refused it.
     async fn report_and_wait(&self, reported: cluster::Reported) -> Result<(), String> {
+        self.report_and_wait_answered(reported).await.0
+    }
+
+    /// Proposes `reported` and waits until the cluster has taken or refused
+    /// it: how it was decided, and the cluster's own answer.
+    async fn report_and_wait_answered(&self, reported: cluster::Reported) -> Decided {
         let (done, decided) = tokio::sync::oneshot::channel();
-        self.reports
+        let sent = self
+            .reports
             .send(Queue::Report(Box::new(Queued {
                 reported,
                 registered: Vec::new(),
                 done: Some(done),
                 trace: virtax_program::telemetry::propagate::current_trace_context(),
             })))
-            .map_err(|_| String::from("the worker's reports are no longer proposed"))?;
-        decided
-            .await
-            .map_err(|_| String::from("the worker's reports stopped before this one was decided"))?
+            .map_err(|_| String::from("the worker's reports are no longer proposed"));
+        if let Err(error) = sent {
+            return (Err(error), None);
+        }
+        decided.await.unwrap_or_else(|_| {
+            (
+                Err(String::from(
+                    "the worker's reports stopped before this one was decided",
+                )),
+                None,
+            )
+        })
     }
 }
+
+/// Where the cluster has `machine` as its answer to a change about it says:
+/// the machine as it was left, or that there is no such machine.
+fn answered_placement(
+    outcome: &virtax_cluster::apply::Outcome,
+    machine: &MachineId,
+) -> Option<crate::cluster::Placement> {
+    use virtax_cluster::apply::Outcome;
+    match outcome {
+        Outcome::Done(answer) => {
+            let placed = answer.decode::<cluster::Placed>().ok()?;
+            (placed.id == machine.0).then(|| crate::cluster::Placement::On {
+                on: placed.on.map(NodeName::from),
+                moving: placed.moving.map(NodeName::from),
+            })
+        }
+        Outcome::Refused(refusal) => {
+            (refusal.detail_type == NO_SUCH_MACHINE).then_some(crate::cluster::Placement::Gone)
+        }
+    }
+}
+
+/// The name of the cluster's refusal of a change about a machine it does not
+/// have.
+const NO_SUCH_MACHINE: &str = "virtax.machine.NoSuchMachine";
 
 impl Cluster for Real {
     async fn decide(&self, change: Change) -> Result<(), String> {
@@ -1179,6 +1227,39 @@ impl Cluster for Real {
             return Err(format!("the cluster has no change for {change:?}"));
         };
         self.report_and_wait(reported).await
+    }
+
+    fn held(&self) -> Option<String> {
+        self.cluster.repository().held()
+    }
+
+    async fn decide_placing(
+        &self,
+        change: Change,
+        machine: &MachineId,
+    ) -> (Result<(), String>, Option<crate::cluster::Placement>) {
+        let Reporting::Reported(reported) = reported::reporting(&change) else {
+            return (
+                Err(format!("the cluster has no change for {change:?}")),
+                None,
+            );
+        };
+        let (decided, outcome) = self.report_and_wait_answered(reported).await;
+        let decided = match decided {
+            Err(why) if why.starts_with(AGREED_WHILE_HELD) => Ok(()),
+            decided => decided,
+        };
+        let placement = match outcome
+            .as_ref()
+            .and_then(|outcome| answered_placement(outcome, machine))
+        {
+            Some(placement) => Some(placement),
+            None if self.held().is_none() => {
+                Some(crate::cluster::Placement::in_state(&self.state(), machine))
+            }
+            None => None,
+        };
+        (decided, placement)
     }
 
     async fn switch(
