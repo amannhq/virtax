@@ -278,6 +278,10 @@ impl Default for Silences {
 
 pub type Sockets = Arc<RwLock<BTreeMap<MachineId, PathBuf>>>;
 
+/// The machines whose last came straight to this worker and that it has not
+/// run yet, nor failed to: what is asked of one of them waits for it.
+pub type Landing = Arc<Mutex<BTreeSet<MachineId>>>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldRegion {
     pub name: RegionName,
@@ -508,7 +512,7 @@ struct Shared<C, P> {
     arrivals: Mutex<BTreeMap<MachineId, Arrival>>,
     /// The machines whose last came straight and which are not yet run here,
     /// nor failed to: a move's run is answered only once each has.
-    landing: Arc<Mutex<BTreeSet<MachineId>>>,
+    landing: Landing,
     longest: usize,
     move_way: virtax_cluster::configuration::MoveWay,
     move_connections: virtax_cluster::configuration::MoveConnections,
@@ -934,6 +938,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     /// How machines move away from this worker: straight, in rounds, unless
     /// given.
+    /// Shares with whoever else asks this worker of its machines which ones
+    /// are landing here.
+    pub fn with_landing(mut self, landing: Landing) -> Self {
+        self.shared_mut().landing = landing;
+        self
+    }
+
     pub fn with_move_way(mut self, way: virtax_cluster::configuration::MoveWay) -> Self {
         self.shared_mut().move_way = way;
         self

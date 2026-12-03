@@ -14,16 +14,22 @@ use crate::work::Sockets;
 
 pub struct Reached {
     sockets: Sockets,
+    landing: crate::work::Landing,
 }
+
+/// The longest a request for a machine that is landing here waits for it to
+/// run here.
+const LANDING: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub fn reach(
     sockets: Sockets,
+    landing: crate::work::Landing,
     check: virtax_cluster::proof::Check,
 ) -> tonic::service::interceptor::InterceptedService<
     ReachServer<Reached>,
     virtax_cluster::proof::Check,
 > {
-    ReachServer::with_interceptor(Reached { sockets }, check)
+    ReachServer::with_interceptor(Reached { sockets, landing }, check)
 }
 
 type Chunks = std::pin::Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
@@ -51,17 +57,39 @@ fn no_such_machine(machine: &str) -> Status {
 }
 
 impl Reached {
-    fn socket(&self, machine: &str) -> Result<PathBuf, Status> {
+    fn socket_now(&self, machine: &MachineId) -> Option<PathBuf> {
         self.sockets
             .read()
             .expect("the sockets are not poisoned")
-            .get(&MachineId::from(machine))
+            .get(machine)
             .cloned()
-            .ok_or_else(|| no_such_machine(machine))
     }
 
-    fn orders(&self, machine: &str) -> Result<crate::vmm::Orders, Status> {
-        Ok(crate::vmm::orders(&self.socket(machine)?))
+    fn is_landing(&self, machine: &MachineId) -> bool {
+        self.landing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(machine)
+    }
+
+    /// The vmm's socket of `machine`; for a machine landing here, once it
+    /// runs here, waiting at most [`LANDING`] for it.
+    async fn socket(&self, machine: &str) -> Result<PathBuf, Status> {
+        let id = MachineId::from(machine);
+        let since = std::time::Instant::now();
+        loop {
+            if let Some(socket) = self.socket_now(&id) {
+                return Ok(socket);
+            }
+            if !self.is_landing(&id) || since.elapsed() >= LANDING {
+                return Err(no_such_machine(machine));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn orders(&self, machine: &str) -> Result<crate::vmm::Orders, Status> {
+        Ok(crate::vmm::orders(&self.socket(machine).await?))
     }
 }
 
@@ -126,7 +154,7 @@ impl Reach for Reached {
         let machine = request.into_inner().machine;
         let id = MachineId::from(machine.as_str());
         let Some((now, mut later)) = crate::progress::follow(&id) else {
-            return Err(if self.socket(&machine).is_ok() {
+            return Err(if self.socket(&machine).await.is_ok() {
                 not_moving(&machine)
             } else {
                 no_such_machine(&machine)
@@ -165,7 +193,7 @@ impl Reach for Reached {
             }) => Some(start),
             _ => None,
         })?;
-        let mut orders = self.orders(&machine)?;
+        let mut orders = self.orders(&machine).await?;
         let typed = typed
             .map_while(Result::ok)
             .filter_map(|message| match message.request {
@@ -219,7 +247,7 @@ impl Reach for Reached {
             }
             span
         });
-        let mut orders = match self.orders(&machine) {
+        let mut orders = match self.orders(&machine).await {
             Ok(orders) => orders,
             Err(status) => {
                 if let Some(span) = &span {
@@ -294,7 +322,60 @@ mod tests {
                 .unwrap()
                 .insert(MachineId::from(*machine), PathBuf::from("/nowhere"));
         }
-        Reached { sockets }
+        Reached {
+            sockets,
+            landing: crate::work::Landing::default(),
+        }
+    }
+
+    /// A request for a machine landing here waits until it runs here; one
+    /// for a machine neither here nor landing is refused at once, and so is
+    /// one whose landing ends without it running here.
+    #[tokio::test]
+    async fn a_request_for_a_machine_landing_here_waits_for_it_to_run_here() {
+        let reached = reached(&[]);
+        reached
+            .landing
+            .lock()
+            .unwrap()
+            .insert(MachineId::from("landing"));
+        let (sockets, landing) = (reached.sockets.clone(), reached.landing.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            sockets
+                .write()
+                .unwrap()
+                .insert(MachineId::from("landing"), PathBuf::from("/landed"));
+            landing.lock().unwrap().remove(&MachineId::from("landing"));
+        });
+        assert_eq!(
+            reached
+                .socket("landing")
+                .await
+                .map_err(|status| status.message().to_owned()),
+            Ok(PathBuf::from("/landed"))
+        );
+
+        let started = std::time::Instant::now();
+        let missing = reached.socket("nowhere").await.unwrap_err();
+        assert_eq!(missing.message(), "no such machine");
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "refused at once"
+        );
+
+        reached
+            .landing
+            .lock()
+            .unwrap()
+            .insert(MachineId::from("failed"));
+        let landing = reached.landing.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            landing.lock().unwrap().remove(&MachineId::from("failed"));
+        });
+        let failed = reached.socket("failed").await.unwrap_err();
+        assert_eq!(failed.message(), "no such machine");
     }
 
     async fn followed(
@@ -450,6 +531,7 @@ mod tests {
                 virtax_program::serve_tcp(
                     tonic::transport::Server::builder().add_service(reach(
                         sockets,
+                        crate::work::Landing::default(),
                         virtax_cluster::proof::NodeProof::default().check(),
                     )),
                     "127.0.0.1:7403".parse().unwrap(),
