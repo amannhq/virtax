@@ -64,6 +64,14 @@ ssh_to() {
     done
     echo "$1"
 }
+
+# The last line a vmm of WORKER said it made a machine restored or carried on, from SINCE to UNTIL (UTC): the
+# vmm logs do not name the machine, and moves are judged one at a time.
+made_on() {
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(ps -eo args | grep -o '[v]irtax-worker --config [^ ]*' | head -1 | awk '{print \$3}'); [ -n \"\$config\" ] && sudo -n find \"\$(dirname \"\$config\")/vmm\" -name '*.log' -newermt '$2' -exec grep -ah 'the machine is made' {} +" 2>/dev/null |
+        sed -E 's/\x1b\[[0-9;]*m//g' | grep -E 'how="(restored|carried on)"' | awk -v s="$2" -v u="$3" '$1 >= s && $1 <= u' | sort | tail -n 1
+}
+
 field() { grep -o "$1=[^ ]*" <<<"$2" | head -1 | cut -d= -f2- | tr -d '"'; }
 
 # The lines of WORKER's log that name machine ID, from SINCE (UTC) on, without colours.
@@ -120,6 +128,8 @@ judge_move() {
     answer=$(timeout "$wait_for" "$vx" --json machine move "$id" --to "$to" --wait 2>&1)
     local status=$?
     t1=$(now)
+    local until
+    until=$(date -u +%Y-%m-%dT%H:%M:%S.999999Z)
     local on why=-
     on=$(on_of "$id")
     sleep "$([ "$name" = judge-heavy ] && echo $((settle * 4)) || echo "$settle")"
@@ -151,6 +161,10 @@ judge_move() {
     prepared=$(grep "is built ahead: only its state is lacking" <<<"$dst" | tail -1)
     straight=$(grep "a machine whose last came straight runs here" <<<"$dst" | tail -1)
     ran=$(grep "the moved machine runs in the vmm built ahead for it" <<<"$dst" | tail -1)
+    local made vmm_steps
+    made=$(made_on "$to" "$since" "$until")
+    vmm_steps="$(sed -E 's/.*how="([^"]*)".*/\1/' <<<"$made" | tr ' ' '-'):$(sed -nE 's/.*steps_us="([^"]*)".*/\1/p' <<<"$made" | tr ' ' ',')"
+    [ -n "$made" ] || vmm_steps=-
     grep -q "WARN.*differ" <<<"$src$dst" && failed "$name move $n: a move reader says pages differ: $(grep "WARN.*differ" <<<"$src$dst" | head -1 | cut -c1-300)"
     after=$(inside_says "$id")
     local differs gen_before gen_after
@@ -166,13 +180,13 @@ judge_move() {
     if [ -n "$gen_before" ] && [ -n "$gen_after" ] && [ "$gen_after" -le "$gen_before" ]; then
         failed "$name after move $n: its writer does not go on (pass $gen_before before, $gen_after after)"
     fi
-    printf '%s\t%s\t%s>%s\t%s\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    printf '%s\t%s\t%s>%s\t%s\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$name" "$n" "$from" "$to" "$outcome" "$(awk -v a="$t0" -v b="$t1" 'BEGIN { print (b - a) * 1000 }')" \
         "${rounds:--}" "${received:--}" "$(field took_us "$prepared")" "$(field restored "$straight")" \
         "$(field restored_us "$ran")" "$(field pause_save_freeze_us "$switch")" "$(field collect_us "$switch")" \
         "$(field last_us "$switch")" "$(field last_bytes "$switch")" "$(field ready_us "$switch")" \
         "$(field taken_us "$switch")" "$(field disks_us "$switch")" "$(field handed_over_and_agreed_us "$switch")" \
-        "$(field run_us "$switch")" "$(field held_us "$switch")" "$differs" "$why" >>"$state/moves.tsv"
+        "$(field run_us "$switch")" "$(field held_us "$switch")" "$differs" "$vmm_steps" "$why" >>"$state/moves.tsv"
     say "$name move $n $from>$to: $outcome, held $(field held_us "$switch") us, restored $(field restored "$straight"), differs $differs${why:+ ($why)}"
 }
 
@@ -230,7 +244,7 @@ for name in "${names[@]}"; do
 done
 
 {
-    printf 'machine\tmove\tway\toutcome\twhole_ms\trounds(round:MB@MB/s)\treceived(round:MB/s per sender)\tprepared_us\trestored\trestored_us\tfreeze_us\tcollect_us\tlast_us\tlast_bytes\tready_us\ttaken_us\tdisks_us\tagreed_us\trun_us\theld_us\tdiffers\twhy\n'
+    printf 'machine\tmove\tway\toutcome\twhole_ms\trounds(round:MB@MB/s)\treceived(round:MB/s per sender)\tprepared_us\trestored\trestored_us\tfreeze_us\tcollect_us\tlast_us\tlast_bytes\tready_us\ttaken_us\tdisks_us\tagreed_us\trun_us\theld_us\tdiffers\tvmm(how:steps_us)\twhy\n'
     cat "$state/moves.tsv"
 } | column -t -s $'\t'
 echo
