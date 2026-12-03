@@ -562,3 +562,22 @@ async fn a_move_with_a_connection_for_each_call_switches_with_no_point() {
         "the disk is let go as it is: the switch with no point"
     );
 }
+
+/// A machine that runs here while the cluster has yet to hear so, as one just
+/// carried on here by a move through a point, is reported running before it
+/// moves again: a switch of a machine the cluster has neither running nor
+/// paused is refused.
+#[tokio::test]
+async fn a_machine_the_cluster_does_not_have_running_yet_is_reported_before_it_moves() {
+    let Handed { here, state, .. } = hand_over_named("prepared-lagging", Some(built())).await;
+    assert_eq!(
+        state.machines[&MachineId::from("prepared-lagging")].on,
+        Some("worker-1".into()),
+        "the switch was agreed"
+    );
+    assert_eq!(
+        here.lock().unwrap().released,
+        vec![String::from("prepared-lagging.root")],
+        "and went with no point"
+    );
+}

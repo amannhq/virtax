@@ -538,6 +538,11 @@ impl State {
                 "the machine is not moving from that worker to that one",
             )));
         }
+        if !matches!(found.phase, Phase::Running | Phase::Paused) {
+            return Err(Refused::Wrong(String::from(
+                "the machine neither runs nor is paused",
+            )));
+        }
         for released in &switch.volumes {
             let volume = self
                 .volumes
