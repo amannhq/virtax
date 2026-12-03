@@ -26,6 +26,8 @@
 # JUDGE_NETWORK (a network judge-net the judge makes and removes at the end; never one that is there already), JUDGE_ONLY (idle disk net heavy), JUDGE_MOVES (20), JUDGE_HEAVY_MOVES (6),
 # JUDGE_WAIT (300 s a move may take), JUDGE_SETTLE (5 s after a move before the machine is read; 20 for heavy),
 # JUDGE_IMAGE (docker.io/library/python:3.12-alpine), JUDGE_KEEP=1, JUDGE_CALLED_OFF=fail,
+# JUDGE_HISTORY (~/.cache/virtax/move-judge-held.tsv): each run's held median per machine, with the nodes' build;
+# the run's last lines set each machine's median against the run before it,
 # JUDGE_SSH ("worker-0=ubuntu@10.0.0.1 worker-1=..."): where ssh reaches each worker, when not by its node name.
 set -uo pipefail
 
@@ -262,6 +264,23 @@ awk -F'\t' '{ n[$1]++; o[$1 " " $4]++; if ($20 != "") { h[$1] = h[$1] " " $20 } 
     END { for (m in n) { printf "%s: %d moves", m, n[m]; for (k in o) { split(k, x, " "); if (x[1] == m) printf ", %s %d", x[2], o[k] }; print "" } }' "$state/moves.tsv"
 awk -F'\t' '$20 ~ /^[0-9]+$/ { print $1, $20 }' "$state/moves.tsv" | sort -k1,1 -k2,2n | awk '{ v[$1] = v[$1] " " $2; c[$1]++ }
     END { for (m in v) { split(v[m], x, " "); printf "%s held_us: min %s median %s max %s\n", m, x[1], x[int((c[m] + 1) / 2)], x[c[m]] } }'
+history=${JUDGE_HISTORY:-$HOME/.cache/virtax/move-judge-held.tsv}
+mkdir -p "$(dirname "$history")"
+build=$(json node list 2>/dev/null | jq -r '[.members[]? | select(.name == "'"$a"'" or .name == "'"$b"'") | .build] | unique | join("+")')
+awk -F'\t' '$20 ~ /^[0-9]+$/ { print $1 "\t" $20 }' "$state/moves.tsv" | sort -k1,1 -k2,2n |
+    awk -F'\t' '{ v[$1] = v[$1] " " $2; c[$1]++ } END { for (m in v) { split(v[m], x, " "); print m "\t" x[int((c[m] + 1) / 2)] } }' |
+    sort >"$state/held"
+while IFS=$'\t' read -r machine median <&3; do
+    before=$(awk -F'\t' -v m="$machine" '$3 == m { line = $0 } END { print line }' "$history" 2>/dev/null)
+    if [ -n "$before" ]; then
+        IFS=$'\t' read -r when was _ held_before <<<"$before"
+        awk -v m="$machine" -v now="$median" -v then="$held_before" -v when="$when" -v was="$was" -v build="${build:-?}" \
+            'BEGIN { printf "%s held median %d ms on %s, %d ms on %s (%s): %+d ms (%+.0f%%)\n", m, now / 1000, build, then / 1000, was, when, (now - then) / 1000, (now - then) * 100 / then }'
+    else
+        printf '%s held median %d ms on %s; no run before it in %s\n' "$machine" "$((median / 1000))" "${build:-?}" "$history"
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$began" "${build:-?}" "$machine" "$median" >>"$history"
+done 3<"$state/held"
 echo "notes in $state (moves.tsv, failures); run began $began UTC"
 if [ -s "$state/failures" ]; then
     echo "FAIL"
