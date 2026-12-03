@@ -1,6 +1,7 @@
 use super::*;
 
 mod prepared;
+mod receiving;
 mod redirected;
 mod transport;
 mod unfrozen;
@@ -17,6 +18,7 @@ struct Coming {
     client: crate::proto::workers_client::WorkersClient<tonic::transport::Channel>,
     stop: CancellationToken,
     working: tokio::task::JoinHandle<anyhow::Result<()>>,
+    shared: Arc<crate::work::Shared<Local, FakeProcesses>>,
 }
 
 async fn coming() -> Coming {
@@ -146,6 +148,7 @@ async fn coming_shaped(built: Option<vmm::AsBuilt>, shape: impl FnOnce(&mut Stat
     })
     .unwrap()
     .answering(asked);
+    let shared = worker.shared();
     let working = tokio::spawn(worker.work(stop.clone()));
     let tap = crate::vmm::tap_name("vx", "m", "eth0");
     local
@@ -185,6 +188,7 @@ async fn coming_shaped(built: Option<vmm::AsBuilt>, shape: impl FnOnce(&mut Stat
         client,
         stop,
         working,
+        shared,
     }
 }
 

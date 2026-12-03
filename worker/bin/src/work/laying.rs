@@ -28,16 +28,33 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         id: &MachineId,
         attempt: Option<String>,
     ) -> anyhow::Result<()> {
-        let expecting = self.attempt_of(id);
-        change_within(
+        let expecting = {
+            let mut attempts = lock(&self.attempts);
+            let expecting = Arc::clone(attempts.entry(id.clone()).or_default());
+            *expecting
+                .now
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Expected { attempt, again: 0 };
+            expecting
+        };
+        settle_within(
             &expecting,
             "the attempt expected here changed, and a chunk laid under the one before may still be written",
-            move |expected| {
-                *expected = Expected { attempt, again: 0 };
-                Ok(())
-            },
         )
         .await
+    }
+
+    /// Forgets the attempt of every machine that nothing expects here any
+    /// more, whose move was forgotten (`now` names no attempt) and under which
+    /// no chunk is being written: a call of any earlier attempt checks against
+    /// one that names none, as it would against the one forgotten, and lays
+    /// nothing. Done under the same lock a new attempt is set under, so an
+    /// attempt set now is never forgotten.
+    pub(super) fn forget_attempts(&self) {
+        let expecting = lock(&self.expecting);
+        lock(&self.attempts)
+            .retain(|id, attempt| expecting.contains_key(id) || !attempt.forgettable());
     }
 }
 
@@ -75,6 +92,15 @@ pub struct Expecting {
 }
 
 impl Expecting {
+    /// Names no attempt, and no chunk is being written under it.
+    fn forgettable(&self) -> bool {
+        self.now().attempt.is_none()
+            && matches!(
+                self.laying.try_write(),
+                Ok(_) | Err(std::sync::TryLockError::Poisoned(_))
+            )
+    }
+
     fn now(&self) -> Expected {
         self.now
             .lock()
@@ -178,6 +204,13 @@ async fn change_within(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     )?;
+    settle_within(expecting, otherwise).await
+}
+
+/// Waits, on a blocking thread and at most [`LAY_BOUND`], until no chunk
+/// checked against what `expecting` was before its last change is still
+/// being written; past the bound it fails saying `otherwise`.
+async fn settle_within(expecting: &Attempt, otherwise: &'static str) -> anyhow::Result<()> {
     let expecting = Arc::clone(expecting);
     let drained = tokio::task::spawn_blocking(move || {
         drop(
