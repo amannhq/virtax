@@ -199,13 +199,8 @@ impl Engine {
         let Some(follower) = self.followers().remove(volume) else {
             return;
         };
-        let used = self.layers_in_use();
-        for layer in follower.frozen_layers() {
-            if !used.contains(&layer.name)
-                && let Err(error) = self.give_up(&layer)
-            {
-                tracing::warn!(%volume, layer = %layer.name, %error, "a frozen layer of a volume no longer followed was not given up");
-            }
+        if let Err(error) = self.give_up_unused(&follower.frozen_layers()) {
+            tracing::warn!(%volume, %error, "the frozen layers of a volume no longer followed were not given up");
         }
         tracing::info!(%volume, "a volume is no longer followed here");
     }
@@ -349,7 +344,7 @@ impl Engine {
     /// live layer is pushed or given back from here any more, as the places
     /// it holds are that worker's now.
     pub fn give_up_volume(&self, volume: &VolumeName) -> Result<(), EngineError> {
-        let _opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
+        let opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
         let disk = self
             .disk(volume)
             .ok_or_else(|| EngineError::NotWarm(volume.clone()))?;
@@ -378,12 +373,9 @@ impl Engine {
             }
             super::remove_layer_dir(live)?;
         }
-        let used = self.layers_in_use();
-        for layer in chain.frozen.iter().rev() {
-            if !used.contains(&layer.name) {
-                self.give_up(layer)?;
-            }
-        }
+        drop(opening);
+        let frozen: Vec<Arc<Layer>> = chain.frozen.iter().rev().cloned().collect();
+        self.give_up_unused(&frozen)?;
         tracing::info!(%volume, "a volume another worker has now is let go here, its live layer still live");
         self.shared
             .tell(super::super::cluster::Told::Dropped(volume.clone()));

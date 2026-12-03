@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use super::cluster::{
@@ -59,6 +59,7 @@ pub struct Engine {
     volumes: Arc<Mutex<HashMap<VolumeName, Slot>>>,
     layers: Mutex<HashMap<LayerName, Arc<Layer>>>,
     followers: Mutex<HashMap<VolumeName, Arc<follow::Follower>>>,
+    doors: Mutex<HashMap<LayerName, Arc<Mutex<()>>>>,
     pushing: Mutex<Vec<Arc<Layer>>>,
     forgetting: RwLock<()>,
     pub(super) memory_work: Mutex<HashMap<MemoryLayerName, InUse>>,
@@ -130,6 +131,7 @@ impl Engine {
             volumes: Arc::clone(&volumes),
             layers: Mutex::new(HashMap::new()),
             followers: Mutex::new(HashMap::new()),
+            doors: Mutex::new(HashMap::new()),
             pushing: Mutex::new(Vec::new()),
             forgetting: RwLock::new(()),
             memory_work: Mutex::new(HashMap::new()),
@@ -194,7 +196,7 @@ impl Engine {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
-        let _opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
+        let opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
         let slot = self.slot(volume)?;
         let mut slot = slot.lock().map_err(|_| EngineError::Stopped)?;
         if let Some(disk) = slot.as_ref() {
@@ -263,6 +265,7 @@ impl Engine {
         );
         *slot = Some(Arc::clone(&disk));
         drop(slot);
+        drop(opening);
         self.unfollow(volume);
         Ok(disk)
     }
@@ -395,7 +398,35 @@ impl Engine {
         Ok(false)
     }
 
+    /// Runs `open` for layer `name` while no other opening of that layer
+    /// runs here: two volumes over the same layer warmed at once open it
+    /// once, the second finding it known, and never write its local copy at
+    /// the same time.
+    fn opening<T>(&self, name: &LayerName, open: impl FnOnce() -> T) -> T {
+        let door = {
+            let mut doors = self.doors.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(doors.entry(name.clone()).or_default())
+        };
+        let opened = {
+            let _open = door.lock().unwrap_or_else(PoisonError::into_inner);
+            open()
+        };
+        let mut doors = self.doors.lock().unwrap_or_else(PoisonError::into_inner);
+        if Arc::strong_count(&door) == 2 {
+            doors.remove(name);
+        }
+        opened
+    }
+
     fn frozen_layer(
+        &self,
+        name: &LayerName,
+        segments: &[Segment],
+    ) -> Result<Arc<Layer>, EngineError> {
+        self.opening(name, || self.frozen_layer_once(name, segments))
+    }
+
+    fn frozen_layer_once(
         &self,
         name: &LayerName,
         segments: &[Segment],
@@ -678,6 +709,14 @@ impl Engine {
         name: &LayerName,
         segments: &[Segment],
     ) -> Result<Arc<Layer>, EngineError> {
+        self.opening(name, || self.live_layer_once(name, segments))
+    }
+
+    fn live_layer_once(
+        &self,
+        name: &LayerName,
+        segments: &[Segment],
+    ) -> Result<Arc<Layer>, EngineError> {
         if let Some(layer) = self.known(name) {
             return Ok(layer);
         }
@@ -861,13 +900,14 @@ impl Engine {
         let disk = slot.and_then(|slot| slot.lock().ok()?.take());
         if let Some(disk) = disk {
             disk.log_chunks();
-            let others = self.layers_in_use();
             let chain = disk.chain();
-            for layer in chain.live.iter().chain(chain.frozen.iter().rev()) {
-                if !others.contains(&layer.name) {
-                    self.give_up(layer)?;
-                }
-            }
+            let layers: Vec<Arc<Layer>> = chain
+                .live
+                .iter()
+                .chain(chain.frozen.iter().rev())
+                .cloned()
+                .collect();
+            self.give_up_unused(&layers)?;
         }
         tracing::info!(%volume, "a volume is dropped from this worker");
         self.shared.tell(Told::Dropped(volume.clone()));
@@ -917,7 +957,26 @@ impl Engine {
         used
     }
 
-    fn give_up(&self, layer: &Arc<Layer>) -> Result<(), EngineError> {
+    /// Gives up each of `layers` that no volume here uses, once it is in the
+    /// pool. Which are used is decided, and they are given up, with the
+    /// engine's opening lock held for writing: no warm or follow opens a
+    /// layer meanwhile, so none finds a layer of its own half removed from
+    /// this worker's disk, or keeps one given up from under it.
+    fn give_up_unused(&self, layers: &[Arc<Layer>]) -> Result<(), EngineError> {
+        for layer in layers {
+            self.settle_to_give_up(layer)?;
+        }
+        let _closing = self.forgetting.write().map_err(|_| EngineError::Stopped)?;
+        let used = self.layers_in_use();
+        for layer in layers {
+            if !used.contains(&layer.name) {
+                self.give_up(layer)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn settle_to_give_up(&self, layer: &Arc<Layer>) -> Result<(), EngineError> {
         let started = Instant::now();
         while !layer.settled(Instant::now() + Duration::from_secs(1)) {
             if self.shared.is_stopped() {
@@ -929,6 +988,12 @@ impl Engine {
                 tracing::warn!(layer = %layer.name, %failure, "a dropped volume's layer is not in the pool yet");
             }
         }
+        Ok(())
+    }
+
+    fn give_up(&self, layer: &Arc<Layer>) -> Result<(), EngineError> {
+        let started = Instant::now();
+        self.settle_to_give_up(layer)?;
         layer.dropped();
         layer.store.fetches_ended();
         if let Ok(mut layers) = self.layers.lock() {
