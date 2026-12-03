@@ -42,6 +42,11 @@
 #               undrained, and no machine is ever stopped.
 #   --through-points  go on with a roll one by one although the two builds'
 #               guest assets differ (moves between them go through a point)
+#   --put-away  roll workers whose [own] sets put_away (refused without it):
+#               the file's path must be free, its filesystem have room for it,
+#               the module speak ABI 2; after the start the worker must say it
+#               puts memory away
+#   --unset=KEY take KEY out of [own] in each rolled worker's node.toml
 #   --own=KEY=VALUE  set KEY to the TOML VALUE under [own] in each rolled
 #               worker's node.toml (the file is kept and put back on a failure)
 #
@@ -70,7 +75,7 @@ firmware_url=https://github.com/cloud-hypervisor/edk2/releases/download/ch-97eeb
 firmware_sha256=dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624
 programs=(virtax-worker virtax-vmm virtax-control virtax-console virtax-ingress vx)
 
-dry_run="" module="" beside="" one_by_one="" through_points=""
+dry_run="" module="" beside="" one_by_one="" through_points="" put_away=""
 own_keys=()
 given=()
 for argument in "$@"; do
@@ -80,6 +85,8 @@ for argument in "$@"; do
     --beside) beside=1 ;;
     --one-by-one) one_by_one=1 ;;
     --through-points) through_points=1 ;;
+    --put-away) put_away=1 ;;
+    --unset=*) own_keys+=("${argument#--unset=}=") ;;
     --own=*) own_keys+=("${argument#--own=}") ;;
     --*) echo "rollout: no flag $argument" >&2; exit 2 ;;
     *) given+=("$argument") ;;
@@ -359,6 +366,104 @@ abi_check() {
     [ -z "$refused" ] && return 0
     [ -n "$dry_run" ] || exit 1
     echo "rollout: (dry run: the roll would stop here)" >&2
+}
+
+# On a worker: the put_away its worker will start with, its node.toml with
+# the --own KEY=VALUE changes (an empty VALUE takes KEY out) as one JSON
+# line: {"put_away": {...} or null, "exists": bool, "free": bytes on the
+# filesystem the file would be on}.
+put_away_of() {
+    local host=$1 node_dir=$2
+    shift 2
+    python3 - "$node_dir/run/$host/worker/node.toml" "$@" <<'PYTHON'
+import json, os, sys, tomllib
+path, changes = sys.argv[1], [a.split("=", 1) for a in sys.argv[2:]]
+with open(path, "rb") as f:
+    own = tomllib.load(f).get("own", {})
+for key, value in changes:
+    if value == "":
+        own.pop(key, None)
+    else:
+        own[key] = tomllib.loads("v = " + value)["v"]
+away = own.get("put_away")
+out = {"put_away": away, "exists": False, "free": None}
+if isinstance(away, dict) and away.get("file"):
+    out["exists"] = os.path.exists(away["file"])
+    where = os.path.dirname(away["file"])
+    while where and not os.path.isdir(where):
+        where = os.path.dirname(where)
+    st = os.statvfs(where or "/")
+    out["free"] = st.f_bavail * st.f_frsize
+print(json.dumps(out))
+PYTHON
+}
+
+# Refuses a roll that would start a worker with put_away set in its [own],
+# unless --put-away; with it, proves before anything is stopped: the file's
+# path is free, its filesystem has room for its size and 64 GiB more, and the
+# module the worker will run speaks ABI 2 or later (the worker refuses
+# put_away on ABI 1). MODULE as for abi_check.
+put_away_check() {
+    local sha=$1 module=$2
+    shift 2
+    local host said refused="" abi srcversion
+    abi=$(manifest_value "$sha" abi)
+    srcversion=$(manifest_value "$sha" srcversion)
+    for host in "$@"; do
+        said=$(ssh "$host" "sudo bash -s" <<<"$(declare -f put_away_of); put_away_of $host $node_dir$(own_args)") || fail "$host could not be read for its put_away"
+        local loaded swapped speaks
+        read -r loaded swapped < <(ssh "$host" "printf '%s %s\n' \"\$(cat /sys/module/virtax_host/parameters/abi 2>/dev/null || echo 1)\" \"\$(cat /sys/module/virtax_host/srcversion 2>/dev/null)\"")
+        if [ -n "$module" ] && [ "$swapped" != "$srcversion" ]; then speaks=${abi:-1}; else speaks=$loaded; fi
+        local verdict
+        verdict=$(python3 - "$said" "$speaks" "${put_away:-}" "$host" <<'PYTHON'
+import json, re, sys
+said, speaks, allowed, host = json.loads(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+away = said["put_away"]
+if not away:
+    print("ok\t%s starts with no put_away" % host)
+    sys.exit()
+if not allowed:
+    print("refuse\t%s would start with put_away %s: roll with --put-away to mean it" % (host, json.dumps(away)))
+    sys.exit()
+def size(text):
+    m = re.fullmatch(r"(\d+)\s*([KMGT]?)i?B?", str(text).strip(), re.I)
+    return int(m.group(1)) * 1024 ** "_KMGT".index(m.group(2).upper() or "_") if m else None
+wanted, problems = size(away.get("size")), []
+if said["exists"]:
+    problems.append("a file is at %s already" % away.get("file"))
+if wanted is None:
+    problems.append("its size %r cannot be read" % away.get("size"))
+elif said["free"] is not None and said["free"] < wanted + 64 * 1024**3:
+    problems.append("its filesystem has %.0f GiB free, and it needs %.0f GiB and 64 more" % (said["free"] / 1024**3, wanted / 1024**3))
+if speaks < 2:
+    problems.append("the module it runs on speaks ABI %d, and put_away needs 2" % speaks)
+if problems:
+    print("refuse\t%s would start with put_away %s: %s" % (host, json.dumps(away), "; ".join(problems)))
+else:
+    print("ok\t%s starts with put_away %s: the file's path is free, %.0f GiB free on its filesystem, the module speaks ABI %d" % (host, json.dumps(away), said["free"] / 1024**3, speaks))
+PYTHON
+)
+        case "$verdict" in
+        ok*) say "${verdict#ok	}" ;;
+        *) printf 'rollout: refused: %s\n' "${verdict#refuse	}" >&2; refused=1 ;;
+        esac
+    done
+    [ -z "$refused" ] && return 0
+    [ -n "$dry_run" ] || exit 1
+    echo "rollout: (dry run: the roll would stop here)" >&2
+}
+
+# The line release/before gets once the rollout this roll is part of is done:
+# the build the nodes ran before it (the repository's release/before names
+# it for the cross-build gates; only the tool's owner writes it).
+before_line() {
+    local sha=$1 before=$2
+    [ -z "$dry_run" ] || return 0
+    if [ -z "$before" ] || [ "$before" = "$sha" ]; then
+        say "release/before: the build before this roll is not known here (or is ${sha:0:12} itself): leave release/before as it is"
+        return 0
+    fi
+    say "release/before: once this rollout is done on every node, release/before gets the one line $before (the build the nodes ran before ${sha:0:12})"
 }
 
 # The staged commit whose virtax-worker WORKER's worker runs, by the sha of
@@ -1220,6 +1325,11 @@ end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("["))
 for key, value in wanted:
     line = "%s = %s" % (key, value)
     at = next((i for i in range(start + 1, end) if lines[i].split("=", 1)[0].strip() == key), None)
+    if value == "":
+        if at is not None:
+            del lines[at]
+            end -= 1
+        continue
     if at is None:
         last = max(i for i in range(start, end) if lines[i].strip())
         lines.insert(last + 1, line)
@@ -1299,6 +1409,16 @@ worker_up() {
     fi
     for _ in $(seq 100); do ip -4 addr show virtax-net0 2>/dev/null | grep -q inet && break; sleep 0.1; done
     ip -4 addr show virtax-net0 2>/dev/null | grep -q inet || { echo "the worker of $host listens but virtax-net0 has no address" >&2; return 1; }
+    if sed -n '/^\[own\]/,/^\[/p' "$run/worker/node.toml" | grep -qE '^put_away[[:space:]]*='; then
+        local away=""
+        for _ in $(seq 60); do
+            away=$(tail -c +"$((from + 1))" "$run/worker/worker.log" | sed 's/\x1b\[[0-9;]*m//g' | grep -a "machines' memory beyond what they may hold is put away" | tail -n 1)
+            [ -n "$away" ] && break
+            sleep 1
+        done
+        [ -n "$away" ] || { echo "the worker of $host has put_away in its [own] and did not say within 60 s that it puts memory away" >&2; tail -c +"$((from + 1))" "$run/worker/worker.log" | grep -aE 'ERROR|WARN' | tail -n 5 | cut -c1-300 >&2; return 1; }
+        echo "$host puts memory away: ${away:0:300}"
+    fi
     systemctl show -p MainPID --value "virtax-storage-$host" >"$run/storage.pid"
     echo "$pid" >"$run/worker/worker.pid"
     made_anew "$run/worker/worker.log" "$from"
@@ -1983,6 +2103,10 @@ roll() {
     local rolling=() cluster_order=""
     for node in "${nodes[@]}"; do case "$node" in worker-*) rolling+=("$node") ;; *) cluster_order=1 ;; esac; done
     abi_check "$sha" "$module" "${rolling[@]}"
+    put_away_check "$sha" "$module" "${rolling[@]}"
+    local before_sha
+    before_sha=$(worker_runs "${rolling[0]:-${workers[0]}}")
+    before_sha=${before_sha:-$control_vx}
     if [ -n "$dry_run" ]; then
         printf '\n----- what changes -----\n'
         for node in "${rolling[@]}"; do
@@ -2079,6 +2203,7 @@ roll() {
             first_check "$sha" "$node" moves || fail "the first-check on $node failed"
             end_check "$sha" "$node" || fail "the end-check on $node failed"
         done
+        before_line "$sha" "$before_sha"
         return 0
     fi
     local figures_before
@@ -2091,6 +2216,7 @@ roll() {
         first_check "$sha" "$node" moves || fail "the first-check on $node failed: nothing more is rolled"
         end_check "$sha" "$node" || fail "the end-check on $node failed: nothing more is rolled"
     done
+    before_line "$sha" "$before_sha"
 }
 
 # --- one by one ------------------------------------------------------------------
@@ -2329,6 +2455,10 @@ roll_one_by_one() {
     fi
     say "$verb ${nodes[*]} onto ${sha:0:12} one by one (cluster build ${expected:-?})$([ -n "$dry_run" ] && echo ' (dry run: nothing runs)')"
     abi_check "$sha" module "${rolling[@]}"
+    put_away_check "$sha" module "${rolling[@]}"
+    local before_sha
+    before_sha=$(worker_runs "${rolling[0]:-${workers[0]}}")
+    before_sha=${before_sha:-$control_vx}
     [ ${#rolling[@]} -eq 0 ] || assets_check "$sha" "${workers[@]}"
     # Every node's configuration is read by its staged program before the
     # first drain, so that no node is left unable to start halfway through.
@@ -2494,6 +2624,7 @@ roll_one_by_one() {
     fi
     [ -n "$dry_run" ] && return 0
     verify "$sha" "${nodes[@]}" || fail "a roll one by one onto ${sha:0:12} ended, and not every node it rolled runs it (above)"
+    before_line "$sha" "$before_sha"
 }
 
 # Runs one call of a roll's plan (as --dry-run prints them) on one host, to
