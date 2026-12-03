@@ -572,6 +572,10 @@ struct Shared<C, P> {
     /// The attempt each coming machine's move is expected under, whose
     /// pages alone are laid here.
     attempts: Mutex<BTreeMap<MachineId, laying::Attempt>>,
+    /// Regions made for an earlier attempt's pages that could not be removed
+    /// when it was let go, as a chunk was still being written into them;
+    /// removed before the next attempt makes its own under the same name.
+    left_over: Mutex<BTreeMap<MachineId, Vec<RegionName>>>,
     silences: Silences,
     sent: Mutex<BTreeMap<PointId, Saved>>,
     guests: crate::services::Guests,
@@ -943,6 +947,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 move_peers: Mutex::new(BTreeMap::new()),
                 last_parts: Mutex::new(BTreeMap::new()),
                 attempts: Mutex::new(BTreeMap::new()),
+                left_over: Mutex::new(BTreeMap::new()),
                 silences: Silences::default(),
                 sent: Mutex::default(),
                 guests: crate::services::Guests::default(),
@@ -2726,6 +2731,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if !lock(&self.expecting).contains_key(id) {
             bail!("no machine {id} is on its way here");
         }
+        self.remove_left_over(id)?;
         let started = Instant::now();
         let regions: Vec<Region> = self
             .parts
@@ -2957,10 +2963,54 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         self.parts.memory.unmap(&memory_name(id));
         for region in &received.regions {
             let region = &region.name;
-            if let Err(error) = self.parts.memory.remove(region) {
-                tracing::warn!(%id, %region, "a region made for a coming machine's pages is not removed: {error:#}");
+            match self.parts.memory.remove(region) {
+                Ok(Outcome::InUse) => {
+                    tracing::warn!(%id, %region, "a region made for a coming machine's pages is still in use and is left over: it is removed before the machine's next attempt makes its own");
+                    lock(&self.left_over)
+                        .entry(id.clone())
+                        .or_default()
+                        .push(region.clone());
+                }
+                Ok(Outcome::Done | Outcome::Missing) => {}
+                Err(error) => {
+                    tracing::warn!(%id, %region, "a region made for a coming machine's pages is not removed: {error:#}");
+                }
             }
         }
+    }
+
+    /// Removes what is left over of regions made for an earlier attempt's
+    /// pages of machine `id`; fails while any is still in use, so that this
+    /// attempt makes none under the same memory name over it.
+    fn remove_left_over(&self, id: &MachineId) -> anyhow::Result<()> {
+        let Some(left) = lock(&self.left_over).remove(id) else {
+            return Ok(());
+        };
+        let mut still = Vec::new();
+        for region in left {
+            match self.parts.memory.remove(&region) {
+                Ok(Outcome::InUse) => still.push(region),
+                Ok(Outcome::Done | Outcome::Missing) => {
+                    tracing::info!(%id, %region, "a region left over from an earlier attempt's pages is removed");
+                }
+                Err(error) => {
+                    tracing::warn!(%id, %region, "a region left over from an earlier attempt's pages is not removed: {error:#}");
+                    still.push(region);
+                }
+            }
+        }
+        if still.is_empty() {
+            return Ok(());
+        }
+        let names = still
+            .iter()
+            .map(|region| region.0.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        lock(&self.left_over).insert(id.clone(), still);
+        bail!(
+            "regions made for an earlier attempt's pages of machine {id} are still in use ({names}): this attempt's are not made over them"
+        )
     }
 
     /// Takes the last of a moving machine while it is held still where it
