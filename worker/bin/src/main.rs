@@ -517,9 +517,6 @@ async fn run(flags: NodeFlags) -> ExitCode {
         Ok(loaded) => loaded,
         Err(error) => return refused(error),
     };
-    if let Err(error) = memory::usable(own.move_reader, own.move_self_check) {
-        return refused(error);
-    }
     let telemetry = match virtax_program::telemetry::init(
         virtax_program::telemetry::Service::Worker,
         Some(own.name.as_str()),

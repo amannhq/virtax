@@ -561,15 +561,16 @@ impl Drop for Writable {
     }
 }
 
-/// Refuses what is not for use yet: reading a moving machine's memory
-/// through the host module, whose read copies to the worker while it holds a
-/// lock that the worker's own faults on the same memory wait for.
-pub fn usable(reader: MoveReader, check: bool) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        reader == MoveReader::Mapping && !check,
-        "a moving machine's memory read through the host module is not for use yet: leave out move_reader (it reads through a mapping) and move_self_check"
-    );
-    Ok(())
+/// The reader a move uses: the host module only where the worker is told to
+/// read through it and the loaded module copies to its callers with none of
+/// its locks held. A module from before held a region's lock through the
+/// copy, and its read beside this worker's own faults on the same memory, a
+/// self-check's among them, could deadlock the worker.
+fn effective(reader: MoveReader, copies_outside_locks: bool) -> MoveReader {
+    match reader {
+        MoveReader::Module if !copies_outside_locks => MoveReader::Mapping,
+        reader => reader,
+    }
 }
 
 impl Module {
@@ -766,6 +767,18 @@ impl Memory for Module {
             );
             return self.reader(memory);
         }
+        let copies_outside_locks = module::copies_outside_locks().unwrap_or_else(|error| {
+            tracing::warn!("the host module's parameters do not read: {error}");
+            false
+        });
+        if effective(self.reader, copies_outside_locks) == MoveReader::Mapping {
+            tracing::warn!(
+                memory,
+                reader = "mapping",
+                "the loaded host module holds its locks while it copies to the worker: a moving machine's memory is read through a mapping of it, not through the module"
+            );
+            return self.reader(memory);
+        }
         match ByRegion::try_new(control()?, regions)? {
             Some(mut by_region) => {
                 by_region.memory = memory.to_owned();
@@ -871,12 +884,12 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_refuses_the_modules_read_and_its_check_for_now() {
-        assert!(usable(MoveReader::Mapping, false).is_ok());
-        assert!(usable(MoveReader::default(), false).is_ok());
-        assert!(usable(MoveReader::Module, false).is_err());
-        assert!(usable(MoveReader::Mapping, true).is_err());
-        assert!(usable(MoveReader::Module, true).is_err());
+    fn a_move_reads_through_the_module_only_where_the_module_copies_outside_its_locks() {
+        assert_eq!(effective(MoveReader::Module, true), MoveReader::Module);
+        assert_eq!(effective(MoveReader::Module, false), MoveReader::Mapping);
+        assert_eq!(effective(MoveReader::Mapping, true), MoveReader::Mapping);
+        assert_eq!(effective(MoveReader::Mapping, false), MoveReader::Mapping);
+        assert_eq!(effective(MoveReader::default(), true), MoveReader::Mapping);
     }
 
     #[test]
