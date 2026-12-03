@@ -318,7 +318,7 @@ fn over(need: u64) bool {
     return limit != no_limit and inMemory() + need > limit;
 }
 
-fn nudge() void {
+pub fn nudge() void {
     const limit = keeping();
     if (limit == no_limit) return;
     if (inMemory() + margin(limit) / 2 > limit) kernel.away.kick();
