@@ -1570,3 +1570,80 @@ fn laying_with_the_file_full_answers_no_room_within_its_bound_and_goes_on_once_t
     );
     stop_putting_away(&control);
 }
+
+/// With the file full and a fault waiting for room, the module's lock is not
+/// held for a scan of the whole slot map for each page tried: held(), which
+/// takes that lock, keeps answering at once.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn with_the_file_full_the_module_answers_held_at_once_while_a_fault_waits_for_room() {
+    const REGION: u64 = 640 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("full-held", 512 * MIB);
+    let away = put_away(&control, &file, 64 * MIB);
+    let (region, mapping) = mapped(&control, REGION, &[], &format!("full-held-{run}"));
+    let written = std::sync::atomic::AtomicU64::new(0);
+    let stop = AtomicBool::new(false);
+    let host = file.host();
+    let (worst, asked, now) = std::thread::scope(|scope| {
+        let (written, stop, address) = (&written, &stop, mapping.address());
+        let filler = scope.spawn(move || {
+            for index in 0..REGION {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                address.write(index, 0x61);
+                written.store(index + 1, Ordering::Release);
+            }
+        });
+        let mut seen = 0;
+        let mut since = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while since.elapsed() < Duration::from_millis(500) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            let now = written.load(Ordering::Acquire);
+            assert!(
+                !filler.is_finished(),
+                "the region was written whole: nothing waited for room"
+            );
+            if now != seen {
+                (seen, since) = (now, Instant::now());
+            }
+        }
+        let now = held(&control);
+        let mut worst = Duration::ZERO;
+        let mut asked = 0u64;
+        let until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < until {
+            let started = Instant::now();
+            let _ = held(&control);
+            worst = worst.max(started.elapsed());
+            asked += 1;
+        }
+        stop.store(true, Ordering::Release);
+        control.put_away(Some(&host), None).unwrap();
+        filler.join().unwrap();
+        (worst, asked, now)
+    });
+    println!(
+        "virtax-try: with the file full ({} MiB put away, {} MiB room) and a fault waiting for room, held() answered {asked} times in 2 s, the slowest in {:.3} ms",
+        now.put_away.0 / MIB,
+        now.room.0 / MIB,
+        worst.as_secs_f64() * 1000.0
+    );
+    assert_eq!(now.room, Bytes(0), "the file was full: {now:?}");
+    assert!(
+        worst < Duration::from_millis(20),
+        "held() waited {:.3} ms behind eviction with the file full",
+        worst.as_secs_f64() * 1000.0
+    );
+    removed(&control, vec![(region, mapping)]);
+    drop(away);
+    assert_eq!(
+        held(&control).put_away,
+        Bytes(0),
+        "nothing is left put away"
+    );
+    stop_putting_away(&control);
+}

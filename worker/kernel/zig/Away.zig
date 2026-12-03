@@ -36,7 +36,10 @@ var pass_began: u64 = 0;
 
 const settle_ms = 500;
 
-const Evicted = enum { one, none, later, full };
+/// What one try to put pages away came to: some put away; none to put away
+/// now; none until the lap settles; the batch or the page-cache bound full,
+/// so it must drain first; or no slot left in the file at all.
+const Evicted = enum { one, none, later, full, no_room };
 
 const most_sharing = 256;
 const bound = 2048;
@@ -346,6 +349,7 @@ fn makeRoom(need: u64) bool {
                 kernel.away.kick();
                 return false;
             },
+            .no_room => return false,
         }
     }
     return true;
@@ -410,6 +414,10 @@ export fn virtax_away_work() callconv(.c) u64 {
                 finish();
                 return 0;
             },
+            .no_room => {
+                finish();
+                return settle_ms;
+            },
             .one => {},
             .full => if (pending_len == 0 and draining_len == 0 and cacheLeft() == 0) {
                 if (file) |target| kernel.file.tidy(target, 0);
@@ -444,6 +452,9 @@ fn cacheLeft() u64 {
 
 fn evictOne(patient: bool, want: u64) Evicted {
     if (pending_len >= batch or cacheLeft() == 0) return .full;
+    // With the file full, every page tried would scan the whole slot map
+    // for nothing, all under the module's lock: say so at once.
+    if (roomPages() == 0) return .no_room;
     var visits: u64 = 0;
     const limit = 2 * (kernel.away.held() + 1) + 64;
     var wrapped: u32 = 0;
@@ -476,6 +487,7 @@ fn evictOne(patient: bool, want: u64) Evicted {
         hand = index + @max(evicted, 1);
         last_evicted = evicted;
         if (evicted != 0) return .one;
+        if (roomPages() == 0) return .no_room;
     }
     return .none;
 }
