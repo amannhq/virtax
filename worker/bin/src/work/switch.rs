@@ -18,6 +18,47 @@ use crate::link::Order;
 use crate::names::*;
 use crate::state::{Machine, Released, Switch};
 
+/// Why a move switches through a point instead of with none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ThroughAPoint {
+    /// This worker's configuration says moves go through the pool.
+    Configured,
+    /// The worker it moves to cannot be reached straight.
+    NoPeer,
+    /// This worker's storage server does not know how to let a disk go as
+    /// it is.
+    CannotRelease,
+    /// This worker's vmm does not say how the machine is built.
+    NotBuilt,
+    /// The worker it moves to had no vmm built ahead for it when the rounds
+    /// ended, a second after they could have.
+    NotPrepared,
+    /// Its disks were not ready to be taken over there within the rounds'
+    /// bound.
+    DisksNotReady(String),
+}
+
+impl ThroughAPoint {
+    pub(super) fn says(&self) -> String {
+        match self {
+            Self::Configured => {
+                String::from("this worker's configuration moves machines through the pool")
+            }
+            Self::NoPeer => String::from("the worker it moves to cannot be reached straight"),
+            Self::CannotRelease => {
+                String::from("this worker's storage server cannot let a disk go as it is")
+            }
+            Self::NotBuilt => {
+                String::from("this worker's vmm does not say how the machine is built")
+            }
+            Self::NotPrepared => {
+                String::from("the worker it moves to had no vmm built ahead for it")
+            }
+            Self::DisksNotReady(why) => format!("its disks were not ready to be taken over: {why}"),
+        }
+    }
+}
+
 /// How a switch ended.
 pub(super) enum Switched {
     /// The cluster agreed that the machine is on the other worker.
@@ -59,10 +100,36 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     /// Whether a move away from this worker may switch without a point: the
     /// other worker has a vmm built ahead for the machine, and this worker's
     /// storage server lets disks go as they are.
-    pub(super) fn switches_straight(&self, prepared: bool) -> bool {
-        prepared
-            && self.move_way == virtax_cluster::configuration::MoveWay::Straight
-            && !self.cannot_release.load(Ordering::Relaxed)
+    /// Why a move to `to` whose rounds came to `rounds` cannot switch with
+    /// no point; none when it can. `built` says whether this worker's vmm
+    /// told how the machine is built.
+    pub(super) fn through_a_point(
+        &self,
+        to: &NodeName,
+        rounds: &super::Rounds,
+        built: bool,
+    ) -> Option<ThroughAPoint> {
+        if self.move_way == virtax_cluster::configuration::MoveWay::Pool {
+            return Some(ThroughAPoint::Configured);
+        }
+        if self.parts.cluster.peer(to).is_none() {
+            return Some(ThroughAPoint::NoPeer);
+        }
+        if self.cannot_release.load(Ordering::Relaxed) {
+            return Some(ThroughAPoint::CannotRelease);
+        }
+        if !built {
+            return Some(ThroughAPoint::NotBuilt);
+        }
+        if !rounds.prepared {
+            return Some(ThroughAPoint::NotPrepared);
+        }
+        if !rounds.disks_ready {
+            return Some(ThroughAPoint::DisksNotReady(
+                rounds.disks_wait.clone().unwrap_or_default(),
+            ));
+        }
+        None
     }
 
     /// The end of a move whose rounds are done and whose other worker has a

@@ -418,6 +418,8 @@ struct Rounds {
     /// they were ready for the switch when the rounds ended.
     disks: Option<disks::DisksTold>,
     disks_ready: bool,
+    /// Why the disks were not ready, when they were not.
+    disks_wait: Option<String>,
 }
 
 impl Rounds {
@@ -427,6 +429,7 @@ impl Rounds {
             prepared: false,
             disks: None,
             disks_ready: false,
+            disks_wait: None,
         }
     }
 }
@@ -4912,17 +4915,30 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 return Ok(());
             }
         };
-        let Rounds {
-            left,
-            prepared,
-            disks,
-            disks_ready,
-        } = rounds;
-        if self.switches_straight(prepared && disks_ready) {
+        let through = self.through_a_point(to, &rounds, built.is_some());
+        let Rounds { left, disks, .. } = rounds;
+        let Some(through) = through else {
             return self.move_straight(id, wanted, to, left, built, disks).await;
-        }
+        };
         drop(disks);
-        tracing::info!(%id, %to, prepared, disks_ready, "the move switches through a point");
+        let deepest = lock(&self.held)
+            .0
+            .get(id)
+            .into_iter()
+            .flat_map(|held| &held.regions)
+            .map(|region| region.under.len() + 1)
+            .max()
+            .unwrap_or(0);
+        if deepest + 1 > MOST_LAYERS {
+            let why = format!(
+                "it can only switch through a point ({}), and its memory has {deepest} layers, too many for that point's freeze",
+                through.says()
+            );
+            tracing::warn!(%id, %to, "the move is called off: {why}");
+            self.stay(id, wanted, to, &why, None).await;
+            return Ok(());
+        }
+        tracing::info!(%id, %to, why = %through.says(), "the move switches through a point");
         let still = Instant::now();
         self.progress(id, to, crate::progress::Step::SwitchingOver);
         tracing::info!(%id, %to, "moving the machine: it is held still");
@@ -5221,18 +5237,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         to: &NodeName,
         built_ahead: bool,
     ) -> anyhow::Result<Rounds> {
-        let deepest = lock(&self.held)
-            .0
-            .get(id)
-            .into_iter()
-            .flat_map(|held| &held.regions)
-            .map(|region| region.under.len() + 1)
-            .max()
-            .unwrap_or(0);
-        if deepest + 1 > MOST_LAYERS {
-            tracing::info!(%id, %to, layers = deepest, "its memory has too many layers for a freeze at the switch: the move goes to the switch");
-            return Ok(Rounds::none());
-        }
         let Some(peer) = self.parts.cluster.peer(to) else {
             return Ok(Rounds::none());
         };
@@ -5410,6 +5414,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             left: runs,
             prepared,
             disks: Some(disks),
+            disks_wait: disks_ready.as_ref().err().cloned(),
             disks_ready: disks_ready.is_ok(),
         })
     }
