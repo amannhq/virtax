@@ -19,13 +19,17 @@ pub struct Meta {
 }
 
 impl Meta {
+    /// What of a file's metadata the assets keep: its permissions alone. Its
+    /// times and owner are the same for every file, so that the same contents
+    /// make the same assets, under the same name, on every worker, however and
+    /// whenever the files came there.
     pub fn of(metadata: &Metadata) -> Self {
         Self {
             permissions: (metadata.mode() & 0o7777) as u16,
-            uid: metadata.uid(),
-            gid: metadata.gid(),
-            mtime: metadata.mtime(),
-            nsec: u32::try_from(metadata.mtime_nsec()).unwrap_or(0),
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            nsec: 0,
         }
     }
 }
