@@ -1,4 +1,4 @@
-use super::handover::{Handed, hand_over_ending, hand_over_named, hand_over_shaped};
+use super::handover::{Handed, LATE_COPIES, hand_over_ending, hand_over_named, hand_over_shaped};
 use super::*;
 
 fn built() -> vmm::AsBuilt {
@@ -169,6 +169,101 @@ async fn a_round_that_stalls_twice_goes_on_fresh_connections_each_time_and_the_m
                 .iter()
                 .all(|again| *again <= crate::work::straight::MOST_AGAIN),
         "its calls named none, then once, then the most times a move may: {agains:?}"
+    );
+}
+
+/// A machine whose switch is agreed and that the worker it moved to does not
+/// run is kept on the worker it left, held still with all of it, past the
+/// move's own asking, and says so; once that worker runs it, it is let go.
+#[tokio::test]
+async fn a_machine_the_other_worker_does_not_run_after_its_switch_is_kept_held_still_until_it_runs()
+{
+    let Handed { state, kept, .. } = hand_over_named("prepared-never-runs", Some(built())).await;
+    assert_eq!(
+        state.machines[&MachineId::from("prepared-never-runs")].on,
+        Some("worker-1".into()),
+        "the switch was agreed"
+    );
+    let kept = kept.expect("the bench looked at what worker-0 kept");
+    assert_eq!(
+        kept.held,
+        vec![i32::from(machine::Phase::Paused)],
+        "the machine is still held still here, its only running copy: {kept:?}"
+    );
+    assert!(
+        kept.waiting
+            .as_deref()
+            .is_some_and(|why| why.contains("worker-1, which has not run it yet")),
+        "and says what it waits for: {kept:?}"
+    );
+    assert!(kept.ended, "it is let go once worker-1 runs it");
+}
+
+/// A switch refused for a reason that then stops holding, while an earlier
+/// copy of the same switch is still on its way to the cluster: the move's
+/// call-off is agreed before the machine runs on here, so the late copy is
+/// refused, and the machine runs on here alone.
+#[tokio::test]
+async fn a_late_copy_of_a_refused_switch_is_refused_and_the_machine_runs_on_here_alone() {
+    let Handed { state, phases, .. } =
+        hand_over_ending("prepared-copy-late", Some(built()), "worker-0").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !LATE_COPIES
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(machine, _)| machine == "prepared-copy-late")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the late copy reached the cluster");
+    let late = LATE_COPIES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(machine, _)| machine == "prepared-copy-late")
+        .map(|(_, agreed)| *agreed);
+    assert_eq!(late, Some(false), "the late copy of the switch is refused");
+    assert_eq!(
+        state.machines[&MachineId::from("prepared-copy-late")].on,
+        Some("worker-0".into()),
+        "the machine stays where it ran"
+    );
+    assert_eq!(
+        phases,
+        vec![i32::from(machine::Phase::Running)],
+        "and runs on there"
+    );
+}
+
+/// A switch whose control does not answer for three seconds holds the
+/// machine still for as long, and ends as the cluster decided once it
+/// answers.
+#[tokio::test]
+async fn a_switch_control_does_not_answer_for_a_while_holds_the_machine_as_long_and_ends_as_decided()
+ {
+    let Handed {
+        state, took, here, ..
+    } = hand_over_named("prepared-control-gone", Some(built())).await;
+    assert_eq!(
+        state.machines[&MachineId::from("prepared-control-gone")].on,
+        Some("worker-1".into()),
+        "the switch control agreed once it answered stands"
+    );
+    assert!(
+        took >= Duration::from_secs(3),
+        "the machine was held for as long as control did not answer: {took:?}"
+    );
+    assert!(
+        !here
+            .lock()
+            .unwrap()
+            .disks
+            .iter()
+            .any(|(what, _)| *what == "resume"),
+        "nothing was taken back"
     );
 }
 

@@ -1205,6 +1205,8 @@ impl Cluster for Real {
         };
         let proposer = Arc::clone(self.cluster.proposer());
         let proposing = std::time::Instant::now();
+        let machine = crate::names::MachineId::from(switch.machine.0.as_str());
+        let mut said: Option<std::time::Instant> = None;
         let (at, outcome) = loop {
             match proposer.propose(change.clone()).await {
                 Ok(proposed) => break proposed,
@@ -1214,11 +1216,28 @@ impl Cluster for Real {
                     )));
                 }
                 Err(error) => {
-                    tracing::debug!(%error, "the switch is proposed again");
+                    let past = std::time::Instant::now() >= by;
+                    if past && said.is_none_or(|said| said.elapsed() >= Duration::from_secs(1)) {
+                        said = Some(std::time::Instant::now());
+                        tracing::warn!(id = %machine, %error, held_ms = proposing.elapsed().as_millis(), "the machine is held still for its switch, which control does not take: it is proposed again until control answers");
+                        crate::waiting::says(
+                            &machine,
+                            crate::waiting::Source::Moved,
+                            format!(
+                                "held still for a move to {}: control does not answer ({error})",
+                                switch.to
+                            ),
+                        );
+                    } else {
+                        tracing::debug!(%error, "the switch is proposed again");
+                    }
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
             }
         };
+        if said.is_some() {
+            crate::waiting::over(&machine, crate::waiting::Source::Moved);
+        }
         let propose_us = proposing.elapsed().as_micros();
         let reaching = std::time::Instant::now();
         self.cluster.repository().reached(at).await;

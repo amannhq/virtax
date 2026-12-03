@@ -523,3 +523,67 @@ async fn a_called_off_attempt_that_is_no_longer_expected_leaves_the_newer_one() 
     }
     coming.end().await;
 }
+
+/// A machine whose last came here before this worker started again, and
+/// whose switch is then agreed with no point, is never started from its
+/// disks: what was sent is gone with the restart, and it says so.
+#[tokio::test]
+async fn a_machine_whose_last_came_before_this_worker_started_again_is_never_started_from_its_disks()
+ {
+    let mut coming = coming().await;
+    coming.sent().await;
+    coming.stop.cancel();
+    (&mut coming.working).await.unwrap().unwrap();
+    let directory = coming._directory.path().to_owned();
+    let stop = CancellationToken::new();
+    let worker = Worker::new(Parts {
+        cluster: coming.local.clone(),
+        link: Link::open(directory.join("link.sock"), coming.local.clone()),
+        memory: Arc::new(coming.memory.clone()),
+        processes: coming.processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.join("vmm"),
+            blocks: directory.join("blocks.sock"),
+            held: directory.join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 0,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let working = tokio::spawn(worker.work(stop.clone()));
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.on = Some("worker-1".into());
+                m.moving = None;
+                m.from = None;
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
+    let said = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(why) =
+                crate::waiting::reason(&MachineId::from("m"), crate::waiting::Source::Worker)
+                && why.contains("its memory did not come with it")
+            {
+                return why;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("it says why it is not started");
+    assert!(
+        coming.processes.taken_states().is_empty(),
+        "it is never taken and started from its disks: {said}"
+    );
+    stop.cancel();
+    let _ = working.await;
+}

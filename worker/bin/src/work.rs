@@ -91,7 +91,20 @@ const TELLING_RUN: Duration = Duration::from_secs(10);
 /// The longest the first part of a coming machine's last waits for its
 /// other parts to be laid.
 const LAST_PARTS: Duration = Duration::from_secs(30);
-const MOVING_ON: Duration = Duration::from_secs(120);
+/// How long a move's own work asks the worker its machine moved to to run
+/// it, before it leaves the machine, held still with all of it, as the still
+/// copy that every pass goes on asking for until that worker runs it.
+#[cfg(not(test))]
+pub(super) const MOVING_ON: Duration = Duration::from_secs(120);
+#[cfg(test)]
+pub(super) const MOVING_ON: Duration = Duration::from_secs(2);
+/// What the source says in a machine's waiting while it keeps the still copy
+/// of a machine that moved and has not run where it moved to.
+fn not_run_there(to: &NodeName, why: &str) -> String {
+    format!(
+        "it moved to {to}, which has not run it yet: this worker keeps it held still, with all of it, until {to} says it runs ({why})"
+    )
+}
 /// The longest a move's rounds go on for its disks to be ready for the
 /// switch, before it switches through a point instead.
 const DISKS_READY: Duration = Duration::from_secs(60);
@@ -569,6 +582,11 @@ struct Shared<C, P> {
     /// as moved here, and when it then ran here, and how: until its run is
     /// answered.
     arrivals: Mutex<BTreeMap<MachineId, Arrival>>,
+    /// The machines whose last came here and that have not run here yet:
+    /// kept beside held.json across this worker's restarts, so that one whose
+    /// switch is agreed is never started from its disks for want of what was
+    /// sent, which a restart loses.
+    arriving: Mutex<BTreeSet<MachineId>>,
     /// The machines whose last came straight and which are not yet run here,
     /// nor failed to: a move's run is answered only once each has.
     landing: Landing,
@@ -929,6 +947,43 @@ fn kept_rests(path: &std::path::Path, below: Duration) -> std::collections::VecD
 
 /// Where a worker keeps the rests of its last switches: beside its held
 /// record.
+fn arriving_path(held: &std::path::Path) -> PathBuf {
+    held.with_file_name("arriving.json")
+}
+
+/// The machines kept as arriving here, as a restart finds them.
+fn kept_arriving(path: &std::path::Path) -> BTreeSet<MachineId> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|id| MachineId::from(id.as_str()))
+        .collect()
+}
+
+impl<C: Cluster, P: Processes> Shared<C, P> {
+    /// Keeps `id` as arriving here, or no longer, across restarts.
+    fn arriving(&self, id: &MachineId, arriving: bool) {
+        let mut kept = lock(&self.arriving);
+        let changed = match arriving {
+            true => kept.insert(id.clone()),
+            false => kept.remove(id),
+        };
+        if !changed {
+            return;
+        }
+        let ids: Vec<&str> = kept.iter().map(|id| id.0.as_str()).collect();
+        let path = arriving_path(&self.parts.paths.held);
+        let written = serde_json::to_vec(&ids)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| std::fs::write(&path, bytes));
+        if let Err(error) = written {
+            tracing::warn!(%id, path = %path.display(), "the machines arriving here are not kept: {error}");
+        }
+    }
+}
+
 fn rests_path(held: &std::path::Path) -> PathBuf {
     held.with_file_name("switch-rests.json")
 }
@@ -1116,6 +1171,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let held = Held::load(&parts.paths.held)?;
         let rests = kept_rests(&rests_path(&parts.paths.held), STILL_AT_MOST_KEPT);
         let left = left_over::load(&left_over::path(&parts.paths.held));
+        let arriving = kept_arriving(&arriving_path(&parts.paths.held));
         let (wake, woken) = tokio::sync::mpsc::unbounded_channel();
         Ok(Self {
             shared: Arc::new(Shared {
@@ -1135,6 +1191,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 merge_failed: Mutex::default(),
                 receiving: tokio::sync::Mutex::default(),
                 arrivals: Mutex::default(),
+                arriving: Mutex::new(arriving),
                 landing: Arc::default(),
                 longest: LONGEST,
                 move_way: virtax_cluster::configuration::MoveWay::default(),
@@ -1592,6 +1649,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         for (id, on) in found {
             let Some(on) = on else {
                 tracing::warn!(%id, "the still copy of a machine that moved away is placed here again: it is ended, never resumed");
+                crate::waiting::over(&id, crate::waiting::Source::Moved);
                 copies.insert(id, true);
                 continue;
             };
@@ -1616,10 +1674,16 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             if copy.runs_there.load(Ordering::Acquire) {
                 tracing::info!(%id, %on, "the still copy of a machine that moved there runs there now: it is ended here");
+                crate::waiting::over(&id, crate::waiting::Source::Moved);
                 copies.insert(id, true);
                 continue;
             }
             tracing::warn!(%id, %on, "this vmm holds the still copy of a machine that moved to {on}: it is kept paused and never resumed, until {on} says the machine runs there");
+            crate::waiting::says(
+                &id,
+                crate::waiting::Source::Moved,
+                not_run_there(&on, "it is asked again at every pass"),
+            );
             if copy.asking.is_none() {
                 let peer = self.shared.parts.cluster.peer(&on);
                 let machine = id.0.clone();
@@ -3452,6 +3516,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
         lock(&self.landing).insert(id.clone());
         let ready = started.elapsed();
+        self.arriving(&id, true);
         tracing::info!(%id, bytes, regions_us = made.as_micros(), written_us = written.as_micros(), ready_us = ready.as_micros(), "the last of a moving machine is here: it is ready to run");
         Ok(u64::try_from(ready.as_micros()).unwrap_or(u64::MAX))
     }
@@ -4019,6 +4084,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 
     async fn forget_coming(&mut self, id: &MachineId, from: &NodeName) {
         lock(&self.landing).remove(id);
+        self.arriving(id, false);
         lock(&self.last_parts).retain(|(machine, _), _| machine != id);
         if let Err(error) = self.expect_attempt(id, None).await {
             tracing::warn!(%id, %from, "a coming machine's move is forgotten while its attempt is not: {error:#}");
@@ -4110,6 +4176,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         id: &MachineId,
         wanted: &Machine,
     ) -> anyhow::Result<()> {
+        if matches!(wanted.wanted, Phase::Stopped | Phase::Hibernated) {
+            self.arriving(id, false);
+        }
         let local = self.running.as_ref().map(|running| running.phase);
         if local == Some(Phase::Paused)
             && matches!(wanted.wanted, Phase::Running | Phase::Paused)
@@ -4897,6 +4966,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             prepared = Some(ready);
             switched = Some(last);
         }
+        if wanted.from.is_none() && switched.is_none() && lock(&self.arriving).contains(id) {
+            bail!(
+                "it moved here and its memory did not come with it (this worker started again after its last came): it is not started from its disks; the worker it moved from keeps it held still"
+            );
+        }
         let carried: Option<&Saved> = from
             .as_ref()
             .map(|taken| &taken.state)
@@ -5000,6 +5074,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     regions: held.regions.iter().map(HeldRegion::region).collect(),
                 });
                 tracing::info!(%id, "the machine runs");
+                self.arriving(id, false);
                 drop(mapped.take());
                 Ok(())
             }
