@@ -299,6 +299,9 @@ pub struct Heard {
     pub saving: BTreeMap<MemoryLayerName, Saving>,
     pub seen: BTreeMap<PointId, SeenFile>,
     pub frozen: BTreeMap<VolumeName, LayerName>,
+    /// The layer each warm volume's writes went to when its storage server
+    /// last said it was warm; a freeze since is in `frozen`.
+    pub lives: BTreeMap<VolumeName, LayerName>,
     pub local: Option<Vec<LocalLayer>>,
     pub kept: BTreeSet<PointId>,
     pub saved: BTreeSet<MemoryLayerName>,
@@ -730,12 +733,19 @@ async fn hear<C: Cluster>(
             };
             match told {
                 T::Warm(warm) => {
-                    tracing::info!(volume = warm.volume, "told warm");
+                    tracing::info!(volume = warm.volume, live = warm.live, "told warm");
                     heard.answered(|order| {
                         matches!(order, Order::Warm(volume) | Order::TakeOver { volume, .. } if volume.0 == warm.volume)
                     });
                     heard.change(|heard| {
-                        heard.warm.insert(warm.volume.into());
+                        let volume = VolumeName::from(warm.volume);
+                        match warm.live.is_empty() {
+                            true => heard.lives.remove(&volume),
+                            false => heard
+                                .lives
+                                .insert(volume.clone(), LayerName::from(warm.live)),
+                        };
+                        heard.warm.insert(volume);
                     });
                 }
                 T::Dropped(dropped) => {
@@ -746,6 +756,7 @@ async fn hear<C: Cluster>(
                     heard.change(|heard| {
                         let volume = VolumeName::from(dropped.volume.clone());
                         heard.frozen.remove(&volume);
+                        heard.lives.remove(&volume);
                         heard.dropped.insert(volume);
                     });
                     cluster.register(Change::Dropped {

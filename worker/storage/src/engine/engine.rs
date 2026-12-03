@@ -187,6 +187,15 @@ impl Engine {
         waiting
     }
 
+    /// The layer the writes of `volume`, warm here, go to.
+    pub fn live_of(&self, volume: &VolumeName) -> Option<LayerName> {
+        self.disk(volume)?
+            .chain()
+            .live
+            .as_ref()
+            .map(|live| live.name.clone())
+    }
+
     pub fn disk(&self, volume: &VolumeName) -> Option<Arc<Disk>> {
         let slot = self.volumes.lock().ok()?.get(volume).cloned()?;
         slot.lock().ok()?.clone()

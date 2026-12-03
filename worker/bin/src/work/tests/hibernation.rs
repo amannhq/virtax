@@ -761,6 +761,14 @@ impl Staged {
     /// Stops the worker and starts it again, as a restart of its program
     /// does: what it held only in its memory is gone, its vmms and the
     /// storage server go on.
+    async fn stop_worker(&mut self) {
+        if let Some(running) = self.worker.take() {
+            running.stop.cancel();
+            running.working.await.unwrap().unwrap();
+            running.runtime.shutdown_background();
+        }
+    }
+
     async fn restart_worker(&mut self) {
         if let Some(running) = self.worker.take() {
             running.stop.cancel();
@@ -1767,6 +1775,61 @@ async fn points_captured_while_hibernated_and_after_the_wake_both_start_machines
     staged
         .start_from("mch-twice-two", "pnt-twice-2", &running)
         .await;
+    staged.down().await;
+}
+
+/// Two copies of a running machine's disk made while its worker's program
+/// was stopped leave the state two layers past the one the storage server
+/// writes: the worker started again freezes them one at a time, both copies
+/// become ready, and the machine, stopped, starts again with its disk whole,
+/// with no layer recorded empty by hand.
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_made_while_the_worker_was_stopped_are_both_ready_and_the_disk_still_starts() {
+    let mut staged = Staged::up(33).await;
+    staged.machine("mch-ahead", SMALL).await;
+    staged.stop_worker().await;
+    for copy in ["dsk-ahead-1", "dsk-ahead-2"] {
+        staged
+            .propose(cluster::change::Change::CopyDisk(cluster::CopyDisk {
+                id: copy.into(),
+                made: None,
+                disk: "dsk-mch-ahead".into(),
+                described: None,
+                live: format!("{copy}-live"),
+                source_live: format!("{copy}-source-live"),
+            }))
+            .await;
+    }
+    staged.start_worker();
+    let ready = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let (_, agreed) = staged.control.repository().agreed();
+            let ready = |id: &str| agreed.disks.iter().any(|disk| disk.id == id && disk.ready);
+            if ready("dsk-ahead-1") && ready("dsk-ahead-2") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(ready.is_ok(), "both copies are ready");
+    staged
+        .propose(cluster::change::Change::StopMachine(cluster::StopMachine {
+            machine: "mch-ahead".into(),
+            force: true,
+            grace: 0,
+        }))
+        .await;
+    staged.until_phase("mch-ahead", model::Phase::Stopped).await;
+    staged
+        .propose(cluster::change::Change::StartMachine(
+            cluster::StartMachine {
+                machine: "mch-ahead".into(),
+                on: String::new(),
+            },
+        ))
+        .await;
+    staged.until_phase("mch-ahead", model::Phase::Running).await;
     staged.down().await;
 }
 

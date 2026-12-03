@@ -362,7 +362,10 @@ impl Orders {
         match job {
             Job::Warm(volume) => {
                 self.engine.warm(volume)?;
-                self.link.tell(Told::Warm(volume.clone()));
+                self.link.tell(Told::Warm {
+                    volume: volume.clone(),
+                    live: self.engine.live_of(volume),
+                });
             }
             Job::Keep { point, state, seen } => {
                 self.engine.keep_state_seeing(point, state, seen.as_ref())?;
@@ -421,7 +424,10 @@ impl Orders {
             }
             Job::TakeOver { volume, tail } => {
                 self.engine.take_over(volume, tail)?;
-                self.link.tell(Told::Warm(volume.clone()));
+                self.link.tell(Told::Warm {
+                    volume: volume.clone(),
+                    live: self.engine.live_of(volume),
+                });
             }
             Job::Unfollow(volume) => self.engine.unfollow(volume),
             Job::Save(layer) => {

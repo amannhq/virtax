@@ -568,6 +568,7 @@ mod tests {
         for said in [
             wire::told::Told::Warm(wire::TellWarm {
                 volume: "root".into(),
+                ..Default::default()
             }),
             wire::told::Told::Fetched(wire::TellFetched {
                 point: "p1".into(),

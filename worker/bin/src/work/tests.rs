@@ -1564,8 +1564,16 @@ impl FakeStorage {
                         .unwrap()
                         .insert(warm.volume.clone(), live.0);
                 }
+                let live = self
+                    .lives
+                    .lock()
+                    .unwrap()
+                    .get(&warm.volume)
+                    .cloned()
+                    .unwrap_or_default();
                 vec![told(wire::told::Told::Warm(wire::TellWarm {
                     volume: warm.volume,
+                    live,
                 }))]
             }
             O::Release(release) if release.volume.starts_with("prepared-unknown") => {
@@ -1680,8 +1688,17 @@ impl FakeStorage {
                     .unwrap()
                     .disks
                     .push(("take over", take.volume.clone()));
+                let live = self
+                    .cluster
+                    .state()
+                    .volumes
+                    .get(&VolumeName::from(take.volume.as_str()))
+                    .and_then(|volume| volume.live.clone())
+                    .map(|live| live.0)
+                    .unwrap_or_default();
                 vec![told(wire::told::Told::Warm(wire::TellWarm {
                     volume: take.volume,
+                    live,
                 }))]
             }
             O::Unfollow(unfollow) => {
@@ -1895,8 +1912,18 @@ impl StorageLink for FakeStorage {
             warm
         };
         for volume in warm {
+            let live = storage
+                .lives
+                .lock()
+                .unwrap()
+                .get(&volume)
+                .cloned()
+                .unwrap_or_default();
             saying
-                .send(told(wire::told::Told::Warm(wire::TellWarm { volume })))
+                .send(told(wire::told::Told::Warm(wire::TellWarm {
+                    volume,
+                    live,
+                })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
         }
