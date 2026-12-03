@@ -64,6 +64,11 @@ const STATE_AGAIN: Duration = Duration::from_secs(30);
 const STATE_AGAIN: Duration = Duration::from_secs(3);
 const LOCAL_EVERY: Duration = Duration::from_secs(60);
 const STILL_AFTER: Duration = Duration::from_secs(10);
+/// The longest a machine may be held still for a move, when neither the move
+/// nor the common configuration says.
+const STILL_AT_MOST: Duration = Duration::from_secs(1);
+/// How many of its last switches a worker counts on for the rest of the next.
+const SWITCH_RESTS: usize = 8;
 /// The longest a stop waits for the work that holds a machine still, whatever
 /// span a move asked for: below the 60 s a worker's installed unit gives its
 /// program to stop.
@@ -553,6 +558,14 @@ struct Shared<C, P> {
     landing: Landing,
     longest: usize,
     move_way: virtax_cluster::configuration::MoveWay,
+    /// What a moving machine's switch aims at holding it still for, and the
+    /// longest it may be held still for a move, when the move asks for no
+    /// span of its own: the common configuration's, else 50 ms and 1 s.
+    still: Duration,
+    still_at_most: Duration,
+    /// The rest of this worker's last switches (all but sending the last),
+    /// newest last: what the rounds' end counts on.
+    switch_rests: Mutex<std::collections::VecDeque<Duration>>,
     move_connections: virtax_cluster::configuration::MoveConnections,
     /// Set once this worker's storage server could not let a disk go as it
     /// is: from then on a move switches the old way, through a point.
@@ -709,6 +722,9 @@ struct Hand<C, P> {
     /// How many times this move's rounds were sent again on a fresh
     /// connection after one stalled.
     again: u32,
+    /// Whether this work slowed the machine's processors through its vmm,
+    /// for its move's last rounds: they run freely again on every way out.
+    throttled: bool,
 }
 
 fn raft_position(triggered: Option<&crate::triggers::Triggered>, at: u64) -> i64 {
@@ -730,6 +746,30 @@ impl<C, P> Deref for Hand<C, P> {
 
     fn deref(&self) -> &Shared<C, P> {
         &self.shared
+    }
+}
+
+impl<C: Cluster, P: Processes> Shared<C, P> {
+    /// The rest of a switch, all but sending its last: what this worker's last
+    /// switches took, the median of them, or [`straight::SWITCH_FIXED`] before
+    /// it made any.
+    fn switch_rest(&self) -> Duration {
+        let rests = lock(&self.switch_rests);
+        let mut sorted: Vec<Duration> = rests.iter().copied().collect();
+        sorted.sort();
+        sorted
+            .get(sorted.len().saturating_sub(1) / 2)
+            .copied()
+            .unwrap_or(straight::SWITCH_FIXED)
+    }
+
+    /// Counts one more switch's rest.
+    fn switched(&self, rest: Duration) {
+        let mut rests = lock(&self.switch_rests);
+        rests.push_back(rest);
+        while rests.len() > SWITCH_RESTS {
+            rests.pop_front();
+        }
     }
 }
 
@@ -775,6 +815,23 @@ fn found_running(
     }
 }
 
+/// Lets the processors of the machine in a vmm found again run freely: a
+/// worker that slowed it for a move and stopped, or whose work for it was cut,
+/// may have left it slowed, and the vmm's throttle goes on until told.
+async fn run_freely(orders: &mut Orders, id: &MachineId) {
+    match orders.throttle(vmm::ThrottleRequest { share: 1.0 }).await {
+        Ok(_) => tracing::debug!(%id, "a machine found again runs freely"),
+        Err(status)
+            if matches!(
+                status.code(),
+                tonic::Code::Unimplemented | tonic::Code::FailedPrecondition
+            ) => {}
+        Err(status) => {
+            tracing::warn!(%id, "a machine found again may still be slowed: {}", status.message())
+        }
+    }
+}
+
 /// The vmm of `id` again, through the socket this worker knows it by, after
 /// the work for the machine ended without handing it back.
 async fn found_again<C: Cluster, P: Processes>(
@@ -791,6 +848,7 @@ async fn found_again<C: Cluster, P: Processes>(
     let mut orders = crate::vmm::orders(&socket);
     match holding(&mut orders).await {
         Ok(Holding::Machine(held, phase, has, boots, _)) if held == *id => {
+            run_freely(&mut orders, id).await;
             Some(found_running(socket, orders, phase, has, boots))
         }
         Ok(_) | Err(_) => None,
@@ -940,6 +998,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 landing: Arc::default(),
                 longest: LONGEST,
                 move_way: virtax_cluster::configuration::MoveWay::default(),
+                still: straight::STILL,
+                still_at_most: STILL_AT_MOST,
+                switch_rests: Mutex::new(std::collections::VecDeque::new()),
                 move_connections: virtax_cluster::configuration::MoveConnections::default(),
                 cannot_release: AtomicBool::new(false),
                 disks_left: Mutex::new(BTreeMap::new()),
@@ -998,6 +1059,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     pub fn with_move_way(mut self, way: virtax_cluster::configuration::MoveWay) -> Self {
         self.shared_mut().move_way = way;
+        self
+    }
+
+    /// The common configuration's stillness for moves: what the switch aims
+    /// at, and the longest a move may hold a machine still.
+    pub fn with_stills(mut self, still: Option<Duration>, at_most: Option<Duration>) -> Self {
+        let shared = self.shared_mut();
+        shared.still = still.unwrap_or(straight::STILL);
+        shared.still_at_most = at_most.unwrap_or(STILL_AT_MOST);
         self
     }
 
@@ -1278,7 +1348,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let longest = still
             .iter()
             .filter_map(|id| state.machines.get(id))
-            .map(|machine| machine.held_still_at_most.unwrap_or(STILL_AFTER))
+            .map(|machine| {
+                machine
+                    .held_still_at_most
+                    .unwrap_or(self.shared.still_at_most)
+            })
             .max()
             .unwrap_or_default()
             + RUNNING_HERE;
@@ -1439,6 +1513,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             Ok(Holding::Machine(id, phase, has, boots, _)) => {
                 tracing::info!(%id, %phase, socket = %socket.display(), "found a machine running");
+                run_freely(&mut orders, &id).await;
                 self.shared.attach_vmm_telemetry(&socket, orders.clone());
                 self.shared.sockets_insert(&id, &socket);
                 let slot = self.slots.entry(id).or_default();
@@ -1535,6 +1610,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             still: None,
             attempt: String::new(),
             again: 0,
+            throttled: false,
         };
         let (id, state) = (id.clone(), Arc::clone(state));
         slot.busy = Some(tokio::spawn(async move {
@@ -5005,6 +5081,18 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .await
                 .map_err(refused("pause"))?;
         }
+        if self.throttled {
+            match running
+                .orders
+                .throttle(vmm::ThrottleRequest { share: 1.0 })
+                .await
+            {
+                Ok(_) => self.throttled = false,
+                Err(status) => {
+                    tracing::warn!(%id, "its processors are not let run freely again: {}", status.message())
+                }
+            }
+        }
         if let HeldFor::Move(to, by) = &held_for {
             self.shared
                 .redirect(id, &found, to, *by, redirect::Carrying::AtTheHold)
@@ -5644,7 +5732,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         left: Vec<straight::Run>,
         built: &Option<vmm::AsBuilt>,
     ) -> anyhow::Result<Handed> {
-        let at_most = wanted.held_still_at_most.unwrap_or(STILL_AFTER);
+        let at_most = wanted.held_still_at_most.unwrap_or(self.still_at_most);
         let taken = self
             .held_still(
                 id,
@@ -5960,6 +6048,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let mut disks_ready;
         let mut would_end: Option<Instant> = None;
         let rounds_began = Instant::now();
+        let mut ending = straight::Ending::default();
+        let still = straight::aim(self.shared.still, wanted.held_still_at_most);
         loop {
             let units = straight::units(&runs);
             let bytes: u64 = units.iter().map(|unit| unit.len).sum();
@@ -6010,14 +6100,20 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             tracing::info!(%id, %to, round, "the host module is asked what the machine wrote since the round began");
             runs = written(&memory)?;
             let left: u64 = runs.iter().map(|run| run.len).sum();
-            let next = straight::next(
-                round,
-                left,
-                before,
-                sent.rate(),
-                straight::aim(wanted.held_still_at_most),
-                straight::SWITCH_FIXED,
+            let share = ending.share();
+            let rest = self.switch_rest();
+            let next = ending.next(
+                straight::Ran {
+                    round,
+                    left,
+                    before,
+                    rate: sent.rate(),
+                    written: left as f64 / sent.took.as_secs_f64().max(1e-3),
+                },
+                still,
+                rest,
                 straight::MOST_ROUNDS,
+                Instant::now(),
             );
             tracing::info!(
                 %id,
@@ -6033,6 +6129,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 to_waited_us_most = sent.waited_most.as_micros(),
                 to_laid_us_most = sent.laid_most.as_micros(),
                 mb_per_s = format!("{:.0}", sent.rate() / 1e6),
+                share,
+                rest_us = rest.as_micros(),
                 left_bytes = left,
                 told_runs = runs.len(),
                 "a round of the move went straight to the other worker"
@@ -6049,6 +6147,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 straight::Next::Round => {
                     before = Some(left);
                     round += 1;
+                }
+                straight::Next::Slow(share) => {
+                    self.slow(id, share).await.context(
+                        "it writes faster than its rounds carry, and its vmm does not slow it",
+                    )?;
+                    tracing::info!(%id, %to, round, share, written_mb_per_s = format!("{:.0}", left as f64 / sent.took.as_secs_f64().max(1e-3) / 1e6), carried_mb_per_s = format!("{:.0}", sent.rate() / 1e6), "the machine writes faster than its rounds carry: its processors run this share of the time while the last rounds run");
+                    before = Some(left);
+                    round += 1;
+                }
+                straight::Next::CallOff(why) => {
+                    bail!(why);
                 }
                 straight::Next::Switch(why) => {
                     disks_ready = disks.ready();
@@ -6147,6 +6256,33 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         });
     }
 
+    /// Lets the machine's processors run only `share` of the time, through
+    /// its vmm; 1 lets them run freely again.
+    async fn slow(&mut self, id: &MachineId, share: f64) -> anyhow::Result<()> {
+        let running = self
+            .running
+            .as_mut()
+            .ok_or_else(|| anyhow!("it has no vmm on this worker"))?;
+        running
+            .orders
+            .throttle(vmm::ThrottleRequest { share })
+            .await
+            .map_err(refused("throttle"))?;
+        self.throttled = share < 1.0;
+        tracing::debug!(%id, share, "the machine's processors run a share of the time");
+        Ok(())
+    }
+
+    /// Lets the machine's processors run freely again, if this work slowed
+    /// them.
+    async fn unslow(&mut self, id: &MachineId) {
+        if self.throttled
+            && let Err(error) = self.slow(id, 1.0).await
+        {
+            tracing::warn!(%id, "its processors are not let run freely again: {error:#}");
+        }
+    }
+
     async fn stay(
         &mut self,
         id: &MachineId,
@@ -6155,6 +6291,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         why: &str,
         point: Option<&PointId>,
     ) {
+        self.unslow(id).await;
         self.drop_move_peer(id);
         self.progress(
             id,

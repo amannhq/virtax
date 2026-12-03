@@ -44,13 +44,25 @@ pub fn round_bound(bytes: u64, spent: Duration) -> Duration {
 
 /// What the rounds aim at: the stillness the move asked for when it is
 /// shorter than the configured aim, else the configured aim.
-pub fn aim(asked: Option<Duration>) -> Duration {
-    asked.map_or(STILL, |asked| asked.min(STILL))
+pub fn aim(configured: Duration, asked: Option<Duration>) -> Duration {
+    asked.map_or(configured, |asked| asked.min(configured))
 }
 
-/// What the switch costs besides sending the last pages, until it is
-/// measured: boxd measured its own at 30 ms.
+/// What the switch costs besides sending the last pages, until this worker
+/// has measured its own switches: boxd measured its own at 30 ms.
 pub const SWITCH_FIXED: Duration = Duration::from_millis(30);
+/// What the last may take when `still` leaves nothing after the rest of the
+/// switch: the aim is then missed by the rest, not by the rounds.
+pub const LAST_FLOOR: Duration = Duration::from_millis(10);
+/// The least share of the time a slowed machine's processors run.
+pub const SHARE_FLOOR: f64 = 0.1;
+/// A share below which a machine is slowed for at most [`LOW_AT_MOST`]
+/// before its move is called off.
+pub const SHARE_LOW: f64 = 0.5;
+pub const LOW_AT_MOST: Duration = Duration::from_secs(5);
+/// A round that ran at less than this part of the rounds before it is a
+/// sick round: one more round is sent before anything is decided on it.
+pub const SICK: f64 = 0.5;
 
 /// A run of a machine's memory: where it starts in the machine's memory, and
 /// its bytes.
@@ -61,41 +73,130 @@ pub struct Run {
 }
 
 /// What comes after a round.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Next {
+    /// One more round.
     Round,
+    /// One more round, the machine's processors running this share of the
+    /// time from now on.
+    Slow(f64),
+    /// The rounds end; the switch follows.
     Switch(&'static str),
+    /// The move is called off, for this reason.
+    CallOff(String),
 }
 
-/// boxd's rule: switch once what is left would take no longer than `still`
-/// leaves after `fixed`, at the rate the last round ran at; or after
-/// `most` rounds; or when, from round 3 on, a round shrank what is left by
-/// less than a tenth, since then it does not converge (the caller slows the
-/// machine, or calls the move off).
-pub fn next(
-    round: u32,
-    left: u64,
-    before: Option<u64>,
-    bytes_per_second: f64,
-    still: Duration,
-    fixed: Duration,
-    most: u32,
-) -> Next {
-    if left == 0 {
-        return Next::Switch("nothing written");
+/// How a round ran, as the rule reads it.
+#[derive(Clone, Copy, Debug)]
+pub struct Ran {
+    pub round: u32,
+    /// What is left to send after the round: what the machine wrote while
+    /// it ran.
+    pub left: u64,
+    /// What was left after the round before, if any.
+    pub before: Option<u64>,
+    /// Bytes a second the round was carried at.
+    pub rate: f64,
+    /// Bytes a second the machine wrote while the round ran.
+    pub written: f64,
+}
+
+/// The rule that ends a move's rounds, round after round: boxd's rule (the
+/// rounds end when what is left would take no longer than `still` leaves
+/// after the rest of the switch, at the rate the last round ran at), with
+/// the machine slowed through its vmm, in steps, when it writes faster than
+/// the rounds can carry; never held still on a last that would not fit.
+#[derive(Debug)]
+pub struct Ending {
+    rates: Vec<f64>,
+    sick: bool,
+    share: f64,
+    low_since: Option<Instant>,
+}
+
+impl Default for Ending {
+    fn default() -> Self {
+        Self {
+            rates: Vec::new(),
+            sick: false,
+            share: 1.0,
+            low_since: None,
+        }
     }
-    let budget = still.saturating_sub(fixed);
-    if bytes_per_second > 0.0 && left as f64 / bytes_per_second <= budget.as_secs_f64() {
-        return Next::Switch("converged");
+}
+
+impl Ending {
+    /// The share of the time the machine's processors run now.
+    pub fn share(&self) -> f64 {
+        self.share
     }
-    if round + 1 >= most {
-        return Next::Switch("most rounds");
+
+    pub fn next(
+        &mut self,
+        ran: Ran,
+        still: Duration,
+        rest: Duration,
+        most: u32,
+        now: Instant,
+    ) -> Next {
+        if ran.left == 0 {
+            return Next::Switch("nothing written");
+        }
+        let healthy = median(&self.rates);
+        if !self.sick && healthy.is_some_and(|healthy| ran.rate < SICK * healthy) {
+            self.sick = true;
+            return Next::Round;
+        }
+        self.sick = false;
+        self.rates.push(ran.rate);
+        let budget = still.saturating_sub(rest).max(LAST_FLOOR);
+        if ran.rate > 0.0 && ran.left as f64 / ran.rate <= budget.as_secs_f64() {
+            return Next::Switch("converged");
+        }
+        let says = |share: f64| {
+            format!(
+                "it writes {:.0} MB/s at share {:.2} against {:.0} MB/s carried",
+                ran.written / 1e6,
+                share,
+                ran.rate / 1e6
+            )
+        };
+        if let Some(since) = self.low_since
+            && now.saturating_duration_since(since) > LOW_AT_MOST
+        {
+            return Next::CallOff(format!(
+                "its rounds cannot close: slowed below share {SHARE_LOW} for more than {} s, {}",
+                LOW_AT_MOST.as_secs(),
+                says(self.share)
+            ));
+        }
+        let shrinking = !(ran.round >= 3
+            && ran
+                .before
+                .is_some_and(|before| ran.left.saturating_mul(10) > before.saturating_mul(9)));
+        if shrinking && ran.round + 1 < most {
+            return Next::Round;
+        }
+        if self.share <= SHARE_FLOOR + f64::EPSILON {
+            return Next::CallOff(format!("its rounds cannot close: {}", says(self.share)));
+        }
+        let wanted = if ran.written > 0.0 {
+            self.share * 0.5 * ran.rate / ran.written
+        } else {
+            self.share / 2.0
+        };
+        self.share = wanted.min(self.share / 2.0).max(SHARE_FLOOR);
+        if self.share < SHARE_LOW && self.low_since.is_none() {
+            self.low_since = Some(now);
+        }
+        Next::Slow(self.share)
     }
-    if round >= 3 && before.is_some_and(|before| left.saturating_mul(10) > before.saturating_mul(9))
-    {
-        return Next::Switch("not converging");
-    }
-    Next::Round
+}
+
+fn median(values: &[f64]) -> Option<f64> {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    sorted.get(sorted.len().saturating_sub(1) / 2).copied()
 }
 
 /// `runs`, merged where they touch and cut into pieces of at most [`UNIT`]

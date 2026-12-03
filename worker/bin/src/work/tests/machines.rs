@@ -1273,7 +1273,7 @@ async fn a_move_whose_state_does_not_reach_the_pool_while_the_machine_may_be_hel
     bench.here.lock().unwrap().unanswered_keeps = 1;
     let why = moved_away(&bench, "m-held").await;
     assert!(
-        why.starts_with("its memory and state did not reach the pool within the 10 s a moving machine may be held still (")
+        why.starts_with("its memory and state did not reach the pool within the 1 s a moving machine may be held still (")
             && why.contains(" GiB saved): the pool is too slow for a move now, and the move can be tried again"),
         "{why}"
     );
@@ -1311,7 +1311,7 @@ async fn a_move_that_would_hold_the_machine_still_too_long_says_where_the_time_w
     assert!(
         why.starts_with("it would be held still ")
             && why.contains(
-                " s, more than the 10 s a moving machine may be: saving its memory and state took "
+                " s, more than the 1 s a moving machine may be: saving its memory and state took "
             )
             && why.contains(" s and letting its disks go ")
             && why.ends_with(
