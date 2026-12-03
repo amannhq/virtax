@@ -264,6 +264,9 @@ pub struct Heard {
     pub dropped: BTreeSet<VolumeName>,
     /// The volumes let go as they are, each as the storage server left it.
     pub released: BTreeMap<VolumeName, crate::state::Released>,
+    /// The storage server does not know the order to let a volume go as it
+    /// is: it is older than this worker.
+    pub release_unknown: bool,
     /// The released volumes taken back since they were last ordered.
     pub resumed: BTreeSet<VolumeName>,
     /// How far each volume open on another worker is followed here.
@@ -681,6 +684,7 @@ async fn hear<C: Cluster>(
                         "the storage server does not know an order this worker sent: a disk let go as it is is the only one it may not know yet"
                     );
                     heard.change(|heard| {
+                        heard.release_unknown = true;
                         for order in releases {
                             heard.failed.push((
                                 order,

@@ -41,6 +41,17 @@ impl Cluster for Peered {
                 "the cluster is not as the switch expects it",
             )));
         }
+        if switch.machine.0.starts_with("prepared-unproposed") {
+            return Err(crate::cluster::Unswitched::NotProposed(String::from(
+                "the reports this worker made before it are not decided in time",
+            )));
+        }
+        if switch.machine.0.starts_with("prepared-reproposed") {
+            self.local.switch(switch, by).await?;
+            return Err(crate::cluster::Unswitched::Refused(String::from(
+                "the machine is not on the worker it leaves",
+            )));
+        }
         self.local.switch(switch, by).await
     }
 
@@ -245,6 +256,9 @@ pub(super) async fn hand_over_ending(
         .change(|state| {
             if let Some(m) = state.machines.get_mut(&MachineId::from(name)) {
                 m.moving = Some("worker-1".into());
+                if name.starts_with("prepared-late") {
+                    m.held_still_at_most = Some(Duration::from_millis(600));
+                }
             }
         })
         .unwrap();

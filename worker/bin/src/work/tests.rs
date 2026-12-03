@@ -26,6 +26,21 @@ mod alter;
 /// A worker's peers as the tests serve them: what `Peers` answers, and a
 /// round of pages taken and counted, since the worker a machine moves to is
 /// not the one under test.
+/// Every Pushed a fake worker-1 was asked, by every test: each test reads
+/// those of its own machine.
+static PUSHED: Mutex<Vec<crate::proto::PushedRequest>> = Mutex::new(Vec::new());
+
+/// What a fake worker-1 was told of machine `machine`'s disks.
+fn pushed_of(machine: &str) -> Vec<crate::proto::PushedRequest> {
+    PUSHED
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|pushed| pushed.machine == machine)
+        .cloned()
+        .collect()
+}
+
 struct TakesPages(
     crate::peers::Peers,
     Arc<Mutex<Vec<crate::proto::PageChunk>>>,
@@ -122,6 +137,12 @@ impl crate::proto::workers_server::Workers for TakesPages {
         request: Request<crate::proto::PushedRequest>,
     ) -> Result<Response<crate::proto::PushedAnswer>, Status> {
         let request = request.into_inner();
+        PUSHED.lock().unwrap().push(request.clone());
+        if request.machine.starts_with("prepared-unhanded") && request.left.is_some() {
+            return Err(Status::failed_precondition(
+                "the disk is not read up to where it was let go",
+            ));
+        }
         Ok(Response::new(crate::proto::PushedAnswer {
             sequence: request.left.as_ref().map_or(0, |left| left.sequence),
             volume: request.volume,
@@ -875,6 +896,16 @@ impl Vmm for FakeVmm {
     }
 
     async fn save(&self, _: Request<vmm::SaveRequest>) -> Result<Response<vmm::Saved>, Status> {
+        {
+            let mut held = self.0.lock().unwrap();
+            if held
+                .holding
+                .as_ref()
+                .is_some_and(|(machine, _)| machine.id.starts_with("prepared-lost"))
+            {
+                held.lost = vec![String::from("root")];
+            }
+        }
         if let Some((machine, _)) = &self.0.lock().unwrap().holding
             && let Some(shown) = self.8.shown.lock().unwrap().get(&machine.id)
         {
@@ -1260,6 +1291,10 @@ impl FakeStorage {
             O::Save(_) => here.saving_slowly,
             O::Drop(_) => here.dropping_slowly,
             O::Bring(_) => here.bringing_slowly,
+            O::Release(release) if release.volume.starts_with("prepared-late") => !here
+                .disks
+                .iter()
+                .any(|(what, volume)| *what == "resume" && *volume == release.volume),
             _ => false,
         }
     }
@@ -1294,6 +1329,18 @@ impl FakeStorage {
                     why: String::from("an order of no kind"),
                 }))]
             }
+            O::Release(release) if release.volume.starts_with("prepared-serving") => {
+                vec![told(wire::told::Told::Failed(wire::TellFailed {
+                    order: Some(wire::Ordered {
+                        order: Some(O::Release(release.clone())),
+                        trace: None,
+                    }),
+                    why: format!(
+                        "volume {} still takes requests: 1 of its queues run, and it is let go only once its vmm has stopped them",
+                        release.volume
+                    ),
+                }))]
+            }
             O::Release(release) if release.volume.starts_with("prepared-unreleased") => {
                 vec![told(wire::told::Told::Failed(wire::TellFailed {
                     order: Some(wire::Ordered {
@@ -1317,14 +1364,15 @@ impl FakeStorage {
                     .and_then(|volume| volume.live.clone())
                     .map(|live| live.0)
                     .unwrap_or_default();
+                let told_where = release.volume.starts_with("prepared-told");
                 vec![told(wire::told::Told::Released(wire::TellReleased {
                     volume: release.volume,
                     live,
-                    end: 0,
-                    sequence: 0,
+                    end: if told_where { 9 * 4096 } else { 0 },
+                    sequence: if told_where { 7 } else { 0 },
                     held: Vec::new(),
-                    newest_slot: None,
-                    newest_at: None,
+                    newest_slot: told_where.then_some(1),
+                    newest_at: told_where.then_some(4096),
                 }))]
             }
             O::Resume(resume) => {

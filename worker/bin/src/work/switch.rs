@@ -107,16 +107,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Switched::CalledOff(why) => {
                 let why = format!("{why:#}");
                 tracing::warn!(%id, %to, held_ms = still.elapsed().as_millis(), "the move is called off: {why}");
-                let released: Vec<VolumeName> = self.parts.link.heard.read(|heard| {
-                    wanted
-                        .disks
-                        .iter()
-                        .map(|disk| disk.volume.clone())
-                        .filter(|volume| heard.released.contains_key(volume))
-                        .collect()
-                });
-                if !released.is_empty()
-                    && let Err(error) = self.resume_disks(&released).await
+                let volumes: Vec<VolumeName> = wanted
+                    .disks
+                    .iter()
+                    .map(|disk| disk.volume.clone())
+                    .collect();
+                let unknown = self.parts.link.heard.read(|heard| heard.release_unknown);
+                if !volumes.is_empty()
+                    && !unknown
+                    && let Err(error) = self.resume_disks(&volumes).await
                 {
                     tracing::error!(%id, %to, "the disks let go for the switch are not taken back: {error:#}");
                 }
@@ -268,7 +267,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .map_err(refused("save"))?
             .into_inner();
         let saved = still.elapsed();
-        if self.as_built().await != built {
+        let (now_built, lost) = self.as_built_and_lost().await;
+        if !lost.is_empty() {
+            bail!(
+                "its vmm cannot stop the queues of {} or have them back from the storage server; it runs on here, and the move can be tried again",
+                lost.join(", ")
+            );
+        }
+        if now_built != built {
             bail!(
                 "its vmm here has it built otherwise than when {to} was asked to expect it; it runs on here, and the move can be tried again"
             );
@@ -344,12 +350,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         };
         let ((sent, last), (handed, released_at, disks_handed)) = tokio::join!(sending, releasing);
         if let Handing::NotReleased(error) = handed? {
-            let none = self.parts.link.heard.read(|heard| {
-                volumes
-                    .iter()
-                    .all(|volume| !heard.released.contains_key(volume))
+            let unknown = self.parts.link.heard.read(|heard| {
+                heard.release_unknown
+                    && volumes
+                        .iter()
+                        .all(|volume| !heard.released.contains_key(volume))
             });
-            if none && !volumes.is_empty() {
+            if unknown && !volumes.is_empty() {
                 self.cannot_release.store(true, Ordering::Relaxed);
                 tracing::warn!(%id, %to, "this worker's storage server let none of the machine's disks go as they are: moves away from this worker switch through a point from now on");
             }
