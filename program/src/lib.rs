@@ -182,6 +182,41 @@ pub fn tcp_channel(host: &str, port: u16) -> Result<Channel, Error> {
         .map_err(|_| Error::Address(uri))
 }
 
+/// How often a watched channel pings its connection while calls are open,
+/// how long a ping may go unanswered, and how long the connection may leave
+/// bytes unacknowledged, before it is closed and its calls fail.
+pub const WATCH_PING: Duration = Duration::from_secs(2);
+pub const WATCH_PING_ANSWER: Duration = Duration::from_secs(5);
+pub const WATCH_UNACKNOWLEDGED: Duration = Duration::from_secs(10);
+
+/// A channel like [`tcp_channel`] whose connection is seen to stop within
+/// seconds: HTTP/2 pings while calls are open, and a TCP user timeout.
+pub fn watched_tcp_channel(host: &str, port: u16) -> Result<Channel, Error> {
+    let uri = format!("http://{}:{port}", bracketed(host));
+    let endpoint = Endpoint::from_shared(uri.clone()).map_err(|_| Error::Address(uri))?;
+    let host = host.to_owned();
+    Ok(wide(endpoint)
+        .http2_keep_alive_interval(WATCH_PING)
+        .keep_alive_timeout(WATCH_PING_ANSWER)
+        .keep_alive_while_idle(false)
+        .connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
+            let host = host.clone();
+            async move {
+                let stream = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+                stream.set_nodelay(true)?;
+                let unacknowledged =
+                    u32::try_from(WATCH_UNACKNOWLEDGED.as_millis()).unwrap_or(u32::MAX);
+                nix::sys::socket::setsockopt(
+                    &stream,
+                    nix::sys::socket::sockopt::TcpUserTimeout,
+                    &unacknowledged,
+                )
+                .map_err(io::Error::from)?;
+                Ok::<_, io::Error>(TokioIo::new(stream))
+            }
+        })))
+}
+
 fn bracketed(host: &str) -> String {
     match host.parse::<std::net::Ipv6Addr>() {
         Ok(_) => format!("[{host}]"),

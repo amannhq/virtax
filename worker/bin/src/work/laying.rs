@@ -3,6 +3,7 @@
 //! one before is laid, and a chunk of many runs is laid in one go.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
@@ -24,7 +25,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let forgotten = attempt.is_none();
         *expected
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = attempt;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Expected { attempt, again: 0 };
         if forgotten {
             lock(&self.attempts).remove(id);
         }
@@ -50,10 +51,66 @@ pub struct Laid {
 /// The attempt of a coming machine's move whose pages may be laid here now:
 /// none once the move is forgotten. A new attempt takes it for writing, so a
 /// call of an earlier attempt lays no chunk once the new one has begun.
-pub type Attempt = Arc<std::sync::RwLock<Option<String>>>;
+pub type Attempt = Arc<std::sync::RwLock<Expected>>;
+
+/// The attempt a coming machine's move is expected under, and how many
+/// times its rounds were sent again on a fresh connection: a call that names
+/// fewer lays no chunk once a call naming more has begun.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Expected {
+    pub attempt: Option<String>,
+    pub again: u32,
+}
+
+/// How long a call waits for the laying thread to take a chunk, or to end,
+/// and for calls sent before it to stop laying, before it fails naming what
+/// the thread lays.
+#[cfg(not(test))]
+pub const LAY_BOUND: Duration = Duration::from_secs(10);
+#[cfg(test)]
+pub const LAY_BOUND: Duration = Duration::from_secs(2);
+
+/// Has calls of the move expected under `attempt` that name fewer than
+/// `again` lay nothing more, once any chunk such a call lays now is laid:
+/// fails when the move is not expected under `attempt`, when a call naming
+/// more has begun, or when a call sent before still lays after
+/// [`LAY_BOUND`].
+pub async fn begin_again(expected: &Attempt, attempt: &str, again: u32) -> anyhow::Result<()> {
+    let (expected, attempt) = (Arc::clone(expected), attempt.to_owned());
+    let bumping = tokio::task::spawn_blocking(move || {
+        let mut expected = expected
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if attempt.is_empty() || expected.attempt.as_deref() != Some(attempt.as_str()) {
+            return Ok(());
+        }
+        match expected.again.cmp(&again) {
+            std::cmp::Ordering::Less => {
+                expected.again = again;
+                Ok(())
+            }
+            std::cmp::Ordering::Equal => Ok(()),
+            std::cmp::Ordering::Greater => Err(anyhow!(
+                "a call sent before the move's rounds were sent again for the {} time: its pages are not laid",
+                expected.again
+            )),
+        }
+    });
+    tokio::time::timeout(LAY_BOUND, bumping)
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "a call sent before the rounds were sent again still lays after {} s",
+                LAY_BOUND.as_secs()
+            )
+        })?
+        .map_err(anyhow::Error::from)?
+}
 
 /// The laying of one call's chunks, on a thread of its own.
 pub struct Laying {
+    now: Arc<Now>,
+    begun: Instant,
     sending: tokio::sync::mpsc::Sender<Chunk>,
     thread: tokio::task::JoinHandle<anyhow::Result<Laid>>,
 }
@@ -63,47 +120,72 @@ const AHEAD: usize = 2;
 
 impl Laying {
     /// Lays a call's chunks into memory `name` while `attempt` is the
-    /// attempt the move is expected under, which the call named as `ours`.
-    /// A call that names no attempt, from a worker older than attempts on
-    /// pages, is laid as before.
+    /// attempt the move is expected under, which the call named as `ours`,
+    /// with no call begun since that names more than `again` times sent
+    /// again. A call that names no attempt, from a worker older than attempts
+    /// on pages, is laid as before.
     pub fn start(
         memory: Arc<dyn crate::memory::Memory>,
         name: String,
         attempt: Attempt,
         ours: String,
+        again: u32,
     ) -> Self {
         let (sending, mut chunks) = tokio::sync::mpsc::channel::<Chunk>(AHEAD);
+        let now = Arc::new(Now::default());
+        let laying = Arc::clone(&now);
+        let begun = Instant::now();
         let thread = tokio::task::spawn_blocking(move || {
             let mut laid = Laid::default();
             while let Some(chunk) = chunks.blocking_recv() {
                 let expected = attempt
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !ours.is_empty() && expected.as_deref() != Some(ours.as_str()) {
+                if !ours.is_empty()
+                    && (expected.attempt.as_deref() != Some(ours.as_str())
+                        || expected.again != again)
+                {
                     bail!(
-                        "attempt {ours:?} of the move is not the one expected here ({:?}): its pages are not laid",
-                        *expected
+                        "attempt {ours:?}, sent again {again} times, is not what is expected here ({:?}, sent again {} times): its pages are not laid",
+                        expected.attempt,
+                        expected.again
                     );
                 }
                 let started = Instant::now();
+                laying.lays(&chunk, begun);
                 let into = Named {
                     memory: memory.as_ref(),
                     name: &name,
                 };
                 laid.bytes += lay(&into, chunk)?;
+                laying.laid();
                 laid.took += started.elapsed();
                 drop(expected);
             }
             Ok(laid)
         });
-        Self { sending, thread }
+        Self {
+            sending,
+            thread,
+            now,
+            begun,
+        }
     }
 
     /// Hands a chunk to the laying thread, waiting while it is `AHEAD`
-    /// chunks behind; when that thread has stopped, its failure.
+    /// chunks behind, at most [`LAY_BOUND`]; when that thread has stopped,
+    /// its failure.
     pub async fn lay(&mut self, chunk: Chunk) -> anyhow::Result<()> {
-        if self.sending.send(chunk).await.is_ok() {
-            return Ok(());
+        match tokio::time::timeout(LAY_BOUND, self.sending.send(chunk)).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(_)) => {}
+            Err(_) => {
+                return Err(anyhow!(
+                    "the laying thread took no chunk for {} s: {}",
+                    LAY_BOUND.as_secs(),
+                    self.now.says(self.begun)
+                ));
+            }
         }
         let (sending, _) = tokio::sync::mpsc::channel(1);
         let stopped = std::mem::replace(&mut self.sending, sending);
@@ -118,12 +200,65 @@ impl Laying {
         }
     }
 
-    /// Waits until every chunk handed over is laid.
+    /// Waits until every chunk handed over is laid, at most [`LAY_BOUND`].
     pub async fn done(self) -> anyhow::Result<Laid> {
         drop(self.sending);
-        self.thread
+        tokio::time::timeout(LAY_BOUND, self.thread)
             .await
+            .map_err(|_| {
+                anyhow!(
+                    "the laying thread did not end within {} s: {}",
+                    LAY_BOUND.as_secs(),
+                    self.now.says(self.begun)
+                )
+            })?
             .context("laying the coming machine's pages ended early")?
+    }
+}
+
+/// What a laying thread lays now, for a call that waits on it to name it.
+#[derive(Default)]
+struct Now {
+    at: AtomicU64,
+    runs: AtomicU64,
+    bytes: AtomicU64,
+    since: AtomicU64,
+    laid: AtomicU64,
+    laying: AtomicBool,
+}
+
+impl Now {
+    fn lays(&self, chunk: &Chunk, begun: Instant) {
+        self.at.store(chunk.at, Ordering::Relaxed);
+        self.runs.store(chunk.runs.len() as u64, Ordering::Relaxed);
+        self.bytes.store(chunk.data.len() as u64, Ordering::Relaxed);
+        self.since.store(
+            u64::try_from(begun.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.laying.store(true, Ordering::Relaxed);
+    }
+
+    fn laid(&self) {
+        self.laid.fetch_add(1, Ordering::Relaxed);
+        self.laying.store(false, Ordering::Relaxed);
+    }
+
+    fn says(&self, begun: Instant) -> String {
+        let laid = self.laid.load(Ordering::Relaxed);
+        if !self.laying.load(Ordering::Relaxed) {
+            return format!("it lays nothing now, after {laid} chunks");
+        }
+        let since = begun
+            .elapsed()
+            .saturating_sub(Duration::from_nanos(self.since.load(Ordering::Relaxed)));
+        format!(
+            "it lays the chunk at {:#x} ({} runs, {} bytes) since {} ms, after {laid} chunks",
+            self.at.load(Ordering::Relaxed),
+            self.runs.load(Ordering::Relaxed),
+            self.bytes.load(Ordering::Relaxed),
+            since.as_millis()
+        )
     }
 }
 

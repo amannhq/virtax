@@ -1511,7 +1511,8 @@ impl Cluster for Real {
     fn peer(&self, worker: &NodeName) -> Option<crate::peers::Client> {
         let at = self.worker_at(worker)?;
         let channel =
-            virtax_program::tcp_channel(&at.to_string(), virtax_cluster::ports::WORKERS).ok()?;
+            virtax_program::watched_tcp_channel(&at.to_string(), virtax_cluster::ports::WORKERS)
+                .ok()?;
         let traced = virtax_program::telemetry::grpc::traced_channel(
             channel,
             crate::proto::METHODS,

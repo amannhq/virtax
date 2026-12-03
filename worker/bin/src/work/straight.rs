@@ -357,11 +357,140 @@ impl Sent {
     }
 }
 
+/// How long a round's calls may make no progress, no chunk taken by the
+/// other worker on any call and no call answered, before the round is given
+/// up as stalled; round 0 waits longer, while the other worker makes the
+/// machine's regions and brings their layers.
+#[cfg(not(test))]
+pub const NO_PROGRESS: Duration = Duration::from_secs(5);
+#[cfg(test)]
+pub const NO_PROGRESS: Duration = Duration::from_millis(500);
+#[cfg(not(test))]
+pub const NO_PROGRESS_ROUND_0: Duration = Duration::from_secs(65);
+#[cfg(test)]
+pub const NO_PROGRESS_ROUND_0: Duration = Duration::from_millis(500);
+/// How long a step of a call lasts before it is named in the log.
+pub const SLOW_STEP: Duration = Duration::from_secs(1);
+/// How often a round looks at its calls' steps.
+const LOOK: Duration = Duration::from_millis(250);
+
+/// A round whose calls stopped making progress, or whose connection broke:
+/// what each call was doing. The round may be sent again on a fresh
+/// connection.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Stalled(pub String);
+
+/// What a call of a round is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Doing {
+    Reading,
+    Sending,
+    Answering,
+    Answered,
+}
+
+impl Doing {
+    fn of(value: u8) -> Self {
+        match value {
+            0 => Self::Reading,
+            1 => Self::Sending,
+            2 => Self::Answering,
+            _ => Self::Answered,
+        }
+    }
+
+    fn says(self) -> &'static str {
+        match self {
+            Self::Reading => "reads the machine's memory",
+            Self::Sending => "waits for the other worker to take a chunk",
+            Self::Answering => "has sent its last chunk and waits for the other worker's answer",
+            Self::Answered => "is answered",
+        }
+    }
+}
+
+/// One call's step, where and since when, with what it carried so far.
+#[derive(Default)]
+struct Call {
+    doing: std::sync::atomic::AtomicU8,
+    since: AtomicU64,
+    at: AtomicU64,
+    len: AtomicU64,
+    chunks: AtomicU64,
+    bytes: AtomicU64,
+    read_most: AtomicU64,
+    send_most: AtomicU64,
+}
+
+impl Call {
+    fn now(&self, doing: Doing, started: Instant, at: u64, len: u64) {
+        self.at.store(at, Ordering::Relaxed);
+        self.len.store(len, Ordering::Relaxed);
+        self.since
+            .store(nanos(started.elapsed()), Ordering::Relaxed);
+        self.doing.store(doing as u8, Ordering::Relaxed);
+    }
+
+    /// Marks the call waiting for its answer, unless it is answered already.
+    fn answering(&self, started: Instant) {
+        self.since
+            .store(nanos(started.elapsed()), Ordering::Relaxed);
+        let _ = self
+            .doing
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |doing| {
+                (Doing::of(doing) != Doing::Answered).then_some(Doing::Answering as u8)
+            });
+    }
+
+    fn doing(&self) -> Doing {
+        Doing::of(self.doing.load(Ordering::Relaxed))
+    }
+
+    fn says(&self, call: usize, started: Instant) -> String {
+        let doing = self.doing();
+        let since = started
+            .elapsed()
+            .saturating_sub(Duration::from_nanos(self.since.load(Ordering::Relaxed)));
+        let place = match doing {
+            Doing::Reading | Doing::Sending => format!(
+                " ({} bytes at {:#x})",
+                self.len.load(Ordering::Relaxed),
+                self.at.load(Ordering::Relaxed)
+            ),
+            Doing::Answering | Doing::Answered => String::new(),
+        };
+        format!(
+            "call {call} {}{place} for {} ms, after {} chunks of {} bytes",
+            doing.says(),
+            since.as_millis(),
+            self.chunks.load(Ordering::Relaxed),
+            self.bytes.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Whether a call's failure is the other worker refusing the round, which a
+/// fresh connection would not change, rather than its connection breaking.
+fn refused(status: &tonic::Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::FailedPrecondition
+            | tonic::Code::InvalidArgument
+            | tonic::Code::NotFound
+            | tonic::Code::Unimplemented
+    )
+}
+
 /// Sends one round: `units` read out of `memory` and taken in turn by
 /// [`STREAMS`] calls of `peer.pages`; the round is held when every call has
 /// answered. The first chunk of each call names the machine and the round,
-/// and in round 0 the frozen layers its pages stand for.
+/// and in round 0 the frozen layers its pages stand for. A round whose calls
+/// make no progress for [`NO_PROGRESS`], or whose connection breaks, ends
+/// [`Stalled`], naming what each call was doing; a step that lasts over
+/// [`SLOW_STEP`] is named in the log while it lasts.
 #[expect(clippy::too_many_arguments, reason = "the parts of one round")]
+#[expect(clippy::too_many_lines, reason = "one round's calls and their watch")]
 pub async fn send_round(
     peers: &[crate::peers::Client],
     memory: Arc<dyn PagesOut>,
@@ -371,6 +500,7 @@ pub async fn send_round(
     over: &str,
     takes_runs: bool,
     attempt: &str,
+    again: u32,
 ) -> anyhow::Result<Sent> {
     let started = Instant::now();
     let units = Arc::new(units);
@@ -386,28 +516,52 @@ pub async fn send_round(
     let first_peer = peers
         .first()
         .ok_or_else(|| anyhow!("no client reaches the other worker"))?;
-    for call in 0..STREAMS.min(units.len().max(1)) {
+    let count = STREAMS.min(units.len().max(1));
+    let steps: Arc<Vec<Call>> = Arc::new((0..count).map(|_| Call::default()).collect());
+    for call in 0..count {
         let (sending, chunks) = tokio::sync::mpsc::channel::<crate::proto::PageChunk>(4);
         let mut peer = peers.get(call % peers.len()).unwrap_or(first_peer).clone();
         let told = Arc::clone(&prepared);
         let (waited, laid) = (Arc::clone(&waited_most), Arc::clone(&laid_most));
+        let answered = Arc::clone(&steps);
         calls.spawn(async move {
-            peer.pages(tokio_stream::wrappers::ReceiverStream::new(chunks))
-                .await
-                .map(|held| {
+            let held = peer
+                .pages(tokio_stream::wrappers::ReceiverStream::new(chunks))
+                .await;
+            let step = &answered[call];
+            step.now(Doing::Answered, started, 0, 0);
+            match held {
+                Ok(held) => {
                     let held = held.into_inner();
                     if held.prepared {
                         told.store(true, Ordering::Relaxed);
                     }
                     waited.fetch_max(held.waited_us, Ordering::Relaxed);
                     laid.fetch_max(held.laid_us, Ordering::Relaxed);
-                })
-                .map_err(|status| {
-                    anyhow!(
-                        "the other worker did not hold round {round}: {}",
-                        status.message()
-                    )
-                })
+                    tracing::info!(
+                        machine = %held.machine,
+                        round,
+                        call,
+                        chunks = step.chunks.load(Ordering::Relaxed),
+                        bytes = step.bytes.load(Ordering::Relaxed),
+                        read_most_us = step.read_most.load(Ordering::Relaxed) / 1000,
+                        send_most_us = step.send_most.load(Ordering::Relaxed) / 1000,
+                        to_waited_us = held.waited_us,
+                        to_laid_us = held.laid_us,
+                        took_us = started.elapsed().as_micros(),
+                        "a call of a round is answered"
+                    );
+                    Ok(())
+                }
+                Err(status) if refused(&status) => Err(anyhow!(
+                    "the other worker did not hold round {round}: {}",
+                    status.message()
+                )),
+                Err(status) => Err(anyhow::Error::new(Stalled(format!(
+                    "call {call}'s connection broke: {}",
+                    status.message()
+                )))),
+            }
         });
         let (units, next, data, zeros, memory) = (
             Arc::clone(&units),
@@ -416,9 +570,14 @@ pub async fn send_round(
             Arc::clone(&zeros),
             Arc::clone(&memory),
         );
-        let (scanned, blocked) = (Arc::clone(&scanned), Arc::clone(&blocked));
+        let (scanned, blocked, steps) = (
+            Arc::clone(&scanned),
+            Arc::clone(&blocked),
+            Arc::clone(&steps),
+        );
         let (machine, over, attempt) = (machine.to_owned(), over.to_owned(), attempt.to_owned());
         calls.spawn(async move {
+            let step = &steps[call];
             let mut first = true;
             let mut packer = Packer::new(takes_runs);
             let mut carried = Vec::new();
@@ -427,7 +586,14 @@ pub async fn send_round(
                 let unit = units.get(index).copied();
                 match unit {
                     Some(unit) => {
-                        let bytes = read(&*memory, unit)?;
+                        step.now(Doing::Reading, started, unit.at, unit.len);
+                        let reading = Instant::now();
+                        let memory = Arc::clone(&memory);
+                        let bytes = tokio::task::spawn_blocking(move || read(&*memory, unit))
+                            .await
+                            .map_err(anyhow::Error::from)??;
+                        step.read_most
+                            .fetch_max(nanos(reading.elapsed()), Ordering::Relaxed);
                         let scanning = Instant::now();
                         let cut = pieces(unit.at, &bytes);
                         scanned.fetch_add(nanos(scanning.elapsed()), Ordering::Relaxed);
@@ -453,6 +619,7 @@ pub async fn send_round(
                     runs,
                 } in carried.drain(..)
                 {
+                    let len = pages.len() as u64;
                     let mut chunk = crate::proto::PageChunk {
                         at,
                         data: pages,
@@ -463,18 +630,23 @@ pub async fn send_round(
                     if first {
                         chunk.machine.clone_from(&machine);
                         chunk.attempt.clone_from(&attempt);
+                        chunk.again = again;
                         chunk.round = round;
                         if round == 0 {
                             chunk.over.clone_from(&over);
                         }
                         first = false;
                     }
+                    step.now(Doing::Sending, started, at, len);
                     let sent_at = Instant::now();
-                    sending
-                        .send(chunk)
-                        .await
-                        .map_err(|_| anyhow!("the call that carries round {round} ended early"))?;
-                    blocked.fetch_add(nanos(sent_at.elapsed()), Ordering::Relaxed);
+                    if sending.send(chunk).await.is_err() {
+                        return Ok(());
+                    }
+                    let took = nanos(sent_at.elapsed());
+                    blocked.fetch_add(took, Ordering::Relaxed);
+                    step.send_most.fetch_max(took, Ordering::Relaxed);
+                    step.chunks.fetch_add(1, Ordering::Relaxed);
+                    step.bytes.fetch_add(len, Ordering::Relaxed);
                 }
                 if unit.is_none() {
                     break;
@@ -484,20 +656,94 @@ pub async fn send_round(
                 let chunk = crate::proto::PageChunk {
                     machine,
                     attempt,
+                    again,
                     round,
                     over: if round == 0 { over } else { String::new() },
                     ..Default::default()
                 };
-                let _ = sending.send(chunk).await;
+                step.now(Doing::Sending, started, 0, 0);
+                if sending.send(chunk).await.is_err() {
+                    return Ok(());
+                }
+                step.chunks.fetch_add(1, Ordering::Relaxed);
             }
+            step.answering(started);
             anyhow::Ok(())
         });
     }
-    while let Some(done) = calls.join_next().await {
-        let done = done.map_err(anyhow::Error::from).and_then(|done| done);
-        if let Err(error) = done {
-            calls.abort_all();
-            return Err(error);
+    let no_progress = match round {
+        0 => NO_PROGRESS_ROUND_0,
+        _ => NO_PROGRESS,
+    };
+    let progress = |steps: &[Call]| -> u64 {
+        steps
+            .iter()
+            .map(|step| {
+                step.chunks.load(Ordering::Relaxed) + u64::from(step.doing() == Doing::Answered)
+            })
+            .sum()
+    };
+    let mut seen = progress(&steps);
+    let mut moved = Instant::now();
+    let mut named = vec![0_u64; count];
+    let mut look = tokio::time::interval(LOOK);
+    look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            done = calls.join_next() => {
+                let Some(done) = done else { break };
+                let done = done.map_err(anyhow::Error::from).and_then(|done| done);
+                if let Err(error) = done {
+                    calls.abort_all();
+                    if error.is::<Stalled>() {
+                        let calls: Vec<String> = steps
+                            .iter()
+                            .enumerate()
+                            .map(|(call, step)| step.says(call, started))
+                            .collect();
+                        return Err(anyhow::Error::new(Stalled(format!(
+                            "{error}; {}",
+                            calls.join("; ")
+                        ))));
+                    }
+                    return Err(error);
+                }
+            }
+            _ = look.tick() => {
+                let now = progress(&steps);
+                if now != seen {
+                    seen = now;
+                    moved = Instant::now();
+                }
+                for (call, step) in steps.iter().enumerate() {
+                    let since = step.since.load(Ordering::Relaxed);
+                    let lasted = started
+                        .elapsed()
+                        .saturating_sub(Duration::from_nanos(since));
+                    if step.doing() != Doing::Answered && lasted >= SLOW_STEP && named[call] != since + 1 {
+                        named[call] = since + 1;
+                        tracing::info!(%machine, round, "a step of a round lasts: {}", step.says(call, started));
+                    }
+                }
+                if moved.elapsed() >= no_progress {
+                    calls.abort_all();
+                    let calls: Vec<String> = steps
+                        .iter()
+                        .enumerate()
+                        .map(|(call, step)| step.says(call, started))
+                        .collect();
+                    let anyone_reading = steps.iter().any(|step| step.doing() == Doing::Reading);
+                    let whose = match anyone_reading {
+                        true => "a read of the machine's memory did not return",
+                        false => "the other worker took no chunk and answered no call",
+                    };
+                    return Err(anyhow::Error::new(Stalled(format!(
+                        "no progress for {} s: {whose}; {}",
+                        no_progress.as_secs_f64(),
+                        calls.join("; ")
+                    ))));
+                }
+            }
         }
     }
     Ok(Sent {
@@ -518,6 +764,7 @@ pub async fn send_round(
 /// state on the first, each call naming its part; otherwise over one call.
 /// Answers what it sent and how long the other worker says it took to have
 /// the machine ready, every part laid.
+#[expect(clippy::too_many_arguments, reason = "the parts of the last")]
 pub async fn send_last(
     peers: &[crate::peers::Client],
     memory: Arc<dyn PagesOut>,
@@ -526,6 +773,7 @@ pub async fn send_last(
     state: Vec<u8>,
     takes: Takes,
     attempt: &str,
+    again: u32,
 ) -> anyhow::Result<(Sent, u64)> {
     let started = Instant::now();
     let parts = match takes.parts {
@@ -553,6 +801,7 @@ pub async fn send_last(
         let first = crate::proto::LastChunk {
             machine: machine.to_owned(),
             attempt: attempt.to_owned(),
+            again,
             state: match part {
                 0 => state.take().unwrap_or_default(),
                 _ => Vec::new(),

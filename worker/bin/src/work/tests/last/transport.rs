@@ -112,6 +112,7 @@ async fn how_fast_a_moves_last_and_rounds_travel_scattered_against_in_one_piece(
             vec![9, 9],
             takes,
             "",
+            0,
         )
         .await
         .expect("the last is taken");
@@ -126,6 +127,7 @@ async fn how_fast_a_moves_last_and_rounds_travel_scattered_against_in_one_piece(
             "",
             takes.runs,
             "",
+            0,
         )
         .await
         .expect("the round is held");

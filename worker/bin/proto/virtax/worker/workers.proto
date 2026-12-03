@@ -176,6 +176,11 @@ message PageChunk {
   // the expect named it. The worker the machine moves to lays a call's
   // chunks only while that attempt is the one it expects.
   string attempt = 8;
+  // In the first chunk of a call: how many times the move's rounds were sent
+  // again on a fresh connection after one stalled. The worker the machine
+  // moves to lays no chunk of a call that names fewer once one naming more
+  // has begun.
+  uint32 again = 9;
 }
 
 message PagesHeld {
@@ -211,6 +216,8 @@ message LastChunk {
   uint32 parts = 8;
   // As in PageChunk.
   string attempt = 9;
+  // As in a PageChunk: the times the rounds were sent again before it.
+  uint32 again = 10;
 }
 
 message LastReady {
