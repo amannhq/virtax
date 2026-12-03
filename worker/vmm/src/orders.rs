@@ -734,7 +734,7 @@ impl Shared {
         let Some(vm) = vm else {
             return;
         };
-        drop(vm);
+        self.let_go(run, vm);
         let mut holding = lock(&self.holding);
         let Holding::Busy(held) = &mut *holding else {
             self.ended.notify_all();
@@ -773,6 +773,19 @@ impl Shared {
         self.ended.notify_all();
     }
 
+    /// Drops what `end` took of the machine of `run` (its devices, which let
+    /// its disks go). Should that panic, the machine is said stopped and what
+    /// waits for its end is woken all the same, never left waiting.
+    fn let_go<T>(&self, run: u64, taken: T) {
+        let mut guard = Ended {
+            shared: self,
+            run,
+            armed: true,
+        };
+        drop(taken);
+        guard.armed = false;
+    }
+
     /// What this vmm holds, once a machine that ended itself is stopped:
     /// while its disks are let go this waits, and lets go of `holding`
     /// meanwhile.
@@ -785,6 +798,34 @@ impl Shared {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         holding
+    }
+}
+
+/// The window of `end` for the machine of `run`, closed however it is left:
+/// armed, it says the machine stopped and wakes what waits for it.
+struct Ended<'a> {
+    shared: &'a Shared,
+    run: u64,
+    armed: bool,
+}
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut holding = lock(&self.shared.holding);
+        if let Holding::Busy(held) = &mut *holding
+            && held.run == self.run
+            && held.ending
+        {
+            held.ending = false;
+            held.phase = Phase::Stopped;
+            tracing::error!(machine = %held.machine.id, "letting go of the machine that ended itself failed; it is stopped as it is");
+            self.shared.publish(&holding);
+        }
+        drop(holding);
+        self.shared.ended.notify_all();
     }
 }
 
