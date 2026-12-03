@@ -87,6 +87,8 @@ enum Command {
     Compact,
     /// Mark a frozen disk layer that nothing was ever written to as empty and whole
     Empty { layer: String },
+    /// Read the node's configuration as a start does, and say "ok" or why it cannot be used, with none of its values
+    CheckConfig,
 }
 
 /// How long a stopping control node gives calls still open: its streams end
@@ -109,6 +111,11 @@ async fn main() -> ExitCode {
                 Command::Revoke { key } => operator::revoke(&config, key).await,
                 Command::Compact => operator::compact(&config).await,
                 Command::Empty { layer } => operator::empty(&config, layer).await,
+                Command::CheckConfig => {
+                    return virtax_program::checked::config_checked(
+                        Configuration::load(&config).map(drop),
+                    );
+                }
             }
         }
         None => match Configuration::load(&config) {

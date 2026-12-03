@@ -1,12 +1,30 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 struct Flags {
-    #[arg(long)]
-    config: PathBuf,
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[command(flatten)]
+    node: NodeFlags,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Read a configuration as the ingress node's start does, and say "ok" or why it cannot be used, with none of its values
+    CheckConfig {
+        #[arg(long)]
+        config: PathBuf,
+    },
+}
+
+#[derive(clap::Args)]
+struct NodeFlags {
+    #[arg(long, required = true)]
+    config: Option<PathBuf>,
     #[arg(long)]
     state: Option<PathBuf>,
     #[arg(long)]
@@ -17,12 +35,22 @@ struct Flags {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let Flags {
+    let flags = Flags::parse();
+    if let Some(Command::CheckConfig { config }) = flags.command {
+        return virtax_program::checked::config_checked(
+            virtax_ingress::configuration::Configuration::load(&config).map(drop),
+        );
+    }
+    let NodeFlags {
         config,
         state,
         fake_init,
         edge,
-    } = Flags::parse();
+    } = flags.node;
+    let Some(config) = config else {
+        eprintln!("error: --config names the ingress node's configuration");
+        return ExitCode::from(2);
+    };
     let loaded = match virtax_ingress::configuration::Configuration::load(&config) {
         Ok(loaded) => loaded,
         Err(error) => {

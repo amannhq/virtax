@@ -529,6 +529,7 @@ pub fn failure_detail<T: prost::Message + Default>(
         .and_then(|detail| T::decode(detail.value.as_slice()).ok())
 }
 
+pub mod checked;
 #[cfg(any(feature = "config", feature = "otel-vmm"))]
 pub mod telemetry;
 
