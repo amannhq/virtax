@@ -5979,6 +5979,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .written(region, *size)
                 .context("the host module does not say what the machine wrote")?;
         }
+        // When the host module was last asked what the machine wrote: what it
+        // tells next was written since then, a stalled round and its resend
+        // included.
+        let mut asked_at = Instant::now();
         let held = lock(&self.held)
             .0
             .get(id)
@@ -6099,6 +6103,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             prepared = sent.prepared;
             tracing::info!(%id, %to, round, "the host module is asked what the machine wrote since the round began");
             runs = written(&memory)?;
+            let writing = asked_at.elapsed();
+            asked_at = Instant::now();
             let left: u64 = runs.iter().map(|run| run.len).sum();
             let share = ending.share();
             let rest = self.switch_rest();
@@ -6108,7 +6114,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     left,
                     before,
                     rate: sent.rate(),
-                    written: left as f64 / sent.took.as_secs_f64().max(1e-3),
+                    written: left as f64 / writing.as_secs_f64().max(1e-3),
                 },
                 still,
                 rest,
@@ -6131,6 +6137,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 mb_per_s = format!("{:.0}", sent.rate() / 1e6),
                 share,
                 rest_us = rest.as_micros(),
+                budget_us = straight::budget(still, rest).as_micros(),
                 left_bytes = left,
                 told_runs = runs.len(),
                 "a round of the move went straight to the other worker"
@@ -6152,7 +6159,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     self.slow(id, share).await.context(
                         "it writes faster than its rounds carry, and its vmm does not slow it",
                     )?;
-                    tracing::info!(%id, %to, round, share, written_mb_per_s = format!("{:.0}", left as f64 / sent.took.as_secs_f64().max(1e-3) / 1e6), carried_mb_per_s = format!("{:.0}", sent.rate() / 1e6), "the machine writes faster than its rounds carry: its processors run this share of the time while the last rounds run");
+                    tracing::info!(%id, %to, round, share, written_mb_per_s = format!("{:.0}", left as f64 / writing.as_secs_f64().max(1e-3) / 1e6), carried_mb_per_s = format!("{:.0}", sent.rate() / 1e6), "the machine writes faster than its rounds carry: its processors run this share of the time while the last rounds run");
                     before = Some(left);
                     round += 1;
                 }

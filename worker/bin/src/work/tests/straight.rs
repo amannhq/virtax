@@ -236,9 +236,61 @@ fn a_machine_kept_below_half_its_time_too_long_has_its_move_called_off() {
             began + 2 * straight::LOW_AT_MOST
         ),
         Next::CallOff(String::from(
-            "its rounds cannot close: slowed below share 0.5 for more than 5 s, it writes 2000 MB/s at share 0.23 against 900 MB/s carried"
+            "its rounds cannot close: slowed to share 0.5 or less for more than 60 s, it writes 2000 MB/s at share 0.23 against 900 MB/s carried"
         ))
     );
+}
+
+#[test]
+fn a_machine_slowed_to_exactly_half_counts_against_the_safety_net_and_a_large_dirty_set_has_time_to_close()
+ {
+    let (still, rest) = (50 * MS, 30 * MS);
+    let began = Instant::now();
+    let mut ending = straight::Ending::default();
+    for round in 0..3 {
+        ending.next(
+            ran(round, 600 << 20, Some(700 << 20), 900e6, 900e6),
+            still,
+            rest,
+            30,
+            began,
+        );
+    }
+    assert_eq!(
+        ending.next(
+            ran(3, 600 << 20, Some(600 << 20), 900e6, 900e6),
+            still,
+            rest,
+            30,
+            began
+        ),
+        Next::Slow(0.5)
+    );
+    assert_eq!(
+        ending.next(
+            ran(4, 300 << 20, Some(600 << 20), 900e6, 450e6),
+            still,
+            rest,
+            30,
+            began + Duration::from_secs(20)
+        ),
+        Next::Round,
+        "20 s at half speed, its rounds closing: no call-off, as for heavy's 5.4 GB halving round by round"
+    );
+    assert!(
+        matches!(
+            ending.next(ran(5, 200 << 20, Some(300 << 20), 900e6, 450e6), still, rest, 30, began + straight::LOW_AT_MOST + MS),
+            Next::CallOff(why) if why.contains("slowed to share 0.5 or less for more than 60 s")
+        ),
+        "at share 0.5 the safety net counts too"
+    );
+}
+
+#[test]
+fn the_last_may_take_what_still_leaves_after_the_rest_and_never_less_than_its_floor() {
+    assert_eq!(straight::budget(50 * MS, 30 * MS), 20 * MS);
+    assert_eq!(straight::budget(50 * MS, 65 * MS), straight::LAST_FLOOR);
+    assert_eq!(straight::budget(50 * MS, 45 * MS), straight::LAST_FLOOR);
 }
 
 #[test]

@@ -81,6 +81,13 @@ impl SecretKey {
 #[serde(transparent)]
 pub struct Seconds(pub u64);
 
+/// A span in seconds that may be a fraction, such as 0.05.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct Span(pub f64);
+
+impl Eq for Span {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RangeUse {
@@ -395,13 +402,14 @@ pub struct Common {
     pub dead_after: Seconds,
     #[serde(default = "an_hour")]
     pub left_behind: Seconds,
-    /// How long a moving machine is held still for the switch, in
-    /// milliseconds: what the rounds aim at. 50 ms unless given.
-    pub still_ms: Option<u64>,
+    /// How long a moving machine is held still for the switch, in seconds
+    /// (a fraction, such as 0.05): what the rounds aim at. 50 milliseconds
+    /// when not given.
+    pub move_still: Option<Span>,
     /// The longest a machine may be held still for a move before the switch
-    /// is called off, in milliseconds, when the move asks for no span of its
-    /// own. One second unless given.
-    pub still_at_most_ms: Option<u64>,
+    /// is called off and tried again, in seconds, when the move asks for no
+    /// span of its own. One second when not given.
+    pub move_still_at_most: Option<Span>,
     pub telemetry: Option<virtax_program::telemetry::TelemetryConfig>,
 }
 
