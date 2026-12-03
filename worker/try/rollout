@@ -40,6 +40,8 @@
 #               needed), each move's path and hold printed. A worker that fails stays
 #               drained on its old programs; one that does not drain is
 #               undrained, and no machine is ever stopped.
+#   --through-points  go on with a roll one by one although the two builds'
+#               guest assets differ (moves between them go through a point)
 #   --own=KEY=VALUE  set KEY to the TOML VALUE under [own] in each rolled
 #               worker's node.toml (the file is kept and put back on a failure)
 #
@@ -68,7 +70,7 @@ firmware_url=https://github.com/cloud-hypervisor/edk2/releases/download/ch-97eeb
 firmware_sha256=dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624
 programs=(virtax-worker virtax-vmm virtax-control virtax-console virtax-ingress vx)
 
-dry_run="" module="" beside="" one_by_one=""
+dry_run="" module="" beside="" one_by_one="" through_points=""
 own_keys=()
 given=()
 for argument in "$@"; do
@@ -77,6 +79,7 @@ for argument in "$@"; do
     --module) module=module ;;
     --beside) beside=1 ;;
     --one-by-one) one_by_one=1 ;;
+    --through-points) through_points=1 ;;
     --own=*) own_keys+=("${argument#--own=}") ;;
     --*) echo "rollout: no flag $argument" >&2; exit 2 ;;
     *) given+=("$argument") ;;
@@ -149,6 +152,32 @@ for line in sys.stdin:
     # the first rules only.
     local rules
     rules=$(sed -n 's/.*pub const APPLIES: proto::Applies = proto::Applies { from: \([0-9]*\), to: \([0-9]*\) };.*/\1-\2/p' "$src/cluster/src/lib.rs")
+    # The ABI the built host module speaks (c/abi.h) and the ABIs the built
+    # worker and storage server start against (KNOWN_ABIS, abi::VERSION
+    # resolved); a commit from before the module said one names neither.
+    local abi abis
+    abi=$(sed -n 's/^#define VIRTAX_ABI \([0-9]*\).*/\1/p' "$src/worker/kernel/c/abi.h" 2>/dev/null)
+    abis=$(python3 - "$src/worker/kernel/src/lib.rs" "$src/worker/kernel/src/abi.rs" <<'PYTHON'
+import re, sys
+lib = open(sys.argv[1]).read()
+found = re.search(r"pub const KNOWN_ABIS: &\[u32\] = &\[([^\]]*)\];", lib)
+if not found:
+    sys.exit(0)
+version = re.search(r"pub const VERSION: u32 = (\d+);", open(sys.argv[2]).read())
+known = []
+for item in (part.strip() for part in found.group(1).split(",")):
+    if not item:
+        continue
+    if item == "abi::VERSION" and version:
+        known.append(version.group(1))
+    elif item.isdigit():
+        known.append(item)
+    else:
+        sys.exit("KNOWN_ABIS names %r, which this tool cannot read" % item)
+print(",".join(known))
+PYTHON
+) || fail "the worker's KNOWN_ABIS cannot be read"
+    { [ -z "$abi" ] && [ -z "$abis" ]; } || { [ -n "$abi" ] && [ -n "$abis" ]; } || fail "the build names its module's ABI ($abi) or its known ABIs ($abis), not both"
     read -r headers release < <(kernel_tree) || :
     [ -n "${headers:-}" ] && [ -n "${release:-}" ] || fail "no prepared kernel tree for the host module"
     local module_dir
@@ -178,6 +207,8 @@ for line in sys.stdin:
         echo "library=$library"
         echo "cluster=$cluster"
         [ -z "$rules" ] || echo "rules=$rules"
+        [ -z "$abi" ] || echo "abi=$abi"
+        [ -z "$abis" ] || echo "abis=$abis"
     } >"$out.part/manifest"
     (cd "$out.part" && find . -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum >SHA256SUMS)
     rm -rf "$out" && mv "$out.part" "$out"
@@ -292,6 +323,94 @@ rules_check() {
     fi
     printf 'rollout: refused: the cluster applies changes by rules %s, and %s'"'"'s build applies rules %s to %s%s: a node given it would apply nothing more (or, built before held nodes, apply on by the wrong rules)\n' \
         "$agreed" "${sha:0:12}" "$from" "$to" "$([ -z "$applies" ] && echo ' (its manifest names none: the first only)')" >&2
+    [ -n "$dry_run" ] || exit 1
+    echo "rollout: (dry run: the roll would stop here)" >&2
+}
+
+# Refuses SHA when a worker it rolls would refuse to start against the host
+# module it would run on. The module a worker keeps (the roll swaps none:
+# MODULE empty, or the same srcversion) speaks the ABI it reads in
+# /sys/module/virtax_host/parameters/abi (1 when the file is missing); a
+# module swapped in speaks the manifest's abi=. Either must be among the
+# manifest's abis= (1 and 1 for a manifest from before them).
+abi_check() {
+    local sha=$1 module=$2
+    shift 2
+    local abi abis srcversion host loaded swapped speaks refused=""
+    abi=$(manifest_value "$sha" abi)
+    abis=$(manifest_value "$sha" abis)
+    srcversion=$(manifest_value "$sha" srcversion)
+    for host in "$@"; do
+        read -r loaded swapped < <(ssh "$host" "printf '%s %s\n' \"\$(cat /sys/module/virtax_host/parameters/abi 2>/dev/null || echo 1)\" \"\$(cat /sys/module/virtax_host/srcversion 2>/dev/null)\"") ||
+            fail "$host could not be read for its host module"
+        if [ -n "$module" ] && [ "$swapped" != "$srcversion" ]; then
+            speaks=${abi:-1}
+            say "$host: the module is swapped for one speaking ABI $speaks; ${sha:0:12}'s worker knows ${abis:-1}"
+        else
+            speaks=$loaded
+            say "$host: the module stays (ABI $loaded); ${sha:0:12}'s worker knows ${abis:-1}"
+        fi
+        if ! grep -qx "$speaks" <<<"$(tr ',' '\n' <<<"${abis:-1}")"; then
+            printf 'rollout: refused: %s would run %s'"'"'s worker on a host module speaking ABI %s, and it knows %s: it would refuse to start%s\n' \
+                "$host" "${sha:0:12}" "$speaks" "${abis:-1}" "$([ -z "$module" ] && [ "$swapped" != "$srcversion" ] && echo ': roll with --module')" >&2
+            refused=1
+        fi
+    done
+    [ -z "$refused" ] && return 0
+    [ -n "$dry_run" ] || exit 1
+    echo "rollout: (dry run: the roll would stop here)" >&2
+}
+
+# The staged commit whose virtax-worker WORKER's worker runs, by the sha of
+# its program; empty when none staged there is it.
+worker_runs() {
+    local host=$1
+    ssh "$host" "sudo bash -s -- $host" <<'HOST'
+pid=$(systemctl show -p MainPID --value "virtax-worker-$1" 2>/dev/null)
+[ -n "$pid" ] && [ "$pid" != 0 ] || exit 0
+runs=$(sha256sum "/proc/$pid/exe" | cut -d" " -f1)
+for dir in /var/tmp/virtax-*/; do
+    [ -f "$dir/manifest" ] && [ -f "$dir/SHA256SUMS" ] && [ -f "$dir/virtax-worker" ] || continue
+    [ "$(sha256sum "$dir/virtax-worker" | cut -d" " -f1)" = "$runs" ] && { basename "$dir" | sed "s/^virtax-//"; break; }
+done
+HOST
+}
+
+# G7: moves between a worker of the build the nodes run and one of SHA's
+# carry a machine on only over the very guest image its state names, so when
+# the two builds' guest assets differ (the init library, or any file under
+# assets/) every such move goes through a point. Says so and refuses unless
+# --through-points; also when what a worker runs is staged nowhere.
+assets_check() {
+    local sha=$1 host before differ=""
+    shift
+    local new_library new_assets
+    new_library=$(manifest_value "$sha" library)
+    new_assets=$(ssh "$control_host" "grep ' assets/' /var/tmp/virtax-$sha/SHA256SUMS | LC_ALL=C sort | sha256sum | cut -c1-16")
+    for host in "$@"; do
+        before=$(worker_runs "$host")
+        if [ -z "$before" ]; then
+            say "$host runs a virtax-worker staged nowhere here: whether its guest assets are ${sha:0:12}'s cannot be told"
+            differ=1
+            continue
+        fi
+        [ "$before" != "$sha" ] || continue
+        local old_library old_assets
+        old_library=$(ssh "$host" "sed -n 's/^library=//p' /var/tmp/virtax-$before/manifest")
+        old_assets=$(ssh "$host" "grep ' assets/' /var/tmp/virtax-$before/SHA256SUMS | LC_ALL=C sort | sha256sum | cut -c1-16")
+        if [ "$old_library" = "$new_library" ] && [ "$old_assets" = "$new_assets" ]; then
+            say "$host runs ${before:0:12}: the same guest assets as ${sha:0:12} (library ${new_library:0:12}, assets $new_assets)"
+        else
+            say "$host runs ${before:0:12}: its guest assets differ from ${sha:0:12}'s (library ${old_library:0:12} -> ${new_library:0:12}, assets $old_assets -> $new_assets)"
+            differ=1
+        fi
+    done
+    [ -n "$differ" ] || return 0
+    if [ -n "$through_points" ]; then
+        say "MOVES BETWEEN THE TWO BUILDS GO THROUGH A POINT: longer holds, busy machines may be called off (--through-points: going on)"
+        return 0
+    fi
+    printf 'rollout: refused: MOVES BETWEEN THE TWO BUILDS GO THROUGH A POINT: longer holds, busy machines may be called off; roll with --through-points to go on anyway\n' >&2
     [ -n "$dry_run" ] || exit 1
     echo "rollout: (dry run: the roll would stop here)" >&2
 }
@@ -1863,6 +1982,7 @@ roll() {
     say "$verb ${nodes[*]} onto $sha$([ -n "$dry_run" ] && echo ' (dry run: nothing runs)')"
     local rolling=() cluster_order=""
     for node in "${nodes[@]}"; do case "$node" in worker-*) rolling+=("$node") ;; *) cluster_order=1 ;; esac; done
+    abi_check "$sha" "$module" "${rolling[@]}"
     if [ -n "$dry_run" ]; then
         printf '\n----- what changes -----\n'
         for node in "${rolling[@]}"; do
@@ -2208,6 +2328,8 @@ roll_one_by_one() {
         echo "rollout: (dry run: the roll would stop here; the plan follows)" >&2
     fi
     say "$verb ${nodes[*]} onto ${sha:0:12} one by one (cluster build ${expected:-?})$([ -n "$dry_run" ] && echo ' (dry run: nothing runs)')"
+    abi_check "$sha" module "${rolling[@]}"
+    [ ${#rolling[@]} -eq 0 ] || assets_check "$sha" "${workers[@]}"
     # Every node's configuration is read by its staged program before the
     # first drain, so that no node is left unable to start halfway through.
     for node in "${nodes[@]}"; do
