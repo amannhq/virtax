@@ -26,7 +26,9 @@
 # disks' three figures (let go on the source, read there up to where let go, taken over live on the
 # destination) and each round's stages (read, scan, blocked, most waited and laid at the other worker). A move
 # that took the point path on such a build is listed with its reason and counted (JUDGE_POINT_PATH=fail makes
-# it a failure). At the end the table (also $state/moves.tsv), then PASS or
+# it a failure). Per move also each of the machine's taps: what the source's vmm left unread on it and what it
+# dropped there (the vmm's last line for the tap), and what the destination's tap has dropped since it was
+# made for the coming machine; the count of moves whose coming tap dropped anything is printed at the end. At the end the table (also $state/moves.tsv), then PASS or
 # FAIL. FAIL is any DIFFERS line, a writer that does not go on, a move refused or not over in JUDGE_WAIT, or
 # a move reader's "differ" WARN in a worker's log. A called-off move is shown with its reason and is not a
 # failure (JUDGE_CALLED_OFF=fail makes it one). Then everything named judge- is removed (JUDGE_KEEP=1 keeps it).
@@ -90,6 +92,19 @@ ssh_to() {
 made_on() {
     ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(ps -eo args | grep -o '[v]irtax-worker --config [^ ]*' | head -1 | awk '{print \$3}'); [ -n \"\$config\" ] && sudo -n find \"\$(dirname \"\$config\")/vmm\" -name '*.log' -newermt '$2' -exec grep -ah 'the machine is made' {} +" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | grep -E 'how="(restored|carried on)"' | awk -v s="$2" -v u="$3" '$1 >= s && $1 <= u' | sort | tail -n 1
+}
+
+# What the vmm that let tap TAP go on WORKER said it left unread there and dropped, from SINCE (UTC) on:
+# "unread/dropped", or nothing when no vmm of WORKER said it.
+tap_left_on() {
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(ps -eo args | grep -o '[v]irtax-worker --config [^ ]*' | head -1 | awk '{print \$3}'); [ -n \"\$config\" ] && sudo -n find \"\$(dirname \"\$config\")/vmm\" -name '*.log' -newermt '$3' -exec grep -ah 'left unread on the tap' {} +" 2>/dev/null |
+        sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$3" '$1 >= s' | grep -E "tap=$2( |$)" | tail -n 1 |
+        sed -nE 's/.*unread=([0-9]+).*dropped=Some\(([0-9]+)\).*/\1\/\2/p; s/.*unread=([0-9]+).*dropped=None.*/\1\/-/p'
+}
+
+# How many frames tap TAP on WORKER has dropped since it was made.
+tap_dropped_on() {
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "cat /sys/class/net/$2/statistics/tx_dropped" 2>/dev/null
 }
 
 field() { grep -o "$1=[^ ]*" <<<"$2" | head -1 | cut -d= -f2- | tr -d '"'; }
@@ -257,6 +272,12 @@ judge_move() {
     handed_disks=$(field disks_handed_us "$(grep "its disks were read there up to where they were let go" <<<"$src" | tail -1)")
     taken=$(storage_lines_of "$to" "$disks" "$since" | grep "a volume is taken over live from where it was followed" | grep -o 'took=[^ ]*' | cut -d= -f2 | while read -r d; do micros "$d"; echo; done | paste -sd+ -)
     disk_figures="let_go=${let_go:--},read_to_let_go=${handed_disks:--},taken_over=${taken:--}"
+    local taps tap_figures="" tap
+    taps=$(grep "the taps of a coming machine hold this many frames a queue" <<<"$dst" | tail -1 | sed -nE 's/.*taps=\[([^]]*)\].*/\1/p' | tr -d '" ' | tr ',' ' ')
+    for tap in $taps; do
+        tap_figures+="${tap_figures:+;}$tap:from_unread/dropped=$(tap_left_on "$from" "$tap" "$since"),to_dropped=$(tap_dropped_on "$to" "$tap")"
+        echo "$name move $n $tap $(tap_dropped_on "$to" "$tap")" >>"$state/tap-drops"
+    done
     [ "$disk_figures" = "let_go=-,read_to_let_go=-,taken_over=-" ] && disk_figures=-
     received=$(grep "a round's pages from one sender are held" <<<"$dst" | awk '{ b = 0; t = 0; r = ""
         for (i = 1; i <= NF; i++) { split($i, x, "="); if (x[1] == "bytes") b = x[2]; if (x[1] == "took_us") t = x[2]; if (x[1] == "round") r = x[2] }
@@ -296,14 +317,14 @@ judge_move() {
     fi
     local steps="-"
     [ "$path" = switch ] && steps="$(fields "$settled $agreed_line" settled_us in_flight propose_us reached_us),$(fields "$switch" paused_saved_us last_us released_us handed_us agreed_us run_us ran_us)"
-    printf '%s\t%s\t%s>%s\t%s\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    printf '%s\t%s\t%s>%s\t%s\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$name" "$n" "$from" "$to" "$outcome" "$(awk -v a="$t0" -v b="$t1" 'BEGIN { print (b - a) * 1000 }')" \
         "${rounds:--}" "${received:--}" "$(field took_us "$prepared")" "$(field restored "$straight")" \
         "$(field restored_us "$ran")" "$(field pause_save_freeze_us "$switch")" "$(field collect_us "$switch")" \
         "$(field last_us "$switch")" "$(field last_bytes "$switch")" "$(field ready_us "$switch")" \
         "$(field taken_us "$switch")" "$(field disks_us "$switch")" "$(field handed_over_and_agreed_us "$switch")" \
         "$(field run_us "$switch")" "$(field held_us "$switch")" "$differs" "$vmm_steps" "$why" \
-        "$path" "$steps" "$arrival" "$disk_figures" "${stages:--}" >>"$state/moves.tsv"
+        "$path" "$steps" "$arrival" "$disk_figures" "${stages:--}" "${tap_figures:--}" >>"$state/moves.tsv"
     say "$name move $n $from>$to: $outcome by $path, held $(field held_us "$switch") us, restored $(field restored "$straight"), differs $differs${why:+ ($why)}"
 }
 
@@ -386,7 +407,7 @@ if [[ " ${names[*]} " == *" judge-bigdisk "* ]]; then
 fi
 
 {
-    printf 'machine\tmove\tway\toutcome\twhole_ms\trounds(round:MB@MB/s)\treceived(round:MB/s per sender)\tprepared_us\trestored\trestored_us\tfreeze_us\tcollect_us\tlast_us\tlast_bytes\tready_us\ttaken_us\tdisks_us\tagreed_us\trun_us\theld_us\tdiffers\tvmm(how:steps_us)\twhy\tpath\tswitch_steps_us\tarrival_us\tdisks_us\tround_stages_us\n'
+    printf 'machine\tmove\tway\toutcome\twhole_ms\trounds(round:MB@MB/s)\treceived(round:MB/s per sender)\tprepared_us\trestored\trestored_us\tfreeze_us\tcollect_us\tlast_us\tlast_bytes\tready_us\ttaken_us\tdisks_us\tagreed_us\trun_us\theld_us\tdiffers\tvmm(how:steps_us)\twhy\tpath\tswitch_steps_us\tarrival_us\tdisks_us\tround_stages_us\ttaps\n'
     awk -F'\t' -v OFS='\t' '{ for (i = 1; i <= NF; i++) if ($i == "") $i = "-"; print }' "$state/moves.tsv"
 } | column -t -s $'\t'
 echo
@@ -411,6 +432,9 @@ while IFS=$'\t' read -r machine median <&3; do
     fi
     printf '%s\t%s\t%s\t%s\n' "$began" "${build:-?}" "$machine" "$median" >>"$history"
 done 3<"$state/held"
+if [ -s "$state/tap-drops" ]; then
+    awk '$4 ~ /^[0-9]+$/ && $4 > 0 { n++ } END { printf "moves whose coming tap dropped frames on the destination: %d\n", n }' "$state/tap-drops"
+fi
 if [ -s "$state/point-path" ]; then
     echo "moves that took the point path on a build with the switch: $(grep -c . "$state/point-path")"
     cat "$state/point-path"
