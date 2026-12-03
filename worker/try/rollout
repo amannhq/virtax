@@ -114,6 +114,18 @@ build_now() {
         --package virtax-console --package virtax-ingress --package virtax-cli)
     local program
     for program in "${programs[@]}"; do install -m 0755 "$target/release/$program" "$out.part/$program"; done
+    # The cluster build these programs apply the cluster's changes with, as
+    # the cluster crate's build script gives it to the compiler.
+    local cluster
+    cluster=$(cd "$src" && cargo build --release --package virtax-cluster --message-format=json | python3 -c '
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("reason") == "build-script-executed":
+        for key, value in message.get("env", []):
+            if key == "VIRTAX_CLUSTER_BUILD":
+                print(value)')
+    [ "$(wc -l <<<"$cluster")" = 1 ] && [ -n "$cluster" ] || fail "the cluster crate did not give one cluster build: '$cluster'"
     read -r headers release < <(kernel_tree) || :
     [ -n "${headers:-}" ] && [ -n "${release:-}" ] || fail "no prepared kernel tree for the host module"
     local module_dir
@@ -141,6 +153,7 @@ build_now() {
         echo "kernel=$release"
         echo "srcversion=$(modinfo -F srcversion "$out.part/virtax_host.ko")"
         echo "library=$library"
+        echo "cluster=$cluster"
     } >"$out.part/manifest"
     (cd "$out.part" && find . -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum >SHA256SUMS)
     rm -rf "$out" && mv "$out.part" "$out"
@@ -188,35 +201,102 @@ pids_named() {
 }
 
 # On ctl-0: the API key and address come from ~/virtax-env, which is never printed.
+# The vx is that of the build control runs (control_vx), found once by
+# find_control_vx; SHA's until then, or when control runs a program staged
+# nowhere.
+control_vx=""
 vx_on_control() {
-    local sha=$1
+    local sha=${control_vx:-$1}
     shift
     ssh "$control_host" "source ~/virtax-env >/dev/null 2>&1; /var/tmp/virtax-$sha/vx $(printf '%q ' "$@")"
 }
 
-# Waits until control has WORKER alive, on the build control itself runs,
-# with its memory and pool figures: after control starts again it has no
-# worker's figures until that worker's first report, and a create in between
-# is refused for want of room. After a roll of workers alone, control keeps
-# the figures it had, and these are the worker's last before its restart.
-reported() {
-    local sha=$1 node=$2 seen=""
+# Sets control_vx to the staged commit whose virtax-control is the program
+# control runs, so that what the tool reads from control is read with the vx
+# of control's own build; says which. With --dry-run, says what it would do.
+find_control_vx() {
+    local sha=$1 found
     if [ -n "$dry_run" ]; then
-        printf '  until control has %s alive on its own build with memory and pool figures: vx node list on ctl-0 (90 s at most)\n' "$node"
+        printf '  control reads go through the vx of the staged commit whose virtax-control control runs (else %s'"'"'s)\n' "${sha:0:12}"
+        control_vx=""
         return 0
     fi
+    found=$(ssh "$control_host" "sudo bash -s" <<<"$(declare -f pids_named)"'
+pid=$(pids_named virtax-control | tail -n 1)
+[ -n "$pid" ] || exit 0
+runs=$(sha256sum "/proc/$pid/exe" | cut -d" " -f1)
+for dir in /var/tmp/virtax-*/; do
+    [ -f "$dir/virtax-control" ] && [ -x "$dir/vx" ] || continue
+    [ "$(sha256sum "$dir/virtax-control" | cut -d" " -f1)" = "$runs" ] && { basename "$dir" | sed "s/^virtax-//"; break; }
+done') || found=""
+    if [ -n "$found" ]; then
+        control_vx=$found
+        say "control runs the virtax-control of ${found:0:12}: what is read from control is read with that commit's vx"
+    else
+        control_vx=""
+        say "control runs a virtax-control staged nowhere here (or none runs): what is read from control is read with ${sha:0:12}'s vx"
+    fi
+}
+
+# One line of SHA's manifest (KEY=VALUE), from this machine's build or the
+# copy staged on ctl-0; empty when the manifest has no such line.
+manifest_value() {
+    local sha=$1 key=$2
+    if [ -f "$outs/$sha/manifest" ]; then
+        sed -n "s/^$key=//p" "$outs/$sha/manifest"
+    else
+        ssh "$control_host" "sed -n 's/^$key=//p' /var/tmp/virtax-$sha/manifest 2>/dev/null"
+    fi
+}
+
+# The figures control has from WORKER's reports, as one JSON object: only
+# that worker's reports change them, so a figure that differs from what it was
+# before the worker's restart shows a report of the new program taken.
+figures() {
+    local sha=$1 node=$2
+    vx_on_control "$sha" --json node list 2>/dev/null | python3 -c '
+import json, sys
+nodes = json.load(sys.stdin)
+member = next((m for m in nodes.get("members", []) if m.get("name") == sys.argv[1]), {})
+keys = ["memoryInUse", "memoryReclaimable", "memoryPutAway", "putAwayRoom", "poolFree", "disk", "diskUsed", "diskUnpushed", "diskCached"]
+print(json.dumps({key: member.get(key) for key in keys}, sort_keys=True))' "$node" || echo '{}'
+}
+
+# Waits until control has WORKER alive on the cluster build SHA's manifest
+# names (control's own build for a manifest without one), with its memory and
+# pool figures: after control starts again it has no worker's figures until
+# that worker's first report, and a create in between is refused for want of
+# room. With BEFORE (figures taken before the worker stopped), also until one
+# of its figures differs from BEFORE: control keeps a worker's figures across
+# its restart, and only a report of the new program changes them.
+reported() {
+    local sha=$1 node=$2 before=${3:-} seen="" expected
+    expected=$(manifest_value "$sha" cluster)
+    if [ -n "$dry_run" ]; then
+        printf '  until control has %s alive on cluster build %s with memory and pool figures%s: vx node list on ctl-0 (90 s at most)\n' "$node" \
+            "${expected:-that of control (the manifest names none)}" "$([ -n "$before" ] && echo ', and one figure changed since before its restart')"
+        return 0
+    fi
+    [ -n "$expected" ] || say "${sha:0:12}'s manifest names no cluster build (built before it did): $node is compared with control's own build"
     for _ in $(seq 45); do
         seen=$(vx_on_control "$sha" --json node list 2>/dev/null | python3 -c '
 import json, sys
 nodes = json.load(sys.stdin)
-build = next((c.get("build") for c in nodes.get("controls", []) if c.get("name") == nodes.get("leader")), None)
-member = next((m for m in nodes.get("members", []) if m.get("name") == sys.argv[1]), None)
+node, expected, before = sys.argv[1], sys.argv[2], sys.argv[3]
+build = expected or next((c.get("build") for c in nodes.get("controls", []) if c.get("name") == nodes.get("leader")), None)
+member = next((m for m in nodes.get("members", []) if m.get("name") == node), None)
 if member is None:
     print("not a member")
-else:
-    ok = member.get("health") == "alive" and member.get("build") == build and (member.get("memoryTotal") or 0) > 0 and member.get("pool") is not None
-    print(("ready " if ok else "") + "health=%s build=%s (control %s) memory=%s pool=%s" % (member.get("health"), member.get("build"), build, member.get("memoryTotal"), member.get("pool")))
-' "$node") || seen="no answer from control"
+    sys.exit()
+ok = member.get("health") == "alive" and member.get("build") == build and (member.get("memoryTotal") or 0) > 0 and member.get("pool") is not None
+moved = ""
+if before:
+    then = json.loads(before)
+    changed = [key for key in sorted(then) if member.get(key) != then[key]]
+    ok = ok and bool(changed)
+    moved = (", first report seen: %s moved (%s -> %s)" % (changed[0], then[changed[0]], member.get(changed[0]))) if changed else ", no first report seen yet: no figure moved since before its restart"
+print(("ready " if ok else "") + "health=%s build=%s (wanted %s) memory=%s pool=%s%s" % (member.get("health"), member.get("build"), build, member.get("memoryTotal"), member.get("pool"), moved))
+' "$node" "$expected" "$before") || seen="no answer from control"
         case "$seen" in
         ready\ *)
             say "$node has reported to control: ${seen#ready }"
@@ -309,6 +389,7 @@ status() {
     say "built here: ${built[*]:-nothing}"
     local vx_sha=$sha
     [ -n "$vx_sha" ] || vx_sha=$(ssh "$control_host" 'ls -td /var/tmp/virtax-*/vx 2>/dev/null | head -n 1' | sed 's|/var/tmp/virtax-||; s|/vx||')
+    [ -z "$vx_sha" ] || find_control_vx "$vx_sha"
     local host
     local shown digests=()
     for host in "${workers[@]}"; do
@@ -400,6 +481,36 @@ worker_plan() {
 worker_libraries() {
     local node_dir=$1
     (cd "$node_dir/bin/assets/init" && ls -d [0-9a-f]*)
+}
+
+# The init libraries each worker holds (held_libraries[WORKER], words), read
+# from the workers; with ROLLED workers, each of those also holds SHA's
+# library, as worker_swap leaves it (the build's assets with every library
+# kept beside).
+declare -A held_libraries
+read_libraries() {
+    local sha=$1
+    shift
+    local host library
+    library=$(manifest_value "$sha" library)
+    [ -n "$library" ] || fail "${sha:0:12}'s manifest names no init library"
+    for host in "${workers[@]}"; do
+        held_libraries[$host]=$(ssh "$host" "$(declare -f worker_libraries); worker_libraries $node_dir" | sort -u | tr '\n' ' ')
+    done
+    for host in "$@"; do
+        held_libraries[$host]=$(printf '%s\n' ${held_libraries[$host]} "$library" | sort -u | tr '\n' ' ')
+    done
+}
+
+# The libraries SOURCE holds that TARGET does not (as read_libraries read
+# them): a machine on SOURCE runs one of SOURCE's libraries, and a move builds
+# its guest's assets again on TARGET from TARGET's library of that name, so a
+# move from SOURCE to TARGET needs TARGET to hold every one of them.
+uncovered() {
+    local target=$1 source=$2 library
+    for library in ${held_libraries[$source]}; do
+        grep -qw -- "$library" <<<"${held_libraries[$target]}" || printf '%s ' "${library:0:12}"
+    done
 }
 
 worker_down() {
@@ -1151,6 +1262,7 @@ roll() {
     for host in "${workers[@]}" "$control_host"; do
         ssh "$host" "cd /var/tmp/virtax-$sha 2>/dev/null && sha256sum --check --quiet SHA256SUMS" || fail "$sha is not staged on $host: rollout stage $sha"
     done
+    find_control_vx "$sha"
     guard "$sha" "${nodes[@]}"
     say "$verb ${nodes[*]} onto $sha$([ -n "$dry_run" ] && echo ' (dry run: nothing runs)')"
     local rolling=() cluster_order=""
@@ -1171,12 +1283,18 @@ roll() {
         printf '  (a worker refuses to roll while a machine runs on it, so its stop has no move to wait for; its unit\n'
         printf '   comes up with a stop timeout of 60 s, made anew when the old one had another, the storage unit 120 s)\n'
     fi
-    local libraries=() list
-    for host in "${workers[@]}"; do
-        list=$(ssh "$host" "$(declare -f worker_libraries); worker_libraries $node_dir" | tr '\n' ' ')
-        libraries+=("$list")
-        [ "$list" = "${libraries[0]}" ] || fail "the workers hold other init libraries (${workers[0]}: ${libraries[0]}; $host: $list): their guest assets would differ after the roll, and every move between them take the point path"
+    # The first-checks move their machine between the workers both ways after
+    # the roll: every worker must then hold every library another holds.
+    read_libraries "$sha" "${rolling[@]}"
+    local target source missing lacking=""
+    for target in "${workers[@]}"; do
+        for source in "${workers[@]}"; do
+            [ "$target" != "$source" ] || continue
+            missing=$(uncovered "$target" "$source")
+            [ -z "$missing" ] || lacking="$lacking; $target would lack $missing(held by $source)"
+        done
     done
+    [ -z "$lacking" ] || fail "after this roll a worker would lack init libraries another holds${lacking}: a machine moved to it would take the point path (roll every worker, or wait for --one-by-one)"
     for node in "${rolling[@]}"; do
         on "$node" "worker_preflight $node $node_dir $sha '$module'"
     done
@@ -1193,6 +1311,8 @@ roll() {
             case "$node" in ingress) with_ingress=1 ;; control) with_control=1 ;; esac
         done
         [ -z "$with_ingress" ] || on "$control_host" "ingress_preflight $ingress_card '$ingress_addresses'"
+        local -A before=()
+        for node in "${rolling[@]}"; do [ -n "$dry_run" ] || before[$node]=$(figures "$sha" "$node"); done
         for node in "${rolling[@]}"; do on "$node" "worker_down $node $node_dir $sha"; done
         [ -z "$with_ingress" ] || on "$control_host" "program_down virtax-ingress $sha"
         if [ -n "$with_control" ]; then
@@ -1204,6 +1324,7 @@ roll() {
                     fail "the cluster's state could not be listed before control's roll; nothing of control is rolled yet"
             fi
             on "$control_host" "program_roll virtax-control $sha; program_roll virtax-console $sha"
+            find_control_vx "$sha"
             if [ -n "$dry_run" ]; then
                 printf '  until control answers on its new build: vx node list on ctl-0 (60 s at most)\n'
             else
@@ -1230,17 +1351,20 @@ roll() {
         done
         [ -n "$dry_run" ] || vx_on_control "$sha" node list | sed 's/^/  /'
         for node in "${rolling[@]}"; do
-            reported "$sha" "$node" || fail "the first-check on $node is not tried: control has not heard from it"
+            reported "$sha" "$node" "${before[$node]:-}" || fail "the first-check on $node is not tried: control has not heard from it"
         done
         for node in "${rolling[@]}"; do
             first_check "$sha" "$node" moves || fail "the first-check on $node failed"
         done
         return 0
     fi
+    local figures_before
     for node in "${rolling[@]}"; do
+        figures_before=""
+        [ -n "$dry_run" ] || figures_before=$(figures "$sha" "$node")
         on "$node" "worker_down $node $node_dir $sha; worker_swap $node $node_dir $sha '$module'$(own_args); worker_up $node $node_dir $sha new || { worker_restore $node $node_dir $sha; exit 1; }" ||
             fail "$node did not come up on ${sha:0:12}; it is back on the programs it had"
-        reported "$sha" "$node" || fail "the first-check on $node is not tried: control has not heard from it; nothing more is rolled"
+        reported "$sha" "$node" "$figures_before" || fail "the first-check on $node is not tried: control has not heard from it; nothing more is rolled"
         first_check "$sha" "$node" moves || fail "the first-check on $node failed: nothing more is rolled"
     done
 }
@@ -1262,6 +1386,7 @@ case "${1:-}" in
 step) [ $# -eq 4 ] || usage; step "$2" "$3" "$4" ;;
 check)
     [ $# -eq 4 ] || usage
+    find_control_vx "$(full_sha "$2")"
     reported "$(full_sha "$2")" "$3" || fail "the first-check on $3 is not tried: control has not heard from it"
     first_check "$(full_sha "$2")" "$3" "$4" || fail "the first-check on $3 failed"
     ;;
