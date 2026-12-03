@@ -307,9 +307,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     ) -> anyhow::Result<Ready> {
         let remaining = || at_most.saturating_sub(still.elapsed());
         let peer = self
-            .parts
-            .cluster
-            .peer(to)
+            .move_peer(id, to)
             .ok_or_else(|| anyhow!("{to} cannot be reached for the switch"))?;
         let held = lock(&self.held)
             .0
@@ -390,7 +388,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     straight::units(&runs),
                     &id.0,
                     state.bytes,
-                    self.takes_runs(to),
+                    self.takes(to),
                 ),
             )
             .await;

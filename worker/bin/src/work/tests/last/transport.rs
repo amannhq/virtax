@@ -70,11 +70,26 @@ async fn how_fast_a_moves_last_and_rounds_travel_scattered_against_in_one_piece(
     let peer = peer_of(&coming);
     let memory = Patterned::new(64 * MIB);
     let mut figures = Vec::new();
-    for (shape, runs, packed) in [
-        ("scattered, one run a chunk", scattered(), false),
-        ("contiguous, one run a chunk", contiguous(), false),
-        ("scattered, runs packed", scattered(), true),
-        ("contiguous, runs packed", contiguous(), true),
+    let one = straight::Takes::default();
+    let packed = straight::Takes {
+        runs: true,
+        parts: false,
+    };
+    let parted = straight::Takes {
+        runs: true,
+        parts: true,
+    };
+    for (shape, runs, takes) in [
+        ("scattered, one run a chunk", scattered(), one),
+        ("contiguous, one run a chunk", contiguous(), one),
+        ("scattered, runs packed", scattered(), packed),
+        ("contiguous, runs packed", contiguous(), packed),
+        ("scattered, runs packed, last in parts", scattered(), parted),
+        (
+            "contiguous, runs packed, last in parts",
+            contiguous(),
+            parted,
+        ),
     ] {
         let units = straight::units(&runs);
         let messages_hint = units.len();
@@ -85,7 +100,7 @@ async fn how_fast_a_moves_last_and_rounds_travel_scattered_against_in_one_piece(
             units.clone(),
             "m",
             vec![9, 9],
-            packed,
+            takes,
         )
         .await
         .expect("the last is taken");
@@ -98,7 +113,7 @@ async fn how_fast_a_moves_last_and_rounds_travel_scattered_against_in_one_piece(
             "m",
             1,
             "",
-            packed,
+            takes.runs,
         )
         .await
         .expect("the round is held");
@@ -128,6 +143,79 @@ async fn how_fast_a_moves_last_and_rounds_travel_scattered_against_in_one_piece(
     }
     for figure in &figures {
         eprintln!("FIGURES {figure}");
+    }
+    coming.end().await;
+}
+
+fn part_chunks(
+    part: u32,
+    parts: u32,
+    state: Vec<u8>,
+    pages: &[u64],
+) -> Vec<crate::proto::LastChunk> {
+    let mut chunks = vec![crate::proto::LastChunk {
+        machine: "m".into(),
+        state,
+        part,
+        parts,
+        ..Default::default()
+    }];
+    chunks.extend(pages.iter().map(|page| crate::proto::LastChunk {
+        at: page * PAGE,
+        data: vec![u8::try_from(page % 200).unwrap_or(0) + 1; PAGE as usize].into(),
+        ..Default::default()
+    }));
+    chunks
+}
+
+/// A last sent over several calls, its state on the first, is ready only
+/// once every part is laid: the first part's call answers after the others,
+/// and every page of every part is in the machine's memory then.
+#[tokio::test]
+async fn a_last_in_parts_is_ready_only_once_every_part_is_laid() {
+    let mut coming = coming().await;
+    coming.sent().await;
+    let mut first = coming.client.clone();
+    let parts = 3;
+    let answered = tokio::spawn(async move {
+        first
+            .last(tokio_stream::iter(part_chunks(
+                0,
+                parts,
+                vec![9, 9],
+                &[10, 11],
+            )))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !answered.is_finished(),
+        "the first part does not answer while the others are not laid"
+    );
+    for (part, pages) in [(1, [20, 21]), (2, [30, 31])] {
+        coming
+            .client
+            .last(tokio_stream::iter(part_chunks(
+                part,
+                parts,
+                Vec::new(),
+                &pages,
+            )))
+            .await
+            .expect("a part is laid");
+    }
+    tokio::time::timeout(Duration::from_secs(5), answered)
+        .await
+        .expect("the first part answers once the others are laid")
+        .expect("the call ends")
+        .expect("the last is ready");
+    let laid = coming.memory.0.lock().unwrap().pages.clone();
+    for page in [10u64, 11, 20, 21, 30, 31] {
+        assert!(
+            laid.iter().any(|((_, at), bytes)| *at == page * PAGE
+                && bytes[0] == u8::try_from(page % 200).unwrap_or(0) + 1),
+            "page {page} is laid"
+        );
     }
     coming.end().await;
 }

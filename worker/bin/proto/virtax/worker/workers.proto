@@ -58,6 +58,10 @@ message ExpectAnswer {
   // PageChunk and LastChunk). A worker that does not say so is sent one run
   // a chunk, as before.
   bool runs = 2;
+  // This worker takes the last of a machine over several calls at once
+  // (`part` and `parts` in LastChunk). A worker that does not say so is sent
+  // it on one call, as before.
+  bool parts = 3;
 }
 
 // One run of a chunk that carries several: `len` bytes from `at`, which are
@@ -178,6 +182,11 @@ message LastChunk {
   uint64 zeros = 5;
   // As in PageChunk.
   repeated Run runs = 6;
+  // In the first chunk of each call, to a worker that takes parts: which of
+  // the `parts` calls carrying the last this one is. Part 0 carries the
+  // state; the last is ready once every part is laid.
+  uint32 part = 7;
+  uint32 parts = 8;
 }
 
 message LastReady {

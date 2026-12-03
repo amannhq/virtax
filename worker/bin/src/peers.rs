@@ -138,6 +138,7 @@ impl Workers for Peers {
         Ok(Response::new(wire::ExpectAnswer {
             expecting: machine,
             runs: true,
+            parts: true,
         }))
     }
 

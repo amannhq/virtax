@@ -489,7 +489,7 @@ async fn a_round_whose_ask_for_what_was_written_fails_calls_the_move_off() {
 
 /// A worker that does not say, expecting the machine, that it takes chunks
 /// of several runs, as one older than this worker, is sent one run a chunk
-/// all through the move, as before.
+/// all through the move, and its last on one call, as before.
 #[tokio::test]
 async fn a_worker_older_than_runs_is_sent_one_run_a_chunk() {
     let name = "older-m";
@@ -509,5 +509,17 @@ async fn a_worker_older_than_runs_is_sent_one_run_a_chunk() {
     assert!(
         chunks.iter().all(|runs| *runs == 0),
         "no chunk carries runs: {chunks:?}"
+    );
+    let lasts: Vec<(u32, u32)> = super::LASTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(machine, ..)| machine == name)
+        .map(|(_, part, parts)| (*part, *parts))
+        .collect();
+    assert_eq!(
+        lasts,
+        vec![(0, 0)],
+        "and its last comes on one call naming no parts"
     );
 }
