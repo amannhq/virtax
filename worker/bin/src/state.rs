@@ -1062,6 +1062,10 @@ impl State {
         Ok(placed)
     }
 
+    /// The volume as its storage server reads it: its chain, with a frozen
+    /// layer the cluster knows whole and empty, nothing of it in the pool,
+    /// left out, since reads go through it to the layers below and the
+    /// storage server opens a frozen layer only from what is in the pool.
     pub fn volume(&self, name: &VolumeName) -> Result<(wire::Volume, Vec<wire::Segment>), Refused> {
         let volume = self
             .volumes
@@ -1070,6 +1074,12 @@ impl State {
         let chain = volume
             .frozen
             .iter()
+            .filter(|layer| {
+                !self
+                    .layers
+                    .get(*layer)
+                    .is_some_and(|found| found.is_whole() && found.segments.is_empty())
+            })
             .map(|layer| wire::Layer {
                 layer: layer.0.clone(),
                 is: wire::layer::Is::Frozen.into(),
@@ -1900,6 +1910,53 @@ mod tests {
                 is: LayerIs::Frozen { whole: false },
                 segments: Vec::new(),
             },
+        );
+    }
+
+    /// A frozen layer the cluster knows whole with nothing of it in the
+    /// pool (one an operator recorded empty) is left out of the volume as its
+    /// storage server reads it; a whole layer with segments, and one not
+    /// whole yet, stay.
+    #[test]
+    fn a_whole_frozen_layer_with_nothing_in_the_pool_is_left_out_of_the_volume_a_storage_server_reads()
+     {
+        let mut state = state();
+        let layer = |whole: bool, segments: Vec<Placed>| Layer {
+            is: LayerIs::Frozen { whole },
+            segments,
+        };
+        let placed = Placed {
+            on: "storage-1".into(),
+            at: 0,
+            by: "worker-0".into(),
+        };
+        state
+            .layers
+            .insert("written".into(), layer(true, vec![placed]));
+        state.layers.insert("empty".into(), layer(true, Vec::new()));
+        state
+            .layers
+            .insert("pushing".into(), layer(false, Vec::new()));
+        let name = VolumeName::from("m.root");
+        let live = state
+            .add_volume(
+                name.clone(),
+                MIB,
+                &["written".into(), "empty".into(), "pushing".into()],
+            )
+            .unwrap();
+        let chain: Vec<String> = state
+            .volume(&name)
+            .unwrap()
+            .0
+            .chain
+            .into_iter()
+            .map(|layer| layer.layer)
+            .collect();
+        assert_eq!(
+            chain,
+            vec!["written".to_owned(), "pushing".to_owned(), live.0],
+            "only the whole layer with nothing in the pool is left out"
         );
     }
 
