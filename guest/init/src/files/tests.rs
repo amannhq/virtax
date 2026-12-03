@@ -502,6 +502,48 @@ async fn paths_stay_inside_the_machines_root() {
     assert_eq!(fs::read(machine.at("etc/passwd")).unwrap(), b"inside");
 }
 
+/// Inside a root, the kernel gives up a lookup that walks a `..` when
+/// anything on the system is renamed meanwhile; such a path is still found,
+/// or not found, as it is, and never reads as a failed disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_path_through_dot_dot_is_found_while_the_system_renames() {
+    let machine = Machine::start().await;
+    symlink("../../../../../../etc/passwd", machine.at("home/me/up")).unwrap();
+    fs::create_dir_all(machine.at("etc")).unwrap();
+    let renamed = tempfile::tempdir().unwrap();
+    let (stop, renaming) = (
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        renamed.path().to_path_buf(),
+    );
+    let renamer = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            fs::write(renaming.join("a"), b"").unwrap();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed)
+                && fs::rename(renaming.join("a"), renaming.join("b")).is_ok()
+                && fs::rename(renaming.join("b"), renaming.join("a")).is_ok()
+            {}
+        })
+    };
+    for _ in 0..50 {
+        refused(machine.read(b"up", None, None).await, Code::NotFound);
+        refused(
+            machine.stat(b"/home/me/../../etc/passwd").await,
+            Code::NotFound,
+        );
+    }
+    fs::write(machine.at("etc/passwd"), b"inside").unwrap();
+    for _ in 0..50 {
+        assert_eq!(machine.read(b"up", None, None).await.unwrap().1, b"inside");
+        assert_eq!(
+            machine.realpath(b"/home/me/../me/up").await.unwrap(),
+            b"/etc/passwd"
+        );
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    renamer.join().unwrap();
+}
+
 #[tokio::test]
 async fn a_write_goes_through_a_symlink_to_what_it_points_to() {
     let machine = Machine::start().await;

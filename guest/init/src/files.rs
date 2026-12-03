@@ -27,6 +27,7 @@ pub use passwd::Unresolved;
 pub(crate) use passwd::from_tables;
 pub use served::Served;
 pub use user::{Place, User};
+pub(crate) use walk::in_root;
 
 type Placing = dyn Fn() -> Result<Place, Status> + Send + Sync;
 
