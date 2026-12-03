@@ -36,6 +36,16 @@ impl Cluster for Peered {
         switch: crate::state::Switch,
         by: std::time::Instant,
     ) -> Result<u64, crate::cluster::Unswitched> {
+        if switch.machine.0.starts_with("prepared-stopped-refused") {
+            let held = RUN_HELD.lock().unwrap().get(&switch.machine.0).cloned();
+            if let Some((told, released)) = held {
+                told.cancel();
+                released.cancelled().await;
+            }
+            return Err(crate::cluster::Unswitched::Refused(String::from(
+                "the cluster is not as the switch expects it",
+            )));
+        }
         if switch.machine.0.starts_with("prepared-refused") {
             return Err(crate::cluster::Unswitched::Refused(String::from(
                 "the cluster is not as the switch expects it",
@@ -330,8 +340,17 @@ pub(super) async fn hand_over_shaped(
         nets: nets(),
     })
     .unwrap();
-    let working = tokio::spawn(worker.work(stop.clone()));
+    let working_stop = CancellationToken::new();
+    let mut working = tokio::spawn(worker.work(working_stop.clone()));
     want(&local, phase_of(name, Phase::Running)).await;
+    let run_held = name.starts_with("prepared-stopped").then(|| {
+        let held = (CancellationToken::new(), CancellationToken::new());
+        RUN_HELD
+            .lock()
+            .unwrap()
+            .insert(name.to_owned(), held.clone());
+        held
+    });
     for (_, vmm) in processes.running.lock().unwrap().values() {
         vmm.0.lock().unwrap().built.clone_from(&built);
     }
@@ -353,6 +372,23 @@ pub(super) async fn hand_over_shaped(
         })
         .unwrap();
     let asked_to_move = Instant::now();
+    if let Some((told, released)) = &run_held {
+        tokio::time::timeout(Duration::from_secs(10), told.cancelled())
+            .await
+            .expect("the move reaches its switch's last steps");
+        working_stop.cancel();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !working.is_finished(),
+            "the stop waits for the move that holds the machine still"
+        );
+        released.cancel();
+        tokio::time::timeout(Duration::from_secs(30), &mut working)
+            .await
+            .expect("the stop ends once the move's last step is done")
+            .unwrap()
+            .unwrap();
+    }
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let state = local.state();
@@ -409,8 +445,11 @@ pub(super) async fn hand_over_shaped(
                 .map(|(_, phase)| *phase)
         })
         .collect();
+    working_stop.cancel();
+    if run_held.is_none() {
+        working.await.unwrap().unwrap();
+    }
     stop.cancel();
-    working.await.unwrap().unwrap();
     let _ = serving.await;
     let _ = peer_serving.await;
     answering.abort();

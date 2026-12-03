@@ -272,6 +272,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if let Err(error) = self.give_up_disks(&volumes).await {
             tracing::warn!(%id, %to, "the disks the machine took with it are not given up here yet: {error:#}");
         }
+        if ran_us.is_some()
+            && let Some(still) = self.still.as_mut()
+        {
+            still.ran_there();
+        }
         if let Err(error) = self.give_up_machine(id, Leaving::Leaves).await {
             tracing::warn!(%id, %to, "what this worker had of the machine that moved is not given up yet: {error:#}");
         }
@@ -316,6 +321,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .iter()
             .map(|disk| disk.volume.clone())
             .collect();
+        if self.still.is_none() {
+            self.still = Some(self.shared.gate.hold(id)?);
+        }
         let running = self
             .running
             .as_mut()
