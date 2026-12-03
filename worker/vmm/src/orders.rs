@@ -71,11 +71,17 @@ fn answer(holding: &Holding) -> proto::HoldingAnswer {
 }
 
 fn busy(held: &Held) -> proto::Busy {
-    let built = match (&held.vm, &held.prepared) {
-        (Some(vm), _) => Some(Box::new(as_built(&vm.shape()))),
-        (None, Some((prepared, _))) => Some(Box::new(as_built(prepared.shape()))),
+    let shape = match (&held.vm, &held.prepared) {
+        (Some(vm), _) => Some(vm.shape()),
+        (None, Some((prepared, _))) => Some(prepared.shape().clone()),
         (None, None) => None,
     };
+    let built = shape.map(|shape| {
+        Box::new(proto::AsBuilt {
+            assets: held.assets.as_ref().map(|shown| shown.name().to_string()),
+            ..as_built(&shape)
+        })
+    });
     proto::Busy {
         holding: Some(held.machine.clone().into()),
         phase: virtax_machine::proto::Phase::from(held.phase).into(),
@@ -108,6 +114,7 @@ fn as_built(shape: &Shape) -> proto::AsBuilt {
                 queues: u32::from(*queues),
             })
             .collect(),
+        assets: None,
     }
 }
 
@@ -625,6 +632,17 @@ impl Shared {
             bytes = saved.len(),
             "the machine's state is read"
         );
+        if let Some(taken) = (!state.assets.is_empty())
+            .then(|| state.assets.parse::<SeenName>().ok())
+            .flatten()
+        {
+            let prepared_on = held.assets.as_ref().map(Shown::name);
+            if prepared_on != Some(&taken) {
+                let refused = other_assets(&taken, prepared_on);
+                held.prepared = Some((prepared, ended));
+                return Err(refused);
+            }
+        }
         match prepared.restore(&state, paused) {
             Ok(vm) => {
                 self.install(held, vm, ended);
@@ -914,7 +932,23 @@ impl vmm_server::Vmm for Orders {
     ) -> Result<Response<proto::Busy>, Status> {
         let began = std::time::Instant::now();
         let request = request.into_inner();
-        let shape = shape_of(&request.built.unwrap_or_default())?;
+        let built = request.built.unwrap_or_default();
+        let shape = shape_of(&built)?;
+        let assets = match &built.assets {
+            Some(named) => {
+                let taken: SeenName = named.parse().map_err(|error| {
+                    Status::invalid_argument(format!("the assets are named wrongly: {error}"))
+                })?;
+                let fittings = Fittings::try_from(request.fittings.clone().unwrap_or_default())
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
+                let cache = self.shared.assets.clone();
+                let shown = tokio::task::spawn_blocking(move || carried(&fittings, &taken, &cache))
+                    .await
+                    .map_err(|error| Status::internal(format!("an order failed: {error}")))??;
+                Some(shown)
+            }
+            None => None,
+        };
         self.take(Request::new(proto::TakeRequest {
             machine: request.machine,
             fittings: request.fittings,
@@ -927,6 +961,9 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
+            if assets.is_some() {
+                held.assets = assets;
+            }
             if let Err(error) = shared.prepare(held, shape) {
                 *holding = Holding::Spare;
                 shared.publish(&holding);

@@ -366,3 +366,69 @@ async fn a_machine_taken_but_not_prepared_is_not_restored_nor_throttled() {
         assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{share}");
     }
 }
+
+fn preparing(from: &Path, assets: Option<&SeenName>) -> proto::PrepareRequest {
+    let taken = taking(from, None, None);
+    proto::PrepareRequest {
+        machine: taken.machine,
+        fittings: taken.fittings,
+        built: Some(proto::AsBuilt {
+            assets: assets.map(ToString::to_string),
+            ..as_built(&Shape {
+                blocks: vec![("boot".into(), 1)],
+                ..shape()
+            })
+        }),
+    }
+}
+
+async fn spare(orders: &Orders) -> bool {
+    matches!(
+        orders
+            .holding(Request::new(proto::HoldingRequest {}))
+            .await
+            .expect("the vmm says what it holds")
+            .into_inner()
+            .holding,
+        Some(proto::holding_answer::Holding::Spare(_))
+    )
+}
+
+#[tokio::test]
+async fn a_machine_is_not_prepared_over_other_assets_than_it_sees_where_it_runs() {
+    let two = two();
+    let elsewhere = tempfile::tempdir().expect("a directory");
+    let (sees, _) = made(&two.first, elsewhere.path());
+    let cache = tempfile::tempdir().expect("a directory");
+    let (handed, _) = made(&two.second, cache.path());
+    let orders = orders_in(cache.path());
+    let status = orders
+        .prepare(Request::new(preparing(&two.second, Some(&sees))))
+        .await
+        .expect_err("a machine is not built ahead over assets it does not see");
+    let other = refusal(&status);
+    assert_eq!(other.taken, sees.as_str());
+    assert_eq!(other.handed.as_deref(), Some(handed.as_str()));
+    assert!(spare(&orders).await, "nothing is held after the refusal");
+}
+
+#[tokio::test]
+async fn a_machine_is_prepared_over_the_assets_this_worker_kept_under_the_name_it_sees() {
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let (sees, _) = made(&two.first, cache.path());
+    let orders = orders_in(cache.path());
+    let status = orders
+        .prepare(Request::new(preparing(&two.second, Some(&sees))))
+        .await
+        .expect_err("plain memory cannot be prepared");
+    assert!(
+        virtax_program::failure_detail::<proto::OtherAssets>(&status, "virtax.vmm.OtherAssets")
+            .is_none(),
+        "the assets kept under the name it sees are the ones it is prepared over: {status:?}"
+    );
+    assert!(
+        spare(&orders).await,
+        "nothing is held after the machine is not prepared"
+    );
+}

@@ -260,6 +260,7 @@ async fn the_worker_a_machine_moves_to_is_told_how_its_vmm_here_has_it_built() {
             name: "root".into(),
             queues: 2,
         }],
+        assets: Some("the assets the machine sees".into()),
     };
     let Handed { expected, .. } = hand_over(Some(built.clone())).await;
     assert_eq!(
