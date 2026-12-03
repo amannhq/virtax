@@ -5107,7 +5107,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-cli"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "clap_complete",
@@ -5132,7 +5132,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-client"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -5159,7 +5159,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-cluster"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -5191,7 +5191,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-cluster-proto"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "prost",
  "prost-types",
@@ -5204,7 +5204,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-console"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -5233,7 +5233,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-control"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -5278,7 +5278,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-control-api"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "prost",
  "prost-types",
@@ -5293,11 +5293,11 @@ dependencies = [
 
 [[package]]
 name = "virtax-guest-module"
-version = "0.0.0"
+version = "0.1.1"
 
 [[package]]
 name = "virtax-host-module"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "nix 0.32.0",
@@ -5307,7 +5307,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-images"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5321,7 +5321,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-ingress"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5366,7 +5366,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-init"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "http-body",
@@ -5397,7 +5397,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-init-proto"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "prost",
  "prost-types",
@@ -5409,7 +5409,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-install"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -5432,7 +5432,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-machine"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "prost",
  "prost-types",
@@ -5443,7 +5443,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-network"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "aya",
  "libc",
@@ -5458,14 +5458,14 @@ dependencies = [
 
 [[package]]
 name = "virtax-network-maps"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "aya",
 ]
 
 [[package]]
 name = "virtax-network-try"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "aya",
@@ -5478,7 +5478,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-pool"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "thiserror",
@@ -5488,7 +5488,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-pool-try"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -5498,7 +5498,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-poolread"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -5509,7 +5509,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-program"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "getrandom 0.4.3",
  "http",
@@ -5540,7 +5540,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-sdk"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "prost",
  "prost-types",
@@ -5557,7 +5557,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-services-try"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -5577,7 +5577,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-stand-in"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -5602,7 +5602,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-storage"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "crc32c",
@@ -5636,7 +5636,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-vmm"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "acpi_tables",
  "anyhow",
@@ -5678,7 +5678,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-vmm-try-channel-guest"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "tokio",
@@ -5689,7 +5689,7 @@ dependencies = [
 
 [[package]]
 name = "virtax-worker"
-version = "0.0.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytes",

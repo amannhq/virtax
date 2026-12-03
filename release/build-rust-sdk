@@ -85,7 +85,9 @@ def derive_semver(raw: str) -> str:
     cleaned = [str(int(p)) if p.isdigit() else p for p in parts]
     if not cleaned:
         raise SystemExit(f"cannot derive semver version from {raw!r}")
-    return f"0.1.0-{'.'.join(cleaned)}"
+    with open(os.path.join(repo, "Cargo.toml"), "rb") as f:
+        base = tomllib.load(f).get("workspace", {}).get("package", {}).get("version", "0.1.0")
+    return f"{base}-{'.'.join(cleaned)}"
 
 
 def index_path_for(name: str) -> str:
