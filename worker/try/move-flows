@@ -102,7 +102,7 @@ make_machine() {
 }
 
 address_of() {
-    json machine get "$1" | jq -r '[.. | strings | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$"))][0] // empty'
+    json machine get "$1" | jq -r '[.shape.devices[]? | select(.kind == "net") | .address // empty][0] // empty'
 }
 
 # The flows: name, where its log is (a machine's id or - for this host), and the log.
@@ -193,7 +193,10 @@ cleanup() {
     [ "${JUDGE_KEEP:-0}" = 1 ] && { say "kept: $(tr '\n' ' ' <"$state/made")"; return; }
     [ -n "${plugged:-}" ] && "$vx" machine unplug "$(id_of flows-mover)" block extra >/dev/null 2>&1
     awk '$1 == "port" { print $2 }' "$state/made" | while read -r id; do "$vx" port release "$id" >/dev/null 2>&1; done
-    awk '$1 == "machine" { print $2 }' "$state/made" | while read -r id; do "$vx" machine remove "$id" >/dev/null 2>&1; done
+    awk '$1 == "machine" { print $2 }' "$state/made" | while read -r id; do
+        "$vx" machine stop "$id" --force --wait >/dev/null 2>&1
+        "$vx" machine remove "$id" >/dev/null 2>&1 || say "not removed: machine $id"
+    done
     sleep 5
     awk '$1 == "disk" { print $2 }' "$state/made" | while read -r id; do "$vx" disk remove "$id" >/dev/null 2>&1; done
     [ -n "${base:-}" ] && "$vx" disk remove "$base" >/dev/null 2>&1
