@@ -269,6 +269,15 @@ async fn what_a_machine_gained_is_seen_under_a_new_name_and_carries_on() {
     let after = seen_now(&orders).await;
     assert_ne!(before, after);
     assert_eq!(seen_now(&orders).await, after);
+    let held_as = match &*lock(&orders.shared.holding) {
+        Holding::Busy(held) => held.assets.as_ref().map(|shown| shown.name().to_string()),
+        Holding::Spare => None,
+    };
+    assert_eq!(
+        held_as.as_deref(),
+        Some(after.as_str()),
+        "how the vmm says its machine is built names the assets with what it gained, from the gain on"
+    );
 
     let next = tempfile::tempdir().expect("a directory");
     let file = seen::kept(cache.path(), &after.parse().expect("a name"));
