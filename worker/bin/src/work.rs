@@ -102,6 +102,10 @@ const SWITCH_AGAIN: Duration = Duration::from_millis(20);
 /// worker to say it has built its vmm ahead, while the machine runs: past
 /// that it switches through a point.
 const PREPARED_WAIT: Duration = Duration::from_secs(1);
+/// How long a freeze ordered for a volume open here is left to its answer
+/// before the state's live layer is ordered again.
+const FREEZE_ANSWERED_WITHIN: Duration = Duration::from_secs(5);
+
 /// The longest a move's rounds go on, once they would end, for this worker's
 /// view to have each of the machine's volumes open here: a view behind the
 /// cluster catches up within it. Past it the switch would be refused, and the
@@ -553,6 +557,9 @@ struct Shared<C, P> {
     stocking: AtomicBool,
     saving: Mutex<BTreeSet<MemoryLayerName>>,
     lives: Mutex<BTreeMap<VolumeName, LayerName>>,
+    /// When each freeze the state named was last ordered here, by volume
+    /// and the live layer it makes.
+    freezes_ordered: Mutex<BTreeMap<(VolumeName, LayerName), Instant>>,
     expecting: Mutex<BTreeMap<MachineId, Expected>>,
     /// The moving machines whose packets the worker they move to took when
     /// they were held still: their hand-over sends no connections and
@@ -1125,6 +1132,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 stocking: AtomicBool::new(false),
                 saving: Mutex::default(),
                 lives: Mutex::default(),
+                freezes_ordered: Mutex::default(),
                 expecting: Mutex::default(),
                 redirected: Mutex::default(),
                 using: Mutex::default(),
@@ -2092,10 +2100,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// of this worker's own is never taken for one it is behind on. A freeze
     /// the storage server refused is not ordered again for the same live
     /// layer: a refusal changes what was heard, and ordering it again would
-    /// go round at full speed. Nor is one it has not answered yet: the
+    /// go round at full speed. Nor is one ordered here in the last
+    /// [`FREEZE_ANSWERED_WITHIN`] that it has not answered yet: the
     /// unanswered orders are read before the refusals, and the link records
     /// a refusal before it marks the order answered, so no pass between the
-    /// order and its refusal orders it again.
+    /// order and its refusal orders it again. A freeze is given once only,
+    /// so one lost with a conversation that broke stays unanswered: after
+    /// that while it is ordered again.
     fn freeze_what_the_state_froze(&self, state: &State) {
         let node = self.shared.node();
         let open: BTreeSet<VolumeName> = self
@@ -2113,6 +2124,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .collect();
         let mut lives = lock(&self.shared.lives);
         lives.retain(|volume, _| open.contains(volume));
+        let mut ordered = lock(&self.shared.freezes_ordered);
+        ordered.retain(|_, at| at.elapsed() < FREEZE_ANSWERED_WITHIN);
         let unanswered: BTreeSet<(VolumeName, LayerName)> = self
             .shared
             .parts
@@ -2124,6 +2137,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 Order::Freeze { volume, live } => Some((volume, live)),
                 _ => None,
             })
+            .filter(|freeze| ordered.contains_key(freeze))
             .collect();
         let (heard, refused) = self.shared.parts.link.heard.read(|heard| {
             let refused: BTreeSet<(VolumeName, LayerName)> = heard
@@ -2150,10 +2164,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             })
             .collect();
         for (volume, live) in behind {
-            let ordered = (volume.clone(), live.clone());
-            if refused.contains(&ordered) || unanswered.contains(&ordered) {
+            let freeze = (volume.clone(), live.clone());
+            if refused.contains(&freeze) || unanswered.contains(&freeze) {
                 continue;
             }
+            ordered.insert(freeze, Instant::now());
             tracing::info!(%volume, %live, "the state names a new live layer for a volume open here: it is frozen here too");
             self.shared.parts.link.order(Order::Freeze {
                 volume: volume.clone(),
