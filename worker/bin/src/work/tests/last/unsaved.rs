@@ -42,6 +42,7 @@ fn round_0(over: &str) -> crate::proto::PageChunk {
         zeros: 0,
         over: over.to_owned(),
         runs: Vec::new(),
+        attempt: String::new(),
     }
 }
 

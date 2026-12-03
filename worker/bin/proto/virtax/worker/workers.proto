@@ -154,6 +154,10 @@ message PageChunk {
   // takes them: `data` holds the bytes of each run that is not zeros, one
   // after the other.
   repeated Run runs = 7;
+  // In the first chunk of a call: the attempt of the move it belongs to, as
+  // the expect named it. The worker the machine moves to lays a call's
+  // chunks only while that attempt is the one it expects.
+  string attempt = 8;
 }
 
 message PagesHeld {
@@ -187,6 +191,8 @@ message LastChunk {
   // state; the last is ready once every part is laid.
   uint32 part = 7;
   uint32 parts = 8;
+  // As in PageChunk.
+  string attempt = 9;
 }
 
 message LastReady {

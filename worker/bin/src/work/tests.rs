@@ -35,6 +35,10 @@ static PUSHED: Mutex<Vec<crate::proto::PushedRequest>> = Mutex::new(Vec::new());
 static RUN_HELD: Mutex<BTreeMap<String, (CancellationToken, CancellationToken)>> =
     Mutex::new(BTreeMap::new());
 
+/// The machines whose move still keeps a client of the worker they move to,
+/// by every test.
+pub(super) static MOVE_PEERS_KEPT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
 /// The first chunk of every call of a last a fake worker-1 took, by every
 /// test: the machine, and the part and parts it named.
 static LASTS: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
@@ -151,6 +155,7 @@ impl crate::proto::workers_server::Workers for TakesPages {
                 zeros: chunk.zeros,
                 over: String::new(),
                 runs: chunk.runs,
+                attempt: chunk.attempt,
             });
         }
         Ok(Response::new(crate::proto::LastReady {

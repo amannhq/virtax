@@ -417,6 +417,10 @@ struct Expected {
     carried: Option<virtax_network::Carried>,
 }
 
+/// How many parts of a coming machine's last, but its first, are laid, for
+/// one attempt of its move.
+type PartsLaid = Arc<tokio::sync::watch::Sender<u32>>;
+
 /// What a move's rounds leave for the switch.
 struct Rounds {
     /// What is left to send with the last.
@@ -521,7 +525,10 @@ struct Shared<C, P> {
     /// How many parts of each coming machine's last, but its first, are
     /// laid here: its first part waits for the others before the machine is
     /// ready.
-    last_parts: Mutex<BTreeMap<MachineId, Arc<tokio::sync::watch::Sender<u32>>>>,
+    last_parts: Mutex<BTreeMap<(MachineId, String), PartsLaid>>,
+    /// The attempt each coming machine's move is expected under, whose
+    /// pages alone are laid here.
+    attempts: Mutex<BTreeMap<MachineId, laying::Attempt>>,
     silences: Silences,
     sent: Mutex<BTreeMap<PointId, Saved>>,
     guests: crate::services::Guests,
@@ -885,6 +892,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 takes: Mutex::new(BTreeMap::new()),
                 move_peers: Mutex::new(BTreeMap::new()),
                 last_parts: Mutex::new(BTreeMap::new()),
+                attempts: Mutex::new(BTreeMap::new()),
                 silences: Silences::default(),
                 sent: Mutex::default(),
                 guests: crate::services::Guests::default(),
@@ -2411,7 +2419,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
         let memory = memory_name(&id);
         let made = started.elapsed();
-        let mut laying = laying::Laying::start(Arc::clone(&self.parts.memory), memory);
+        let mut laying = laying::Laying::start(
+            Arc::clone(&self.parts.memory),
+            memory,
+            self.attempt_of(&id),
+            first.attempt.clone(),
+        );
         let mut waited = Duration::ZERO;
         let mut next = Some(first);
         loop {
@@ -2799,7 +2812,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let made = started.elapsed();
         let memory = memory_name(&id);
         let state = Saved(first.state.clone());
-        let mut laying = laying::Laying::start(Arc::clone(&self.parts.memory), memory);
+        let attempt = first.attempt.clone();
+        let mut laying = laying::Laying::start(
+            Arc::clone(&self.parts.memory),
+            memory,
+            self.attempt_of(&id),
+            attempt.clone(),
+        );
         let mut next = Some(first);
         loop {
             let chunk = match next.take() {
@@ -2822,7 +2841,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if parts > 1 {
             let laid = Arc::clone(
                 lock(&self.last_parts)
-                    .entry(id.clone())
+                    .entry((id.clone(), attempt.clone()))
                     .or_insert_with(|| Arc::new(tokio::sync::watch::channel(0).0)),
             );
             if part != 0 {
@@ -2840,7 +2859,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     )
                 })?
                 .map_err(|_| anyhow!("the parts of the last of machine {id} were forgotten"))?;
-            lock(&self.last_parts).remove(&id);
+            lock(&self.last_parts).remove(&(id.clone(), attempt.clone()));
         }
         let written = started.elapsed();
         match self.receiving.lock().await.get_mut(&id) {
@@ -3251,6 +3270,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             None => {}
         }
+        self.expect_attempt(id, Some(attempt.clone()));
         let volumes: Vec<VolumeName> = machine
             .disks
             .iter()
@@ -3391,7 +3411,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 
     async fn forget_coming(&mut self, id: &MachineId, from: &NodeName) {
         lock(&self.landing).remove(id);
-        lock(&self.last_parts).remove(id);
+        lock(&self.last_parts).retain(|(machine, _), _| machine != id);
+        self.expect_attempt(id, None);
         let volumes: Vec<VolumeName> = self
             .parts
             .cluster
@@ -5200,7 +5221,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     ) -> anyhow::Result<()> {
         let point = PointId::from(fresh(&id.0));
         self.attempt = fresh(&id.0);
-        lock(&self.move_peers).remove(id);
+        self.drop_move_peer(id);
         self.progress(id, to, crate::progress::Step::Preparing);
         let built = self.as_built().await;
         if let Some(mut peer) = self.parts.cluster.peer(to) {
@@ -5354,6 +5375,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 tracing::warn!(%id, %to, "the machine moved but does not run there yet: {error:#}")
             }
         }
+        self.drop_move_peer(id);
         self.give_up_machine(id, Leaving::Leaves).await
     }
 
@@ -5436,6 +5458,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     &id.0,
                     taken.state.0.clone(),
                     self.takes(to),
+                    &self.attempt,
                 ),
             )
             .await
@@ -5591,7 +5614,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let Some(peer) = self.parts.cluster.peer(to) else {
             return Ok(Rounds::none());
         };
-        lock(&self.move_peers).insert(id.clone(), peer.clone());
+        self.keep_move_peer(id, peer.clone());
         let memory = self.parts.memory.clone();
         let regions_before: Vec<(RegionName, u64)> = lock(&self.held)
             .0
@@ -5688,6 +5711,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     round,
                     &over,
                     self.takes_runs(to),
+                    &self.attempt,
                 ),
             )
             .await
@@ -5846,6 +5870,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         why: &str,
         point: Option<&PointId>,
     ) {
+        self.drop_move_peer(id);
         self.progress(
             id,
             to,

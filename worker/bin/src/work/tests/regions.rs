@@ -9,6 +9,7 @@ fn chunk(at: u64, data: Vec<u8>, zeros: u64) -> crate::proto::PageChunk {
         zeros,
         over: String::new(),
         runs: Vec::new(),
+        attempt: String::new(),
     }
 }
 

@@ -101,6 +101,7 @@ async fn how_fast_a_moves_last_and_rounds_travel_scattered_against_in_one_piece(
             "m",
             vec![9, 9],
             takes,
+            "",
         )
         .await
         .expect("the last is taken");
@@ -114,6 +115,7 @@ async fn how_fast_a_moves_last_and_rounds_travel_scattered_against_in_one_piece(
             1,
             "",
             takes.runs,
+            "",
         )
         .await
         .expect("the round is held");
@@ -217,5 +219,146 @@ async fn a_last_in_parts_is_ready_only_once_every_part_is_laid() {
             "page {page} is laid"
         );
     }
+    coming.end().await;
+}
+
+fn page_chunk(attempt: &str, first: bool, page: u64, byte: u8) -> crate::proto::PageChunk {
+    crate::proto::PageChunk {
+        machine: if first { "m".into() } else { String::new() },
+        attempt: if first { attempt.into() } else { String::new() },
+        round: 1,
+        at: page * PAGE,
+        data: vec![byte; PAGE as usize].into(),
+        ..Default::default()
+    }
+}
+
+async fn expect_attempt(coming: &mut Coming, attempt: &str) {
+    coming
+        .client
+        .expect(crate::proto::ExpectRequest {
+            attempt: attempt.into(),
+            machine: "m".into(),
+            from: "worker-0".into(),
+            built: None,
+        })
+        .await
+        .expect("the machine is expected under the new attempt");
+}
+
+fn laid_at(coming: &Coming, page: u64, byte: u8) -> bool {
+    coming
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .pages
+        .iter()
+        .any(|((_, at), bytes)| *at == page * PAGE && bytes.first() == Some(&byte))
+}
+
+/// A call of the move's pages naming an attempt other than the one the
+/// machine is expected under is refused and lays nothing; one naming it is
+/// laid.
+#[tokio::test]
+async fn pages_of_an_attempt_not_expected_are_not_laid() {
+    let mut coming = coming().await;
+    coming.sent().await;
+    expect_attempt(&mut coming, "second").await;
+    coming.sent().await;
+    let refused = coming
+        .client
+        .pages(tokio_stream::iter(vec![page_chunk(
+            "first", true, 40, 0x41,
+        )]))
+        .await;
+    assert!(refused.is_err(), "the earlier attempt's call is refused");
+    assert!(!laid_at(&coming, 40, 0x41), "and lays nothing");
+    coming
+        .client
+        .pages(tokio_stream::iter(vec![page_chunk(
+            "second", true, 41, 0x42,
+        )]))
+        .await
+        .expect("the attempt expected is laid");
+    assert!(laid_at(&coming, 41, 0x42));
+    coming.end().await;
+}
+
+/// A call under way when the machine comes to be expected under another
+/// attempt lays none of its chunks after that.
+#[tokio::test]
+async fn a_call_of_an_earlier_attempt_lays_nothing_once_another_is_expected() {
+    let mut coming = coming().await;
+    coming.sent().await;
+    expect_attempt(&mut coming, "first").await;
+    coming.sent().await;
+    let (chunks, stream) = tokio::sync::mpsc::channel(4);
+    let mut call = coming.client.clone();
+    let held = tokio::spawn(async move {
+        call.pages(tokio_stream::wrappers::ReceiverStream::new(stream))
+            .await
+    });
+    chunks
+        .send(page_chunk("first", true, 50, 0x51))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !laid_at(&coming, 50, 0x51) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first chunk is laid while its attempt is expected");
+    expect_attempt(&mut coming, "second").await;
+    let _ = chunks.send(page_chunk("first", false, 51, 0x52)).await;
+    drop(chunks);
+    let ended = tokio::time::timeout(Duration::from_secs(5), held)
+        .await
+        .expect("the call ends")
+        .expect("the call's task ends");
+    assert!(ended.is_err(), "the earlier attempt's call fails");
+    assert!(
+        !laid_at(&coming, 51, 0x52),
+        "and lays nothing once another attempt is expected"
+    );
+    coming.end().await;
+}
+
+/// A part of an earlier attempt's last does not count as a part of the
+/// last of the attempt expected now.
+#[tokio::test]
+async fn a_part_of_an_earlier_attempts_last_does_not_count_for_the_next() {
+    let mut coming = coming().await;
+    coming.sent().await;
+    expect_attempt(&mut coming, "second").await;
+    coming.sent().await;
+    let mut stale = part_chunks(1, 2, Vec::new(), &[60]);
+    stale[0].attempt = "first".into();
+    assert!(
+        coming.client.last(tokio_stream::iter(stale)).await.is_err(),
+        "the earlier attempt's part is refused"
+    );
+    let mut first = part_chunks(0, 2, vec![9, 9], &[61]);
+    first[0].attempt = "second".into();
+    let mut call = coming.client.clone();
+    let answered = tokio::spawn(async move { call.last(tokio_stream::iter(first)).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !answered.is_finished(),
+        "part 0 of the attempt expected waits for its own other part"
+    );
+    let mut own = part_chunks(1, 2, Vec::new(), &[62]);
+    own[0].attempt = "second".into();
+    coming
+        .client
+        .last(tokio_stream::iter(own))
+        .await
+        .expect("its own part is laid");
+    tokio::time::timeout(Duration::from_secs(5), answered)
+        .await
+        .expect("part 0 answers once its own part is laid")
+        .expect("the call ends")
+        .expect("the last is ready");
     coming.end().await;
 }

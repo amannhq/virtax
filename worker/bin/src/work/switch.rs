@@ -277,6 +277,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         {
             still.ran_there();
         }
+        self.drop_move_peer(id);
         if let Err(error) = self.give_up_machine(id, Leaving::Leaves).await {
             tracing::warn!(%id, %to, "what this worker had of the machine that moved is not given up yet: {error:#}");
         }
@@ -389,6 +390,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     &id.0,
                     state.bytes,
                     self.takes(to),
+                    &self.attempt,
                 ),
             )
             .await;

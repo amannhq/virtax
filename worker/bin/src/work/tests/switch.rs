@@ -523,3 +523,24 @@ async fn a_worker_older_than_runs_is_sent_one_run_a_chunk() {
         "and its last comes on one call naming no parts"
     );
 }
+
+/// A move keeps the client its rounds opened, and that client's connection
+/// to the other worker, only while it lasts: not once the switch is agreed,
+/// nor once it is called off.
+#[tokio::test]
+async fn a_move_keeps_no_client_of_the_other_worker_once_it_is_over() {
+    for (name, ends_on) in [
+        ("prepared-kept", "worker-1"),
+        ("prepared-refused-kept", "worker-0"),
+    ] {
+        let Handed { state, .. } = hand_over_ending(name, Some(built()), ends_on).await;
+        assert_eq!(
+            state.machines[&MachineId::from(name)].on,
+            Some(ends_on.into())
+        );
+        assert!(
+            !super::MOVE_PEERS_KEPT.lock().unwrap().contains(name),
+            "{name}: the move's client is let go once it is over"
+        );
+    }
+}
