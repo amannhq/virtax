@@ -231,6 +231,7 @@ fn usage_request(
         }),
         build: virtax_cluster::BUILD.to_owned(),
         held: None,
+        applies: Some(virtax_cluster::APPLIES),
     }
 }
 

@@ -1268,8 +1268,17 @@ fn empty(state: &mut proto::State, layer: &str) -> Applied {
 fn built(state: &mut proto::State, built: proto::Built) -> Applied {
     given(&built.node, "the node whose build is told")?;
     match member_at(state, &built.node) {
-        Ok(at) => state.members[at].build = Some(built.build),
+        Ok(at) => {
+            let member = &mut state.members[at];
+            member.build = Some(built.build);
+            if built.applies.is_some() {
+                member.applies = built.applies;
+            }
+        }
         Err(_) => {
+            if let Some(applies) = built.applies {
+                state.control_applies.insert(built.node.clone(), applies);
+            }
             state.control_builds.insert(built.node, built.build);
         }
     }

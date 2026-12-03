@@ -58,6 +58,7 @@ message UsageRequest {
   Usage usage = 2;
   string build = 3;
   optional string held = 4;
+  Applies applies = 5;
 }
 
 message UsageAnswer {}
@@ -67,6 +68,7 @@ message HereRequest {
   IngressConfig config = 2;
   string build = 3;
   optional string held = 4;
+  Applies applies = 5;
 }
 
 message HereAnswer {}

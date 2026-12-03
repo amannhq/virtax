@@ -14,13 +14,18 @@ pub async fn tell(api: Api, stop: CancellationToken) {
             () = stop.cancelled() => return,
             () = tokio::time::sleep(EVERY) => {}
         }
-        let recorded = api.state().control_builds.get(&own).cloned();
-        if recorded.as_deref() == Some(virtax_cluster::BUILD) {
+        let state = api.state();
+        let recorded = state.control_builds.get(&own).cloned();
+        let applies = state.control_applies.get(&own).copied();
+        if recorded.as_deref() == Some(virtax_cluster::BUILD)
+            && applies == Some(virtax_cluster::APPLIES)
+        {
             continue;
         }
         let change = Change::Built(Built {
             node: own.clone(),
             build: String::from(virtax_cluster::BUILD),
+            applies: Some(virtax_cluster::APPLIES),
         });
         if let Err(status) = api.propose::<Noted>(change).await {
             tracing::debug!(%status, "this control node's build is not recorded yet");

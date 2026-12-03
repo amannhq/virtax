@@ -15,8 +15,8 @@ use virtax_control_api::cluster::cluster_server::Cluster as Service;
 use virtax_control_api::cluster::{
     DrainRequest, Event, EventsRequest, ExcludeRequest, IncludeRequest, JoinRequest,
     LeadershipAnswer, LeadershipRequest, LeaveAnswer, LeaveRequest, NoSuchNode, NodeAnswer,
-    NodeRequest, NodesAnswer, NodesRequest, PoolAnswer, PoolRequest, Totals, TotalsRequest,
-    UndrainRequest, VersionAnswer, VersionRequest, changed, event, node_answer,
+    NodeRequest, NodesAnswer, NodesRequest, PoolAnswer, PoolRequest, Raise, RaiseWaitsFor, Totals,
+    TotalsRequest, UndrainRequest, VersionAnswer, VersionRequest, changed, event, node_answer,
 };
 
 use crate::api::Api;
@@ -63,15 +63,16 @@ fn given(state: &State) -> Vec<Member> {
 }
 
 fn controls(api: &Api) -> Vec<Control> {
-    let builds = api.state().control_builds.clone();
+    let state = api.state();
     api.cluster
         .controls()
         .iter()
         .map(|control| Control {
             name: control.name.to_string(),
             at: control.at.to_string(),
-            build: builds.get(control.name.as_str()).cloned(),
+            build: state.control_builds.get(control.name.as_str()).cloned(),
             held: None,
+            applies: state.control_applies.get(control.name.as_str()).copied(),
         })
         .collect()
 }
@@ -178,9 +179,28 @@ impl Service for Api {
             .map(|member| member_name(member).to_owned());
         let mut differing: Vec<String> = controls.chain(members).collect();
         differing.sort();
+        let names: Vec<String> = self
+            .cluster
+            .controls()
+            .iter()
+            .map(|control| control.name.to_string())
+            .collect();
+        let raise = virtax_cluster::rules::raise(&state, &names).map(|raise| Raise {
+            to: raise.to,
+            waits_for: raise
+                .waits_for
+                .into_iter()
+                .map(|waiting| RaiseWaitsFor {
+                    node: waiting.node,
+                    applies: waiting.applies,
+                })
+                .collect(),
+        });
         Ok(Response::new(VersionAnswer {
             build: String::from(build),
             differing,
+            rules: virtax_cluster::rules_of(&state),
+            raise,
         }))
     }
 
