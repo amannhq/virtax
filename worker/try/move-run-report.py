@@ -319,6 +319,28 @@ def round_rate_lines(pass_dir, label):
     return out or [f"  [{label}] no round read"]
 
 
+def share_lines(pass_dir, label):
+    """How long each machine's rounds ran under each share of its processors, over all its moves, and the moves
+    whose rounds were slowed."""
+    total, slowed = {}, {}
+    for r in judge_rows(pass_dir):
+        for piece in col(r, 33).split(","):
+            share, _, seconds = piece.partition(":")
+            if num(share) is None or num(seconds) is None:
+                continue
+            total.setdefault(r[0], {}).setdefault(share, 0.0)
+            total[r[0]][share] += num(seconds)
+            if num(share) < 1:
+                slowed.setdefault(r[0], set()).add(r[1])
+    out = []
+    for machine, shares in sorted(total.items()):
+        parts = ", ".join(f"{share} {seconds:.1f} s" for share, seconds in sorted(shares.items(), key=lambda kv: -float(kv[0])))
+        moves = sorted(slowed.get(machine, set()), key=int)
+        out.append(f"  {machine:14} [{label}] rounds under each share: {parts}"
+                   + (f"; slowed in moves {', '.join(moves)}" if moves else "; never slowed"))
+    return out or [f"  [{label}] no share read (a build that does not slow a machine, or a judge before it)"]
+
+
 def path_lines(pass_dir, label):
     out = []
     by = {}
@@ -550,7 +572,8 @@ def report(directory):
         pd = os.path.join(directory, p)
         out.append(f"  [{label}] " + ", ".join(f"{script} {verdict(pd, script)}" for script, _ in SCRIPTS))
     sections = [("held still per machine", held_lines), ("the heavy machine's rounds", heavy_lines),
-                ("the rounds' rates per machine", round_rate_lines), ("the path each move took", path_lines), ("the redirect at the hold (judge)", redirect_lines),
+                ("the rounds' rates per machine", round_rate_lines),
+                ("the rounds under each share of the processors", share_lines), ("the path each move took", path_lines), ("the redirect at the hold (judge)", redirect_lines),
                 ("the switch's steps", lambda pd, l: step_lines(pd, l, 24, "switch steps")),
                 ("the arrival's steps", lambda pd, l: step_lines(pd, l, 25, "arrival steps")),
                 ("the disks' three figures", lambda pd, l: step_lines(pd, l, 26, "disks")),
@@ -560,17 +583,18 @@ def report(directory):
                 ("called off", called_off_lines), ("rounds that stalled and were sent again", stall_lines),
                 ("judge-bigdisk's disk read back, writer paused", bigdisk_lines),
                 ("execs refused as 'no such machine' after a move", exec_lines), ("ERROR and WARN not on the known list", census_lines)]
-    compare = os.environ.get("RUN_COMPARE", "")
-    compared = {"the rounds' rates per machine", "the heavy machine's rounds", "the redirect at the hold (judge)", "the switch's steps", "the arrival's steps",
+    compares = [c for c in os.environ.get("RUN_COMPARE", "").split(":") if c]
+    compared = {"the rounds' rates per machine", "the rounds under each share of the processors", "the heavy machine's rounds", "the redirect at the hold (judge)", "the switch's steps", "the arrival's steps",
                 "the disks' three figures", "taking the state", "held still per machine"}
     for title, lines in sections:
         out.append("")
         out.append(f"-- {title}")
         for p in ps:
             out.extend(lines(os.path.join(directory, p), p[5:]))
-        if compare and title in compared and os.path.isdir(compare):
-            for p in passes(compare):
-                out.extend(lines(os.path.join(compare, p), "earlier " + os.path.basename(compare.rstrip("/")) + " " + p[5:]))
+        for compare in compares:
+            if title in compared and os.path.isdir(compare):
+                for p in passes(compare):
+                    out.extend(lines(os.path.join(compare, p), "earlier " + os.path.basename(compare.rstrip("/")) + " " + p[5:]))
     for p in ps:
         pd = os.path.join(directory, p)
         for script, program in SCRIPTS:
