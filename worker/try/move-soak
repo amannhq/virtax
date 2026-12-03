@@ -23,6 +23,7 @@
 # memory filled with a pattern and partly rewritten all the time: enough for a worker that puts memory away to put
 # some of it away). After each of its moves its writer must go on; every SOAK_BIG_VERIFY (5) of its moves, and at the
 # end, its writer pauses and every page is read back: a page not as written last is a failure.
+# SOAK_BIG_DIRTY_PCT (2): the share of soak-big's pages rewritten each pass, how fast it writes.
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -47,7 +48,7 @@ big=""
 if [ -n "${SOAK_BIG:-}" ]; then
     inside_was=$inside
     inside=$(cat "$here/put-away-inside.py")
-    make_machine soak-big "$a" "${SOAK_BIG%%:*}" SEED=141 "MEM_MB=${SOAK_BIG##*:}" DIRTY_PCT=2 && big=soak-big
+    make_machine soak-big "$a" "${SOAK_BIG%%:*}" SEED=141 "MEM_MB=${SOAK_BIG##*:}" "DIRTY_PCT=${SOAK_BIG_DIRTY_PCT:-2}" && big=soak-big
     inside=$inside_was
 fi
 for kind in idle disk net; do
