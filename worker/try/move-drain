@@ -13,7 +13,10 @@
 #
 # usage: move-drain [WORKER_A] [WORKER_B]       (worker-0 and worker-1 unless given)
 # needs: vx (or VX=...), jq, ssh to both workers. It refuses to start beside machines it did not make (alone.sh).
-# DRAIN_MACHINES (20), DRAIN_CYCLES (5), DRAIN_WAIT (900), DRAIN_PAGES (8192), IMAGE, KEEP=1, JUDGE_SSH.
+# A drain moves every machine on its worker: while a machine labelled virtax.beside=yes (the owner's) runs on either
+# worker, it drains nothing and ends with status 2, before each drain too, unless RUN_BESIDE_DRAIN=1.
+# DRAIN_MACHINES (20), DRAIN_CYCLES (5), DRAIN_WAIT (900), DRAIN_PAGES (8192), IMAGE, KEEP=1, JUDGE_SSH,
+# RUN_BESIDE_DRAIN=1.
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -36,6 +39,23 @@ finish() {
 }
 trap finish EXIT
 
+# The machines labelled virtax.beside=yes on WORKER, as one line; status 1 when the list cannot be read.
+beside_on() {
+    local on
+    on=$(alone_beside_on "$1" "$vx" --json machine list) || return 1
+    paste -sd, - <<<"$on" | sed 's/,/, /g'
+}
+. "$here/alone.sh"
+alone_or_refuse move-drain "$vx" --json machine list
+if [ "${RUN_BESIDE_DRAIN:-0}" != 1 ]; then
+    for worker in "$a" "$b"; do
+        on=$(beside_on "$worker") || { echo "move-drain: the machines on $worker cannot be read, so it drains nothing" >&2; exit 2; }
+        [ -z "$on" ] || {
+            echo "move-drain: $worker runs $on, labelled virtax.beside=yes, which a drain would move, so it drains nothing. RUN_BESIDE_DRAIN=1 drains beside them." >&2
+            exit 2
+        }
+    done
+fi
 make_ground
 say "the machines go on network $network, on $a, between $a and $b; notes in $state"
 names=()
@@ -80,6 +100,10 @@ for cycle in $(seq 1 "$cycles"); do
         phase_before[$name]=$(phase_of "$(id_of "$name")")
         [ "${phase_before[$name]}" = running ] && pattern_before[$name]=$(pattern_of "$name")
     done
+    if [ "${RUN_BESIDE_DRAIN:-0}" != 1 ]; then
+        on=$(beside_on "$from") || { failed "drain $cycle: the machines on $from cannot be read, so it is not drained"; break; }
+        [ -z "$on" ] || { failed "drain $cycle: $from runs $on, labelled virtax.beside=yes, so it is not drained (RUN_BESIDE_DRAIN=1 drains beside them)"; break; }
+    fi
     since=$(date -u +%Y-%m-%dT%H:%M:%S)
     began=$SECONDS
     answer=$("$vx" node drain "$from" 2>&1) || { failed "drain $cycle: $from is not drained: $(tr '\n' ' ' <<<"$answer" | cut -c1-200)"; break; }

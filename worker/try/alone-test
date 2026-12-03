@@ -24,6 +24,9 @@ if [ "$*" = "--json machine list" ]; then
     mine) echo '{"machines":[{"id":"mch_m1","name":"ra-a","labels":{"run":"r1"}},{"id":"mch_m2","name":"ra-b","labels":{"run":"r2"}}]}' ;;
     others) echo '{"machines":[{"id":"mch_s1","name":"stress-1"},{"id":"mch_s2","name":"stress-2"},{"id":"mch_c1","name":"check"}]}' ;;
     unnamed) echo '{"machines":[{"id":"mch_u1"}]}' ;;
+    beside) echo '{"machines":[{"id":"mch_mc","name":"minecraft","on":"worker-0","labels":{"virtax.beside":"yes"}}]}' ;;
+    beside-b) echo '{"machines":[{"id":"mch_mc","name":"minecraft","on":"worker-1","labels":{"virtax.beside":"yes"}}]}' ;;
+    beside-others) echo '{"machines":[{"id":"mch_mc","name":"minecraft","on":"worker-0","labels":{"virtax.beside":"yes"}},{"id":"mch_s1","name":"stress-1"}]}' ;;
     broken) echo 'the API answered something that is not JSON' ;;
     nolist) echo '{"code":"unavailable"}' ;;
     fails) echo "vx: no control node of the API answers" >&2; exit 1 ;;
@@ -58,7 +61,7 @@ run_script() {
     : >"$stand/run/ssh"
     (
         cd "$stand/run" || exit 1
-        env -u TRY_BESIDE_OTHERS -u TRY_ALLOWED PATH="$stand:$PATH" VX="$stand/vx" VIRTAX_API=stand-in VIRTAX_API_KEY=stand-in \
+        env -u TRY_BESIDE_OTHERS -u TRY_ALLOWED -u RUN_BESIDE_DRAIN -u RUN_BESIDE_RESTART ${4:+"$4"} PATH="$stand:$PATH" VX="$stand/vx" VIRTAX_API=stand-in VIRTAX_API_KEY=stand-in \
             STANDIN_CASE="$case" STANDIN_CALLS="$stand/run/calls" STANDIN_SSH="$stand/run/ssh" ${3:+TRY_ALLOWED=$3} \
             MOVE_RUN_DIR="$stand/run/move-run" timeout 60 "$here/$script" </dev/null >"$stand/run/out" 2>"$stand/run/err"
         echo $? >"$stand/run/status"
@@ -79,6 +82,28 @@ for script in move-run move-judge move-flows move-pg move-soak move-cross move-d
     check "$script goes past the check on a cluster without machines" '! grep -q "makes nothing" "$stand/run/err" && [ "$(cat "$stand/run/status")" != 124 ]'
     run_script "$script" allowed
     check "$script goes past the check beside check, allowed unless TRY_ALLOWED is set" '! grep -q "makes nothing" "$stand/run/err" && [ "$(cat "$stand/run/status")" != 124 ]'
+    run_script "$script" beside-others
+    check "$script refuses beside a foreign machine even with the owner's there, naming only the foreign one" \
+        '[ "$(cat "$stand/run/status")" = 2 ] && only_the_list && grep -q "1 machines it did not make are on the cluster (stress-1)" "$stand/run/err"'
+    case $script in
+    move-drain | restart-alone)
+        what=$([ "$script" = move-drain ] && echo "drains nothing" || echo "restarts nothing")
+        for case in beside beside-b; do
+            run_script "$script" "$case"
+            check "$script refuses while the owner's machine runs on a worker it would touch ($case): status 2, nothing but lists, no ssh" \
+                '[ "$(cat "$stand/run/status")" = 2 ] && only_the_list && [ ! -s "$stand/run/ssh" ] && grep -q "minecraft, labelled virtax.beside=yes" "$stand/run/err" && grep -q "$what" "$stand/run/err"'
+        done
+        flag=$([ "$script" = move-drain ] && echo RUN_BESIDE_DRAIN=1 || echo RUN_BESIDE_RESTART=1)
+        run_script "$script" beside "" "$flag"
+        check "$script goes past it with $flag, and says it runs beside minecraft" \
+            '! grep -q "$what" "$stand/run/err" && grep -q "beside: minecraft" "$stand/run/err" && [ "$(cat "$stand/run/status")" != 124 ]'
+        ;;
+    *)
+        run_script "$script" beside
+        check "$script goes past the check beside the owner's machine, and says beside: minecraft" \
+            '! grep -q "makes nothing" "$stand/run/err" && grep -q "beside: minecraft" "$stand/run/err" && [ "$(cat "$stand/run/status")" != 124 ]'
+        ;;
+    esac
 done
 
 for shell in bash sh; do
@@ -107,6 +132,16 @@ for shell in bash sh; do
         "$shell" -c '. "$1"; alone_check probe --mine run=r1 vx --json machine list && echo went-on; echo after' sh "$here/alone.sh" 2>&1)
     check "under $shell, alone_check --mine run=r1 counts only ra-b and returns without ending the script" \
         '[[ "$said" == *"1 machines it did not make are on the cluster (ra-b)"* && "$said" == *after* && "$said" != *went-on* ]]'
+done
+
+for shell in bash sh; do
+    said=$(PATH="$stand:$PATH" STANDIN_CASE=beside STANDIN_CALLS=/dev/null \
+        "$shell" -c '. "$1"; alone_or_refuse probe vx --json machine list; echo "went-on [$alone_beside]"; alone_beside_on worker-0 vx --json machine list; alone_beside_on worker-1 vx --json machine list; echo "status $?"' sh "$here/alone.sh" 2>&1)
+    check "under $shell, the owner's machine is not foreign, is named once, and is found on worker-0 only" \
+        '[[ "$said" == *"probe: beside: minecraft"* && "$said" == *"went-on [minecraft]"* && "$said" == *$'"'"'\nminecraft\n'"'"'* && "$said" == *"status 0"* ]]'
+    said=$(PATH="$stand:$PATH" STANDIN_CASE=fails STANDIN_CALLS=/dev/null \
+        "$shell" -c '. "$1"; alone_beside_on worker-0 vx --json machine list; echo "status $?"' sh "$here/alone.sh" 2>&1)
+    check "under $shell, alone_beside_on fails when the list cannot be read" '[[ "$said" == *"status 1"* ]]'
 done
 
 [ "$failures" = 0 ] && { echo PASS; exit 0; }

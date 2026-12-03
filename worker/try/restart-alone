@@ -65,7 +65,9 @@
 # RA_CONTROL_LOG (/var/tmp/virtax-control/ctl-0.log) on it. RA_UNIT (virtax-worker-%s, %s the worker's name).
 # RA_IMAGE (docker.io/library/alpine:3.20), RA_DATA_GIB (8), RA_FIRST_GIB (4), RA_MORE_GIB (1), RA_AFTER (120),
 # RA_ALLOWED (check): the names of the machines that may be on the cluster beside the run's own; any other machine,
-# or a machine list that cannot be read, makes the run refuse to start, and stops it before a restart.
+# or a machine list that cannot be read, makes the run refuse to start, and stops it before a restart. A machine
+# labelled virtax.beside=yes (the owner's) is not counted, but while one runs on either worker the run refuses the
+# same way, since it restarts that worker's program, unless RUN_BESIDE_RESTART=1.
 # RA_HOLD_MS (1000): the longest a disk's writes may be held while the worker's reports pile up after a restart.
 # RA_MOVE=1, RA_CASES, RA_STORAGE_UNIT (virtax-storage-%s), RA_CONTROL_DOWN (30), RA_CONTROL_DIRTY (8),
 # RA_PUBLIC_RANGE (public), RA_STALL (3), RA_LOAD_MB (20), RA_WAIT (300 s for a stop, start, move or a worker to find its machines), RA_KEEP=1.
@@ -334,7 +336,16 @@ trap 'exit 130' INT TERM HUP
 # run's nor named in RA_ALLOWED stops it, and so does a machine list that cannot be read (the check fails closed).
 . "$(dirname "$0")/alone.sh"
 alone() {
-    TRY_ALLOWED=$allowed alone_check restart-alone --mine "$run_label" json machine list
+    TRY_ALLOWED=$allowed alone_check restart-alone --mine "$run_label" json machine list || return 1
+    [ "${RUN_BESIDE_RESTART:-0}" = 1 ] && return 0
+    local worker on
+    for worker in "$a" "$b"; do
+        on=$(alone_beside_on "$worker" json machine list) || { say "the machines on $worker cannot be read, so it restarts nothing"; return 1; }
+        [ -z "$on" ] || {
+            say "$worker runs $(paste -sd, - <<<"$on" | sed 's/,/, /g'), labelled virtax.beside=yes, whose worker it would restart, so it restarts nothing. RUN_BESIDE_RESTART=1 restarts beside them."
+            return 1
+        }
+    done
 }
 alone || exit 2
 
