@@ -57,8 +57,16 @@ impl Cluster for Peered {
     }
 }
 
-#[tokio::test]
-async fn only_the_hand_over_gives_the_machines_address_to_the_worker_it_moves_to() {
+/// What worker-1 was asked while machine `m` moved to it from worker-0.
+struct Handed {
+    comings: Vec<crate::proto::Coming>,
+    /// How each expect said the machine is built.
+    expected: Vec<Option<vmm::AsBuilt>>,
+}
+
+/// Moves machine `m` from worker-0, whose vmm says it is built as `built`,
+/// to a worker-1 that writes down what it is asked.
+async fn hand_over(built: Option<vmm::AsBuilt>) -> Handed {
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -118,12 +126,17 @@ async fn only_the_hand_over_gives_the_machines_address_to_the_worker_it_moves_to
         })
     };
     let comings = Arc::new(Mutex::new(Vec::<crate::proto::Coming>::new()));
+    let expected = Arc::new(Mutex::new(Vec::<Option<vmm::AsBuilt>>::new()));
     let answering = {
-        let comings = comings.clone();
+        let (comings, expected) = (comings.clone(), expected.clone());
         tokio::spawn(async move {
             while let Some(asking) = asked.recv().await {
-                if let crate::peers::Asked::Bring(coming) = asking.asked {
-                    comings.lock().unwrap().push(coming);
+                match asking.asked {
+                    crate::peers::Asked::Bring(coming) => comings.lock().unwrap().push(coming),
+                    crate::peers::Asked::Expect { built, .. } => {
+                        expected.lock().unwrap().push(built);
+                    }
+                    _ => {}
                 }
                 let _ = asking.answer.send(Ok(()));
             }
@@ -188,6 +201,9 @@ async fn only_the_hand_over_gives_the_machines_address_to_the_worker_it_moves_to
     .unwrap();
     let working = tokio::spawn(worker.work(stop.clone()));
     want(&local, phase_of("m", Phase::Running)).await;
+    for (_, vmm) in processes.running.lock().unwrap().values() {
+        vmm.0.lock().unwrap().built.clone_from(&built);
+    }
 
     local
         .change(|state| {
@@ -204,7 +220,19 @@ async fn only_the_hand_over_gives_the_machines_address_to_the_worker_it_moves_to
     .await
     .expect("the machine is handed over to worker-1");
 
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let _ = serving.await;
+    let _ = peer_serving.await;
+    answering.abort();
     let comings = comings.lock().unwrap().clone();
+    let expected = expected.lock().unwrap().clone();
+    Handed { comings, expected }
+}
+
+#[tokio::test]
+async fn only_the_hand_over_gives_the_machines_address_to_the_worker_it_moves_to() {
+    let Handed { comings, .. } = hand_over(None).await;
     let [last] = comings.as_slice() else {
         panic!(
             "worker-1 is told to bring what of the machine is in the pool once, at the hand-over: the rounds send its memory straight; it was told {} times",
@@ -215,12 +243,42 @@ async fn only_the_hand_over_gives_the_machines_address_to_the_worker_it_moves_to
         last.handed_over,
         "the hand-over, once the machine is held still and its disks let go, gives worker-1 its address"
     );
+}
 
-    stop.cancel();
-    working.await.unwrap().unwrap();
-    let _ = serving.await;
-    let _ = peer_serving.await;
-    answering.abort();
+/// The worker a machine moves to is told how the machine is built, as its
+/// vmm here says, so that it builds the vmm it keeps for it ahead the same.
+#[tokio::test]
+async fn the_worker_a_machine_moves_to_is_told_how_its_vmm_here_has_it_built() {
+    let built = vmm::AsBuilt {
+        memory: 64 * MIB,
+        room_cpus: 2,
+        room_memory: 128 * MIB,
+        queues: 2,
+        present: vec![0],
+        reporting: true,
+        blocks: vec![vmm::BlockQueues {
+            name: "root".into(),
+            queues: 2,
+        }],
+    };
+    let Handed { expected, .. } = hand_over(Some(built.clone())).await;
+    assert_eq!(
+        expected,
+        vec![Some(built)],
+        "worker-1 is asked once to expect the machine, told how it is built here"
+    );
+}
+
+/// A vmm that does not say how its machine is built leaves the worker it
+/// moves to without it: that worker then takes and starts the machine.
+#[tokio::test]
+async fn a_vmm_that_does_not_say_how_its_machine_is_built_sends_nothing_ahead() {
+    let Handed { expected, .. } = hand_over(None).await;
+    assert_eq!(
+        expected,
+        vec![None],
+        "worker-1 is asked once to expect the machine, told nothing of how it is built"
+    );
 }
 
 /// A cluster that writes down every report its worker makes, then passes it
