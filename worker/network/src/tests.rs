@@ -246,6 +246,117 @@ fn open_makes_the_devices_pins_the_maps_and_links_and_writes_the_configuration()
 
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_tap_set_up_as_asked_is_left_as_it_is_and_anything_else_is_set_up_again() {
+    isolated("tap-again", |settings| {
+        let again = settings.clone();
+        let mut network = Network::open(settings).expect("the network opens");
+        let name = tap("vx-again-1");
+        let entry =
+            |network: &mut Network| -> Vec<(u32, maps::Tap)> { ordered(network, names::TAPS) };
+        let first = network
+            .tap(&name, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        assert_eq!(
+            network
+                .tap(&name, Ipv4Addr::new(10, 1, 2, 3))
+                .expect("asked again as it was set up"),
+            first
+        );
+        assert_eq!(
+            attached(first, TcAttachType::Ingress),
+            [kernel_name("at_the_machine")],
+            "attached once"
+        );
+        network
+            .netlink
+            .set(first, Change::Mtu(1400))
+            .expect("the MTU changed from outside");
+        network
+            .tap(&name, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("asked again");
+        assert!(
+            network
+                .netlink
+                .link(first)
+                .expect("the tap's link")
+                .attributes
+                .contains(&LinkAttribute::Mtu(1400)),
+            "nothing is set again on a tap set up as asked"
+        );
+
+        network
+            .tap(&name, Ipv4Addr::new(10, 1, 2, 9))
+            .expect("asked for another address");
+        assert_eq!(
+            entry(&mut network),
+            [(
+                first,
+                maps::Tap {
+                    address: [10, 1, 2, 9]
+                }
+            )],
+            "another address is set up again"
+        );
+
+        network.netlink.remove(first).expect("the device goes");
+        let replaced = network
+            .tap(&name, Ipv4Addr::new(10, 1, 2, 9))
+            .expect("the device made again");
+        assert_ne!(replaced, first, "a device made anew has another index");
+        assert_eq!(system::index("vx-again-1"), Some(replaced));
+        assert_eq!(
+            attached(replaced, TcAttachType::Ingress),
+            [kernel_name("at_the_machine")],
+            "set up again in full on the new device"
+        );
+        assert!(
+            entry(&mut network).contains(&(
+                replaced,
+                maps::Tap {
+                    address: [10, 1, 2, 9]
+                }
+            )),
+            "the new device carries the net"
+        );
+
+        network
+            .untap(&name)
+            .expect("untap, as a move called off does");
+        let after = network
+            .tap(&name, Ipv4Addr::new(10, 1, 2, 9))
+            .expect("expected again");
+        assert_eq!(system::index("vx-again-1"), Some(after));
+        assert_eq!(
+            attached(after, TcAttachType::Ingress),
+            [kernel_name("at_the_machine")]
+        );
+
+        drop(network);
+        let mut started_again = Network::open(again).expect("the network opens again");
+        let kept = started_again
+            .tap(&name, Ipv4Addr::new(10, 1, 2, 9))
+            .expect("set up in full after a restart");
+        assert_eq!(kept, after, "the device that is there is kept");
+        assert_eq!(
+            attached(kept, TcAttachType::Ingress),
+            [kernel_name("at_the_machine")],
+            "nothing attached twice"
+        );
+        assert_eq!(
+            entry(&mut started_again),
+            [(
+                kept,
+                maps::Tap {
+                    address: [10, 1, 2, 9]
+                }
+            )]
+        );
+        started_again.untap(&name).expect("untap");
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn a_tap_carries_its_net_and_untap_takes_it_all_away() {
     isolated("tap", |settings| {
         let pins = settings.pins.clone();

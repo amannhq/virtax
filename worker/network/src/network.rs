@@ -105,6 +105,18 @@ pub struct Network {
     device: u32,
     /// The machine each address belonged to at the last apply.
     owners: HashMap<Ipv4Addr, String>,
+    /// Each tap set up here since this network was opened, and what for: the
+    /// device it was set up on and the address its net carries. A tap asked
+    /// for again as it was set up is left as it is.
+    tapped: HashMap<TapName, Tapped>,
+}
+
+/// What a tap was set up as: the device's index, its program attached to
+/// that device's ingress and its entry in the taps' map, for `address`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Tapped {
+    index: u32,
+    address: Ipv4Addr,
 }
 
 /// The addresses whose connections are to be forgotten once `routes` apply
@@ -170,6 +182,7 @@ impl Network {
             device,
             settings,
             owners: HashMap::new(),
+            tapped: HashMap::new(),
         };
         network.configure()?;
         attach(
@@ -232,11 +245,39 @@ impl Network {
         array.set(0, &config, 0).map_err(failed)
     }
 
+    /// Has tap `name` carry the net of `address`: the device made when it is
+    /// not there, set up, its program attached and its entry in the taps'
+    /// map. A tap set up here as asked, on the device that is there now, is
+    /// left as it is: nothing is set or attached again. A tap set up here on
+    /// a device that is gone since has that device's entry taken away.
     pub fn tap(&mut self, name: &TapName, address: Ipv4Addr) -> Result<u32, Error> {
-        if system::index(name.as_str()).is_none() {
+        let started = std::time::Instant::now();
+        let there = system::index(name.as_str());
+        if let Some(tapped) = self.tapped.get(name)
+            && tapped.address == address
+            && there == Some(tapped.index)
+        {
+            info!(tap = %name, index = tapped.index, %address, took_us = started.elapsed().as_micros(), "the tap carries its net as it was set up: nothing is done again");
+            return Ok(tapped.index);
+        }
+        if let Some(before) = self.tapped.remove(name)
+            && there != Some(before.index)
+        {
+            match table::<u32, maps::Tap>(&mut self.ebpf, names::TAPS)?.remove(&before.index) {
+                Ok(()) | Err(MapError::KeyNotFound) => {}
+                Err(source) => {
+                    return Err(Error::Map {
+                        name: names::TAPS,
+                        source,
+                    });
+                }
+            }
+        }
+        if there.is_none() {
             system::make_tap(name)?;
         }
         let index = system::index(name.as_str()).ok_or_else(|| Error::NoTap(name.clone()))?;
+        let made = started.elapsed();
         self.netlink.set(
             index,
             Change::Hardware(maps::hardware(self.settings.gateway.octets())),
@@ -244,6 +285,7 @@ impl Network {
         self.netlink.set(index, Change::Mtu(self.settings.mtu))?;
         quiet(&mut self.netlink, index);
         self.netlink.set(index, Change::Up)?;
+        let set = started.elapsed();
         let pin = self.settings.pins.join(TAPS).join(name.as_str());
         attach(
             &mut self.ebpf,
@@ -263,7 +305,18 @@ impl Network {
                 name: names::TAPS,
                 source,
             })?;
-        info!(tap = %name, index, %address, "the tap carries its net");
+        self.tapped.insert(name.clone(), Tapped { index, address });
+        let attached = started.elapsed();
+        info!(
+            tap = %name,
+            index,
+            %address,
+            made = there.is_none(),
+            made_us = made.as_micros(),
+            netlink_us = set.saturating_sub(made).as_micros(),
+            attach_us = attached.saturating_sub(set).as_micros(),
+            "the tap carries its net"
+        );
         Ok(index)
     }
 
@@ -277,6 +330,7 @@ impl Network {
     }
 
     pub fn untap(&mut self, name: &TapName) -> Result<(), Error> {
+        self.tapped.remove(name);
         if let Some(index) = system::index(name.as_str()) {
             let removed = table::<u32, maps::Tap>(&mut self.ebpf, names::TAPS)?.remove(&index);
             match removed {
