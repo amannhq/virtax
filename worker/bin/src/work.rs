@@ -693,6 +693,9 @@ pub struct Worker<C, P> {
     /// Still copies to send again, each to the worker that lost what was sent
     /// of it, and what it said.
     send_again: BTreeMap<MachineId, (NodeName, String)>,
+    /// Still copies ended by a stop, whose workers are still to be told that
+    /// they are gone: see `tell_copies_gone`.
+    gone_copies: BTreeMap<MachineId, GoneCopy>,
     /// Machines running here whose view has a volume of theirs not open here,
     /// and how often their phase was reported again for it.
     healing: BTreeMap<MachineId, Healing>,
@@ -718,6 +721,18 @@ struct Copy {
     /// How many times this copy was sent again.
     sent_again: u32,
 }
+
+/// A still copy ended because its machine was stopped: the worker it moved
+/// to is told so, as a move forgotten, until it answers.
+struct GoneCopy {
+    to: NodeName,
+    since: Instant,
+    telling: Option<tokio::task::JoinHandle<()>>,
+    told: Arc<AtomicBool>,
+}
+
+/// How long a worker is told that a still copy is gone before it is given up.
+const TELLING_GONE: Duration = Duration::from_secs(600);
 
 /// One machine of this worker: its vmm while nothing works on it, what was
 /// last seen of it, and the task that works on it, which has its vmm until it
@@ -1324,6 +1339,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             unanswered: BTreeSet::new(),
             copies: BTreeMap::new(),
             send_again: BTreeMap::new(),
+            gone_copies: BTreeMap::new(),
             healing: BTreeMap::new(),
             #[cfg(test)]
             passes: Arc::default(),
@@ -1757,6 +1773,25 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             })
             .map(|(id, _)| (id.clone(), still_elsewhere(state, id, node)))
             .collect();
+        for (id, copy) in &self.copies {
+            let stopped = self.slots.get(id).is_some_and(|slot| slot.busy.is_none())
+                && !found.iter().any(|(found, _)| found == id)
+                && !copy.runs_there.load(Ordering::Acquire)
+                && state.machines.get(id).is_none_or(|machine| {
+                    machine.wanted == Phase::Stopped && machine.on.as_ref() != Some(node)
+                });
+            if stopped {
+                tracing::info!(%id, on = %copy.on, "the still copy of a machine that moved is ended by its stop: the worker it moved to is told it is gone");
+                self.gone_copies
+                    .entry(id.clone())
+                    .or_insert_with(|| GoneCopy {
+                        to: copy.on.clone(),
+                        since: Instant::now(),
+                        telling: None,
+                        told: Arc::default(),
+                    });
+            }
+        }
         let slots = &self.slots;
         self.copies.retain(|id, _| {
             found.iter().any(|(found, _)| found == id)
@@ -1853,6 +1888,58 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             copies.insert(id, false);
         }
         copies
+    }
+
+    /// Tells the worker each still copy ended by a stop had moved to that the
+    /// copy is gone, once its vmm here is ended: that worker forgets the
+    /// machine's coming, so that a start there is a cold one and not refused
+    /// for a memory that never comes. Told again at every pass until it
+    /// answers, for [`TELLING_GONE`] at most.
+    fn tell_copies_gone(&mut self) {
+        let node = self.shared.node();
+        let slots = &self.slots;
+        self.gone_copies.retain(|id, gone| {
+            if slots
+                .get(id)
+                .is_some_and(|slot| slot.busy.is_some() || slot.running.is_some())
+            {
+                return true;
+            }
+            if gone
+                .telling
+                .as_ref()
+                .is_some_and(|telling| !telling.is_finished())
+            {
+                return true;
+            }
+            if gone.told.load(Ordering::Acquire) {
+                tracing::info!(%id, to = %gone.to, "the worker a stopped machine moved to knows its still copy is gone");
+                return false;
+            }
+            if gone.since.elapsed() > TELLING_GONE {
+                tracing::warn!(%id, to = %gone.to, "the worker a stopped machine moved to was not told within {} s that its still copy is gone; it is no longer told", TELLING_GONE.as_secs());
+                return false;
+            }
+            let Some(mut peer) = self.shared.parts.cluster.peer(&gone.to) else {
+                return true;
+            };
+            let (machine, from, told) = (id.0.clone(), node.0.clone(), Arc::clone(&gone.told));
+            gone.telling = Some(tokio::spawn(async move {
+                let forgotten = tokio::time::timeout(
+                    TELLING_RUN,
+                    peer.forget(crate::proto::ForgetRequest {
+                        machine,
+                        from,
+                        attempt: String::new(),
+                    }),
+                )
+                .await;
+                if matches!(forgotten, Ok(Ok(_))) {
+                    told.store(true, Ordering::Release);
+                }
+            }));
+            true
+        });
     }
 
     async fn inventory(&mut self) -> anyhow::Result<()> {
@@ -2167,6 +2254,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             })
             .await;
         let copies = self.still_copies(&state, &here, &node, position);
+        self.tell_copies_gone();
         let kept: BTreeSet<MachineId> = self
             .slots
             .iter()
