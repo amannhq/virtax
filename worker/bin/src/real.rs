@@ -107,7 +107,8 @@ pub struct Real {
     stretches: Vec<Stretch>,
     fitted: Fitted,
     changed: watch::Sender<u64>,
-    reports: tokio::sync::mpsc::UnboundedSender<Queued>,
+    reports: tokio::sync::mpsc::UnboundedSender<Queue>,
+    switching: Arc<std::sync::atomic::AtomicBool>,
     granting: tokio::sync::Mutex<()>,
     granted: Mutex<Granted>,
     usage: Mutex<BTreeMap<String, Nodes>>,
@@ -269,12 +270,14 @@ impl Real {
         let changed = watch::Sender::new(0);
         let (reports, queued) = tokio::sync::mpsc::unbounded_channel();
         let held_back = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let switching = Arc::new(std::sync::atomic::AtomicBool::new(false));
         tokio::spawn(report_in_order(
             Arc::clone(&cluster),
             name.clone(),
             changed.clone(),
             queued,
             Arc::clone(&held_back),
+            Arc::clone(&switching),
         ));
         let real = Arc::new(Self {
             node: name,
@@ -283,6 +286,7 @@ impl Real {
             fitted,
             changed,
             reports,
+            switching,
             granting: tokio::sync::Mutex::new(()),
             granted: Mutex::new(Granted::default()),
             usage: Mutex::new(BTreeMap::new()),
@@ -411,10 +415,50 @@ impl Real {
             done: None,
             trace: virtax_program::telemetry::propagate::current_trace_context(),
         };
-        if self.reports.send(queued).is_err() {
+        if self.reports.send(Queue::Report(Box::new(queued))).is_err() {
             tracing::error!("the worker's reports are no longer proposed");
         }
     }
+}
+
+/// The switch as the cluster takes it: after the report of this worker
+/// stamped `incarnation` and `sequence`, which it expects applied.
+fn switch_wire(switch: &crate::state::Switch, incarnation: u64, sequence: u64) -> cluster::Switch {
+    cluster::Switch {
+        machine: switch.machine.0.clone(),
+        from: switch.from.0.clone(),
+        to: switch.to.0.clone(),
+        volumes: switch
+            .volumes
+            .iter()
+            .map(|released| cluster::switch::Volume {
+                volume: released.volume.0.clone(),
+                live: released.live.0.clone(),
+                end: released.end,
+                sequence: released.sequence,
+                held: released
+                    .held
+                    .iter()
+                    .map(|(on, at)| cluster::Segment {
+                        on: on.0.clone(),
+                        at: *at,
+                        ..Default::default()
+                    })
+                    .collect(),
+            })
+            .collect(),
+        incarnation,
+        sequence,
+    }
+}
+
+/// What the worker's reports in order are handed: a report, or a barrier
+/// that is answered once every report handed before it is decided, with the
+/// incarnation and sequence of the last one, and from then on holds every
+/// later report back until the switch it was asked for is decided.
+enum Queue {
+    Report(Box<Queued>),
+    Barrier(tokio::sync::oneshot::Sender<(u64, u64)>),
 }
 
 struct Queued {
@@ -686,8 +730,9 @@ async fn report_in_order(
     cluster: Arc<virtax_cluster::Cluster>,
     by: NodeName,
     changed: watch::Sender<u64>,
-    mut queued: tokio::sync::mpsc::UnboundedReceiver<Queued>,
+    mut queued: tokio::sync::mpsc::UnboundedReceiver<Queue>,
     held_back: Arc<std::sync::atomic::AtomicBool>,
+    switching: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let incarnation = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -698,21 +743,39 @@ async fn report_in_order(
     let repository = Arc::clone(cluster.repository());
     let proposer = Arc::clone(cluster.proposer());
     let mut pending: std::collections::VecDeque<Queued> = std::collections::VecDeque::new();
+    let mut barrier: Option<tokio::sync::oneshot::Sender<(u64, u64)>> = None;
     loop {
         if pending.is_empty() {
+            if let Some(answer) = barrier.take() {
+                switching.store(true, std::sync::atomic::Ordering::SeqCst);
+                if answer.send((incarnation, sequence)).is_err() {
+                    switching.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
             match queued.recv().await {
-                Some(first) => coalesce(&mut pending, first, &|change| repository.forget(change)),
+                Some(Queue::Report(first)) => {
+                    coalesce(&mut pending, *first, &|change| repository.forget(change));
+                }
+                Some(Queue::Barrier(answer)) => {
+                    barrier = Some(answer);
+                    continue;
+                }
                 None => return,
             }
         }
-        while pending.len() < BATCH {
+        while pending.len() < BATCH && barrier.is_none() {
             match queued.try_recv() {
-                Ok(next) => coalesce(&mut pending, next, &|change| repository.forget(change)),
+                Ok(Queue::Report(next)) => {
+                    coalesce(&mut pending, *next, &|change| repository.forget(change));
+                }
+                Ok(Queue::Barrier(answer)) => barrier = Some(answer),
                 Err(_) => break,
             }
         }
-        while held_back.load(std::sync::atomic::Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        while held_back.load(std::sync::atomic::Ordering::Relaxed)
+            || switching.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         let batch = batch_of(&mut pending);
         let stamped: Vec<cluster::Reported> = batch
@@ -1060,12 +1123,12 @@ impl Real {
     async fn report_and_wait(&self, reported: cluster::Reported) -> Result<(), String> {
         let (done, decided) = tokio::sync::oneshot::channel();
         self.reports
-            .send(Queued {
+            .send(Queue::Report(Box::new(Queued {
                 reported,
                 registered: Vec::new(),
                 done: Some(done),
                 trace: virtax_program::telemetry::propagate::current_trace_context(),
-            })
+            })))
             .map_err(|_| String::from("the worker's reports are no longer proposed"))?;
         decided
             .await
@@ -1079,6 +1142,74 @@ impl Cluster for Real {
             return Err(format!("the cluster has no change for {change:?}"));
         };
         self.report_and_wait(reported).await
+    }
+
+    async fn switch(
+        &self,
+        switch: crate::state::Switch,
+        by: std::time::Instant,
+    ) -> Result<u64, crate::cluster::Unswitched> {
+        use crate::cluster::Unswitched;
+        struct LetGo<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for LetGo<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _let_go = LetGo(&self.switching);
+        let (answer, settled) = tokio::sync::oneshot::channel();
+        self.reports.send(Queue::Barrier(answer)).map_err(|_| {
+            Unswitched::NotProposed(String::from("the worker's reports are no longer proposed"))
+        })?;
+        let settling = std::time::Instant::now();
+        let (incarnation, sequence) = tokio::time::timeout_at(by.into(), settled)
+            .await
+            .map_err(|_| {
+                Unswitched::NotProposed(String::from(
+                    "the reports this worker made before it are not decided in time",
+                ))
+            })?
+            .map_err(|_| {
+                Unswitched::NotProposed(String::from(
+                    "the worker's reports stopped before the switch",
+                ))
+            })?;
+        tracing::info!(
+            settled_us = settling.elapsed().as_micros(),
+            incarnation,
+            sequence,
+            "every report before the switch is decided"
+        );
+        let change = cluster::Change {
+            change: Some(cluster::change::Change::Switch(switch_wire(
+                &switch,
+                incarnation,
+                sequence,
+            ))),
+        };
+        let proposer = Arc::clone(self.cluster.proposer());
+        let (at, outcome) = loop {
+            match proposer.propose(change.clone()).await {
+                Ok(proposed) => break proposed,
+                Err(virtax_cluster::NotProposed::TooLarge { size, most }) => {
+                    return Err(Unswitched::NotProposed(format!(
+                        "the switch is {size} bytes, over the {most} a change may be"
+                    )));
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "the switch is proposed again");
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+        };
+        self.cluster.repository().reached(at).await;
+        self.changed.send_modify(|generation| *generation += 1);
+        match outcome {
+            Some(virtax_cluster::apply::Outcome::Refused(refusal)) => {
+                Err(Unswitched::Refused(refusal.reason))
+            }
+            Some(virtax_cluster::apply::Outcome::Done(_)) | None => Ok(at.0),
+        }
     }
 
     fn sizes(&self, told: BTreeMap<String, u64>) {

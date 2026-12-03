@@ -365,6 +365,9 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
             volume: volume_name(grow.volume)?,
             size: grow.size,
         }),
+        Some(crate::ordered::Order::Release(_)) => Err(Unreadable(
+            "an order to let a volume go as it is, which this storage server cannot do yet",
+        )),
         None => Err(Unreadable("an order of no kind")),
     }
 }

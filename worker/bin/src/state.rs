@@ -384,6 +384,31 @@ pub enum Doing {
     Hibernation,
 }
 
+/// One disk of a moving machine as the worker it leaves let it go at the
+/// switch: its live layer still live, everything of it up to `sequence` in
+/// the pool, at the places `held`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Released {
+    pub volume: VolumeName,
+    pub live: LayerName,
+    pub end: u64,
+    pub sequence: u64,
+    pub held: Vec<(PoolVolumeName, u64)>,
+    /// The slot and log position of the checkpoint last written whole, which
+    /// the worker that writes the layer next leaves as it is.
+    pub newest: Option<(u32, u64)>,
+}
+
+/// The switch of a moving machine: from this change on it is on `to`, each
+/// of its volumes open there with its live layer carried on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Switch {
+    pub machine: MachineId,
+    pub from: NodeName,
+    pub to: NodeName,
+    pub volumes: Vec<Released>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
     Transition {
@@ -478,6 +503,45 @@ pub enum Change {
 }
 
 impl State {
+    /// Applies `switch` as the cluster does: the machine is on the worker
+    /// it moves to, as it was there, and each of its volumes is open there.
+    pub fn switch(&mut self, switch: &Switch) -> Result<(), Refused> {
+        let found = self
+            .machines
+            .get(&switch.machine)
+            .ok_or_else(|| Refused::NoSuchMachine(switch.machine.clone()))?;
+        if found.on.as_ref() != Some(&switch.from) || found.moving.as_ref() != Some(&switch.to) {
+            return Err(Refused::Wrong(String::from(
+                "the machine is not moving from that worker to that one",
+            )));
+        }
+        for released in &switch.volumes {
+            let volume = self
+                .volumes
+                .get(&released.volume)
+                .ok_or_else(|| Refused::NoSuchVolume(released.volume.clone()))?;
+            if volume.live.as_ref() != Some(&released.live)
+                || volume.open.as_ref() != Some(&switch.from)
+            {
+                return Err(Refused::Wrong(String::from(
+                    "a volume is not as the switch names it",
+                )));
+            }
+        }
+        for released in &switch.volumes {
+            if let Some(volume) = self.volumes.get_mut(&released.volume) {
+                volume.open = Some(switch.to.clone());
+                volume.held = Some(switch.to.clone());
+            }
+        }
+        if let Some(found) = self.machines.get_mut(&switch.machine) {
+            found.on = Some(switch.to.clone());
+            found.moving = None;
+            found.from = None;
+        }
+        Ok(())
+    }
+
     pub fn new(segment: u64, pools: Vec<Stretch>) -> Self {
         Self {
             segment,

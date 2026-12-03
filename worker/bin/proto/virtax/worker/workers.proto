@@ -118,6 +118,10 @@ message PagesHeld {
   uint32 round = 2;
   // The bytes this call carried, zeros named included.
   uint64 bytes = 3;
+  // Whether a vmm is built ahead for the machine here, as the worker it
+  // moves from said it is built: then its state is all it still lacks, and
+  // the move may switch without a point.
+  bool prepared = 4;
 }
 
 // The last of a moving machine: its state in the first chunk, then the pages
