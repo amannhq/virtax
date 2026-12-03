@@ -289,6 +289,14 @@ def called_off_lines(pass_dir, label):
     return [f"  [{label}] rounds past their bound: {bound}"] + (out or [f"  [{label}] no move called off"])
 
 
+def exec_lines(pass_dir, label):
+    out = []
+    for script in ("judge", "flows"):
+        said = re.findall(r"^execs answered .*$", read(os.path.join(pass_dir, script + ".out")), re.M)
+        out.append(f"  [{label}] move-{script}: {said[-1] if said else '-'}")
+    return out
+
+
 def census(pass_dir):
     known = {name: 0 for name, _ in KNOWN}
     other = {}
@@ -354,7 +362,7 @@ def report(directory):
                 ("taking the state", state_lines),
                 ("connections across the moves", silence_lines), ("taps", tap_lines),
                 ("differing pages (must be zero)", differ_lines),
-                ("called off", called_off_lines), ("ERROR and WARN not on the known list", census_lines)]
+                ("called off", called_off_lines), ("execs refused as 'no such machine' after a move", exec_lines), ("ERROR and WARN not on the known list", census_lines)]
     for title, lines in sections:
         out.append("")
         out.append(f"-- {title}")

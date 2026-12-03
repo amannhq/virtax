@@ -38,7 +38,8 @@
 # usage: move-judge [WORKER_A] [WORKER_B]        (worker-0 and worker-1 unless given)
 # needs: vx (or VX=...), jq, VIRTAX_API and VIRTAX_API_KEY, ssh to both workers.
 # JUDGE_NETWORK (a network judge-net the judge makes and removes at the end; never one that is there already), JUDGE_ONLY (idle disk net heavy bigdisk), JUDGE_MOVES (20), JUDGE_HEAVY_MOVES (6),
-# JUDGE_POINT_PATH=fail,
+# JUDGE_POINT_PATH=fail, JUDGE_REFUSED_GO_ON=1 (else the judge stops after its first machine when 4 in 10 of
+# its moves or more were called off),
 # JUDGE_WAIT (300 s a move may take), JUDGE_SETTLE (5 s after a move before the machine is read; 20 for heavy),
 # JUDGE_IMAGE (docker.io/library/python:3.12-alpine), JUDGE_KEEP=1, JUDGE_CALLED_OFF=fail,
 # JUDGE_HISTORY (~/.cache/virtax/move-judge-held.tsv): each run's held median per machine, with the nodes' build;
@@ -117,6 +118,39 @@ tap_dropped_on() {
     ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "cat /sys/class/net/$2/statistics/tx_dropped" 2>/dev/null
 }
 
+# vx machine exec with ARGS, asked again for up to 5 s while the cluster answers that it has no such machine, as
+# it may for a moment after a move: each time it had to be asked again goes to $state/exec-waits with how long it
+# took to be accepted (or that it never was). Its stdout and stderr are the last answer's.
+exec_in() {
+    local began answer status err again=0
+    began=$(now)
+    err=$(mktemp "$state/exec.XXXXXX")
+    while :; do
+        answer=$("$vx" machine exec --no-terminal "$@" 2>"$err")
+        status=$?
+        if [ $status -ne 0 ] && grep -q "no such machine" "$err" && awk -v a="$began" -v b="$(now)" 'BEGIN { exit !(b - a < 5) }'; then
+            again=$((again + 1))
+            sleep 0.2
+            continue
+        fi
+        break
+    done
+    [ $again -gt 0 ] && printf '%s\t%s\t%s\t%s\n' "$(date -u +%H:%M:%S)" "$(awk -v a="$began" -v b="$(now)" 'BEGIN { printf "%.2f", b - a }')" \
+        "$([ $status -eq 0 ] && echo accepted || echo "never accepted: $(tr '\n' ' ' <"$err" | cut -c1-120)")" "$*" | cut -c1-300 >>"$state/exec-waits"
+    printf '%s' "$answer"
+    [ -n "$answer" ] && echo
+    cat "$err" >&2
+    rm -f "$err"
+    return $status
+}
+
+# How often an exec had to be asked again because the cluster said it had no such machine, for the table's end.
+exec_waits() {
+    [ -s "$state/exec-waits" ] || { echo "execs answered 'no such machine' and asked again: 0"; return; }
+    awk -F'\t' '{ n++; if ($3 == "accepted") { a++; if (m == "" || $2 > m) m = $2 } else never++ }
+        END { printf "execs answered '"'"'no such machine'"'"' and asked again: %d (accepted %d, the longest after %s s; never accepted %d)\n", n, a, (m == "" ? "-" : m), never }' "$state/exec-waits"
+}
+
 field() { grep -o "$1=[^ ]*" <<<"$2" | head -1 | cut -d= -f2- | tr -d '"'; }
 
 # The lines of WORKER's log that name machine ID, from SINCE (UTC) on, without colours.
@@ -151,7 +185,7 @@ fields() {
 # What the machine's kernel log says of its pattern: "differs alive-line", the count of DIFFERS lines and the
 # last line its first writer said it is alive.
 inside_says() {
-    "$vx" machine exec --no-terminal --timeout 30s "$1" -- sh -c \
+    exec_in --timeout 30s "$1" -- sh -c \
         'echo "$(dmesg | grep -c "vxpat: DIFFERS") $(dmesg | grep "vxpat: alive who=w0" | tail -n 1 | sed "s/.*vxpat: //")"' 2>/dev/null | tail -n 1
 }
 
@@ -196,7 +230,7 @@ make_bigdisk() {
 
 # How many chunks judge-bigdisk's writer has rewritten, or what it says when it cannot be read.
 disk_writes() {
-    "$vx" machine exec --no-terminal --timeout 30s "$1" -- sh -c 'cat /tmp/judge-disk-writes 2>/dev/null || echo 0' 2>/dev/null | tail -n 1
+    exec_in --timeout 30s "$1" -- sh -c 'cat /tmp/judge-disk-writes 2>/dev/null || echo 0' 2>/dev/null | tail -n 1
 }
 
 # Waits until NAME's first writer has said it is alive.
@@ -206,7 +240,7 @@ alive() {
     if [ "$1" = judge-bigdisk ]; then
         until=$((SECONDS + 3600))
         while [ $SECONDS -lt $until ]; do
-            "$vx" machine exec --no-terminal --timeout 30s "$id" -- test -e /tmp/judge-disk-filled >/dev/null 2>&1 && return 0
+            exec_in --timeout 30s "$id" -- test -e /tmp/judge-disk-filled >/dev/null 2>&1 && return 0
             sleep 10
         done
         return 1
@@ -320,7 +354,7 @@ judge_move() {
         failed "$name after move $n: its kernel log cannot be read: $after"
         differs=?
     elif [ "$differs" -gt 0 ]; then
-        failed "$name after move $n: $differs DIFFERS lines in its kernel log: $("$vx" machine exec --no-terminal --timeout 30s "$id" -- sh -c 'dmesg | grep "vxpat: DIFFERS" | head -n 3' 2>&1 | tr '\n' ' ' | cut -c1-400)"
+        failed "$name after move $n: $differs DIFFERS lines in its kernel log: $(exec_in --timeout 30s "$id" -- sh -c 'dmesg | grep "vxpat: DIFFERS" | head -n 3' 2>&1 | tr '\n' ' ' | cut -c1-400)"
     fi
     if [ -n "$gen_before" ] && [ -n "$gen_after" ] && [ "$gen_after" -le "$gen_before" ]; then
         failed "$name after move $n: its writer does not go on (pass $gen_before before, $gen_after after)"
@@ -408,6 +442,7 @@ if [[ " ${names[*]} " == *" judge-net "* ]]; then
 fi
 [ -s "$state/failures" ] && { say "the machines are not ready; no move is judged"; cat "$state/failures"; exit 1; }
 
+first=1
 for name in "${names[@]}"; do
     count=$moves to=$b
     [ "$name" = judge-heavy ] && count=$heavy_moves to=$a
@@ -416,12 +451,18 @@ for name in "${names[@]}"; do
         judge_move "$name" "$to" "$n"
         to=$([ "$to" = "$a" ] && echo "$b" || echo "$a")
     done
+    refused=$(awk -F'\t' -v m="$name" '$1 == m && ($4 == "called-off" || $4 == "round-bound") { n++ } END { print n + 0 }' "$state/moves.tsv")
+    if [ "$first" = 1 ] && [ $((refused * 10)) -ge $((count * 4)) ] && [ "${JUDGE_REFUSED_GO_ON:-0}" != 1 ]; then
+        failed "$name: $refused of its $count moves were called off, nearly every second one; the judge stops after its first machine (JUDGE_REFUSED_GO_ON=1 goes on)"
+        break
+    fi
+    first=0
 done
 
 if [[ " ${names[*]} " == *" judge-bigdisk "* ]]; then
     id=$(id_of judge-bigdisk)
-    "$vx" machine exec --no-terminal --timeout 30s "$id" -- sh -c 'pkill -STOP -f "judge-disk-wr[i]tes"' >/dev/null 2>&1
-    checked=$("$vx" machine exec --no-terminal --timeout 1800s "$id" -- python3 -c "$disk_program" check big 51 "$bigdisk_fill" "$bigdisk_sample" 2>&1 | tail -n 1)
+    exec_in --timeout 30s "$id" -- sh -c 'pkill -STOP -f "judge-disk-wr[i]tes"' >/dev/null 2>&1
+    checked=$(exec_in --timeout 1800s "$id" -- python3 -c "$disk_program" check big 51 "$bigdisk_fill" "$bigdisk_sample" 2>&1 | tail -n 1)
     say "judge-bigdisk's disk read back: $checked"
     if ! jq -e '.bad == 0' <<<"$checked" >/dev/null 2>&1; then
         failed "judge-bigdisk: its big disk does not read back as written after the moves: $checked"
@@ -461,6 +502,7 @@ if [ -s "$state/point-path" ]; then
     echo "moves that took the point path on a build with the switch: $(grep -c . "$state/point-path")"
     cat "$state/point-path"
 fi
+exec_waits
 echo "notes in $state (moves.tsv, failures); run began $began UTC"
 if [ -s "$state/failures" ]; then
     echo "FAIL"
