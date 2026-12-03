@@ -133,12 +133,21 @@ fn takeSlot() ?u64 {
 
 export fn virtax_away_free_slot(slot: u64) callconv(.c) void {
     if (slot >= slots) return;
-    if (change(slot, .used, .free)) {
-        _ = @atomicRmw(u64, &used, .Sub, 1, .acq_rel);
-        kernel.away.freed();
-        return;
+    // A batch's drain may turn the slot from unflushed into used between the
+    // two tries: then neither takes, and the slot would stay used for good,
+    // counted as put away with nothing in it. Try again until one does.
+    while (true) {
+        if (change(slot, .used, .free)) {
+            _ = @atomicRmw(u64, &used, .Sub, 1, .acq_rel);
+            kernel.away.freed();
+            return;
+        }
+        if (change(slot, .unflushed, .abandoned)) return;
+        switch (stateOf(slot)) {
+            .used, .unflushed => continue,
+            .free, .abandoned => return,
+        }
     }
-    _ = change(slot, .unflushed, .abandoned);
 }
 
 fn drained(slot: u64) bool {
