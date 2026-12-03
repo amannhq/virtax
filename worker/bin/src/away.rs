@@ -48,10 +48,15 @@ fn made(file: &Path, size: u64) -> anyhow::Result<()> {
 /// on: one whose writes make room themselves and say when the file is full.
 pub const PUT_AWAY_ABI: u32 = 2;
 
-/// Refuses a worker told to put memory away on a host module whose ABI is
-/// older than [`PUT_AWAY_ABI`], naming where it read the module's ABI and
-/// both numbers.
-pub fn refuse_an_older_module(abi: u32) -> anyhow::Result<()> {
+/// Refuses a worker told to put memory away with no host module loaded, or
+/// on one whose ABI is older than [`PUT_AWAY_ABI`], naming where it read the
+/// module's ABI and both numbers.
+pub fn refuse_an_older_module(abi: Option<u32>) -> anyhow::Result<()> {
+    let Some(abi) = abi else {
+        anyhow::bail!(
+            "[own] put_away is set and no host module is loaded: putting memory away needs the host module, of ABI {PUT_AWAY_ABI} or later"
+        );
+    };
     anyhow::ensure!(
         abi >= PUT_AWAY_ABI,
         "[own] put_away is set and the loaded host module speaks ABI {abi} ({}, 1 when it says nothing): putting memory away needs ABI {PUT_AWAY_ABI} or later",
@@ -159,7 +164,12 @@ mod abi_tests {
 
     #[test]
     fn a_worker_puts_memory_away_only_on_a_module_of_abi_2_or_later() {
-        let refused = refuse_an_older_module(1).expect_err("version 1 is refused");
+        let refused = refuse_an_older_module(None).expect_err("no module is refused");
+        assert!(
+            refused.to_string().contains("no host module is loaded"),
+            "{refused}"
+        );
+        let refused = refuse_an_older_module(Some(1)).expect_err("version 1 is refused");
         let said = refused.to_string();
         assert!(
             said.contains(virtax_host_module::ABI_PARAMETER)
@@ -167,7 +177,7 @@ mod abi_tests {
                 && said.contains("ABI 2"),
             "{said}"
         );
-        refuse_an_older_module(2).expect("version 2");
-        refuse_an_older_module(3).expect("a later version");
+        refuse_an_older_module(Some(2)).expect("version 2");
+        refuse_an_older_module(Some(3)).expect("a later version");
     }
 }

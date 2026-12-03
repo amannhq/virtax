@@ -37,10 +37,18 @@ pub const heap = struct {
         return @ptrCast(@alignCast(virtax_alloc(@sizeOf(T)) orelse return null));
     }
 
+    pub fn many(comptime T: type, count: u64) ?[*]T {
+        return @ptrCast(@alignCast(virtax_alloc(@sizeOf(T) * count) orelse return null));
+    }
+
     pub fn words(count: u64) ?[*]u64 {
         return @ptrCast(@alignCast(virtax_alloc(count * 8) orelse return null));
     }
 };
+
+extern fn virtax_nap() void;
+/// Sleeps a millisecond or so.
+pub const nap = virtax_nap;
 
 pub const lock = struct {
     extern fn virtax_lock() void;
@@ -58,6 +66,8 @@ pub const lock = struct {
 };
 
 pub const store = struct {
+    extern fn virtax_store_counts(of: *Store, held: *u64, away: *u64) void;
+    pub const counts = virtax_store_counts;
     extern fn virtax_store_new() ?*Store;
     extern fn virtax_store_free(of: *Store) void;
     extern fn virtax_store_get(of: *Store, index: u64) ?*Page;
@@ -69,6 +79,12 @@ pub const store = struct {
     extern fn virtax_store_export(of: *Store, to: *File) c_int;
     extern fn virtax_store_slot(of: *Store, index: u64) u64;
     extern fn virtax_store_put_away(of: *Store, index: u64, page: *Page, slot: u64) bool;
+    extern fn virtax_store_restore(of: *Store, index: u64, slot: u64, page: *Page) bool;
+    pub const restore = virtax_store_restore;
+    extern fn virtax_store_hold(of: *Store) void;
+    extern fn virtax_store_put(of: *Store) void;
+    pub const hold = virtax_store_hold;
+    pub const put = virtax_store_put;
     extern fn virtax_store_bring(of: *Store, index: u64, slot: u64, page: *Page, brought: *bool) ?*Page;
     extern fn virtax_store_drop(of: *Store, index: u64, page: *Page) bool;
     extern fn virtax_store_next_page(of: *Store, index: *u64) bool;
@@ -158,6 +174,8 @@ pub const inode = struct {
     extern fn virtax_inode_free(which: *Inode) void;
     extern fn virtax_zap(of: *Inode, first: u64, count: u64) void;
     extern fn virtax_protect(of: *Inode, first: u64, count: u64) void;
+    extern fn virtax_inode_mapped(of: *Inode) bool;
+    pub const mapped = virtax_inode_mapped;
     pub const new = virtax_inode_new;
     pub const free = virtax_inode_free;
     pub const zap = virtax_zap;
@@ -180,6 +198,18 @@ pub const fault = struct {
 };
 
 pub const away = struct {
+    extern fn virtax_kept_add(slot: u64, page: *Page) void;
+    extern fn virtax_kept_get(slot: u64) ?*Page;
+    extern fn virtax_kept_take(slot: u64) ?*Page;
+    extern fn virtax_kept_copy(slot: u64, into: *Page) bool;
+    extern fn virtax_fail_writeback() bool;
+    extern fn virtax_away_report_failed(failure: c_int, pages: u64, restored: u64) void;
+    pub const keptAdd = virtax_kept_add;
+    pub const keptGet = virtax_kept_get;
+    pub const keptTake = virtax_kept_take;
+    pub const keptCopy = virtax_kept_copy;
+    pub const failWriteback = virtax_fail_writeback;
+    pub const reportFailed = virtax_away_report_failed;
     extern fn virtax_held_pages() u64;
     extern fn virtax_away_kick() void;
     extern fn virtax_away_flush_soon() void;

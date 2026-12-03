@@ -11,6 +11,10 @@ inode: *kernel.Inode,
 pages: u64,
 regions: ?*Region,
 takers: u32,
+/// Takes that are sealed: while any is, write() refuses the memory's regions.
+sealed_takes: u32,
+/// write() calls laying into the memory's regions now.
+laying: u32,
 next: ?*Memory,
 
 pub var all: ?*Memory = null;
@@ -30,6 +34,8 @@ pub fn create(name: abi.Name) ?*Memory {
         .pages = 0,
         .regions = null,
         .takers = 0,
+        .sealed_takes = 0,
+        .laying = 0,
         .next = all,
     };
     all = memory;
@@ -101,17 +107,48 @@ pub fn isTaken(memory: *Memory) bool {
     return @atomicLoad(u32, &memory.takers, .acquire) != 0;
 }
 
-export fn virtax_memory_take(name: *const abi.Name, size: *u64, inode: **kernel.Inode) callconv(.c) ?*Memory {
+/// Whether a sealed take has the memory: then a vmm may run it, and nothing
+/// is laid into it. Under the module's lock.
+pub fn isSealed(memory: *Memory) bool {
+    return @atomicLoad(u32, &memory.sealed_takes, .acquire) != 0;
+}
+
+/// A write() begins laying into the memory, under the module's lock and
+/// only while it is not sealed; `endLaying` ends it.
+pub fn beginLaying(memory: *Memory) void {
+    _ = @atomicRmw(u32, &memory.laying, .Add, 1, .acq_rel);
+}
+
+pub fn endLaying(memory: *Memory) void {
+    _ = @atomicRmw(u32, &memory.laying, .Sub, 1, .acq_rel);
+}
+
+export fn virtax_memory_take(name: *const abi.Name, size: *u64, inode: **kernel.Inode, open: bool) callconv(.c) ?*Memory {
     kernel.lock.hold();
     defer kernel.lock.release();
     if (!names.isValid(name)) return null;
     const memory = find(name) orelse return null;
     _ = @atomicRmw(u32, &memory.takers, .Add, 1, .acq_rel);
+    if (!open) _ = @atomicRmw(u32, &memory.sealed_takes, .Add, 1, .acq_rel);
     size.* = memory.pages * kernel.page_size;
     inode.* = memory.inode;
     return memory;
 }
 
-export fn virtax_memory_give(memory: *Memory) callconv(.c) void {
+export fn virtax_memory_give(memory: *Memory, open: bool) callconv(.c) void {
+    if (!open) _ = @atomicRmw(u32, &memory.sealed_takes, .Sub, 1, .acq_rel);
     _ = @atomicRmw(u32, &memory.takers, .Sub, 1, .acq_rel);
+}
+
+/// An open take is sealed: under the module's lock, so that a write()
+/// that checked before is counted in `laying` and one after is refused.
+export fn virtax_memory_sealed(memory: *Memory) callconv(.c) void {
+    kernel.lock.hold();
+    defer kernel.lock.release();
+    _ = @atomicRmw(u32, &memory.sealed_takes, .Add, 1, .acq_rel);
+}
+
+/// Returns once no write() lays into the memory: after its seal, none begins.
+export fn virtax_memory_laid(memory: *Memory) callconv(.c) void {
+    while (@atomicLoad(u32, &memory.laying, .acquire) != 0) kernel.nap();
 }

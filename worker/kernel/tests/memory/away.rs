@@ -1407,3 +1407,380 @@ fn written_tells_what_was_written_and_nothing_put_away_or_read_back_in() {
     );
     stop_putting_away(&control);
 }
+
+/// The module lists its regions: each one's own layer, the memory it lies
+/// in, whether that memory is taken and mapped, and its own layer's pages in
+/// memory and put away, which add up to what it wrote.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn the_module_lists_its_regions_with_their_pages_in_memory_and_put_away() {
+    const REGION: u64 = 16 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("listed", 128 * MIB);
+    let (busy, mapping) = mapped(&control, REGION, &[], &format!("listed-busy-{run}"));
+    let resting = control
+        .create(Bytes(64 * PAGE), &[], &own())
+        .unwrap()
+        .unwrap();
+    let resting_memory = memory(&format!("listed-resting-{run}"));
+    control
+        .map(&resting.name, &resting_memory, Bytes(0))
+        .unwrap()
+        .unwrap();
+    let bare = control
+        .create(Bytes(64 * PAGE), &[], &own())
+        .unwrap()
+        .unwrap();
+    let away = put_away(&control, &file, 4 * MIB);
+    for index in 0..REGION {
+        fill(&mapping, 30, index);
+    }
+    let now = settled(&control, |held| held.put_away.0 >= 8 * MIB);
+    let listed = control
+        .regions()
+        .unwrap()
+        .expect("an ABI 2 module lists its regions");
+    let find = |name: &virtax_host_module::RegionName| {
+        listed
+            .iter()
+            .find(|entry| &entry.region == name)
+            .unwrap_or_else(|| panic!("{name} is listed"))
+            .clone()
+    };
+    let told = find(&busy.name);
+    assert_eq!(told.own, busy.chain.own, "its own layer");
+    assert_eq!(told.size, Bytes(REGION * PAGE));
+    assert!(
+        told.memory.is_some() && told.taken && told.mapped,
+        "{told:?}"
+    );
+    assert_eq!(
+        told.held.0 + told.away.0,
+        REGION * PAGE,
+        "its pages in memory and put away add up to what it wrote: {told:?}"
+    );
+    assert!(
+        told.away.0 > 0,
+        "some of its pages are put away: {told:?} {now:?}"
+    );
+    let told = find(&resting.name);
+    assert_eq!(told.memory, Some(resting_memory.clone()));
+    assert!(!told.taken && !told.mapped, "{told:?}");
+    assert_eq!((told.held, told.away), (Bytes(0), Bytes(0)));
+    let told = find(&bare.name);
+    assert_eq!(told.memory, None, "{told:?}");
+    println!(
+        "virtax-try: {} regions listed; the busy one with {} MiB in memory and {} MiB put away, taken and mapped; one in a memory not taken; one in none",
+        listed.len(),
+        find(&busy.name).held.0 / MIB,
+        find(&busy.name).away.0 / MIB
+    );
+    removed(&control, vec![(busy, mapping)]);
+    for region in [&resting, &bare] {
+        assert_eq!(
+            control.remove(&region.name).unwrap(),
+            Ok(region.name.clone())
+        );
+    }
+    drop(away);
+    assert_eq!(
+        held(&control).put_away,
+        Bytes(0),
+        "nothing is left put away"
+    );
+    stop_putting_away(&control);
+}
+
+/// Laying with write() past keep puts pages away; with the file full it
+/// waits for room at most two seconds and answers NoRoom with what it laid,
+/// and once there is room the rest is laid, every byte as written.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn laying_with_the_file_full_answers_no_room_within_its_bound_and_goes_on_once_there_is_room() {
+    const REGION: u64 = 12 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("no-room", 8 * MIB);
+    let keep = 8 * MIB;
+    let away = put_away(&control, &file, keep);
+    let (first, first_mapping) = mapped(&control, REGION, &[], &format!("no-room-1-{run}"));
+    for index in 0..REGION {
+        fill(&first_mapping, 1, index);
+    }
+    let destination = control
+        .create(Bytes(REGION * PAGE), &[], &own())
+        .unwrap()
+        .unwrap();
+    let name = memory(&format!("no-room-2-{run}"));
+    control
+        .map(&destination.name, &name, Bytes(0))
+        .unwrap()
+        .unwrap();
+    let bytes: Vec<u8> = (0..REGION).flat_map(|index| pattern(2, index)).collect();
+    let started = Instant::now();
+    let answer = control.write(&destination.name, Bytes(0), &bytes).unwrap();
+    let took = started.elapsed();
+    let laid = match answer {
+        Err(virtax_host_module::WriteFailure::NoRoom(no_room)) => no_room.laid.0,
+        other => panic!("laying with the file full answers NoRoom, not {other:?}"),
+    };
+    assert!(
+        took < Duration::from_secs(5),
+        "NoRoom comes within the bound: {took:?}"
+    );
+    assert!(laid < REGION * PAGE, "not everything was laid: {laid}");
+    let full = held(&control);
+    assert_eq!(full.room, Bytes(0), "the file is full: {full:?}");
+    let released = first_mapping
+        .memory
+        .release(0, REGION)
+        .expect("the test machine can do this");
+    assert_eq!(released, REGION);
+    let rest = control
+        .write(
+            &destination.name,
+            Bytes(laid),
+            &bytes[usize::try_from(laid).unwrap()..],
+        )
+        .unwrap();
+    assert_eq!(
+        rest,
+        Ok(Bytes(REGION * PAGE - laid)),
+        "the rest is laid once there is room"
+    );
+    let mapping = Mapping::of(Memory::take(&name).unwrap().unwrap());
+    assert_eq!(whole(&mapping, 2, REGION), 0, "every page reads as laid");
+    println!(
+        "virtax-try: laying 12 MiB with the file full answered NoRoom after {:.0} ms with {} MiB laid; the rest went in once pages were given back",
+        took.as_secs_f64() * 1000.0,
+        laid / MIB
+    );
+    removed(&control, vec![(first, first_mapping)]);
+    drop(mapping);
+    assert_eq!(
+        control.remove(&destination.name).unwrap(),
+        Ok(destination.name.clone())
+    );
+    drop(away);
+    assert_eq!(
+        held(&control).put_away,
+        Bytes(0),
+        "nothing is left put away"
+    );
+    stop_putting_away(&control);
+}
+
+/// With the file full and a fault waiting for room, the module's lock is not
+/// held for a scan of the whole slot map for each page tried: held(), which
+/// takes that lock, keeps answering at once.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn with_the_file_full_the_module_answers_held_at_once_while_a_fault_waits_for_room() {
+    const REGION: u64 = 640 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("full-held", 512 * MIB);
+    let away = put_away(&control, &file, 64 * MIB);
+    let (region, mapping) = mapped(&control, REGION, &[], &format!("full-held-{run}"));
+    let written = std::sync::atomic::AtomicU64::new(0);
+    let stop = AtomicBool::new(false);
+    let host = file.host();
+    let (worst, asked, now) = std::thread::scope(|scope| {
+        let (written, stop, address) = (&written, &stop, mapping.address());
+        let filler = scope.spawn(move || {
+            for index in 0..REGION {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                address.write(index, 0x61);
+                written.store(index + 1, Ordering::Release);
+            }
+        });
+        let mut seen = 0;
+        let mut since = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while since.elapsed() < Duration::from_millis(500) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            let now = written.load(Ordering::Acquire);
+            assert!(
+                !filler.is_finished(),
+                "the region was written whole: nothing waited for room"
+            );
+            if now != seen {
+                (seen, since) = (now, Instant::now());
+            }
+        }
+        let now = held(&control);
+        let mut worst = Duration::ZERO;
+        let mut asked = 0u64;
+        let until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < until {
+            let started = Instant::now();
+            let _ = held(&control);
+            worst = worst.max(started.elapsed());
+            asked += 1;
+        }
+        stop.store(true, Ordering::Release);
+        control.put_away(Some(&host), None).unwrap();
+        filler.join().unwrap();
+        (worst, asked, now)
+    });
+    println!(
+        "virtax-try: with the file full ({} MiB put away, {} MiB room) and a fault waiting for room, held() answered {asked} times in 2 s, the slowest in {:.3} ms",
+        now.put_away.0 / MIB,
+        now.room.0 / MIB,
+        worst.as_secs_f64() * 1000.0
+    );
+    assert_eq!(now.room, Bytes(0), "the file was full: {now:?}");
+    assert!(
+        worst < Duration::from_millis(20),
+        "held() waited {:.3} ms behind eviction with the file full",
+        worst.as_secs_f64() * 1000.0
+    );
+    removed(&control, vec![(region, mapping)]);
+    drop(away);
+    assert_eq!(
+        held(&control).put_away,
+        Bytes(0),
+        "nothing is left put away"
+    );
+    stop_putting_away(&control);
+}
+
+fn fail_writebacks(count: u32) {
+    std::fs::write(
+        "/sys/module/virtax_host/parameters/fail_writebacks",
+        format!("{count}\n"),
+    )
+    .expect("the module takes the test's write-back failures");
+}
+
+fn writebacks_left_to_fail() -> u32 {
+    std::fs::read_to_string("/sys/module/virtax_host/parameters/fail_writebacks")
+        .expect("the module says its write-back failures left")
+        .trim()
+        .parse()
+        .expect("the module says a number")
+}
+
+/// What the kernel log has said since the test began, from /dev/kmsg.
+fn kernel_said(since: &str) -> bool {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut log = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open("/dev/kmsg")
+        .expect("the kernel log opens");
+    let mut said = String::new();
+    let mut record = [0u8; 8192];
+    while let Ok(length) = log.read(&mut record) {
+        said.push_str(&String::from_utf8_lossy(&record[..length]));
+    }
+    said.contains(since)
+}
+
+/// A batch whose write-back fails loses nothing: its pages go back into
+/// memory where they were, a page read meanwhile reads as written, nothing
+/// is told written for it, the module says so, and later batches go out.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_batch_whose_write_back_fails_loses_nothing_and_its_pages_go_back_into_memory() {
+    const REGION: u64 = 32 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("writeback-fails", 128 * MIB);
+    let (region, mapping) = mapped(
+        &control,
+        REGION,
+        &[],
+        &format!("away-writeback-fails-{run}"),
+    );
+    for index in 0..REGION {
+        fill(&mapping, 40, index);
+    }
+    let told = || pages(&control.written(&region.name, region.size).unwrap().unwrap());
+    assert_eq!(told(), vec![(0, REGION)]);
+    fail_writebacks(3);
+    let away = put_away(&control, &file, 4 * MIB);
+    let stop = AtomicBool::new(false);
+    let wrong = std::thread::scope(|scope| {
+        let (stop, at) = (&stop, mapping.address().0 as usize);
+        let reader = scope.spawn(move || {
+            let mut wrong = 0u64;
+            let mut index = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                index = (index + 7919) % REGION;
+                let offset = usize::try_from(index * PAGE).unwrap();
+                // SAFETY: the page lies inside the live mapping.
+                let page = unsafe {
+                    std::slice::from_raw_parts((at + offset) as *const u8, PAGE as usize)
+                };
+                if !reads_as(page, 40, index) {
+                    wrong += 1;
+                }
+                // Slow enough that most pages stay cold and are put away,
+                // so that some reads meet pages in a batch.
+                std::thread::sleep(Duration::from_micros(500));
+            }
+            wrong
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while writebacks_left_to_fail() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let now = settled(&control, |held| held.put_away.0 >= 16 * MIB);
+        stop.store(true, Ordering::Release);
+        let wrong = reader.join().unwrap();
+        assert_eq!(
+            writebacks_left_to_fail(),
+            0,
+            "three write-backs were tried and failed"
+        );
+        assert!(
+            now.put_away.0 >= 16 * MIB,
+            "later batches went out: {now:?}"
+        );
+        wrong
+    });
+    assert_eq!(wrong, 0, "no page read wrong while write-backs failed");
+    assert!(
+        kernel_said("virtax_host: writing"),
+        "the module said that a write-back failed and its pages went back into memory"
+    );
+    let mut seen = vec![0u8; (REGION * PAGE) as usize];
+    control
+        .read(
+            &region.name,
+            Pages {
+                from: Bytes(0),
+                size: Bytes(REGION * PAGE),
+            },
+            &mut seen,
+        )
+        .unwrap()
+        .unwrap();
+    let wrong = seen
+        .chunks(PAGE as usize)
+        .enumerate()
+        .filter(|(index, page)| !reads_as(page, 40, *index as u64))
+        .count();
+    assert_eq!(wrong, 0, "every page reads as written through the module");
+    let wrong = (0..REGION)
+        .filter(|&index| !reads_as(mapping.page(index), 40, index))
+        .count();
+    assert_eq!(wrong, 0, "and through the mapping");
+    assert_eq!(told(), vec![], "a failed write-back tells nothing written");
+    println!(
+        "virtax-try: 3 batches' write-backs failed: every page went back into memory and read as written, nothing was told written, and later batches went out"
+    );
+    removed(&control, vec![(region, mapping)]);
+    drop(away);
+    assert_eq!(
+        held(&control).put_away,
+        Bytes(0),
+        "nothing is left put away"
+    );
+    stop_putting_away(&control);
+}

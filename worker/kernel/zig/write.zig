@@ -17,8 +17,11 @@ const group = 64;
 /// lock, so several writers may lay disjoint runs at once. Any mapping of the
 /// pages laid is zapped under the same lock: the region is refused while its
 /// memory is taken, but a take, a mapping and a fault may come after that
-/// check, and its PTE would still show the page replaced.
-pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, written: *u64) c_int {
+/// check, and its PTE would still show the page replaced. With a keep
+/// ordered, each group of pages waits for room at most `Away.room_bound_ms`;
+/// without it, laying stops there, `no_room` says so, and `written` says how
+/// much was laid.
+pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, written: *u64, no_room: *bool) c_int {
     if (first > region.pages or count > region.pages - first) return -E.INVAL;
     var fresh: [group]*kernel.Page = undefined;
     var index = first;
@@ -42,6 +45,11 @@ pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, written: *u64
             }
         } else {
             copied = group_end - index;
+        }
+        if (buffer != 0 and copied != 0 and Away.limited() and !Away.roomWithin(copied, Away.room_bound_ms)) {
+            for (fresh[0..copied]) |page| kernel.page.put(page);
+            no_room.* = true;
+            break;
         }
         var laid: u64 = 0;
         const bucket = Region.bucketOf(index);

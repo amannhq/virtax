@@ -64,14 +64,14 @@ static vm_fault_t virtax_installed(int answer, bool may_retry)
 
 static vm_fault_t virtax_memory_fault(struct vm_fault *vmf)
 {
-	return virtax_installed(virtax_fault(vmf->vma->vm_file->private_data, vmf->pgoff, vmf,
+	return virtax_installed(virtax_fault(virtax_taken_memory(vmf->vma->vm_file), vmf->pgoff, vmf,
 					     vmf->flags & FAULT_FLAG_WRITE, NULL),
 				true);
 }
 
 static vm_fault_t virtax_memory_mkwrite(struct vm_fault *vmf)
 {
-	return virtax_installed(virtax_fault(vmf->vma->vm_file->private_data, vmf->pgoff, vmf, true, vmf->page),
+	return virtax_installed(virtax_fault(virtax_taken_memory(vmf->vma->vm_file), vmf->pgoff, vmf, true, vmf->page),
 				false);
 }
 
