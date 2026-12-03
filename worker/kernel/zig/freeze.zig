@@ -47,7 +47,6 @@ fn protectAll(frozen: *Region) void {
         kernel.parallel.run(&protectPart, frozen, parts);
     } else {
         protect(frozen, 0, frozen.words);
-        protectEvery(frozen, 0, frozen.words);
     }
 }
 
@@ -56,17 +55,6 @@ fn protectPart(context: *anyopaque, part: u32, parts: u32) callconv(.c) void {
     const first = frozen.words * part / parts;
     const last = frozen.words * (part + 1) / parts;
     protect(frozen, first, last);
-    protectEvery(frozen, first, last);
-}
-
-/// Write-protects and cleans every page of the words from `from` to `to`,
-/// whatever their `writable` bits say: a PTE may still be writable, or read
-/// only but dirty, where the bits were taken by `written` before it protected
-/// the page, and such a PTE maps the page of the layer just frozen.
-fn protectEvery(frozen: *Region, from: u64, to: u64) void {
-    const first = from * 64;
-    const last = @min(to * 64, frozen.pages);
-    if (last > first) frozen.protect(first, last - first);
 }
 
 fn protect(frozen: *Region, from: u64, to: u64) void {

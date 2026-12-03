@@ -200,3 +200,51 @@ fn a_region_is_frozen_forty_times_and_reads_every_page_from_the_layer_it_was_wri
     removed(&control, vec![(region, mapping)]);
     forgotten(&control, shared.iter().rev());
 }
+
+fn minor_faults() -> i64 {
+    // SAFETY: getrusage fills the struct it is given.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: RUSAGE_SELF and a valid struct to fill.
+    assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) }, 0);
+    usage.ru_minflt
+}
+
+/// What a freeze costs a machine that has most of its memory mapped read
+/// only: the freeze's time, and the faults taken when every page is read
+/// again after it.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_freeze_of_a_region_mapped_mostly_read_only_is_brief_and_costs_few_faults_after() {
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let mib: u64 = std::env::var("VIRTAX_TRY_FREEZE_MIB")
+        .ok()
+        .and_then(|sizes| sizes.split(',').next().and_then(|mib| mib.parse().ok()))
+        .unwrap_or(512);
+    let total = mib << 8;
+    let (region, mapping) = mapped(&control, total, &[], &format!("refault-{mib}-{run}"));
+    let threads = threads();
+    striped(threads, &[&mapping], total, |memory, index| {
+        if index.is_multiple_of(10) {
+            memory.write(index, 0x5e);
+        } else {
+            let _ = memory.read(index);
+        }
+    });
+    let started = std::time::Instant::now();
+    let frozen = freeze(&control, &region);
+    let took = started.elapsed();
+    let before = minor_faults();
+    let address = mapping.address();
+    for index in 0..total {
+        let _ = address.read(index);
+    }
+    let after = minor_faults() - before;
+    println!(
+        "virtax-try: freeze of {mib} MiB mapped, a tenth written and the rest read: {:.2} ms; {after} faults reading every page again after it",
+        took.as_secs_f64() * 1000.0
+    );
+    let shared = frozen_layer(&frozen);
+    removed(&control, vec![(frozen, mapping)]);
+    forgotten(&control, [&shared]);
+}
