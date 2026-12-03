@@ -472,6 +472,10 @@ struct Shared<C, P> {
     saving: Mutex<BTreeSet<MemoryLayerName>>,
     lives: Mutex<BTreeMap<VolumeName, LayerName>>,
     expecting: Mutex<BTreeMap<MachineId, Expected>>,
+    /// The moving machines whose packets the worker they move to took when
+    /// they were held still: their hand-over sends no connections and
+    /// points no nets again.
+    redirected: Mutex<BTreeSet<MachineId>>,
     using: Mutex<BTreeMap<MemoryLayerName, usize>>,
     routed: Mutex<Option<virtax_network::Routes>>,
     untapped: Mutex<Option<virtax_network::TapName>>,
@@ -697,6 +701,7 @@ fn asked_about(asked: &crate::peers::Asked) -> MachineId {
         Asked::Last(last) => MachineId::from(last.first.machine.as_str()),
         Asked::Run { machine, .. } => machine.clone(),
         Asked::Pushed { request, .. } => MachineId::from(request.machine.as_str()),
+        Asked::Redirect { request, .. } => MachineId::from(request.machine.as_str()),
     }
 }
 
@@ -817,6 +822,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 saving: Mutex::default(),
                 lives: Mutex::default(),
                 expecting: Mutex::default(),
+                redirected: Mutex::default(),
                 using: Mutex::default(),
                 routed: Mutex::default(),
                 untapped: Mutex::default(),
@@ -965,6 +971,17 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         tokio::spawn(async move {
                             let done = shared.disk_pushed(request).await;
                             let _ = followed.send(done.map_err(|error| format!("{error:#}")));
+                        });
+                    }
+                    crate::peers::Asked::Redirect {
+                        request,
+                        redirected,
+                    } => {
+                        let _ = answer.send(Ok(()));
+                        let shared = Arc::clone(&self.shared);
+                        tokio::spawn(async move {
+                            let done = shared.redirected_here(&request);
+                            let _ = redirected.send(done.map_err(|error| format!("{error:#}")));
                         });
                     }
                     crate::peers::Asked::Run { machine, ran } => {
@@ -2837,9 +2854,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 self.forget_coming(&machine, &from).await;
                 Ok(())
             }
-            Asked::Last(_) | Asked::Run { .. } | Asked::Pushed { .. } => {
+            Asked::Last(_) | Asked::Run { .. } | Asked::Pushed { .. } | Asked::Redirect { .. } => {
                 bail!(
-                    "a moving machine's last, its run and its disks are handled by tasks of their own"
+                    "a moving machine's last, its run, its disks and its packets are handled by tasks of their own"
                 )
             }
             Asked::Pages(_) => bail!("a machine's pages are written by a task of their own"),
@@ -2886,15 +2903,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .with_context(|| format!("net {} of {id} has no address", net.name))?;
             match &self.parts.network {
                 Some(network) => {
-                    network
-                        .lock()
-                        .expect("the network is not poisoned")
-                        .tap(&tap.parse()?, address)?;
+                    let mut network = network.lock().expect("the network is not poisoned");
+                    let name = tap.parse()?;
+                    network.tap(&name, address)?;
+                    network.lengthen(&name, redirect::COMING_QUEUE)?;
                 }
                 None => self.parts.processes.make_tap(&tap)?,
             }
             nets.push((tap, address));
         }
+        tracing::info!(%id, taps = ?nets.iter().map(|(tap, _)| tap.as_str()).collect::<Vec<_>>(), frames = redirect::COMING_QUEUE, "the taps of a coming machine hold this many frames a queue while it is on its way");
         let (socket, mut orders) = self.spare().await?;
         let held = orders
             .hold(vmm::HoldRequest {
@@ -3038,9 +3056,25 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         let back = self.parts.cluster.worker_at(from);
         for (tap, address) in &expected.nets {
+            #[cfg(test)]
+            {
+                redirect::flips::told(
+                    &self.node(),
+                    id,
+                    *address,
+                    &redirect::Toward::Worker(from.clone()),
+                );
+                redirect::flips::said(format!(
+                    "{}: {id} {address} connections forgotten",
+                    self.node()
+                ));
+            }
             match &self.parts.network {
                 Some(network) => {
                     let mut network = network.lock().expect("the network is not poisoned");
+                    if let Err(error) = network.forget_connections(*address) {
+                        tracing::warn!(%id, %address, "the connections carried for it are not forgotten: {error:#}");
+                    }
                     if let Some(worker) = back {
                         let at = virtax_network::Position(self.parts.cluster.position());
                         if let Err(error) =
@@ -4303,6 +4337,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .await
                 .map_err(refused("pause"))?;
         }
+        if let HeldFor::Move(to) = &held_for {
+            self.shared.redirect(id, &found, to).await?;
+        }
         let memory = self.shared.parts.memory.clone();
         let still = async {
             let saved = running
@@ -4909,7 +4946,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     ) -> anyhow::Result<Handed> {
         let at_most = wanted.held_still_at_most.unwrap_or(STILL_AFTER);
         let taken = self
-            .held_still(id, point, &Kept::ForTheMachineAlone, HeldFor::Move)
+            .held_still(
+                id,
+                point,
+                &Kept::ForTheMachineAlone,
+                HeldFor::Move(to.clone()),
+            )
             .await?;
         if self.as_built().await != *built {
             bail!(
@@ -5449,22 +5491,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         point: &PointId,
     ) -> anyhow::Result<()> {
         let nets = self.nets_of(id, wanted);
-        let connections = match &self.parts.network {
-            Some(network) => {
-                let mut network = network.lock().expect("the network is not poisoned");
-                let mut all = virtax_network::Connections::default();
-                for (_, address) in &nets {
-                    let found = network
-                        .connections(*address)
-                        .context("its connections are not read from this worker's network")?;
-                    all.public.extend(found.public);
-                    all.outside.extend(found.outside);
-                }
-                Some(crate::peers::connections_to_wire(&all))
-            }
-            None => None,
+        let redirected = lock(&self.redirected).remove(id);
+        let connections = match redirected {
+            true => None,
+            false => self.connections_on(&nets)?,
         };
-        if let Some(mut peer) = self.parts.cluster.peer(to) {
+        let pool_part = !layers.is_empty() || !volumes.is_empty() || !point.0.is_empty();
+        if let Some(mut peer) = self.parts.cluster.peer(to)
+            && (pool_part || !redirected)
+        {
             peer.bring(crate::proto::Coming {
                 machine: id.0.clone(),
                 memory: layers.iter().map(|layer| layer.0.clone()).collect(),
@@ -5483,14 +5518,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 )
             })?;
         }
-        if let (Some(network), Some(worker)) =
-            (&self.parts.network, self.parts.cluster.worker_at(to))
-        {
-            let at = virtax_network::Position(self.parts.cluster.position());
-            let mut network = network.lock().expect("the network is not poisoned");
+        if redirected {
+            return Ok(());
+        }
+        if self.parts.cluster.worker_at(to).is_some() || self.parts.network.is_none() {
             for (_, address) in &nets {
-                network
-                    .moved(*address, &virtax_network::Place::On { worker }, at)
+                self.point(id, *address, &redirect::Toward::Worker(to.clone()))
                     .with_context(|| format!("its packets are not sent on to {to}"))?;
             }
         }
@@ -5522,16 +5555,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 why: why.to_owned(),
             },
         );
-        if let Some(network) = &self.parts.network {
-            let at = virtax_network::Position(self.parts.cluster.position());
-            let mut network = network.lock().expect("the network is not poisoned");
-            for (tap, address) in self.nets_of(id, wanted) {
-                let back = tap.parse().map_err(anyhow::Error::from).and_then(|tap| {
-                    Ok(network.moved(address, &virtax_network::Place::Here { tap }, at)?)
-                });
-                if let Err(error) = back {
-                    tracing::warn!(%id, %address, "the net does not come back here: {error:#}");
-                }
+        lock(&self.redirected).remove(id);
+        for (tap, address) in self.nets_of(id, wanted) {
+            if let Err(error) = self.point(id, address, &redirect::Toward::Tap(tap)) {
+                tracing::warn!(%id, %address, "the net does not come back here: {error:#}");
             }
         }
         let resumed = match self.warm(&wanted.disks).await {
@@ -5794,10 +5821,12 @@ enum Wakes {
 /// What a machine is held still for: a point it is captured or hibernated
 /// into, whose services are told before; or the switch of a move, which
 /// tells it nothing but what a resume tells it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum HeldFor {
     Point,
-    Move,
+    /// The machine moves to this worker: its packets go there from the
+    /// moment it is held still.
+    Move(NodeName),
 }
 
 /// Takes a machine off the ones landing here when its start is over, run or
@@ -5977,6 +6006,7 @@ mod built;
 mod disks;
 mod forgotten;
 mod guard;
+mod redirect;
 mod straight;
 mod switch;
 

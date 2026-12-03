@@ -67,6 +67,9 @@ async fn a_hand_over_the_other_worker_does_not_take_in_time_is_called_off_and_th
     let answering = tokio::spawn(async move {
         let mut never = Vec::new();
         while let Some(asking) = asked.recv().await {
+            let Some(asking) = super::took_packets(asking) else {
+                continue;
+            };
             if matches!(asking.asked, crate::peers::Asked::Forget { .. }) {
                 told.store(true, Ordering::SeqCst);
             }
@@ -551,6 +554,9 @@ async fn a_move_that_asks_for_a_shorter_stillness_is_called_off_beyond_it_and_no
     let answering = tokio::spawn(async move {
         let mut never = Vec::new();
         while let Some(asking) = asked.recv().await {
+            let Some(asking) = super::took_packets(asking) else {
+                continue;
+            };
             if matches!(asking.asked, crate::peers::Asked::Forget { .. }) {
                 told.store(true, Ordering::SeqCst);
             }

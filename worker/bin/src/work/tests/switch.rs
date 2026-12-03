@@ -27,6 +27,7 @@ async fn a_move_to_a_worker_with_a_vmm_built_ahead_switches_as_one_change_with_n
         comings,
         here,
         state,
+        redirects,
         ..
     } = hand_over_named("prepared-m", Some(built())).await;
     disk_orders_come_to(&here, "prepared-m", &["give up"]).await;
@@ -72,10 +73,15 @@ async fn a_move_to_a_worker_with_a_vmm_built_ahead_switches_as_one_change_with_n
     );
     let volume = &state.volumes[&VolumeName::from("prepared-m.root")];
     assert_eq!(volume.open, Some("worker-1".into()));
-    let [handed] = comings.as_slice() else {
-        panic!("worker-1 is handed the machine's connections once: {comings:?}");
-    };
-    assert!(handed.handed_over && handed.memory.is_empty() && handed.point.is_empty());
+    assert!(
+        comings.is_empty(),
+        "nothing is handed over for the pool: the machine's connections went to worker-1 with its packets, when it was held still: {comings:?}"
+    );
+    assert_eq!(
+        redirects.len(),
+        1,
+        "worker-1 takes the machine's packets and connections once"
+    );
 }
 
 /// A move whose other worker has no vmm built ahead switches as before,
