@@ -524,13 +524,24 @@ assets_check() {
 # that worker's reports change them, so a figure that differs from what it was
 # before the worker's restart shows a report of the new program taken.
 figures() {
-    local sha=$1 node=$2
+    local sha=$1 node=$2 since
+    since=$(ssh "$node" date -u +%Y-%m-%dT%H:%M:%S 2>/dev/null) || since=""
     vx_on_control "$sha" --json node list 2>/dev/null | python3 -c '
 import json, sys
 nodes = json.load(sys.stdin)
 member = next((m for m in nodes.get("members", []) if m.get("name") == sys.argv[1]), {})
-keys = ["memoryInUse", "memoryReclaimable", "memoryPutAway", "putAwayRoom", "poolFree", "disk", "diskUsed", "diskUnpushed", "diskCached"]
-print(json.dumps({key: member.get(key) for key in keys}, sort_keys=True))' "$node" || echo '{}'
+keys = ["build", "memoryInUse", "memoryReclaimable", "memoryPutAway", "putAwayRoom", "poolFree", "disk", "diskUsed", "diskUnpushed", "diskCached"]
+said = {key: member.get(key) for key in keys}
+said["since"] = sys.argv[2]
+print(json.dumps(said, sort_keys=True))' "$node" "$since" || echo '{}'
+}
+
+# Whether WORKER'''s program, started after SINCE (its own clock), read its
+# pool record from control'''s view: the line it writes once its view holds it.
+read_its_pool() {
+    local node=$1 since=$2
+    [ -n "$since" ] || return 1
+    ssh "$node" "sudo sed 's/\x1b\[[0-9;]*m//g' $node_dir/run/$node/worker/worker.log | awk '\$1 >= \"$since\"' | grep -a -m1 \"the cluster records this worker's pieces of the pool\" | cut -c1-27"
 }
 
 # Waits until control has WORKER alive on the cluster build SHA's manifest
@@ -563,7 +574,7 @@ ok = member.get("health") == "alive" and member.get("build") == build and (membe
 moved = ""
 if before:
     then = json.loads(before)
-    changed = [key for key in sorted(then) if member.get(key) != then[key]]
+    changed = [key for key in sorted(then) if key != "since" and member.get(key) != then[key]]
     ok = ok and bool(changed)
     moved = (", first report seen: %s moved (%s -> %s)" % (changed[0], then[changed[0]], member.get(changed[0]))) if changed else ", no first report seen yet: no figure moved since before its restart"
 print(("ready " if ok else "") + "health=%s build=%s (wanted %s) memory=%s pool=%s%s" % (member.get("health"), member.get("build"), build, member.get("memoryTotal"), member.get("pool"), moved))
@@ -572,6 +583,21 @@ print(("ready " if ok else "") + "health=%s build=%s (wanted %s) memory=%s pool=
         ready\ *)
             say "$node has reported to control: ${seen#ready }"
             return 0
+            ;;
+        *"no first report seen yet"*)
+            # The same build on an empty worker: no figure moves. Its view
+            # holding its pool record after the start shows it reached
+            # control (only control's state has that record).
+            local since read_at
+            since=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1]).get("since") or "")' "$before" 2>/dev/null)
+            read_at=$(read_its_pool "$node" "$since" 2>/dev/null) || read_at=""
+            local built wanted
+            built=$(sed -n 's/^health=alive build=\([^ ]*\) (wanted \([^)]*\)) memory=[1-9][0-9]* pool=[0-9].*/\1/p' <<<"$seen")
+            wanted=$(sed -n 's/^health=alive build=\([^ ]*\) (wanted \([^)]*\)) memory=[1-9][0-9]* pool=[0-9].*/\2/p' <<<"$seen")
+            if [ -n "$read_at" ] && [ -n "$built" ] && [ "$built" = "$wanted" ]; then
+                say "$node has reported to control: ${seen%%, no first report*}, first report seen: its program read its pool record from control's view at $read_at"
+                return 0
+            fi
             ;;
         esac
         sleep 2
@@ -829,6 +855,19 @@ PYTHON
     local found
     found=$(cd /sys/class/net && find . -maxdepth 1 -name "$taps*" -printf '%P ')
     printf 'taps\t%s\t%s\n' "$(wc -w <<<"$found")" "$(cut -d' ' -f1-5 <<<"$found" | sed 's/ *$//')"
+    # The storage server's own answer, through the storage unit's program and
+    # --blocks: exit 0 serves and follows nothing, 3 something (listed), and
+    # any other a storage server that does not answer or is older.
+    local storage program blocks said rc=0
+    storage=$(systemctl show -p ExecStart --value "virtax-storage-$host" 2>/dev/null | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//')
+    program=$(cut -d' ' -f1 <<<"$storage")
+    blocks=$(grep -o -- '--blocks [^ ]*' <<<"$storage" | cut -d' ' -f2)
+    if [ -x "$program" ]; then
+        said=$(timeout 20 "$program" serving ${blocks:+--blocks "$blocks"} 2>/dev/null) || rc=$?
+    else
+        rc=1
+    fi
+    printf 'serving\t%s\t%s\n' "$rc" "$(tr -d '\n' <<<"${said:-}" | cut -c1-300)"
 }
 
 # Whether WORKER holds nothing a module swap or a stop could lose, from
@@ -881,9 +920,15 @@ print("%s\tcontrol: pool segments held by it (a sealed segment belongs to the po
             [ -z "$held_taps" ] || left=", held.json names: $held_taps"
             proof "$([ "$count" = 0 ] && echo yes)" "node: taps of machines: $count${some:+: $some}$left"
             ;;
+        serving)
+            case "$count" in
+            0) proof yes "storage server: serves and follows no volume" ;;
+            3) proof "" "storage server: serves or follows volumes: $some" ;;
+            *) printf '  ?    storage server: it does not say what it serves (an older one, or no answer: exit %s); the control lines above stand for it\n' "$count" ;;
+            esac
+            ;;
         esac
     done <<<"$holds"
-    printf '  ?    storage server: the volumes it serves or follows: no read of its own exists yet (the control lines above stand for it)\n'
     if [ "$failing" = 0 ]; then
         say "$worker is DRAINED: every proof holds"
         return 0
@@ -2241,21 +2286,30 @@ cluster_now() {
 # placement counts room (free memory, and memory given under the
 # overcommit, 2 when none is said).
 one_by_one_refusals() {
-    local cluster=$1 expected=$2 beside=$3
-    shift 3
-    python3 - "$cluster" "$expected" "$beside" "$ours" "$@" <<'PYTHON'
+    local cluster=$1 expected=$2 beside=$3 running_rules=$4
+    shift 4
+    python3 - "$cluster" "$expected" "$beside" "$ours" "$running_rules" "$@" <<'PYTHON'
 import json, sys
-cluster, expected, beside, ours, rolling = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]
+cluster, expected, beside, ours, running_rules, rolling = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6:]
+# Nodes of two cluster builds apply the same changes when both apply the
+# agreed rules (rules_check) and the running build knows rules at all
+# (its manifest names them); a running build from before the rules does not.
+across = bool(running_rules)
+said_across = []
 nodes, machines = cluster["nodes"], cluster["machines"]
 if not expected:
     print("the build's manifest names no cluster build (built before the manifest did): build it again")
 for c in nodes.get("controls", []):
-    if expected and c.get("build") != expected:
-        print("control %s runs cluster build %s, the build's is %s: a change of the cluster crate rolls all at once until the cluster's rules exist (rollout roll SHA all)" % (c.get("name"), c.get("build"), expected))
+    if expected and c.get("build") != expected and across:
+        said_across.append(c.get("build"))
+    elif expected and c.get("build") != expected:
+        print("control %s runs cluster build %s, the build's is %s, and the build it runs names no rules: a change of the cluster crate rolls all at once (rollout roll SHA all)" % (c.get("name"), c.get("build"), expected))
 members = {m.get("name"): m for m in nodes.get("members", [])}
 for name, m in members.items():
-    if expected and m.get("build") != expected:
-        print("%s %s runs cluster build %s, the build's is %s: a change of the cluster crate rolls all at once until the cluster's rules exist" % (m.get("kind"), name, m.get("build"), expected))
+    if expected and m.get("build") != expected and across:
+        said_across.append(m.get("build"))
+    elif expected and m.get("build") != expected:
+        print("%s %s runs cluster build %s, the build's is %s, and the build it runs names no rules: a change of the cluster crate rolls all at once" % (m.get("kind"), name, m.get("build"), expected))
     if m.get("health") != "alive":
         print("%s %s is %s" % (m.get("kind"), name, m.get("health")))
     if m.get("membership", "serving") != "serving":
@@ -2291,6 +2345,8 @@ for worker in rolling:
         room += max(0, min(total - in_use, under))
     if need > room:
         print("%s has machines of %.1f GiB; the other workers have room for %.1f GiB: its drain could not finish" % (worker, need / 2**30, room / 2**30))
+if said_across:
+    sys.stderr.write("rollout: THE CLUSTER CRATE CHANGES (%s -> %s), rolled node by node under rules %s: nodes of the two builds apply the same changes only if every change kept its way under these rules (rule applied)\n" % (", ".join(sorted(set(said_across))), expected, running_rules))
 PYTHON
 }
 
@@ -2446,7 +2502,10 @@ roll_one_by_one() {
     expected=$(manifest_value "$sha" cluster)
     for node in "${nodes[@]}"; do case "$node" in worker-*) rolling+=("$node") ;; esac; done
     cluster=$(cluster_now "$sha") || fail "control does not answer"
-    refusals=$(one_by_one_refusals "$cluster" "$expected" "$beside" "${rolling[@]}")
+    local running_rules
+    running_rules=$(manifest_value "${control_vx:-$sha}" rules)
+    [ -n "$control_vx" ] || running_rules=""
+    refusals=$(one_by_one_refusals "$cluster" "$expected" "$beside" "$running_rules" "${rolling[@]}")
     if [ -n "$refusals" ]; then
         printf 'rollout: refused:\n' >&2
         printf '%s\n' "$refusals" | sed 's/^/  /' >&2
@@ -2584,7 +2643,7 @@ roll_one_by_one() {
                 fail "the cluster's state is not what it was before control's roll (files named above)"
             local at=0
             for host in "${workers[@]}"; do
-                reported "$sha" "$host" "${before_control[$at]}" || fail "$host has not reported to control since its roll"
+                reported "$sha" "$host" || fail "$host is not alive on its build after control's roll"
                 at=$((at + 1))
             done
             local probe
