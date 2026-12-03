@@ -308,6 +308,14 @@ message DiskHeld {
   string point = 2;
 }
 
+// Another worker has not let the disk go yet: it still has it open, from a
+// machine it had it for. The caller asks again once it has, which it does on
+// its own.
+message DiskNotLetGo {
+  string disk = 1;
+  string worker = 2;
+}
+
 message NeverReady {
   string disk = 1;
   string why = 2;

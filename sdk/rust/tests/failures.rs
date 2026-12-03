@@ -365,6 +365,19 @@ fn table() -> Vec<Sent> {
         },
         Sent {
             code: Code::FailedPrecondition,
+            sentence: "another worker has not let the disk go yet",
+            name: "virtax.machine.DiskNotLetGo",
+            detail: model::DiskNotLetGo {
+                disk: "dsk_1".into(),
+                worker: "worker-1".into(),
+            }
+            .encode_to_vec(),
+            shown: &["disk dsk_1", "worker worker-1"],
+            class: Class::Conflict,
+            is: |e| matches!(e, Error::Conflict(Conflict::DiskNotLetGo { .. })),
+        },
+        Sent {
+            code: Code::FailedPrecondition,
             sentence: "it is still being made",
             name: "virtax.machine.NotReady",
             detail: model::NotReady {

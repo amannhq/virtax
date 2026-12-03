@@ -157,6 +157,7 @@ failures! {
     model::DiskInUse => "virtax.machine.DiskInUse", Conflict, "a machine has the disk as a block";
     model::DiskFrozen => "virtax.machine.DiskFrozen", Conflict, "a frozen disk can be copied, and no machine can have it as a block";
     model::DiskHeld => "virtax.machine.DiskHeld", Conflict, "a point still has the disk";
+    model::DiskNotLetGo => "virtax.machine.DiskNotLetGo", Conflict, "another worker has not let the disk go yet";
     model::NotReady => "virtax.machine.NotReady", Conflict, "it is still being made";
     model::NeverReady => "virtax.machine.NeverReady", Conflict, "the disk could not be made, and never becomes ready";
     model::NameTwice => "virtax.machine.NameTwice", Invalid, "two devices of a machine have the same name";
@@ -2570,13 +2571,44 @@ fn plug(state: &mut proto::State, change: proto::PlugDevice) -> Applied {
         &mut HashSet::new(),
         &mut HashSet::new(),
     )?;
+    let opened = match (&kind, open_on(&state.machines[at])) {
+        (model::device::Kind::Block(block), Some(on)) => Some((block.disk.clone(), on)),
+        _ => None,
+    };
+    if let Some((disk, on)) = &opened
+        && let Some(holder) = volume_at(state, disk).and_then(|at| state.volumes[at].held.clone())
+        && holder != *on
+    {
+        return Err(model::DiskNotLetGo {
+            disk: disk.clone(),
+            worker: holder,
+        }
+        .into());
+    }
     let machine = &mut state.machines[at];
     machine
         .shape
         .get_or_insert_with(Default::default)
         .devices
         .push(model::Device { kind: Some(kind) });
-    Ok(Answer::of(machine))
+    let answer = Answer::of(machine);
+    if let Some((disk, on)) = opened
+        && let Some(at) = volume_at(state, &disk)
+    {
+        let volume = &mut state.volumes[at];
+        volume.open = Some(on.clone());
+        volume.held = Some(on);
+    }
+    Ok(answer)
+}
+
+/// The worker a machine's volumes are open on, as its last transition set
+/// them: the one it runs or is paused on.
+fn open_on(machine: &proto::Placed) -> Option<String> {
+    match machine.phase() {
+        Phase::Running | Phase::Paused => machine.on.clone(),
+        _ => None,
+    }
 }
 
 fn unplug(state: &mut proto::State, change: proto::UnplugDevice) -> Applied {
@@ -2595,8 +2627,14 @@ fn unplug(state: &mut proto::State, change: proto::UnplugDevice) -> Applied {
     }) else {
         return Err(model::NoSuchDevice { name: change.name }.into());
     };
-    shape.devices.remove(position);
-    Ok(Answer::of(machine))
+    let removed = shape.devices.remove(position);
+    let answer = Answer::of(machine);
+    if let Some(model::device::Kind::Block(block)) = removed.kind
+        && let Some(at) = volume_at(state, &block.disk)
+    {
+        state.volumes[at].open = None;
+    }
+    Ok(answer)
 }
 
 fn egress(state: &mut proto::State, change: proto::SetEgress) -> Applied {

@@ -51,6 +51,7 @@ import type {
   DiskHeld,
   DiskId,
   DiskInUse,
+  DiskNotLetGo,
   Egress,
   CredentialId,
   Environment,
@@ -197,7 +198,7 @@ export type Api = {
     resize(request: { machine: MachineId; cpus?: number; memory?: Bytes }): Answer<Placed | NoSuchMachine | WrongPhase | OverMost | NoLeader>;
     plug(
       request: { machine: MachineId; device: Device },
-    ): Answer<Placed | NoSuchMachine | WrongPhase | NameInUse | NoSuchDisk | NotReady | DiskInUse | DiskFrozen | NoSuchNetwork | AddressTaken | NoLeader>;
+    ): Answer<Placed | NoSuchMachine | WrongPhase | NameInUse | NoSuchDisk | NotReady | DiskInUse | DiskNotLetGo | DiskFrozen | NoSuchNetwork | AddressTaken | NoLeader>;
     unplug(request: { machine: MachineId; name: BlockName | NetName }): Answer<Placed | NoSuchMachine | WrongPhase | NoSuchDevice | BootBlockStays | NoLeader>;
     egress(request: { machine: MachineId; net: NetName; egress: Egress }): Answer<Placed | NoSuchMachine | NoSuchDevice | NoLeader>;
     names(request: { machine: MachineId; net: NetName; names: InternalName[] }): Answer<Placed | NoSuchMachine | NoSuchDevice | OverLimit | NoLeader>;

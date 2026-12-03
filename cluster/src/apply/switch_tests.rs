@@ -345,3 +345,211 @@ fn a_moving_machine_is_neither_plugged_nor_unplugged_until_its_move_is_over() {
     done(apply(&mut state, plug()));
     done(apply(&mut state, unplug()));
 }
+
+#[test]
+fn a_block_plugged_into_a_running_machine_is_open_on_its_worker_and_moves_with_it() {
+    fn plugged_of(state: &proto::State, name: &str) -> Option<(Option<String>, Option<String>)> {
+        state
+            .volumes
+            .iter()
+            .find(|volume| volume.name == name)
+            .map(|volume| (volume.open.clone(), volume.held.clone()))
+    }
+    let mut state = moving();
+    state.machines[0].moving = None;
+    done(apply(
+        &mut state,
+        change(Change::CreateDisk(proto::CreateDisk {
+            id: String::from("d2"),
+            made: None,
+            size: 1 << 26,
+            described: None,
+            live: String::from("d2-live"),
+            base: String::from("d2-base"),
+        })),
+    ));
+    done(apply(
+        &mut state,
+        change(Change::Reported(proto::Reported {
+            reported: Some(Reported::Ready(proto::ReadyDisk {
+                disk: String::from("d2"),
+                size: 0,
+                says: None,
+            })),
+            ..Default::default()
+        })),
+    ));
+    assert_eq!(plugged_of(&state, "d2"), Some((None, None)));
+    done(apply(
+        &mut state,
+        change(Change::PlugDevice(proto::PlugDevice {
+            machine: String::from("m1"),
+            device: Some(proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Block(model::BlockDevice {
+                    name: String::from("extra"),
+                    disk: String::from("d2"),
+                    ..Default::default()
+                })),
+            }),
+        })),
+    ));
+    let on = Some(String::from("w1"));
+    assert_eq!(
+        plugged_of(&state, "d2"),
+        Some((on.clone(), on)),
+        "open and held on the worker the machine runs on, as its transition would have set them"
+    );
+    done(apply(
+        &mut state,
+        change(Change::MoveMachine(proto::MoveMachine {
+            machine: String::from("m1"),
+            to: String::from("w2"),
+            held_still_at_most: None,
+        })),
+    ));
+    let mut both = switch(&[7, 9]);
+    both.volumes.push(proto::switch::Volume {
+        volume: String::from("d2"),
+        live: String::from("d2-live"),
+        end: 4096,
+        sequence: 1,
+        held: Vec::new(),
+    });
+    done(apply(&mut state, change(Change::Switch(both))));
+    let on = Some(String::from("w2"));
+    assert_eq!(
+        plugged_of(&state, "d2"),
+        Some((on.clone(), on)),
+        "it moved with the machine"
+    );
+    done(apply(
+        &mut state,
+        change(Change::UnplugDevice(proto::UnplugDevice {
+            machine: String::from("m1"),
+            name: String::from("extra"),
+        })),
+    ));
+    assert_eq!(
+        plugged_of(&state, "d2").map(|(open, _)| open),
+        Some(None),
+        "unplugged, it is open nowhere"
+    );
+}
+
+#[test]
+fn a_block_plugged_into_a_stopped_machine_opens_its_volume_nowhere() {
+    let mut state = moving();
+    state.machines[0].moving = None;
+    done(apply(
+        &mut state,
+        change(Change::Reported(proto::Reported {
+            reported: Some(Reported::Transition(proto::Transition {
+                machine: String::from("m1"),
+                to: Phase::Stopped as i32,
+                on: String::new(),
+            })),
+            ..Default::default()
+        })),
+    ));
+    done(apply(
+        &mut state,
+        change(Change::CreateDisk(proto::CreateDisk {
+            id: String::from("d2"),
+            made: None,
+            size: 1 << 26,
+            described: None,
+            live: String::from("d2-live"),
+            base: String::from("d2-base"),
+        })),
+    ));
+    done(apply(
+        &mut state,
+        change(Change::Reported(proto::Reported {
+            reported: Some(Reported::Ready(proto::ReadyDisk {
+                disk: String::from("d2"),
+                size: 0,
+                says: None,
+            })),
+            ..Default::default()
+        })),
+    ));
+    done(apply(
+        &mut state,
+        change(Change::PlugDevice(proto::PlugDevice {
+            machine: String::from("m1"),
+            device: Some(proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Block(model::BlockDevice {
+                    name: String::from("extra"),
+                    disk: String::from("d2"),
+                    ..Default::default()
+                })),
+            }),
+        })),
+    ));
+    let volume = state
+        .volumes
+        .iter()
+        .find(|volume| volume.name == "d2")
+        .expect("d2");
+    assert_eq!(
+        (volume.open.as_deref(), volume.held.as_deref()),
+        (None, None),
+        "a stopped machine's volumes are open nowhere"
+    );
+}
+
+#[test]
+fn a_block_another_worker_still_has_open_is_not_plugged_until_it_lets_it_go() {
+    let mut state = moving();
+    state.machines[0].moving = None;
+    done(apply(
+        &mut state,
+        change(Change::CreateDisk(proto::CreateDisk {
+            id: String::from("d2"),
+            made: None,
+            size: 1 << 26,
+            described: None,
+            live: String::from("d2-live"),
+            base: String::from("d2-base"),
+        })),
+    ));
+    done(apply(
+        &mut state,
+        change(Change::Reported(proto::Reported {
+            reported: Some(Reported::Ready(proto::ReadyDisk {
+                disk: String::from("d2"),
+                size: 0,
+                says: None,
+            })),
+            ..Default::default()
+        })),
+    ));
+    let d2 = state
+        .volumes
+        .iter()
+        .position(|volume| volume.name == "d2")
+        .expect("d2");
+    state.volumes[d2].held = Some(String::from("w2"));
+    let plug = || {
+        change(Change::PlugDevice(proto::PlugDevice {
+            machine: String::from("m1"),
+            device: Some(proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Block(model::BlockDevice {
+                    name: String::from("extra"),
+                    disk: String::from("d2"),
+                    ..Default::default()
+                })),
+            }),
+        }))
+    };
+    let before = state.clone();
+    let outcome = apply(&mut state, plug());
+    assert!(
+        matches!(&outcome, Outcome::Refused(refusal) if refusal.detail_type == "virtax.machine.DiskNotLetGo"),
+        "{outcome:?}"
+    );
+    assert_eq!(state, before, "a refused plug changes nothing");
+    state.volumes[d2].held = None;
+    done(apply(&mut state, plug()));
+    assert_eq!(state.volumes[d2].held.as_deref(), Some("w1"));
+}

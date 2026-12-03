@@ -619,3 +619,31 @@ async fn a_moves_connections_go_ahead_of_its_hold_and_are_caught_up_after_it_run
         vec!["carried", "redirected", "carried"]
     );
 }
+
+/// A move whose machine has a disk its worker's view does not have open
+/// there is not held still for a switch the cluster would refuse: the rounds
+/// go on a while, and the move is called off with nothing released and no
+/// packet sent elsewhere.
+#[tokio::test]
+async fn a_move_with_a_disk_not_open_here_in_the_view_is_called_off_without_the_machine_held_still()
+{
+    let name = "prepared-not-open";
+    let Handed {
+        here,
+        redirects,
+        stayed,
+        ..
+    } = hand_over_ending(name, Some(built()), "worker-0").await;
+    assert!(
+        stayed
+            .iter()
+            .any(|why| why.contains("not open on this worker")),
+        "called off, saying why: {stayed:?}"
+    );
+    assert!(redirects.is_empty(), "never held still: {redirects:?}");
+    let orders = disk_orders(&here.lock().unwrap(), name);
+    assert!(
+        !orders.contains(&"release"),
+        "its disk was never let go: {orders:?}"
+    );
+}

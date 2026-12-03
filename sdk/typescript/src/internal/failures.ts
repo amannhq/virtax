@@ -23,6 +23,7 @@ export const byReason: Record<string, string> = {
   "the machine's user may not do this here": "denied",
   "a frozen disk can be copied, and no machine can have it as a block": "disk-frozen",
   "a point still has the disk": "disk-held-by-point",
+  "another worker has not let the disk go yet": "disk-not-let-go",
   "a machine has the disk as a block": "disk-in-use",
   "something is at this path already": "exists",
   "another host has this name in DNS": "host-name-taken",
