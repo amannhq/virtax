@@ -565,7 +565,8 @@ PYTHON
 # Looks at processes only by /proc/PID/comm and /proc/PID/exe of the units'
 # own pids and of processes named virtax-vmm; never lists or prints any other
 # process's name or arguments (the workers carry boxd's staging too).
-# On a worker, as root: what the node itself holds, one line per proof
+# On a worker, as root: what the node itself holds, one line per proof (the
+# vmm count is shown, not judged: a worker keeps spare vmms that hold no machine)
 # (name, count, up to five of the things counted), read only: virtax-vmm
 # processes (from /proc/*/comm), regions in the host module (its ioctl 12;
 # /dev/virtax-control), machines in the worker's held.json (its --held, as
@@ -647,7 +648,7 @@ print("%s\tcontrol: pool segments held by it (a sealed segment belongs to the po
     local name count some held_taps="" left
     while IFS=$'\t' read -r name count some; do
         case "$name" in
-        vmm) proof "$([ "$count" = 0 ] && echo yes)" "node: virtax-vmm processes: $count${some:+: $some}" ;;
+        vmm) printf '  -    node: virtax-vmm processes: %s%s (a spare one holds no machine: the held.json, regions and taps lines below stand for machines)\n' "$count" "${some:+: $some}" ;;
         regions) proof "$([ "$count" = 0 ] && echo yes)" "node: regions in the host module: $count${some:+ ($some)}" ;;
         held) proof "$([ "$count" = 0 ] && echo yes)" "node: machines in the worker's held.json: $count${some:+: $some}" ;;
         held_taps) held_taps=$count ;;
@@ -1008,9 +1009,24 @@ uncovered() {
 worker_down() {
     local host=$1 node_dir=$2 sha=$3 drained=${4:-}
     set -euo pipefail
-    if [ -n "$drained" ] && [ -n "$(pids_named virtax-vmm)" ]; then
-        echo "a virtax-vmm runs on $host, which was proven drained: nothing is stopped, no vmm is signalled" >&2
-        exit 1
+    if [ -n "$drained" ]; then
+        # Proven drained: a machine in held.json or a region in the host
+        # module now means something came back; nothing is stopped. Spare
+        # vmms hold no machine and are ended below as always.
+        local argv held regions
+        argv=$(systemctl show -p ExecStart --value "virtax-worker-$host" | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//')
+        held=$(grep -o -- '--held [^ ]*' <<<"$argv" | cut -d' ' -f2)
+        held=${held:-/var/lib/virtax/worker/held.json}
+        regions=$(python3 -c '
+import fcntl, os, struct
+fd = os.open("/dev/virtax-control", os.O_RDWR)
+buf = bytearray(40)
+fcntl.ioctl(fd, (3 << 30) | (40 << 16) | (ord("x") << 8) | 12, buf, True)
+print(struct.unpack("<5Q", buf)[4])' 2>/dev/null || echo 0)
+        if [ "$regions" != 0 ] || python3 -c 'import json, os, sys; p = sys.argv[1]; sys.exit(0 if os.path.exists(p) and json.load(open(p)) else 1)' "$held"; then
+            echo "$host was proven drained, and now holds $regions regions or machines in $held: nothing is stopped, no vmm is signalled" >&2
+            exit 1
+        fi
     fi
     local keep unit
     keep=/var/tmp/virtax-$sha/before-$host-$(date -u +%Y%m%dT%H%M%SZ)
@@ -1726,7 +1742,7 @@ first_check() {
 
 # One end-check on ctl-0 as its user (vx reads ~/virtax-env there, never
 # printed): machines on WORKER whose command ends at once, and one that ends
-# after 5 s, each must reach stopped within 60 s of its create, never say its
+# after 5 s, each must end (stopped, and wanted stopped) within 60 s of its create, never say its
 # vmm does not say what it holds, and be removed; then the disk and the
 # network are removed too. Everything is labelled virtax.test=first-check. At
 # the first machine that does not reach stopped, nothing more is made and
@@ -1751,19 +1767,21 @@ ends_remote() {
     # NAME, then the --command words: creates the machine, waits for stopped,
     # removes it; answers 1 and leaves it when it does not stop.
     one() {
-        local name=$1 id began phase waiting said="" stopped=""
+        local name=$1 id began phase wanted waiting said="" stopped=""
         shift
         began=$(date +%s)
         id=$(timeout 120 "$vx" --json machine create "$disk" --on "$worker" --memory 512M --net "eth0=$net" --label "$label" --name "$tag-$name" "$@" | get id)
         [ -n "$id" ] || { echo "end-check $tag: FAIL: $name was not created on $worker"; return 1; }
         while [ $(($(date +%s) - began)) -lt 60 ]; do
-            read -r phase waiting < <(timeout 30 "$vx" --json machine get "$id" | python3 -c 'import json,sys; m=json.load(sys.stdin); print(m.get("phase") or "-", (m.get("waiting") or "").replace("\n", " "))') || phase="?"
+            read -r phase wanted waiting < <(timeout 30 "$vx" --json machine get "$id" | python3 -c 'import json,sys; m=json.load(sys.stdin); print(m.get("phase") or "-", m.get("wanted") or "-", (m.get("waiting") or "").replace("\n", " "))') || phase="?"
             case "$waiting" in *"its vmm does not say what it holds"*) said=$waiting ;; esac
-            [ "$phase" = stopped ] && { stopped=1; break; }
+            # A machine is stopped before it first runs too: it ended once
+            # it is stopped and wanted stopped.
+            [ "$phase" = stopped ] && [ "$wanted" = stopped ] && { stopped=1; break; }
             sleep 1
         done
         if [ -z "$stopped" ] || [ -n "$said" ]; then
-            echo "end-check $tag: FAIL: $name ($id, $*) on $worker: $([ -z "$stopped" ] && echo "not stopped within 60 s of its create (phase $phase)" || echo "stopped")$([ -n "$said" ] && echo ", and its waiting said: $said")"
+            echo "end-check $tag: FAIL: $name ($id, $*) on $worker: $([ -z "$stopped" ] && echo "not ended within 60 s of its create (phase $phase, wanted $wanted)" || echo "stopped")$([ -n "$said" ] && echo ", and its waiting said: $said")"
             echo "end-check $tag: $id is LEFT AS IT IS on $worker, with disk $disk and network $net. If its vmm hangs: find the vmm in the worker unit's cgroup.procs whose /proc/P/fd/1 names vmm/vmm.<id>.log ending in 'the machine asks to end', kill -KILL that pid only, then vx machine stop $id"
             return 1
         fi
