@@ -85,9 +85,13 @@ def derive_semver(raw: str) -> str:
     cleaned = [str(int(p)) if p.isdigit() else p for p in parts]
     if not cleaned:
         raise SystemExit(f"cannot derive semver version from {raw!r}")
-    with open(os.path.join(repo, "Cargo.toml"), "rb") as f:
-        base = tomllib.load(f).get("workspace", {}).get("package", {}).get("version", "0.1.0")
-    return f"{base}-{'.'.join(cleaned)}"
+    # The SDKs' version, as the TypeScript SDK's package.json says it: the
+    # workspace's own version stays 0.0.0, so that no binary's bytes (init's
+    # among them) depend on a release's number.
+    with open(os.path.join(repo, "sdk", "typescript", "package.json"), encoding="utf-8") as f:
+        version = json.load(f).get("version", "0.1.0")
+    base = re.match(r"^(\d+\.\d+\.\d+)", version)
+    return f"{base.group(1) if base else '0.1.0'}-{'.'.join(cleaned)}"
 
 
 def index_path_for(name: str) -> str:
