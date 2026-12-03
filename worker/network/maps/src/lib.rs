@@ -197,6 +197,7 @@ pub mod names {
     pub const SEEN: &str = "VIRTAX_SEEN";
     pub const CONFIG: &str = "VIRTAX_CONFIG";
     pub const TRACE: &str = "VIRTAX_TRACE";
+    pub const DROPS: &str = "VIRTAX_DROPS";
 }
 
 pub mod most {
@@ -227,6 +228,39 @@ pub mod reason {
     pub const BLOCKED: u32 = 14;
     pub const REWRITING: u32 = 15;
     pub const NOT_LEFT_HERE: u32 = 16;
+    /// The slots the worker's programs count their drops under, by program.
+    pub const AT_THE_MACHINE: u32 = 29;
+    pub const FROM_OTHER_HOSTS: u32 = 30;
+    pub const FROM_THIS_HOST: u32 = 31;
+    /// How many reasons the drops' counts have room for.
+    pub const MOST: u32 = 32;
+
+    /// A reason's name, as the nodes say it.
+    pub const fn name(reason: u32) -> &'static str {
+        match reason {
+            NONE => "none",
+            SHORT => "short",
+            NOT_IPV4 => "not-ipv4",
+            NO_TAP => "no-tap",
+            SPOOFED => "spoofed",
+            ARP => "arp",
+            OTHER_NETWORK => "other-network",
+            UNKNOWN_SOURCE => "unknown-source",
+            SENT_ON_TWICE => "sent-on-twice",
+            EGRESS => "egress",
+            NO_ROUTE => "no-route",
+            NOT_WRAPPED => "not-wrapped",
+            WRAPPING => "wrapping",
+            DHCP => "dhcp",
+            BLOCKED => "blocked",
+            REWRITING => "rewriting",
+            NOT_LEFT_HERE => "not-left-here",
+            AT_THE_MACHINE => "at-the-machine",
+            FROM_OTHER_HOSTS => "from-other-hosts",
+            FROM_THIS_HOST => "from-this-host",
+            _ => "other",
+        }
+    }
 }
 
 #[repr(C)]

@@ -4,6 +4,7 @@ use aya_ebpf::macros::map;
 use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray};
 use virtax_network_maps::{
     Address, Config, Egress, FlowKey, Host, Left, Net, Tap, Through, Trace, flags, host, most,
+    reason,
 };
 
 use crate::packet::tcp;
@@ -43,6 +44,11 @@ static CONFIG: Array<Config> = Array::pinned(1, 0);
 
 #[map(name = "VIRTAX_TRACE")]
 static TRACE: Array<Trace> = Array::pinned(1, 0);
+
+/// The packets the programs dropped, by reason, for the node to say: kept
+/// whether or not tracing is on.
+#[map(name = "VIRTAX_DROPS")]
+static DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(reason::MOST, 0);
 
 /// Room for a Geneve option off the stack, which the programs that wrap
 /// have little of.
@@ -153,6 +159,17 @@ pub fn seen(address: Address) {
         None => {
             let _ = SEEN.insert(&address, &now, u64::from(BPF_ANY));
         }
+    }
+}
+
+/// Counts a packet the program dropped under `slot`: its reason, or the
+/// program's own slot where the decision's reason is not at hand (counting by
+/// reason inside the decisions changes the code the verifier is given for the
+/// machine's program).
+pub fn dropped(slot: u32) {
+    if let Some(count) = DROPS.get_ptr_mut(slot) {
+        // SAFETY: the pointer is this processor's count for the slot, valid for the program's run.
+        unsafe { *count += 1 };
     }
 }
 

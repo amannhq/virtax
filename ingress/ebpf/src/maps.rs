@@ -1,9 +1,10 @@
 use aya_ebpf::bindings::BPF_ANY;
+use aya_ebpf::bindings::TC_ACT_SHOT;
 use aya_ebpf::helpers::bpf_ktime_get_ns;
 use aya_ebpf::macros::map;
-use aya_ebpf::maps::{Array, HashMap, LruHashMap};
+use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray};
 use virtax_network_maps::{
-    Address, Back, Config, FlowKey, Host, Net, PortKey, Public, Through, Trace, flags, most,
+    Address, Back, Config, FlowKey, Host, Net, PortKey, Public, Through, Trace, flags, most, reason,
 };
 
 #[map(name = "VIRTAX_NETS")]
@@ -29,6 +30,11 @@ static CONFIG: Array<Config> = Array::pinned(1, 0);
 
 #[map(name = "VIRTAX_TRACE")]
 static TRACE: Array<Trace> = Array::pinned(1, 0);
+
+/// The packets the programs dropped, by reason, for the node to say: kept
+/// whether or not tracing is on.
+#[map(name = "VIRTAX_DROPS")]
+static DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(reason::MOST, 0);
 
 pub fn config() -> Option<&'static Config> {
     CONFIG.get(0)
@@ -88,6 +94,12 @@ pub fn seen(address: Address) {
 }
 
 pub fn trace(config: &Config, trace: Trace) {
+    if trace.action == TC_ACT_SHOT as u32
+        && let Some(count) = DROPS.get_ptr_mut(trace.reason)
+    {
+        // SAFETY: the pointer is this processor's count for the reason, valid for the program's run.
+        unsafe { *count += 1 };
+    }
     if config.flags & flags::TRACE == 0 {
         return;
     }
