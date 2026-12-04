@@ -36,9 +36,9 @@ SSH = [
     "-o", "ControlPath=/tmp/nightly-ssh-%C",
     "-o", "ControlPersist=120",
 ]
-KINDS = ("machine", "point", "disk", "network", "port", "host", "gateway")
+KINDS = ("machine", "point", "disk", "network", "port", "host", "gateway", "certificate")
 LISTED = {"machine": "machines", "point": "points", "disk": "disks", "network": "networks", "port": "ports",
-          "host": "hosts", "gateway": "gateways"}
+          "host": "hosts", "gateway": "gateways", "certificate": "certificates"}
 LOG_LIMIT = 15 << 20
 
 
