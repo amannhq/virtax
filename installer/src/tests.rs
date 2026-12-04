@@ -40,12 +40,12 @@ fn example_cluster_spec_validates_and_renders_valid_virtax_configs() {
     assert!(
         rendered.controls[0]
             .console_env
-            .contains("VIRTAX_CONSOLE_LISTEN=10.20.63.10:7480")
+            .contains("VIRTAX_CONSOLE_LISTEN=192.0.2.10:7480")
     );
     assert!(
         rendered.controls[0]
             .console_env
-            .contains("VIRTAX_CONSOLE_CONTROL=10.20.63.10")
+            .contains("VIRTAX_CONSOLE_CONTROL=192.0.2.10")
     );
 
     let worker_cfg: Configuration =
@@ -55,7 +55,7 @@ fn example_cluster_spec_validates_and_renders_valid_virtax_configs() {
     assert!(
         rendered.workers[0]
             .storage_toml
-            .contains("ce523a37-6d45-4c82-8c87-26be7a23ffe0")
+            .contains("00000000-0000-4000-8000-0000000000aa")
     );
     assert!(rendered.workers[0].worker_env.contains("--outside eth0"));
     assert!(

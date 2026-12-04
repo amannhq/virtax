@@ -191,7 +191,7 @@ fn default_name_servers() -> Vec<String> {
 #[serde(deny_unknown_fields)]
 pub struct ControlNode {
     pub name: String,
-    /// SSH target (e.g. "ubuntu@10.20.63.10" or an ~/.ssh/config alias)
+    /// SSH target (e.g. "ubuntu@192.0.2.10" or an ~/.ssh/config alias)
     pub ssh: String,
     /// Cluster-reachable IP/address for this control node
     pub at: String,
