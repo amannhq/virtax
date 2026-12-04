@@ -121,6 +121,53 @@ async fn a_region_left_over_is_kept_and_removed_once_nothing_maps_it_with_no_nex
     coming.end().await;
 }
 
+/// A sweep of what is left over that runs between the making of a coming
+/// machine's region and its first page leaves the region of the attempt
+/// expected now alone: round 0 is held in it, and it is kept as this
+/// attempt's until the machine runs on it.
+#[tokio::test]
+async fn a_sweep_between_a_regions_making_and_its_first_page_leaves_the_current_attempts_region() {
+    let mut coming = coming().await;
+    crate::work::left_over::SWEPT_WHEN_MADE
+        .lock()
+        .unwrap()
+        .insert("swept-when-made".into());
+    coming
+        .client
+        .expect(expect("swept-when-made"))
+        .await
+        .expect("expected");
+    coming
+        .client
+        .pages(tokio_stream::iter(vec![chunk(
+            "swept-when-made",
+            0,
+            3,
+            0x41,
+        )]))
+        .await
+        .expect("round 0 is held");
+    let left = crate::work::left_over::load(&left_over_file(&coming));
+    let kept = left.get(&MachineId::from("m")).cloned().unwrap_or_default();
+    assert_eq!(
+        kept.len(),
+        1,
+        "the region made for this attempt is kept as its own: {left:?}"
+    );
+    assert!(
+        coming
+            .memory
+            .0
+            .lock()
+            .unwrap()
+            .regions
+            .contains_key(&kept[0].region),
+        "the region made for this attempt is not removed by the sweep"
+    );
+    assert_eq!(kept[0].attempt.as_deref(), Some("swept-when-made"));
+    coming.end().await;
+}
+
 /// What is left over is read back from its file, as a worker started again
 /// reads it.
 #[test]
@@ -136,6 +183,7 @@ fn what_is_left_over_is_read_back_from_its_file() {
         .push(crate::work::left_over::LeftOver {
             region: RegionName::from("region-7"),
             own: MemoryLayerName::from("m.own"),
+            attempt: Some("first".into()),
         });
     std::fs::write(&path, serde_json::to_vec(&left).unwrap()).unwrap();
     assert_eq!(crate::work::left_over::load(&path), left);
