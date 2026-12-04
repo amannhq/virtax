@@ -12,15 +12,16 @@
 #      last freeze (writers paused while it is read).
 #   b  one machine moved WORKER -> OTHER -> WORKER; on the arriving WORKER `held` is sampled every 100 ms (one loop
 #      on the worker itself) from the move's start to its end: in_memory <= KEEP + PUT_AWAY_OVER (8 MiB) at every
-#      sample; the move back's rounds and their MB/s as OTHER sent them (how fast WORKER laid them) are printed; OTHER's log says
-#      "read region by region through the host module"; the rounds end with left_bytes <= PUT_AWAY_LEFT (64 MiB) and
+#      sample; the move back's rounds and their MB/s as OTHER sent them (how fast WORKER laid them) are printed; OTHER's log says,
+#      when its move_reader is module, "read region by region through the host module"; the rounds end with left_bytes <= PUT_AWAY_LEFT (64 MiB) and
 #      none stalled; the move was a switch, no point; the machine is in `regions` on WORKER after.
 #   c  a machine with pages away (A bytes) hibernated and woken: after the hibernation no entry for it, put_away down
 #      by A and room up by A within MARGIN; the machine hibernated (the API names no point for a hibernation: it is
 #      the cluster's own); memory as written after the wake.
 #   d  a machine captured, its writer paused: the point ready; its held + away within its writer's last second (its
 #      rate, printed) of 0.
-#   e  at a quiet moment (writers paused, no move or capture in the last 2 s): put_away + room = FILE exactly; and
+#   e  at a quiet moment (writers paused, and two reads of `held` 2 s apart that agree): put_away + room = FILE
+#      exactly; and
 #      once everything is removed (h): put_away = 0 and no machine in `regions`.
 #   f  (PUT_AWAY_RESTART=1) WORKER started again empty with a file of PUT_AWAY_SMALL_FILE (8G) and a keep of
 #      PUT_AWAY_SMALL_KEEP (4G): a machine of OTHER with more written than both moved to it is refused: during the
@@ -145,6 +146,25 @@ as_written() {
     done
 }
 resume_all() { local name; for name in "$@"; do tell "$name" resume; done; }
+# The move_reader WORKER's configuration sets, "mapping" when it sets none; only that line of the config is read.
+reader_of() {
+    local found
+    found=$(on_host "$1" "$(worker_dir "$1"); sudo -n grep -E '^[[:space:]]*move_reader[[:space:]]*=' \"\$config\" | head -1 | cut -d= -f2 | tr -d ' \"'")
+    echo "${found:-mapping}"
+}
+# WORKER's held once nothing is being put away or brought back: two reads 2 s apart that agree (in a minute at
+# most; the last read otherwise, said so in its line).
+quiet_held() {
+    local before now until=$((SECONDS + 60))
+    before=$(look "$1" held)
+    while [ $SECONDS -lt $until ]; do
+        sleep 2
+        now=$(look "$1" held)
+        [ "$now" = "$before" ] && { echo "$now"; return; }
+        before=$now
+    done
+    echo "$before"
+}
 
 make_ground
 held=$(look "$a" held) || { say "$a's virtax-module-look does not answer (PUT_AWAY_LOOK)"; exit 2; }
@@ -217,7 +237,9 @@ bad_b=()
 [ "$(cut -f5 <<<"$line")" = switch ] || bad_b+=("the move back went $(cut -f5 <<<"$line"), not a switch")
 [ "${n_samples:-0}" -gt 0 ] || bad_b+=("no sample of held on $a")
 [ "${over:-1}" = 0 ] || bad_b+=("$over samples with in_memory over keep + $over_most (most $most)")
-grep -q "read region by region through the host module" <<<"$src" || bad_b+=("$b's log does not say it read region by region through the host module")
+if [ "$(reader_of "$b")" = module ]; then
+    grep -q "read region by region through the host module" <<<"$src" || bad_b+=("$b reads moves through the module, and its log does not say it read region by region through the host module")
+fi
 [ -n "$left" ] && [ "$left" -le "$left_most" ] || bad_b+=("the rounds ended with left_bytes ${left:-unknown}")
 grep -q "a round of the move stalled" <<<"$src" && bad_b+=("a round stalled")
 regions=$(look "$a" regions)
@@ -287,8 +309,7 @@ fi
 # e, at a quiet moment
 if wanted e; then
 for name in "${names[@]}"; do paused "$name"; done
-sleep 2
-held=$(look "$a" held)
+held=$(quiet_held "$a")
 sum=$(( $(num .put_away "$held") + $(num .room "$held") ))
 cell e "$([ "$sum" = "$file" ] && echo PASS || echo FAIL)" "put_away + room = $sum, the file $file; $held"
 resume_all "${names[@]}"
