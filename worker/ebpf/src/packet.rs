@@ -168,6 +168,11 @@ impl Packet {
         })
     }
 
+    /// Where the transport header starts in the frame.
+    pub fn transport_at(&self) -> usize {
+        self.transport
+    }
+
     pub fn tcp_flags(&self) -> u8 {
         let first = u16::from_be_bytes(self.ip.fragment) & FRAGMENT_OFFSET == 0;
         if self.ip.protocol != protocol::TCP || !first {
@@ -204,7 +209,7 @@ pub fn same<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
 
 pub struct Fields {
     pub ifindex: u32,
-    pub traced: [u32; 3],
+    pub traced: [u32; 5],
 }
 
 pub fn fields(ctx: &TcContext) -> Fields {
@@ -213,7 +218,7 @@ pub fn fields(ctx: &TcContext) -> Fields {
     unsafe {
         Fields {
             ifindex: (*skb).ifindex,
-            traced: [(*skb).cb[0], (*skb).cb[1], (*skb).cb[2]],
+            traced: (*skb).cb,
         }
     }
 }

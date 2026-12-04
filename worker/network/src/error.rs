@@ -22,6 +22,8 @@ pub enum Error {
     Ports { from: u16, to: u16 },
     #[error("at most {MOST_NAME_SERVERS} name servers, not {0}")]
     NameServers(usize),
+    #[error("{0} blocks have their answers leave from the worker, at most {MOST_BLOCKS}")]
+    AnsweredFrom(usize),
     #[error("the egress rules of {address} make {entries} entries, at most {MOST_RULES}")]
     Rules { address: Ipv4Addr, entries: usize },
     #[error("public ports are carried only where the settings have an edge")]

@@ -59,6 +59,15 @@ name_servers = ["1.1.1.1", "8.8.8.8"]
 # Tip: if you share the same public IP for both `ports` and `hosts` (or DNS),
 # add `only = [{ from = 10000, to = 65535 }]` on the `ports` range so port
 # allocations never collide with 53/80/443.
+#
+# On a `ports` range, `answers = "from-worker"` has a machine's answers leave from
+# the worker it runs on, under the public port's address and port, so that only
+# what arrives goes through the ingress node; `answers = "through-ingress"`, the
+# default, sends them back through the ingress node. The workers' network (and
+# provider) must then accept packets from the range's addresses sent by the
+# workers. A node of a release that does not know the key refuses a configuration
+# that has it and does not start: virtax-install refuses to write it until every
+# node runs a release that knows it, so install the release first, then set it.
 [[cluster.ranges]]
 name = "ports"
 use = "ports"

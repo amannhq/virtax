@@ -9,7 +9,7 @@ use virtax_network::{
 
 use crate::names::NodeName;
 
-pub const MTU: u16 = 1450;
+pub const MTU: u16 = virtax_network::MTU;
 
 pub fn gateway(addresses: Block) -> Ipv4Addr {
     Ipv4Addr::from_bits(

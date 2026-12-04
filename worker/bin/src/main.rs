@@ -549,6 +549,7 @@ fn network(
     flags: &NodeFlags,
     own: &virtax_cluster::Own,
     addresses: &str,
+    answered_from: &[String],
 ) -> anyhow::Result<virtax_network::Network> {
     let underlay: std::net::Ipv4Addr = own.at.as_str().parse().with_context(|| {
         format!(
@@ -574,7 +575,20 @@ fn network(
         pins: PathBuf::from(virtax_network::PIN_DIRECTORY),
         outside,
         edges: Vec::new(),
+        answered_from: answered_from_worker(answered_from)?,
     })?)
+}
+
+/// The IPv4 blocks among `blocks`, the blocks of the ranges whose answers
+/// leave from the worker.
+fn answered_from_worker(
+    blocks: &[String],
+) -> Result<Vec<virtax_network::Block>, virtax_network::Error> {
+    let mut v4 = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        v4.extend(virtax_network::Block::v4(block)?);
+    }
+    Ok(v4)
 }
 
 fn vmm_program(given: Option<PathBuf>) -> anyhow::Result<PathBuf> {
@@ -653,6 +667,10 @@ async fn run_loaded(
 ) -> anyhow::Result<()> {
     let name = NodeName::from(own.name.as_str());
     let addresses = common.addresses.clone();
+    let answered_from: Vec<String> = common
+        .answered_from_worker()
+        .map(|block| block.as_str().to_owned())
+        .collect();
     let kek = common.kek.clone();
     let node = Node::Learner(Learner::Worker(Worker {
         name: own.name.clone(),
@@ -697,6 +715,7 @@ async fn run_loaded(
                     &flags,
                     &own,
                     addresses.as_str(),
+                    &answered_from,
                 )?))),
                 false => None,
             };
