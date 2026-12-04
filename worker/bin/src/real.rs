@@ -1659,6 +1659,10 @@ impl Cluster for Real {
         )
     }
 
+    fn rules(&self) -> u32 {
+        virtax_cluster::rules_of(&self.cluster.repository().agreed().1)
+    }
+
     async fn runs_there(&self, worker: &NodeName, machine: &MachineId) -> Option<bool> {
         let at = self.worker_at(worker)?;
         let channel =

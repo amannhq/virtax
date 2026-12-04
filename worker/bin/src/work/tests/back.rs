@@ -2,7 +2,7 @@
 //! the worker it moved from, in the order the spec gives against sending it
 //! again.
 
-use super::handover::{BROUGHT_BACK, hand_over_ending};
+use super::handover::{BROUGHT_BACK, RUNS_ASKED, hand_over_ending};
 use super::*;
 
 fn built() -> vmm::AsBuilt {
@@ -37,7 +37,11 @@ fn asked_back(name: &str) -> usize {
 async fn a_machine_the_other_worker_does_not_run_is_asked_back_and_runs_on_here() {
     let name = "prepared-never-runs-back";
     let handed = hand_over_ending(name, Some(built()), "worker-0").await;
-    assert_eq!(asked_back(name), 1, "asked back once");
+    assert_eq!(
+        asked_back(name),
+        1,
+        "asked back once, under the second rules"
+    );
     assert_eq!(
         handed.phases,
         vec![i32::from(machine::Phase::Running)],
@@ -126,4 +130,26 @@ async fn a_machine_brought_back_while_it_is_sent_again_is_sent_no_more_and_runs_
         "brought back by the cluster, not asked by this worker"
     );
     assert_eq!(handed.phases, vec![i32::from(machine::Phase::Running)]);
+}
+
+/// Under the first rules, which know no bringing back, a machine the other
+/// worker does not run is not asked back, nor is that worker asked whether
+/// it runs it (which it would keep to): it is held still here, as by the
+/// build before, until the other worker runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn under_the_first_rules_a_machine_is_never_asked_back_and_is_held_until_it_runs_there() {
+    let name = "prepared-never-runs-back-rules-one";
+    let handed = hand_over_ending(name, Some(built()), "worker-1").await;
+    assert_eq!(asked_back(name), 0, "not asked back");
+    assert!(
+        !RUNS_ASKED.lock().unwrap().iter().any(|asked| asked == name),
+        "the other worker is not asked whether it runs it, so it promises nothing"
+    );
+    let kept = handed.kept.expect("what worker-0 kept of it");
+    assert_eq!(
+        kept.held,
+        vec![i32::from(machine::Phase::Paused)],
+        "held still here"
+    );
+    assert!(kept.ended, "and given up once worker-1 runs it");
 }

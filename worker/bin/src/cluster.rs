@@ -248,6 +248,12 @@ pub trait Cluster: Send + Sync + 'static {
         None
     }
 
+    /// The rules this worker's view of the cluster applies changes by: a
+    /// machine on its way can be brought back only from the second on.
+    fn rules(&self) -> u32 {
+        1
+    }
+
     /// Whether `worker` runs `machine`, as it answers (Reach.Runs): none
     /// when it cannot tell or does not answer.
     fn runs_there(
@@ -301,6 +307,9 @@ pub struct Local {
     registered: Mutex<Vec<Change>>,
     #[cfg(test)]
     held: Mutex<Option<String>>,
+    /// The rules a test's cluster applies: the second unless it says.
+    #[cfg(test)]
+    rules: std::sync::atomic::AtomicU32,
 }
 
 impl Local {
@@ -326,7 +335,15 @@ impl Local {
             registered: Mutex::default(),
             #[cfg(test)]
             held: Mutex::default(),
+            #[cfg(test)]
+            rules: std::sync::atomic::AtomicU32::new(2),
         })
+    }
+
+    /// Has the cluster apply the rules `rules`.
+    #[cfg(test)]
+    pub fn set_rules(&self, rules: u32) {
+        self.rules.store(rules, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Holds this worker up for `why`, or lets it follow again.
@@ -372,6 +389,7 @@ impl Local {
             stayed: Mutex::default(),
             registered: Mutex::default(),
             held: Mutex::default(),
+            rules: std::sync::atomic::AtomicU32::new(2),
         }
     }
 
@@ -433,6 +451,11 @@ impl Cluster for Local {
     #[cfg(test)]
     fn held(&self) -> Option<String> {
         self.held.lock().expect("the hold is not poisoned").clone()
+    }
+
+    #[cfg(test)]
+    fn rules(&self) -> u32 {
+        self.rules.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn changes(&self) -> watch::Receiver<u64> {

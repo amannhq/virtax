@@ -903,6 +903,11 @@ pub(super) enum Back {
 /// Asks `to` whether it runs `id`, and only when it says it does not (which
 /// it then keeps to), asks the cluster to have the machine back.
 pub(super) async fn ask_back<C: Cluster>(cluster: &C, id: &MachineId, to: &NodeName) -> Back {
+    let rules = cluster.rules();
+    if rules < 2 {
+        tracing::info!(%id, %to, rules, "the cluster's rules know no bringing back: the machine is not asked back, and stays held still here as before");
+        return Back::NotAsked;
+    }
     match cluster.runs_there(to, id).await {
         Some(false) => {}
         Some(true) => {

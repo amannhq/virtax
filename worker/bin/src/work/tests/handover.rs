@@ -6,6 +6,9 @@ pub(super) struct Peered {
     pub(super) peer: PathBuf,
 }
 
+/// Every machine whose destination the source asked whether it runs it.
+pub(super) static RUNS_ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// Every machine the source asked the cluster to have back, in order.
 pub(super) static BROUGHT_BACK: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -43,7 +46,12 @@ impl Cluster for Peered {
         self.held_view().map(|(why, _)| why)
     }
 
+    fn rules(&self) -> u32 {
+        self.local.rules()
+    }
+
     async fn runs_there(&self, _worker: &NodeName, machine: &MachineId) -> Option<bool> {
+        RUNS_ASKED.lock().unwrap().push(machine.0.clone());
         if machine.0.contains("-runs-there") {
             return Some(true);
         }
@@ -334,6 +342,9 @@ pub(super) async fn hand_over_shaped(
             .await
         })
     };
+    if name.contains("-rules-one") {
+        local.set_rules(1);
+    }
     let comings = Arc::new(Mutex::new(Vec::<crate::proto::Coming>::new()));
     let expected = Arc::new(Mutex::new(Vec::<Option<vmm::AsBuilt>>::new()));
     let redirects = Arc::new(Mutex::new(Vec::new()));
