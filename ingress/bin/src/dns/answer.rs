@@ -36,7 +36,7 @@ pub fn answer(authority: &Authority, asked: &LowerName, kind: RecordType) -> Ans
         match zone.node(&name) {
             None => {
                 found.code = ResponseCode::NXDomain;
-                found.authorities.push(zone.soa().clone());
+                found.authorities.push(zone.negative().clone());
                 break;
             }
             Some(Node::Alias { record, target }) => {
@@ -54,7 +54,7 @@ pub fn answer(authority: &Authority, asked: &LowerName, kind: RecordType) -> Ans
             Some(Node::Data(records)) => {
                 let chosen = chosen(&records, kind);
                 match chosen.as_slice() {
-                    [] => found.authorities.push(zone.soa().clone()),
+                    [] => found.authorities.push(zone.negative().clone()),
                     _ => {
                         found.additionals.extend(
                             chosen
@@ -194,6 +194,25 @@ mod tests {
         let found = found(ask("nope.example.test.", RecordType::A));
         assert_eq!(found.code, ResponseCode::NXDomain);
         assert_eq!(kinds(&found.authorities), vec![RecordType::SOA]);
+    }
+
+    #[test]
+    fn a_negative_answer_is_kept_by_resolvers_for_five_seconds_at_most() {
+        for found in [
+            found(ask("nope.example.test.", RecordType::A)),
+            found(ask("mail.example.test.", RecordType::TXT)),
+        ] {
+            let [soa] = found.authorities.as_slice() else {
+                panic!("one soa in the authority section");
+            };
+            let RData::SOA(data) = &soa.data else {
+                panic!("not an soa");
+            };
+            assert_eq!(soa.ttl, 5);
+            assert_eq!(data.minimum, 5);
+        }
+        let apex = found(ask("example.test.", RecordType::SOA));
+        assert_eq!(apex.answers[0].ttl, 300, "the zone's own soa keeps its ttl");
     }
 
     #[test]
