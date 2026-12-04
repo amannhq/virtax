@@ -1252,15 +1252,13 @@ worker_preflight() {
     argv=$(systemctl show -p ExecStart --value "virtax-storage-$host" | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//')
     file=$(grep -o -- '--config [^ ]*' <<<"$argv" | cut -d' ' -f2)
     [ -z "$file" ] || config_checked "$host storage server $file" "$new/virtax-worker" check-config --config "$file" --as storage || exit 1
-    if [ -n "$module" ]; then
-        local regions
-        regions=$(python3 -c '
-import fcntl, os, struct
-fd = os.open("/dev/virtax-control", os.O_RDWR)
-buf = bytearray(40)
-fcntl.ioctl(fd, (3 << 30) | (40 << 16) | (ord("x") << 8) | 12, buf, True)
-print(struct.unpack("<5Q", buf)[4])')
-        [ "$regions" = 0 ] || { echo "the host module on $host holds $regions regions: it is not swapped" >&2; exit 1; }
+    # A module change unloads the module: before anything is stopped or
+    # replaced, it must hold nothing (the look on the host, else the
+    # build's). Refused here, nothing has changed.
+    if [ -n "$module" ] && ! cmp -s "$new/virtax_host.ko" "$node_dir/bin/virtax_host.ko"; then
+        local look=$node_dir/bin/virtax-module-look
+        [ -x "$look" ] || look=$new/virtax-module-look
+        module_holds "$look" || { echo "REFUSED on $host: its host module would be unloaded and holds what is above; nothing is changed" >&2; exit 1; }
     fi
     echo "preflight on $host: $new verifies; libraries kept: $(cd "$node_dir/bin/assets/init" && ls -d [0-9a-f]* | cut -c1-12 | tr '\n' ' ')"
 }
@@ -1372,16 +1370,25 @@ print(struct.unpack("<5Q", buf)[4])' 2>/dev/null || echo 0)
     echo "$host is down: both units stopped, no vmm left; the units are kept in $keep"
 }
 
-# On a worker: what the loaded host module holds, as virtax-module-look's
-# `held` says it (one line of JSON), from BIN; answers 0 when it holds
-# nothing a module change could lose (put_away, regions and layers all 0),
-# 1 when it holds something, 2 when it cannot be told. The look calls only
-# `held` (control ioctl 12, the same since ABI 1) and reads the module's
-# abi parameter, so a look of any build tells any loaded module's.
+# On a worker: what the loaded host module holds, as the virtax-module-look
+# LOOK says it with `held` (one line of JSON), or, with no LOOK, as control
+# ioctl 12 itself answers; 0 when it holds nothing a module change could lose
+# (put_away, regions and layers all 0), 1 when it holds something, 2 when it
+# cannot be told. `held` (ioctl 12) is the same since ABI 1, so a look of any
+# build tells any loaded module's.
 module_holds() {
-    local bin=$1 held
-    [ -x "$bin/virtax-module-look" ] || { echo "no virtax-module-look in $bin to tell what the host module holds"; return 2; }
-    held=$("$bin/virtax-module-look" held 2>&1) || { echo "virtax-module-look held failed: ${held:0:300}"; return 2; }
+    local look=$1 held
+    if [ -x "$look" ]; then
+        held=$("$look" held 2>&1) || { echo "$look held failed: ${held:0:300}"; return 2; }
+    else
+        held=$(python3 -c '
+import fcntl, json, os, struct
+fd = os.open("/dev/virtax-control", os.O_RDWR)
+buf = bytearray(40)
+fcntl.ioctl(fd, (3 << 30) | (40 << 16) | (ord("x") << 8) | 12, buf, True)
+in_memory, put_away, room, layers, regions = struct.unpack("<5Q", buf)
+print(json.dumps({"in_memory": in_memory, "put_away": put_away, "room": room, "layers": layers, "regions": regions}))' 2>&1) || { echo "the host module's held does not read: ${held:0:300}"; return 2; }
+    fi
     echo "the host module holds: $held"
     python3 -c 'import json, sys; held = json.loads(sys.argv[1]); sys.exit(0 if (held["put_away"], held["regions"], held["layers"]) == (0, 0, 0) else 1)' "$held"
 }
@@ -1422,10 +1429,10 @@ worker_swap() {
         # programs run again (the module is not touched), and a drained
         # worker stays drained for a person to look at.
         local holds=0
-        module_holds "$bin" || holds=$?
+        module_holds "$bin/virtax-module-look" || holds=$?
         if [ "$holds" != 0 ]; then
-            echo "REFUSED on $host: the host module is not unloaded (above); its old programs are put back and started again, and the worker stays as it was left (drained, if it was), for a person" >&2
-            worker_restore "$host" "$node_dir" "$sha" >&2 || echo "putting $host's old programs back failed too (above)" >&2
+            echo "REFUSED on $host: the host module is not unloaded (above); its old programs are put back and started again, no vmm signalled, and the worker stays as it was left (drained, if it was), for a person" >&2
+            worker_restore "$host" "$node_dir" "$sha" quiet >&2 || echo "putting $host's old programs back failed too (above)" >&2
             exit 1
         fi
         rmmod virtax_host
@@ -1580,9 +1587,11 @@ worker_up() {
 }
 
 # Puts back what worker_swap replaced (the programs, and the module when it
-# was swapped) and starts the units again with the arguments they had.
+# was swapped) and starts the units again with the arguments they had. Any
+# vmm left is sent TERM first, unless QUIET (a refused swap's put-back, which
+# signals nothing).
 worker_restore() {
-    local host=$1 node_dir=$2 sha=$3
+    local host=$1 node_dir=$2 sha=$3 quiet=${4:-}
     set -euo pipefail
     local bin=$node_dir/bin kept
     kept=$(find "$bin" -maxdepth 1 -name "before-$sha-*" -type d | sort | tail -n 1)
@@ -1590,14 +1599,16 @@ worker_restore() {
     systemctl stop "virtax-worker-$host" 2>/dev/null || :
     systemctl stop "virtax-storage-$host" 2>/dev/null || :
     local name pid
-    for pid in $(pids_named virtax-vmm); do kill -TERM "$pid" 2>/dev/null || :; done
+    if [ -z "$quiet" ]; then
+        for pid in $(pids_named virtax-vmm); do kill -TERM "$pid" 2>/dev/null || :; done
+    fi
     for name in virtax-worker virtax-vmm guest-bzImage firmware.fd; do
         cp -a "$kept/$name" "$bin/$name.restore" && mv "$bin/$name.restore" "$bin/$name"
     done
     [ ! -e "$kept/node.toml" ] || cp -a "$kept/node.toml" "$node_dir/run/$host/worker/node.toml"
     if ! cmp -s "$kept/virtax_host.ko" "$bin/virtax_host.ko"; then
         # A put-back is never refused: what the module holds is only said.
-        module_holds "$bin" || echo "putting $host's module back with that held (above)"
+        module_holds "$bin/virtax-module-look" || echo "putting $host's module back with that held (above)"
         rmmod virtax_host
         cp -a "$kept/virtax_host.ko" "$bin/virtax_host.ko"
         insmod "$bin/virtax_host.ko"
