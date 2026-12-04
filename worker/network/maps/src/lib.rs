@@ -8,6 +8,11 @@ pub const GENEVE_PORT: u16 = 6082;
 /// all use this one value.
 pub const MTU: u16 = 1450;
 
+/// The largest TCP segment a machine sends on its own net: its IP packets
+/// less the IP and TCP headers. A cap on what callers offer at or above it
+/// changes nothing a machine sends, so none is set.
+pub const LARGEST_SEGMENT: u16 = MTU - 40;
+
 pub const PIN_DIRECTORY: &str = "/sys/fs/bpf/virtax-net";
 
 pub type Address = [u8; 4];
@@ -236,6 +241,9 @@ pub mod names {
     /// On an ingress node: the public ports whose answers leave from the
     /// workers.
     pub const FROM_WORKER: &str = "VIRTAX_FROM_WORKER";
+    /// On an ingress node: the largest TCP segment a caller may offer the
+    /// machine behind each public port that caps it, in bytes.
+    pub const SEGMENTS: &str = "VIRTAX_SEGMENTS";
     /// On a worker: for each caller of a public port whose answers leave
     /// from the workers, the public address and port its answers leave under.
     pub const ANSWERS: &str = "VIRTAX_ANSWERS";

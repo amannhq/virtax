@@ -21,6 +21,9 @@ pub struct Settings {
     /// worker: a worker sends answers out under no other public address, and
     /// an ingress node asks it to only for public ports in them.
     pub answered_from: Vec<Block>,
+    /// Each block of this node's ranges for ports, with the largest TCP
+    /// segment a caller may offer a machine through its public ports.
+    pub largest_segments: Vec<(Block, u16)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

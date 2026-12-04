@@ -202,6 +202,26 @@ pub(crate) fn from_worker(
         .collect()
 }
 
+/// The largest TCP segment a caller may offer through each public port of
+/// `routes`: the cap of the first block of `caps` its address lies in, kept
+/// only where it is below what a machine sends anyway.
+pub(crate) fn segments(
+    routes: &[PublicRoute],
+    caps: &[(Block, u16)],
+) -> HashMap<maps::PortKey, u16> {
+    routes
+        .iter()
+        .filter(|route| route.protocol == Transport::Tcp)
+        .filter_map(|route| {
+            let (_, cap) = caps
+                .iter()
+                .find(|(block, _)| block.contains(route.address))?;
+            (*cap < maps::LARGEST_SEGMENT)
+                .then(|| (port_key(route.address, route.port, route.protocol), *cap))
+        })
+        .collect()
+}
+
 pub(crate) fn back(under: SocketAddrV4) -> maps::Back {
     maps::Back {
         address: under.ip().octets(),

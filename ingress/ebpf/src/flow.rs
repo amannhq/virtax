@@ -182,6 +182,86 @@ impl Flow {
     }
 }
 
+/// Where the TCP header's length, in words, lies; its flags follow.
+const TCP_LENGTH: usize = 12;
+const SYN: u8 = 0x02;
+const ACK: u8 = 0x10;
+const OPTIONS: usize = 20;
+const LONGEST_OPTIONS: usize = 40;
+const END_OF_OPTIONS: u8 = 0;
+const NO_OPERATION: u8 = 1;
+const SEGMENT_SIZE: u8 = 2;
+const SEGMENT_SIZE_LENGTH: u8 = 4;
+
+impl Flow {
+    /// Lowers the largest segment a caller's opening of a TCP connection
+    /// offers to `cap` when it offers more, its checksum kept right. Any
+    /// other packet, and an opening that offers no largest segment, is left
+    /// as it is.
+    pub fn cap_segment(&self, ctx: &TcContext, cap: u16) -> Result<(), ()> {
+        if !matches!(self.transport, Transport::Tcp) {
+            return Ok(());
+        }
+        let Ok([length, flags]) = ctx.load::<[u8; 2]>(self.start + TCP_LENGTH) else {
+            return Ok(());
+        };
+        if flags & (SYN | ACK) != SYN {
+            return Ok(());
+        }
+        let options = (usize::from(length >> 4) * 4)
+            .saturating_sub(OPTIONS)
+            .min(LONGEST_OPTIONS);
+        let mut at = 0;
+        let mut steps = 0;
+        while steps < LONGEST_OPTIONS && at < options {
+            steps += 1;
+            let offset = self.start + OPTIONS + at;
+            let Ok(kind) = ctx.load::<u8>(offset) else {
+                return Ok(());
+            };
+            match kind {
+                END_OF_OPTIONS => return Ok(()),
+                NO_OPERATION => {
+                    at += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            let Ok(length) = ctx.load::<u8>(offset + 1) else {
+                return Ok(());
+            };
+            if kind == SEGMENT_SIZE && length == SEGMENT_SIZE_LENGTH {
+                let Ok(offered) = ctx.load::<[u8; 2]>(offset + 2) else {
+                    return Ok(());
+                };
+                if u16::from_be_bytes(offered) <= cap {
+                    return Ok(());
+                }
+                let capped = cap.to_be_bytes();
+                // The checksum sums the header in two-byte words: an offer at
+                // an odd place straddles two, as its bytes swapped would lie.
+                let (old, new) = match at % 2 {
+                    0 => (offered, capped),
+                    _ => ([offered[1], offered[0]], [capped[1], capped[0]]),
+                };
+                ctx.l4_csum_replace(
+                    self.start + TCP_CHECKSUM,
+                    u64::from(u16::from_ne_bytes(old)),
+                    u64::from(u16::from_ne_bytes(new)),
+                    PORT_SIZE,
+                )
+                .map_err(|_| ())?;
+                return ctx.store(offset + 2, &capped, 0).map_err(|_| ());
+            }
+            if length < 2 {
+                return Ok(());
+            }
+            at += usize::from(length);
+        }
+        Ok(())
+    }
+}
+
 pub const fn flow_key(machine: Point, caller: Point, transport: Transport) -> FlowKey {
     FlowKey {
         machine: machine.address,

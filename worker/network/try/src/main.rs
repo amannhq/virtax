@@ -169,6 +169,7 @@ fn settings(host: &Host) -> anyhow::Result<Settings> {
             .into_iter()
             .collect(),
         answered_from: Vec::new(),
+        largest_segments: Vec::new(),
     })
 }
 

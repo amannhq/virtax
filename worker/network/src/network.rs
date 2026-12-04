@@ -26,7 +26,7 @@ use crate::{
 pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
 
-const MAPS: [&str; 17] = [
+const MAPS: [&str; 18] = [
     names::NETS,
     names::TAPS,
     names::HOSTS,
@@ -44,6 +44,7 @@ const MAPS: [&str; 17] = [
     names::ANSWERS,
     names::ANSWERED_FROM,
     names::FROM_WORKER,
+    names::SEGMENTS,
 ];
 const GONE: [&str; 2] = ["VIRTAX_REPLIES", "VIRTAX_BACK"];
 pub(crate) const TAPS: &str = "taps";
@@ -504,6 +505,8 @@ impl Network {
         if let Some(edge) = &mut self.edge {
             let from_worker = entries::from_worker(&routes.public, &self.settings.answered_from);
             bring(edge, names::FROM_WORKER, &from_worker, entries::always)?;
+            let segments = entries::segments(&routes.public, &self.settings.largest_segments);
+            bring(edge, names::SEGMENTS, &segments, entries::always)?;
             bring(edge, names::PUBLIC, &public, entries::always)?;
         }
 

@@ -59,6 +59,13 @@ pub const CALLERS: Block = Block {
     mask: [255, 255, 255, 0],
 };
 
+/// The map of the caps on the largest segment, named as the programs name
+/// it: a build before the cap does not have it.
+const SEGMENTS: &str = "VIRTAX_SEGMENTS";
+
+/// The largest segment a range that says nothing lets a caller offer.
+pub const DEFAULT_SEGMENT: u16 = 1360;
+
 const UNTOUCHED: Trace = Trace {
     action: u32::MAX,
     ifindex: u32::MAX,
@@ -381,6 +388,42 @@ impl Bench {
                 .insert(&port_key(address, port, transport), &public(to, from), 0)
                 .expect("public port");
         }
+        self.cap_segments(DEFAULT_SEGMENT);
+    }
+
+    /// Caps the largest segment callers offer through every TCP public port
+    /// at `cap`, as a node does for a range that says nothing (1360), when
+    /// the programs have the map: a build before the cap has none.
+    pub fn cap_segments(&mut self, cap: u16) {
+        let Some(map) = self.edge.map_mut(SEGMENTS) else {
+            return;
+        };
+        let mut caps: HashMap<&mut MapData, PortKey, u16> =
+            HashMap::try_from(map).expect("the map is a hash");
+        for (address, port) in [
+            (PUBLIC, GUARDED_PORT),
+            (PUBLIC, OPEN_PORT),
+            (PUBLIC, SAME_TARGET_PORT),
+            (PUBLIC, LOCAL_PORT),
+            (OTHER_PUBLIC, GUARDED_PORT),
+        ] {
+            caps.insert(&port_key(address, port, protocol::TCP), &cap, 0)
+                .expect("a cap");
+        }
+    }
+
+    /// Takes every cap away, as a node does for a range whose cap changes
+    /// nothing.
+    pub fn uncap_segments(&mut self) {
+        let Some(map) = self.edge.map_mut(SEGMENTS) else {
+            return;
+        };
+        let mut caps: HashMap<&mut MapData, PortKey, u16> =
+            HashMap::try_from(map).expect("the map is a hash");
+        let keys: Vec<PortKey> = caps.keys().collect::<Result<_, _>>().expect("the keys");
+        for key in keys {
+            caps.remove(&key).expect("removed");
+        }
     }
 
     pub fn run(&mut self, program: Program, packet: &[u8], context: &SkBuff) -> Run {
@@ -679,6 +722,54 @@ pub fn ip_frame(
     frame.extend_from_slice(&ip);
     frame.extend_from_slice(segment);
     frame
+}
+
+/// A caller's opening of a TCP connection from `from` to `to`, its flags
+/// `flags`, carrying the TCP options `options` (padded to whole words).
+pub fn opening(from: (Address, u16), to: (Address, u16), flags: u8, options: &[u8]) -> Vec<u8> {
+    let mut options = options.to_vec();
+    while !options.len().is_multiple_of(4) {
+        options.push(0);
+    }
+    let words = u8::try_from((20 + options.len()) / 4).expect("a header length");
+    let mut segment = Vec::new();
+    segment.extend_from_slice(&from.1.to_be_bytes());
+    segment.extend_from_slice(&to.1.to_be_bytes());
+    segment.extend_from_slice(&[
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        words << 4,
+        flags,
+        0xff,
+        0xff,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    segment.extend_from_slice(&options);
+    let checksum = !transport_sum(from.0, to.0, protocol::TCP, &segment);
+    segment[16..18].copy_from_slice(&checksum.to_be_bytes());
+    ip_frame(
+        (CALLER_HARDWARE, CARD_HARDWARE),
+        protocol::TCP,
+        from.0,
+        to.0,
+        &segment,
+        &Shape::default(),
+    )
+}
+
+/// The TCP option that offers `bytes` as the largest segment.
+pub fn largest_segment(bytes: u16) -> [u8; 4] {
+    let [high, low] = bytes.to_be_bytes();
+    [2, 4, high, low]
 }
 
 /// An ICMP echo request from `source` to `destination`.
