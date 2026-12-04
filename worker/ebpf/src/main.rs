@@ -5,6 +5,7 @@
     reason = "aya's program macros hand the kernel's context pointer to a safe function"
 )]
 
+mod answer;
 mod arp;
 mod decision;
 mod deliver;

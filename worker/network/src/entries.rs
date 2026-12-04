@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use virtax_network_maps::{self as maps, MOST_BLOCKS, MOST_RULES};
 
@@ -163,6 +163,51 @@ pub(crate) fn public(route: &PublicRoute) -> Result<maps::Public, Error> {
         }
     }
     Ok(entry)
+}
+
+/// `given` as the programs read blocks; none when there are more than they
+/// hold.
+pub(crate) fn blocks(given: &[Block]) -> Option<maps::Blocks> {
+    let count = u8::try_from(given.len())
+        .ok()
+        .filter(|_| given.len() <= MOST_BLOCKS)?;
+    let mut blocks = maps::Blocks {
+        count,
+        _pad: [0; 3],
+        blocks: [maps::Block {
+            address: [0; 4],
+            mask: [0; 4],
+        }; MOST_BLOCKS],
+    };
+    for (slot, given) in blocks.blocks.iter_mut().zip(given) {
+        *slot = block(*given);
+    }
+    Some(blocks)
+}
+
+/// The public ports whose answers leave from the worker: those of `routes`
+/// at an address in `answered_from`.
+pub(crate) fn from_worker(
+    routes: &[PublicRoute],
+    answered_from: &[Block],
+) -> HashMap<maps::PortKey, u8> {
+    routes
+        .iter()
+        .filter(|route| {
+            answered_from
+                .iter()
+                .any(|block| block.contains(route.address))
+        })
+        .map(|route| (port_key(route.address, route.port, route.protocol), 1))
+        .collect()
+}
+
+pub(crate) fn back(under: SocketAddrV4) -> maps::Back {
+    maps::Back {
+        address: under.ip().octets(),
+        port: under.port().to_be_bytes(),
+        _pad: [0; 2],
+    }
 }
 
 pub(crate) fn public_ports(

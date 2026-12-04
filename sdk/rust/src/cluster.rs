@@ -31,8 +31,10 @@ pub struct Waiting {
 pub struct Raise {
     /// The newest rules that the build of some node applies.
     pub to: u32,
-    /// The nodes that cannot apply those rules, or have not said that they can.
+    /// The nodes that cannot apply those rules, or have not said that they can; none when every node can.
     pub waits_for: Vec<Waiting>,
+    /// When the leader raises the rules: there once no node holds the raise back.
+    pub due: Option<std::time::SystemTime>,
 }
 
 /// Which build the cluster runs, and which rules it applies changes by.
@@ -45,7 +47,8 @@ pub struct Version {
     pub differing: Vec<String>,
     /// The rules the cluster applies changes by now.
     pub rules: u32,
-    /// There while some node's build applies newer rules than the agreed ones and others hold the raise back.
+    /// There while some node's build applies newer rules than the agreed ones: with the nodes that hold the raise
+    /// back, or, when none does, with when it is due.
     pub raise: Option<Raise>,
 }
 
@@ -72,6 +75,7 @@ impl Version {
                         applies: one.applies.map(applies),
                     })
                     .collect(),
+                due: crate::wire::time(raise.due.as_ref()),
             }),
         }
     }
@@ -117,6 +121,7 @@ mod tests {
                         applies: None,
                     },
                 ],
+                due: None,
             }),
         });
         assert_eq!(
@@ -133,6 +138,7 @@ mod tests {
                         applies: None,
                     },
                 ],
+                due: None,
             })
         );
     }

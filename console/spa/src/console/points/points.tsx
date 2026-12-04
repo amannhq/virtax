@@ -12,6 +12,7 @@ import { api } from "../console";
 import { Behind, useKept } from "../current";
 import { about } from "../about";
 import { listed } from "../disks/listed";
+import { machineCalledOrRemoved, useMachineNames } from "../ingress/machine-name";
 import { PointMark } from "../marks";
 import { go, type Place } from "../places";
 import { called, seen, shortened } from "../words";
@@ -29,11 +30,12 @@ export function Points({ place }: { place: Extract<Place, { at: "points" }> }) {
     [of, JSON.stringify(narrowing.labels), narrowing.tags.join("\n")],
   );
   const listing = useKept(() => api.machine.list({}), about.machine, []);
+  useMachineNames();
   const machines: Placed[] = listing.state === "ready" ? listing.value.machines : [];
   const machine = (id: MachineId): string => {
     const found = machines.find((one) => one.id === id);
     if (found) return called(found, id);
-    return listing.state === "ready" ? `${shortened(id)} removed` : shortened(id);
+    return listing.state === "ready" ? machineCalledOrRemoved(id) : shortened(id);
   };
 
   return (

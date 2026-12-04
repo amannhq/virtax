@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""The nightly's first stage: staging is fit to be tested. If it fails, the runner skips every other stage.
+
+Checks: every node alive and serving, the control node leading; one build on every node; the rules agreed (the
+cluster's rules within what every node applies); every worker taking machines; the workers readable from here
+(ssh, sudo -n, their worker.log found from their unit); no machine in trouble that the run did not make (its phase
+not the one wanted, or waiting, seen twice 15 s apart); nothing left labelled virtax.test=nightly-* by an earlier
+run (anything found is removed by that label, and said). It makes nothing.
+
+result.json's "staging": the build's commit (short), the cluster's build, its rules, each node's name, role and
+build, and how many machines were there before.
+
+    preflight --out DIR --budget SECONDS --run RUN
+    preflight --cleanup --run RUN          (it makes nothing: nothing to clean)
+"""
+
+import sys
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nightly  # noqa: E402
+
+TROUBLE_AGAIN = 15
+
+
+def troubled(machines):
+    """Machines whose phase is not the one wanted, or that wait: {id: "name: why"}."""
+    found = {}
+    for machine in machines:
+        why = []
+        if machine.get("wanted") and machine.get("phase") != machine.get("wanted"):
+            why.append(f"{machine.get('phase')} where {machine.get('wanted')} is wanted")
+        if machine.get("waiting"):
+            why.append(f"waiting for {machine.get('waiting')}")
+        if why:
+            found[machine.get("id")] = f"{machine.get('name') or machine.get('id')} ({machine.get('id')}): {', '.join(why)}"
+    return found
+
+
+def body(stage):
+    ok, nodes, _ = stage.vx("node", "list", timeout=60)
+    if not ok or not isinstance(nodes, dict):
+        raise nightly.Failed(f"the nodes cannot be listed: {nodes}")
+    ok, version, _ = stage.vx("cluster", "version", timeout=60)
+    if not ok or not isinstance(version, dict):
+        raise nightly.Failed(f"the cluster's version cannot be read: {version}")
+    controls = nodes.get("controls") or []
+    members = nodes.get("members") or []
+    everyone = controls + members
+
+    leader = nodes.get("leader")
+    stage.check("a control node leads", bool(leader) and leader in [c.get("name") for c in controls],
+                f"leader {leader or 'none'}")
+    sick = [f"{m.get('name')} is {m.get('health')}, {m.get('membership')}" for m in members
+            if m.get("health") != "alive" or m.get("membership") != "serving"]
+    stage.check("every node alive and serving", not sick and bool(members),
+                "; ".join(sick) or f"{len(members)} members alive and serving")
+    workers = [m for m in members if m.get("kind") == "worker"]
+    excluded = [f"{w.get('name')} is {w.get('placement')}" for w in workers if w.get("placement") != "included"]
+    stage.check("every worker takes machines", not excluded and len(workers) >= 2,
+                "; ".join(excluded) or f"{len(workers)} workers included")
+
+    builds = sorted({n.get("build") for n in everyone})
+    differing = version.get("differing") or []
+    stage.check("one build on every node", len(builds) == 1 and not differing,
+                f"builds {', '.join(map(str, builds))}" + (f"; differing {differing}" if differing else ""))
+
+    rules = version.get("rules")
+    applies = {}
+    for node in everyone:
+        ok, got, _ = stage.vx("node", "get", node.get("name"), timeout=60)
+        applies[node.get("name")] = (got.get("applies") if ok and isinstance(got, dict) else None)
+    outside = [f"{name} applies {a.get('from')}-{a.get('to')}" if a else f"{name} says no rules"
+               for name, a in applies.items()
+               if not a or rules is None or not (a.get("from", 0) <= rules <= a.get("to", 0))]
+    stage.check("the rules agreed", rules is not None and not outside,
+                "; ".join(outside) or f"rules {rules}, within what every node applies")
+
+    unread = []
+    for worker in [w.get("name") for w in workers]:
+        status, _, err = nightly.ssh(worker, "sudo -n true", timeout=30)
+        if status != 0:
+            unread.append(f"{worker}: ssh with sudo -n does not work ({err.strip()[:200]})")
+        elif not nightly.worker_log(worker):
+            unread.append(f"{worker}: its worker.log is not found from its unit")
+    stage.check("the workers can be read", not unread, "; ".join(unread) or "ssh, sudo -n and worker.log on each")
+
+    left = []
+    for kind in nightly.KINDS:
+        for thing in stage.listed(kind):
+            label = (thing.get("labels") or {}).get("virtax.test", "")
+            if label.startswith("nightly-"):
+                left.append((kind, thing.get("id"), thing.get("name", ""), label))
+    machines = stage.listed("machine")
+    not_removed = []
+    for kind, ident, name, label in sorted(left, key=lambda item: nightly.KINDS.index(item[0])):
+        stage.say(f"left by an earlier run ({label}): the {kind} {ident} ({name}); it is removed")
+        if not stage.remove(kind, ident):
+            not_removed.append(ident)
+    stage.left_behind.extend(not_removed)
+    stage.check("nothing left by an earlier run", not not_removed,
+                (f"{len(left)} things labelled virtax.test=nightly-* were left and are removed"
+                 if left else "nothing labelled virtax.test=nightly-*")
+                + (f"; not removed: {' '.join(not_removed)}" if not_removed else ""))
+
+    theirs = [m for m in machines if not (m.get("labels") or {}).get("virtax.test", "").startswith("nightly-")]
+    before = len(theirs)
+    first = troubled(theirs)
+    if first:
+        time.sleep(TROUBLE_AGAIN)
+        again = troubled(stage.listed("machine"))
+        still = [again[ident] for ident in first if ident in again]
+    else:
+        still = []
+    stage.check("no machine in trouble", not still,
+                "; ".join(still) or f"{len(theirs)} machines, each in the phase wanted")
+
+    roles = {n.get("name"): n.get("kind") for n in everyone}
+    staging = {
+        "build": stage.sha[:8] if stage.sha else "unknown",
+        "cluster_build": builds[0] if len(builds) == 1 else "+".join(map(str, builds)),
+        "rules": rules,
+        "nodes": [{"name": n.get("name"), "role": roles.get(n.get("name")), "build": n.get("build")}
+                  for n in everyone],
+        "machines": before,
+    }
+    stage.figure("machines_before", before, "machines", "lower")
+    stage.notes.append(f"Staging runs {staging['build']} (cluster build {staging['cluster_build']}, rules {rules}) "
+                       f"on {len(everyone)} nodes, with {before} machines before the run.")
+    if not stage.sha:
+        stage.notes.append("The control's binary matches no build kept on ctl-0, so the commit is unknown.")
+    return {"staging": staging}
+
+
+if __name__ == "__main__":
+    nightly.main("preflight", 60, body)

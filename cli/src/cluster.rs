@@ -642,7 +642,32 @@ fn version(answer: &api::VersionAnswer) -> View {
         "It applies changes by rules {}.",
         answer.rules.max(1)
     )));
-    if let Some(raise) = &answer.raise {
+    if let Some(raise) = &answer.raise
+        && let Some(due) = &raise.due
+    {
+        let due = jiff::Timestamp::new(due.seconds, due.nanos.max(0))
+            .map(shown::when)
+            .unwrap_or_default();
+        lines.push(View::Text(format!(
+            "Every node can apply rules {}. They are raised at {due}, and from then on no node can be given a build that applies only rules {}.",
+            raise.to,
+            answer.rules.max(1)
+        )));
+    }
+    if let Some(raise) = &answer.raise
+        && raise.due.is_none()
+        && raise.waits_for.is_empty()
+    {
+        lines.push(View::Text(format!(
+            "Every node can apply rules {}. They are raised once the leader's wait is over; the leader could not be asked.",
+            raise.to
+        )));
+    }
+    if let Some(raise) = answer
+        .raise
+        .as_ref()
+        .filter(|raise| !raise.waits_for.is_empty())
+    {
         let waiting: Vec<String> = raise
             .waits_for
             .iter()

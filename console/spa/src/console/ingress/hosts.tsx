@@ -37,7 +37,7 @@ export function useListed<P extends Place>(place: P, by: string, cleared?: Parti
 }
 
 export function pointsAt(host: Host): string {
-  return host.to ? `${machineCalled(host.to.machine)} · port ${host.to.port}` : "Nothing: its machine was removed";
+  return host.to ? `${machineCalled(host.to.machine)} · port ${host.to.port}` : "Nothing: it answers as for a machine that does not answer";
 }
 
 const columns: Column<Host>[] = [

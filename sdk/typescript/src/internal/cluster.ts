@@ -161,6 +161,7 @@ export class Cluster$ implements Cluster {
                 const applies = appliesOut(one["applies"]);
                 return { node: one["node"], ...(applies ? { applies } : {}) };
               }),
+              ...(present(raise, "due") ? { due: time(raise["due"]) } : {}),
             },
           }
         : {}),

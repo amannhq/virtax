@@ -172,6 +172,7 @@ fn connections_of(mine: u32, left_behind_idle: Duration, underlay: Ipv4Addr) -> 
             .map(|n| PublicFlow {
                 flow: flow(n, maps::protocol::TCP),
                 ingress: INGRESS,
+                answers: None,
             })
             .collect(),
         outside: (0..mine)

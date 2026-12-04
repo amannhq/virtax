@@ -107,8 +107,11 @@ message VersionAnswer {
 message Raise {
   // The newest rules that the build of some node applies.
   uint32 to = 1;
-  // The nodes that cannot apply those rules, or have not said that they can.
+  // The nodes that cannot apply those rules, or have not said that they can;
+  // none when every node can.
   repeated RaiseWaitsFor waits_for = 2;
+  // When the leader raises the rules: there once no node holds the raise back.
+  google.protobuf.Timestamp due = 3;
 }
 
 message RaiseWaitsFor {

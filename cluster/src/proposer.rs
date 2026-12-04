@@ -321,6 +321,7 @@ pub struct Nodes {
     ranges: Vec<crate::configuration::RangeConfig>,
     repository: Arc<crate::Repository>,
     builds: Mutex<std::collections::HashSet<(String, String)>>,
+    raise_due: crate::RaiseDue,
 }
 
 fn parse_v4(text: &str) -> Option<(u32, u32)> {
@@ -821,6 +822,24 @@ impl nodes_server::Nodes for Nodes {
         Ok(Response::new(UsageAnswer {}))
     }
 
+    async fn raise_due(
+        &self,
+        _request: Request<crate::proto::RaiseDueRequest>,
+    ) -> Result<Response<crate::proto::RaiseDueAnswer>, Status> {
+        let due = *self
+            .raise_due
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(Response::new(crate::proto::RaiseDueAnswer {
+            to: due.map(|(to, _)| to),
+            due_ns: due.and_then(|(_, at)| {
+                at.duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|since| u64::try_from(since.as_nanos()).ok())
+            }),
+        }))
+    }
+
     async fn compact(
         &self,
         _request: Request<crate::proto::CompactRequest>,
@@ -938,6 +957,7 @@ pub(crate) fn nodes(
     said: Said,
     ranges: Vec<crate::configuration::RangeConfig>,
     repository: Arc<crate::Repository>,
+    raise_due: crate::RaiseDue,
 ) -> Nodes {
     Nodes {
         proposer,
@@ -948,6 +968,7 @@ pub(crate) fn nodes(
         ranges,
         repository,
         builds: Mutex::default(),
+        raise_due,
     }
 }
 

@@ -27,7 +27,9 @@ Address: 198.51.100.3:20000/tcp
    From: 192.0.2.0/24
 ```
 
-The machine sees the caller's own address. `vx port route` points the port at another machine, or at nothing, and `vx port release` gives it back to its range. A port whose machine is not running drops what arrives.
+`--address` and `--port` pick the outside address and port, or a span of ports to take one from (`--port 20000-20099`). The machine sees the caller's own address. `vx port route` points the port at another machine, or at nothing, and `vx port release` gives it back to its range. A port whose machine is not running, or that points at nothing, drops what arrives. When its machine is removed, the port points at nothing.
+
+A machine's answers go back through the ingress node the call came through, and leave from it. A range for ports can instead say, in the cluster's configuration, that its answers leave from the worker (`answers = "from-worker"`): the worker the machine runs on sends them out of its own card under the public port's address and port, and the ingress node carries only what arrives. The workers' network has to accept packets from the range's addresses. A worker learns a caller's public port from the packets the ingress node sends it, and only a packet that still fits the network with that note carries it: a connection whose every packet is full size never teaches the worker, and its answers go back through the ingress node, slower but whole. Either way the machine sees the caller's own address, `--from` is enforced at the ingress node, and a connection goes on when its machine moves. What a machine opens itself always leaves under its worker's address.
 
 ## SSH gateways
 
@@ -48,7 +50,7 @@ Host key: SHA256:Xq3k0mHfA2p7Lw9rT1cVb5nYz8sEuJ4dGiO6aKxRlQe
 $ ssh -p 20001 root@198.51.100.3
 ```
 
-Shells with a terminal, commands, `scp`, `sftp` and port forwarding all work. `vx gateway authorize` lets another key in, optionally only as some users inside, and `vx gateway revoke` takes a key away and ends its sessions. `vx gateway point` sends the gateway's clients to another machine. A client that signs in while the machine is stopped, paused or hibernated is told so, and the connection ends.
+Shells with a terminal, commands, `scp`, `sftp` and port forwarding all work. `vx gateway authorize` lets another key in, optionally only as some users inside, and `vx gateway revoke` takes a key away and ends its sessions. `vx gateway point` sends the gateway's clients to another machine, or nowhere, and `vx gateway allow` changes which callers it answers. A client that signs in while the machine is stopped, paused or hibernated is told so, and the connection ends. When its machine is removed, the gateway points nowhere.
 
 ## Hosts
 
@@ -63,15 +65,18 @@ $ vx host create www.example.com mch_4e2d81f6a09c4b37d512:8080
    Certificate: crt_0a6e2b8d4f193c57e1b9
           From: everyone
 PROXY protocol: no
+         Wakes: no
            DNS: in the zone zon_e4c08b2f6a1d4973d5a0
          Ready: no
 
 $ vx host wait hst_51f9d3a0c82e4b67a4d3
 ```
 
-A host has one of three modes. With `http`, the default, the ingress node ends TLS with the host's certificate, sends callers on port 80 over to HTTPS, and passes each request to the machine with the caller's address in `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`. With `tls`, it ends TLS and passes what is inside on as plain TCP. With `pass`, it reads the name the caller asks for and passes the whole connection on, and the machine ends TLS itself. With `--proxy-protocol`, each connection to the machine starts with the PROXY protocol's header, which carries the caller's address in any mode.
+A host has one of three modes. With `http`, the default, the ingress node ends TLS with the host's certificate, sends callers on port 80 over to HTTPS, and passes each request to the machine with the caller's address in `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`. With `tls`, it ends TLS and passes what is inside on as plain TCP. With `pass`, it reads the name the caller asks for and passes the whole connection on, and the machine ends TLS itself. With `--proxy-protocol`, each connection to the machine starts with the PROXY protocol's header, which carries the caller's address in any mode; `vx host proxy-protocol HOST on` or `off` changes it later.
 
-A name can be a wildcard one level deep, such as `*.preview.example.com`. Two hosts never have the same name. A host reaches its machine on the machine's first net. When the machine is not running, an `http` host answers 502, and the other modes close the connection.
+A name can be a wildcard one level deep, such as `*.preview.example.com`. Two hosts never have the same name. A host reaches its machine on the machine's first net. `vx host route` sends it to another machine or port, and `vx host allow` changes which callers it lets in. When the machine is not running, an `http` host answers 502, and the other modes close the connection. When its machine is removed, the host points at nothing (`To: nothing`), and answers the same way until it is routed again.
+
+A host made with `--wakes` wakes its machine when it is hibernated: a connection that arrives for it is held while the cluster wakes the machine, for ten seconds at most, and then passed on.
 
 A host is ready when its name resolves to the addresses for hosts and its certificate has been issued. A name in one of the cluster's [zones](#zones) resolves as soon as the host is made, once the zone has been handed to the cluster. Any other name is yours to point at the addresses for hosts, which `vx host get` shows on its `DNS` line.
 
@@ -92,6 +97,8 @@ No records.
 $ vx zone set zon_e4c08b2f6a1d4973d5a0 example.com txt 'v=spf1 -all'
 ```
 
+A record is `a`, `aaaa`, `cname`, `txt`, `mx` or `caa`, kept for 5 minutes by others unless you give `--ttl`. `vx zone set` replaces any record of the same name and kind, and `vx zone unset` removes one.
+
 You hand the domain to the cluster by adding NS records for the zone's name servers at the domain's registrar or parent zone. Until then, nothing in the zone resolves from the outside, and its hosts are not ready.
 
 ## Certificates
@@ -106,4 +113,4 @@ $ vx certificate import sto_2b7d9e04a1c64f38e5b0/cert sto_2b7d9e04a1c64f38e5b0/k
 $ vx host certify hst_51f9d3a0c82e4b67a4d3 --certificate crt_7e1a4c09b3d25f68a0c4
 ```
 
-The cluster renews what it issues before it runs out and replaces it on every ingress node without cutting a connection. An order that fails is tried again by itself an hour later. Proving a wildcard name needs DNS, so its domain has to be one of the cluster's zones.
+The cluster renews what it issues before it runs out and replaces it on every ingress node without cutting a connection. `vx certificate renew` gets one anew at once, and `vx certificate wait` waits until one is issued. An order that fails is tried again by itself an hour later. Proving a wildcard name needs DNS, so its domain has to be one of the cluster's zones.

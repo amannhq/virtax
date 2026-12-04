@@ -143,14 +143,63 @@ impl Ports {
     }
 }
 
+/// How the answers to what arrives at a range's public ports leave.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AnswersLeave {
+    /// Back, wrapped, to the ingress node that holds the address, and out
+    /// from it: as before.
+    #[default]
+    ThroughIngress,
+    /// Out through the card of the worker the machine is on, under the
+    /// public port's address and port.
+    FromWorker,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "WrittenRange")]
 pub struct RangeConfig {
     pub name: RangeName,
     pub r#use: RangeUse,
     pub blocks: Vec<AddressBlock>,
-    #[serde(default, deserialize_with = "spans")]
     pub only: Option<Vec<Ports>>,
+    /// How the answers to what arrives at its public ports leave: in a range
+    /// for ports only. A node of a build that does not know the key refuses
+    /// a configuration that has it, so it is written only once every node
+    /// runs a build that does.
+    pub answers: AnswersLeave,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WrittenRange {
+    name: RangeName,
+    r#use: RangeUse,
+    blocks: Vec<AddressBlock>,
+    #[serde(default, deserialize_with = "spans")]
+    only: Option<Vec<Ports>>,
+    #[serde(default)]
+    answers: Option<AnswersLeave>,
+}
+
+impl TryFrom<WrittenRange> for RangeConfig {
+    type Error = String;
+
+    fn try_from(written: WrittenRange) -> Result<Self, String> {
+        if written.r#use == RangeUse::Hosts && written.answers.is_some() {
+            return Err(format!(
+                "range {} is for hosts, whose answers leave from where the host listens: answers is only for a range for ports",
+                written.name.as_str()
+            ));
+        }
+        Ok(Self {
+            name: written.name,
+            r#use: written.r#use,
+            blocks: written.blocks,
+            only: written.only,
+            answers: written.answers.unwrap_or_default(),
+        })
+    }
 }
 
 fn spans<'de, D: serde::Deserializer<'de>>(into: D) -> Result<Option<Vec<Ports>>, D::Error> {
@@ -402,6 +451,11 @@ pub struct Common {
     pub dead_after: Seconds,
     #[serde(default = "an_hour")]
     pub left_behind: Seconds,
+    /// How long every node must have been able to apply newer rules, without
+    /// a break, before the leader raises the cluster's rules to them. An hour
+    /// when not given; no wait at all when zero.
+    #[serde(default = "an_hour")]
+    pub raise_after: Seconds,
     /// How long a moving machine is held still for the switch, in seconds
     /// (a fraction, such as 0.05): what the rounds aim at. 50 milliseconds
     /// when not given.
@@ -411,6 +465,16 @@ pub struct Common {
     /// span of its own. One second when not given.
     pub move_still_at_most: Option<Span>,
     pub telemetry: Option<virtax_program::telemetry::TelemetryConfig>,
+}
+
+impl Common {
+    /// The blocks of the ranges for ports whose answers leave from the worker.
+    pub fn answered_from_worker(&self) -> impl Iterator<Item = &AddressBlock> {
+        self.ranges
+            .iter()
+            .filter(|range| range.answers == AnswersLeave::FromWorker)
+            .flat_map(|range| &range.blocks)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -910,6 +974,9 @@ impl RangeConfig {
 
 #[cfg(test)]
 mod only_tests;
+
+#[cfg(test)]
+mod answers_tests;
 
 #[cfg(test)]
 mod challenges_tests;

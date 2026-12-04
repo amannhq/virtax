@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""The nightly's disk stage: how fast a machine's disk is, measured inside a machine on a data disk.
+
+One machine of alpine:3.21 (2 processors, 2 GiB) with a data disk of DATA_DISK at /data, fio installed in it from
+Alpine's packages. The same jobs every night, each on a file of FILE_SIZE, O_DIRECT, libaio:
+  sequential write and read, 1 MiB blocks, queue depth 16 (the whole file once);
+  random write and read, 4 KiB blocks, queue depth 32, for RANDOM_SECONDS each;
+  4 KiB writes each followed by an fsync, one at a time, for FSYNC_SECONDS: how long an fsync takes.
+
+Figures: write_mb_s, read_mb_s, random_write_iops, random_read_iops, fsync_ms_p99; and fsync_ms_p50.
+
+    disk --out DIR --budget SECONDS --run RUN
+    disk --cleanup --run RUN
+"""
+
+import json
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nightly  # noqa: E402
+
+IMAGE = "docker.io/library/alpine:3.21"
+DATA_DISK = "8G"
+FILE_SIZE = "2G"
+RANDOM_SECONDS = 30
+FSYNC_SECONDS = 20
+WAIT = 300
+COMMON = "--filename=/data/fio.test --size={size} --direct=1 --ioengine=libaio --output-format=json"
+JOBS = [
+    ("sequential write", "--name=seqwrite --rw=write --bs=1M --iodepth=16"),
+    ("sequential read", "--name=seqread --rw=read --bs=1M --iodepth=16"),
+    ("random write", f"--name=randwrite --rw=randwrite --bs=4k --iodepth=32 --time_based --runtime={RANDOM_SECONDS}"),
+    ("random read", f"--name=randread --rw=randread --bs=4k --iodepth=32 --time_based --runtime={RANDOM_SECONDS}"),
+    ("fsync", f"--name=fsync --rw=write --bs=4k --iodepth=1 --fsync=1 --time_based --runtime={FSYNC_SECONDS}"),
+]
+
+
+def job_of(answer):
+    try:
+        return json.loads(answer[answer.index("{"):])["jobs"][0]
+    except (ValueError, KeyError, IndexError):
+        return None
+
+
+def body(stage):
+    network = stage.make("network", "network", "create", "--name", "nightly-disk")
+    boot = stage.make("disk", "disk", "from-image", IMAGE, "--name", "nightly-disk-boot")
+    data = stage.make("disk", "disk", "create", DATA_DISK, "--name", "nightly-disk-data")
+    for disk in (boot, data):
+        ok, said, _ = stage.vx("disk", "wait", disk, timeout=WAIT, as_json=False)
+        if not ok:
+            raise nightly.Failed(f"the disk {disk} is not ready: {said}")
+    machine = stage.make("machine", "machine", "create", boot, "--name", "nightly-disk", "--cpus", "2",
+                         "--memory", "2G", "--net", f"eth0={network}", "--block", f"data={data}:/data", "--wait", "--",
+                         "sh", "-c", "while true; do sleep 3600; done", timeout=WAIT)
+    ok, out, err = stage.inside(machine, "apk add --no-cache -q fio 2>&1 | tail -n 3; fio --version", timeout=180)
+    installed = ok and "fio-" in out
+    stage.check("fio is installed in the machine", installed, out.strip()[-200:] or f"apk add fio failed: {err}")
+    if not installed:
+        stage.notes.append("fio could not be installed in the machine (Alpine's packages unreachable?): "
+                           "no figure was measured.")
+        return None
+    _, where, _ = stage.vx("machine", "get", machine, timeout=60)
+    on = where.get("on") if isinstance(where, dict) else None
+    results = {}
+    for name, job in JOBS:
+        if stage.left() < 90:
+            stage.notes.append(f"Its budget ended the jobs before {name}.")
+            break
+        ok, out, err = stage.inside(machine, f"fio {job} {COMMON.format(size=FILE_SIZE)}", timeout=300)
+        found = job_of(out) if ok else None
+        stage.check(f"fio {name}", found is not None, "" if found else f"{out[-300:]} {err}")
+        if found:
+            results[name] = found
+    write = results.get("sequential write", {}).get("write", {})
+    read = results.get("sequential read", {}).get("read", {})
+    stage.figure("write_mb_s", write.get("bw_bytes", 0) / 1e6 if write else None, "MB/s", "higher")
+    stage.figure("read_mb_s", read.get("bw_bytes", 0) / 1e6 if read else None, "MB/s", "higher")
+    random_write = results.get("random write", {}).get("write", {})
+    random_read = results.get("random read", {}).get("read", {})
+    stage.figure("random_write_iops", random_write.get("iops") if random_write else None, "IOPS", "higher")
+    stage.figure("random_read_iops", random_read.get("iops") if random_read else None, "IOPS", "higher")
+    synced = (results.get("fsync", {}).get("sync", {}).get("lat_ns", {}).get("percentile") or {})
+    p99, p50 = synced.get("99.000000"), synced.get("50.000000")
+    stage.figure("fsync_ms_p99", p99 / 1e6 if p99 is not None else None, "ms", "lower")
+    stage.figure("fsync_ms_p50", p50 / 1e6 if p50 is not None else None, "ms", "lower")
+    figures = stage.figures
+    shown = [f"{figures[key]['value']:.0f}" if key in figures else "?" for key in
+             ("write_mb_s", "read_mb_s", "random_write_iops", "random_read_iops")]
+    p99 = f"{figures['fsync_ms_p99']['value']:.2f}" if "fsync_ms_p99" in figures else "?"
+    stage.notes.insert(0, f"On {on}: {shown[0]} MB/s written and {shown[1]} read, {shown[2]} and {shown[3]} "
+                          f"4 KiB IOPS (write, read), fsync p99 {p99} ms.")
+    return None
+
+
+if __name__ == "__main__":
+    nightly.main("disk", 180, body)

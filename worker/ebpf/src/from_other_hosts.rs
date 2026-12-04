@@ -1,10 +1,10 @@
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::{Address, Config, Net, host, place, wrapped};
+use virtax_network_maps::{Address, Config, FlowKey, Net, host, option, place, reason, wrapped};
 
 use crate::decision::{self, Decision, Reason};
 use crate::egress::{self, Leaving};
 use crate::packet::{self, End, Frame, IPV4, Packet, same};
-use crate::wrap::{self, NO_INGRESS};
+use crate::wrap::{self, NO_INGRESS, NO_PUBLIC, Wrapping};
 use crate::{deliver, maps};
 
 /// What this program does with a packet: what any program decides, or send
@@ -30,7 +30,7 @@ pub fn from_other_hosts(ctx: &TcContext, config: &Config) -> i32 {
     }
 }
 
-fn decide(ctx: &TcContext, config: &Config, traced: [u32; 3]) -> Outcome {
+fn decide(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Outcome {
     let Some(wrapping) = wrap::unwrapped(ctx, config, traced) else {
         return Decision::Drop(Reason::NotWrapped).into();
     };
@@ -77,6 +77,19 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 3]) -> Outcome {
         && let Some(flow) = packet.flow(End::Destination)
     {
         maps::entered(&flow, through);
+        if wrapping.wrapped == wrapped::PUBLIC {
+            answers(
+                &wrapping,
+                &flow,
+                u16::from_be_bytes(packet.ip.length),
+                config,
+            );
+        }
+    }
+    if wrapping.public.address != NO_PUBLIC.address
+        && (wrapping.wrapped != wrapped::PUBLIC || through == NO_INGRESS)
+    {
+        maps::dropped(reason::ANSWER_NOT_OURS);
     }
     if !here {
         return if wrapping.wrapped == wrapped::SENT_ON {
@@ -96,6 +109,30 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 3]) -> Outcome {
         _ => deliver::to_net(frame, config, &net, destination, wrapped::NORMAL),
     }
     .into()
+}
+
+/// Where the answers of a call an ingress node wrapped to this worker leave:
+/// from this worker under the public port the ingress node named, when its
+/// address lies in one of this worker's own ranges whose answers leave from
+/// the worker; otherwise back through the ingress node, and an option this
+/// worker does not honour is counted. A packet of `length` bytes that names
+/// none though it could have carried the option came through a port whose
+/// answers go back through the ingress node, and so does its flow; one too
+/// big to carry it leaves what was learned for its flow as it is.
+fn answers(wrapping: &Wrapping, flow: &FlowKey, length: u16, config: &Config) {
+    let public = &wrapping.public;
+    if public.address == NO_PUBLIC.address {
+        if option::public_fits(length, config.mtu) && maps::answers_leave_here() {
+            maps::answer_through_ingress(flow);
+        }
+        return;
+    }
+    if maps::answered_from_here(public.address) {
+        maps::answer_here(flow, public);
+    } else {
+        maps::answer_through_ingress(flow);
+        maps::dropped(reason::ANSWER_NOT_OURS);
+    }
 }
 
 /// The ingress node to name on a packet sent on: none when the option would

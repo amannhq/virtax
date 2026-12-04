@@ -386,6 +386,7 @@ pub fn connections_to_wire(connections: &virtax_network::Connections) -> wire::C
             .map(|public| wire::PublicFlow {
                 flow: Some(flow_to_wire(&public.flow)),
                 ingress: public.ingress.to_string(),
+                answers: public.answers.map(|under| under.to_string()),
             })
             .collect(),
         outside: connections
@@ -412,6 +413,10 @@ pub fn connections_of(connections: &wire::Connections) -> virtax_network::Connec
                 Some(virtax_network::PublicFlow {
                     flow: flow_of(public.flow.as_ref())?,
                     ingress: address(&public.ingress)?,
+                    answers: public
+                        .answers
+                        .as_deref()
+                        .and_then(|under| under.parse().ok()),
                 })
             })
             .collect(),
@@ -444,10 +449,21 @@ mod tests {
             transport: virtax_network::Transport::Tcp,
         };
         let connections = virtax_network::Connections {
-            public: vec![virtax_network::PublicFlow {
-                flow,
-                ingress: "10.20.63.11".parse().unwrap(),
-            }],
+            public: vec![
+                virtax_network::PublicFlow {
+                    flow,
+                    ingress: "10.20.63.11".parse().unwrap(),
+                    answers: None,
+                },
+                virtax_network::PublicFlow {
+                    flow: virtax_network::Flow {
+                        other_port: 40_001,
+                        ..flow
+                    },
+                    ingress: "10.20.63.11".parse().unwrap(),
+                    answers: Some("203.0.113.10:443".parse().unwrap()),
+                },
+            ],
             outside: vec![virtax_network::OutsideFlow {
                 flow: virtax_network::Flow {
                     transport: virtax_network::Transport::Udp,

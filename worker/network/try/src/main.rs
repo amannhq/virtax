@@ -168,6 +168,7 @@ fn settings(host: &Host) -> anyhow::Result<Settings> {
             .transpose()?
             .into_iter()
             .collect(),
+        answered_from: Vec::new(),
     })
 }
 
