@@ -47,10 +47,11 @@ name_servers = ["1.1.1.1", "8.8.8.8"]
 # sessions_last = 2592000          # console/OIDC session TTL (default: 30 days)
 # dead_after = 30                  # heartbeat timeout before marking a node dead (default: 30)
 # left_behind = 3600               # how long a moved VM's outbound flows stay forwarded via its old worker (default: 3600)
+# move_still = 0.05                # how long a moving VM is held still for the switch, what a move aims at (default: 0.05)
+# move_still_at_most = 1           # the longest a moving VM may be held still before the switch is called off (default: 1)
 # raise_after = 3600               # how long every node must have been able to apply newer rules before the leader
 #                                  # raises the cluster's rules to them, after which no node can be given the build
-#                                  # before again; 0 raises at once (default: 3600). A node of a release from before
-#                                  # this key refuses a configuration that has it: set it once every node runs one.
+#                                  # before again; 0 raises at once (default: 3600).
 
 # Public IP ranges that Virtax allocates when users expose VMs via the CLI (`vx`),
 # web console, or TypeScript SDK:
@@ -63,6 +64,15 @@ name_servers = ["1.1.1.1", "8.8.8.8"]
 # Tip: if you share the same public IP for both `ports` and `hosts` (or DNS),
 # add `only = [{ from = 10000, to = 65535 }]` on the `ports` range so port
 # allocations never collide with 53/80/443.
+#
+# On a `ports` range, `answers = "from-worker"` has a machine's answers leave from
+# the worker it runs on, under the public port's address and port, so that only
+# what arrives goes through the ingress node; `answers = "through-ingress"`, the
+# default, sends them back through the ingress node. The workers' network (and
+# provider) must then accept packets from the range's addresses sent by the
+# workers. A node of a release that does not know the key refuses a configuration
+# that has it and does not start: virtax-install refuses to write it until every
+# node runs a release that knows it, so install the release first, then set it.
 [[cluster.ranges]]
 name = "ports"
 use = "ports"
@@ -142,8 +152,10 @@ blocks = ["203.0.113.11/32"]
 # hooks = ["after-start-from-point", "after-wake"]   # also: "before-capture"
 # # keeps = "/var/lib/agent"
 
-# Optional: OpenTelemetry OTLP export for traces, metrics, and logs across all
-# cluster daemons (control, console, worker, vmm, storage, and ingress).
+# Optional: OpenTelemetry OTLP export for traces, metrics, and logs. Every
+# program the installer starts is given it: control, the console beside it, the
+# worker (which also sends on its VMMs' traces and logs), the worker's storage
+# server, and ingress. Left out, none of them exports anything.
 #
 # [cluster.telemetry]
 # endpoint = "https://otel.example.com:4317"
@@ -157,7 +169,7 @@ blocks = ["203.0.113.11/32"]
 # # resource = { "deployment.environment.name" = "prod" }
 
 # -----------------------------------------------------------------------------
-# Control plane nodes (1 node for dev/small, or 3 nodes for HA Raft quorum)
+# Control plane nodes: 1 (dev/small), 3 (keeps working with one down) or 5 (two down)
 # -----------------------------------------------------------------------------
 # Runs `virtax-control.service` (Raft state + gRPC API on :7400) and
 # `virtax-console.service` (web UI on :7480 by default).

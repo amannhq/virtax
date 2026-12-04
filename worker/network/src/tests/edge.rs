@@ -343,6 +343,45 @@ fn apply_brings_the_public_ports_and_their_way_back_to_the_routes_given() {
     });
 }
 
+/// The ingress node asks the worker to send the answers itself only for
+/// public ports at an address in its own ranges whose answers leave from
+/// the worker, and the set follows the routes.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn apply_has_the_answers_of_ports_in_ranges_whose_answers_leave_from_the_worker_leave_from_it() {
+    isolated("edge-from-worker", |mut settings| {
+        settings.answered_from = vec![Block::new(PUBLIC, 32).expect("a block")];
+        let card = card("vx-edge-w");
+        let mut network = Network::open(with_edge(settings, card)).expect("the network opens");
+        let machine = tap("vx-from-w");
+        network.tap(&machine, MACHINE).expect("the tap");
+        let mut given = routes(&machine);
+        given.public = vec![
+            public(443, Transport::Tcp, target(MACHINE, 8443), None),
+            public(53, Transport::Udp, target(MACHINE, 53), None),
+            PublicRoute {
+                address: STRANGER,
+                ..public(443, Transport::Tcp, target(MACHINE, 8443), None)
+            },
+        ];
+        network.apply(&given).expect("apply");
+        assert_eq!(
+            sorted::<u8>(&mut network, names::FROM_WORKER),
+            [
+                (key(PUBLIC, 53, maps::protocol::UDP), 1),
+                (key(PUBLIC, 443, maps::protocol::TCP), 1),
+            ],
+            "only the ports at the range's address"
+        );
+        given.public.remove(1);
+        network.apply(&given).expect("apply again");
+        assert_eq!(
+            sorted::<u8>(&mut network, names::FROM_WORKER),
+            [(key(PUBLIC, 443, maps::protocol::TCP), 1)]
+        );
+    });
+}
+
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn public_ports_without_an_edge_are_an_error_and_change_nothing() {

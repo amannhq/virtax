@@ -22,6 +22,16 @@ static ENTERED: LruHashMap<FlowKey, Back> = LruHashMap::pinned(most::FLOWS, 0);
 #[map(name = "VIRTAX_FLOWS")]
 static FLOWS: LruHashMap<FlowKey, Through> = LruHashMap::pinned(most::FLOWS, 0);
 
+/// The public ports whose answers leave from the workers: what arrives at
+/// one is wrapped with the public option.
+#[map(name = "VIRTAX_FROM_WORKER")]
+static FROM_WORKER: HashMap<PortKey, u8> = HashMap::pinned(most::PORTS, 0);
+
+/// Room for the public option off the stack, which the edge's program has
+/// little of.
+#[map(name = "VIRTAX_OPTION")]
+static OPTION: PerCpuArray<crate::wrap::PublicOption> = PerCpuArray::with_max_entries(1, 0);
+
 #[map(name = "VIRTAX_SEEN")]
 static SEEN: HashMap<Address, u64> = HashMap::pinned(most::NETS, 0);
 
@@ -52,6 +62,16 @@ pub fn is_underlay(address: Address) -> bool {
 pub fn public(key: &PortKey) -> Option<&'static Public> {
     // SAFETY: the entry is read where it lies, since its blocks make it large; the ingress node replaces entries whole.
     unsafe { PUBLIC.get(key) }
+}
+
+/// Whether the answers to what arrives at the public port `key` leave from
+/// the workers.
+pub fn from_worker(key: &PortKey) -> bool {
+    FROM_WORKER.get_ptr(key).is_some()
+}
+
+pub fn option() -> Option<*mut crate::wrap::PublicOption> {
+    OPTION.get_ptr_mut(0)
 }
 
 pub fn entered(key: &FlowKey, public: Back) {

@@ -81,6 +81,10 @@ pub struct ClusterConfig {
     pub dead_after: Option<u64>,
     /// Seconds a moved machine's existing outbound connections keep forwarding via its old worker (defaults to 3600)
     pub left_behind: Option<u64>,
+    /// Seconds a moving machine is held still for the switch, what a move aims at; a fraction such as 0.05 (defaults to 0.05)
+    pub move_still: Option<f64>,
+    /// The longest a moving machine may be held still before the switch is called off, in seconds (defaults to 1)
+    pub move_still_at_most: Option<f64>,
     /// Seconds every node must have been able to apply newer rules before the leader raises the cluster's rules to
     /// them (defaults to 3600; 0 raises at once)
     pub raise_after: Option<u64>,
@@ -399,12 +403,8 @@ impl ClusterSpec {
             telemetry.validate()?;
         }
 
-        if self.control.len() != 1 && self.control.len() != 3 {
-            bail!(
-                "cluster must define 1 or 3 [[control]] nodes (got {})",
-                self.control.len()
-            );
-        }
+        check_control_count(self.control.len())?;
+        check_move_still(self.cluster.move_still, self.cluster.move_still_at_most)?;
 
         let mut names = BTreeSet::new();
         for node in &self.control {
@@ -583,6 +583,48 @@ impl ClusterSpec {
 
         Ok(())
     }
+}
+
+/// The cluster takes one control node, or three, or five: an odd number, so
+/// that more than half of them can always agree, and no more than five.
+pub const MOST_CONTROL_NODES: usize = 5;
+
+fn check_control_count(count: usize) -> Result<()> {
+    if count == 0 {
+        bail!("[[control]] is one control node, or three, or five: cluster.toml has none");
+    }
+    if count.is_multiple_of(2) {
+        bail!(
+            "[[control]] is one control node, or three, or five: cluster.toml has {count}, an even number"
+        );
+    }
+    if count > MOST_CONTROL_NODES {
+        bail!(
+            "[[control]] is one control node, or three, or five: cluster.toml has {count}, more than five"
+        );
+    }
+    Ok(())
+}
+
+fn check_move_still(still: Option<f64>, at_most: Option<f64>) -> Result<()> {
+    for (name, given) in [
+        ("cluster.move_still", still),
+        ("cluster.move_still_at_most", at_most),
+    ] {
+        if let Some(seconds) = given
+            && std::time::Duration::try_from_secs_f64(seconds).map_or(true, |span| span.is_zero())
+        {
+            bail!("{name} = {seconds} is not a positive number of seconds");
+        }
+    }
+    if let (Some(still), Some(at_most)) = (still, at_most)
+        && still > at_most
+    {
+        bail!(
+            "cluster.move_still ({still} s) is longer than cluster.move_still_at_most ({at_most} s)"
+        );
+    }
+    Ok(())
 }
 
 fn check_unique_name(names: &mut BTreeSet<String>, name: &str, role: &str) -> Result<()> {
