@@ -231,11 +231,34 @@ pub const WATCH_DELACK_MAX: Duration = Duration::from_millis(2);
 pub const WATCH_RECEIVE_BUFFER: usize = 64 << 20;
 
 /// `TCP_RTO_MIN_US` (Linux 6.15 on): the least retransmission timeout of
-/// one socket, in microseconds.
-const TCP_RTO_MIN_US: libc::c_int = 45;
+/// one socket, in microseconds. The options below are Linux's: on another
+/// system (vx and the installer link this crate on macOS) each is `None` and
+/// left out, since its number there means something else or nothing.
+#[cfg(target_os = "linux")]
+const TCP_RTO_MIN_US: Option<libc::c_int> = Some(45);
+#[cfg(not(target_os = "linux"))]
+const TCP_RTO_MIN_US: Option<libc::c_int> = None;
 /// `TCP_DELACK_MAX_US` (Linux 6.15 on): the longest one socket holds back an
 /// acknowledgement, in microseconds.
-const TCP_DELACK_MAX_US: libc::c_int = 46;
+#[cfg(target_os = "linux")]
+const TCP_DELACK_MAX_US: Option<libc::c_int> = Some(46);
+#[cfg(not(target_os = "linux"))]
+const TCP_DELACK_MAX_US: Option<libc::c_int> = None;
+/// `TCP_USER_TIMEOUT` (Linux).
+#[cfg(target_os = "linux")]
+const TCP_USER_TIMEOUT: Option<libc::c_int> = Some(libc::TCP_USER_TIMEOUT);
+#[cfg(not(target_os = "linux"))]
+const TCP_USER_TIMEOUT: Option<libc::c_int> = None;
+/// `TCP_KEEPIDLE` (Linux).
+#[cfg(target_os = "linux")]
+const TCP_KEEPIDLE: Option<libc::c_int> = Some(libc::TCP_KEEPIDLE);
+#[cfg(not(target_os = "linux"))]
+const TCP_KEEPIDLE: Option<libc::c_int> = None;
+/// `SO_RCVBUFFORCE` (Linux).
+#[cfg(target_os = "linux")]
+const SO_RCVBUFFORCE: Option<libc::c_int> = Some(libc::SO_RCVBUFFORCE);
+#[cfg(not(target_os = "linux"))]
+const SO_RCVBUFFORCE: Option<libc::c_int> = None;
 
 /// Sets an integer socket option, answering the kernel's refusal.
 fn set_int(
@@ -315,8 +338,11 @@ fn try_option(
     stream: &impl std::os::fd::AsRawFd,
     end: End,
     option: &'static str,
-    (level, name, value): (libc::c_int, libc::c_int, libc::c_int),
+    (level, name, value): (libc::c_int, Option<libc::c_int>, libc::c_int),
 ) {
+    let Some(name) = name else {
+        return;
+    };
     match set_int(stream, level, name, value) {
         Ok(()) => {
             let took = get_int(stream, level, name);
@@ -363,7 +389,7 @@ fn watch_socket(stream: &tokio::net::TcpStream, end: End) {
                 "TCP_USER_TIMEOUT",
                 (
                     libc::IPPROTO_TCP,
-                    libc::TCP_USER_TIMEOUT,
+                    TCP_USER_TIMEOUT,
                     libc::c_int::try_from(WATCH_UNACKNOWLEDGED.as_millis())
                         .unwrap_or(libc::c_int::MAX),
                 ),
@@ -400,25 +426,29 @@ fn keep_alive(socket: &impl std::os::fd::AsRawFd, end: End) {
         socket,
         end,
         "SO_KEEPALIVE",
-        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::SOL_SOCKET, Some(libc::SO_KEEPALIVE), 1),
     );
     try_option(
         socket,
         end,
         "TCP_KEEPIDLE",
-        (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, KEEPALIVE_IDLE),
+        (libc::IPPROTO_TCP, TCP_KEEPIDLE, KEEPALIVE_IDLE),
     );
     try_option(
         socket,
         end,
         "TCP_KEEPINTVL",
-        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, KEEPALIVE_INTERVAL),
+        (
+            libc::IPPROTO_TCP,
+            Some(libc::TCP_KEEPINTVL),
+            KEEPALIVE_INTERVAL,
+        ),
     );
     try_option(
         socket,
         end,
         "TCP_KEEPCNT",
-        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, KEEPALIVE_COUNT),
+        (libc::IPPROTO_TCP, Some(libc::TCP_KEEPCNT), KEEPALIVE_COUNT),
     );
 }
 
@@ -434,7 +464,9 @@ fn watched_listener(at: SocketAddr) -> io::Result<TcpListener> {
     };
     socket.set_reuseaddr(true)?;
     let half = libc::c_int::try_from(WATCH_RECEIVE_BUFFER / 2).unwrap_or(libc::c_int::MAX);
-    if let Err(error) = set_int(&socket, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, half) {
+    if let Some(forced) = SO_RCVBUFFORCE
+        && let Err(error) = set_int(&socket, libc::SOL_SOCKET, forced, half)
+    {
         say_once("SO_RCVBUFFORCE", End::Taken, false, || {
             tracing::warn!(%error, wanted = WATCH_RECEIVE_BUFFER, "the kernel refuses a watched listener's receive buffer; its connections keep the kernel's own");
         });
@@ -536,7 +568,7 @@ pub mod telemetry;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod watched {
 
     /// A calling socket has the least retransmission timeout, a user timeout
@@ -545,6 +577,10 @@ mod watched {
     /// the large receive buffer its listener was given.
     #[tokio::test]
     async fn a_calling_socket_is_watched_and_a_taken_one_is_never_cut() {
+        let (rto_min, delack_max) = (
+            super::TCP_RTO_MIN_US.unwrap(),
+            super::TCP_DELACK_MAX_US.unwrap(),
+        );
         let listener = super::watched_listener("127.0.0.1:0".parse().unwrap()).unwrap();
         let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
             .await
@@ -552,7 +588,7 @@ mod watched {
         let (taken, _) = listener.accept().await.unwrap();
         super::watch_socket(&stream, super::End::Calling);
         super::watch_socket(&taken, super::End::Taken);
-        if let Some(least) = super::get_int(&stream, libc::IPPROTO_TCP, super::TCP_RTO_MIN_US) {
+        if let Some(least) = super::get_int(&stream, libc::IPPROTO_TCP, rto_min) {
             let least = u128::try_from(least).unwrap();
             assert!(
                 least >= super::WATCH_RTO_MIN.as_micros() && least < 200_000,
@@ -561,11 +597,11 @@ mod watched {
         }
         let wanted = libc::c_int::try_from(super::WATCH_DELACK_MAX.as_micros()).unwrap();
         let taken_here =
-            super::set_int(&stream, libc::IPPROTO_TCP, super::TCP_DELACK_MAX_US, wanted).is_ok();
+            super::set_int(&stream, libc::IPPROTO_TCP, delack_max, wanted).is_ok();
         for socket in [&stream, &taken] {
             if taken_here
                 && let Some(cap) =
-                    super::get_int(socket, libc::IPPROTO_TCP, super::TCP_DELACK_MAX_US)
+                    super::get_int(socket, libc::IPPROTO_TCP, delack_max)
             {
                 let cap = u128::try_from(cap).unwrap();
                 assert!(
