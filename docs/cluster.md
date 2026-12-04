@@ -37,7 +37,7 @@ From then on the leader sends it every change, and it reports back what happens 
 
 Every node works out its copy of the state from the changes, with the program it runs. A cluster is upgraded one node at a time, so for a while its nodes run different builds. What keeps their copies the same is the cluster's rules: a number that says how changes are applied. Each build says which rules it can apply, oldest to newest (the `RULES` column), and the cluster applies changes by one of them.
 
-When every node runs a build that can apply newer rules, the leader raises the cluster's rules to the newest they all can, and from that change on every node applies by them. Rules are never lowered. A node whose build cannot apply the cluster's rules is not let in. A member whose build cannot follow what the cluster has agreed is held up: it says why, which `vx node get` shows as `Held up by`, until it runs a build that can.
+When every node runs a build that can apply newer rules, the leader raises the cluster's rules to the newest they all can, and from that change on every node applies by them. It does not raise the moment it could: it waits until every node has been able to apply the newer rules, without a break, for `raise_after` of the common configuration, an hour unless given, and zero for at once. The wait starts again when a node says it applies less, when a node joins that cannot apply them, and when another control node becomes the leader. Until the raise, any node can still be given the build before again, so an upgrade can be taken back for that long after its last node; from the raise on it cannot. Rules are never lowered. A node whose build cannot apply the cluster's rules is not let in. A member whose build cannot follow what the cluster has agreed is held up: it says why, which `vx node get` shows as `Held up by`, until it runs a build that can.
 
 ```text
 $ vx cluster version
@@ -47,7 +47,14 @@ It applies changes by rules 2.
 A raise to rules 3 waits for: worker-2, which applies up to 2.
 ```
 
-So an upgrade goes node by node, workers drained before they are updated, and the cluster raises its rules by itself once every node runs a build that can apply the newer ones. `virtax-install up` does it in that order.
+Once no node holds it back, `vx cluster version` says when the raise is due:
+
+```text
+It applies changes by rules 2.
+Every node can apply rules 3. They are raised at 2026-12-04 17:20:00Z, and from then on no node can be given a build that applies only rules 2.
+```
+
+So an upgrade goes node by node, workers drained before they are updated, and the cluster raises its rules by itself once every node has run a build that can apply the newer ones for `raise_after`. `virtax-install up` does it in that order. In `cluster.toml`, `raise_after` goes under `[cluster]` in seconds; a node of a release from before the key refuses a configuration that has it, so `virtax-install` refuses to set it until the release says it knows it.
 
 ## Placement
 

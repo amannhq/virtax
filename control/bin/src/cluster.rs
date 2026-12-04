@@ -78,6 +78,34 @@ fn controls(api: &Api) -> Vec<Control> {
 }
 
 impl Api {
+    /// When the leader raises the rules to `to`. The leader says it from its
+    /// own watch, or, in the instant before it starts watching, from now; a
+    /// control node that does not lead asks the leader, and has nothing to
+    /// say when the leader cannot be asked or watches another raise.
+    async fn raise_due(
+        &self,
+        to: u32,
+        after: std::time::Duration,
+    ) -> Option<std::time::SystemTime> {
+        if self.cluster.is_leader() {
+            return Some(
+                self.raise
+                    .due(to, after)
+                    .unwrap_or_else(|| std::time::SystemTime::now() + after),
+            );
+        }
+        match self.cluster.leader_raise_due().await {
+            Ok(Some((watched, due))) if watched == to => Some(due),
+            Ok(other) => {
+                tracing::debug!(?other, to, "the leader watches no raise to these rules");
+                None
+            }
+            Err(status) => {
+                tracing::debug!(%status, "the leader cannot be asked when the raise is due");
+                None
+            }
+        }
+    }
     /// The members, each with what holds it up as it last said.
     fn with_held(&self, members: Vec<Member>) -> Vec<Member> {
         members
@@ -235,15 +263,17 @@ impl Service for Api {
                     .collect(),
                 due: None,
             }),
-            None => virtax_cluster::rules::raisable(&state, &names).map(|to| Raise {
-                to,
-                waits_for: Vec::new(),
-                due: self
-                    .raise
-                    .due(to, after)
-                    .filter(|_| self.cluster.is_leader())
-                    .map(prost_types::Timestamp::from),
-            }),
+            None => match virtax_cluster::rules::raisable(&state, &names) {
+                Some(to) => Some(Raise {
+                    to,
+                    waits_for: Vec::new(),
+                    due: self
+                        .raise_due(to, after)
+                        .await
+                        .map(prost_types::Timestamp::from),
+                }),
+                None => None,
+            },
         };
         Ok(Response::new(VersionAnswer {
             build: String::from(build),

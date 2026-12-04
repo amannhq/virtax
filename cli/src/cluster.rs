@@ -654,6 +654,15 @@ fn version(answer: &api::VersionAnswer) -> View {
             answer.rules.max(1)
         )));
     }
+    if let Some(raise) = &answer.raise
+        && raise.due.is_none()
+        && raise.waits_for.is_empty()
+    {
+        lines.push(View::Text(format!(
+            "Every node can apply rules {}. They are raised once the leader's wait is over; the leader could not be asked.",
+            raise.to
+        )));
+    }
     if let Some(raise) = answer
         .raise
         .as_ref()

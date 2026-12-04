@@ -690,3 +690,168 @@ async fn the_leader_raises_the_rules_once_every_node_could_apply_them_for_the_ti
     .await
     .expect("the test ends in time");
 }
+
+fn one_of_two(
+    directory: &Path,
+    own: (&str, Ipv4Addr),
+    other: (&str, Ipv4Addr),
+) -> std::path::PathBuf {
+    let config = directory.join(format!("{}.toml", own.0));
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+            [common]
+            controls = [{{ name = "{own_name}", at = "{own_at}" }}, {{ name = "{other_name}", at = "{other_at}" }}]
+            kek = "kek"
+            node_key = "node-key"
+            raise_after = 600
+
+            [own]
+            name = "{own_name}"
+            at = "{own_at}"
+            listen = "{own_at}"
+            keep = "{keep}"
+            "#,
+            own_name = own.0,
+            own_at = own.1,
+            other_name = other.0,
+            other_at = other.1,
+            keep = directory.join(own.0).display()
+        ),
+    )
+    .expect("the configuration is written");
+    config
+}
+
+#[tokio::test]
+async fn every_control_node_says_when_the_raise_is_due_and_one_that_cannot_ask_the_leader_says_so()
+{
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let directory = tempfile::tempdir().unwrap();
+        let addresses = [loopback(), loopback()];
+        assert_ne!(addresses[0], addresses[1]);
+        let names = ["ctl-0", "ctl-1"];
+        let configs = [
+            one_of_two(
+                directory.path(),
+                (names[0], addresses[0]),
+                (names[1], addresses[1]),
+            ),
+            one_of_two(
+                directory.path(),
+                (names[1], addresses[1]),
+                (names[0], addresses[0]),
+            ),
+        ];
+        let mut running = [Some(start(&configs[0])), Some(start(&configs[1]))];
+        let mut apis = Vec::new();
+        for (n, address) in addresses.iter().enumerate() {
+            let node = running[n].as_mut().expect("it runs");
+            apis.push(tcp(node, SocketAddr::new((*address).into(), PORT)).await);
+        }
+        let proof = common::operator(&configs[0]).await;
+        led(&apis[0], &proof).await;
+        let key: NodeKey = toml::Value::String("node-key".to_owned())
+            .try_into()
+            .unwrap();
+        let nodes_at = tcp(
+            running[0].as_mut().expect("it runs"),
+            SocketAddr::new(addresses[0].into(), ports::NODES),
+        )
+        .await;
+        let mut up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
+        let clusters: Vec<_> = apis
+            .iter()
+            .map(|api| ClusterClient::with_interceptor(api.clone(), proof.clone()))
+            .collect();
+        let newer = virtax_cluster::proto::Applies { from: 1, to: 2 };
+        clusters[0]
+            .clone()
+            .join(cluster::JoinRequest {
+                node: Some(Learner {
+                    kind: Some(learner::Kind::Worker(Worker {
+                        name: "worker-0".to_owned(),
+                        at: "127.0.0.1".to_owned(),
+                    })),
+                }),
+                applies: Some(newer),
+            })
+            .await
+            .unwrap();
+        let due_of = |version: &cluster::VersionAnswer| {
+            version
+                .raise
+                .as_ref()
+                .filter(|raise| raise.waits_for.is_empty())
+                .map(|raise| raise.due)
+        };
+        let dues = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                up.usage(UsageRequest {
+                    from: "worker-0".to_owned(),
+                    build: virtax_cluster::BUILD.to_owned(),
+                    applies: Some(newer),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+                let mut dues = Vec::new();
+                for cluster in &clusters {
+                    let version = cluster
+                        .clone()
+                        .version(cluster::VersionRequest {})
+                        .await
+                        .unwrap()
+                        .into_inner();
+                    dues.push(due_of(&version).flatten());
+                }
+                if dues.iter().all(Option::is_some) {
+                    return dues;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .expect("both control nodes say when the raise is due");
+        assert_eq!(
+            dues[0], dues[1],
+            "the same answer whichever control node is asked"
+        );
+
+        let leader = clusters[0]
+            .clone()
+            .nodes(cluster::NodesRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .leader
+            .expect("a leader");
+        let led_by = names
+            .iter()
+            .position(|name| *name == leader)
+            .expect("one of the two");
+        let other = 1 - led_by;
+        drop(running[led_by].take());
+        let unknown = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Ok(version) = clusters[other]
+                    .clone()
+                    .version(cluster::VersionRequest {})
+                    .await
+                    && let Some(None) = due_of(&version.into_inner())
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await;
+        assert!(
+            unknown.is_ok(),
+            "with the leader gone, the other control node says the raise without when it is due"
+        );
+    })
+    .await
+    .expect("the test ends in time");
+}

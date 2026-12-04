@@ -134,6 +134,8 @@ pub async fn raise(api: Api, stop: CancellationToken) {
                 tracing::info!("the time before a raise of the rules starts again");
             }
             *watched = next;
+            api.cluster
+                .say_raise_due(next.map(|next| (next.to, next.wall + after)));
             now
         };
         let Some(to) = to.filter(|_| now) else {

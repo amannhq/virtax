@@ -17,6 +17,18 @@ service Nodes {
   // volume when neither is given, as this node's agreed state has them:
   // read only, for the operator.
   rpc Volumes(VolumesRequest) returns (VolumesAnswer);
+  // When this control node, as the leader, raises the cluster's rules: asked
+  // by a control node that does not lead, to say it in its version answer.
+  rpc RaiseDue(RaiseDueRequest) returns (RaiseDueAnswer);
+}
+
+message RaiseDueRequest {}
+
+message RaiseDueAnswer {
+  // The rules it raises to, when it watches a raise.
+  optional uint32 to = 1;
+  // When, in nanoseconds since the Unix epoch.
+  optional uint64 due_ns = 2;
 }
 
 message VolumesRequest {
