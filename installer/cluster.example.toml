@@ -47,6 +47,8 @@ name_servers = ["1.1.1.1", "8.8.8.8"]
 # sessions_last = 2592000          # console/OIDC session TTL (default: 30 days)
 # dead_after = 30                  # heartbeat timeout before marking a node dead (default: 30)
 # left_behind = 3600               # how long a moved VM's outbound flows stay forwarded via its old worker (default: 3600)
+# move_still = 0.05                # how long a moving VM is held still for the switch, what a move aims at (default: 0.05)
+# move_still_at_most = 1           # the longest a moving VM may be held still before the switch is called off (default: 1)
 
 # Public IP ranges that Virtax allocates when users expose VMs via the CLI (`vx`),
 # web console, or TypeScript SDK:
@@ -138,8 +140,10 @@ blocks = ["203.0.113.11/32"]
 # hooks = ["after-start-from-point", "after-wake"]   # also: "before-capture"
 # # keeps = "/var/lib/agent"
 
-# Optional: OpenTelemetry OTLP export for traces, metrics, and logs across all
-# cluster daemons (control, console, worker, vmm, storage, and ingress).
+# Optional: OpenTelemetry OTLP export for traces, metrics, and logs. Every
+# program the installer starts is given it: control, the console beside it, the
+# worker (which also sends on its VMMs' traces and logs), the worker's storage
+# server, and ingress. Left out, none of them exports anything.
 #
 # [cluster.telemetry]
 # endpoint = "https://otel.example.com:4317"
@@ -153,7 +157,7 @@ blocks = ["203.0.113.11/32"]
 # # resource = { "deployment.environment.name" = "prod" }
 
 # -----------------------------------------------------------------------------
-# Control plane nodes (1 node for dev/small, or 3 nodes for HA Raft quorum)
+# Control plane nodes: 1 (dev/small), 3 (keeps working with one down) or 5 (two down)
 # -----------------------------------------------------------------------------
 # Runs `virtax-control.service` (Raft state + gRPC API on :7400) and
 # `virtax-console.service` (web UI on :7480 by default).

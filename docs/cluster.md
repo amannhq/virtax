@@ -17,7 +17,7 @@ worker-2   worker   192.0.2.21  serving     included   alive   4c1d07e9a2b35f86 
 
 ## Control nodes
 
-The control nodes are listed in the common configuration and do not change while the cluster runs. They elect a leader, which puts every change in order, and a change counts once more than half of them have agreed to it. With three control nodes the cluster keeps working while one is down. With five, while two are. `virtax-install` sets up one or three.
+The control nodes are listed in the common configuration and do not change while the cluster runs. They elect a leader, which puts every change in order, and a change counts once more than half of them have agreed to it. With three control nodes the cluster keeps working while one is down. With five, while two are. `virtax-install` sets up one, three or five.
 
 While a new leader is being elected, which takes a few seconds, changes are refused with `no control node is leading right now` and can be tried again. Reads go on: every node answers from its own copy of the state.
 
@@ -105,7 +105,7 @@ To see it working, `vx node get worker-1` shows `Memory put away` and `Room to p
 
 ## Moving machines
 
-Two settings of the common configuration say how long a moving machine is held still: `move_still`, what a move aims at, 0.05 seconds (50 ms) unless given; and `move_still_at_most`, the longest a machine may be held still before the move's switch is called off, 1 second unless given. Both are in seconds, and `move_still` may not be longer than `move_still_at_most`. `cluster.toml` has no place for them, so a cluster set up with `virtax-install` runs the defaults. `vx machine move --held-still-at-most` sets the second for one move. [Moving a running machine](points.md#moving-a-running-machine) says what a move does.
+Two settings of the common configuration say how long a moving machine is held still: `move_still`, what a move aims at, 0.05 seconds (50 ms) unless given; and `move_still_at_most`, the longest a machine may be held still before the move's switch is called off, 1 second unless given. Both are in seconds, and `move_still` may not be longer than `move_still_at_most`. In `cluster.toml` they go under `[cluster]` by the same names, and `virtax-install` writes them into every node's configuration; it refuses what a worker would refuse at its start. Left out, the nodes run the defaults. `vx machine move --held-still-at-most` sets the second for one move. [Moving a running machine](points.md#moving-a-running-machine) says what a move does.
 
 ## Taking a worker out of service
 

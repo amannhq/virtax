@@ -50,6 +50,8 @@ version = "0.1.1"                       # or "latest"
 
 [cluster]
 name_servers = ["1.1.1.1", "8.8.8.8"]
+# move_still = 0.05                # how long a moving VM is held still for the switch, what a move aims at (default: 0.05)
+# move_still_at_most = 1           # the longest a moving VM may be held still before the switch is called off (default: 1)
 
 [[cluster.ranges]]
 name = "ports"
@@ -100,13 +102,13 @@ dns = { address = "203.0.113.11", name = "ns1.example.com" }
 ```
 
 - `[release]` says where the nodes download the release from, and which version. Left out, it is the official bucket at `latest`.
-- `[cluster]` is the part every node shares. `addresses` is the block machines' nets get their addresses from, `10.64.0.0/10` unless you say; change it only if it clashes with your own network. `name_servers` are the servers machines' lookups go to. `dead_after` (30 seconds), `left_behind` (3600 seconds) and `sessions_last` (30 days) are in seconds.
+- `[cluster]` is the part every node shares. `addresses` is the block machines' nets get their addresses from, `10.64.0.0/10` unless you say; change it only if it clashes with your own network. `name_servers` are the servers machines' lookups go to. `dead_after` (30 seconds), `left_behind` (3600 seconds) and `sessions_last` (30 days) are in seconds. `move_still` (0.05 seconds) and `move_still_at_most` (1 second) say how long a moving machine is held still: what a move aims at, and the longest before its switch is called off and tried again (see [Moving machines](cluster.md#moving-machines)). They may be fractions, must be more than zero, and `move_still` may not be longer than `move_still_at_most`.
 - `[[cluster.ranges]]` are the outside addresses, for public ports and gateways (`use = "ports"`) or for hosts (`use = "hosts"`). Every address of a range must also be in some ingress node's `addresses` and reach that node. When ports share an address with hosts or DNS, `only` keeps them off 53, 80 and 443.
 - `[cluster.api]` and `[cluster.console]` give the API and the console a name on the hosts addresses, each with a certificate, optionally limited to some callers with `from`. Point the names at the hosts addresses in DNS.
 - `[cluster.sign_in]` names an OpenID Connect provider (`issuer`, `client`, `secret`, `console`, and `admit` with `domains` and `emails`), for the console and `vx login`. Without it, you use the cluster with API keys.
 - `[[cluster.issuers]]` are where certificates come from: `kind = "acme"` (with `directory`, `email`, `challenges`, and an `account` for external account binding) or `kind = "ca"`; `default_issuer` names the one used unless a caller says. Without any, `virtax-install` makes a certificate authority of its own named `default`, so that TLS works from the start.
-- `[[cluster.host_services]]` and `[[cluster.guest_services]]` add [services](overview.md#inside-an-oci-machine) from OCI images, and `[cluster.telemetry]` sends telemetry to a collector: see [Monitoring](monitoring.md).
-- `[[control]]` are the control nodes: one, or three so that the cluster keeps working while one is down. `ssh` is how your computer reaches the server, `at` where the other nodes reach it. `listen` and `console_listen` change where the API (port 7400) and the console (port 7480) listen.
+- `[[cluster.host_services]]` and `[[cluster.guest_services]]` add [services](overview.md#inside-an-oci-machine) from OCI images, and `[cluster.telemetry]` sends telemetry to a collector: see [Monitoring](monitoring.md). Every program `virtax-install` starts is given it: `virtax-control`, the `virtax-console` beside it, `virtax-worker` (which sends on its machine monitors' traces and logs), its storage server and `virtax-ingress`. Without it, none of them sends anything.
+- `[[control]]` are the control nodes: one, three so that the cluster keeps working while one is down, or five so that it keeps working while two are. `virtax-install` refuses an even number and more than five. `ssh` is how your computer reaches the server, `at` where the other nodes reach it. `listen` and `console_listen` change where the API (port 7400) and the console (port 7480) listen.
 - `[[worker]]` are the workers. `outside` is the card with the default route, which machines' traffic to the outside leaves by. `[worker.storage]` names the local directory a worker keeps writes in before they reach the pool, the NVMe over TCP target with this worker's own `host_nqn` and `host_id` (make one with `uuidgen`), and the pool's volumes by their NGUID, or a file pool (`file` and `size`). A worker takes its share of the pool from the cluster as it needs it. The rest of a worker's settings, such as how far its memory is overcommitted and putting memory away to a file, are in [The cluster](cluster.md#a-workers-settings).
 - `[[ingress]]` are the ingress nodes. `addresses` are the outside addresses the server already has, and `dns` the address and name of its DNS server for the cluster's [zones](reaching-machines.md#zones). `virtax-install` does not add addresses to cards.
 

@@ -166,6 +166,15 @@ fn build_common_table(
             ),
         );
     }
+    if let Some(move_still) = spec.cluster.move_still {
+        common.insert("move_still".to_owned(), toml::Value::Float(move_still));
+    }
+    if let Some(move_still_at_most) = spec.cluster.move_still_at_most {
+        common.insert(
+            "move_still_at_most".to_owned(),
+            toml::Value::Float(move_still_at_most),
+        );
+    }
     if !spec.cluster.host_services.is_empty() {
         common.insert(
             "host_services".to_owned(),
