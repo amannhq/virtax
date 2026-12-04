@@ -194,8 +194,11 @@ const SEGMENT_SIZE: u8 = 2;
 const SEGMENT_SIZE_LENGTH: u8 = 4;
 
 impl Flow {
-    /// Lowers the largest segment a caller's opening of a TCP connection
-    /// offers to `cap` when it offers more, its checksum kept right. Any
+    /// Lowers every largest segment a caller's opening of a TCP connection
+    /// offers to `cap` when it offers more, its checksum kept right: the
+    /// receiver takes the last offer, so each is capped. The walk reads the
+    /// options as the receiver does and stops at the first that does not lie
+    /// wholly inside them, leaving it and what follows as they came. Any
     /// other packet, and an opening that offers no largest segment, is left
     /// as it is.
     pub fn cap_segment(&self, ctx: &TcContext, cap: u16) -> Result<(), ()> {
@@ -227,38 +230,48 @@ impl Flow {
                 }
                 _ => {}
             }
+            if at + 2 > options {
+                return Ok(());
+            }
             let Ok(length) = ctx.load::<u8>(offset + 1) else {
                 return Ok(());
             };
-            if kind == SEGMENT_SIZE && length == SEGMENT_SIZE_LENGTH {
-                let Ok(offered) = ctx.load::<[u8; 2]>(offset + 2) else {
-                    return Ok(());
-                };
-                if u16::from_be_bytes(offered) <= cap {
-                    return Ok(());
-                }
-                let capped = cap.to_be_bytes();
-                // The checksum sums the header in two-byte words: an offer at
-                // an odd place straddles two, as its bytes swapped would lie.
-                let (old, new) = match at % 2 {
-                    0 => (offered, capped),
-                    _ => ([offered[1], offered[0]], [capped[1], capped[0]]),
-                };
-                ctx.l4_csum_replace(
-                    self.start + TCP_CHECKSUM,
-                    u64::from(u16::from_ne_bytes(old)),
-                    u64::from(u16::from_ne_bytes(new)),
-                    PORT_SIZE,
-                )
-                .map_err(|_| ())?;
-                return ctx.store(offset + 2, &capped, 0).map_err(|_| ());
-            }
-            if length < 2 {
+            let length = usize::from(length);
+            if length < 2 || at + length > options {
                 return Ok(());
             }
-            at += usize::from(length);
+            if kind == SEGMENT_SIZE && length == usize::from(SEGMENT_SIZE_LENGTH) {
+                self.cap_offer(ctx, offset + 2, at % 2, cap)?;
+            }
+            at += length;
         }
         Ok(())
+    }
+
+    /// Lowers the offer whose value lies at `value`, at an odd place in the
+    /// header when `odd` is 1, to `cap` when it offers more.
+    fn cap_offer(&self, ctx: &TcContext, value: usize, odd: usize, cap: u16) -> Result<(), ()> {
+        let Ok(offered) = ctx.load::<[u8; 2]>(value) else {
+            return Ok(());
+        };
+        if u16::from_be_bytes(offered) <= cap {
+            return Ok(());
+        }
+        let capped = cap.to_be_bytes();
+        // The checksum sums the header in two-byte words: an offer at an odd
+        // place straddles two, as its bytes swapped would lie.
+        let (old, new) = match odd {
+            0 => (offered, capped),
+            _ => ([offered[1], offered[0]], [capped[1], capped[0]]),
+        };
+        ctx.l4_csum_replace(
+            self.start + TCP_CHECKSUM,
+            u64::from(u16::from_ne_bytes(old)),
+            u64::from(u16::from_ne_bytes(new)),
+            PORT_SIZE,
+        )
+        .map_err(|_| ())?;
+        ctx.store(value, &capped, 0).map_err(|_| ())
     }
 }
 

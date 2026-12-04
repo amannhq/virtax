@@ -727,6 +727,18 @@ pub fn ip_frame(
 /// A caller's opening of a TCP connection from `from` to `to`, its flags
 /// `flags`, carrying the TCP options `options` (padded to whole words).
 pub fn opening(from: (Address, u16), to: (Address, u16), flags: u8, options: &[u8]) -> Vec<u8> {
+    opening_carrying(from, to, flags, options, &[])
+}
+
+/// As [`opening`], with `payload` after the header, as an opening with
+/// TCP Fast Open carries.
+pub fn opening_carrying(
+    from: (Address, u16),
+    to: (Address, u16),
+    flags: u8,
+    options: &[u8],
+    payload: &[u8],
+) -> Vec<u8> {
     let mut options = options.to_vec();
     while !options.len().is_multiple_of(4) {
         options.push(0);
@@ -754,6 +766,7 @@ pub fn opening(from: (Address, u16), to: (Address, u16), flags: u8, options: &[u
         0,
     ]);
     segment.extend_from_slice(&options);
+    segment.extend_from_slice(payload);
     let checksum = !transport_sum(from.0, to.0, protocol::TCP, &segment);
     segment[16..18].copy_from_slice(&checksum.to_be_bytes());
     ip_frame(

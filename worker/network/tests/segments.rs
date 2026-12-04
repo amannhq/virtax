@@ -8,7 +8,7 @@ mod bench;
 use aya::maps::HashMap;
 use bench::{
     Bench, CALLER, CALLER_PORT, DEFAULT_SEGMENT, GUARDED_PORT, LOCAL_PORT, OPEN_PORT, PUBLIC, Run,
-    checksums_right, largest_segment, opening, port_key,
+    checksums_right, largest_segment, opening, opening_carrying, port_key,
 };
 use virtax_network_maps::{PortKey, names, protocol};
 
@@ -162,4 +162,57 @@ fn the_cap_holds_for_a_port_whose_answers_leave_from_the_worker() {
     let run = bench.at_the_edge(&packet);
     assert_eq!(run.action, REDIRECTED);
     assert_capped(&run, &before.at_the_edge(&packet), 0, DEFAULT_SEGMENT);
+}
+
+/// An offer whose kind and length are the options' last two bytes, its
+/// value outside them, in the payload an opening may carry, is no offer:
+/// the packet passes exactly as it came, its payload untouched.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn an_offer_that_runs_past_the_options_leaves_the_packet_as_it_came() {
+    let mut options = vec![NOP; 38];
+    options.extend([2, 4]);
+    let packet = opening_carrying(
+        (CALLER, CALLER_PORT),
+        (PUBLIC, OPEN_PORT),
+        SYN,
+        &options,
+        &[0x23, 0x28, 0xaa, 0xbb],
+    );
+    let run = Bench::new().at_the_edge(&packet);
+    assert_eq!(run.action, REDIRECTED);
+    assert_eq!(
+        run.packet[OPTIONS + 40..OPTIONS + 44],
+        [0x23, 0x28, 0xaa, 0xbb],
+        "the payload is untouched"
+    );
+    assert_eq!(run, uncapped(&packet), "as with no cap");
+}
+
+/// A crafted opening that offers the largest segment twice has both offers
+/// lowered: the receiver takes the last, so the cap must hold for every one.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn every_offer_of_an_opening_that_offers_twice_is_lowered() {
+    let mut options = largest_segment(9000).to_vec();
+    options.extend(largest_segment(9000));
+    let packet = opening((CALLER, CALLER_PORT), (PUBLIC, OPEN_PORT), SYN, &options);
+    let run = Bench::new().at_the_edge(&packet);
+    let before = uncapped(&packet);
+    assert_eq!(run.action, before.action);
+    assert_eq!(run.packet.len(), before.packet.len());
+    for at in [0, 4] {
+        let value = OPTIONS + at + 2;
+        assert_eq!(
+            run.packet[value..value + 2],
+            DEFAULT_SEGMENT.to_be_bytes(),
+            "the offer at {at} is capped"
+        );
+    }
+    for (index, (now, then)) in run.packet.iter().zip(&before.packet).enumerate() {
+        let allowed = (TCP_CHECKSUM..TCP_CHECKSUM + 2).contains(&index)
+            || [OPTIONS + 2, OPTIONS + 3, OPTIONS + 6, OPTIONS + 7].contains(&index);
+        assert!(allowed || now == then, "byte {index} changed");
+    }
+    assert!(checksums_right(&run.packet), "checksums stay right");
 }
