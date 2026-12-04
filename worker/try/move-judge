@@ -158,16 +158,27 @@ exec_waits() {
 
 field() { grep -o "$1=[^ ]*" <<<"$2" | head -1 | cut -d= -f2- | tr -d '"'; }
 
+# Where each worker's logs ended when the judge began (bytes, "worker-0=W/S ..."): every read of them below
+# starts there, never at a log's start, so that it reads only the run's own lines.
+log_from=""
+# The shell words that print, on WORKER, its log FILE (worker or storage) from where it ended when the judge began.
+log_since_start() {
+    local from
+    from=$(tr ' ' '\n' <<<"$log_from" | sed -n "s|^$1=||p")
+    case "$2" in worker) from=${from%/*} ;; storage) from=${from#*/} ;; esac
+    printf '%s' "config=\$(systemctl show -p ExecStart virtax-worker-$1.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && dir=\$(dirname \"\$config\") && f=\$( [ $2 = worker ] && echo \"\$dir/worker.log\" || echo \"\$(dirname \"\$dir\")/storage.log\") && o=${from:-0} && s=\$(sudo -n stat -c %s \"\$f\") && { [ \"\$s\" -ge \"\$o\" ] || o=0; } && sudo -n tail -c +\$((o + 1)) \"\$f\""
+}
+
 # The lines of WORKER's log that name machine ID, from SINCE (UTC) on, without colours.
 lines_of() {
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(systemctl show -p ExecStart virtax-worker-$1.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && sudo -n grep -a '$2' \"\$(dirname \"\$config\")/worker.log\"" 2>/dev/null |
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "$(log_since_start "$1" worker) | grep -a '$2'" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$3" '$1 >= s'
 }
 
 # The lines of WORKER's storage server log that name any of the disks IDS (a|b|c), from SINCE (UTC) on.
 storage_lines_of() {
     [ -n "$2" ] || return 0
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "config=\$(systemctl show -p ExecStart virtax-worker-$1.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && sudo -n grep -a -E '$2' \"\$(dirname \"\$(dirname \"\$config\")\")/storage.log\"" 2>/dev/null |
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "$(log_since_start "$1" storage) | grep -a -E '$2'" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$3" '$1 >= s'
 }
 
@@ -439,7 +450,12 @@ judge_move() {
 }
 
 cleanup() {
-    [ "${JUDGE_KEEP:-0}" = 1 ] && { say "kept: $(tr '\n' ' ' <"$state/made")"; return; }
+    if [ "${JUDGE_KEEP:-0}" = 1 ]; then
+        # The image disk goes last in the list, so that whoever removes the rest by it removes its copies first.
+        [ -n "${base:-}" ] && echo "disk $base" >>"$state/made"
+        say "kept: $(tr '\n' ' ' <"$state/made")"
+        return
+    fi
     if [ -s "$state/failures" ]; then
         while read -r id <&3; do
             "$vx" machine pause "$id" --wait >/dev/null 2>&1 || say "not paused: machine $id"
@@ -465,6 +481,8 @@ trap cleanup EXIT
 for worker in "$a" "$b"; do
     ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$worker")" 'sudo -n true' 2>/dev/null ||
         { say "cannot read $worker's log: ssh $(ssh_to "$worker") with sudo -n does not work (JUDGE_SSH)"; exit 2; }
+    ends=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$worker")" "config=\$(systemctl show -p ExecStart virtax-worker-$worker.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && dir=\$(dirname \"\$config\") && echo \$(sudo -n stat -c %s \"\$dir/worker.log\" 2>/dev/null || echo 0)/\$(sudo -n stat -c %s \"\$(dirname \"\$dir\")/storage.log\" 2>/dev/null || echo 0)" 2>/dev/null) || ends=""
+    log_from+=" $worker=${ends:-0/0}"
 done
 network=${JUDGE_NETWORK:-}
 if [ -z "$network" ]; then
