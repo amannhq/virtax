@@ -155,6 +155,25 @@ class Stage:
         status, out, err = ssh(CONTROL, command, timeout=timeout)
         return status == 0, out, " ".join(err.split())[:600], time.monotonic() - began
 
+    def make(self, kind, *args, timeout=300):
+        """vx ARGS that make a KIND, labelled for the run and kept in its list: the new thing's id. Fails with vx's
+        own words when it is not made."""
+        args = list(args)
+        at = args.index("--") if "--" in args else len(args)
+        ok, answer, _ = self.vx(*args[:at], "--label", self.label, *args[at:], timeout=timeout)
+        ident = answer.get("id") if ok and isinstance(answer, dict) else None
+        if not ident:
+            raise Failed(f"no {kind} from vx {' '.join(str(arg) for arg in args[:2])}: {answer}")
+        self.keep(kind, ident)
+        return ident
+
+    def inside(self, machine, command, timeout=120):
+        """sh -c COMMAND inside MACHINE, through vx machine exec: (ok, standard output as it was written,
+        standard error cut short)."""
+        ok, out, err, _ = self.vx_out("machine", "exec", "--no-terminal", "--timeout", f"{timeout}s", machine, "--",
+                                      "sh", "-c", command, timeout=timeout + 60)
+        return ok, out, err
+
     def listed(self, kind, *filters):
         ok, answer, _ = self.vx(kind, "list", *filters, timeout=120)
         if not ok or not isinstance(answer, dict):
@@ -291,6 +310,28 @@ def log_lines(worker, path, since_byte, needle, most=8 << 20):
                f"grep -a -F {shlex.quote(needle)} | sed -E 's/\\x1b\\[[0-9;]*m//g' | tail -n 200")
     status, out, _ = ssh(worker, command, timeout=60)
     return out.splitlines() if status in (0, 1) else []
+
+
+def module_look(worker, what="held"):
+    """What WORKER's host module holds, read-only through the build's virtax-module-look (found beside the program
+    its systemd unit starts): WHAT is "held" ({abi, in_memory, put_away, room, layers, regions}) or "regions" (each
+    region, and per machine its size, held and away). The parsed JSON, or None when it does not answer."""
+    command = (f"exec=$(systemctl show -p ExecStart --value virtax-worker-{worker}.service); "
+               "bin=$(dirname \"$(printf '%s' \"$exec\" | grep -o 'path=[^ ;]*' | head -1 | cut -d= -f2)\"); "
+               f"sudo -n \"$bin/virtax-module-look\" {shlex.quote(what)}")
+    status, out, _ = ssh(worker, command, timeout=30)
+    try:
+        return json.loads(out) if status == 0 else None
+    except ValueError:
+        return None
+
+
+def away_by_machine(worker):
+    """{machine id: bytes of it put away} on WORKER, as its host module says; None when it does not answer."""
+    regions = module_look(worker, "regions")
+    if regions is None:
+        return None
+    return {machine: (held or {}).get("away", 0) for machine, held in (regions.get("machines") or {}).items()}
 
 
 def main(stage_name, cleanup_reserve, body):
