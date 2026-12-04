@@ -7,16 +7,16 @@
 # a put-back says what is held and goes on; an unchanged module is not touched.
 #
 # usage: rollout-module-test [ROLLOUT]     prints one line per case, then PASS or FAIL
+#
+# shellcheck disable=SC2016,SC2034 # each case's check is a string run by eval, which reads status there
 set -uo pipefail
 tool=${1:-$(cd "$(dirname "$0")" && pwd)/rollout}
 here=$(mktemp -d)
 stubs=$here/stubs
 mkdir -p "$stubs"
 for cmd in rmmod insmod systemctl modinfo; do
-    # shellcheck disable=SC2016 # the stub's own text, expanded when it runs
     printf '#!/bin/bash\necho "%s $*" >> "$CALLS"\n' "$cmd" > "$stubs/$cmd"
 done
-# shellcheck disable=SC2016 # the stub's own text, expanded when it runs
 printf '#!/bin/bash\nargs=(); while [ $# -gt 0 ]; do case $1 in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac; done\n/usr/bin/install "${args[@]}"\n' > "$stubs/install"
 chmod +x "$stubs"/*
 export PATH=$stubs:$PATH
@@ -71,4 +71,9 @@ result "the same module is not touched, held or not" '! grep -q "^rmmod" "$CALLS
 
 rm -rf /var/tmp/virtax-test-$$-*
 rm -rf "$here"
-[ $failed = 0 ] && echo PASS || { echo FAIL; exit 1; }
+if [ $failed = 0 ]; then
+    echo PASS
+else
+    echo FAIL
+    exit 1
+fi
