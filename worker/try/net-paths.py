@@ -9,8 +9,9 @@ keep HOST PORT SECONDS                 one kept TCP connection, a line every 50 
 df HOST PORT                           UDP datagrams with the don't-fragment bit, sizes up the sweep: "largest PACKET
                                        below_failed N" (PACKET counts the IP and UDP headers; below_failed is how many
                                        sizes under the largest got no answer)
-dns SERVER NAME WANT SECONDS           A questions for NAME to SERVER for SECONDS; WANT is an address, "none" (the name
-                                       must not resolve to anything) or "any": "rate R answered A wrong W failed F"
+dns SERVER NAME WANT SECONDS [RATE]    A questions for NAME to SERVER for SECONDS, at most RATE a second when given; WANT
+                                       is an address, "none" (the name must not resolve to anything) or "any":
+                                       "rate R answered A wrong W failed F"
 pattern N                              the pattern GET /bytes/N streams, to stdout
 iperf FILE                             one iperf3 -J answer: "bps B bytes N retrans R segments S lost L packets P"
 """
@@ -223,7 +224,8 @@ def answers(reply):
     return ident, flags & 0xF, found, kinds
 
 
-def dns(server, name, want, seconds):
+def dns(server, name, want, seconds, rate=None):
+    pace = 1.0 / float(rate) if rate else 0.0
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(1)
     end = time.monotonic() + float(seconds)
@@ -231,6 +233,8 @@ def dns(server, name, want, seconds):
     asked = answered = wrong = failed = 0
     why = {}
     while time.monotonic() < end:
+        if pace:
+            time.sleep(max(0.0, began + asked * pace - time.monotonic()))
         ident = random.randrange(65536)
         asked += 1
         try:
