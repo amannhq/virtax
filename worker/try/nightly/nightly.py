@@ -198,6 +198,33 @@ class Stage:
         said = " ".join((out + " " + err).split())[:600]
         return status == 0, said, began, ended
 
+    def vx_program(self, directory):
+        """Writes DIRECTORY/vx, a program a worker/try script runs as its vx (VX=...): the same vx on the control
+        host, run the same way, that also labels every create with the run's label, so that what the script makes
+        is found by that label. It reads nothing from standard input. Returns its path."""
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        program = directory / "vx"
+        ssh_words = " ".join(shlex.quote(word) for word in SSH)
+        program.write_text(f"""#!/bin/bash
+# vx of the nightly's run {self.run}: {self.vx_path} on {CONTROL}, with the operator's environment there.
+args=("$@")
+first=-1 second=-1
+for i in "${{!args[@]}}"; do
+    case "${{args[$i]}}" in --) break ;; -*) continue ;; esac
+    if [ $first -lt 0 ]; then first=$i; else second=$i; break; fi
+done
+if [ $second -ge 0 ]; then
+    case "${{args[$first]}} ${{args[$second]}}" in
+    "machine create" | "machine capture" | "disk create" | "disk copy" | "disk from-image" | "network create" | "port allocate" | "host create" | "gateway create")
+        args=("${{args[@]:0:$((second + 1))}}" --label {shlex.quote(self.label)} "${{args[@]:$((second + 1))}}") ;;
+    esac
+fi
+exec {ssh_words} -n {shlex.quote(CONTROL)} "source ~/virtax-env && exec {shlex.quote(self.vx_path)} $(printf '%q ' "${{args[@]}}")"
+""")
+        program.chmod(0o755)
+        return str(program)
+
     def listed(self, kind, *filters):
         ok, answer, _ = self.vx(kind, "list", *filters, timeout=120)
         if not ok or not isinstance(answer, dict):

@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""The nightly's judge of live migration: worker/try/move-judge, sized for a night.
+
+move-judge's machines (judge-idle, judge-disk, judge-net, judge-heavy, judge-bigdisk) are each moved a few times
+both ways between worker-0 and worker-1, with their page, block and packet patterns checked as move-judge checks
+them. It runs with this stage's vx (every create labelled with the run's label), beside machines it did not make
+(it never moves, stops or counts them), and keeps what it made: this stage removes it, by id, from move-judge's
+own list, then by the run's label. The sizes are the same every night (NIGHT, below: the big disk is 20 GiB with
+8 GiB filled, not move-judge's 50 GiB with 20); a try with a budget under 1500 s runs TRY's smaller sizes.
+
+Figures: held_ms_idle, held_ms_disk, held_ms_net, held_ms_heavy, held_ms_bigdisk (the median of each machine's
+moves, ms: the worker's held_us), held_ms_worst, differing_pages (DIFFERS lines after moves), moves_through_a_point,
+moves_called_off, moves, move_seconds_median; and still_ms_* (the machine's real stillness, where the build says
+it).
+
+    moves --out DIR --budget SECONDS --run RUN
+    moves --cleanup --run RUN
+"""
+
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nightly  # noqa: E402
+
+MACHINES = {"judge-idle": "idle", "judge-disk": "disk", "judge-net": "net", "judge-heavy": "heavy",
+            "judge-bigdisk": "bigdisk"}
+# The night's sizes (budget 1500 s and more), and a try's (any smaller budget), the same every time.
+NIGHT = {"JUDGE_MOVES": "6", "JUDGE_HEAVY_MOVES": "4", "JUDGE_BIGDISK_MOVES": "4", "JUDGE_BIGDISK_SIZE": "20G",
+         "JUDGE_BIGDISK_FILL": "8"}
+TRY = {"JUDGE_MOVES": "2", "JUDGE_HEAVY_MOVES": "2", "JUDGE_BIGDISK_MOVES": "2", "JUDGE_BIGDISK_SIZE": "10G",
+       "JUDGE_BIGDISK_FILL": "2"}
+# The columns of move-judge's moves.tsv (its record line).
+NAME, WAY, OUTCOME, MS, HELD_US, DIFFERS, WHY, PATH, STILL_US = 0, 2, 3, 4, 19, 20, 22, 23, 30
+
+
+def number(text):
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def judge_state(after):
+    """The state directory move-judge made (mktemp -d /tmp/judge.XXXXXX) since AFTER, or None."""
+    made = [path for path in Path("/tmp").glob("judge.*") if path.is_dir() and path.stat().st_ctime >= after]
+    return max(made, key=lambda path: path.stat().st_ctime) if made else None
+
+
+def body(stage):
+    vx = stage.vx_program(stage.out / "bin")
+    sizes = NIGHT if stage.budget >= 1500 else TRY
+    environment = dict(os.environ, VX=vx, JUDGE_KEEP="1", TRY_BESIDE_OTHERS="1", JUDGE_REFUSED_GO_ON="1",
+                       JUDGE_HISTORY=str(stage.out / "history.tsv"), **sizes)
+    stage.notes.append(f"{'A night' if sizes is NIGHT else 'A try (budget under 1500 s)'}: idle, disk and net moved "
+                       f"{sizes['JUDGE_MOVES']} times, heavy and the big disk {sizes['JUDGE_HEAVY_MOVES']}; the big disk "
+                       f"is {sizes['JUDGE_BIGDISK_SIZE']}iB with {sizes['JUDGE_BIGDISK_FILL']} GiB filled.")
+    began = time.time() - 1
+    log = open(stage.out / "judge.log", "w")
+    judge = subprocess.Popen(["worker/try/move-judge", *nightly.WORKERS], stdout=log, stderr=subprocess.STDOUT,
+                             env=environment, start_new_session=True)
+    stage.say(f"move-judge runs (pid {judge.pid}), {stage.left():.0f} s at most; its output in judge.log")
+    in_time = True
+    try:
+        judge.wait(timeout=max(60, stage.left()))
+    except subprocess.TimeoutExpired:
+        in_time = False
+        stage.say("move-judge did not end within the budget: it is stopped")
+        os.killpg(judge.pid, signal.SIGTERM)
+        try:
+            judge.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            os.killpg(judge.pid, signal.SIGKILL)
+            judge.wait()
+    log.close()
+    state = judge_state(began)
+    if state:
+        for name in ("moves.tsv", "failures", "made"):
+            if (state / name).exists():
+                shutil.copy(state / name, stage.out / name)
+        for line in (state / "made").read_text().splitlines() if (state / "made").exists() else []:
+            words = line.split()
+            if len(words) >= 2 and words[0] in nightly.KINDS:
+                stage.keep(words[0], words[1])
+    said = (stage.out / "judge.log").read_text(errors="replace").splitlines()
+    verdict = next((line.strip() for line in reversed(said) if line.strip() in ("PASS", "FAIL")), None)
+    stage.check("move-judge ran to its end within the budget", in_time and verdict is not None,
+                f"exit {judge.returncode}, last word {verdict or 'none'}")
+    stage.check("move-judge says PASS", verdict == "PASS",
+                "; ".join(line for line in said if "FAIL" in line or "DIFFERS" in line)[-500:])
+
+    rows = []
+    if state and (state / "moves.tsv").exists():
+        rows = [line.split("\t") for line in (state / "moves.tsv").read_text().splitlines() if line.strip()]
+    rows = [row for row in rows if len(row) > STILL_US]
+    moved = [row for row in rows if row[OUTCOME] == "moved"]
+    for machine, short in MACHINES.items():
+        mine = [row for row in moved if row[NAME] == machine]
+        held = [value / 1000 for value in (number(row[HELD_US]) for row in mine) if value is not None]
+        still = [value / 1000 for value in (number(row[STILL_US]) for row in mine) if value is not None]
+        stage.figure(f"held_ms_{short}", nightly.median(held), "ms", "lower")
+        stage.figure(f"still_ms_{short}", nightly.median(still), "ms", "lower")
+        stage.check(f"{machine} was moved", bool(mine), f"{len(mine)} moves")
+    held_all = [value / 1000 for value in (number(row[HELD_US]) for row in moved) if value is not None]
+    stage.figure("held_ms_worst", max(held_all) if held_all else None, "ms", "lower")
+    stage.figure("differing_pages", sum(int(number(row[DIFFERS]) or 0) for row in rows), "pages", "lower")
+    stage.figure("moves_through_a_point", sum(1 for row in rows if row[PATH].startswith("point")), "moves", "lower")
+    stage.figure("moves_called_off", sum(1 for row in rows if row[OUTCOME] in ("called-off", "round-bound")),
+                 "moves", "lower")
+    stage.figure("moves", len(rows), "moves", "higher")
+    seconds = [value / 1000 for value in (number(row[MS]) for row in moved) if value is not None]
+    stage.figure("move_seconds_median", nightly.median(seconds), "s", "lower")
+    if (stage.out / "judge.log").stat().st_size > nightly.LOG_LIMIT:
+        text = (stage.out / "judge.log").read_bytes()
+        (stage.out / "judge.log").write_bytes(text[:4 << 20] + b"\n... cut ...\n" + text[-8 << 20:])
+    return None
+
+
+nightly.main("moves", 240, body)
