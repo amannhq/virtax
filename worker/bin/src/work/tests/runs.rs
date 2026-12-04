@@ -184,3 +184,71 @@ async fn a_resume_whose_answer_is_lost_is_never_taken_for_a_guest_that_does_not_
     );
     bench.end().await;
 }
+
+/// Runs `name` here, pauses it, forgets what this worker knew of its guest
+/// (as for a machine that came here paused), and asks it to run: the vmm
+/// resumes it and the answer is lost.
+async fn resumed_without_an_answer(bench: &Bench, name: &str) {
+    bench.create(name, "10.64.0.3").await;
+    want(&bench.local, phase_of(name, Phase::Running)).await;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: name.into(),
+            phase: Phase::Paused,
+        },
+    )
+    .await;
+    want(&bench.local, phase_of(name, Phase::Paused)).await;
+    runs_here::gone(&bench.runs, &MachineId::from(name));
+    want(
+        &bench.local,
+        Want::Want {
+            machine: name.into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: name.into(),
+            phase: Phase::Paused,
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+}
+
+/// A guest whose resume said nothing, paused afterwards by its vmm, which
+/// says so: to an asker that keeps it is said not to run, and promised.
+#[tokio::test]
+async fn a_guest_paused_on_its_vmms_word_after_a_lost_resume_is_promised_to_an_asker_that_keeps() {
+    let bench = Bench::new().await;
+    let name = "runs-resume-reply-lost-then-paused";
+    resumed_without_an_answer(&bench, name).await;
+    let id = MachineId::from(name);
+    assert_eq!(
+        runs_here::answer(&bench.runs, &id, Some(1), true),
+        Answer::DoesNot
+    );
+    assert!(runs_here::promised(&bench.runs, &id));
+    bench.end().await;
+}
+
+/// The same, with the pause's answer lost too and the vmm saying nothing
+/// since: whether the guest runs is still not known, and nothing is promised.
+#[tokio::test]
+async fn a_guest_whose_pause_answer_is_lost_too_is_still_never_promised() {
+    let bench = Bench::new().await;
+    let name = "runs-resume-reply-lost-pause-reply-lost";
+    resumed_without_an_answer(&bench, name).await;
+    let id = MachineId::from(name);
+    assert_eq!(
+        runs_here::answer(&bench.runs, &id, Some(1), true),
+        Answer::CannotTell
+    );
+    assert!(!runs_here::promised(&bench.runs, &id));
+    bench.end().await;
+}

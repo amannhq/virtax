@@ -19,8 +19,10 @@ use crate::state::State;
 /// What this worker knows of one machine's guest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Guest {
-    /// Its guest is being started or resumed here now.
-    Starting,
+    /// Its guest is being started or resumed here now; `unsure` when whether
+    /// it ran here was not known before (a vmm found paused, or a resume that
+    /// did not say how it ended).
+    Starting { unsure: bool },
     /// Its guest has run here since the machine came here.
     Ran,
     /// A vmm found here after this worker started again holds it paused:
@@ -147,7 +149,7 @@ pub fn answer(runs: &Runs, id: &MachineId, at: Option<u64>, keep: bool) -> Answe
     }
     match here.guests.get(id) {
         Some(Guest::Ran) => Answer::Runs,
-        Some(Guest::Starting) => Answer::Starting,
+        Some(Guest::Starting { .. }) => Answer::Starting,
         Some(Guest::MayRun) => Answer::CannotTell,
         Some(Guest::Unknown) if !keep => Answer::CannotTell,
         Some(Guest::Unknown) | None => {
@@ -190,9 +192,13 @@ pub fn may_start(runs: &Runs, id: &MachineId, toward: bool) -> anyhow::Result<()
             "this worker's view has the machine neither on this worker nor moving to it: its guest is not started here"
         );
     }
-    if here.guests.get(id) != Some(&Guest::Ran) {
-        here.guests.insert(id.clone(), Guest::Starting);
-    }
+    let unsure = match here.guests.get(id) {
+        Some(Guest::Ran) => return Ok(()),
+        Some(Guest::Unknown | Guest::MayRun) => true,
+        Some(Guest::Starting { unsure }) => *unsure,
+        None => false,
+    };
+    here.guests.insert(id.clone(), Guest::Starting { unsure });
     Ok(())
 }
 
@@ -204,11 +210,15 @@ pub fn started(runs: &Runs, id: &MachineId, ran: bool) {
         true => {
             here.guests.insert(id.clone(), Guest::Ran);
         }
-        false => {
-            if here.guests.get(id) == Some(&Guest::Starting) {
+        false => match here.guests.get(id) {
+            Some(Guest::Starting { unsure: false }) => {
                 here.guests.remove(id);
             }
-        }
+            Some(Guest::Starting { unsure: true }) => {
+                here.guests.insert(id.clone(), Guest::Unknown);
+            }
+            _ => {}
+        },
     }
 }
 
@@ -230,6 +240,16 @@ pub fn unsure(runs: &Runs, id: &MachineId) {
     let mut here = lock(runs);
     if here.guests.get(id) != Some(&Guest::Ran) {
         here.guests.insert(id.clone(), Guest::MayRun);
+    }
+}
+
+/// `id`'s vmm itself says its guest is paused (a pause it answered, or what
+/// it holds): a guest that may have run since a resume that said nothing is
+/// now as one found paused, which may be promised to an asker that keeps.
+pub fn paused_said(runs: &Runs, id: &MachineId) {
+    let mut here = lock(runs);
+    if here.guests.get(id) == Some(&Guest::MayRun) {
+        here.guests.insert(id.clone(), Guest::Unknown);
     }
 }
 

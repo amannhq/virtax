@@ -4404,6 +4404,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Ok(Holding::Machine(held, phase, has, boots, lost)) if held == *id => {
                 running.phase = phase;
                 running.has = has;
+                if phase == Phase::Paused {
+                    runs::paused_said(&self.shared.runs, id);
+                }
                 say_lost(id, &lost);
                 if boots != running.boots {
                     tracing::info!(%id, boots, "the machine restarted itself; init is told everything again");
@@ -5280,7 +5283,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             runs::may_start(&self.shared.runs, id, self.toward_here(id))?;
         }
         let resuming = matches!(order, Steer::Resume);
+        let pausing = matches!(order, Steer::Pause);
         let ordered = self.order_now(order).await;
+        if pausing
+            && ordered.is_ok()
+            && self
+                .running
+                .as_ref()
+                .is_some_and(|running| running.phase == Phase::Paused)
+        {
+            runs::paused_said(&self.shared.runs, id);
+        }
         if resuming {
             match &ordered {
                 Ok(()) => {

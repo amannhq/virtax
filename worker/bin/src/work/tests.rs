@@ -53,6 +53,10 @@ static EXPECTED_ONCE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// Machines a fake worker-1 said it lost what was sent of, once.
 static LOST: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// Machines whose vmm resumed them and lost the answer.
+static RESUME_REPLY_LOST: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// Machines whose vmm paused them and lost the answer, and says nothing since.
+static PAUSE_REPLY_LOST: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// When the fake worker-1 was first asked to run each refused-then-lost machine.
 static REFUSED_SINCE: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
 /// The still copies the fake worker-1 was told are gone, as forgets.
@@ -937,6 +941,16 @@ impl Vmm for FakeVmm {
         _: Request<vmm::HoldingRequest>,
     ) -> Result<Response<vmm::HoldingAnswer>, Status> {
         self.6.gate.pass(overtaken::Step::Holding).await;
+        let silenced = self
+            .0
+            .lock()
+            .unwrap()
+            .holding
+            .as_ref()
+            .is_some_and(|(machine, _)| PAUSE_REPLY_LOST.lock().unwrap().contains(&machine.id));
+        if silenced {
+            return Err(Status::unavailable("this vmm says nothing now"));
+        }
         self.6
             .holdings
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1137,7 +1151,23 @@ impl Vmm for FakeVmm {
     }
 
     async fn pause(&self, _: Request<vmm::PauseRequest>) -> Result<Response<vmm::Busy>, Status> {
-        self.to(machine::Phase::Paused)
+        let paused = self.to(machine::Phase::Paused);
+        let lost = self
+            .0
+            .lock()
+            .unwrap()
+            .holding
+            .as_ref()
+            .map(|(machine, _)| machine.id.clone())
+            .filter(|machine| {
+                machine.contains("pause-reply-lost")
+                    && RESUME_REPLY_LOST.lock().unwrap().contains(machine)
+            });
+        if let Some(machine) = lost {
+            PAUSE_REPLY_LOST.lock().unwrap().insert(machine);
+            return Err(Status::unavailable("the answer was lost on the way"));
+        }
+        paused
     }
 
     async fn resume(&self, _: Request<vmm::ResumeRequest>) -> Result<Response<vmm::Busy>, Status> {
@@ -1170,8 +1200,10 @@ impl Vmm for FakeVmm {
             .unwrap()
             .holding
             .as_ref()
-            .is_some_and(|(machine, _)| machine.id.contains("resume-reply-lost"));
-        if lost {
+            .map(|(machine, _)| machine.id.clone())
+            .filter(|machine| machine.contains("resume-reply-lost"));
+        if let Some(machine) = lost {
+            RESUME_REPLY_LOST.lock().unwrap().insert(machine);
             return Err(Status::unavailable("the answer was lost on the way"));
         }
         resumed
