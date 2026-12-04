@@ -244,7 +244,8 @@ export class Hosts$ implements Hosts {
     options: {
       hostname: string;
       mode?: HostMode;
-      to: { machine: Ref<Machine>; port: number };
+      /** Where its connections go; nowhere when not given: it answers as for a machine that does not answer until it is pointed at one (under the cluster's second rules). */
+      to?: { machine: Ref<Machine>; port: number };
       certificate?: Ref<Certificate> | { issuer: IssuerName };
       from?: readonly string[];
       proxyProtocol?: boolean;
@@ -256,7 +257,7 @@ export class Hosts$ implements Hosts {
         ...describing(options),
         hostname: options.hostname,
         ...(options.mode !== undefined ? { mode: enumValue(options.mode, "mode") } : {}),
-        to: { machine: inward("machine", ref(options.to.machine)), port: options.to.port },
+        ...(options.to !== undefined ? { to: { machine: inward("machine", ref(options.to.machine)), port: options.to.port } } : {}),
         ...(options.certificate !== undefined ? { certificate: certificateChoice(options.certificate) } : {}),
         ...fromIn(options.from),
         ...(options.proxyProtocol !== undefined ? { proxy_protocol: options.proxyProtocol } : {}),
@@ -279,8 +280,13 @@ export class Hosts$ implements Hosts {
   update = async (host: Ref<Host>, as: Described): Promise<Host> =>
     hostOut(await this.wire.unary("Host", "Update", { host: inward("host", ref(host)), ...describing(as) }));
 
-  async point(host: Ref<Host>, to: { machine: Ref<Machine>; port: number }): Promise<Host> {
-    return hostOut(await this.wire.unary("Host", "Point", { host: inward("host", ref(host)), to: { machine: inward("machine", ref(to.machine)), port: to.port } }));
+  async point(host: Ref<Host>, to: { machine: Ref<Machine>; port: number } | undefined): Promise<Host> {
+    return hostOut(
+      await this.wire.unary("Host", "Point", {
+        host: inward("host", ref(host)),
+        ...(to !== undefined ? { to: { machine: inward("machine", ref(to.machine)), port: to.port } } : {}),
+      }),
+    );
   }
 
   async certify(host: Ref<Host>, certificate: Ref<Certificate> | { issuer: IssuerName }): Promise<Host> {

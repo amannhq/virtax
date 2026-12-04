@@ -43,6 +43,7 @@ fn cluster() -> proto::State {
             name: String::from("w1"),
             at: String::from("10.0.0.1"),
             kind: proto::NodeKind::Worker as i32,
+            applies: None,
         })),
     ));
     done::<model::Network>(apply(
@@ -238,6 +239,7 @@ fn a_point_whose_machine_is_being_moved_does_not_fail_at_the_handover() {
             name: String::from("w2"),
             at: String::from("10.0.0.2"),
             kind: proto::NodeKind::Worker as i32,
+            applies: None,
         })),
     ));
     capture(&mut state, "m1", "p1");

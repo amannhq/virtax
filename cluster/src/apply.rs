@@ -190,6 +190,9 @@ failures! {
     proto::NotItsWorker => "virtax.cluster.NotItsWorker", Forbidden, "only the worker the machine is on, or is moving to, reports of it";
     proto::NotItsVolume => "virtax.cluster.NotItsVolume", Forbidden, "only the worker that has a volume reports what is written to it";
     proto::NotSwitched => "virtax.cluster.NotSwitched", Conflict, "the cluster is not as the switch expects it: the machine stays where it is";
+    proto::RunsThere => "virtax.control.RunsThere", Conflict, "the worker the machine moved to runs it";
+    proto::NotArriving => "virtax.control.NotArriving", Conflict, "the machine is not between two workers";
+    proto::CannotFollow => "virtax.cluster.CannotFollow", Conflict, "the node's build cannot apply the rules the cluster has agreed to";
     proto::NoSuchKey => "virtax.cluster.NoSuchKey", Missing, "no such API key";
     proto::Malformed => "virtax.cluster.Malformed", Invalid, "the change does not carry what applying it needs";
     proto::NotWaiting => "virtax.cluster.NotWaiting", Missing, "nothing of that is waiting; it may have taken too long";
@@ -464,11 +467,12 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
         Change::HoldAddresses(hold) => hold_addresses(state, hold),
         Change::Built(built) => self::built(state, built),
         Change::RaiseRules(raise) => raise_rules(state, &raise),
+        Change::BringBack(back) => bring_back(state, &back),
         Change::Capacity(change) => place::capacity(state, change),
         Change::CreateCredential(change) => registries::create(state, change),
         Change::UpdateCredential(change) => registries::change(state, change),
         Change::RemoveCredential(change) => registries::remove(state, change),
-        Change::NodeHeld(_) => Err(malformed("a change this build does not apply yet")),
+        Change::NodeHeld(held) => node_held(state, held),
         Change::CertificateIssued(issued) => public::certificate_issued(state, issued),
         Change::CertificateFailed(failed) => public::certificate_failed(state, failed),
         Change::CertificateOrdered(ordered) => public::certificate_ordered(state, ordered),
@@ -548,6 +552,7 @@ fn applied(state: &mut proto::State, change: Change) -> Applied {
             )?;
             let at = machine_at(state, &change.machine)?;
             let machine = &mut state.machines[at];
+            machine.arriving = None;
             if machine.phase() == Phase::Hibernated && machine.on.is_none() {
                 return stop_hibernated(state, change.machine);
             }
@@ -828,6 +833,17 @@ fn join(state: &mut proto::State, change: proto::JoinNode) -> Applied {
     given(&change.name, "the node's name")?;
     if let Ok(at) = member_at(state, &change.name) {
         return Ok(Answer::of(&state.members[at]));
+    }
+    if crate::rules::second(state) {
+        let applies = change.applies.unwrap_or(proto::Applies { from: 1, to: 1 });
+        let agreed = crate::rules_of(state);
+        if !(applies.from <= agreed && agreed <= applies.to) {
+            return Err(proto::CannotFollow {
+                applies: Some(applies),
+                agreed,
+            }
+            .into());
+        }
     }
     let (kind, placement) = match change.kind() {
         proto::NodeKind::Ingress => (
@@ -1336,6 +1352,11 @@ fn empty(state: &mut proto::State, layer: &str) -> Applied {
         if volume.open.is_some() {
             return Err(malformed("a layer that no open volume has"));
         }
+        if crate::rules::second(state) && volume.held.is_some() {
+            return Err(malformed(
+                "a layer that no worker still holds: its holder may push writes for it",
+            ));
+        }
         frozen |= volume
             .chain
             .iter()
@@ -1393,8 +1414,93 @@ fn raise_rules(state: &mut proto::State, raise: &proto::RaiseRules) -> Applied {
     noted()
 }
 
+/// A machine the cluster moved, and which the worker it moved to has not run,
+/// is on the worker it came from again: that worker has its disks again, as
+/// it had them before the switch, and the places held for their live layers.
+/// Only while the machine is arriving, whatever is wanted of it: one wanted
+/// hibernated stays wanted so, and is hibernated there. A stop ended arriving.
+/// Only under the second rules.
+fn bring_back(state: &mut proto::State, back: &proto::BringBack) -> Applied {
+    if !crate::rules::second(state) {
+        return Err(malformed("a change the agreed rules know"));
+    }
+    let at = machine_at(state, &back.machine)?;
+    let machine = &mut state.machines[at];
+    let to = match (machine.arriving.is_some(), machine.on.clone()) {
+        (true, Some(to)) => to,
+        (false, Some(_))
+            if matches!(machine.wanted(), Phase::Running | Phase::Paused)
+                && matches!(machine.phase(), Phase::Running | Phase::Paused) =>
+        {
+            return Err(control_runs_there(&back.machine));
+        }
+        _ => {
+            return Err(proto::NotArriving {
+                machine: back.machine.clone(),
+            }
+            .into());
+        }
+    };
+    let Some(arriving) = machine.arriving.take() else {
+        return Err(control_runs_there(&back.machine));
+    };
+    let from = arriving.from;
+    machine.on = Some(from.clone());
+    machine.moving = None;
+    let answer = Answer::of(&*machine);
+    let disks: HashSet<String> = blocks(machine.shape.as_ref())
+        .map(|block| block.disk.clone())
+        .collect();
+    let mut live: HashSet<proto::StoredLayerName> = HashSet::new();
+    for volume in &mut state.volumes {
+        if disks.contains(&volume.name) {
+            volume.open = Some(from.clone());
+            volume.held = Some(from.clone());
+            volume.left = None;
+            if let Some(top) = volume.chain.last().filter(|top| top.is() == Is::Live) {
+                live.insert(disk_layer(&top.layer));
+            }
+        }
+    }
+    for segment in &mut state.segments {
+        if let Some(proto::segment::Use::Held(held)) = &mut segment.r#use
+            && held.by == to
+            && held
+                .layer
+                .as_ref()
+                .is_some_and(|layer| live.contains(layer))
+        {
+            held.by.clone_from(&from);
+        }
+    }
+    Ok(answer)
+}
+
+fn control_runs_there(machine: &str) -> Refusal {
+    proto::RunsThere {
+        machine: String::from(machine),
+    }
+    .into()
+}
+
+/// What holds a member up, as it said, under the second rules: nothing is
+/// placed on a member that is held up. Every build before them refused the
+/// change, and the first rules still do.
+fn node_held(state: &mut proto::State, change: proto::NodeHeld) -> Applied {
+    if !crate::rules::second(state) {
+        return Err(malformed("a change this build does not apply yet"));
+    }
+    let at = member_at(state, &change.node)?;
+    let member = &mut state.members[at];
+    member.held = change.held.filter(|held| !held.is_empty());
+    Ok(Answer::of(&*member))
+}
+
 #[cfg(test)]
 mod raise_tests;
+
+#[cfg(test)]
+mod second_tests;
 
 #[cfg(test)]
 mod built_tests;
@@ -2381,6 +2487,7 @@ fn start(state: &mut proto::State, change: proto::StartMachine) -> Applied {
     };
     asked(state, &change.machine, &change.on, &placing);
     let machine = &mut state.machines[at];
+    machine.arriving = None;
     machine.set_wanted(Phase::Running);
     machine.called_off = None;
     placed(machine, placing);
@@ -2475,6 +2582,7 @@ fn wake(state: &mut proto::State, change: proto::WakeMachine) -> Applied {
     let placing = place::to_start(state, &change.on, need, &disks_of(&state.machines[at]))?;
     asked(state, &change.machine, &change.on, &placing);
     let machine = &mut state.machines[at];
+    machine.arriving = None;
     machine.set_wanted(Phase::Running);
     placed(machine, placing);
     Ok(wanted(machine))
@@ -2514,6 +2622,7 @@ fn move_machine(state: &mut proto::State, change: proto::MoveMachine) -> Applied
     let need = place::Need::of(state.machines[at].shape.as_ref());
     let to = place::on(state, &change.to, need, from.as_deref())?;
     state.machines[at].moving = Some(to);
+    state.machines[at].arriving = None;
     state.machines[at].held_still_at_most = change.held_still_at_most;
     state.machines[at].called_off = None;
     Ok(Answer::of(&state.machines[at]))
@@ -3766,6 +3875,9 @@ fn transitioned(state: &mut proto::State, transition: proto::Transition) -> Appl
     if matches!(to, Phase::Running | Phase::Paused) && !transition.on.is_empty() {
         machine.on = Some(transition.on.clone());
     }
+    if matches!(to, Phase::Running | Phase::Paused | Phase::Stopped) {
+        machine.arriving = None;
+    }
     let arrived = matches!(to, Phase::Running | Phase::Paused)
         && machine.moving.is_some()
         && machine.moving == machine.on;
@@ -3970,6 +4082,7 @@ mod tests {
                 name: String::from("w1"),
                 at: String::from("10.0.0.1"),
                 kind: proto::NodeKind::Worker as i32,
+                applies: None,
             })),
         ));
         done::<model::Network>(apply(
@@ -4608,6 +4721,7 @@ mod tests {
                 name: String::from("ingress-0"),
                 at: String::from("10.0.0.2"),
                 kind: proto::NodeKind::Ingress as i32,
+                applies: None,
             })),
         ));
         done::<proto::Left>(apply(
@@ -4944,6 +5058,7 @@ mod tests {
                 name: String::from("w2"),
                 at: String::from("10.0.0.2"),
                 kind: proto::NodeKind::Worker as i32,
+                applies: None,
             })),
         ));
         for worker in ["w1", "w2"] {

@@ -43,6 +43,7 @@ fn cluster() -> proto::State {
             name: String::from("w1"),
             at: String::from("10.0.0.1"),
             kind: proto::NodeKind::Worker as i32,
+            applies: None,
         })),
     ));
     done::<model::Network>(apply(
@@ -259,6 +260,7 @@ fn a_paused_machine_on_a_worker_is_moved_and_one_between_phases_is_not() {
             name: String::from("w2"),
             at: String::from("10.0.0.2"),
             kind: proto::NodeKind::Worker as i32,
+            applies: None,
         })),
     ));
     transition(&mut state, "m1", Phase::Running);
@@ -305,6 +307,7 @@ fn a_paused_machine_that_is_moved_arrives_paused_and_is_at_rest_where_it_landed(
             name: String::from("w2"),
             at: String::from("10.0.0.2"),
             kind: proto::NodeKind::Worker as i32,
+            applies: None,
         })),
     ));
     transition(&mut state, "m1", Phase::Running);

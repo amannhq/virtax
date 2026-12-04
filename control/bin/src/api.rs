@@ -181,3 +181,30 @@ impl<S: tokio_stream::Stream> tokio_stream::Stream for Ending<S> {
         self.stream.as_mut().poll_next(context)
     }
 }
+
+impl Api {
+    /// The answer to an operation whose change only the rules `needs` know,
+    /// while the cluster applies older ones: the nodes that hold the raise
+    /// back.
+    pub fn rules_not_agreed(&self, state: &virtax_cluster::proto::State, needs: u32) -> Status {
+        let controls: Vec<String> = self
+            .cluster
+            .controls()
+            .iter()
+            .map(|control| control.name.to_string())
+            .collect();
+        let waits_for = virtax_cluster::rules::raise(state, &controls)
+            .map(|raise| raise.waits_for.into_iter().map(|one| one.node).collect())
+            .unwrap_or_default();
+        crate::failure::failure(
+            tonic::Code::Unavailable,
+            "the cluster's nodes do not all run a build that can do this yet",
+            "virtax.cluster.RulesNotAgreed",
+            &virtax_control_api::machine::RulesNotAgreed {
+                needs,
+                agreed: virtax_cluster::rules_of(state),
+                waits_for,
+            },
+        )
+    }
+}

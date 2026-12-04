@@ -43,6 +43,7 @@ fn cluster() -> proto::State {
             name: String::from("w1"),
             at: String::from("10.0.0.1"),
             kind: proto::NodeKind::Worker as i32,
+            applies: None,
         })),
     ));
     done::<model::Network>(apply(
@@ -144,6 +145,7 @@ fn the_segments_the_old_worker_holds_for_a_moved_machines_disks_go_to_the_worker
             name: String::from("w2"),
             at: String::from("10.0.0.2"),
             kind: proto::NodeKind::Worker as i32,
+            applies: None,
         })),
     ));
     disk(&mut state, "d1");

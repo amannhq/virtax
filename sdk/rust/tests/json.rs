@@ -125,6 +125,7 @@ fn inside_of_everything() -> model::Inside {
 
 fn machines() -> Vec<cluster::Placed> {
     let everything = cluster::Placed {
+        arriving: None,
         id: "mch_1".into(),
         name: "web".into(),
         labels: [("team".to_owned(), "web".to_owned())].into(),

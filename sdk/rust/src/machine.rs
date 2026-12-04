@@ -987,6 +987,10 @@ pub struct Machine {
     pub waiting: Option<String>,
     /// The worker it is being moved to.
     pub moving: Option<NodeName>,
+    /// The worker it came from, from the change that moved it to the worker it is on until that worker says it
+    /// runs or is paused there: that worker still holds it still, and it may still be brought back
+    /// ([`MachineHandle::back`](crate::MachineHandle::back)).
+    pub arriving: Option<NodeName>,
     /// While it is moving, when the move asked for a span of its own: the longest it may be held still for the switch.
     pub held_still_at_most: Option<Duration>,
     /// While it is wanted stopped and the stop was not forced: how long it is given to shut down by itself.
@@ -1015,6 +1019,9 @@ impl Machine {
             from: placed.from.and_then(wire::some).map(PointId::from),
             waiting: placed.waiting.and_then(wire::some),
             moving: placed.moving.and_then(wire::some).map(NodeName::from),
+            arriving: placed
+                .arriving
+                .map(|arriving| NodeName::from(arriving.from)),
             held_still_at_most: placed.held_still_at_most.map(Duration::from_millis),
             gently: placed.gently.map(Duration::from_secs),
             called_off: placed.called_off.map(|off| CalledOff {

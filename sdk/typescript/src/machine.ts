@@ -102,6 +102,8 @@ interface MachineCommon extends Described {
   /** The last move, hibernation or start of the machine that was called off, why and when. A start is called off when nothing can ever make it happen, as when the point the machine was to carry on from has failed: the machine then rests stopped. It goes as soon as a later move, hibernation or start is asked for. */
   readonly calledOff?: { readonly doing: "move" | "hibernation" | "start"; readonly why: string; readonly at: Date };
   readonly moving?: NodeName;
+  /** There from the change that moved the machine to the worker it is on until that worker says it runs, or is paused, there: the worker it came from still holds it still, whole, and it may still be brought back (`back`). */
+  readonly arriving?: { readonly from: NodeName };
   /** While it is moving, when the move asked for a span of its own: the longest it may be held still for the switch, in milliseconds. */
   readonly heldStillAtMost?: number;
 }
@@ -259,6 +261,8 @@ export interface Machines {
   move(machine: Ref<Machine>, options?: { to?: NodeName; heldStillAtMost?: number } & Cancel): Promise<Machine>;
   /** Moves the machine and waits until it runs, or is paused, where it went ({@link Waiting}). */
   move(machine: Ref<Machine>, options: { to?: NodeName; heldStillAtMost?: number } & Waiting): Promise<Arrival>;
+  /** Brings back a machine the cluster moved to a worker which has not run it: it is on the worker it came from again, which lets it run on. The worker it moved to is asked first whether it runs it; when that worker is silent, only `silent` (the caller has made sure it does not run the machine) brings it back. Under the cluster's second rules. */
+  back(machine: Ref<Machine>, options?: { silent?: boolean } & Cancel): Promise<Machine>;
   moving(machine: Ref<Machine>, options?: Cancel): AsyncIterable<MoveProgress>;
 
   /** Gives the machine one more block or net, under the name it has: one call. */

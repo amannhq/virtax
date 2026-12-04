@@ -112,6 +112,57 @@ pub async fn start(
     start_applying(name, keep, network, crate::APPLIES).await
 }
 
+/// Brings a COPY of a node's keep from the state kept there to everything
+/// its log has committed, by this build's rules, and answers how far it came
+/// and the state. It refuses a log that lacks an entry after the kept state
+/// (purged past it), and a copy this build is held up on. Never point it at
+/// a keep a node uses.
+pub async fn replay(keep: &Path) -> std::io::Result<(u64, crate::proto::State)> {
+    use openraft::storage::RaftLogStorage;
+    let kept: Option<u64> = rusqlite::Connection::open_with_flags(
+        keep.join("state.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(std::io::Error::other)?
+    .query_row("SELECT applied FROM kept", [], |row| {
+        row.get::<_, String>(0)
+    })
+    .ok()
+    .and_then(|applied| {
+        serde_json::from_str::<Option<openraft::type_config::alias::LogIdOf<Types>>>(&applied).ok()
+    })
+    .flatten()
+    .map(|id| id.index);
+    let mut log = Log::open(&keep.join("log"))?;
+    let purged = log
+        .get_log_state()
+        .await?
+        .last_purged_log_id
+        .map(|id| id.index);
+    if let Some(purged) = purged
+        && kept.is_none_or(|kept| purged > kept)
+    {
+        return Err(std::io::Error::other(format!(
+            "the log is purged up to {purged}, past the kept state at {kept:?}: entries after the kept state are missing, so nothing can be replayed"
+        )));
+    }
+    if let Some(committed) = log.read_committed().await?.map(|id| id.index) {
+        use openraft::RaftLogReader;
+        let next = kept.map_or(0, |kept| kept + 1);
+        if committed >= next && log.try_get_log_entries(next..next + 1).await?.is_empty() {
+            return Err(std::io::Error::other(format!(
+                "the log lacks entry {next}, the one after the kept state: nothing can be replayed"
+            )));
+        }
+    }
+    let machine = Machine::open(&keep.join("state.sqlite"), &mut log).await?;
+    if let Some(why) = machine.shared().held() {
+        return Err(std::io::Error::other(format!("held up: {why}")));
+    }
+    let current = machine.shared().current();
+    Ok((current.at.0, current.state.as_ref().clone()))
+}
+
 /// `start`, for a build that applies `applies`.
 pub(crate) async fn start_applying(
     name: &NodeName,

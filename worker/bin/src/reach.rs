@@ -144,6 +144,21 @@ fn started<T>(first: Option<T>) -> Result<T, Status> {
 
 #[tonic::async_trait]
 impl Reach for Reached {
+    /// A worker with no vmm for the machine surely does not run it; one that
+    /// has its vmm cannot tell here yet whether the guest has run, and says
+    /// nothing, so that the machine is brought back only by a person who made
+    /// sure.
+    async fn runs(
+        &self,
+        request: Request<crate::proto::RunsRequest>,
+    ) -> Result<Response<crate::proto::RunsAnswer>, Status> {
+        let machine = request.into_inner().machine;
+        let here = self.socket(&machine).await.is_ok();
+        Ok(Response::new(crate::proto::RunsAnswer {
+            runs: (!here).then_some(false),
+        }))
+    }
+
     async fn progress(
         &self,
         request: Request<ProgressRequest>,

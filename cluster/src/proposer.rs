@@ -640,6 +640,45 @@ impl Nodes {
         }
     }
 
+    /// Records in the state, under the second rules, what holds a member up
+    /// when that changed: the leader proposes it from a task of its own, so
+    /// that the node's report is answered at once.
+    fn record_held(&self, from: &str, held: Option<&String>) {
+        let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
+        let state = self.repository.agreed().1;
+        if !leading || !crate::rules::second(&state) {
+            return;
+        }
+        let told = held.filter(|held| !held.is_empty()).cloned();
+        let recorded = state.members.iter().find_map(|member| {
+            let name = match member.node.as_ref()?.kind.as_ref()? {
+                crate::proto::learner::Kind::Worker(worker) => &worker.name,
+                crate::proto::learner::Kind::Ingress(ingress) => &ingress.name,
+            };
+            (name == from).then(|| member.held.clone())
+        });
+        let Some(recorded) = recorded else {
+            return;
+        };
+        if recorded == told {
+            return;
+        }
+        let change = Change {
+            change: Some(crate::proto::change::Change::NodeHeld(
+                crate::proto::NodeHeld {
+                    node: from.to_owned(),
+                    held: told,
+                },
+            )),
+        };
+        let (proposer, node) = (Arc::clone(&self.proposer), from.to_owned());
+        tokio::spawn(async move {
+            if let Err(error) = proposer.propose(change).await {
+                tracing::warn!(%error, node, "what holds the node up is not recorded");
+            }
+        });
+    }
+
     fn told_held(&self, from: &str, held: Option<String>) {
         if let Ok(mut helds) = self.helds.lock() {
             match held.filter(|held| !held.is_empty()) {
@@ -728,6 +767,7 @@ impl nodes_server::Nodes for Nodes {
         self.saw(&request.from);
         self.told_held(&request.from, request.held.clone());
         self.told_applies(&request.from, request.applies);
+        self.record_held(&request.from, request.held.as_ref());
         self.built(&request.from, &request.build);
         self.record_build(&request.from, &request.build, request.applies)
             .await;
@@ -857,6 +897,7 @@ impl nodes_server::Nodes for Nodes {
         self.saw(&request.from);
         self.told_held(&request.from, request.held.clone());
         self.told_applies(&request.from, request.applies);
+        self.record_held(&request.from, request.held.as_ref());
         self.built(&request.from, &request.build);
         self.record_build(&request.from, &request.build, request.applies)
             .await;

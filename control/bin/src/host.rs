@@ -57,6 +57,10 @@ impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Host>, Status> {
         let request = request.into_inner();
         crate::limits::from(request.from.as_ref())?;
+        let state = self.state();
+        if request.to.is_none() && !virtax_cluster::rules::second(&state) {
+            return Err(self.rules_not_agreed(&state, 2));
+        }
         let mode = request.mode.map_or(Mode::Http, |mode| {
             Mode::try_from(mode).unwrap_or(Mode::Http)
         });
@@ -128,6 +132,10 @@ impl Service for Api {
 
     async fn point(&self, request: Request<PointRequest>) -> Result<Response<Host>, Status> {
         let request = request.into_inner();
+        let state = self.state();
+        if request.to.is_none() && !virtax_cluster::rules::second(&state) {
+            return Err(self.rules_not_agreed(&state, 2));
+        }
         self.propose(Change::PointHost(PointHost {
             host: request.host,
             to: request.to,

@@ -43,6 +43,7 @@ fn moving() -> proto::State {
                 name: String::from(name),
                 at: String::from(at),
                 kind: proto::NodeKind::Worker as i32,
+                applies: None,
             })),
         ));
         done(apply(
@@ -353,6 +354,207 @@ fn a_call_off_that_reaches_the_cluster_after_the_switch_was_agreed_is_refused_an
     );
     assert_eq!(state.machines[0].called_off, None);
     assert!(!state.called_off.contains_key("m1"));
+}
+
+#[test]
+fn a_switch_whose_worker_has_reported_since_is_refused_under_the_second_rules_only() {
+    let since = |rules: u32| {
+        let mut state = moving();
+        state.rules = rules;
+        done(apply(
+            &mut state,
+            report(
+                "w1",
+                3,
+                Reported::Waiting(proto::reported::Waiting {
+                    machine: String::from("m1"),
+                    why: Some(String::from("it waits")),
+                }),
+            ),
+        ));
+        let before = state.clone();
+        let outcome = apply(&mut state, change(Change::Switch(switch(&[7, 9]))));
+        (state, before, outcome)
+    };
+    let (first, _, outcome) = since(1);
+    assert!(
+        matches!(outcome, Outcome::Done(_)),
+        "the first rules take it: {outcome:?}"
+    );
+    assert_eq!(first.machines[0].on.as_deref(), Some("w2"));
+    let (second, before, outcome) = since(2);
+    let Outcome::Refused(refusal) = outcome else {
+        panic!("the second rules take a switch its worker has reported since: {outcome:?}");
+    };
+    let not = proto::NotSwitched::decode(refusal.detail.as_slice()).unwrap();
+    assert_eq!(
+        not.why,
+        "the worker it leaves has reported since it proposed the switch"
+    );
+    assert!(second == before);
+}
+
+fn back() -> proto::Change {
+    change(Change::BringBack(proto::BringBack {
+        machine: String::from("m1"),
+    }))
+}
+
+fn switched(rules: u32) -> proto::State {
+    let mut state = moving();
+    state.rules = rules;
+    done(apply(&mut state, change(Change::Switch(switch(&[7, 9])))));
+    state
+}
+
+#[test]
+fn a_switched_machine_is_arriving_under_the_second_rules_only() {
+    assert_eq!(switched(1).machines[0].arriving, None);
+    assert_eq!(
+        switched(2).machines[0].arriving,
+        Some(proto::Arriving {
+            from: String::from("w1")
+        })
+    );
+}
+
+#[test]
+fn an_arriving_machine_brought_back_is_on_the_worker_it_came_from_with_its_disks_and_places() {
+    let mut state = switched(2);
+    let placed: proto::Placed = done(apply(&mut state, back())).decode().unwrap();
+    assert_eq!(placed.on.as_deref(), Some("w1"));
+    let machine = &state.machines[0];
+    assert_eq!(
+        (
+            machine.on.as_deref(),
+            machine.arriving.clone(),
+            machine.moving.clone()
+        ),
+        (Some("w1"), None, None)
+    );
+    let volume = &state.volumes[0];
+    assert_eq!(
+        (
+            volume.open.as_deref(),
+            volume.held.as_deref(),
+            volume.left.clone()
+        ),
+        (Some("w1"), Some("w1"), None)
+    );
+    assert_eq!(
+        holders(&state),
+        [(7, String::from("w1")), (9, String::from("w1"))]
+    );
+}
+
+#[test]
+fn bringing_back_is_refused_under_the_first_rules_and_once_the_machine_runs_on_its_destination() {
+    let mut first = switched(1);
+    let before = first.clone();
+    assert!(matches!(apply(&mut first, back()), Outcome::Refused(_)));
+    assert!(first == before);
+    let mut second = switched(2);
+    done(apply(
+        &mut second,
+        report(
+            "w2",
+            1,
+            Reported::Transition(proto::Transition {
+                machine: String::from("m1"),
+                to: Phase::Running as i32,
+                on: String::from("w2"),
+            }),
+        ),
+    ));
+    assert_eq!(
+        second.machines[0].arriving, None,
+        "the destination's first run ends arriving"
+    );
+    let before = second.clone();
+    let outcome = apply(&mut second, back());
+    assert!(
+        matches!(&outcome, Outcome::Refused(refusal) if refusal.detail_type == "virtax.control.RunsThere"),
+        "{outcome:?}"
+    );
+    assert!(second == before);
+}
+
+#[test]
+fn a_hibernation_of_an_arriving_machine_waits_and_a_back_brings_it_to_the_source_still_wanted_hibernated()
+ {
+    let mut state = switched(2);
+    done(apply(
+        &mut state,
+        change(Change::HibernateMachine(proto::HibernateMachine {
+            machine: String::from("m1"),
+            ..Default::default()
+        })),
+    ));
+    assert_eq!(state.machines[0].wanted(), Phase::Hibernated);
+    assert!(
+        state.machines[0].arriving.is_some(),
+        "a hibernation never ends arriving by itself"
+    );
+    done(apply(&mut state, back()));
+    let machine = &state.machines[0];
+    assert_eq!(
+        machine.on.as_deref(),
+        Some("w1"),
+        "on the source, which alone holds its memory"
+    );
+    assert_eq!(
+        machine.wanted(),
+        Phase::Hibernated,
+        "and still wanted hibernated, to be hibernated there"
+    );
+    assert_eq!(machine.arriving, None);
+}
+
+#[test]
+fn a_stop_ends_arriving_and_a_start_afterwards_is_not_brought_back() {
+    let mut state = switched(2);
+    done(apply(
+        &mut state,
+        change(Change::StopMachine(proto::StopMachine {
+            machine: String::from("m1"),
+            ..Default::default()
+        })),
+    ));
+    assert_eq!(
+        state.machines[0].arriving, None,
+        "the stop's own apply ends arriving"
+    );
+    done(apply(
+        &mut state,
+        report(
+            "w2",
+            1,
+            Reported::Transition(proto::Transition {
+                machine: String::from("m1"),
+                to: Phase::Stopped as i32,
+                on: String::from("w2"),
+            }),
+        ),
+    ));
+    done(apply(
+        &mut state,
+        change(Change::StartMachine(proto::StartMachine {
+            machine: String::from("m1"),
+            on: String::from("w2"),
+            ..Default::default()
+        })),
+    ));
+    assert_eq!(state.machines[0].arriving, None);
+    let before = state.clone();
+    let outcome = apply(&mut state, back());
+    assert!(
+        matches!(&outcome, Outcome::Refused(refusal) if refusal.detail_type == "virtax.control.NotArriving"),
+        "a machine started anew is not arriving from before: {outcome:?}"
+    );
+    assert!(
+        state == before,
+        "nothing is opened or held on the worker it once came from"
+    );
 }
 
 #[test]

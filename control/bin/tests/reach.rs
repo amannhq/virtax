@@ -82,6 +82,13 @@ impl Reach for Fake {
         Box<dyn tokio_stream::Stream<Item = Result<worker::MoveProgress, Status>> + Send>,
     >;
 
+    async fn runs(
+        &self,
+        _request: Request<worker::RunsRequest>,
+    ) -> Result<Response<worker::RunsAnswer>, Status> {
+        Ok(Response::new(worker::RunsAnswer { runs: Some(false) }))
+    }
+
     async fn progress(
         &self,
         request: Request<worker::ProgressRequest>,

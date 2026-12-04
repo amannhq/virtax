@@ -43,6 +43,7 @@ fn cluster() -> proto::State {
             name: String::from("w1"),
             at: String::from("10.0.0.1"),
             kind: proto::NodeKind::Worker as i32,
+            applies: None,
         })),
     ));
     done::<model::Network>(apply(
@@ -134,6 +135,7 @@ fn worker(state: &mut proto::State, name: &str, cpus: u32, memory_total: u64) {
             name: String::from(name),
             at: String::from("10.0.0.9"),
             kind: proto::NodeKind::Worker as i32,
+            applies: None,
         })),
     ));
     done::<proto::Member>(apply(
@@ -323,6 +325,7 @@ fn a_worker_that_has_not_said_its_size_is_picked_only_when_no_other_has_room() {
             name: String::from("unsaid"),
             at: String::from("10.0.0.8"),
             kind: proto::NodeKind::Worker as i32,
+            applies: None,
         })),
     ));
     worker(&mut state, "said", 4, 1 << 30);

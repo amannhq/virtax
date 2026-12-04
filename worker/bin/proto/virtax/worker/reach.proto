@@ -6,6 +6,9 @@ service Reach {
   rpc Console(stream ConsoleRequest) returns (stream Chunk);
   rpc Call(stream CallRequest) returns (stream Chunk);
   rpc Progress(ProgressRequest) returns (stream MoveProgress);
+  // Whether this worker runs a machine: asked by a control node before it
+  // brings back a machine moved here.
+  rpc Runs(RunsRequest) returns (RunsAnswer);
 }
 
 message Chunk {
@@ -64,4 +67,14 @@ message MoveProgress {
 
 message NotMoving {
   string machine = 1;
+}
+
+message RunsRequest {
+  string machine = 1;
+}
+
+message RunsAnswer {
+  // Whether the machine runs here: false when it surely does not, absent when
+  // this worker cannot tell.
+  optional bool runs = 1;
 }

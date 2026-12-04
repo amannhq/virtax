@@ -26,7 +26,7 @@ pub enum Host {
     List(List),
     #[command(about = "Change a host's name, labels or tags")]
     Update(Update),
-    #[command(about = "Send a host's connections to another machine or port")]
+    #[command(about = "Send a host's connections to another machine or port, or nowhere")]
     Route(Route),
     #[command(about = "Show another certificate for a host")]
     Certify(Certify),
@@ -134,9 +134,9 @@ pub struct Create {
     #[arg(
         value_parser = words::host_target,
         add = completion::host_target(),
-        help = "the machine's port it reaches, MACHINE:PORT"
+        help = "the machine's port it reaches, MACHINE:PORT; nowhere, when left out"
     )]
-    to: HostTarget,
+    to: Option<HostTarget>,
     #[command(flatten)]
     describe: Describe,
     #[command(flatten)]
@@ -171,7 +171,7 @@ impl Create {
             .client()
             .await?
             .hosts()
-            .create(self.hostname, host_target(&self.to))
+            .create(self.hostname, self.to.as_ref().map(host_target))
             .from(self.from);
         if let Some(mode) = self.mode {
             create = create.mode(mode_of(mode));
@@ -266,9 +266,9 @@ pub struct Route {
     #[arg(
         value_parser = words::host_target,
         add = completion::host_target(),
-        help = "the machine's port it reaches from now on, MACHINE:PORT"
+        help = "the machine's port it reaches from now on, MACHINE:PORT; nowhere, when left out"
     )]
-    to: HostTarget,
+    to: Option<HostTarget>,
 }
 
 impl Route {
@@ -277,7 +277,7 @@ impl Route {
             .client()
             .await?
             .host(self.id)
-            .point(host_target(&self.to))
+            .point(self.to.as_ref().map(host_target))
             .await?;
         cx.out.answer(answer(&host), routed(&host_seen(&host)));
         Ok(0)
@@ -692,7 +692,20 @@ pub fn host_item(host: &HostSeen) -> View {
             ("Hostname", host.hostname.clone().into()),
             ("Name", host.name.clone().into()),
             ("Mode", host.mode.clone().into()),
-            ("To", shown::host_target(host.to.as_ref()).into()),
+            (
+                "To",
+                host.to
+                    .as_ref()
+                    .map_or_else(
+                        || {
+                            String::from(
+                                "nowhere: it answers as for a machine that does not answer",
+                            )
+                        },
+                        |to| shown::host_target(Some(to)),
+                    )
+                    .into(),
+            ),
             ("Certificate", host.certificate.clone().into()),
             ("From", shown::allowed(&host.from).into()),
             ("PROXY protocol", shown::yes(host.proxy_protocol).into()),
@@ -726,11 +739,14 @@ pub fn host_table(hosts: &[HostSeen]) -> View {
 }
 
 pub fn routed(host: &HostSeen) -> View {
-    View::Text(format!(
-        "The host {} sends to {}.",
-        host.hostname,
-        shown::host_target(host.to.as_ref())
-    ))
+    View::Text(match host.to.as_ref() {
+        Some(to) => format!(
+            "The host {} sends to {}.",
+            host.hostname,
+            shown::host_target(Some(to))
+        ),
+        None => format!("The host {} sends nowhere.", host.hostname),
+    })
 }
 
 pub fn certified(host: &HostSeen) -> View {

@@ -39,6 +39,7 @@ fn entry(index: u64) -> EntryOf<Types> {
             name: format!("w{index}"),
             at: format!("10.0.{}.{}", index / 200, index % 200),
             kind: proto::NodeKind::Worker as i32,
+            applies: None,
         }),
         1 => Kind::CreateNetwork(proto::CreateNetwork {
             id: format!("n{index}"),

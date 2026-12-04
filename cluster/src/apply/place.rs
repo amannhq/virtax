@@ -18,6 +18,7 @@ impl Need {
 pub fn takes_machines(member: &proto::Member) -> bool {
     member.membership() == proto::Membership::Serving
         && member.health() == proto::Health::Alive
+        && member.held.is_none()
         && member
             .placement
             .is_none_or(|placement| placement == proto::Placement::Included as i32)

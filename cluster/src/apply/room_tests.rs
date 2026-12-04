@@ -71,6 +71,7 @@ fn cluster(size: u64) -> proto::State {
                 name: String::from(name),
                 at: String::from("10.0.0.1"),
                 kind: proto::NodeKind::Worker as i32,
+                applies: None,
             }),
         ));
     }

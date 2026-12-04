@@ -221,6 +221,7 @@ async fn raft_metrics_follow_the_log_and_only_the_leader_says_how_far_behind_oth
                 name: "worker-0".to_owned(),
                 at: address(21).to_string(),
                 kind: virtax_cluster::proto::NodeKind::Worker as i32,
+                applies: None,
             })),
         },
         None,

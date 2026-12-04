@@ -43,6 +43,7 @@ fn cluster() -> proto::State {
             name: String::from("w1"),
             at: String::from("10.0.0.1"),
             kind: proto::NodeKind::Worker as i32,
+            applies: None,
         })),
     ));
     done::<model::Network>(apply(
@@ -124,6 +125,7 @@ fn a_stopped_machine_is_on_no_worker_and_a_start_places_it_anew() {
             name: String::from("w2"),
             at: String::from("10.0.0.2"),
             kind: proto::NodeKind::Worker as i32,
+            applies: None,
         })),
     ));
     disk(&mut state, "d1");

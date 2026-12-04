@@ -25,6 +25,9 @@ pub mod proto {
 }
 
 use proto::reach_client::ReachClient;
+
+/// How long a control node waits for a worker to say whether it runs a machine.
+const RUNS_PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
 use proto::{
     CallRequest, CallStart, Chunk, ConsoleRequest, ConsoleStart, NotMoving, ProgressRequest,
     call_request, console_request,
@@ -188,6 +191,31 @@ impl Api {
             })?
             .into_inner();
         Ok(relayed(told, machine))
+    }
+
+    /// Whether `worker` says it runs `machine`: false when it surely does not,
+    /// none when it cannot tell, does not answer within a few seconds, or
+    /// cannot be reached.
+    pub(crate) async fn runs_on(&self, worker: &str, machine: &str) -> Option<bool> {
+        let state = self.state();
+        let at = state.members.iter().find_map(|member| {
+            match member.node.as_ref()?.kind.as_ref()? {
+                learner::Kind::Worker(found) if found.name == worker => Some(found.at.clone()),
+                _ => None,
+            }
+        })?;
+        let channel = self.workers.to(&at, virtax_cluster::ports::WORKERS).ok()?;
+        let proof = NodeProof::new(self.cluster.common().node_key.as_ref());
+        let mut reach = ReachClient::with_interceptor(channel, proof.carry());
+        let asked = reach.runs(proto::RunsRequest {
+            machine: machine.to_owned(),
+        });
+        tokio::time::timeout(RUNS_PATIENCE, asked)
+            .await
+            .ok()?
+            .ok()?
+            .into_inner()
+            .runs
     }
 
     fn reach(

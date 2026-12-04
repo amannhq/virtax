@@ -11,10 +11,11 @@ use virtax_cluster::proto::{
 };
 use virtax_control_api::machine::machine_server::Machine as Service;
 use virtax_control_api::machine::{
-    CaptureRequest, Chunk, ConsoleRequest, CreateRequest, EgressRequest, GetRequest,
+    BackRequest, CaptureRequest, Chunk, ConsoleRequest, CreateRequest, EgressRequest, GetRequest,
     HibernateRequest, ListAnswer, ListRequest, MoveRequest, MovingRequest, NamesRequest,
-    PauseRequest, PlugRequest, RemoveAnswer, RemoveRequest, ResizeRequest, ResumeRequest,
-    StartRequest, StopRequest, UnplugRequest, UpdateRequest, WakeRequest, console_request,
+    NotArriving, NotHeard, PauseRequest, PlugRequest, RemoveAnswer, RemoveRequest, ResizeRequest,
+    ResumeRequest, StartRequest, StopRequest, UnplugRequest, UpdateRequest, WakeRequest,
+    console_request,
 };
 use virtax_machine::proto::{Device, NoSuchMachine, Point, device, start};
 
@@ -264,6 +265,56 @@ impl Service for Api {
             machine: request.machine,
             to: request.to.unwrap_or_default(),
             held_still_at_most,
+        }))
+        .await
+        .map(Response::new)
+    }
+
+    async fn back(&self, request: Request<BackRequest>) -> Result<Response<Placed>, Status> {
+        let request = request.into_inner();
+        let machine = self.machine(&request.machine)?;
+        let state = self.state();
+        if !virtax_cluster::rules::second(&state) {
+            return Err(self.rules_not_agreed(&state, 2));
+        }
+        let (Some(_), Some(on)) = (machine.arriving.as_ref(), machine.on.clone()) else {
+            return Err(failure::failure(
+                Code::FailedPrecondition,
+                "the machine is not between two workers",
+                "virtax.control.NotArriving",
+                &NotArriving {
+                    machine: request.machine,
+                },
+            ));
+        };
+        if !request.silent.unwrap_or(false) {
+            match self.runs_on(&on, &request.machine).await {
+                Some(false) => {}
+                Some(true) => {
+                    return Err(failure::failure(
+                        Code::FailedPrecondition,
+                        "the worker the machine moved to runs it",
+                        "virtax.control.RunsThere",
+                        &virtax_cluster::proto::RunsThere {
+                            machine: request.machine,
+                        },
+                    ));
+                }
+                None => {
+                    return Err(failure::failure(
+                        Code::FailedPrecondition,
+                        "the worker the machine moved to has not said whether it runs the machine",
+                        "virtax.control.NotHeard",
+                        &NotHeard {
+                            machine: request.machine,
+                            on,
+                        },
+                    ));
+                }
+            }
+        }
+        self.propose(Change::BringBack(virtax_cluster::proto::BringBack {
+            machine: request.machine,
         }))
         .await
         .map(Response::new)
