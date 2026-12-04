@@ -700,3 +700,82 @@ fn a_follower_behind_the_grants_reads_on_from_the_places_the_writer_named() {
     destination.stop();
     source.stop();
 }
+
+/// A writer that outpaces the follower's view: the places of its newest log
+/// segments are granted and written, but not yet in the view. A follow that
+/// knows only its view stops short of where the pool is; the same follow
+/// carrying the places the writer holds, as a moving machine's worker tells
+/// them while the rounds run, reads on to there.
+#[test]
+fn a_follow_carrying_the_writers_places_keeps_up_with_a_writer_the_view_lags() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let destination = place.worker("worker-1");
+    destination.follow(&volume, None).expect("a follow");
+    scribble(&mut model, &disk, 9, 150);
+    disk.flush().expect("a flush");
+    destination
+        .follow(&volume, Some(pushed(&place, "v-0")))
+        .expect("a follow on");
+    let known = held_by(&place, "worker-0", "v-0");
+    for round in 0..12u64 {
+        model.write(
+            &disk,
+            round * 2 * MIB,
+            &pattern(20 + round, (2 * MIB) as usize),
+        );
+    }
+    disk.flush().expect("a flush");
+    let through = pushed(&place, "v-0");
+    let held = held_by(&place, "worker-0", "v-0");
+    let granted: Vec<(PoolName, u64)> = held
+        .iter()
+        .filter(|place| !known.contains(place))
+        .cloned()
+        .collect();
+    assert!(!granted.is_empty(), "the writer took new segments");
+    let withheld: Vec<_> = {
+        let mut state = place.record.state.lock().expect("record");
+        let (withheld, kept): (Vec<_>, Vec<_>) = state
+            .segments
+            .drain(..)
+            .partition(|segment| granted.contains(&(segment.on.clone(), segment.at)));
+        state.segments = kept;
+        withheld
+    };
+    let plain = destination
+        .follow(&volume, Some(through))
+        .expect("a follow that knows only its view");
+    assert!(
+        plain.at < through,
+        "it stops where its view runs out: {plain:?} {through}"
+    );
+    let carried = destination
+        .follow_carrying(&volume, Some(through), &held)
+        .expect("a follow carrying the writer's places");
+    assert!(
+        carried.at >= through,
+        "it reads on to where the pool is: {carried:?} {through}"
+    );
+    place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .extend(withheld);
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    let taken = destination
+        .take_over(&volume, &released.tail)
+        .expect("a take over");
+    model.check(&taken);
+}
