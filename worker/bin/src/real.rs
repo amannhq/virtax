@@ -1674,6 +1674,8 @@ impl Cluster for Real {
             Duration::from_secs(10),
             reach.runs(crate::proto::RunsRequest {
                 machine: machine.0.clone(),
+                at: Some(self.position()),
+                keep: false,
             }),
         )
         .await;
@@ -1710,8 +1712,8 @@ impl Cluster for Real {
             Some(virtax_cluster::apply::Outcome::Done(_)) => Ok(()),
             Some(virtax_cluster::apply::Outcome::Refused(refusal)) => {
                 Err(match refusal.detail_type.as_str() {
-                    "virtax.control.RunsThere" => Unbrought::RunsThere,
-                    "virtax.control.NotArriving" => Unbrought::NotArriving,
+                    "virtax.cluster.RunsThere" => Unbrought::RunsThere,
+                    "virtax.cluster.NotArriving" => Unbrought::NotArriving,
                     _ => Unbrought::Refused(refusal.reason),
                 })
             }

@@ -32,6 +32,9 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "wrong-phase"; phase: Phase }
   | { class: "conflict"; code: "devices-do-not-line-up"; device: string }
   | { class: "conflict"; code: "node-not-drained"; node: NodeName }
+  | { class: "conflict"; code: "not-arriving"; machine: MachineId }
+  | { class: "conflict"; code: "runs-there"; machine: MachineId; on: NodeName }
+  | { class: "conflict"; code: "not-heard"; machine: MachineId; on: NodeName }
   | { class: "conflict"; code: "address-taken"; address: string }
   | { class: "conflict"; code: "port-taken"; port: number; address?: string }
   | { class: "conflict"; code: "host-name-taken"; hostname: string }
@@ -65,6 +68,7 @@ export type Failure = { readonly message: string } & (
   | { class: "forbidden"; code: "unproven" }
   | { class: "forbidden"; code: "needs-person" }
   | { class: "unavailable"; code: "no-leader" }
+  | { class: "unavailable"; code: "not-settled"; machine: MachineId; on: NodeName }
   | { class: "unavailable"; code: "no-provider" }
   | { class: "unavailable"; code: "api-unreachable" | "connection-lost" | "certificate-refused" | "timed-out" | "outcome-unknown" | "cancelled" | "closed" }
   | { class: FailureClass; code: string; proposed: true }

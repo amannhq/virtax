@@ -175,7 +175,7 @@ impl Reach for Reached {
                 Answer::Starting => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
             }
         };
-        Ok(Response::new(crate::proto::RunsAnswer { runs }))
+        Ok(Response::new(crate::proto::RunsAnswer { runs, view: None }))
     }
 
     async fn progress(

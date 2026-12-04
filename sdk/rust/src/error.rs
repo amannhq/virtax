@@ -729,6 +729,27 @@ pub enum Conflict {
         /// The worker.
         node: NodeName,
     },
+    /// The machine is not between two workers: it runs, or is paused, where the cluster has it, or it was never
+    /// moved, so there is nothing to bring back.
+    NotArriving {
+        /// The machine.
+        machine: MachineId,
+    },
+    /// The worker the machine moved to runs it: it is that worker's now and is not brought back.
+    RunsThere {
+        /// The machine.
+        machine: MachineId,
+        /// The worker it moved to.
+        on: NodeName,
+    },
+    /// The worker the machine moved to is silent: nobody can know that it does not run the machine. Make sure it does
+    /// not (look at that worker, or see it powered off), then ask again saying so.
+    NotHeard {
+        /// The machine.
+        machine: MachineId,
+        /// The worker it moved to.
+        on: NodeName,
+    },
     /// The port is taken.
     PortTaken {
         /// The port.
@@ -824,6 +845,11 @@ impl Conflict {
             Self::NoInit { .. } => "nothing of virtax runs inside an efi machine",
             Self::BootBlockStays { .. } => "a machine cannot lose the block it starts from",
             Self::NotDrained { .. } => "the worker still has machines on it",
+            Self::NotArriving { .. } => "the machine is not between two workers",
+            Self::RunsThere { .. } => "the worker the machine moved to runs it",
+            Self::NotHeard { .. } => {
+                "the worker the machine moved to has not said whether it runs the machine"
+            }
             Self::PortTaken { .. } => "the port is taken",
             Self::HostNameTaken { .. } => "another host has this name in DNS",
             Self::ZoneTaken { .. } => "another zone already covers this name, or a name under it",
@@ -875,6 +901,12 @@ impl fmt::Display for Conflict {
             Self::NoInit { machine } => Said::new(self.reason()).field("machine", machine),
             Self::BootBlockStays { block } => Said::new(self.reason()).field("block", block),
             Self::NotDrained { node } => Said::new(self.reason()).field("node", node),
+            Self::NotArriving { machine } => Said::new(self.reason()).field("machine", machine),
+            Self::RunsThere { machine, on } | Self::NotHeard { machine, on } => {
+                Said::new(self.reason())
+                    .field("machine", machine)
+                    .field("on", on)
+            }
             Self::PortTaken { port, address } => Said::new(self.reason())
                 .field("port", port)
                 .maybe("address", address.as_ref()),
@@ -1025,6 +1057,14 @@ pub enum Unavailable {
         /// What is not built yet, in the API's own words.
         what: String,
     },
+    /// The worker the machine moved to answers, but can neither say yet whether it runs the machine nor keep from
+    /// running it: ask again a little later.
+    NotSettled {
+        /// The machine.
+        machine: MachineId,
+        /// The worker it moved to.
+        on: NodeName,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -1048,6 +1088,9 @@ impl Unavailable {
             }
             Self::NotInApi { .. } => "the API does not do this yet",
             Self::NotBuilt { what } => what,
+            Self::NotSettled { .. } => {
+                "the worker the machine moved to answers and cannot say yet whether it runs the machine"
+            }
             Self::Other { reason, .. } => reason,
         }
     }
@@ -1061,6 +1104,9 @@ impl fmt::Display for Unavailable {
             Self::Unreachable { machine } => Said::new(self.reason()).field("machine", machine),
             Self::NotInApi => Said::new(self.reason()),
             Self::NotBuilt { .. } => Said::new(self.reason()),
+            Self::NotSettled { machine, on } => Said::new(self.reason())
+                .field("machine", machine)
+                .field("on", on),
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -1388,6 +1434,39 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
         "virtax.cluster.OutcomeUnknown" => {
             let it: cluster::OutcomeUnknown = decoded(bytes)?;
             Error::Unavailable(Unavailable::OutcomeUnknown { why: it.why })
+        }
+        "virtax.control.machine.NotSettled" => {
+            let it: api::machine::NotSettled = decoded(bytes)?;
+            Error::Unavailable(Unavailable::NotSettled {
+                machine: it.machine.into(),
+                on: it.on.into(),
+            })
+        }
+        "virtax.control.machine.NotHeard" => {
+            let it: api::machine::NotHeard = decoded(bytes)?;
+            Error::Conflict(Conflict::NotHeard {
+                machine: it.machine.into(),
+                on: it.on.into(),
+            })
+        }
+        "virtax.cluster.RunsThere" => {
+            let it: cluster::RunsThere = decoded(bytes)?;
+            Error::Conflict(Conflict::RunsThere {
+                machine: it.machine.into(),
+                on: it.on.into(),
+            })
+        }
+        "virtax.cluster.NotArriving" => {
+            let it: cluster::NotArriving = decoded(bytes)?;
+            Error::Conflict(Conflict::NotArriving {
+                machine: it.machine.into(),
+            })
+        }
+        "virtax.control.machine.NotArriving" => {
+            let it: api::machine::NotArriving = decoded(bytes)?;
+            Error::Conflict(Conflict::NotArriving {
+                machine: it.machine.into(),
+            })
         }
         "virtax.control.machine.NotBuilt" => {
             let it: api::machine::NotBuilt = decoded(bytes)?;

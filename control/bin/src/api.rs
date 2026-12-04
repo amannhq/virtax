@@ -199,7 +199,7 @@ impl Api {
         crate::failure::failure(
             tonic::Code::Unavailable,
             "the cluster's nodes do not all run a build that can do this yet",
-            "virtax.cluster.RulesNotAgreed",
+            "virtax.control.machine.RulesNotAgreed",
             &virtax_control_api::machine::RulesNotAgreed {
                 needs,
                 agreed: virtax_cluster::rules_of(state),

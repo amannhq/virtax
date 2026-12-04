@@ -190,8 +190,8 @@ failures! {
     proto::NotItsWorker => "virtax.cluster.NotItsWorker", Forbidden, "only the worker the machine is on, or is moving to, reports of it";
     proto::NotItsVolume => "virtax.cluster.NotItsVolume", Forbidden, "only the worker that has a volume reports what is written to it";
     proto::NotSwitched => "virtax.cluster.NotSwitched", Conflict, "the cluster is not as the switch expects it: the machine stays where it is";
-    proto::RunsThere => "virtax.control.RunsThere", Conflict, "the worker the machine moved to runs it";
-    proto::NotArriving => "virtax.control.NotArriving", Conflict, "the machine is not between two workers";
+    proto::RunsThere => "virtax.cluster.RunsThere", Conflict, "the worker the machine moved to runs it";
+    proto::NotArriving => "virtax.cluster.NotArriving", Conflict, "the machine is not between two workers";
     proto::CannotFollow => "virtax.cluster.CannotFollow", Conflict, "the node's build cannot apply the rules the cluster has agreed to";
     proto::NoSuchKey => "virtax.cluster.NoSuchKey", Missing, "no such API key";
     proto::Malformed => "virtax.cluster.Malformed", Invalid, "the change does not carry what applying it needs";
@@ -1428,11 +1428,11 @@ fn bring_back(state: &mut proto::State, back: &proto::BringBack) -> Applied {
     let machine = &mut state.machines[at];
     let to = match (machine.arriving.is_some(), machine.on.clone()) {
         (true, Some(to)) => to,
-        (false, Some(_))
+        (false, Some(on))
             if matches!(machine.wanted(), Phase::Running | Phase::Paused)
                 && matches!(machine.phase(), Phase::Running | Phase::Paused) =>
         {
-            return Err(control_runs_there(&back.machine));
+            return Err(control_runs_there(&back.machine, &on));
         }
         _ => {
             return Err(proto::NotArriving {
@@ -1442,7 +1442,7 @@ fn bring_back(state: &mut proto::State, back: &proto::BringBack) -> Applied {
         }
     };
     let Some(arriving) = machine.arriving.take() else {
-        return Err(control_runs_there(&back.machine));
+        return Err(control_runs_there(&back.machine, &to));
     };
     let from = arriving.from;
     machine.on = Some(from.clone());
@@ -1476,9 +1476,10 @@ fn bring_back(state: &mut proto::State, back: &proto::BringBack) -> Applied {
     Ok(answer)
 }
 
-fn control_runs_there(machine: &str) -> Refusal {
+fn control_runs_there(machine: &str, on: &str) -> Refusal {
     proto::RunsThere {
         machine: String::from(machine),
+        on: String::from(on),
     }
     .into()
 }

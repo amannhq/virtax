@@ -16,18 +16,105 @@ use crate::api::Api;
 use crate::failure;
 use crate::machine::no_such_machine;
 
-#[expect(
-    dead_code,
-    reason = "the server half is the fake worker's, in the tests"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the server half is the fake worker's, in the tests"
+    )
 )]
+#[cfg_attr(test, allow(dead_code))]
 pub mod proto {
     tonic::include_proto!("virtax.worker");
 }
 
 use proto::reach_client::ReachClient;
 
-/// How long a control node waits for a worker to say whether it runs a machine.
-const RUNS_PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long a control node waits for a worker to say whether it runs a
+/// machine before it takes the worker as silent. It stays above the longest a
+/// worker waits before it answers (the worker's `runs::STARTING_WAIT`, 1 s),
+/// so that a worker that answers is never taken as silent.
+pub(crate) const RUNS_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What the worker a machine moved to said when asked whether it runs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Heard {
+    /// It answered: true when it runs the machine, false when it surely does
+    /// not (or, asked to keep, promised not to).
+    Said(bool),
+    /// It answered and could not settle it yet, from a view at `view`.
+    Unsettled { view: Option<u64> },
+    /// Nothing came: no address, no connection, or no answer in time.
+    Silent,
+}
+
+/// Asks a worker whether it runs `machine`. Every ask carries `at`, the
+/// asker's applied index: a worker promises from a view at or past it, never
+/// from its own position alone, which is 0 before its first pass after a
+/// restart.
+pub(crate) async fn ask_runs<T>(
+    reach: &mut ReachClient<T>,
+    machine: &str,
+    at: u64,
+    keep: bool,
+) -> Result<tonic::Response<proto::RunsAnswer>, Status>
+where
+    T: tonic::client::GrpcService<tonic::body::Body>,
+    T::Error: Into<tonic::codegen::StdError>,
+    T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
+    <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
+{
+    reach
+        .runs(proto::RunsRequest {
+            machine: machine.to_owned(),
+            at: Some(at),
+            keep,
+        })
+        .await
+}
+
+/// How long a control node waits before it asks a worker again whose
+/// request did not reach its handler (the worker's program restarting or
+/// stopping, a connection refused or reset).
+pub(crate) const RUNS_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// What asking Runs came to. A request that did not reach the worker's
+/// handler is asked again, each time over a fresh connection, until
+/// `patience` is over: only then, with nothing heard, is the worker silent.
+/// Anything the worker answered in between is taken as it is.
+pub(crate) async fn heard<F, Asked>(mut ask: F, patience: std::time::Duration) -> Heard
+where
+    F: FnMut() -> Asked,
+    Asked: std::future::Future<Output = Result<tonic::Response<proto::RunsAnswer>, Status>>,
+{
+    let until = tokio::time::Instant::now() + patience;
+    loop {
+        match tokio::time::timeout_at(until, ask()).await {
+            Err(_) => return Heard::Silent,
+            Ok(Err(status))
+                if matches!(
+                    status.code(),
+                    Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled
+                ) =>
+            {
+                let again = tokio::time::Instant::now() + RUNS_AGAIN_AFTER;
+                if again >= until {
+                    tokio::time::sleep_until(until).await;
+                    return Heard::Silent;
+                }
+                tokio::time::sleep_until(again).await;
+            }
+            Ok(Err(_)) => return Heard::Unsettled { view: None },
+            Ok(Ok(answer)) => {
+                let answer = answer.into_inner();
+                return match answer.runs {
+                    Some(runs) => Heard::Said(runs),
+                    None => Heard::Unsettled { view: answer.view },
+                };
+            }
+        }
+    }
+}
 use proto::{
     CallRequest, CallStart, Chunk, ConsoleRequest, ConsoleStart, NotMoving, ProgressRequest,
     call_request, console_request,
@@ -193,29 +280,35 @@ impl Api {
         Ok(relayed(told, machine))
     }
 
-    /// Whether `worker` says it runs `machine`: false when it surely does not,
-    /// none when it cannot tell, does not answer within a few seconds, or
-    /// cannot be reached.
-    pub(crate) async fn runs_on(&self, worker: &str, machine: &str) -> Option<bool> {
+    /// What `worker` says when asked whether it runs `machine`, from a view at
+    /// or past `at`; with `keep`, a worker that cannot tell promises not to run
+    /// it and says false.
+    pub(crate) async fn runs_on(&self, worker: &str, machine: &str, at: u64, keep: bool) -> Heard {
         let state = self.state();
-        let at = state.members.iter().find_map(|member| {
-            match member.node.as_ref()?.kind.as_ref()? {
-                learner::Kind::Worker(found) if found.name == worker => Some(found.at.clone()),
-                _ => None,
+        let address =
+            state
+                .members
+                .iter()
+                .find_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+                    learner::Kind::Worker(found) if found.name == worker => Some(found.at.clone()),
+                    _ => None,
+                });
+        let Some(address) = address else {
+            return Heard::Silent;
+        };
+        let key = self.cluster.common().node_key.clone();
+        let ask = || {
+            let address = address.clone();
+            let key = key.clone();
+            async move {
+                let channel = virtax_program::tcp_channel(&address, virtax_cluster::ports::WORKERS)
+                    .map_err(|error| Status::unavailable(format!("{error:#}")))?;
+                let proof = NodeProof::new(key.as_ref());
+                let mut reach = ReachClient::with_interceptor(channel, proof.carry());
+                ask_runs(&mut reach, machine, at, keep).await
             }
-        })?;
-        let channel = self.workers.to(&at, virtax_cluster::ports::WORKERS).ok()?;
-        let proof = NodeProof::new(self.cluster.common().node_key.as_ref());
-        let mut reach = ReachClient::with_interceptor(channel, proof.carry());
-        let asked = reach.runs(proto::RunsRequest {
-            machine: machine.to_owned(),
-        });
-        tokio::time::timeout(RUNS_PATIENCE, asked)
-            .await
-            .ok()?
-            .ok()?
-            .into_inner()
-            .runs
+        };
+        heard(ask, RUNS_PATIENCE).await
     }
 
     fn reach(

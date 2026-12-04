@@ -276,3 +276,23 @@ test("an issuer says the ways it proves a name, and an older answer with one way
   expect(await c.issuer.get("both")).toMatchObject({ kind: "acme", challenges: ["http-01", "dns-01"] });
   expect(await c.issuer.get("older")).toMatchObject({ kind: "acme", challenges: ["dns-01"] });
 });
+
+test("a machine to bring back says which worker it moved to and whether that worker answered", async () => {
+  const sent: ["conflict" | "unavailable", string, string, Record<string, string>, string][] = [
+    ["conflict", "runs-there", "the worker the machine moved to runs it", { machine: "mch_m1", on: "worker-1" }, "virtax.cluster.RunsThere"],
+    ["conflict", "not-heard", "the worker the machine moved to has not said whether it runs the machine", { machine: "mch_m1", on: "worker-1" }, "virtax.control.machine.NotHeard"],
+    ["unavailable", "not-settled", "the worker the machine moved to answers and cannot say yet whether it runs the machine", { machine: "mch_m1", on: "worker-1" }, "virtax.control.machine.NotSettled"],
+    ["conflict", "not-arriving", "the machine is not between two workers", { machine: "mch_m1" }, "virtax.cluster.NotArriving"],
+  ];
+  for (const [cls, code, message, fields, name] of sent) {
+    await serve({
+      "Machine.Back": () => {
+        throw new Failed(cls, message, fields, name);
+      },
+    });
+    const error = await (await client()).machine.back("mch_m1", { silent: true }).catch((caught: unknown) => caught);
+    expect(failed(error, cls)).toBe(true);
+    const expected: Record<string, unknown> = { class: cls, code, ...fields, message };
+    expect((error as VirtaxError).failure as unknown).toEqual(expected);
+  }
+});
