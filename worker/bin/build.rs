@@ -14,6 +14,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .extern_path(".virtax.vmm", "::virtax_vmm::proto")
         .extern_path(".virtax.machine", "::virtax_machine::proto")
         .compile_fds(files)?;
+    init_before()?;
+    Ok(())
+}
+
+/// The messages of init's proto as release/before has it (tests/init-before), for the tests' stand-in of the init
+/// of the build before, and the methods its services know.
+fn init_before() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo::rerun-if-changed=tests/init-before");
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR")?).join("init_before");
+    std::fs::create_dir_all(&out)?;
+    let files = protox::compile(
+        [
+            "virtax/init/init.proto",
+            "virtax/init/root.proto",
+            "virtax/init/guest.proto",
+        ],
+        ["tests/init-before"],
+    )?;
+    let mut known = String::from("&[\n");
+    for file in &files.file {
+        for service in &file.service {
+            for method in &service.method {
+                known.push_str(&format!(
+                    "    \"/{}.{}/{}\",\n",
+                    file.package(),
+                    service.name(),
+                    method.name()
+                ));
+            }
+        }
+    }
+    known.push(']');
+    std::fs::write(out.join("methods.rs"), known)?;
+    tonic_prost_build::configure()
+        .build_server(false)
+        .build_client(false)
+        .out_dir(&out)
+        .compile_fds(files)?;
     Ok(())
 }
 
