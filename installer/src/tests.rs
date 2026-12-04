@@ -1,6 +1,6 @@
 use tempfile::TempDir;
 use virtax_cluster::configuration::{
-    Account, Issuer, MoveConnections, MoveReader, MoveWay, PutAway, Seconds, Size,
+    Account, Issuer, MoveConnections, MoveReader, MoveWay, PutAway, Seconds, Size, Span,
 };
 use virtax_cluster::{Configuration, Overcommit};
 
@@ -11,6 +11,7 @@ use crate::write_starter_config;
 
 const EXAMPLE: &str = include_str!("../cluster.example.toml");
 const STORAGE_UNIT: &str = include_str!("../node/systemd/virtax-storage.service");
+const CONSOLE_UNIT: &str = include_str!("../node/systemd/virtax-console.service");
 
 #[test]
 fn example_cluster_spec_validates_and_renders_valid_virtax_configs() {
@@ -101,7 +102,10 @@ ssh = "ubuntu@10.0.0.2"
 at = "10.0.0.2"
 "#;
     let error = ClusterSpec::parse(two_controls).expect_err("2 controls should fail");
-    assert!(error.to_string().contains("1 or 3"));
+    assert_eq!(
+        error.to_string(),
+        "[[control]] is one control node, or three, or five: cluster.toml has 2, an even number"
+    );
 }
 
 #[test]
@@ -869,4 +873,256 @@ size = "32GiB"
         said.contains("move_connections") && said.contains("many"),
         "{said}"
     );
+}
+
+fn controls(count: usize) -> String {
+    (0..count)
+        .map(|n| {
+            format!(
+                "[[control]]\nname = \"ctl-{n}\"\nssh = \"ubuntu@10.0.0.{host}\"\nat = \"10.0.0.{host}\"\n\n",
+                host = n + 1
+            )
+        })
+        .collect()
+}
+
+fn rendered(input: &str) -> crate::render::RenderedCluster {
+    let spec = ClusterSpec::parse(input).expect("a valid cluster.toml");
+    let temp = TempDir::new().expect("temp dir");
+    let state = ClusterState::load_or_init(temp.path(), spec.cluster.issuers.is_empty())
+        .expect("init state");
+    render_all(&spec, &state).expect("render cluster")
+}
+
+/// Five control nodes are taken: each one's configuration names all five as
+/// the control nodes, in the file's order, and itself as its own node.
+#[test]
+fn five_control_nodes_each_have_the_other_four_as_peers() {
+    let rendered = rendered(&controls(5));
+    assert_eq!(rendered.controls.len(), 5);
+    let all: Vec<(String, String)> = (0..5)
+        .map(|n| (format!("ctl-{n}"), format!("10.0.0.{}", n + 1)))
+        .collect();
+    for (n, control) in rendered.controls.iter().enumerate() {
+        let config: Configuration =
+            toml::from_str(&control.control_toml).expect("valid control.toml");
+        assert_eq!(config.own.name.as_str(), format!("ctl-{n}"));
+        let peers: Vec<(String, String)> = config
+            .common
+            .controls
+            .iter()
+            .map(|peer| (peer.name.as_str().to_owned(), peer.at.to_string()))
+            .collect();
+        assert_eq!(peers, all, "the control nodes ctl-{n} is given");
+    }
+}
+
+/// One, three or five control nodes are taken; an even number, none or
+/// more than five are refused in the words of the setting.
+#[test]
+fn control_nodes_are_one_three_or_five() {
+    for count in [1, 3, 5] {
+        ClusterSpec::parse(&controls(count)).expect("an odd number up to five is taken");
+    }
+    for (count, words) in [
+        (
+            0,
+            "[[control]] is one control node, or three, or five: cluster.toml has none",
+        ),
+        (
+            4,
+            "[[control]] is one control node, or three, or five: cluster.toml has 4, an even number",
+        ),
+        (
+            6,
+            "[[control]] is one control node, or three, or five: cluster.toml has 6, an even number",
+        ),
+        (
+            7,
+            "[[control]] is one control node, or three, or five: cluster.toml has 7, more than five",
+        ),
+    ] {
+        let error = ClusterSpec::parse(&controls(count)).expect_err("refused");
+        assert_eq!(error.to_string(), words, "{count} control nodes");
+    }
+}
+
+/// The move times given in `[cluster]` reach every node's `[common]`; left
+/// out, no node's configuration names them and the nodes run the defaults.
+#[test]
+fn move_times_are_rendered_into_every_node_when_given_and_absent_otherwise() {
+    let nodes = format!(
+        "{}\n{}",
+        controls(1),
+        r#"
+[[worker]]
+name = "worker-0"
+ssh = "ubuntu@10.0.0.20"
+at = "10.0.0.20"
+
+[worker.storage.pools.local-file]
+file = "/var/lib/virtax/pool.img"
+size = "32GiB"
+
+[[ingress]]
+name = "ingress-0"
+ssh = "ubuntu@10.0.0.30"
+at = "10.0.0.30"
+addresses = ["203.0.113.10"]
+"#
+    );
+    let given = rendered(&format!(
+        "[cluster]\nmove_still = 0.03\nmove_still_at_most = 2\n\n{nodes}"
+    ));
+    let plain = rendered(&nodes);
+    let texts = |cluster: &crate::render::RenderedCluster| -> Vec<String> {
+        vec![
+            cluster.controls[0].control_toml.clone(),
+            cluster.workers[0].worker_toml.clone(),
+            cluster.ingress[0].ingress_toml.clone(),
+        ]
+    };
+    for text in texts(&given) {
+        let config: Configuration = toml::from_str(&text).expect("valid node toml");
+        assert_eq!(config.common.move_still, Some(Span(0.03)), "{text}");
+        assert_eq!(config.common.move_still_at_most, Some(Span(2.0)), "{text}");
+    }
+    for text in texts(&plain) {
+        assert!(!text.contains("move_still"), "{text}");
+        let config: Configuration = toml::from_str(&text).expect("valid node toml");
+        assert_eq!(config.common.move_still, None);
+        assert_eq!(config.common.move_still_at_most, None);
+    }
+}
+
+/// What a worker would refuse at its start is refused here, in the words of
+/// the settings.
+#[test]
+fn move_times_that_cannot_be_are_refused() {
+    for (cluster, words) in [
+        (
+            "move_still = 0",
+            "cluster.move_still = 0 is not a positive number of seconds",
+        ),
+        (
+            "move_still_at_most = -1",
+            "cluster.move_still_at_most = -1 is not a positive number of seconds",
+        ),
+        (
+            "move_still = 0.5\nmove_still_at_most = 0.1",
+            "cluster.move_still (0.5 s) is longer than cluster.move_still_at_most (0.1 s)",
+        ),
+    ] {
+        let input = format!("[cluster]\n{cluster}\n\n{}", controls(1));
+        let error = ClusterSpec::parse(&input).expect_err("refused");
+        assert_eq!(error.to_string(), words);
+    }
+}
+
+const TELEMETRY: &str = r#"
+[cluster.telemetry]
+endpoint = "https://otel.example.com:4317"
+"#;
+
+const EVERY_PROGRAM: &str = r#"
+[[control]]
+name = "ctl-0"
+ssh = "ubuntu@10.0.0.1"
+at = "10.0.0.1"
+
+[[worker]]
+name = "worker-0"
+ssh = "ubuntu@10.0.0.20"
+at = "10.0.0.20"
+
+[worker.storage.pools.local-file]
+file = "/var/lib/virtax/pool.img"
+size = "32GiB"
+
+[[ingress]]
+name = "ingress-0"
+ssh = "ubuntu@10.0.0.30"
+at = "10.0.0.30"
+addresses = ["203.0.113.10"]
+"#;
+
+/// The endpoint each of the five programs the installer starts would export
+/// to, read from the file that program is given: control, the console beside
+/// it (which its unit gives the control node's configuration), the worker,
+/// its storage server and the ingress node.
+fn endpoints(cluster: &crate::render::RenderedCluster) -> [(&'static str, Option<String>); 5] {
+    let common = |text: &str| -> Option<String> {
+        let config: Configuration = toml::from_str(text).expect("valid node toml");
+        config.common.telemetry.map(|telemetry| telemetry.endpoint)
+    };
+    let storage: toml::Table =
+        toml::from_str(&cluster.workers[0].storage_toml).expect("valid storage.toml");
+    let storage = storage
+        .get("telemetry")
+        .and_then(|telemetry| telemetry.get("endpoint"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned);
+    [
+        ("control", common(&cluster.controls[0].control_toml)),
+        ("console", common(&cluster.controls[0].control_toml)),
+        ("worker", common(&cluster.workers[0].worker_toml)),
+        ("storage", storage),
+        ("ingress", common(&cluster.ingress[0].ingress_toml)),
+    ]
+}
+
+#[test]
+fn the_console_reads_the_control_nodes_configuration() {
+    let start = CONSOLE_UNIT
+        .lines()
+        .find(|line| line.starts_with("ExecStart="))
+        .expect("the console unit starts the console");
+    assert!(
+        start.contains("--config /etc/virtax/control.toml"),
+        "the console is not given the control node's configuration: {start}"
+    );
+}
+
+/// The cluster file's telemetry settings reach every program the installer
+/// starts on a node; without them none of the five is given any.
+#[test]
+fn telemetry_reaches_every_program_when_asked_and_none_otherwise() {
+    let asked = rendered(&format!("{TELEMETRY}\n{EVERY_PROGRAM}"));
+    for (program, endpoint) in endpoints(&asked) {
+        let endpoint = endpoint.unwrap_or_else(|| panic!("{program} is given no telemetry"));
+        assert!(
+            endpoint.starts_with("https://otel.example.com:4317"),
+            "{program}: {endpoint}"
+        );
+    }
+    let plain = rendered(EVERY_PROGRAM);
+    for (program, endpoint) in endpoints(&plain) {
+        assert_eq!(
+            endpoint, None,
+            "{program} is given telemetry nobody asked for"
+        );
+    }
+}
+
+const INSTALLING: &str = include_str!("../../docs/installing.md");
+
+/// The starter file `virtax-install init` writes and the document that shows
+/// it give the move times in the same words.
+#[test]
+fn the_starter_file_and_the_document_give_the_move_times_alike() {
+    let temp = TempDir::new().expect("temp dir");
+    let path = temp.path().join("cluster.toml");
+    write_starter_config(&path, false).expect("init");
+    let starter = std::fs::read_to_string(&path).expect("the starter file");
+    let lines: Vec<&str> = starter
+        .lines()
+        .filter(|line| line.starts_with("# move_still"))
+        .collect();
+    assert_eq!(lines.len(), 2, "the starter file's move time lines");
+    for line in lines {
+        assert!(
+            INSTALLING.lines().any(|shown| shown == line),
+            "docs/installing.md does not show: {line}"
+        );
+    }
 }
