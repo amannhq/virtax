@@ -16,7 +16,10 @@ What it times, in this order (a part is left out when the budget has no room for
   hibernate_seconds, wake_seconds            a 2 GiB machine; its memory is checked after each wake
   capture_seconds, start_from_point_seconds  a point of a running machine until it is ready; a machine from a copy
                                              of its boot disk, checked to hold the point's file and memory
-  move_seconds               a live move of an idle 2 GiB machine, call to done
+  move_seconds               a live move of an idle 2 GiB machine, call to done; beside it move_held_ms, how long the
+                             source worker says it held the guest still (its log, read from before the move), and
+                             move_guest_gap_ms, the longest gap the guest's own monotonic clock saw across the move (a
+                             ticker noting every millisecond), with guest_gap_idle_ms, the same with nothing moving
   resize_seconds             one more processor and 1 GiB more memory to a running machine, until its guest sees them
   disk_create_seconds, plug_seconds, unplug_seconds   a 10 GiB disk; plugged until the guest sees the device
   disk_copy_seconds          a 10 GiB disk with 2 GiB written, checked by the copy's last 64 MiB
@@ -51,6 +54,23 @@ EFI_IMAGE = "http://10.20.63.10:8090/debian-12-nocloud-amd64.raw"
 RANDOM_LAYER = 128 << 20
 PATIENCE = 240
 SEED = 64 << 20
+TICKER_IMAGE = "docker.io/library/python:3.12-alpine"
+GAPS = "/dev/shm/gaps"
+GAP_NOTED = 1.5
+IDLE_WINDOW = 3
+TICKER = (
+    "import time\n"
+    f"noted = open('{GAPS}', 'a', buffering=1)\n"
+    "last = time.monotonic_ns()\n"
+    "n = 0\n"
+    "while True:\n"
+    "    time.sleep(0.001)\n"
+    "    now = time.monotonic_ns()\n"
+    "    n += 1\n"
+    f"    if now - last > {int(GAP_NOTED * 1e6)}:\n"
+    "        noted.write(f'{n} {(now - last) // 1000}\\n')\n"
+    "    last = now\n"
+)
 
 
 class Gave(Exception):
@@ -151,10 +171,10 @@ class Operations:
                                        "$V disk wait $id", "disk", timeout=600)
         return answer["id"], seconds
 
-    def machine(self, disk, *extra, memory="2G"):
+    def machine(self, disk, *extra, memory="2G", command=("sleep", "infinity")):
         """A machine on DISK, labelled and kept: (id, seconds from the call until its guest answers)."""
         answer, seconds = self.through(["machine", "create", disk, "--name", self.name("machine"), "--label",
-                                        self.label, "--memory", memory, *extra, "--", "sleep", "infinity"],
+                                        self.label, "--memory", memory, *extra, "--", *command],
                                        self.answering(), "machine")
         return answer["id"], seconds
 
@@ -328,20 +348,65 @@ class Operations:
         self.stage.check("a machine from a point has the point's disk and memory", right == len(points),
                          f"{right} of {len(points)}")
 
+    def gaps(self, machine, after):
+        """The ticker's gaps noted after line AFTER: (lines now, the longest gap among them in ms, or None)."""
+        ok, said = self.inside(machine, f"awk -v n={after} 'NR > n && $2 > m {{ m = $2 }} END {{ print NR, m + 0 }}' "
+                                        f"{GAPS}")
+        words = said.split()
+        if not ok or len(words) != 2 or not all(word.isdigit() for word in words):
+            raise Gave(f"{machine}'s ticker cannot be read: {said[:200]}")
+        lines, longest = int(words[0]), int(words[1])
+        return lines, (longest / 1000 if longest else None)
+
     def move(self):
-        machine = self.idle[2]
+        """Live moves of an idle 2 GiB machine whose command is a ticker: how long each takes, how long the source
+        worker says it held the guest still, and the longest gap the guest's own monotonic clock saw across it,
+        beside the longest gap it sees in as long a time with nothing moving."""
+        disk, _ = self.disk_from_image(TICKER_IMAGE)
+        machine, _ = self.machine(disk, command=("python3", "-c", TICKER))
         marker = self.marked(machine)
-        moves, moved, kept = [], 0, 0
-        for _ in range(5):
+        logs = {worker: nightly.worker_log(worker) for worker in nightly.WORKERS}
+        moves, held, guest, idle, moved, kept = [], [], [], [], 0, 0
+        lines, _ = self.gaps(machine, 0)
+        for n in range(5):
+            began = time.monotonic()
+            time.sleep(IDLE_WINDOW)
+            lines, quiet = self.gaps(machine, lines)
+            idle.append(quiet or GAP_NOTED)
             before = (self.must("machine", "get", machine)[0]).get("on")
+            path = logs.get(before)
+            since = nightly.log_size(before, path) if path else None
             _, b, e = self.must("machine", "move", machine, "--wait", timeout=600)
             moves.append(e - b)
+            lines, gap = self.gaps(machine, lines)
+            guest.append(gap or GAP_NOTED)
+            held_ms, still_ms = nightly.move_held(before, path, since, machine)
+            if held_ms is not None:
+                held.append(held_ms / 1000)
             after = (self.must("machine", "get", machine)[0]).get("on")
             moved += before != after
             kept += self.holds(machine, marker)
+            self.stage.say(f"move {n + 1} {before}>{after}: {e - b:.3f} s; held {held_ms} ms, still {still_ms} ms "
+                           f"by the worker; the guest's longest gap {gap} ms, {quiet} ms before with nothing moving "
+                           f"({time.monotonic() - began:.0f} s)")
         put(self.stage, "move_seconds", moves, "s")
+        put(self.stage, "move_held_ms", held, "ms")
+        put(self.stage, "move_guest_gap_ms", [gap / 1000 for gap in guest], "ms")
+        put(self.stage, "guest_gap_idle_ms", [gap / 1000 for gap in idle], "ms")
         self.stage.check("a moved machine is on the other worker with its memory", moved == 5 and kept == 5,
                          f"moved {moved} of 5, memory kept {kept} of 5")
+        self.stage.check("the source worker says how long each move held the guest", len(held) == 5,
+                         f"{len(held)} of 5 moves" + ("" if all(logs.values()) else "; a worker's log is not found"))
+        if held:
+            worker_ms, guest_ms = statistics.median(held) * 1000, statistics.median(guest)
+            self.stage.notes.append(
+                f"move: the worker says it held the guest {worker_ms:.1f} ms (median), the guest's clock saw "
+                f"{guest_ms:.1f} ms (idle {statistics.median(idle):.1f} ms); gaps under {GAP_NOTED} ms are not noted.")
+            if abs(guest_ms - worker_ms) > max(10.0, 0.5 * max(guest_ms, worker_ms)):
+                self.stage.notes.append(
+                    f"They disagree by {abs(guest_ms - worker_ms):.1f} ms: the guest "
+                    f"{'sees more than the worker says' if guest_ms > worker_ms else 'sees less than the worker says'}.")
+        self.stage.remove("machine", machine)
 
     def resize(self):
         machine = self.running("1G", "--most-cpus", "4", "--most-memory", "4G")
@@ -574,7 +639,7 @@ PARTS = [
     ("remove", 20, Operations.remove),
 ]
 NEEDS = {"pause_resume": "oci", "stop_start": "oci", "plug_unplug": "oci", "disk_copy": "oci", "remove": "oci",
-         "hibernate_2g": "idle", "capture": "idle", "move": "idle"}
+         "hibernate_2g": "idle", "capture": "idle"}
 
 
 def body(stage):

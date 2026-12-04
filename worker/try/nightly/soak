@@ -39,11 +39,6 @@ SAYS = ('echo "$(dmesg | grep -c "vxpat: DIFFERS") '
         '$(dmesg | grep "vxpat: alive who=w0" | tail -n 1 | sed "s/.*vxpat: //")"')
 
 
-def micro(name, line):
-    found = re.search(rf"\b{name}=(?:Some\()?(\d+)", line or "")
-    return int(found.group(1)) / 1000 if found else None
-
-
 class Soak:
     def __init__(self, stage):
         self.stage = stage
@@ -136,7 +131,7 @@ class Soak:
         now_on = self.on(name)
         outcome = "moved" if now_on == to else "called-off" if now_on == source else "lost"
         lines = nightly.log_lines(source, path, since, ident) if since is not None else []
-        switch = next((l for l in reversed(lines) if "the move's switch, step by step" in l), "")
+        switch = next((l for l in reversed(lines) if nightly.SWITCH in l), "")
         point = next((l for l in reversed(lines) if "the move switches through a point" in l), "")
         off = next((l for l in reversed(lines) if "the move is called off" in l), "")
         way = "switch" if "paused_saved_us=" in switch else "point" if point else "-"
@@ -145,7 +140,7 @@ class Soak:
             why = re.sub(r" id=mch_.*", "", off.split("the move is called off", 1)[1]).strip(": ") or "-"
         elif outcome != "moved":
             why = " ".join(answer.split())[:300] if isinstance(answer, str) else str(answer)[:300]
-        still, held = micro("still_us", switch), micro("held_us", switch)
+        still, held = nightly.micro("still_us", switch), nightly.micro("held_us", switch)
         row = [nightly.now(), name, str(n), f"{source}>{to}", outcome, way,
                f"{still:.1f}" if still is not None else "-", f"{held:.1f}" if held is not None else "-", why]
         if self.stage.out:
