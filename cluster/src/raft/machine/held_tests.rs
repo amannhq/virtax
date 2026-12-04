@@ -30,6 +30,7 @@ fn joined(index: u64) -> EntryOf<Types> {
                 name: format!("w{index}"),
                 at: format!("10.0.0.{index}"),
                 kind: proto::NodeKind::Worker as i32,
+                applies: Some(proto::Applies { from: 1, to: 2 }),
             })),
         }
         .encode_to_vec(),
@@ -417,4 +418,115 @@ async fn a_raft_node_whose_snapshot_was_set_aside_and_its_log_purged_starts_agai
         "it holds the snapshot's state"
     );
     raft.shutdown().await.expect("it stops");
+}
+
+#[tokio::test]
+async fn a_replay_refuses_a_log_purged_past_the_kept_state_and_replays_a_whole_one() {
+    use openraft::storage::RaftLogStorage;
+
+    let directory = tempfile::tempdir().expect("a directory");
+    let keep = directory.path().join("copy");
+    std::fs::create_dir_all(&keep).expect("the copy");
+    {
+        let mut log = Log::open(&keep.join("log")).expect("the log opens");
+        let mut machine = Machine::open_applying(&keep.join("state.sqlite"), &mut log, FIRST)
+            .await
+            .expect("the state opens");
+        let entries = |last: u64| (1..=last).map(joined).collect::<Vec<_>>();
+        written(&mut log, entries(6)).await;
+        machine
+            .apply(tokio_stream::iter(
+                entries(3).into_iter().map(|entry| Ok((entry, None))),
+            ))
+            .await
+            .expect("applied up to 3");
+        machine.keep().expect("kept at 3, the replay base");
+        machine
+            .apply(tokio_stream::iter(
+                entries(5)[3..]
+                    .iter()
+                    .cloned()
+                    .map(|entry| Ok((entry, None))),
+            ))
+            .await
+            .expect("applied up to 5");
+        machine.keep().expect("kept at 5");
+    }
+    let (from, at, state) = super::super::replay(&keep)
+        .await
+        .expect("a whole log replays");
+    assert_eq!(
+        from,
+        Some(3),
+        "it starts from the replay base, not the kept state"
+    );
+    assert_eq!(at, 6);
+    assert_eq!(names(&state), ["w1", "w2", "w3", "w4", "w5", "w6"]);
+    {
+        let mut log = Log::open(&keep.join("log")).expect("the log opens");
+        written(&mut log, (7..=12).map(joined).collect()).await;
+    }
+    let broken = directory.path().join("broken");
+    std::fs::create_dir_all(&broken).expect("another copy");
+    {
+        let mut log = Log::open(&broken.join("log")).expect("the log opens");
+        let mut machine = Machine::open_applying(&broken.join("state.sqlite"), &mut log, FIRST)
+            .await
+            .expect("the state opens");
+        written(&mut log, (1..=12).map(joined).collect()).await;
+        machine
+            .apply(tokio_stream::iter(
+                (1..=3).map(|index| Ok((joined(index), None))),
+            ))
+            .await
+            .expect("applied up to 3");
+        machine.keep().expect("kept at 3");
+    }
+    {
+        let mut log = Log::open(&broken.join("log")).expect("the log opens");
+        log.kept().store(100, Ordering::Release);
+        log.purge(id(8))
+            .await
+            .expect("purged past the kept state, as only a broken copy can be");
+    }
+    let refused = super::super::replay(&broken).await;
+    assert!(
+        matches!(&refused, Err(error) if error.to_string().contains("past the kept state")),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_replay_of_a_copy_with_a_snapshot_set_aside_says_it_starts_from_that_snapshot() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let keep = directory.path().to_path_buf();
+    {
+        let mut log = Log::open(&keep.join("log")).expect("the log opens");
+        let mut machine = Machine::open_applying(&keep.join("state.sqlite"), &mut log, FIRST)
+            .await
+            .expect("the state opens");
+        written(&mut log, vec![joined(1)]).await;
+        machine
+            .apply(tokio_stream::iter([Ok((joined(1), None))]))
+            .await
+            .expect("applied");
+        machine.keep().expect("kept at 1, the replay base");
+        let (meta, bytes) = snapshot_at(10, 2);
+        machine
+            .install_snapshot(&meta, bytes)
+            .await
+            .expect("set aside by a build that cannot follow it");
+        assert!(machine.set_aside.is_some());
+        written(&mut log, (11..=12).map(joined).collect()).await;
+    }
+    let (from, at, state) = super::super::replay(&keep)
+        .await
+        .expect("a build that can follow the snapshot replays from it");
+    assert_eq!(
+        from,
+        Some(10),
+        "where open started, not the replay base at 1"
+    );
+    assert_eq!(at, 12);
+    assert_eq!(names(&state), ["w9", "w11", "w12"]);
 }

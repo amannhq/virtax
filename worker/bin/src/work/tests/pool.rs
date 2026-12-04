@@ -272,6 +272,7 @@ impl Pool {
             name: format!("worker-{index}"),
             at: at.to_string(),
             kind: cluster::NodeKind::Worker as i32,
+            applies: None,
         }))
         .await;
         let tending = self.stop.child_token();

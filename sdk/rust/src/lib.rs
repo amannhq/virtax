@@ -52,8 +52,8 @@ pub use machine::{
     UsesService, Wanted, WhenItEnds,
 };
 pub use machines::{
-    AddBlock, AddNet, Capture, CreateEfi, CreateFromPoint, CreateOci, Lifecycle, ListMachines,
-    MachineHandle, Machines, Move, Resize, Stop, UpdateMachine,
+    AddBlock, AddNet, Back, Capture, CreateEfi, CreateFromPoint, CreateOci, Lifecycle,
+    ListMachines, MachineHandle, Machines, Move, Resize, Stop, UpdateMachine,
 };
 pub use network::{CreateNetwork, ListNetworks, Network, NetworkHandle, Networks, UpdateNetwork};
 pub use point::{ListPoints, Point, PointDisk, PointHandle, PointState, Points, UpdatePoint};

@@ -22,6 +22,7 @@ use crate::state::{Boot, Net, Shape, Source, Step, Stretch, Wanted};
 
 mod ahead;
 mod alter;
+mod back;
 
 /// A worker's peers as the tests serve them: what `Peers` answers, and a
 /// round of pages taken and counted, since the worker a machine moves to is
@@ -52,6 +53,12 @@ static EXPECTED_ONCE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// Machines a fake worker-1 said it lost what was sent of, once.
 static LOST: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// Machines whose vmm resumed them and lost the answer.
+static RESUME_REPLY_LOST: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// Machines whose vmm paused them and lost the answer, and says nothing since.
+static PAUSE_REPLY_LOST: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// When the fake worker-1 was first asked to run each refused-then-lost machine.
+static REFUSED_SINCE: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
 /// The still copies the fake worker-1 was told are gone, as forgets.
 static FORGOTTEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -211,7 +218,13 @@ impl crate::proto::workers_server::Workers for TakesPages {
                 again: chunk.again,
             });
         }
-        if machine.contains("lost-each-time") {
+        let sent_before = LASTS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(of, part, _)| *of == machine && *part == 0)
+            .count();
+        if machine.contains("lost-each-time") && sent_before > 1 {
             tokio::time::sleep(Duration::from_millis(1500)).await;
         }
         Ok(Response::new(crate::proto::LastReady {
@@ -233,6 +246,23 @@ impl crate::proto::workers_server::Workers for TakesPages {
             return Err(Status::failed_precondition(
                 "the worker it moved from did not say it sends it again: it is not told it was lost",
             ));
+        }
+        if machine.contains("refused-then-lost") {
+            let first = *REFUSED_SINCE
+                .lock()
+                .unwrap()
+                .entry(machine.clone())
+                .or_insert_with(Instant::now);
+            if first.elapsed() < Duration::from_millis(1800) {
+                return Err(Status::unavailable(
+                    "this worker cannot run the machine yet",
+                ));
+            }
+            if LOST.lock().unwrap().insert(machine.clone()) {
+                return Err(Status::not_found(
+                    "what was sent of it is not here any more: this worker started again",
+                ));
+            }
         }
         if machine.contains("forgot-always") && !RUNS_NOW.lock().unwrap().contains(&machine) {
             return Err(Status::not_found(
@@ -336,6 +366,7 @@ mod reaching;
 mod redirect;
 mod refused;
 mod regions;
+mod runs;
 mod services;
 mod signed;
 mod slowed;
@@ -910,6 +941,16 @@ impl Vmm for FakeVmm {
         _: Request<vmm::HoldingRequest>,
     ) -> Result<Response<vmm::HoldingAnswer>, Status> {
         self.6.gate.pass(overtaken::Step::Holding).await;
+        let silenced = self
+            .0
+            .lock()
+            .unwrap()
+            .holding
+            .as_ref()
+            .is_some_and(|(machine, _)| PAUSE_REPLY_LOST.lock().unwrap().contains(&machine.id));
+        if silenced {
+            return Err(Status::unavailable("this vmm says nothing now"));
+        }
         self.6
             .holdings
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1110,7 +1151,23 @@ impl Vmm for FakeVmm {
     }
 
     async fn pause(&self, _: Request<vmm::PauseRequest>) -> Result<Response<vmm::Busy>, Status> {
-        self.to(machine::Phase::Paused)
+        let paused = self.to(machine::Phase::Paused);
+        let lost = self
+            .0
+            .lock()
+            .unwrap()
+            .holding
+            .as_ref()
+            .map(|(machine, _)| machine.id.clone())
+            .filter(|machine| {
+                machine.contains("pause-reply-lost")
+                    && RESUME_REPLY_LOST.lock().unwrap().contains(machine)
+            });
+        if let Some(machine) = lost {
+            PAUSE_REPLY_LOST.lock().unwrap().insert(machine);
+            return Err(Status::unavailable("the answer was lost on the way"));
+        }
+        paused
     }
 
     async fn resume(&self, _: Request<vmm::ResumeRequest>) -> Result<Response<vmm::Busy>, Status> {
@@ -1136,7 +1193,20 @@ impl Vmm for FakeVmm {
         }
         self.0.lock().unwrap().ran = true;
         self.ran_strictly();
-        self.to(machine::Phase::Running)
+        let resumed = self.to(machine::Phase::Running);
+        let lost = self
+            .0
+            .lock()
+            .unwrap()
+            .holding
+            .as_ref()
+            .map(|(machine, _)| machine.id.clone())
+            .filter(|machine| machine.contains("resume-reply-lost"));
+        if let Some(machine) = lost {
+            RESUME_REPLY_LOST.lock().unwrap().insert(machine);
+            return Err(Status::unavailable("the answer was lost on the way"));
+        }
+        resumed
     }
 
     async fn seen(&self, _: Request<vmm::SeenRequest>) -> Result<Response<vmm::Seen>, Status> {
@@ -2995,6 +3065,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
                     moving: None,
                     gently: None,
                     held_still_at_most: None,
+                    arriving: None,
                     begin: Some(begin_of("n", &[])),
                 },
             );
@@ -3244,6 +3315,7 @@ fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
         moving: None,
         gently: None,
         held_still_at_most: None,
+        arriving: None,
     };
     state
         .machines
@@ -5326,6 +5398,9 @@ async fn a_live_layer_the_state_froze_under_a_running_machine_is_frozen_and_made
 struct Bench {
     _directory: tempfile::TempDir,
     local: Arc<Local>,
+    /// What the worker knows of whether it runs each machine, as Reach.Runs
+    /// reads it.
+    runs: crate::work::runs::Runs,
     processes: Arc<FakeProcesses>,
     memory: FakeMemory,
     here: Arc<Mutex<Here>>,
@@ -5391,10 +5466,13 @@ impl Bench {
         })
         .unwrap()
         .with_silences(silences);
+        let runs = crate::work::runs::Runs::default();
+        let worker = worker.with_runs(runs.clone());
         let working = tokio::spawn(worker.work(stop.clone()));
         Self {
             _directory: directory,
             local,
+            runs,
             processes,
             memory,
             here,

@@ -232,6 +232,17 @@ impl MachineHandle {
         }
     }
 
+    /// Brings back a machine the cluster moved to a worker which has not run it: it is on the worker it came from
+    /// again, which lets it run on. The worker it moved to is asked first whether it runs it; when that worker is
+    /// silent, only [`Back::silent`] brings it back.
+    pub fn back(&self) -> Back {
+        Back {
+            client: self.client.clone(),
+            id: self.id.clone(),
+            silent: false,
+        }
+    }
+
     /// Changes how many processors and how much memory a running machine has, to the totals given.
     pub fn resize(&self) -> Resize {
         Resize {
@@ -1058,6 +1069,32 @@ impl Move {
 sends!(Move => Machine, |this| {
     let request = this.request();
     let placed = this.client.services.machine.clone().r#move(request).await?;
+    Ok(Machine::from_wire(placed.into_inner()))
+});
+
+/// Brings back a machine moved to a worker which has not run it: [`MachineHandle::back`].
+#[derive(Clone, Debug)]
+#[must_use = "nothing changes until this is awaited"]
+pub struct Back {
+    client: Client,
+    id: MachineId,
+    silent: bool,
+}
+
+impl Back {
+    /// The worker it moved to is down or cut off, and the caller has made sure it does not run the machine.
+    pub fn silent(mut self) -> Self {
+        self.silent = true;
+        self
+    }
+}
+
+sends!(Back => Machine, |this| {
+    let request = api::BackRequest {
+        machine: this.id.clone().into(),
+        silent: this.silent.then_some(true),
+    };
+    let placed = this.client.services.machine.clone().back(request).await?;
     Ok(Machine::from_wire(placed.into_inner()))
 });
 

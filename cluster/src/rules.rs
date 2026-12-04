@@ -18,6 +18,14 @@ pub struct Raise {
     pub waits_for: Vec<Waiting>,
 }
 
+/// Whether `state` applies changes by the second rules or newer: a switch is
+/// refused once the worker it leaves has reported since, a layer of a held
+/// volume is not recorded empty, a machine moved and not yet run on its
+/// destination is arriving and may be brought back.
+pub fn second(state: &proto::State) -> bool {
+    crate::rules_of(state) >= 2
+}
+
 fn can(applies: Option<Applies>, rules: u32) -> bool {
     applies.is_some_and(|applies| applies.from <= rules && rules <= applies.to)
 }

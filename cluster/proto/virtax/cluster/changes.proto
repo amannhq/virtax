@@ -17,6 +17,16 @@ message JoinNode {
   string name = 1;
   string at = 2;
   NodeKind kind = 3;
+  // The rules the node's build can apply, under the second rules: a node
+  // whose build cannot apply the agreed ones is not let in.
+  Applies applies = 4;
+}
+
+// The refusal of a node whose build cannot apply the rules the cluster has
+// agreed to.
+message CannotFollow {
+  Applies applies = 1;
+  uint32 agreed = 2;
 }
 
 message DrainNode {
@@ -451,6 +461,20 @@ message Switch {
 }
 
 // The switch was refused: the machine runs on where it is.
+// The refusal of bringing a machine back once the worker it moved to has
+// said that it runs it there: it is that worker's.
+// The refusal of bringing back a machine that is not between two workers,
+// or not wanted running or paused.
+message NotArriving {
+  string machine = 1;
+}
+
+message RunsThere {
+  string machine = 1;
+  // The worker the machine moved to.
+  string on = 2;
+}
+
 message NotSwitched {
   string machine = 1;
   string why = 2;
@@ -719,6 +743,12 @@ message Applies {
 
 // The cluster's rules are raised to `to`: every change agreed after this one
 // is applied by them. The leader proposes it by itself once every node can.
+// A machine that is arriving is on the worker it came from again, which
+// holds it still and lets it run on: under the second rules only.
+message BringBack {
+  string machine = 1;
+}
+
 message RaiseRules {
   uint32 to = 1;
 }

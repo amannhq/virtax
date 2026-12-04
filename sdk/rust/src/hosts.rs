@@ -224,15 +224,20 @@ pub struct Hosts {
 }
 
 impl Hosts {
-    /// A new host for the name in DNS, sending its connections to `to`. It shows the configuration's default issuer's
-    /// certificate unless told otherwise; it answers at once, and [`HostHandle::ready`] answers once it takes
-    /// connections.
-    pub fn create(&self, hostname: impl Into<String>, to: HostTarget) -> CreateHost {
+    /// A new host for the name in DNS, sending its connections to `to`, or nowhere when `to` is none: it then
+    /// answers as for a machine that does not answer until it is pointed at one (under the cluster's second rules).
+    /// It shows the configuration's default issuer's certificate unless told otherwise; it answers at once, and
+    /// [`HostHandle::ready`] answers once it takes connections.
+    pub fn create(
+        &self,
+        hostname: impl Into<String>,
+        to: impl Into<Option<HostTarget>>,
+    ) -> CreateHost {
         CreateHost {
             client: self.client.clone(),
             request: api::CreateRequest {
                 hostname: hostname.into(),
-                to: Some(to.wire()),
+                to: to.into().map(|to| to.wire()),
                 ..Default::default()
             },
             described: Describing::default(),
@@ -301,15 +306,16 @@ impl HostHandle {
         }
     }
 
-    /// Sends its connections to another port of a machine from now on.
+    /// Sends its connections to another port of a machine from now on, or nowhere when `to` is none: the
+    /// connections to where it pointed before are cut (under the cluster's second rules).
     ///
     /// # Errors
     ///
     /// [`Missing::NoSuchHost`](crate::Missing::NoSuchHost) when there is none of this id.
-    pub async fn point(&self, to: HostTarget) -> Result<Host, Error> {
+    pub async fn point(&self, to: impl Into<Option<HostTarget>>) -> Result<Host, Error> {
         let request = api::PointRequest {
             host: self.id.clone().into(),
-            to: Some(to.wire()),
+            to: to.into().map(|to| to.wire()),
         };
         self.answered(self.client.services.host.clone().point(request))
             .await

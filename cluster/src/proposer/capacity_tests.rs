@@ -254,6 +254,7 @@ fn a_worker_s_own_disk_is_recorded_when_first_said_and_when_it_moves_by_more_tha
                 name: String::from("w"),
                 at: String::from("10.0.0.1"),
                 kind: crate::proto::NodeKind::Worker as i32,
+                applies: None,
             })),
         },
     );
@@ -288,6 +289,7 @@ fn joined_worker() -> crate::proto::State {
                 name: String::from("w"),
                 at: String::from("10.0.0.1"),
                 kind: crate::proto::NodeKind::Worker as i32,
+                applies: None,
             })),
         },
     );

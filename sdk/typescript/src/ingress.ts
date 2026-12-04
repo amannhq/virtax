@@ -74,7 +74,8 @@ export interface Hosts {
     options: {
       hostname: string;
       mode?: HostMode;
-      to: { machine: Ref<Machine>; port: number };
+      /** Where its connections go; nowhere when not given: it answers as for a machine that does not answer until it is pointed at one (under the cluster's second rules). */
+      to?: { machine: Ref<Machine>; port: number };
       certificate?: Ref<Certificate> | { issuer: IssuerName };
       from?: readonly string[];
       proxyProtocol?: boolean;
@@ -85,7 +86,7 @@ export interface Hosts {
   get(host: HostId): Promise<Host>;
   list(options?: { machine?: MachineId; certificate?: CertificateId } & Matching): Promise<Host[]>;
   update: Update<Host>;
-  point(host: Ref<Host>, to: { machine: Ref<Machine>; port: number }): Promise<Host>;
+  point(host: Ref<Host>, to: { machine: Ref<Machine>; port: number } | undefined): Promise<Host>;
   certify(host: Ref<Host>, certificate: Ref<Certificate> | { issuer: IssuerName }): Promise<Host>;
   allow(host: Ref<Host>, from: readonly string[] | undefined): Promise<Host>;
   proxyProtocol(host: Ref<Host>, on: boolean): Promise<Host>;

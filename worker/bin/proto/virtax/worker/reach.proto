@@ -6,6 +6,9 @@ service Reach {
   rpc Console(stream ConsoleRequest) returns (stream Chunk);
   rpc Call(stream CallRequest) returns (stream Chunk);
   rpc Progress(ProgressRequest) returns (stream MoveProgress);
+  // Whether this worker runs a machine: asked by a control node before it
+  // brings back a machine moved here.
+  rpc Runs(RunsRequest) returns (RunsAnswer);
 }
 
 message Chunk {
@@ -64,4 +67,26 @@ message MoveProgress {
 
 message NotMoving {
   string machine = 1;
+}
+
+message RunsRequest {
+  string machine = 1;
+  // The position of the asker's view of the cluster: a promise this worker
+  // makes holds from there, or from its own view if that is further. Absent
+  // from an asker that does not say: from this worker's own view.
+  optional uint64 at = 2;
+  // The asker brings the machine back on any answer but that it runs (a
+  // back given on the caller's word): a worker that cannot tell, because a
+  // vmm found paused after it started again holds the machine and it has not
+  // resumed it since, promises too and answers false. Absent or false: such
+  // a worker answers absent, as before.
+  bool keep = 3;
+}
+
+message RunsAnswer {
+  // Whether the machine runs here: false when it surely does not, absent when
+  // this worker cannot tell.
+  optional bool runs = 1;
+  // The position of the view the answer came from.
+  optional uint64 view = 2;
 }

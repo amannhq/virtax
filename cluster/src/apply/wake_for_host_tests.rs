@@ -30,6 +30,7 @@ fn cluster() -> proto::State {
                 name: String::from(name),
                 at: String::from(at),
                 kind: proto::NodeKind::Worker as i32,
+                applies: None,
             })),
         ));
         done(apply(

@@ -74,12 +74,14 @@ export interface Version {
   readonly differing: readonly NodeName[];
   /** The rules the cluster applies changes by now. */
   readonly rules: number;
-  /** There while some node's build applies newer rules than the agreed ones and others hold the raise back. */
+  /** There while some node's build applies newer rules than the agreed ones: with the nodes that hold the raise back, or, when none does, with when it is due. */
   readonly raise?: {
     /** The newest rules that the build of some node applies. */
     readonly to: number;
     /** The nodes that cannot apply those rules, or have not said that they can, with what each build applies when it has said. */
     readonly waitsFor: readonly { readonly node: NodeName; readonly applies?: Applies }[];
+    /** When the leader raises the rules: there once no node holds the raise back. */
+    readonly due?: Date;
   };
 }
 

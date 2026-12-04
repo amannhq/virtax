@@ -53,6 +53,8 @@ pub enum Machine {
     Capture(Capture),
     #[command(about = "Move a running machine to another worker without stopping it")]
     Move(Move),
+    #[command(about = "Bring back a machine that was moved to a worker which has not run it")]
+    Back(Back),
     #[command(about = "Change how many processors and how much memory a running machine has")]
     Resize(Resize),
     #[command(about = "Give a machine one more disk or net")]
@@ -113,6 +115,7 @@ impl Machine {
             Self::Wake(id) => lifecycle(Lifecycle::Wake, id, cx).await,
             Self::Capture(command) => command.run(cx).await,
             Self::Move(command) => command.run(cx).await,
+            Self::Back(command) => command.run(cx).await,
             Self::Resize(command) => command.run(cx).await,
             Self::Plug(command) => command.run(cx).await,
             Self::Unplug(command) => command.run(cx).await,
@@ -763,6 +766,31 @@ impl Capture {
         let point = described!(capture, &self.describe).await?;
         cx.out.answer(answer(&point), point_item(&point));
         Ok(0)
+    }
+}
+
+#[derive(Args)]
+pub struct Back {
+    #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
+    pub machine: String,
+    #[arg(
+        long,
+        help = "the worker it moved to is down or cut off, and you have made sure it does not run the machine"
+    )]
+    pub silent: bool,
+}
+
+impl Back {
+    async fn run(self, cx: &mut Cx) -> Ran {
+        let client = cx.client().await?.clone();
+        let mut back = client.machine(self.machine).back();
+        if self.silent {
+            back = back.silent();
+        }
+        let machine = back.await?;
+        let on = machine.on.clone().map(String::from).unwrap_or_default();
+        let view = View::Text(format!("The machine {} is on {on} again.", machine.id));
+        placed_answer(cx, &machine, view)
     }
 }
 

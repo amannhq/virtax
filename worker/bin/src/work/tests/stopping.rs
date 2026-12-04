@@ -16,6 +16,9 @@ struct Restartable {
     serving: CancellationToken,
     stop: CancellationToken,
     working: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+    /// What the running program knows of whether it runs each machine: a
+    /// fresh one at each start, as a program started again has.
+    runs: crate::work::runs::Runs,
 }
 
 impl Restartable {
@@ -55,6 +58,7 @@ impl Restartable {
             serving,
             stop: CancellationToken::new(),
             working: None,
+            runs: crate::work::runs::Runs::default(),
         };
         restartable.start();
         restartable
@@ -84,6 +88,8 @@ impl Restartable {
             nets: nets(),
         })
         .unwrap();
+        self.runs = crate::work::runs::Runs::default();
+        let worker = worker.with_runs(self.runs.clone());
         self.stop = CancellationToken::new();
         self.working = Some(tokio::spawn(worker.work(self.stop.clone())));
     }
@@ -511,6 +517,45 @@ async fn a_still_copy_ended_by_a_stop_tells_the_worker_it_moved_to_that_it_is_go
         "worker-1 is told once that the copy is gone"
     );
     worker_1.cancel();
+    worker.end().await;
+}
+
+/// A worker started again beside a vmm whose guest runs says nothing of
+/// whether it runs the machine, and promises nothing, until every vmm it found
+/// has said what it holds; then it says it runs it.
+#[tokio::test]
+async fn a_worker_started_again_answers_whether_it_runs_a_machine_only_once_its_vmms_have_said() {
+    let mut worker = Restartable::new().await;
+    let id = MachineId::from("runs-survives");
+    worker.create("runs-survives").await;
+    want(&worker.local, phase_of("runs-survives", Phase::Running)).await;
+    worker.stop().await;
+    worker
+        .processes
+        .starts
+        .holding_fails
+        .store(usize::MAX, Ordering::SeqCst);
+    worker.start();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        crate::work::runs::answer(&worker.runs, &id, Some(1), false),
+        crate::work::runs::Answer::CannotTell,
+        "its vmm has not said what it holds yet"
+    );
+    assert!(
+        !crate::work::runs::promised(&worker.runs, &id),
+        "nothing is promised"
+    );
+    worker
+        .processes
+        .starts
+        .holding_fails
+        .store(0, Ordering::SeqCst);
+    eventually("it says it runs the machine once its vmm has said", || {
+        crate::work::runs::answer(&worker.runs, &id, Some(1), false)
+            == crate::work::runs::Answer::Runs
+    })
+    .await;
     worker.end().await;
 }
 

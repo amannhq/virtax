@@ -51,6 +51,7 @@ fn a_raise_past_a_node_the_state_knows_cannot_follow_is_refused_as_it_is_applied
                 name: String::from("w1"),
                 at: String::from("10.0.0.1"),
                 kind: proto::NodeKind::Worker as i32,
+                applies: None,
             })),
         },
     );

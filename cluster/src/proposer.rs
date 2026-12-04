@@ -321,6 +321,7 @@ pub struct Nodes {
     ranges: Vec<crate::configuration::RangeConfig>,
     repository: Arc<crate::Repository>,
     builds: Mutex<std::collections::HashSet<(String, String)>>,
+    raise_due: crate::RaiseDue,
 }
 
 fn parse_v4(text: &str) -> Option<(u32, u32)> {
@@ -640,6 +641,45 @@ impl Nodes {
         }
     }
 
+    /// Records in the state, under the second rules, what holds a member up
+    /// when that changed: the leader proposes it from a task of its own, so
+    /// that the node's report is answered at once.
+    fn record_held(&self, from: &str, held: Option<&String>) {
+        let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
+        let state = self.repository.agreed().1;
+        if !leading || !crate::rules::second(&state) {
+            return;
+        }
+        let told = held.filter(|held| !held.is_empty()).cloned();
+        let recorded = state.members.iter().find_map(|member| {
+            let name = match member.node.as_ref()?.kind.as_ref()? {
+                crate::proto::learner::Kind::Worker(worker) => &worker.name,
+                crate::proto::learner::Kind::Ingress(ingress) => &ingress.name,
+            };
+            (name == from).then(|| member.held.clone())
+        });
+        let Some(recorded) = recorded else {
+            return;
+        };
+        if recorded == told {
+            return;
+        }
+        let change = Change {
+            change: Some(crate::proto::change::Change::NodeHeld(
+                crate::proto::NodeHeld {
+                    node: from.to_owned(),
+                    held: told,
+                },
+            )),
+        };
+        let (proposer, node) = (Arc::clone(&self.proposer), from.to_owned());
+        tokio::spawn(async move {
+            if let Err(error) = proposer.propose(change).await {
+                tracing::warn!(%error, node, "what holds the node up is not recorded");
+            }
+        });
+    }
+
     fn told_held(&self, from: &str, held: Option<String>) {
         if let Ok(mut helds) = self.helds.lock() {
             match held.filter(|held| !held.is_empty()) {
@@ -728,6 +768,7 @@ impl nodes_server::Nodes for Nodes {
         self.saw(&request.from);
         self.told_held(&request.from, request.held.clone());
         self.told_applies(&request.from, request.applies);
+        self.record_held(&request.from, request.held.as_ref());
         self.built(&request.from, &request.build);
         self.record_build(&request.from, &request.build, request.applies)
             .await;
@@ -779,6 +820,24 @@ impl nodes_server::Nodes for Nodes {
             }
         }
         Ok(Response::new(UsageAnswer {}))
+    }
+
+    async fn raise_due(
+        &self,
+        _request: Request<crate::proto::RaiseDueRequest>,
+    ) -> Result<Response<crate::proto::RaiseDueAnswer>, Status> {
+        let due = *self
+            .raise_due
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(Response::new(crate::proto::RaiseDueAnswer {
+            to: due.map(|(to, _)| to),
+            due_ns: due.and_then(|(_, at)| {
+                at.duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|since| u64::try_from(since.as_nanos()).ok())
+            }),
+        }))
     }
 
     async fn compact(
@@ -857,6 +916,7 @@ impl nodes_server::Nodes for Nodes {
         self.saw(&request.from);
         self.told_held(&request.from, request.held.clone());
         self.told_applies(&request.from, request.applies);
+        self.record_held(&request.from, request.held.as_ref());
         self.built(&request.from, &request.build);
         self.record_build(&request.from, &request.build, request.applies)
             .await;
@@ -889,24 +949,18 @@ impl nodes_server::Nodes for Nodes {
     }
 }
 
-pub(crate) fn nodes(
-    proposer: Arc<Proposer>,
-    usage: Usages,
-    seen: Seen,
-    helds: Helds,
-    said: Said,
-    ranges: Vec<crate::configuration::RangeConfig>,
-    repository: Arc<crate::Repository>,
-) -> Nodes {
+/// The Nodes service of `cluster`: it shares what the cluster's node keeps.
+pub(crate) fn nodes(cluster: &crate::Cluster) -> Nodes {
     Nodes {
-        proposer,
-        usage,
-        seen,
-        helds,
-        said,
-        ranges,
-        repository,
+        proposer: Arc::clone(&cluster.proposer),
+        usage: Arc::clone(&cluster.usage),
+        seen: Arc::clone(&cluster.seen),
+        helds: Arc::clone(&cluster.helds),
+        said: Arc::clone(&cluster.said),
+        ranges: cluster.common.ranges.clone(),
+        repository: Arc::clone(&cluster.repository),
         builds: Mutex::default(),
+        raise_due: Arc::clone(&cluster.raise_due),
     }
 }
 

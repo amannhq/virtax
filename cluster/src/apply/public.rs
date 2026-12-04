@@ -1300,7 +1300,12 @@ fn host_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
         })
 }
 
+/// Where a host goes: a machine and a port; or, under the second rules,
+/// nowhere, and it answers as for a machine that does not answer.
 fn host_target(state: &proto::State, to: Option<&proto::HostTarget>) -> Result<(), Refusal> {
+    if to.is_none() && crate::rules::second(state) {
+        return Ok(());
+    }
     let to = to.ok_or_else(|| malformed("where the host goes"))?;
     machine_at(state, &to.machine)?;
     port_number(to.port)?;

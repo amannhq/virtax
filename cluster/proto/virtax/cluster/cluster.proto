@@ -198,6 +198,7 @@ message Change {
     Prove prove = 94;
     Proved proved = 95;
     RaiseRules raise_rules = 116;
+    BringBack bring_back = 117;
   }
 }
 
@@ -210,6 +211,11 @@ message Agreed {
   Change change = 1;
   uint64 at = 2;
   optional TraceContext trace = 3;
+}
+
+message Arriving {
+  // The worker the machine came from, which holds it still.
+  string from = 1;
 }
 
 message Placed {
@@ -237,6 +243,10 @@ message Placed {
   // The longest the machine may be held still for the switch of the move
   // under way, in milliseconds, when the move asked for a span of its own.
   optional uint64 held_still_at_most = 19;
+  // There from the change that moved the machine to the worker it is on
+  // until that worker says it runs, or is paused, there: the worker it came
+  // from still holds it still, whole. Under the second rules.
+  optional Arriving arriving = 20;
 }
 
 // The last move or hibernation of a machine that was called off, why and

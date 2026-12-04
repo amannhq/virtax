@@ -300,12 +300,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .iter()
             .map(|disk| disk.volume.clone())
             .collect();
-        if let Some(entry) = lock(&self.held).0.get_mut(id) {
-            entry.volumes.clear();
-        }
-        self.keep_held();
-        if let Err(error) = self.give_up_disks(&volumes).await {
-            tracing::warn!(%id, %to, "the disks the machine took with it are not given up here yet: {error:#}");
+        // Brought back while it was told to run there: its disks and memory are
+        // this worker's again, kept for the pass to take back and run on.
+        let back = ran.is_none() && !self.on_there(id, to);
+        if !back {
+            if let Some(entry) = lock(&self.held).0.get_mut(id) {
+                entry.volumes.clear();
+            }
+            self.keep_held();
+            if let Err(error) = self.give_up_disks(&volumes).await {
+                tracing::warn!(%id, %to, "the disks the machine took with it are not given up here yet: {error:#}");
+            }
         }
         if ran.is_some()
             && let Some(still) = self.still.as_mut()
@@ -313,7 +318,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             still.ran_there();
         }
         self.drop_move_peer(id);
-        if ran.is_none() {
+        if back {
+            if let Some(running) = self.running.as_mut() {
+                running.phase = Phase::Paused;
+            }
+            crate::waiting::over(id, crate::waiting::Source::Moved);
+            tracing::info!(%id, %to, "the machine was brought back from {to}, which did not run it: its disks and packets are taken back here and it goes on as it is wanted");
+        } else if ran.is_none() {
             if let Some(running) = self.running.as_mut() {
                 running.phase = Phase::Paused;
             }
@@ -614,6 +625,31 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
     }
 
+    /// Whether this worker's view has `id` on `to`; taken as so while this
+    /// worker is held up, whose view stays where it was.
+    pub(super) fn on_there(&self, id: &MachineId, to: &NodeName) -> bool {
+        self.parts.cluster.held().is_some()
+            || self
+                .parts
+                .cluster
+                .state()
+                .machines
+                .get(id)
+                .is_some_and(|machine| machine.on.as_ref() == Some(to))
+    }
+
+    /// Asks the cluster to have `id` back from `to`, where it is on its way and
+    /// does not run: only for a machine not wanted stopped, and only once `to`
+    /// has said it does not run it (a promise it keeps); never while `to`
+    /// cannot tell.
+    pub(super) async fn ask_back(&mut self, id: &MachineId, to: &NodeName) -> Back {
+        if self.wanted_stopped(id) {
+            tracing::info!(%id, %to, "the machine is wanted stopped: it is nobody's to bring back");
+            return Back::Unasked(String::from("it is wanted stopped"));
+        }
+        ask_back(self.parts.cluster.as_ref(), id, to).await
+    }
+
     /// Whether the cluster wants `id` stopped now, or has it no more.
     fn wanted_stopped(&self, id: &MachineId) -> bool {
         self.parts
@@ -636,6 +672,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     ) -> anyhow::Result<()> {
         if self.wanted_stopped(id) {
             anyhow::bail!("it is wanted stopped: it is not sent again");
+        }
+        if !self.on_there(id, to) {
+            anyhow::bail!(
+                "the cluster no longer has it on {to} (it was brought back): it is not sent again"
+            );
         }
         crate::waiting::says(
             id,
@@ -730,6 +771,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if self.wanted_stopped(id) {
             anyhow::bail!("it is wanted stopped: its state is not sent again");
         }
+        if !self.on_there(id, to) {
+            anyhow::bail!(
+                "the cluster no longer has it on {to} (it was brought back): its state is not sent again"
+            );
+        }
         let running = self
             .running
             .as_mut()
@@ -770,9 +816,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let since = Instant::now();
         let mut gap = Duration::from_millis(50);
         let mut sent_again = 0;
+        let mut asked_back = false;
+        let mut back_tries = 0;
+        let mut back_next = since + super::BACK_AFTER;
         loop {
             if self.wanted_stopped(id) {
                 tracing::info!(%id, %to, "the machine is wanted stopped: it is no longer told to run there");
+                return None;
+            }
+            if !self.on_there(id, to) {
+                tracing::info!(%id, %to, "the cluster no longer has the machine on the worker it moved to (it was brought back): it is no longer told to run there");
                 return None;
             }
             let Some(mut peer) = self.parts.cluster.peer(to) else {
@@ -798,13 +851,33 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
                 Ok(Err(status))
                     if status.code() == tonic::Code::NotFound
-                        && sent_again < SENT_AGAIN_AT_MOST =>
+                        && sent_again < SENT_AGAIN_AT_MOST
+                        && !asked_back =>
                 {
                     sent_again += 1;
                     match self.send_again(id, to, status.message()).await {
                         Ok(()) => continue,
                         Err(error) => {
                             tracing::warn!(%id, %to, "the machine is not sent again; it is kept held still here: {error:#}");
+                        }
+                    }
+                }
+                Ok(Err(status)) if Instant::now() >= back_next => {
+                    tracing::warn!(%id, %to, "the worker the machine moved to does not run it ({}): the machine is asked back", status.message());
+                    let back = self.ask_back(id, to).await;
+                    asked_back |= back.asked();
+                    back_tries += 1;
+                    match back.again() {
+                        None if back == Back::Brought => return None,
+                        None => back_next = Instant::now() + MOVING_ON,
+                        Some(why) => {
+                            let again = back_again(back_tries);
+                            back_next = Instant::now() + again;
+                            crate::waiting::says(
+                                id,
+                                crate::waiting::Source::Moved,
+                                waits_to_ask_back(to, back_tries, why, again),
+                            );
                         }
                     }
                 }
@@ -827,4 +900,97 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             gap = (gap * 2).min(Duration::from_secs(2));
         }
     }
+}
+
+/// What came of asking the cluster to have a machine back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Back {
+    /// The cluster has it on this worker again.
+    Brought,
+    /// The worker it moved to runs it, or holds it paused.
+    RunsThere,
+    /// Asked of the cluster, which did not bring it back for another reason
+    /// or did not say: asked again later.
+    Failed(String),
+    /// Not asked of the cluster: its rules know no bringing back yet, this
+    /// worker is held up, or the other worker cannot say whether it runs it.
+    /// Asked again later, the rules looked at again each time.
+    Unasked(String),
+}
+
+impl Back {
+    /// Whether the cluster was asked: from then on nothing is sent again.
+    pub(super) fn asked(&self) -> bool {
+        matches!(self, Self::Brought | Self::RunsThere | Self::Failed(_))
+    }
+
+    /// Why it is to be asked again, if it is.
+    pub(super) fn again(&self) -> Option<&str> {
+        match self {
+            Self::Failed(why) | Self::Unasked(why) => Some(why),
+            Self::Brought | Self::RunsThere => None,
+        }
+    }
+}
+
+/// How long after the `tries`-th asking a machine is asked back again.
+pub(super) fn back_again(tries: u32) -> Duration {
+    super::BACK_AFTER
+        .saturating_mul(2_u32.saturating_pow(tries.min(8)))
+        .min(Duration::from_secs(60))
+}
+
+/// Asks `to` whether it runs `id`, and only when it says it does not (which
+/// it then keeps to), asks the cluster to have the machine back: never under
+/// rules that know no bringing back, and never while this worker is held up
+/// (its view is not to be acted on).
+pub(super) async fn ask_back<C: Cluster>(cluster: &C, id: &MachineId, to: &NodeName) -> Back {
+    if let Some(why) = cluster.held() {
+        return Back::Unasked(format!(
+            "this worker is held up and decides nothing from its view: {why}"
+        ));
+    }
+    let rules = cluster.rules();
+    if rules < 2 {
+        tracing::info!(%id, %to, rules, "the cluster's rules know no bringing back: the machine is not asked back yet, and stays held still here as before");
+        return Back::Unasked(format!(
+            "the cluster's rules ({rules}) know no bringing back yet"
+        ));
+    }
+    match cluster.runs_there(to, id).await {
+        Some(false) => {}
+        Some(true) => {
+            tracing::info!(%id, %to, "the worker the machine moved to says it runs it: it is not asked back");
+            return Back::RunsThere;
+        }
+        None => {
+            tracing::warn!(%id, %to, "the worker the machine moved to cannot say whether it runs it: it is not brought back now; it stays held still here");
+            return Back::Unasked(format!("{to} cannot say whether it runs the machine"));
+        }
+    }
+    match cluster.bring_back(id).await {
+        Ok(()) => {
+            tracing::info!(%id, %to, "the cluster has the machine back here: it runs on here as it is wanted");
+            Back::Brought
+        }
+        Err(crate::cluster::Unbrought::RunsThere) => {
+            tracing::info!(%id, %to, "the cluster did not bring the machine back: the worker it moved to runs it");
+            Back::RunsThere
+        }
+        Err(crate::cluster::Unbrought::NotArriving) => Back::Failed(String::from(
+            "the machine is no longer on its way between the two workers",
+        )),
+        Err(crate::cluster::Unbrought::Refused(why)) => {
+            tracing::warn!(%id, %to, "the cluster did not bring the machine back: {why}");
+            Back::Failed(why)
+        }
+    }
+}
+
+/// What the machine says while it waits to be asked back again.
+pub(super) fn waits_to_ask_back(to: &NodeName, tries: u32, why: &str, again: Duration) -> String {
+    format!(
+        "held still: it moved to {to}, which has not run it; asked back {tries} times ({why}): asked again in {} s",
+        again.as_secs()
+    )
 }

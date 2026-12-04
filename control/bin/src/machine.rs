@@ -11,10 +11,11 @@ use virtax_cluster::proto::{
 };
 use virtax_control_api::machine::machine_server::Machine as Service;
 use virtax_control_api::machine::{
-    CaptureRequest, Chunk, ConsoleRequest, CreateRequest, EgressRequest, GetRequest,
+    BackRequest, CaptureRequest, Chunk, ConsoleRequest, CreateRequest, EgressRequest, GetRequest,
     HibernateRequest, ListAnswer, ListRequest, MoveRequest, MovingRequest, NamesRequest,
-    PauseRequest, PlugRequest, RemoveAnswer, RemoveRequest, ResizeRequest, ResumeRequest,
-    StartRequest, StopRequest, UnplugRequest, UpdateRequest, WakeRequest, console_request,
+    NotArriving, NotHeard, NotSettled, PauseRequest, PlugRequest, RemoveAnswer, RemoveRequest,
+    ResizeRequest, ResumeRequest, StartRequest, StopRequest, UnplugRequest, UpdateRequest,
+    WakeRequest, console_request,
 };
 use virtax_machine::proto::{Device, NoSuchMachine, Point, device, start};
 
@@ -269,6 +270,79 @@ impl Service for Api {
         .map(Response::new)
     }
 
+    async fn back(&self, request: Request<BackRequest>) -> Result<Response<Placed>, Status> {
+        let request = request.into_inner();
+        let machine = self.machine(&request.machine)?;
+        let state = self.state();
+        if !virtax_cluster::rules::second(&state) {
+            return Err(self.rules_not_agreed(&state, 2));
+        }
+        let (Some(_), Some(on)) = (machine.arriving.as_ref(), machine.on.clone()) else {
+            return Err(failure::failure(
+                Code::FailedPrecondition,
+                "the machine is not between two workers",
+                "virtax.control.machine.NotArriving",
+                &NotArriving {
+                    machine: request.machine,
+                },
+            ));
+        };
+        let silent = request.silent.unwrap_or(false);
+        let (at, _) = self.cluster.repository().agreed();
+        let heard = self.runs_on(&on, &request.machine, at.0, silent).await;
+        let back = judged(heard, silent);
+        tracing::info!(
+            machine = %request.machine,
+            on = %on,
+            at = at.0,
+            silent,
+            ?heard,
+            ?back,
+            "the worker the machine moved to was asked whether it runs the machine"
+        );
+        match back {
+            Back::Bring => {}
+            Back::RunsThere => {
+                return Err(failure::failure(
+                    Code::FailedPrecondition,
+                    "the worker the machine moved to runs it",
+                    "virtax.cluster.RunsThere",
+                    &virtax_cluster::proto::RunsThere {
+                        machine: request.machine,
+                        on,
+                    },
+                ));
+            }
+            Back::NotSettled => {
+                return Err(failure::failure(
+                    Code::Unavailable,
+                    "the worker the machine moved to answers and cannot say yet whether it runs the machine",
+                    "virtax.control.machine.NotSettled",
+                    &NotSettled {
+                        machine: request.machine,
+                        on,
+                    },
+                ));
+            }
+            Back::NotHeard => {
+                return Err(failure::failure(
+                    Code::FailedPrecondition,
+                    "the worker the machine moved to has not said whether it runs the machine",
+                    "virtax.control.machine.NotHeard",
+                    &NotHeard {
+                        machine: request.machine,
+                        on,
+                    },
+                ));
+            }
+        }
+        self.propose(Change::BringBack(virtax_cluster::proto::BringBack {
+            machine: request.machine,
+        }))
+        .await
+        .map(Response::new)
+    }
+
     async fn resize(&self, request: Request<ResizeRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
         self.propose(Change::ResizeMachine(ResizeMachine {
@@ -388,3 +462,29 @@ pub fn held_still(span: Option<i64>) -> Result<Option<u64>, Status> {
 
 #[cfg(test)]
 mod held_still_tests;
+
+/// What `back` does on what the worker the machine moved to said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Back {
+    Bring,
+    RunsThere,
+    NotSettled,
+    NotHeard,
+}
+
+/// Only a worker that answers nothing is taken on the caller's word that it
+/// does not run the machine; one that answers and cannot settle it yet is
+/// asked again later, whatever the caller says.
+pub(crate) fn judged(heard: crate::reach::Heard, silent: bool) -> Back {
+    use crate::reach::Heard;
+    match heard {
+        Heard::Said(false) => Back::Bring,
+        Heard::Said(true) => Back::RunsThere,
+        Heard::Unsettled { .. } => Back::NotSettled,
+        Heard::Silent if silent => Back::Bring,
+        Heard::Silent => Back::NotHeard,
+    }
+}
+
+#[cfg(test)]
+mod back_tests;

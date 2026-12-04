@@ -247,6 +247,7 @@ export function machineOut(wire: W): Machine {
     devices,
     on: wire["on"] ?? "",
     ...(present(wire, "moving") && wire["moving"] ? { moving: wire["moving"] } : {}),
+    ...(wire["arriving"]?.["from"] ? { arriving: { from: wire["arriving"]["from"] } } : {}),
     ...(present(wire, "held_still_at_most") ? { heldStillAtMost: Number(wire["held_still_at_most"]) } : {}),
     phase: phaseOut(wire["phase"]),
     wanted: phaseOut(wire["wanted"]),
@@ -539,6 +540,12 @@ export class Machines$ implements Machines {
     };
     if (options.wait) return this.#arrive(id, () => this.wire.unary("Machine", "Move", request), "moved", "move", options.signal);
     return this.out(await this.wire.unary("Machine", "Move", request, options));
+  }
+
+  async back(machine: Ref<Machine>, options: { silent?: boolean } & Cancel = {}): Promise<Machine> {
+    return this.out(
+      await this.wire.unary("Machine", "Back", { machine: inward("machine", ref(machine)), ...(options.silent ? { silent: true } : {}) }, options),
+    );
   }
 
   async *moving(machine: Ref<Machine>, options: Cancel = {}): AsyncIterable<MoveProgress> {

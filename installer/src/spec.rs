@@ -85,6 +85,9 @@ pub struct ClusterConfig {
     pub move_still: Option<f64>,
     /// The longest a moving machine may be held still before the switch is called off, in seconds (defaults to 1)
     pub move_still_at_most: Option<f64>,
+    /// Seconds every node must have been able to apply newer rules before the leader raises the cluster's rules to
+    /// them (defaults to 3600; 0 raises at once)
+    pub raise_after: Option<u64>,
     /// Optional host services (`[[cluster.host_services]]`)
     #[serde(default)]
     pub host_services: Vec<toml::Value>,

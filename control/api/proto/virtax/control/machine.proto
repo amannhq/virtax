@@ -20,6 +20,7 @@ service Machine {
   rpc Wake(WakeRequest) returns (virtax.cluster.Wanted);
   rpc Capture(CaptureRequest) returns (virtax.machine.Point);
   rpc Move(MoveRequest) returns (virtax.cluster.Placed);
+  rpc Back(BackRequest) returns (virtax.cluster.Placed);
   rpc Resize(ResizeRequest) returns (virtax.cluster.Placed);
   rpc Plug(PlugRequest) returns (virtax.cluster.Placed);
   rpc Unplug(UnplugRequest) returns (virtax.cluster.Placed);
@@ -151,6 +152,42 @@ message ConsoleRequest {
 
 message NotASpan {
   int64 held_still_at_most = 1;
+}
+
+message BackRequest {
+  string machine = 1;
+  // The caller has made sure the worker the machine moved to does not run
+  // it, although that worker has not said so.
+  optional bool silent = 2;
+}
+
+// The answer when a machine is to be brought back and no worker holds it
+// still for a move the cluster agreed to.
+message NotArriving {
+  string machine = 1;
+}
+
+// The answer when the worker the machine moved to is silent: nobody can know
+// that it does not run the machine.
+message NotHeard {
+  string machine = 1;
+  string on = 2;
+}
+
+// The answer when the worker the machine moved to answers, but can neither
+// say yet whether it runs the machine nor keep from running it; asked again a
+// little later, it can.
+message NotSettled {
+  string machine = 1;
+  string on = 2;
+}
+
+// The answer to an operation whose change only newer rules know, while the
+// cluster has not agreed to those rules.
+message RulesNotAgreed {
+  uint32 needs = 1;
+  uint32 agreed = 2;
+  repeated string waits_for = 3;
 }
 
 message MovingRequest {

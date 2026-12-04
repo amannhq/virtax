@@ -175,6 +175,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                         moving: None,
                         gently: None,
                         held_still_at_most: None,
+                        arriving: None,
                         begin: None,
                     },
                 );
@@ -219,6 +220,9 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                 }
                 if let Some(wanted) = state.machines.get_mut(&machine) {
                     wanted.wanted = phase;
+                    if phase == Phase::Stopped {
+                        wanted.arriving = None;
+                    }
                     if wanted.on.is_none() {
                         wanted.on = Some(node.clone());
                     }
@@ -295,6 +299,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                         moving: None,
                         gently: None,
                         held_still_at_most: None,
+                        arriving: None,
                         begin: None,
                     },
                 );

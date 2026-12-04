@@ -40,6 +40,51 @@ pub(crate) const ANSWERS: &str = "ranges.answers";
 /// The key of a range that caps the largest TCP segment callers offer.
 pub(crate) const LARGEST_SEGMENT: &str = "ranges.largest_segment";
 
+/// The key that says how long the leader waits before it raises the rules.
+pub(crate) const RAISE_AFTER: &str = "common.raise_after";
+
+/// A key of the cluster file that a node of an older release refuses: how the
+/// manifest's `knows` names it, what the cluster file sets, and the key as a
+/// person leaves it out.
+pub(crate) struct Strict {
+    pub(crate) knows: &'static str,
+    pub(crate) sets: &'static str,
+    pub(crate) key: &'static str,
+}
+
+/// The keys of the cluster file that a node of an older release refuses, of
+/// those this cluster file sets.
+pub(crate) fn strict_keys(spec: &ClusterSpec) -> Vec<Strict> {
+    let mut keys = Vec::new();
+    if sets_answers(spec) {
+        keys.push(Strict {
+            knows: ANSWERS,
+            sets: "cluster.ranges sets answers",
+            key: "answers",
+        });
+    }
+    if spec
+        .cluster
+        .ranges
+        .iter()
+        .any(|range| range.get("largest_segment").is_some())
+    {
+        keys.push(Strict {
+            knows: LARGEST_SEGMENT,
+            sets: "cluster.ranges sets largest_segment",
+            key: "largest_segment",
+        });
+    }
+    if spec.cluster.raise_after.is_some() {
+        keys.push(Strict {
+            knows: RAISE_AFTER,
+            sets: "cluster sets raise_after",
+            key: "raise_after",
+        });
+    }
+    keys
+}
+
 impl ReleaseManifest {
     pub(crate) fn knows(&self, key: &str) -> bool {
         self.knows.iter().any(|known| known == key)
@@ -287,47 +332,37 @@ async fn fetch_manifest(base_url: &str, requested_version: &str) -> Result<Relea
     Ok(manifest)
 }
 
-/// The keys of a range that a node of an older release refuses: as the
-/// cluster file writes them, and as a release manifest's `knows` names them.
-pub(crate) const NEW_RANGE_KEYS: [(&str, &str); 2] =
-    [("answers", ANSWERS), ("largest_segment", LARGEST_SEGMENT)];
-
-/// The keys of [`NEW_RANGE_KEYS`] some range of the cluster file sets.
-pub(crate) fn new_range_keys(spec: &ClusterSpec) -> Vec<(&'static str, &'static str)> {
-    NEW_RANGE_KEYS
-        .into_iter()
-        .filter(|(key, _)| {
-            spec.cluster
-                .ranges
-                .iter()
-                .any(|range| range.get(key).is_some())
-        })
-        .collect()
+/// Whether the cluster file has a range say how the answers to its public
+/// ports leave.
+pub(crate) fn sets_answers(spec: &ClusterSpec) -> bool {
+    spec.cluster
+        .ranges
+        .iter()
+        .any(|range| range.get("answers").is_some())
 }
 
-/// Why a release that does not say it knows `keys`, which the cluster file
-/// sets in its ranges, is refused.
-pub(crate) fn keys_unknown_to(version: &str, keys: &[&str]) -> String {
-    let named = keys.join(" and ");
-    let (them, it) = match keys {
-        [_] => ("the key", "it"),
-        _ => ("these keys", "them"),
-    };
+/// Why a release that does not say it knows a key the cluster file sets is
+/// refused.
+pub(crate) fn unknown_to(strict: &Strict, version: &str) -> String {
     format!(
-        "cluster.ranges sets {named}, and release {version} does not say it knows {them}: a node \
-         reads its configuration strictly and does not start with a key it does not know; install \
-         a release that knows {it}, or leave {named} out"
+        "{sets}, and release {version} does not say it knows the key: a node reads its \
+         configuration strictly and does not start with a key it does not know; install a release \
+         that knows it, or leave {key} out",
+        sets = strict.sets,
+        key = strict.key,
     )
 }
 
 /// The node's check that the release it runs, if it can tell, is `version`
-/// itself, while the cluster file sets `keys` in its ranges.
-pub(crate) fn keys_check(role: &str, version: &str, keys: &[&str]) -> String {
-    let named = keys.join(" and ");
+/// itself, while the cluster file sets a key a node of an older release
+/// refuses.
+pub(crate) fn strict_check(strict: &Strict, role: &str, version: &str) -> String {
     let refusal = shell_quote(&format!(
-        "and cluster.ranges sets {named}, which a node of an older release refuses: it reads its \
-         configuration strictly and does not start with a key it does not know. Install release \
-         {version} on every node without {named} first, then set {named}"
+        "and {sets}, which a node of an older release refuses: it reads its configuration \
+         strictly and does not start with a key it does not know. Install release {version} on \
+         every node without {key} first, then set {key}",
+        sets = strict.sets,
+        key = strict.key,
     ));
     format!(
         r#"installed=$(cat /var/lib/virtax/installed-server-version-{role} 2>/dev/null || echo none)
@@ -340,39 +375,37 @@ case "$installed" in none|{wanted}) ;; *) echo "this node runs release $installe
 async fn preflight(spec: &ClusterSpec, manifest: &ReleaseManifest) -> Result<()> {
     println!("virtax-install: running preflight checks over SSH...");
     let mut checks = tokio::task::JoinSet::new();
-    let set = new_range_keys(spec);
+    let strict = strict_keys(spec);
     let mut failed = Vec::new();
-    let unknown: Vec<&str> = set
-        .iter()
-        .filter(|(_, known)| !manifest.knows(known))
-        .map(|(key, _)| *key)
-        .collect();
-    if !unknown.is_empty() {
-        failed.push(keys_unknown_to(&manifest.version, &unknown));
+    for key in &strict {
+        if !manifest.knows(key.knows) {
+            failed.push(unknown_to(key, &manifest.version));
+        }
     }
-    let set: Vec<&str> = set.iter().map(|(key, _)| *key).collect();
-    let answers_check = |role: &str| match set.is_empty() {
-        false => keys_check(role, &manifest.version, &set),
-        true => String::new(),
+    let strict_checks = |role: &str| {
+        strict
+            .iter()
+            .map(|key| strict_check(key, role, &manifest.version))
+            .collect::<String>()
     };
 
     for node in &spec.control {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let check = answers_check("control");
+        let check = strict_checks("control");
         checks.spawn(async move { preflight_host(&name, &target, None, &check).await });
     }
     for node in &spec.worker {
         let name = node.name.clone();
         let target = node.ssh.clone();
         let kernel = kernel_check(&manifest.version, &manifest.kernels());
-        let check = answers_check("worker");
+        let check = strict_checks("worker");
         checks.spawn(async move { preflight_host(&name, &target, Some(&kernel), &check).await });
     }
     for node in &spec.ingress {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let check = answers_check("ingress");
+        let check = strict_checks("ingress");
         checks.spawn(async move { preflight_host(&name, &target, None, &check).await });
     }
 
@@ -401,7 +434,7 @@ async fn preflight_host(
     name: &str,
     target: &str,
     worker_kernel: Option<&str>,
-    answers_check: &str,
+    strict_checks: &str,
 ) -> Result<()> {
     let mut script = String::from(
         r#"set -eu
@@ -421,7 +454,7 @@ command -v systemctl >/dev/null 2>&1 || { echo "systemd (systemctl) is required"
         );
         script.push_str(kernel_check);
     }
-    script.push_str(answers_check);
+    script.push_str(strict_checks);
 
     ssh::run_stdin(target, "sh -s", script.as_bytes())
         .await
