@@ -24,6 +24,13 @@ pub struct PublicOption {
 
 const OPTION: u32 = size_of::<PublicOption>() as u32;
 
+/// Whether an IP packet of `length` bytes still fits the underlay wrapped
+/// with the public option: the worker keeps what it learned for a flow, so a
+/// packet too big for it goes without, whole.
+pub fn fits(length: u16, config: &Config) -> bool {
+    u32::from(length) + OPTION <= u32::from(config.mtu)
+}
+
 const TTL: u8 = 64;
 const KEY: u32 = offset_of!(bpf_tunnel_key, __bindgen_anon_3) as u32;
 const WHOLE_KEY: u32 = size_of::<bpf_tunnel_key>() as u32;

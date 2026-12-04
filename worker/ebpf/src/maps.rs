@@ -94,12 +94,18 @@ pub fn answered_from_here(address: Address) -> bool {
     };
     // SAFETY: as in answers_leave_here; the worker writes the value whole.
     let count = usize::from(unsafe { (*blocks).count });
+    let address = u32::from_ne_bytes(address);
     let mut at = 0;
     while at < MOST_BLOCKS && at < count {
         // SAFETY: as above, and at is below the array's length.
-        let block: Block = unsafe { (*blocks).blocks[at] };
-        let mask = u32::from_ne_bytes(block.mask);
-        if u32::from_ne_bytes(address) & mask == u32::from_ne_bytes(block.address) & mask {
+        let (block, mask) = unsafe {
+            let block: *const Block = &raw const (*blocks).blocks[at];
+            (
+                u32::from_ne_bytes((*block).address),
+                u32::from_ne_bytes((*block).mask),
+            )
+        };
+        if address & mask == block & mask {
             return true;
         }
         at += 1;
@@ -124,14 +130,14 @@ pub fn answer_through_ingress(key: &FlowKey) {
     }
 }
 
-/// The public port the answers of flow `key` leave under from this worker;
-/// [`crate::wrap::NO_PUBLIC`] when they go back through the ingress node.
-pub fn answer(key: &FlowKey) -> Back {
-    match ANSWERS.get_ptr(key) {
-        // SAFETY: the pointer is the map's value for this key, valid for the program's run; the worker and the programs write it whole.
-        Some(at) => unsafe { *at },
-        None => crate::wrap::NO_PUBLIC,
-    }
+/// The public port the answers of flow `key` leave under from this worker,
+/// read where it lies: none when they go back through the ingress node,
+/// also when its address is no longer in this worker's own ranges whose
+/// answers leave from it.
+pub fn answer(key: &FlowKey) -> Option<*const Back> {
+    let at = ANSWERS.get_ptr(key)?;
+    // SAFETY: the pointer is the map's value for this key, valid for the program's run; the worker and the programs write it whole.
+    answered_from_here(unsafe { (*at).address }).then_some(at)
 }
 
 pub fn config() -> Option<&'static Config> {

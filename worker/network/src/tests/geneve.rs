@@ -284,7 +284,8 @@ fn a_public_port_named_over_the_real_tunnel_is_kept_for_the_flow_when_it_is_the_
         );
         let counted = network.drops_since();
         assert_eq!(
-            counted.carried_back, 1,
+            counted.carried_back,
+            [("public-port-not-ours", 1)],
             "the refused option is counted as carried back"
         );
         assert!(
@@ -337,6 +338,11 @@ fn lo_sent() -> u64 {
         .expect("lo's bytes sent")
 }
 
+/// What sending one packet over the tunnel did: tunnel packets in, tunnel
+/// packets dropped or failed, IP fragments made, and whether what was
+/// wrapped carried the option (none: it took more than one packet).
+type Measured = (u64, u64, u64, Option<bool>);
+
 /// The bytes of the underlay IP packet that wraps an IP packet of `length`
 /// bytes, with an option of `option` bytes.
 fn wrapping(length: u16, option: u16) -> u64 {
@@ -346,7 +352,7 @@ fn wrapping(length: u16, option: u16) -> u64 {
 /// What sending one public segment of `length` bytes from the ingress node
 /// does: tunnel packets in, tunnel packets dropped or failed, IP fragments
 /// made, and whether what this worker sent on carried the option.
-fn sent_on(port: u16, length: u16) -> (u64, u64, u64, Option<bool>) {
+fn sent_on(port: u16, length: u16) -> Measured {
     let (received, _, failed) = tunnel_counters();
     let fragments = ip_counter("FragCreates");
     let bytes = lo_sent();
@@ -414,5 +420,247 @@ fn a_full_size_public_segment_for_a_machine_that_moved_is_sent_on_whole() {
             (2, 0, 0, Some(false)),
             "a full-size segment is sent on whole, without the option"
         );
+    });
+}
+
+/// An ingress node in this namespace: its card a tap the test writes the
+/// caller's frames to, a public port 443 at `public` to the machine on the
+/// worker OTHER, port 80, and the underlay on lo at 1,500 bytes, as
+/// staging's. The ranges whose answers leave from the worker are
+/// `answered_from`.
+fn an_ingress_node(
+    mut settings: Settings,
+    public: Ipv4Addr,
+    answered_from: Vec<Block>,
+) -> (Network, std::fs::File) {
+    let card = tap("vx-card-g");
+    system::make_tap(&card).expect("a card");
+    let queue = system::queue(&card).expect("a queue of the card");
+    let index = system::index(card.as_str()).expect("the card");
+    Netlink::open()
+        .expect("a netlink socket")
+        .set(index, Change::Up)
+        .expect("the card up");
+    settings.edges = vec![crate::Edge {
+        card: card.as_str().parse().expect("a device name"),
+    }];
+    settings.answered_from = answered_from;
+    let mut network = Network::open(settings).expect("the network opens");
+    let machine = tap("vx-geneve-e");
+    network.tap(&machine, MACHINE).expect("the tap");
+    let mut given = routes(&machine);
+    given.public = vec![crate::PublicRoute {
+        address: public,
+        port: 443,
+        protocol: Transport::Tcp,
+        to: crate::Target {
+            address: Ipv4Addr::new(10, 1, 2, 4),
+            port: 80,
+        },
+        from: None,
+    }];
+    network.apply(&given).expect("apply");
+    let lo = system::index("lo").expect("lo");
+    network
+        .netlink
+        .set(lo, Change::Mtu(1500))
+        .expect("an underlay of 1500 bytes");
+    network
+        .netlink
+        .add_address(lo, OTHER)
+        .expect("the worker's underlay address");
+    (network, queue)
+}
+
+/// What one upload segment of `length` bytes, don't-fragment set, from the
+/// caller's port `port` to the public port does at the ingress node: tunnel
+/// packets in, tunnel packets dropped or failed, IP fragments made, and
+/// whether what the node wrapped, in one underlay packet, carried the public
+/// option (none: it took more than one).
+fn wrapped_at_the_edge(card: &std::fs::File, public: Ipv4Addr, port: u16, length: u16) -> Measured {
+    let (received, _, failed) = tunnel_counters();
+    let fragments = ip_counter("FragCreates");
+    let bytes = lo_sent();
+    let mut frame = vec![0; VIRTIO_NET_HEADER];
+    frame.extend(tcp_of_length((CALLER, port), (public, 443), length));
+    std::io::Write::write_all(&mut &*card, &frame).expect("the caller sends");
+    std::thread::sleep(Duration::from_millis(300));
+    let (received_after, _, failed_after) = tunnel_counters();
+    let sent = lo_sent() - bytes;
+    let carried = match sent {
+        _ if sent == wrapping(length, 12) => Some(true),
+        _ if sent == wrapping(length, 0) => Some(false),
+        _ => None,
+    };
+    (
+        received_after - received,
+        failed_after - failed,
+        ip_counter("FragCreates") - fragments,
+        carried,
+    )
+}
+
+/// The ingress node wraps every upload segment to a port whose answers leave
+/// from the worker in one underlay packet of at most 1,500 bytes: the public
+/// option goes only with a segment that still fits with it, so a full-size
+/// segment with don't-fragment set arrives whole, without it.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_full_size_upload_segment_to_a_port_whose_answers_leave_from_the_worker_arrives_whole() {
+    isolated("geneve-edge-full", |settings| {
+        let public = Ipv4Addr::new(198, 51, 100, 10);
+        let (_network, card) = an_ingress_node(
+            settings,
+            public,
+            vec![Block::new(public, 32).expect("a block")],
+        );
+        let sizes = [60, 1437, 1438, 1439, 1449, 1450];
+        let seen: Vec<(u16, Measured)> = sizes
+            .iter()
+            .zip(41000..)
+            .map(|(length, port)| (*length, wrapped_at_the_edge(&card, public, port, *length)))
+            .collect();
+        eprintln!(
+            "(length, (tunnel packets in, dropped or failed, fragments made, option)): {seen:?}"
+        );
+        for (length, (received, failed, fragments, option)) in seen {
+            assert_eq!(
+                (failed, fragments),
+                (0, 0),
+                "{length} bytes: nothing dropped or fragmented"
+            );
+            assert_eq!(received, 1, "{length} bytes: one tunnel packet arrives");
+            assert_eq!(
+                option,
+                Some(length + 12 <= 1450),
+                "{length} bytes: the option only when it still fits"
+            );
+        }
+    });
+}
+
+/// Waits up to a second for a frame on the machine's tap whose IP packet is
+/// `length` bytes from the caller's port `port`.
+fn arrives(queue: &std::fs::File, port: u16, length: u16) -> bool {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let mut buffer = vec![0; 65_536];
+    while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+        let mut wait = libc::pollfd {
+            fd: queue.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let milliseconds = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: poll reads and writes one pollfd, which lives across the call.
+        if unsafe { libc::poll(&raw mut wait, 1, milliseconds) } <= 0 {
+            continue;
+        }
+        let read = (&*queue).read(&mut buffer).expect("a frame from the tap");
+        let ip = &buffer[VIRTIO_NET_HEADER + 14..read];
+        if ip.len() >= 24
+            && u16::from_be_bytes([ip[2], ip[3]]) == length
+            && u16::from_be_bytes([ip[20], ip[21]]) == port
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Over the real tunnel at the underlay's size: once the worker learned a
+/// flow's public port from a small packet, a full-size upload segment with
+/// don't-fragment set, which the ingress node sends without the option,
+/// arrives whole at the machine, and the flow's answers still leave from
+/// the worker.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_full_size_segment_without_the_option_arrives_whole_and_its_flow_still_answers_from_the_worker()
+{
+    isolated("geneve-public-full", |mut settings| {
+        settings.answered_from = vec!["198.51.100.0/24".parse().expect("a block")];
+        let mut network = with_the_machine_here(settings, &[INGRESS]);
+        let name = tap("vx-geneve");
+        let queue = system::queue(&name).expect("a queue of the tap, as a vmm opens it");
+        carries(&mut network.netlink, &name);
+        let lo = system::index("lo").expect("lo");
+        network
+            .netlink
+            .set(lo, Change::Mtu(1500))
+            .expect("an underlay of 1500 bytes");
+        let ours = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 443);
+        let call = inner_of(&tcp_frame((CALLER, 40020), (MACHINE, 80), 0x02));
+        send(
+            INGRESS,
+            &geneve_public(maps::wrapped::PUBLIC, ours, 2, &call),
+        );
+        assert_eq!(answers_within(&mut network, 40020), Some(Some(ours)));
+
+        let (received, _, failed) = tunnel_counters();
+        let reassembled = ip_counter("ReasmReqds");
+        let segment = tcp_of_length((CALLER, 40020), (MACHINE, 80), 1450);
+        send(INGRESS, &geneve(maps::wrapped::PUBLIC, None, &segment));
+        assert!(
+            arrives(&queue, 40020, 1450),
+            "the full-size segment reaches the machine"
+        );
+        let (received_after, _, failed_after) = tunnel_counters();
+        assert_eq!(
+            (
+                received_after - received,
+                failed_after - failed,
+                ip_counter("ReasmReqds") - reassembled
+            ),
+            (1, 0, 0),
+            "one whole tunnel packet, nothing dropped or reassembled"
+        );
+        assert_eq!(
+            answers_within(&mut network, 40020),
+            Some(Some(ours)),
+            "the flow's answers still leave from the worker"
+        );
+    });
+}
+
+/// The ingress option of today's path, measured at every size near the
+/// underlay's: a public segment sent on to the worker a machine moved to is
+/// never fragmented nor dropped, whether it carries the option or not.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn no_segment_sent_on_with_or_without_the_ingress_option_is_fragmented_at_any_size() {
+    isolated("geneve-sweep", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let name = tap("vx-geneve-sw");
+        network.tap(&name, MACHINE).expect("the tap");
+        let mut moved = routes(&name);
+        moved.nets[0].place = Place::On { worker: OTHER };
+        network.apply(&moved).expect("apply");
+        let lo = system::index("lo").expect("lo");
+        network
+            .netlink
+            .set(lo, Change::Mtu(1500))
+            .expect("an underlay of 1500 bytes");
+        for sender in [OTHER, INGRESS] {
+            network
+                .netlink
+                .add_address(lo, sender)
+                .expect("an underlay address");
+        }
+        let seen: Vec<(u16, Measured)> = (1436..=1450)
+            .zip(42000..)
+            .map(|(length, port)| (length, sent_on(port, length)))
+            .collect();
+        eprintln!(
+            "(length, (tunnel packets in, dropped or failed, fragments made, option)): {seen:?}"
+        );
+        for (length, (received, failed, fragments, option)) in seen {
+            assert_eq!(
+                (received, failed, fragments),
+                (2, 0, 0),
+                "{length} bytes: whole, nothing dropped"
+            );
+            assert_eq!(option, Some(length + 8 <= 1450), "{length} bytes");
+        }
     });
 }

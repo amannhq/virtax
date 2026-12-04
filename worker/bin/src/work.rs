@@ -2273,10 +2273,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             if !counted.dropped.is_empty() {
                 tracing::info!(drops = %said_drops(&counted.dropped), "the packet programs dropped packets since the last look");
             }
-            if counted.carried_back > 0 {
+            if !counted.carried_back.is_empty() {
                 tracing::info!(
-                    answers = counted.carried_back,
-                    "calls named a public port this worker does not send from: their answers are carried back through the ingress node, none dropped"
+                    answers = %said_drops(&counted.carried_back),
+                    "answers carried back through the ingress node instead of leaving from this worker since the last look, none dropped"
                 );
             }
         }

@@ -3,7 +3,7 @@ use virtax_network_maps::{Address, Config, MOST_BLOCKS, Net, Public, hardware, p
 
 use crate::decision::{Outcome, Reason};
 use crate::flow::{End, Flow, Point, back, flow_key, readdress};
-use crate::maps;
+use crate::{maps, wrap};
 
 enum Place {
     Here { ifindex: u32 },
@@ -63,7 +63,8 @@ fn decide(ctx: &TcContext, config: &Config) -> Outcome {
             Outcome::redirect(ifindex, machine.address)
         }
         Place::There { worker } => {
-            let answers = maps::from_worker(&port).then(|| back(flow.destination));
+            let answers = (maps::from_worker(&port) && wrap::fits(flow.length, config))
+                .then(|| back(flow.destination));
             Outcome::wrap(ctx, config, worker, wrapped::PUBLIC, answers)
         }
     }

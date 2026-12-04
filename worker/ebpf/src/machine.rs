@@ -6,7 +6,7 @@ use crate::answer::{self, NotSent};
 use crate::decision::{Decision, Reason};
 use crate::egress::{self, Leaving};
 use crate::packet::{self, ARP, End, Frame, IPV4, Packet, same};
-use crate::{arp, deliver, dhcp, maps, wrap};
+use crate::{arp, deliver, dhcp, maps};
 
 const DHCP_CLIENT: [u8; 2] = 68u16.to_be_bytes();
 const DHCP_SERVER: [u8; 2] = 67u16.to_be_bytes();
@@ -75,14 +75,13 @@ fn route(
     if let Some(ingress) = flow.as_ref().and_then(maps::through) {
         if maps::answers_leave_here()
             && let Some(flow) = &flow
+            && let Some(public) = maps::answer(flow)
         {
-            let public = maps::answer(flow);
-            if public.address != wrap::NO_PUBLIC.address {
-                match answer::send(ctx, config, public) {
-                    Ok(ifindex) => return Decision::Redirect { ifindex },
-                    Err(NotSent::Spoilt) => return Decision::Drop(Reason::Rewriting),
-                    Err(NotSent::Untouched) => {}
-                }
+            let service = packet.ip.service;
+            match answer::send(ctx, config, flow, service, packet.transport_at(), public) {
+                Ok(ifindex) => return Decision::Redirect { ifindex },
+                Err(NotSent::Spoilt) => return Decision::Drop(Reason::Rewriting),
+                Err(NotSent::Untouched) => maps::dropped(reason::ANSWER_NO_ROUTE),
             }
         }
         return Decision::Wrap {

@@ -40,6 +40,7 @@ pub const MACHINE: Address = [10, 0, 0, 2];
 pub const LOCAL_MACHINE: Address = [10, 0, 0, 3];
 pub const REMOTE: Address = [10, 0, 0, 4];
 pub const MOVED: Address = [10, 0, 0, 5];
+pub const FOREIGN: Address = [10, 0, 1, 2];
 pub const MACHINE_PORT: u16 = 8080;
 
 pub const PUBLIC: Address = [203, 0, 113, 10];
@@ -71,6 +72,7 @@ const UNTOUCHED: Trace = Trace {
 pub enum Program {
     AtTheMachine,
     FromOtherHosts,
+    FromThisHost,
     AtTheEdge,
     BackOut,
 }
@@ -80,6 +82,7 @@ impl Program {
         match self {
             Self::AtTheMachine => "at_the_machine",
             Self::FromOtherHosts => "from_other_hosts",
+            Self::FromThisHost => "from_this_host",
             Self::AtTheEdge => "at_the_edge",
             Self::BackOut => "back_out",
         }
@@ -125,6 +128,10 @@ impl Drop for Pins {
         unsafe { libc::umount2(path.as_ptr(), libc::MNT_DETACH) };
     }
 }
+
+/// Where `__sk_buff`'s gso_segs and gso_size fall in [`SkBuff::after_cb`].
+const GSO_SEGS: usize = 24;
+const GSO_SIZE: usize = 27;
 
 #[repr(C)]
 #[derive(Default)]
@@ -266,7 +273,11 @@ impl Bench {
         let worker = loaded(
             virtax_network::programs(),
             &pins[0],
-            &[Program::AtTheMachine, Program::FromOtherHosts],
+            &[
+                Program::AtTheMachine,
+                Program::FromOtherHosts,
+                Program::FromThisHost,
+            ],
         );
         let edge = loaded(
             virtax_network::edge_programs(),
@@ -296,6 +307,13 @@ impl Bench {
             (MACHINE, here(MACHINE_TAP)),
             (REMOTE, there(OTHER_WORKER, false)),
             (MOVED, there(NEW_WORKER, true)),
+            (
+                FOREIGN,
+                Net {
+                    network: 2,
+                    ..there(OTHER_WORKER, false)
+                },
+            ),
         ] {
             nets.insert(&address, &net, 0).expect("net");
         }
@@ -429,6 +447,44 @@ impl Bench {
         self.run(Program::BackOut, packet, &context)
     }
 
+    /// As [`Bench::sent_by_the_machine`], for a packet the machine's kernel
+    /// handed over as `segments` segments of `size` bytes, as TSO does.
+    pub fn sent_by_the_machine_coalesced(
+        &mut self,
+        packet: &[u8],
+        segments: u32,
+        size: u32,
+    ) -> Run {
+        let mut context = SkBuff {
+            ifindex: MACHINE_TAP,
+            ..SkBuff::default()
+        };
+        context.after_cb[GSO_SEGS] = segments;
+        context.after_cb[GSO_SIZE] = size;
+        self.run(Program::AtTheMachine, packet, &context)
+    }
+
+    /// A packet the host sends to the machines' device.
+    pub fn sent_by_the_host(&mut self, packet: &[u8]) -> Run {
+        self.run(Program::FromThisHost, packet, &SkBuff::default())
+    }
+
+    /// The drops each program object counted so far, by reason: the
+    /// worker's, then the ingress node's.
+    pub fn drops(&mut self) -> Vec<u64> {
+        let mut all = Vec::new();
+        for ebpf in [&self.worker, &self.edge] {
+            let counts = aya::maps::PerCpuArray::<_, u64>::try_from(
+                ebpf.map(names::DROPS).expect("the drops' counts"),
+            )
+            .expect("per processor");
+            for reason in 0..virtax_network_maps::reason::MOST {
+                all.push(counts.get(&reason, 0).expect("a count").iter().sum());
+            }
+        }
+        all
+    }
+
     /// A packet the machine on [`MACHINE_TAP`] sends.
     pub fn sent_by_the_machine(&mut self, packet: &[u8]) -> Run {
         let context = SkBuff {
@@ -535,6 +591,34 @@ pub fn packet(
     destination: (Address, u16),
     payload: &[u8],
 ) -> Vec<u8> {
+    shaped(
+        hardware,
+        transport,
+        source,
+        destination,
+        payload,
+        &Shape::default(),
+    )
+}
+
+/// How an IP packet is shaped beyond its ends: options in its header, and
+/// where in the original it starts, in eight-byte units, when it is a
+/// fragment.
+#[derive(Default)]
+pub struct Shape {
+    pub options: Vec<u8>,
+    pub fragment_at: u16,
+}
+
+/// As [`packet`], shaped as `shape` says.
+pub fn shaped(
+    hardware: (Hardware, Hardware),
+    transport: Transport,
+    source: (Address, u16),
+    destination: (Address, u16),
+    payload: &[u8],
+    shape: &Shape,
+) -> Vec<u8> {
     let mut segment = Vec::new();
     segment.extend_from_slice(&source.1.to_be_bytes());
     segment.extend_from_slice(&destination.1.to_be_bytes());
@@ -555,12 +639,37 @@ pub fn packet(
         let at = transport.checksum();
         segment[at..at + 2].copy_from_slice(&checksum.to_be_bytes());
     }
-    let length = u16::try_from(20 + segment.len()).expect("a packet size");
-    let mut ip = vec![0x45, 0];
+    ip_frame(
+        hardware,
+        transport.protocol(),
+        source.0,
+        destination.0,
+        &segment,
+        shape,
+    )
+}
+
+/// An Ethernet frame carrying an IPv4 packet of `protocol` from `source` to
+/// `destination` holding `segment`, shaped as `shape` says.
+pub fn ip_frame(
+    hardware: (Hardware, Hardware),
+    protocol: u8,
+    source: Address,
+    destination: Address,
+    segment: &[u8],
+    shape: &Shape,
+) -> Vec<u8> {
+    let header = 20 + shape.options.len();
+    let length = u16::try_from(header + segment.len()).expect("a packet size");
+    let words = u8::try_from(header / 4).expect("a header length");
+    let mut ip = vec![0x40 | words, 0];
     ip.extend_from_slice(&length.to_be_bytes());
-    ip.extend_from_slice(&[0, 1, 0x40, 0, 64, transport.protocol(), 0, 0]);
-    ip.extend_from_slice(&source.0);
-    ip.extend_from_slice(&destination.0);
+    ip.extend_from_slice(&[0, 1]);
+    ip.extend_from_slice(&(0x4000 | shape.fragment_at).to_be_bytes());
+    ip.extend_from_slice(&[64, protocol, 0, 0]);
+    ip.extend_from_slice(&source);
+    ip.extend_from_slice(&destination);
+    ip.extend_from_slice(&shape.options);
     let checksum = !fold(sum(&ip));
     ip[10..12].copy_from_slice(&checksum.to_be_bytes());
     let mut frame = Vec::new();
@@ -568,8 +677,20 @@ pub fn packet(
     frame.extend_from_slice(&hardware.0);
     frame.extend_from_slice(&0x0800u16.to_be_bytes());
     frame.extend_from_slice(&ip);
-    frame.extend_from_slice(&segment);
+    frame.extend_from_slice(segment);
     frame
+}
+
+/// An ICMP echo request from `source` to `destination`.
+pub fn echo(hardware: (Hardware, Hardware), source: Address, destination: Address) -> Vec<u8> {
+    ip_frame(
+        hardware,
+        protocol::ICMP,
+        source,
+        destination,
+        &[8, 0, 0xf7, 0xfe, 0, 1, 0, 0],
+        &Shape::default(),
+    )
 }
 
 pub fn transport_sum(source: Address, destination: Address, protocol: u8, segment: &[u8]) -> u16 {

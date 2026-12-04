@@ -123,10 +123,9 @@ pub struct Network {
 pub struct Counted {
     /// The packets dropped, by the reason's name.
     pub dropped: Vec<(&'static str, u64)>,
-    /// The answers carried back through the ingress node because the public
-    /// port a call named was not this worker's to send from: delivered, not
-    /// dropped.
-    pub carried_back: u64,
+    /// The answers carried back through the ingress node instead of leaving
+    /// from this worker, by the reason's name: delivered, not dropped.
+    pub carried_back: Vec<(&'static str, u64)>,
 }
 
 /// What a tap was set up as: the device's index, its program attached to
@@ -276,7 +275,45 @@ impl Network {
             .map_mut(names::ANSWERED_FROM)
             .ok_or(Error::NoMap(names::ANSWERED_FROM))?;
         let mut array: Array<&mut MapData, maps::Blocks> = Array::try_from(map).map_err(failed)?;
-        array.set(0, &answered_from, 0).map_err(failed)
+        array.set(0, &answered_from, 0).map_err(failed)?;
+        let gone = self.forget_answers_outside()?;
+        if gone > 0 {
+            info!(
+                gone,
+                "answers kept under public addresses no longer in this worker's ranges whose answers leave from it go back through the ingress node"
+            );
+        }
+        Ok(())
+    }
+
+    /// Forgets every flow's answers kept under a public address outside this
+    /// worker's ranges whose answers leave from it, and says how many: the
+    /// map outlives the program, and the ranges may have shrunk since.
+    fn forget_answers_outside(&mut self) -> Result<usize, Error> {
+        let failed = |source| Error::Map {
+            name: names::ANSWERS,
+            source,
+        };
+        let mut answers = table::<maps::FlowKey, maps::Back>(&mut self.ebpf, names::ANSWERS)?;
+        let outside: Vec<maps::FlowKey> = answers
+            .iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(failed)?
+            .into_iter()
+            .filter(|(_, public)| {
+                let address = Ipv4Addr::from(public.address);
+                !self
+                    .settings
+                    .answered_from
+                    .iter()
+                    .any(|block| block.contains(address))
+            })
+            .map(|(key, _)| key)
+            .collect();
+        for key in &outside {
+            let _ = answers.remove(key);
+        }
+        Ok(outside.len())
     }
 
     /// Has tap `name` carry the net of `address`: the device made when it is
@@ -583,12 +620,13 @@ impl Network {
             let Ok(reason) = u32::try_from(reason) else {
                 continue;
             };
+            let named = (maps::reason::name(reason), since);
             match reason {
                 _ if since == 0 => {}
-                maps::reason::ANSWER_NOT_OURS => counted.carried_back = since,
-                _ => counted
-                    .dropped
-                    .push((virtax_network_maps::reason::name(reason), since)),
+                _ if maps::reason::CARRIED_BACK.contains(&reason) => {
+                    counted.carried_back.push(named);
+                }
+                _ => counted.dropped.push(named),
             }
         }
         counted

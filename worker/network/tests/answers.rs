@@ -130,16 +130,16 @@ impl Bench {
             .ok()
     }
 
-    fn not_ours(&mut self) -> u64 {
+    fn counted(&mut self, why: u32) -> u64 {
         let counts = PerCpuArray::<_, u64>::try_from(
             self.worker.map(names::DROPS).expect("the drops' counts"),
         )
         .expect("per processor");
-        counts
-            .get(&reason::ANSWER_NOT_OURS, 0)
-            .expect("the count")
-            .iter()
-            .sum()
+        counts.get(&why, 0).expect("the count").iter().sum()
+    }
+
+    fn not_ours(&mut self) -> u64 {
+        self.counted(reason::ANSWER_NOT_OURS)
     }
 
     /// The ingress node wraps a call from `caller` to the worker, naming
@@ -329,43 +329,64 @@ fn what_the_machine_opens_itself_leaves_as_before() {
     }
 }
 
-/// A call that comes through the ingress node without the option again,
-/// its port's answers going back through it once more, has its flow's
-/// answers go that way too.
+/// A packet of the flow that comes without the option, as the ingress node
+/// sends one too big to carry it, leaves what the worker learned as it is:
+/// the flow's answers go on leaving from the worker.
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
-fn a_call_without_the_option_has_its_answers_go_back_through_the_ingress_node_again() {
+fn a_packet_without_the_option_leaves_what_the_worker_learned_for_its_flow() {
     outside_network();
     let mut bench = Bench::new();
     bench.answered_from(&[block(PUBLIC, 32)]);
     let caller = (CALLER, CALLER_PORT);
     bench.wrapped_naming(Transport::Tcp, caller, (PUBLIC, GUARDED_PORT));
+    assert_delivered(&bench.wrapped_naming(Transport::Tcp, caller, ([0; 4], 0)));
     assert!(bench.answer_kept(&flow(Transport::Tcp, caller)).is_some());
-    bench.wrapped_naming(Transport::Tcp, caller, ([0; 4], 0));
-    assert_eq!(bench.answer_kept(&flow(Transport::Tcp, caller)), None);
-    let sent = answer(Transport::Tcp, MACHINE_PORT, caller);
-    assert_through_the_ingress_node(&bench.sent_by_the_machine(&sent), &sent);
+    let run = bench.sent_by_the_machine(&answer(Transport::Tcp, MACHINE_PORT, caller));
+    assert_left_from_the_worker(&run, Transport::Tcp, GUARDED_PORT, caller);
 }
 
-/// An answer the worker has no route out for, or a worker whose ranges no
-/// longer have answers leave from it, sends it back through the ingress
-/// node, untouched.
+/// An answer the worker has no route out for goes back through the ingress
+/// node, untouched, and is counted as carried back for want of a route.
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
-fn an_answer_with_no_way_out_of_the_worker_goes_back_through_the_ingress_node() {
+fn an_answer_with_no_route_out_of_the_worker_goes_back_through_the_ingress_node_counted() {
     outside_network();
     let mut bench = Bench::new();
     bench.answered_from(&[block(PUBLIC, 32)]);
     let far = (UNREACHABLE, CALLER_PORT);
     bench.wrapped_naming(Transport::Tcp, far, (PUBLIC, GUARDED_PORT));
     assert!(bench.answer_kept(&flow(Transport::Tcp, far)).is_some());
+    let counted = bench.counted(reason::ANSWER_NO_ROUTE);
     let sent = answer(Transport::Tcp, MACHINE_PORT, far);
     assert_through_the_ingress_node(&bench.sent_by_the_machine(&sent), &sent);
+    assert_eq!(bench.counted(reason::ANSWER_NO_ROUTE), counted + 1);
+}
 
+/// When the worker's ranges whose answers leave from it shrink, a live
+/// flow's answers stop leaving under an address no longer among them at
+/// once, even with another block left and the flow's entry still there.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn an_address_taken_out_of_the_workers_ranges_is_no_longer_sent_from() {
+    outside_network();
+    let mut bench = Bench::new();
+    let still = block([203, 0, 113, 99], 32);
+    bench.answered_from(&[block(PUBLIC, 32), still]);
     let caller = (CALLER, CALLER_PORT);
-    bench.wrapped_naming(Transport::Tcp, caller, (PUBLIC, GUARDED_PORT));
+    bench.wrapped_naming(UDP, caller, (PUBLIC, GUARDED_PORT));
+    let run = bench.sent_by_the_machine(&answer(UDP, MACHINE_PORT, caller));
+    assert_left_from_the_worker(&run, UDP, GUARDED_PORT, caller);
+
+    bench.answered_from(&[still]);
+    assert!(
+        bench.answer_kept(&flow(UDP, caller)).is_some(),
+        "the entry is still there"
+    );
+    let sent = answer(UDP, MACHINE_PORT, caller);
+    assert_through_the_ingress_node(&bench.sent_by_the_machine(&sent), &sent);
+
     bench.answered_from(&[]);
-    let sent = answer(Transport::Tcp, MACHINE_PORT, caller);
     assert_through_the_ingress_node(&bench.sent_by_the_machine(&sent), &sent);
 }
 
@@ -383,4 +404,62 @@ fn a_worker_with_no_ranges_whose_answers_leave_from_it_honours_no_option() {
     assert_eq!(bench.answer_kept(&flow(Transport::Tcp, caller)), None);
     let sent = answer(Transport::Tcp, MACHINE_PORT, caller);
     assert_through_the_ingress_node(&bench.sent_by_the_machine(&sent), &sent);
+}
+
+/// The ingress node names the public port only on a packet that still fits
+/// the underlay with the option: a bigger one goes without it, whole.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn the_ingress_node_leaves_the_option_off_a_packet_too_big_to_carry_it() {
+    let mut bench = Bench::new();
+    bench.answers_leave_from_the_worker(GUARDED_PORT, protocol::TCP);
+    for (length, named) in [(1438, true), (1439, false), (1450, false)] {
+        let payload = vec![0x5a; length - 40];
+        let packet = bench::packet(
+            (CALLER_HARDWARE, CARD_HARDWARE),
+            Transport::Tcp,
+            (CALLER, CALLER_PORT),
+            (PUBLIC, GUARDED_PORT),
+            &payload,
+        );
+        bench.clear_option();
+        let run = bench.at_the_edge(&packet);
+        assert_eq!(run.action, REDIRECTED, "{length} bytes");
+        assert_eq!(
+            bench.option().is_some(),
+            named,
+            "{length} bytes: the option only when it fits"
+        );
+    }
+}
+
+/// An answer the machine's kernel handed over as one coalesced packet of
+/// two full segments, longer than the card carries as one, leaves from the
+/// worker all the same, its checksums right for the card to finish.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_coalesced_answer_leaves_from_the_worker_under_the_public_port() {
+    outside_network();
+    let mut bench = Bench::new();
+    bench.answered_from(&[block(PUBLIC, 32)]);
+    let caller = (CALLER, CALLER_PORT);
+    bench.wrapped_naming(Transport::Tcp, caller, (PUBLIC, GUARDED_PORT));
+    let segment: usize = 1398;
+    let coalesced = bench::packet(
+        (
+            virtax_network_maps::hardware(MACHINE),
+            virtax_network_maps::hardware(bench::GATEWAY),
+        ),
+        Transport::Tcp,
+        (MACHINE, MACHINE_PORT),
+        caller,
+        &vec![0x5a; 2 * segment],
+    );
+    assert!(coalesced.len() > 1514, "longer than the card's frames");
+    let run = bench.sent_by_the_machine_coalesced(
+        &coalesced,
+        2,
+        u32::try_from(segment).expect("a segment size"),
+    );
+    assert_left_from_the_worker(&run, Transport::Tcp, GUARDED_PORT, caller);
 }

@@ -259,6 +259,13 @@ pub mod reason {
     /// own from-worker ranges, or from no ingress node of the cluster, was
     /// ignored, and the answers go back through the ingress node.
     pub const ANSWER_NOT_OURS: u32 = 17;
+    /// Not a drop: a machine's answer that was to leave from the worker
+    /// found no resolved route out of its card, and went back through the
+    /// ingress node.
+    pub const ANSWER_NO_ROUTE: u32 = 18;
+    /// The reasons that count packets carried back through the ingress node
+    /// rather than dropped.
+    pub const CARRIED_BACK: [u32; 2] = [ANSWER_NOT_OURS, ANSWER_NO_ROUTE];
     /// The slots the worker's programs count their drops under, by program.
     pub const AT_THE_MACHINE: u32 = 29;
     pub const FROM_OTHER_HOSTS: u32 = 30;
@@ -286,7 +293,8 @@ pub mod reason {
             BLOCKED => "blocked",
             REWRITING => "rewriting",
             NOT_LEFT_HERE => "not-left-here",
-            ANSWER_NOT_OURS => "carried-back-through-ingress",
+            ANSWER_NOT_OURS => "public-port-not-ours",
+            ANSWER_NO_ROUTE => "no-route-out-of-the-worker",
             AT_THE_MACHINE => "at-the-machine",
             FROM_OTHER_HOSTS => "from-other-hosts",
             FROM_THIS_HOST => "from-this-host",

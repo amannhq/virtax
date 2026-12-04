@@ -168,6 +168,11 @@ impl Packet {
         })
     }
 
+    /// Where the transport header starts in the frame.
+    pub fn transport_at(&self) -> usize {
+        self.transport
+    }
+
     pub fn tcp_flags(&self) -> u8 {
         let first = u16::from_be_bytes(self.ip.fragment) & FRAGMENT_OFFSET == 0;
         if self.ip.protocol != protocol::TCP || !first {

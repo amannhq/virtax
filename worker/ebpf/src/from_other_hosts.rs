@@ -110,14 +110,15 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Outcome {
 /// from this worker under the public port the ingress node named, when its
 /// address lies in one of this worker's own ranges whose answers leave from
 /// the worker; otherwise back through the ingress node, and an option this
-/// worker does not honour is counted.
+/// worker does not honour is counted. A packet that names none leaves what
+/// was learned for its flow as it is: the ingress node leaves the option off
+/// a packet too big to carry it.
 fn answers(wrapping: &Wrapping, flow: &FlowKey) {
     let public = &wrapping.public;
     if public.address == NO_PUBLIC.address {
-        if maps::answers_leave_here() {
-            maps::answer_through_ingress(flow);
-        }
-    } else if maps::answered_from_here(public.address) {
+        return;
+    }
+    if maps::answered_from_here(public.address) {
         maps::answer_here(flow, public);
     } else {
         maps::answer_through_ingress(flow);

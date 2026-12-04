@@ -1347,6 +1347,60 @@ fn a_public_flow_carried_keeps_its_answers_leaving_from_the_worker_when_they_are
     });
 }
 
+/// A worker that opens again with fewer ranges whose answers leave from it
+/// forgets the answers it kept under the addresses no longer among them:
+/// the map outlives the program, and nothing of those flows leaves under a
+/// removed address afterwards.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn opening_with_fewer_ranges_forgets_the_answers_under_the_addresses_taken_out() {
+    use std::net::SocketAddrV4;
+
+    use crate::{Connections, Flow, PublicFlow};
+    isolated("answers-shrink", |mut settings| {
+        let kept = "198.51.100.0/24".parse().expect("a block");
+        let taken = "192.0.2.0/24".parse().expect("a block");
+        settings.answered_from = vec![kept, taken];
+        let machine = Ipv4Addr::new(10, 1, 2, 3);
+        let public = |port: u16, answers: SocketAddrV4| PublicFlow {
+            flow: Flow {
+                machine,
+                machine_port: 80,
+                other: Ipv4Addr::new(203, 0, 113, 7),
+                other_port: port,
+                transport: Transport::Udp,
+            },
+            ingress: INGRESS,
+            answers: Some(answers),
+        };
+        let stays = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 443);
+        let goes = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 443);
+        let mut network = Network::open(settings.clone()).expect("the network opens");
+        network
+            .carry(
+                &Connections {
+                    public: vec![public(40000, stays), public(40001, goes)],
+                    outside: Vec::new(),
+                },
+                Duration::from_secs(3600),
+            )
+            .expect("carried");
+        drop(network);
+
+        settings.answered_from = vec![kept];
+        let mut network = Network::open(settings).expect("the network opens again");
+        let mut answers: Vec<(u16, Option<SocketAddrV4>)> = network
+            .connections(machine)
+            .expect("the connections")
+            .public
+            .iter()
+            .map(|public| (public.flow.other_port, public.answers))
+            .collect();
+        answers.sort_unstable();
+        assert_eq!(answers, [(40000, Some(stays)), (40001, None)]);
+    });
+}
+
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn the_connections_of_a_machine_are_carried_to_the_worker_it_moves_to() {
