@@ -13,6 +13,9 @@
 #   rollout roll SHA NODE...     roll nodes onto SHA (worker-0, worker-1,
 #                                control, ingress, or all)
 #   rollout back SHA NODE...     the same, onto an earlier staged SHA
+#                                (a roll or a back holds staging's lock,
+#                                ctl-0:/var/tmp/virtax-staging.lock.d, while
+#                                it runs, and refuses while another holds it)
 #   rollout step SHA HOST CALL   one call of a roll's plan on one host, to go
 #                                on with a roll from where it stopped
 #   rollout check SHA WORKER stay|moves|still|ends   a first-check on WORKER
@@ -109,6 +112,39 @@ set -- "${given[@]}"
 
 say() { printf 'rollout %s: %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 fail() { printf 'rollout: %s\n' "$*" >&2; exit 1; }
+
+# One user of staging at a time: a roll holds the lock the nightly's runner takes (a directory on the control
+# host with an owner file) for as long as it runs, and refuses while someone else holds it. A roll this one
+# starts (a back after a failed roll one by one) runs under the same lock.
+staging_lock=/var/tmp/virtax-staging.lock.d
+staging_owner=""
+# shellcheck disable=SC2029 # the lock's path and owner are put into the command here, on purpose
+lock_staging() {
+    local verb=$1 sha=$2 said
+    if [ -n "${ROLLOUT_STAGING_OWNER:-}" ]; then
+        said=$(ssh "$control_host" "cat $staging_lock/owner 2>/dev/null") || said=""
+        [ "$said" = "$ROLLOUT_STAGING_OWNER" ] && return 0
+    fi
+    staging_owner="rollout $verb ${sha:0:12} by $(id -un)@$(hostname) since $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    if ! ssh "$control_host" "mkdir $staging_lock 2>/dev/null && printf '%s\n' $(printf %q "$staging_owner") >$staging_lock/owner"; then
+        said=$(ssh "$control_host" "cat $staging_lock/owner 2>/dev/null") || said=""
+        staging_owner=""
+        fail "staging is in use, the roll waits for it: $control_host:$staging_lock is held by ${said:-an owner that says nothing}"
+    fi
+    export ROLLOUT_STAGING_OWNER=$staging_owner
+    trap unlock_staging EXIT
+    say "staging's lock is taken: $staging_owner"
+}
+# shellcheck disable=SC2029 # the lock's path and owner are put into the command here, on purpose
+unlock_staging() {
+    [ -n "$staging_owner" ] || return 0
+    if ssh "$control_host" "[ \"\$(cat $staging_lock/owner 2>/dev/null)\" = $(printf %q "$staging_owner") ] && rm -rf $staging_lock"; then
+        say "staging's lock is given back"
+    else
+        echo "rollout: staging's lock $control_host:$staging_lock is not ours any more or could not be given back" >&2
+    fi
+    staging_owner=""
+}
 usage() { sed -n '2,/^set /p' "$0" | grep '^#' | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 full_sha() {
@@ -2692,7 +2728,8 @@ roll_one_by_one() {
             rm -f /tmp/rollout-drained-$$
             [ -n "$proven" ] || undrain_and_stop "$sha" "$worker" "control records $worker as drained but the node or control's record still holds something (above)"
         fi
-        on "$worker" "worker_preflight $worker $node_dir $sha module$(own_args)"
+        on "$worker" "worker_preflight $worker $node_dir $sha module$(own_args)" ||
+            fail "$worker's preflight refused (above): nothing of it is changed, and it STAYS DRAINED; once it is looked at: vx node undrain $worker"
         figures_before=""
         [ -n "$dry_run" ] || figures_before=$(figures "$sha" "$worker")
         if ! on "$worker" "worker_down $worker $node_dir $sha drained; worker_swap $worker $node_dir $sha module$(own_args); worker_up $worker $node_dir $sha new || { worker_restore $worker $node_dir $sha; exit 1; }"; then
@@ -2908,6 +2945,8 @@ status) shift; status "$@" ;;
 drained) [ $# -eq 2 ] || usage; drained "$2" ;;
 verify) [ $# -ge 2 ] || usage; sha=$(full_sha "$2"); shift 2; verify "$sha" "$@" ;;
 roll | back)
+    [ $# -ge 2 ] || usage
+    [ -n "$dry_run" ] || lock_staging "$1" "$(full_sha "$2")"
     if [ -n "$one_by_one" ]; then
         [ $# -ge 3 ] || usage
         verb=$1
