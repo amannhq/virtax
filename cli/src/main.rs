@@ -22,6 +22,7 @@ mod secrets;
 mod services;
 mod shown;
 mod storage;
+mod version;
 mod words;
 
 use std::process::ExitCode;
@@ -68,6 +69,8 @@ pub enum Command {
     Whoami(account::Whoami),
     #[command(about = "Your API keys", subcommand)]
     Key(account::Key),
+    #[command(about = "Show which vx this is")]
+    Version(version::Version),
     #[command(about = "Print the script that teaches a shell to complete vx")]
     Completion(completion::Completion),
     #[command(about = "The cluster's nodes", subcommand)]
@@ -122,6 +125,7 @@ impl Command {
             Self::Logout(command) => command.run(cx).await,
             Self::Whoami(command) => command.run(cx).await,
             Self::Key(command) => command.run(cx).await,
+            Self::Version(command) => command.run(cx).await,
             Self::Completion(command) => command.run(cx).await,
             Self::Node(command) => command.run(cx).await,
             Self::Cluster(command) => command.run(cx).await,
