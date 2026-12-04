@@ -78,14 +78,20 @@ impl DisksTold {
     /// Whether every disk is ready for the switch: what the pool lacks of it
     /// and what the other worker has not read yet are each at most
     /// [`DISK_TAIL`], and every frozen layer of it is open there; why not
-    /// when it is not.
-    pub fn ready(&self) -> Result<(), String> {
+    /// when it is not. How far a disk is in the pool, and the end of its log,
+    /// are as `now` says they are at this moment where it says, not as they
+    /// were when the other worker was last told: a follow that took long is
+    /// answered with a position the disk has long gone past.
+    pub fn ready(&self, now: &dyn Fn(&VolumeName) -> Option<(u64, u64)>) -> Result<(), String> {
         let told = lock(&self.told);
         for (volume, disk) in told.iter() {
             if let Some(why) = &disk.failed {
                 return Err(format!("disk {volume} is not followed there: {why}"));
             }
-            let unpushed = disk.end.saturating_sub(disk.through);
+            let (through, end) = now(volume).map_or((disk.through, disk.end), |(through, end)| {
+                (through.max(disk.through), end.max(disk.end))
+            });
+            let unpushed = end.saturating_sub(through);
             if unpushed > DISK_TAIL {
                 return Err(format!(
                     "disk {volume} has {unpushed} bytes not yet in the pool"
@@ -99,7 +105,7 @@ impl DisksTold {
                     "a frozen layer of disk {volume} is not open there yet"
                 ));
             }
-            let behind = disk.through.saturating_sub(followed);
+            let behind = through.saturating_sub(followed);
             if behind > DISK_TAIL {
                 return Err(format!(
                     "disk {volume} is read there {behind} bytes behind the pool"
@@ -513,5 +519,52 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             |heard| volumes.iter().all(|volume| heard.warm.contains(volume)),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::*;
+
+    fn told(through: u64, followed: u64) -> DisksTold {
+        DisksTold {
+            told: Arc::new(Mutex::new(
+                [(
+                    VolumeName::from("v"),
+                    Told {
+                        through,
+                        end: through,
+                        followed: Some((followed, true)),
+                        failed: None,
+                    },
+                )]
+                .into(),
+            )),
+            stop: CancellationToken::new(),
+        }
+    }
+
+    /// A disk read there up to where it was when last told is not ready
+    /// when the pool has gone on more than the tail since: the follow that
+    /// answered took long, and the switch would read the rest held still.
+    #[test]
+    fn a_disk_is_ready_only_when_read_there_close_to_where_it_is_in_the_pool_now() {
+        let disks = told(1_690_099_712, 1_690_099_712);
+        assert_eq!(disks.ready(&|_| None), Ok(()), "as told, nothing behind");
+        let gone_on = disks.ready(&|_| Some((1_792_364_544, 1_792_364_544)));
+        assert!(
+            gone_on.is_err_and(|why| why.contains("behind the pool")),
+            "100 MB on since the answer"
+        );
+        assert_eq!(
+            disks.ready(&|_| Some((1_690_099_712 + DISK_TAIL, 1_690_099_712 + DISK_TAIL))),
+            Ok(()),
+            "within the tail of where it is now"
+        );
+        assert_eq!(
+            disks.ready(&|_| Some((1, 1))),
+            Ok(()),
+            "a position older than the one told counts for nothing"
+        );
     }
 }

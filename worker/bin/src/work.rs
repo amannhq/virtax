@@ -7053,7 +7053,20 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     bail!(why);
                 }
                 straight::Next::Switch(why) => {
-                    disks_ready = disks.ready();
+                    disks_ready = disks.ready(&|volume| {
+                        let live = self
+                            .parts
+                            .cluster
+                            .state()
+                            .volumes
+                            .get(volume)?
+                            .live
+                            .clone()?;
+                        self.parts
+                            .link
+                            .heard
+                            .read(|heard| heard.pushed.get(&live).copied())
+                    });
                     let ended = *would_end.get_or_insert_with(Instant::now);
                     let unprepared = built_ahead && !prepared;
                     let not_open = self.not_open_here(&self.parts.cluster.state(), id);
