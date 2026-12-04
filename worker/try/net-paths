@@ -269,7 +269,7 @@ files() {
     took_get=$(curl -fsS --max-time 300 -o "$state/got" -w '%{speed_download}' "$url/bytes/$big") || took_get=0
     got=$(sha256sum <"$state/got" | cut -c1-64)
     probe_here pattern "$big" >"$state/put"
-    said=$(curl -fsS --max-time 300 -T "$state/put" -w ' %{speed_upload}' "$url/sink") || said="0 - 0"
+    said=$(curl -fsS --max-time 300 -T "$state/put" -w ' %{speed_upload}' "$url/sink" | tr '\n' ' ') || said="0 - 0"
     put=$(awk '{ print $2 }' <<<"$said")
     took_put=$(awk '{ print $3 }' <<<"$said")
     rm -f "$state/got" "$state/put"
@@ -373,7 +373,8 @@ for f in said.get("reply", []):
 for f in said.get("dns", []):
     who, d = f[0], kv(f[1:])
     asked = int(d.get("answered", 0)) + int(d.get("failed", 0))
-    parts.append(f"dns {who} {d.get('rate', '-')}/s wrong {d.get('wrong', '-')} unanswered {d.get('failed', '-')}")
+    parts.append(f"dns {who} {d.get('rate', '-')}/s wrong {d.get('wrong', '-')} unanswered {d.get('failed', '-')}"
+                 + (f" (no address: {d['without_address']})" if 'without_address' in d else ""))
     if d.get("wrong", "1") != "0":
         why.append(f"dns {who}: wrong answers")
     if int(d.get("failed", 0)) > floor * max(1, asked):
@@ -464,7 +465,7 @@ tail -n 1 "$state/results"
 
 ssh-keygen -q -t ed25519 -N '' -C net-paths -f "$state/key"
 # vx may run on the outside host (as the staged vx of a release does): the key is there at the same path too.
-on_host "$outside_ssh" "cat > $state/key.pub" <"$state/key.pub"
+scp -q -o BatchMode=yes "$state/key.pub" "$(ssh_to "$outside_ssh"):$state/key.pub"
 
 pass=0
 for home in "$a" "$b"; do
