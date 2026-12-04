@@ -269,7 +269,7 @@ files() {
     took_get=$(curl -fsS --max-time 300 -o "$state/got" -w '%{speed_download}' "$url/bytes/$big") || took_get=0
     got=$(sha256sum <"$state/got" | cut -c1-64)
     probe_here pattern "$big" >"$state/put"
-    said=$(curl -fsS --max-time 300 -T "$state/put" -w ' %{speed_upload}' "$url/sink") || said="0 - 0"
+    said=$(curl -fsS --max-time 300 -T "$state/put" -w ' %{speed_upload}' "$url/sink" | tr '\n' ' ') || said="0 - 0"
     put=$(awk '{ print $2 }' <<<"$said")
     took_put=$(awk '{ print $3 }' <<<"$said")
     rm -f "$state/got" "$state/put"
