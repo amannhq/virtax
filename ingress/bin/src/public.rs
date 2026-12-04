@@ -62,11 +62,18 @@ pub fn settings(
     addresses: &str,
     cards: Vec<CardName>,
     answered_from: &[String],
+    largest_segments: &[(String, u16)],
 ) -> Result<Settings, Unopened> {
     let this: Ipv4Addr = this.parse().map_err(|_| Unopened::NotV4(this.to_owned()))?;
     let mut v4 = Vec::with_capacity(answered_from.len());
     for block in answered_from {
         v4.extend(virtax_network::Block::v4(block)?);
+    }
+    let mut segments = Vec::with_capacity(largest_segments.len());
+    for (block, bytes) in largest_segments {
+        if let Some(block) = virtax_network::Block::v4(block)? {
+            segments.push((block, *bytes));
+        }
     }
     Ok(Settings {
         addresses: addresses.parse()?,
@@ -79,6 +86,7 @@ pub fn settings(
         outside: None,
         edges: cards.into_iter().map(|card| Edge { card }).collect(),
         answered_from: v4,
+        largest_segments: segments,
     })
 }
 
@@ -430,7 +438,7 @@ mod tests {
             .iter()
             .map(|card| card.parse().unwrap())
             .collect();
-        let settings = settings("10.20.63.11", "10.64.0.0/10", cards.clone(), &[]).unwrap();
+        let settings = settings("10.20.63.11", "10.64.0.0/10", cards.clone(), &[], &[]).unwrap();
         assert_eq!(
             settings
                 .edges

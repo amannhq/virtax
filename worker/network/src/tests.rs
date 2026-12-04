@@ -86,6 +86,7 @@ fn isolated<T: Send>(name: &str, test: impl FnOnce(Settings) -> T + Send) -> T {
         outside: None,
         edges: Vec::new(),
         answered_from: Vec::new(),
+        largest_segments: Vec::new(),
     };
     std::thread::scope(|scope| {
         scope
@@ -182,6 +183,7 @@ fn the_network_opens_only_with_a_gateway_among_the_hosts_of_the_range() {
             outside: None,
             edges: Vec::new(),
             answered_from: Vec::new(),
+            largest_segments: Vec::new(),
         });
         assert!(
             matches!(opened, Err(Error::Gateway { .. })),

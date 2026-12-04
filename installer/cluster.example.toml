@@ -70,6 +70,12 @@ name_servers = ["1.1.1.1", "8.8.8.8"]
 # workers. A node of a release that does not know the key refuses a configuration
 # that has it and does not start: virtax-install refuses to write it until every
 # node runs a release that knows it, so install the release first, then set it.
+#
+# On a `ports` range, `largest_segment = 1360` (the default, in bytes) is the
+# largest TCP segment a caller may offer a machine as it opens a connection
+# through one of its public ports: a larger offer is lowered to it, so that the
+# machine's answers fit narrower paths on the way back. 1410 or more changes
+# nothing. Set the key with the same care as `answers`: an older node refuses it.
 [[cluster.ranges]]
 name = "ports"
 use = "ports"

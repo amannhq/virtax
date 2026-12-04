@@ -37,6 +37,9 @@ pub(crate) struct ReleaseManifest {
 /// The key of a range that says how the answers to its public ports leave.
 pub(crate) const ANSWERS: &str = "ranges.answers";
 
+/// The key of a range that caps the largest TCP segment callers offer.
+pub(crate) const LARGEST_SEGMENT: &str = "ranges.largest_segment";
+
 impl ReleaseManifest {
     pub(crate) fn knows(&self, key: &str) -> bool {
         self.knows.iter().any(|known| known == key)
@@ -284,32 +287,47 @@ async fn fetch_manifest(base_url: &str, requested_version: &str) -> Result<Relea
     Ok(manifest)
 }
 
-/// Whether the cluster file has a range say how the answers to its public
-/// ports leave.
-pub(crate) fn sets_answers(spec: &ClusterSpec) -> bool {
-    spec.cluster
-        .ranges
-        .iter()
-        .any(|range| range.get("answers").is_some())
+/// The keys of a range that a node of an older release refuses: as the
+/// cluster file writes them, and as a release manifest's `knows` names them.
+pub(crate) const NEW_RANGE_KEYS: [(&str, &str); 2] =
+    [("answers", ANSWERS), ("largest_segment", LARGEST_SEGMENT)];
+
+/// The keys of [`NEW_RANGE_KEYS`] some range of the cluster file sets.
+pub(crate) fn new_range_keys(spec: &ClusterSpec) -> Vec<(&'static str, &'static str)> {
+    NEW_RANGE_KEYS
+        .into_iter()
+        .filter(|(key, _)| {
+            spec.cluster
+                .ranges
+                .iter()
+                .any(|range| range.get(key).is_some())
+        })
+        .collect()
 }
 
-/// Why a release that does not say it knows a range's answers is refused
-/// while the cluster file sets them.
-pub(crate) fn answers_unknown_to(version: &str) -> String {
+/// Why a release that does not say it knows `keys`, which the cluster file
+/// sets in its ranges, is refused.
+pub(crate) fn keys_unknown_to(version: &str, keys: &[&str]) -> String {
+    let named = keys.join(" and ");
+    let (them, it) = match keys {
+        [_] => ("the key", "it"),
+        _ => ("these keys", "them"),
+    };
     format!(
-        "cluster.ranges sets answers, and release {version} does not say it knows the key: a node \
+        "cluster.ranges sets {named}, and release {version} does not say it knows {them}: a node \
          reads its configuration strictly and does not start with a key it does not know; install \
-         a release that knows it, or leave answers out"
+         a release that knows {it}, or leave {named} out"
     )
 }
 
 /// The node's check that the release it runs, if it can tell, is `version`
-/// itself, while the cluster file sets answers.
-pub(crate) fn answers_check(role: &str, version: &str) -> String {
+/// itself, while the cluster file sets `keys` in its ranges.
+pub(crate) fn keys_check(role: &str, version: &str, keys: &[&str]) -> String {
+    let named = keys.join(" and ");
     let refusal = shell_quote(&format!(
-        "and cluster.ranges sets answers, which a node of an older release refuses: it reads its \
+        "and cluster.ranges sets {named}, which a node of an older release refuses: it reads its \
          configuration strictly and does not start with a key it does not know. Install release \
-         {version} on every node without answers first, then set answers"
+         {version} on every node without {named} first, then set {named}"
     ));
     format!(
         r#"installed=$(cat /var/lib/virtax/installed-server-version-{role} 2>/dev/null || echo none)
@@ -322,14 +340,20 @@ case "$installed" in none|{wanted}) ;; *) echo "this node runs release $installe
 async fn preflight(spec: &ClusterSpec, manifest: &ReleaseManifest) -> Result<()> {
     println!("virtax-install: running preflight checks over SSH...");
     let mut checks = tokio::task::JoinSet::new();
-    let answers = sets_answers(spec);
+    let set = new_range_keys(spec);
     let mut failed = Vec::new();
-    if answers && !manifest.knows(ANSWERS) {
-        failed.push(answers_unknown_to(&manifest.version));
+    let unknown: Vec<&str> = set
+        .iter()
+        .filter(|(_, known)| !manifest.knows(known))
+        .map(|(key, _)| *key)
+        .collect();
+    if !unknown.is_empty() {
+        failed.push(keys_unknown_to(&manifest.version, &unknown));
     }
-    let answers_check = |role: &str| match answers {
-        true => answers_check(role, &manifest.version),
-        false => String::new(),
+    let set: Vec<&str> = set.iter().map(|(key, _)| *key).collect();
+    let answers_check = |role: &str| match set.is_empty() {
+        false => keys_check(role, &manifest.version, &set),
+        true => String::new(),
     };
 
     for node in &spec.control {

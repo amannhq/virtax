@@ -32,6 +32,11 @@ static FROM_WORKER: HashMap<PortKey, u8> = HashMap::pinned(most::PORTS, 0);
 #[map(name = "VIRTAX_OPTION")]
 static OPTION: PerCpuArray<crate::wrap::PublicOption> = PerCpuArray::with_max_entries(1, 0);
 
+/// The largest TCP segment a caller may offer through each public port
+/// that caps it.
+#[map(name = "VIRTAX_SEGMENTS")]
+static SEGMENTS: HashMap<PortKey, u16> = HashMap::pinned(most::PORTS, 0);
+
 #[map(name = "VIRTAX_SEEN")]
 static SEEN: HashMap<Address, u64> = HashMap::pinned(most::NETS, 0);
 
@@ -68,6 +73,13 @@ pub fn public(key: &PortKey) -> Option<&'static Public> {
 /// the workers.
 pub fn from_worker(key: &PortKey) -> bool {
     FROM_WORKER.get_ptr(key).is_some()
+}
+
+/// The largest TCP segment a caller may offer through the public port
+/// `key`, when it caps it.
+pub fn segment(key: &PortKey) -> Option<u16> {
+    // SAFETY: the pointer is the map's value for this key, valid for the program's run; a two-byte read cannot tear.
+    SEGMENTS.get_ptr(key).map(|at| unsafe { *at })
 }
 
 pub fn option() -> Option<*mut crate::wrap::PublicOption> {
