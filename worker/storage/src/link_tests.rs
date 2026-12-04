@@ -228,3 +228,41 @@ fn a_layer_of_memory_brought_that_a_worker_heard_is_not_told_again() {
         "only the layer nobody heard is told on the next link: the host module knows what it holds"
     );
 }
+
+/// How many times a worker opening the link hears that a layer is whole.
+fn wholes_on_open(link: &Link) -> usize {
+    let (out, mut heard) = unbounded_channel();
+    link.open(out);
+    let mut wholes = 0;
+    while let Ok(Ok(answer)) = heard.try_recv() {
+        if let Some(crate::talk_answer::Said::Told(crate::Told {
+            told: Some(crate::told::Told::Whole(_)),
+        })) = answer.said
+        {
+            wholes += 1;
+        }
+    }
+    wholes
+}
+
+#[test]
+fn a_disk_layer_whole_a_worker_heard_is_told_on_every_link_until_it_is_forgotten_here() {
+    let link = Link::new();
+    let (out, _listening) = unbounded_channel();
+    link.open(out);
+    link.tell(Told::Whole(crate::engine::AnyLayer::Disk(LayerName::from(
+        "frozen.1",
+    ))));
+    assert_eq!(
+        wholes_on_open(&link),
+        1,
+        "the worker that heard it may have stopped before the cluster agreed it"
+    );
+    assert_eq!(wholes_on_open(&link), 1, "and the next one too");
+    link.forgot(&[crate::engine::LocalLayer::Disk(LayerName::from("frozen.1"))]);
+    assert_eq!(
+        wholes_on_open(&link),
+        0,
+        "a layer forgotten here is not told whole"
+    );
+}

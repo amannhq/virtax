@@ -171,13 +171,13 @@ blocks = ["203.0.113.11/32"]
 [[control]]
 name = "ctl-0"
 # SSH target from your laptop (user@host or an alias from ~/.ssh/config).
-ssh = "ubuntu@10.20.63.10"
+ssh = "ubuntu@192.0.2.10"
 # Cluster-reachable IP/address advertised to other control, worker, and ingress nodes.
-at = "10.20.63.10"
+at = "192.0.2.10"
 # Optional: IP to bind control ports on (defaults to `at`).
-# listen = "10.20.63.10"
+# listen = "192.0.2.10"
 # Optional: address:port for virtax-console (defaults to `<listen>:7480`).
-# console_listen = "10.20.63.10:7480"
+# console_listen = "192.0.2.10:7480"
 
 # -----------------------------------------------------------------------------
 # Worker nodes (optional — omit to test a control-only cluster first)
@@ -188,11 +188,11 @@ at = "10.20.63.10"
 # per VM).
 [[worker]]
 name = "worker-0"
-ssh = "ubuntu@10.20.63.20"
+ssh = "ubuntu@192.0.2.20"
 # Worker's underlay IPv4 address (used for VM overlay tunneling and worker gRPC :7403).
-at = "10.20.63.20"
+at = "192.0.2.20"
 # Optional: IP to bind worker ports on (defaults to `at`).
-# listen = "10.20.63.20"
+# listen = "192.0.2.20"
 # Optional: host network interface with a default route, used for VM outbound internet NAT.
 outside = "eth0"
 # Number of VMM processes started in advance on this worker (defaults to 2).
@@ -246,13 +246,14 @@ local = "/var/lib/virtax/storage"
 # Shared NVMe-oF TCP target reachable from this worker (required for `nguid` pools).
 [worker.storage.target]
 # One or more NVMe-oF controller endpoints (`ip:port`, typically port 4420).
-paths = ["10.248.213.180:4420", "10.248.213.181:4420"]
+paths = ["198.51.100.180:4420", "198.51.100.181:4420"]
 # NVMe-oF target subsystem NQN.
 subsystem = "nqn.2024-08.example:virtax-block"
 # Host NQN presented by this worker when connecting to the NVMe-oF target.
 host_nqn = "nqn.2014-08.example:worker-0"
-# Unique 32-hex-digit (UUID) NVMe host ID for this worker.
-host_id = "9927973b-576a-4b2a-a9dc-46476fbd21e1"
+# Unique 32-hex-digit (UUID) NVMe host ID for this worker: every worker needs its
+# own; make one with `uuidgen`. The value below is a made-up example.
+host_id = "00000000-0000-4000-8000-000000000001"
 # Optional: NVMe-oF TCP connections per controller (defaults to 4).
 # connections = 4
 # Optional: NVMe-oF command timeout in seconds (defaults to 30).
@@ -262,7 +263,8 @@ host_id = "9927973b-576a-4b2a-a9dc-46476fbd21e1"
 # 32 hex digits) on `[worker.storage.target]` or a local file-backed pool
 # (`file` + `size`, e.g. for single-node/dev testing).
 [worker.storage.pools.storage-1]
-nguid = "ce523a37-6d45-4c82-8c87-26be7a23ffe0"
+# The namespace's own NGUID on your target (`nvme id-ns`); a made-up example here.
+nguid = "00000000-0000-4000-8000-0000000000aa"
 # Example file-backed pool (omit `[worker.storage.target]` if only using file pools):
 # [worker.storage.pools.local-dev]
 # file = "/var/lib/virtax/pool.img"
@@ -279,9 +281,9 @@ nguid = "ce523a37-6d45-4c82-8c87-26be7a23ffe0"
 # configured (the installer does not run `ip addr add`).
 [[ingress]]
 name = "ingress-0"
-ssh = "ubuntu@10.20.63.11"
+ssh = "ubuntu@192.0.2.11"
 # Cluster-internal IP for Raft learner sync and overlay traffic to workers.
-at = "10.20.63.11"
+at = "192.0.2.11"
 # Public IP addresses/CIDRs already assigned to this host that it should serve
 # (should include the IPs defined in [[cluster.ranges]] above).
 addresses = ["203.0.113.10", "203.0.113.11"]

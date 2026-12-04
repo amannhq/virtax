@@ -45,7 +45,7 @@ mkdir -p "$out"
 cd "$repo"
 
 printf 'release: building vx and virtax-install for %s-%s\n' "$os" "$arch"
-cargo build --release --package virtax-cli --package virtax-install
+VIRTAX_RELEASE=$version VIRTAX_COMMIT=$(git rev-parse HEAD) cargo build --release --package virtax-cli --package virtax-install
 
 target_dir=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 bin_dir="$target_dir/release"

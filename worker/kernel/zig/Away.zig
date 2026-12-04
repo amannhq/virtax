@@ -105,6 +105,33 @@ fn shiftOf(slot: u64) u6 {
     return @intCast((slot % per_word) * 2);
 }
 
+/// Reads the pages of `store` at `indices`, put away in `from_slots` (as the
+/// store says them: slot + 1), each run of consecutive slots in one read
+/// into `into`, where every slot of the run is written back; `done[i]` says
+/// which pages were read so. A slot not yet written back is left for the
+/// caller (its page may be kept, or in the page cache), as is a page whose
+/// slot changed while it was read (brought back through another region) and
+/// a run of one.
+pub fn readAway(store: *kernel.Store, indices: []const u64, from_slots: []const u64, into: []*kernel.Page, done: []bool) void {
+    const from = reader orelse file orelse return;
+    var at: usize = 0;
+    while (at < indices.len) {
+        var length: usize = 1;
+        while (at + length < indices.len and length < run_pages and from_slots[at + length] == from_slots[at] + length) length += 1;
+        if (length >= 2 and writtenBack(from_slots[at] - 1, length) and kernel.file.readRun(from, from_slots[at] - 1, into[at..].ptr, @intCast(length)) == 0) {
+            for (at..at + length) |k| done[k] = kernel.store.slot(store, indices[k]) == from_slots[k];
+        }
+        at += length;
+    }
+}
+
+fn writtenBack(first: u64, count: usize) bool {
+    for (0..count) |offset| {
+        if (stateOf(first + offset) != .used) return false;
+    }
+    return true;
+}
+
 fn stateOf(slot: u64) State {
     const map = states orelse return .free;
     return @fromBackingInt(@intCast(@as(u2, @truncate(@atomicLoad(u64, &map[slot / per_word], .acquire) >> shiftOf(slot)))));
@@ -427,12 +454,20 @@ pub const room_bound_ms = 2000;
 /// for the module's calls, which may answer that there is no room, where a
 /// fault may not.
 pub fn roomWithin(need: u64, bound_ms: u64) bool {
+    nudge();
+    if (!over(need)) return true;
+    // The away thread makes the room, its write-backs one batch ahead of the
+    // next: made here, each batch would be written back and waited for in
+    // turn before a page more is laid.
     const began = kernel.away.now();
+    kernel.away.writerWaits();
+    defer kernel.away.writerDone();
     while (true) {
         if (kernel.away.dying()) return false;
         const seen = kernel.away.seen();
-        if (makeRoom(need)) return true;
+        if (!over(need)) return true;
         if (kernel.away.now() -% began >= bound_ms) return false;
+        kernel.away.kick();
         if (kernel.away.wait(seen) != 0) return false;
     }
 }
@@ -463,7 +498,7 @@ export fn virtax_away_work() callconv(.c) u64 {
         var last: Evicted = .one;
         while (inMemory() > low) {
             kernel.lock.hold();
-            last = evictOne(true, inMemory() -| low);
+            last = evictOne(!kernel.away.hurried(), inMemory() -| low);
             kernel.lock.release();
             if (last != .one) break;
         }
@@ -479,6 +514,7 @@ export fn virtax_away_work() callconv(.c) u64 {
                 return 0;
             },
             .no_room => {
+                kernel.away.foundFull();
                 finish();
                 return settle_ms;
             },

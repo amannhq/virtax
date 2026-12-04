@@ -1,4 +1,3 @@
-use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 use tempfile::TempDir;
@@ -71,10 +70,10 @@ stretches = ["storage-1:0..512GiB"]
 paths = ["10.0.0.10:4420"]
 subsystem = "nqn.2024-08.example:block"
 host_nqn = "nqn.2014-08.example:worker-0"
-host_id = "9927973b-576a-4b2a-a9dc-46476fbd21e1"
+host_id = "00000000-0000-4000-8000-000000000001"
 
 [worker.storage.pools.storage-1]
-nguid = "ce523a37-6d45-4c82-8c87-26be7a23ffe0"
+nguid = "00000000-0000-4000-8000-0000000000aa"
 
 [[worker]]
 name = "worker-2"
@@ -87,10 +86,10 @@ stretches = ["storage-1:512GiB..1TiB"]
 paths = ["10.0.0.10:4420"]
 subsystem = "nqn.2024-08.example:block"
 host_nqn = "nqn.2014-08.example:worker-2"
-host_id = "419f308a-1a1b-424a-87bd-fec269a259ca"
+host_id = "00000000-0000-4000-8000-000000000002"
 
 [worker.storage.pools.storage-1]
-nguid = "ce523a37-6d45-4c82-8c87-26be7a23ffe0"
+nguid = "00000000-0000-4000-8000-0000000000aa"
 
 [[ingress]]
 name = "ingress-0"
@@ -367,17 +366,13 @@ fn run_service_convergence_with_vmm(
             active_units.join("|")
         )
     };
-    let systemctl = bin.join("systemctl");
-    std::fs::write(
-        &systemctl,
-        format!(
+    crate::stubs::executable(
+        &bin.join("systemctl"),
+        &format!(
             "#!/bin/sh\nif [ \"$1\" = \"is-active\" ]; then\n    {active_case}\nfi\necho \"$*\" >> {}\nexit 0\n",
             log.display()
         ),
-    )
-    .expect("write stub systemctl");
-    std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod stub systemctl");
+    );
 
     let mut restart_invocations = String::new();
     for flag in restart_flags {

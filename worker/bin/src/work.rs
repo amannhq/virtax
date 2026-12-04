@@ -1197,26 +1197,33 @@ fn phase(value: i32) -> anyhow::Result<Phase> {
 }
 
 /// The assets of the machine this worker runs, as it sees them now: none
-/// for a machine that has none, and none, said loudly, when its vmm
-/// cannot tell.
-async fn seen_now(running: Option<&Running>) -> Option<SeenFile> {
-    let mut orders = running?.orders.clone();
+/// for a machine that has none; a failure when its vmm cannot tell, for a
+/// point kept without the assets its state was taken on could carry the
+/// machine on nowhere else.
+async fn seen_now(running: Option<&Running>) -> anyhow::Result<Option<SeenFile>> {
+    let Some(running) = running else {
+        return Ok(None);
+    };
+    let mut orders = running.orders.clone();
     match orders.seen(vmm::SeenRequest {}).await {
         Ok(seen) => {
             let seen = seen.into_inner();
-            Some(SeenFile {
+            Ok(Some(SeenFile {
                 assets: seen.assets,
                 file: seen.file.into(),
-            })
+            }))
         }
         Err(status)
             if virtax_program::failure_detail::<vmm::NoAssets>(&status, NO_ASSETS).is_some() =>
         {
-            None
+            Ok(None)
         }
         Err(status) => {
-            tracing::error!(status = %status.message(), "the vmm does not say what assets its machine sees; its point is kept without them");
-            None
+            tracing::error!(status = %status.message(), "the vmm does not say what assets its machine sees; no point is kept without them");
+            Err(anyhow!(
+                "the vmm does not say what assets the machine sees, and a point kept without them could carry it on nowhere else: {}",
+                status.message()
+            ))
         }
     }
 }
@@ -5910,7 +5917,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .await
                 .map_err(refused("save"))?
                 .into_inner();
-            let seen = seen_now(Some(&*running)).await;
+            let seen = seen_now(Some(&*running)).await?;
             let mut frozen = Vec::new();
             for region in &held.regions {
                 let own = MemoryLayerName::from(fresh(&id.0));
@@ -6140,7 +6147,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
                 if !kept {
                     tracing::info!(%id, %point, "the hibernation's state is not kept yet; the storage server is ordered to keep it");
-                    let seen = seen_now(self.running.as_ref()).await;
+                    let seen = match seen_now(self.running.as_ref()).await {
+                        Ok(seen) => seen,
+                        Err(error) => return self.call_off(state, id, &point, &error).await,
+                    };
                     self.keep(&point, &taken, seen).await;
                 }
                 taken

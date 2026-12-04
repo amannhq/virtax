@@ -163,10 +163,7 @@ pub(crate) fn install_node_as_worker(running: &str, listed: &[&str]) -> (i32, St
     let sum = sum.split_whitespace().next().expect("a sum");
     std::fs::write(served.join("SHA256SUMS"), format!("{sum}  manifest.json\n")).expect("sums");
     let script = |name: &str, body: &str| {
-        let path = bin.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("a stand-in");
-        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .expect("an executable stand-in");
+        crate::stubs::executable(&bin.join(name), &format!("#!/bin/sh\n{body}\n"));
     };
     let record = |name: &str| format!("echo {name} \"$@\" >> {}; exit 0", called.display());
     script("id", "echo 0");

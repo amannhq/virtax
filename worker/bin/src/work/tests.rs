@@ -700,6 +700,8 @@ struct FakeAssets {
     own: Mutex<String>,
     saved_on: Mutex<BTreeMap<String, String>>,
     shown: Mutex<BTreeMap<String, String>>,
+    /// Machines whose vmm cannot say what assets they see.
+    unsayable: Mutex<BTreeSet<String>>,
 }
 
 impl FakeAssets {
@@ -1146,6 +1148,9 @@ impl Vmm for FakeVmm {
             .as_ref()
             .map(|(machine, _)| machine.id.clone())
             .ok_or_else(|| Status::failed_precondition("this vmm has no machine"))?;
+        if self.8.unsayable.lock().unwrap().contains(&machine) {
+            return Err(Status::unavailable("the assets cannot be read now"));
+        }
         let assets = self
             .8
             .shown
@@ -1153,7 +1158,14 @@ impl Vmm for FakeVmm {
             .unwrap()
             .get(&machine)
             .cloned()
-            .ok_or_else(|| Status::failed_precondition("the machine was given no assets"))?;
+            .ok_or_else(|| {
+                virtax_program::failure(
+                    tonic::Code::FailedPrecondition,
+                    "the machine was given no assets",
+                    "virtax.vmm.NoAssets",
+                    &vmm::NoAssets {},
+                )
+            })?;
         let directory = std::env::temp_dir().join("virtax-fake-seen");
         let file = directory.join(format!("{assets}.assets"));
         if !file.exists() {
@@ -5881,6 +5893,62 @@ async fn a_machine_woken_where_its_assets_come_out_other_is_carried_on_over_its_
         bench.processes.assets.shown.lock().unwrap().get("m"),
         Some(&first),
         "the machine is carried on over the assets it was hibernated on"
+    );
+    bench.end().await;
+}
+
+/// A hibernation whose machine's vmm cannot say what assets the machine sees
+/// is refused, not kept without them (a point that could wake nowhere else):
+/// the machine runs on; once the vmm can say, it is hibernated with them.
+#[tokio::test]
+async fn a_hibernation_whose_assets_cannot_be_said_is_refused_and_the_machine_runs_on() {
+    let bench = Bench::new().await;
+    bench.create("m", "10.64.0.3").await;
+    want(&bench.local, phase_of("m", Phase::Running)).await;
+    bench
+        .processes
+        .assets
+        .unsayable
+        .lock()
+        .unwrap()
+        .insert("m".into());
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        bench.phase("m"),
+        Phase::Running,
+        "a hibernation whose assets cannot be said is not done, and the machine runs on"
+    );
+    assert!(
+        bench.here.lock().unwrap().seen.is_empty(),
+        "no point is kept without the assets it was taken on"
+    );
+    bench.processes.assets.unsayable.lock().unwrap().clear();
+    tokio::time::timeout(Duration::from_secs(90), async {
+        while bench.phase("m") != Phase::Hibernated {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("once the vmm can say, the machine is hibernated");
+    assert_eq!(
+        bench
+            .here
+            .lock()
+            .unwrap()
+            .seen
+            .values()
+            .map(|seen| seen.assets.clone())
+            .collect::<Vec<_>>(),
+        [bench.processes.assets.own()],
+        "once the vmm can say, the hibernation keeps the assets beside its state"
     );
     bench.end().await;
 }

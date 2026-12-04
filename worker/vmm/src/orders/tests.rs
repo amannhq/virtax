@@ -238,14 +238,20 @@ async fn assets_handed_under_a_name_they_do_not_have_are_refused() {
 }
 
 #[tokio::test]
-async fn a_state_that_names_no_assets_is_carried_on_as_before() {
+async fn a_state_that_names_no_assets_is_refused_for_a_machine_with_assets() {
     let two = two();
     let cache = tempfile::tempdir().expect("a directory");
     let orders = orders_in(cache.path());
-    orders
+    let status = orders
         .take(Request::new(taking(&two.second, Some(state("")), None)))
         .await
-        .expect("an older state is carried on over the directories' assets");
+        .expect_err("a state that names no assets is carried on over no others");
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        status.message().contains("names no assets"),
+        "{}",
+        status.message()
+    );
 }
 
 #[tokio::test]

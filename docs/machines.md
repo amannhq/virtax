@@ -36,7 +36,7 @@ $ vx machine create dsk_0b9f37c2e15a4d6b9e70 --name db-1 --block data=dsk_c40e9b
     --net eth0=net_7c1e5a90b2d44f0e8a31
 ```
 
-Nets join the machine to networks. Each net gets an address on its network, and you can give one yourself: `--net eth0=net_7c1e5a90b2d44f0e8a31:10.232.0.40`. [Networks](networks.md) covers what a net can reach.
+Nets join the machine to networks. Each net gets an address on its network, and you can give one yourself: `--net eth0=net_7c1e5a90b2d44f0e8a31:10.64.0.40`. [Networks](networks.md) covers what a net can reach.
 
 Disks and nets can be plugged in and unplugged while the machine runs. A disk plugged into an oci machine is mounted where you say, and a disk that grows shows its new size inside without a restart:
 
@@ -61,9 +61,19 @@ A machine is `running`, `paused`, `hibernated` or `stopped`.
 | `vx machine resume` | paused | It runs on. |
 | `vx machine hibernate` | running, paused | Its memory is put in the pool and it stops using a worker. |
 | `vx machine wake` | hibernated | It carries on where it left off, on whichever worker has room. |
+| `vx machine move` | running, paused | It goes on running on another worker: see [Moving a running machine](points.md#moving-a-running-machine). |
 | `vx machine remove` | stopped, hibernated | It is gone. Its disks stay. |
 
-A pause lasts until you resume. Nothing pauses, hibernates or wakes a machine by itself yet.
+A pause lasts until you resume. Nothing pauses or hibernates a machine by itself. A hibernated machine wakes by itself only when a connection arrives for one of its hosts made with `--wakes` (see [Hibernating and waking](points.md#hibernating-and-waking)).
+
+Each of these commands answers once the cluster has agreed, and the worker does the work a moment later. With `--wait`, `create`, `start`, `stop`, `pause`, `resume`, `hibernate`, `wake` and `move` answer only once the machine is there, and say what it waits for meanwhile:
+
+```text
+$ vx machine start mch_4e2d81f6a09c4b37d512 --wait
+The machine mch_4e2d81f6a09c4b37d512 is running.
+```
+
+A start, a hibernation or a move that cannot be done is called off. The machine stays as it was, `vx machine get` says why on a `Called off` line, and a command that waits for it fails with `the operation was called off`.
 
 An oci machine is asked to shut down by sending its command the stop signal, `TERM` unless the image or `--stop-signal` names another. An efi machine is asked through its power button. When the command ends on its own, the machine stops, unless you said `--when-it-ends restart` or `restart-on-failure`, in which case init starts the command again in the same machine.
 
@@ -90,4 +100,16 @@ $ vx machine fs read mch_4e2d81f6a09c4b37d512 /etc/hostname
 $ vx machine tunnel mch_4e2d81f6a09c4b37d512 5432 --listen 15432
 ```
 
-`exec` runs as root unless you give `--user`, with the machine's variables and secrets. `tunnel` connects to a port inside the machine through init, so it works for a machine that has no net at all. These go through the cluster: you need the API, not an address of the machine.
+`exec` runs as root unless you give `--user`, with the machine's variables and secrets and any `--env` you add, in `--cwd` if you give one. It has a terminal when `vx`'s own input and output are a terminal, unless you say `--no-terminal`, and `--timeout` kills it when it has not ended in time. `vx` exits with the command's own exit code. `logs --follow` goes on printing what the command writes.
+
+`fs` reads and writes the machine's files as its command sees them: `read` (to standard output, or `--output` a file here), `write` (from a file here or standard input), `stat`, `list`, `mkdir`, `remove`, `rename` and `realpath`.
+
+`tunnel` connects to a port inside the machine through init, so it works for a machine that has no net at all. Without `--listen` it joins the connection to `vx`'s standard input and output, for use as an SSH `ProxyCommand` and the like. These go through the cluster: you need the API, not an address of the machine.
+
+## Guest services
+
+A guest service is a program whoever runs the cluster has added, which init starts inside the machines that have it. `vx guest-service list` shows what the cluster has. A machine gets services with `--service` and their config with `--config SERVICE=JSON` when it is made, and `vx machine services` changes them later. `vx machine call MACHINE SERVICE METHOD` calls one of a service's operations: what `vx` reads from standard input is the request, and the answer is written to standard output.
+
+## Names, labels and tags
+
+`vx machine update` changes a machine's name, labels and tags; `--no-labels` and `--no-tags` take them all away. Disks, points, networks and the other things each have an `update` of their own that does the same.

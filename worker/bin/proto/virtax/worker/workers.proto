@@ -263,6 +263,13 @@ message PushedRequest {
   // answers only once it has exactly that, then opens the volume from there
   // when told to run the machine.
   optional DiskLeft left = 5;
+  // While the rounds run: every place of the pool the live layer's log
+  // holds, as the worker telling it knows them, the places it granted
+  // itself and the cluster has not agreed yet among them. The follower here
+  // reads them before its view of the cluster has their grants, so that it
+  // never stops at the writer's newest segment. Empty from a worker of a
+  // build before, and once the volume is released (see `left`).
+  repeated HeldPlace held = 6;
 }
 
 message DiskLeft {

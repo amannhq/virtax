@@ -57,7 +57,7 @@ export function JoinNode() {
               holds={address}
               set={setAddress}
               hint="A host name or IP address, without a port, at which the control nodes can reach the node."
-              example="10.20.63.22"
+              example="192.0.2.22"
               mono
             />
           </div>

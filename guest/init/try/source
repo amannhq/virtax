@@ -1,0 +1,55 @@
+#!/bin/sh
+# What the guest's files are built from, as one digest: the files of every
+# workspace package the guest's init and module are built from (and the
+# guest kernel's build), the lock file, the workspace manifest, the
+# toolchain file, cargo's own configuration, the init builder's recipe and
+# this script with guest/init/try/assets, the compiler's version, and each
+# EXTRA word given. Two builds with the same digest must give the same files.
+#
+#   guest/init/try/source [EXTRA...]          the digest
+#   guest/init/try/source --paths [EXTRA...]  the paths it covers, one a line
+set -eu
+
+paths=0
+if [ "${1:-}" = --paths ]; then
+    paths=1
+    shift
+fi
+cd "$(dirname "$0")/../../.."
+
+list() {
+    printf '%s\n' Cargo.lock Cargo.toml rust-toolchain.toml .cargo guest/init/builder guest/init/try guest/linux
+    cargo metadata --format-version 1 --locked --filter-platform x86_64-unknown-linux-gnu | python3 -c '
+import json, os, sys
+meta = json.load(sys.stdin)
+root = meta["workspace_root"]
+members = set(meta["workspace_members"])
+packages = {p["id"]: p for p in meta["packages"]}
+nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+wanted = [i for i in members if packages[i]["name"] in ("virtax-init", "virtax-guest-module")]
+seen, stack = set(), list(wanted)
+while stack:
+    i = stack.pop()
+    if i in seen:
+        continue
+    seen.add(i)
+    for dep in nodes[i]["deps"]:
+        if any(kind["kind"] in (None, "build") for kind in dep["dep_kinds"]):
+            stack.append(dep["pkg"])
+for i in sorted(seen & members):
+    print(os.path.relpath(os.path.dirname(packages[i]["manifest_path"]), root))
+'
+}
+
+covered=$(list | LC_ALL=C sort -u)
+if [ "$paths" = 1 ]; then
+    printf '%s\n' "$covered"
+    exit 0
+fi
+{
+    # Word splitting on purpose: one path a word, none with a space.
+    # shellcheck disable=SC2086
+    git ls-files -z -- $covered | LC_ALL=C sort -z | xargs -0 sha256sum
+    rustc -vV
+    for extra do printf 'extra %s\n' "$extra"; done
+} | sha256sum | cut -d' ' -f1

@@ -309,6 +309,7 @@ async fn a_switched_machine_s_disk_handed_over_is_taken_over_and_not_warmed() {
                 newest_at: None,
                 ..Default::default()
             }),
+            held: Vec::new(),
         })
         .await
         .expect("the disk is read up to where it was let go");
@@ -378,6 +379,7 @@ async fn a_disk_not_read_up_to_where_it_was_let_go_is_refused_and_warmed_whole_a
                 newest_at: None,
                 ..Default::default()
             }),
+            held: Vec::new(),
         })
         .await;
     assert!(
@@ -429,6 +431,7 @@ async fn a_disk_let_go_is_read_on_with_the_places_its_writer_named() {
                 ],
                 ..Default::default()
             }),
+            held: Vec::new(),
         })
         .await
         .expect("the disk is read up to where it was let go");

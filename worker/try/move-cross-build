@@ -14,11 +14,13 @@
 # What it does: four pattern machines (move-judge-inside.py: a memory writer, and on two of them a disk writer), two
 # on each worker; XBUILD_ROUNDS (2) rounds in which each moves to the other worker, so that every round moves two
 # machines each way between the builds; then the restart, once with each worker as the destination.
-# FAIL (exit 1): a move refused, called off or not over in WAIT (300 s); a move between the builds that goes through
-# a point (unless XBUILD_POINTS=ok, as the roll's --through-points says); a page or block that DIFFERS or a writer
-# that does not go on; after a move or a restart, a machine not running on exactly one worker (vx, both workers'
-# held.json and the host modules' regions), or one still named in a worker's arriving.json or left-over.json; and
-# once everything is removed, anything of its machines left on either worker. A failure keeps and pauses what it made.
+# FAIL (exit 1): a move refused, called off (but for a clean refusal by the saved state's version, the machine
+# running on where it was, which rule carried allows and the summary counts) or not over in WAIT (300 s); a move
+# between the builds that goes through a point (unless XBUILD_POINTS=ok, as the roll's --through-points says); a
+# page or block that DIFFERS or a writer that does not go on; after a move or a restart, a machine not running on
+# exactly one worker (vx, both workers' held.json and the host modules' regions), or one still named in a worker's
+# arriving.json or left-over.json; and once everything is removed, anything of its machines left on either worker. A
+# failure keeps and pauses what it made.
 # REFUSED (exit 2): the workers do not run the two builds, release/before names no build, a machine it does not know
 # is on either worker, or a machine labelled virtax.beside=yes cannot be moved off a worker before its restart.
 # PASS (exit 0). It removes only its own ids, from its own list.
@@ -166,7 +168,16 @@ judge_line() {
     why=$(cut -f8 <<<"$line")
     case "$outcome" in
     moved) ;;
-    called-off) failed "$name move $(cut -f2 <<<"$line") $(cut -f3 <<<"$line"): called off between the builds: $why" ;;
+    called-off)
+        # A clean refusal by the saved state's version (an older vmm refusing a newer VERSION, the machine running on
+        # at its source), as rule carried allows: only when the reason names the version and the machine still runs
+        # on the worker it left; anything else stays a failure.
+        if grep -q -i "version" <<<"$why" && [ "$(on_of "$(id_of "$name")")" = "$(cut -f3 <<<"$line" | cut -d'>' -f1)" ]; then
+            echo "$name move $(cut -f2 <<<"$line") $(cut -f3 <<<"$line"): refused by version, as rule carried allows: $why" | tee -a "$state/refused-by-version" >&2
+        else
+            failed "$name move $(cut -f2 <<<"$line") $(cut -f3 <<<"$line"): called off between the builds: $why"
+        fi
+        ;;
     *) return ;;
     esac
     [[ "$path" == point* ]] && [ "${XBUILD_POINTS:-}" != ok ] &&
@@ -282,6 +293,7 @@ fi
 
 echo
 summary
+echo "refused by version: $(wc -l <"$state/refused-by-version" 2>/dev/null || echo 0)"
 [ -s "$state/restarts" ] && cat "$state/restarts"
 if [ -s "$state/failures" ]; then
     echo "FAIL"

@@ -26,6 +26,10 @@ What it times, in this order (a part is left out when the budget has no room for
   hibernate_seconds_8g, wake_seconds_8g      an 8 GiB machine with 6 GiB of its memory written, checked after wake
   cold_boot_efi_seconds      Debian 12 (nocloud, from ctl-0's EFI image server) booted by the firmware
   remove_seconds             a stopped machine removed, until it is gone
+The guest's wall clock against the control host's (each guest reading between two of the host's, error bar
+beside): guest_clock_behind_ms_after_moves (across the five moves), guest_clock_behind_ms_after_wake (across 30 s
+hibernated and a wake), guest_clock_behind_ms_after_point (a machine from a point taken 30 s before, against the
+point's machine). Figures only: the spec decides what is right.
 Beside them: disk_from_image_seconds (a disk of an image already prepared), create_until_running_seconds,
 point_disk_copy_seconds, disk_from_url_seconds (the EFI image), stop_force_seconds.
 
@@ -58,6 +62,11 @@ TICKER_IMAGE = "docker.io/library/python:3.12-alpine"
 GAPS = "/dev/shm/gaps"
 GAP_NOTED = 1.5
 IDLE_WINDOW = 3
+ASLEEP = 30
+GUEST_NOW = ("adjtimex 2>/dev/null | awk '/tv_sec/ { s = $NF } /tv_usec/ { u = $NF } "
+             "END { if (s) printf \"%d%06d000\\n\", s, u }' | grep . || "
+             "python3 -c 'import time; print(time.time_ns())'")
+POINT_AGE = 30
 TICKER = (
     "import time\n"
     f"noted = open('{GAPS}', 'a', buffering=1)\n"
@@ -300,6 +309,42 @@ class Operations:
         ok, said = self.inside(machine, "cat /dev/shm/marker")
         return ok and said == marker
 
+    def behind(self, machine):
+        """How far MACHINE's wall clock (CLOCK_REALTIME) is behind the control host's, in ms, with its error bar:
+        each reading of the guest's clock is taken between two of the control host's, on the control host, and
+        compared with their middle; of three readings the tightest is kept. (behind_ms, error_ms)."""
+        script = (f"source ~/virtax-env; V={shlex.quote(self.stage.vx_path)}; for i in 1 2 3; do a=$(date +%s%N); "
+                  f"g=$($V machine exec {shlex.quote(machine)} --no-terminal -- sh -c {shlex.quote(GUEST_NOW)} "
+                  f"2>/dev/null); "
+                  f"b=$(date +%s%N); echo \"$a $g $b\"; done")
+        status, out, _ = nightly.ssh(nightly.CONTROL, script, timeout=120)
+        readings = []
+        for line in out.splitlines():
+            words = line.split()
+            if len(words) == 3 and all(word.isdigit() and len(word) >= 18 for word in words):
+                a, g, b = (int(word) for word in words)
+                readings.append(((a + b) / 2 - g) / 1e6)
+                readings[-1] = (readings[-1], (b - a) / 2e6)
+        if not readings:
+            raise Gave(f"{machine}'s clock cannot be read against {nightly.CONTROL}'s: {out[:200]}")
+        return min(readings, key=lambda reading: reading[1])
+
+    def clock_figure(self, name, before, after, **beside):
+        """How much further behind the control host's clock the guest's is AFTER than BEFORE, in ms, with the
+        error bar of the two readings together."""
+        value = after[0] - before[0]
+        self.stage.figures[name] = {"value": round(value, 2), "unit": "ms", "better": "lower", "worst": round(value, 2),
+                                    "runs": 1, "error_ms": round(after[1] + before[1], 2), **beside}
+        self.stage.say(f"figure {name}: {self.stage.figures[name]} (behind {before[0]:.2f} ms before, "
+                       f"{after[0]:.2f} ms after)")
+
+    def what_keeps_time(self, machine):
+        """What the guest runs for its clock: its clock source and any time daemon."""
+        ok, said = self.inside(machine, "echo clocksource=$(cat /sys/devices/system/clocksource/clocksource0/"
+                                        "current_clocksource) daemons=$(ps -o comm | grep -E '^(ntpd|chronyd|"
+                                        "systemd-timesyn|openntpd)' | tr '\\n' ',')")
+        return said if ok else "unknown"
+
     def hibernate_2g(self):
         machine = self.idle[0]
         marker = self.marked(machine)
@@ -312,6 +357,14 @@ class Operations:
         put(self.stage, "hibernate_seconds", slept, "s")
         put(self.stage, "wake_seconds", woke, "s")
         self.stage.check("a woken machine holds its memory", kept == 5, f"{kept} of 5 wakes")
+        self.stage.notes.append(f"The alpine guests keep time with {self.what_keeps_time(machine)} (nothing syncs "
+                                f"their clocks: what the guest_clock figures show is what virtax does to the clock).")
+        before = self.behind(machine)
+        _, b, _ = self.must("machine", "hibernate", machine, "--wait")
+        time.sleep(ASLEEP)
+        self.through(["machine", "wake", machine], self.answering(machine))
+        after = self.behind(machine)
+        self.clock_figure("guest_clock_behind_ms_after_wake", before, after, asleep_s=ASLEEP)
 
     def capture(self):
         machine = self.idle[1]
@@ -345,6 +398,22 @@ class Operations:
             self.stage.remove("machine", started)
         put(self.stage, "start_from_point_seconds", starts, "s")
         put(self.stage, "point_disk_copy_seconds", copies, "s")
+        before = self.behind(machine)
+        answer, _ = self.through(["machine", "capture", machine, "--name", self.name("point"), "--label",
+                                  self.label], "$V point wait $id", "point", timeout=600)
+        taken = time.monotonic()
+        point = answer["id"]
+        answer, _ = self.must("point", "get", point)[:2]
+        boot = next((disk["disk"] for disk in answer.get("disks", []) if disk.get("name") == "boot"), None)
+        copy, _ = self.through(["disk", "copy", boot, "--name", self.name("disk"), "--label", self.label],
+                               "$V disk wait $id", "disk", timeout=600)
+        time.sleep(max(0.0, POINT_AGE - (time.monotonic() - taken)))
+        answer, _ = self.through(["machine", "create", copy["id"], "--point", point, "--name", self.name("machine"),
+                                  "--label", self.label], self.answering(), "machine")
+        age = time.monotonic() - taken
+        after = self.behind(answer["id"])
+        self.clock_figure("guest_clock_behind_ms_after_point", before, after, point_age_s=round(age, 1))
+        self.stage.remove("machine", answer["id"])
         self.stage.check("a machine from a point has the point's disk and memory", right == len(points),
                          f"{right} of {len(points)}")
 
@@ -368,6 +437,7 @@ class Operations:
         logs = {worker: nightly.worker_log(worker) for worker in nightly.WORKERS}
         moves, held, guest, idle, moved, kept = [], [], [], [], 0, 0
         lines, _ = self.gaps(machine, 0)
+        clock_before = self.behind(machine)
         for n in range(5):
             began = time.monotonic()
             time.sleep(IDLE_WINDOW)
@@ -389,6 +459,7 @@ class Operations:
             self.stage.say(f"move {n + 1} {before}>{after}: {e - b:.3f} s; held {held_ms} ms, still {still_ms} ms "
                            f"by the worker; the guest's longest gap {gap} ms, {quiet} ms before with nothing moving "
                            f"({time.monotonic() - began:.0f} s)")
+        self.clock_figure("guest_clock_behind_ms_after_moves", clock_before, self.behind(machine), moves=len(moves))
         put(self.stage, "move_seconds", moves, "s")
         put(self.stage, "move_held_ms", held, "ms")
         put(self.stage, "move_guest_gap_ms", [gap / 1000 for gap in guest], "ms")
@@ -628,8 +699,8 @@ PARTS = [
     ("exec_first", 30, Operations.exec_first),
     ("pause_resume", 15, Operations.pause_resume),
     ("stop_start", 60, Operations.stop_start),
-    ("hibernate_2g", 25, Operations.hibernate_2g),
-    ("capture", 30, Operations.capture),
+    ("hibernate_2g", 60, Operations.hibernate_2g),
+    ("capture", 75, Operations.capture),
     ("move", 25, Operations.move),
     ("resize", 30, Operations.resize),
     ("plug_unplug", 30, Operations.plug_unplug),

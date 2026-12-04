@@ -96,8 +96,18 @@ type Stream_<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 impl Service for Api {
     async fn join(&self, request: Request<JoinRequest>) -> Result<Response<Member>, Status> {
         let request = request.into_inner();
+        let named = request
+            .node
+            .as_ref()
+            .and_then(|node| node.kind.as_ref())
+            .map(|kind| match kind {
+                learner::Kind::Ingress(ingress) => ingress.name.clone(),
+                learner::Kind::Worker(worker) => worker.name.clone(),
+            })
+            .unwrap_or_default();
         let applies = request
             .applies
+            .or_else(|| self.cluster.applies_said(&named))
             .unwrap_or(virtax_cluster::proto::Applies { from: 1, to: 1 });
         let agreed = virtax_cluster::rules_of(&self.state());
         if !(applies.from <= agreed && agreed <= applies.to) {

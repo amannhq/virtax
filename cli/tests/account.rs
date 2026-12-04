@@ -166,3 +166,20 @@ async fn login_pairs_remembers_and_logout_forgets() {
         .expect("vx runs");
     assert_eq!(after.status.code(), Some(2));
 }
+
+#[test]
+fn version_says_which_vx_this_is() {
+    let output = vx(&["version"]);
+    assert!(output.status.success());
+    let said = String::from_utf8(output.stdout).expect("text");
+    let release = option_env!("VIRTAX_RELEASE").unwrap_or("0.0.0");
+    let commit = option_env!("VIRTAX_COMMIT").unwrap_or("unknown");
+    assert_eq!(said, format!("vx {release}, built from {commit}.\n"));
+    let output = vx(&["version", "--json"]);
+    assert!(output.status.success());
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(
+        answer,
+        serde_json::json!({ "release": release, "commit": commit })
+    );
+}

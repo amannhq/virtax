@@ -1,4 +1,5 @@
 const kernel = @import("kernel.zig");
+const Away = @import("Away.zig");
 const Chain = @import("Chain.zig");
 const Region = @import("Region.zig");
 const runs = @import("runs.zig");
@@ -22,7 +23,7 @@ fn spare(bounce: *?*kernel.Page) Error!*kernel.Page {
 /// a layer keeps in memory is given as it is, with a reference taken on it;
 /// one put away or in a file is read into `bounce`, made when first needed.
 /// Under the index's bucket lock.
-fn seen(chain: *const Chain, index: u64, bounce: *?*kernel.Page) Error!?*kernel.Page {
+fn seen(chain: *const Chain, index: u64, bounce: *?*kernel.Page, away: *?Away_) Error!?*kernel.Page {
     var level = chain.depth;
     while (level > 0) {
         level -= 1;
@@ -32,8 +33,12 @@ fn seen(chain: *const Chain, index: u64, bounce: *?*kernel.Page) Error!?*kernel.
             kernel.page.get(page);
             return page;
         }
-        if (kernel.store.slot(layer.store, index) != 0) {
-            return kernel.store.read(layer.store, index, try spare(bounce)) orelse error.Unreadable;
+        const slot = kernel.store.slot(layer.store, index);
+        if (slot != 0) {
+            // Read later with the group's other pages put away, by runs.
+            away.* = .{ .store = layer.store, .slot = slot };
+            _ = try spare(bounce);
+            return null;
         }
         if (layer.origin != .file or kernel.store.isAbsent(layer.store, index)) continue;
         const into = try spare(bounce);
@@ -47,11 +52,55 @@ fn seen(chain: *const Chain, index: u64, bounce: *?*kernel.Page) Error!?*kernel.
 /// What one read keeps while it reads, about 3 KiB: on the heap, since the
 /// copy to the caller may fault, and the fault may put pages away and write
 /// a file, all on the same kernel stack.
+/// A page of a group that is put away: the store it is put away from and
+/// its slot, as the store says it.
+const Away_ = struct {
+    store: *kernel.Store,
+    slot: u64,
+};
+
 const Scratch = struct {
     bounces: [group]?*kernel.Page,
     held: [group]?*kernel.Page,
+    aways: [group]?Away_,
+    indices: [group]u64,
+    slots: [group]u64,
+    into: [group]*kernel.Page,
+    done: [group]bool,
     writer: runs.Writer,
 };
+
+/// Reads the group's pages put away, each run of them from one store in
+/// one read where it can (Away.readAway), the rest one by one; each lands
+/// in its bounce and is held. Under the group's bucket lock.
+fn readAways(scratch: *Scratch, first: u64, looked: u64) Error!void {
+    var at: u64 = 0;
+    while (at < looked) {
+        const store = (scratch.aways[at] orelse {
+            at += 1;
+            continue;
+        }).store;
+        var count: usize = 0;
+        var next = at;
+        while (next < looked) : (next += 1) {
+            const away = scratch.aways[next] orelse continue;
+            if (away.store != store) break;
+            scratch.indices[count] = first + next;
+            scratch.slots[count] = away.slot;
+            scratch.into[count] = scratch.bounces[next].?;
+            scratch.done[count] = false;
+            count += 1;
+        }
+        Away.readAway(store, scratch.indices[0..count], scratch.slots[0..count], scratch.into[0..count], scratch.done[0..count]);
+        for (scratch.indices[0..count], scratch.done[0..count]) |index, done| {
+            const offset = index - first;
+            const bounce = scratch.bounces[offset].?;
+            scratch.held[offset] = if (done) bounce else kernel.store.read(store, index, bounce) orelse return error.Unreadable;
+            scratch.aways[offset] = null;
+        }
+        at = next;
+    }
+}
 
 /// Copies the pages from `first` on, `count` of them, as the region's
 /// machine sees them, each to its place in `buffer`; the runs that are all
@@ -68,7 +117,7 @@ pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, zeros: u64, c
     if (first > region.pages or count > region.pages - first) return -E.INVAL;
     const scratch = kernel.heap.make(Scratch) orelse return -E.NOMEM;
     defer kernel.heap.free(scratch);
-    scratch.* = .{ .bounces = @splat(null), .held = undefined, .writer = .{ .to = zeros, .capacity = capacity } };
+    scratch.* = .{ .bounces = @splat(null), .held = undefined, .aways = @splat(null), .indices = undefined, .slots = undefined, .into = undefined, .done = undefined, .writer = .{ .to = zeros, .capacity = capacity } };
     defer for (scratch.bounces) |bounce| {
         if (bounce) |page| kernel.page.put(page);
     };
@@ -85,7 +134,8 @@ pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, zeros: u64, c
         kernel.lock.holdBucket(region.table, bucket);
         const chain = @atomicLoad(*Chain, &region.chain, .acquire);
         while (index + looked < group_end) : (looked += 1) {
-            held[looked] = seen(chain, index + looked, &bounces[looked]) catch |failure| {
+            scratch.aways[looked] = null;
+            held[looked] = seen(chain, index + looked, &bounces[looked], &scratch.aways[looked]) catch |failure| {
                 failed = switch (failure) {
                     error.OutOfMemory => -E.NOMEM,
                     error.Unreadable => -E.IO,
@@ -93,6 +143,12 @@ pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, zeros: u64, c
                 break;
             };
         }
+        if (failed == 0) readAways(scratch, index, looked) catch |failure| {
+            failed = switch (failure) {
+                error.OutOfMemory => -E.NOMEM,
+                error.Unreadable => -E.IO,
+            };
+        };
         kernel.lock.releaseBucket(region.table, bucket);
         for (held[0..looked], bounces[0..looked], index..) |found, bounce, at| {
             const page = found orelse {

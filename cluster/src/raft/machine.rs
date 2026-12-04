@@ -91,6 +91,11 @@ struct Kept {
 
 /// How many entries a node applies before it keeps its state again, at most.
 const KEEP_AFTER_ENTRIES: usize = 500;
+/// How many entries the kept state may pass the replay base before the base
+/// is moved up to it: the log always holds this many to twice as many entries
+/// after the base, for a replay of the node's own changes by another build.
+const REPLAY_STRIDE: u64 = 20_000;
+
 /// How long a node goes on applying before it keeps its state again, at most.
 const KEEP_AFTER: Duration = Duration::from_secs(1);
 
@@ -146,6 +151,17 @@ pub struct Machine {
     /// kept on disk as it came and told as applied, so that the log purged up
     /// to it is never missed: a build that can installs it when it opens.
     set_aside: Option<(SnapshotMetaOf<Types>, Vec<u8>)>,
+    /// Where the replay base, an older kept state, stands: the log is purged
+    /// no further than it, so that every entry after it is still there.
+    base: Option<u64>,
+    replay_stride: u64,
+}
+
+/// How far the log may be purged: one past the replay base when there is one,
+/// else one past the kept state.
+fn purge_bound(kept: Option<&LogIdOf<Types>>, base: Option<u64>) -> u64 {
+    let kept = kept.map_or(0, |id| id.index + 1);
+    base.map_or(kept, |base| (base + 1).min(kept))
 }
 
 /// Whether a build that applies `applies` can work on a state at `rules`.
@@ -237,6 +253,12 @@ impl Machine {
                      membership TEXT NOT NULL,
                      state BLOB NOT NULL
                  );
+                 CREATE TABLE IF NOT EXISTS replay_base (
+                     one INTEGER PRIMARY KEY CHECK (one = 1),
+                     applied TEXT NOT NULL,
+                     membership TEXT NOT NULL,
+                     state BLOB NOT NULL
+                 );
                  CREATE TABLE IF NOT EXISTS set_aside (
                      one INTEGER PRIMARY KEY CHECK (one = 1),
                      meta TEXT NOT NULL,
@@ -289,6 +311,24 @@ impl Machine {
             }
         }
         let on_disk = kept.applied;
+        let purged = {
+            use openraft::storage::RaftLogStorage;
+            log.get_log_state()
+                .await?
+                .last_purged_log_id
+                .map(|id| id.index)
+        };
+        let base = connection
+            .query_row("SELECT applied FROM replay_base", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(io)?
+            .and_then(|applied| serde_json::from_str::<Option<LogIdOf<Types>>>(&applied).ok())
+            .flatten()
+            .map(|id| id.index)
+            .filter(|base| purged.is_none_or(|purged| purged <= *base))
+            .filter(|base| on_disk.is_some_and(|kept| *base <= kept.index));
         let committed = log.read_committed().await?;
         let mut replayed = 0;
         let mut held = match &set_aside {
@@ -327,10 +367,7 @@ impl Machine {
         });
         let (agreed, _) = broadcast::channel(4096);
         let kept_at = log.kept();
-        kept_at.store(
-            on_disk.as_ref().map_or(0, |id| id.index + 1),
-            Ordering::Release,
-        );
+        kept_at.store(purge_bound(on_disk.as_ref(), base), Ordering::Release);
         let mut machine = Self {
             connection: Arc::new(Mutex::new(connection)),
             kept,
@@ -350,6 +387,8 @@ impl Machine {
             applies,
             held,
             set_aside,
+            base,
+            replay_stride: REPLAY_STRIDE,
         };
         if let Some(why) = &machine.held {
             tracing::error!(at = ?machine.kept.applied, "this node is held up: {why}");
@@ -385,10 +424,25 @@ impl Machine {
                 params![applied, membership, state],
             )
             .map_err(io)?;
+        let index = self.kept.applied.as_ref().map(|id| id.index);
+        if let Some(index) = index
+            && self
+                .base
+                .is_none_or(|base| index >= base + self.replay_stride)
+        {
+            connection
+                .execute(
+                    "INSERT INTO replay_base (one, applied, membership, state) VALUES (1, ?1, ?2, ?3)
+                     ON CONFLICT (one) DO UPDATE SET applied = ?1, membership = ?2, state = ?3",
+                    params![applied, membership, state],
+                )
+                .map_err(io)?;
+            self.base = Some(index);
+        }
         drop(connection);
         self.on_disk = self.kept.applied;
         self.kept_at.store(
-            self.on_disk.as_ref().map_or(0, |id| id.index + 1),
+            purge_bound(self.on_disk.as_ref(), self.base),
             Ordering::Release,
         );
         self.since_kept = 0;
@@ -563,6 +617,7 @@ impl RaftStateMachine<Types> for Machine {
             membership: meta.last_membership.clone(),
             state,
         };
+        self.base = None;
         self.keep()?;
         self.publish();
         Ok(())
@@ -591,6 +646,9 @@ impl Drop for Machine {
 
 #[cfg(test)]
 mod answered_tests;
+
+#[cfg(test)]
+mod base_tests;
 
 #[cfg(test)]
 mod held_tests;

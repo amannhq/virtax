@@ -79,6 +79,8 @@ class Echo(socketserver.StreamRequestHandler):
     def handle(self):
         try:
             for line in self.rfile:
+                if line == b"peer\n":
+                    line = f"peer {self.client_address[0]} {self.client_address[1]}\n".encode()
                 self.wfile.write(line)
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
@@ -103,10 +105,34 @@ def serve(args):
     s.bind(("0.0.0.0", udp))
     while True:
         data, peer = s.recvfrom(65535)
+        if data == b"peer":
+            data = f"peer {peer[0]} {peer[1]}".encode()
         try:
             s.sendto(data, peer)
         except OSError:
             pass
+
+
+def peer(host, port, kind):
+    """The address the echo at HOST PORT sees this host's connection (tcp) or datagram (udp) come from."""
+    try:
+        if kind == "udp":
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(3)
+            for _ in range(3):
+                s.sendto(b"peer", (host, int(port)))
+                try:
+                    said = s.recv(200).decode().split()
+                    break
+                except socket.timeout:
+                    said = []
+        else:
+            with socket.create_connection((host, int(port)), timeout=5) as c:
+                c.sendall(b"peer\n")
+                said = c.makefile().readline().split()
+        print(f"{said[1]} {said[2]}" if len(said) == 3 and said[0] == "peer" else "none -")
+    except OSError as error:
+        print(f"none {type(error).__name__}")
 
 
 def cps(host, port, seconds):
@@ -225,7 +251,7 @@ def answers(reply):
 
 
 def dns(server, name, want, seconds, rate="0"):
-    rate = float(rate)
+    rate = float(rate) if rate else 0.0
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(1)
     end = time.monotonic() + float(seconds)
@@ -291,6 +317,8 @@ def main():
         serve(args)
     elif what == "cps":
         cps(*args)
+    elif what == "peer":
+        peer(*args)
     elif what == "hcps":
         hcps(*args)
     elif what == "keep":

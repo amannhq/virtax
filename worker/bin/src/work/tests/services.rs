@@ -3,6 +3,15 @@
 
 use super::*;
 
+/// The messages of init's proto as release/before has it (tests/init-before).
+#[allow(dead_code, clippy::all, clippy::pedantic)]
+mod before {
+    include!(concat!(env!("OUT_DIR"), "/init_before/virtax.init.rs"));
+}
+
+/// The methods init's services had in release/before.
+const BEFORE_METHODS: &[&str] = include!(concat!(env!("OUT_DIR"), "/init_before/methods.rs"));
+
 #[derive(Default)]
 struct Seen {
     holding: Option<(String, i32)>,
@@ -11,6 +20,9 @@ struct Seen {
     library: Option<String>,
     asked_which: usize,
     replaced: Vec<String>,
+    /// The machine's init is the build before's: it answers with that proto,
+    /// and a call that proto has not is unimplemented.
+    before: bool,
 }
 
 type Heard = Arc<Mutex<Vec<(String, init::Hook)>>>;
@@ -105,6 +117,36 @@ impl Vmm for ServicesVmm {
         self.to(machine::Phase::Running)
     }
 
+    /// As the real vmm: NoAssets for a machine given no assets, else a file
+    /// of the assets it sees.
+    async fn seen(&self, _: Request<vmm::SeenRequest>) -> Result<Response<vmm::Seen>, Status> {
+        let assets = {
+            let seen = self.0.lock().unwrap();
+            if seen.holding.is_none() {
+                return Err(Status::failed_precondition("this vmm has no machine"));
+            }
+            seen.assets.clone()
+        };
+        if assets.is_empty() {
+            return Err(virtax_program::failure(
+                tonic::Code::FailedPrecondition,
+                "the machine was given no assets",
+                "virtax.vmm.NoAssets",
+                &vmm::NoAssets {},
+            ));
+        }
+        let directory = std::env::temp_dir().join("virtax-services-seen");
+        let name = assets.join("+").replace('/', "_");
+        let file = directory.join(format!("{name}.assets"));
+        std::fs::create_dir_all(&directory).map_err(|error| Status::internal(error.to_string()))?;
+        std::fs::write(&file, format!("the assets {}\n", assets.join(" ")))
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(vmm::Seen {
+            file: file.display().to_string(),
+            assets: name,
+        }))
+    }
+
     async fn save(&self, _: Request<vmm::SaveRequest>) -> Result<Response<vmm::Saved>, Status> {
         Ok(Response::new(vmm::Saved {
             bytes: vec![7, 7, 7],
@@ -130,6 +172,9 @@ impl Vmm for ServicesVmm {
             .ok_or_else(|| Status::invalid_argument("init is asked nothing"))?;
         let bytes = said.said.unwrap_or_default().bytes;
         let machine = self.0.lock().unwrap().holding.clone().unwrap_or_default().0;
+        if self.0.lock().unwrap().before {
+            return self.as_before(&said.method, &bytes, machine);
+        }
         match said.method.as_str() {
             "/virtax.init.Init/Begin" => {
                 let begun = init::BeginRequest::decode(bytes.as_slice())
@@ -180,11 +225,82 @@ impl Vmm for ServicesVmm {
     }
 }
 
+impl ServicesVmm {
+    /// What an init of the build before answers `method` with `bytes`, in
+    /// that build's proto.
+    fn as_before(
+        &self,
+        method: &str,
+        bytes: &[u8],
+        machine: String,
+    ) -> Result<Response<tonic::codegen::BoxStream<vmm::Characters>>, Status> {
+        if !BEFORE_METHODS.contains(&method) {
+            return Err(Status::unimplemented(format!(
+                "the init of the build before has no {method}"
+            )));
+        }
+        let bad = |error: prost::DecodeError| Status::invalid_argument(error.to_string());
+        match method {
+            "/virtax.init.Init/Begin" => {
+                let begun = before::BeginRequest::decode(bytes).map_err(bad)?;
+                let answer = before::BeginAnswer {
+                    began: begun.machine.clone(),
+                    unset: Vec::new(),
+                };
+                let now =
+                    init::BeginRequest::decode(begun.encode_to_vec().as_slice()).map_err(bad)?;
+                self.1.lock().unwrap().push(now);
+                Ok(Self::answer(answer.encode_to_vec()))
+            }
+            "/virtax.init.Init/Told" => {
+                let asked = before::ToldRequest::decode(bytes).map_err(bad)?;
+                let moment = init::ToldRequest::decode(asked.encode_to_vec().as_slice())
+                    .map_err(bad)?
+                    .moment();
+                self.2.lock().unwrap().push((machine, moment));
+                let answer = before::ToldAnswer {
+                    answered: vec!["try-echo".to_owned()],
+                };
+                Ok(Self::answer(answer.encode_to_vec()))
+            }
+            "/virtax.init.Root/Which" => {
+                let mut seen = self.0.lock().unwrap();
+                seen.asked_which += 1;
+                let library = seen
+                    .library
+                    .clone()
+                    .unwrap_or_else(|| "init-before".to_owned());
+                Ok(Self::answer(
+                    before::WhichAnswer { library }.encode_to_vec(),
+                ))
+            }
+            "/virtax.init.Root/Replace" => {
+                let asked = before::ReplaceRequest::decode(bytes).map_err(bad)?;
+                let mut seen = self.0.lock().unwrap();
+                seen.replaced.push(asked.library.clone());
+                seen.library = Some(asked.library.clone());
+                Ok(Self::answer(
+                    before::ReplaceAnswer {
+                        library: asked.library,
+                    }
+                    .encode_to_vec(),
+                ))
+            }
+            "/virtax.init.Init/Stop" => Ok(Self::answer(
+                before::StopAnswer { stopped: true }.encode_to_vec(),
+            )),
+            _ => Err(Status::invalid_argument("init is asked nothing it knows")),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct ServicesProcesses {
     running: Arc<Mutex<BTreeMap<PathBuf, (CancellationToken, ServicesVmm)>>>,
     begun: Begun,
     heard: Heard,
+    /// Every machine's init is the build before's.
+    before: bool,
 }
 
 impl ServicesProcesses {
@@ -232,7 +348,14 @@ impl Processes for ServicesProcesses {
 
     fn spawn(&self, socket: &Path) -> anyhow::Result<()> {
         let stop = CancellationToken::new();
-        let vmm = ServicesVmm(Arc::default(), self.begun.clone(), self.heard.clone());
+        let vmm = ServicesVmm(
+            Arc::new(Mutex::new(Seen {
+                before: self.before,
+                ..Seen::default()
+            })),
+            self.begun.clone(),
+            self.heard.clone(),
+        );
         self.running
             .lock()
             .unwrap()
@@ -581,4 +704,130 @@ async fn a_running_machine_whose_init_is_another_version_gains_this_workers_libr
     let (_, replaced, asked) = seen(&processes).unwrap();
     assert_eq!((replaced.len(), asked), (1, 1));
     trial.end(working).await;
+}
+
+/// A machine whose init is the build before's (its proto as release/before has
+/// it) is begun by this worker, asked which library it uses, given this
+/// worker's and told to use it, all in that older proto.
+#[tokio::test]
+async fn a_machine_whose_init_is_the_build_befores_is_begun_and_replaced_up_to_this_workers_library()
+ {
+    let trial = Trial::new(Vec::new());
+    let processes = Arc::new(ServicesProcesses {
+        before: true,
+        ..ServicesProcesses::default()
+    });
+    want(
+        &trial.local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    trial.create("m", "m.root", Some("/assets".into())).await;
+    begin(&trial.local, "m", &[]);
+    let library = crate::services::library::Library::in_assets(Path::new("/assets"), "init-new");
+    let worker = trial
+        .worker(
+            &processes,
+            FakeMemory::default(),
+            None,
+            crate::services::Guests::default(),
+        )
+        .with_library(Some(library));
+    let working = tokio::spawn(worker.work(trial.stop.clone()));
+    want(&trial.local, phase_of("m", Phase::Running)).await;
+    told_times(&processes.begun, "m", 1).await;
+    let seen = |processes: &ServicesProcesses| {
+        processes
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .find_map(|(_, vmm)| {
+                let seen = vmm.0.lock().unwrap();
+                seen.holding
+                    .is_some()
+                    .then(|| (seen.replaced.clone(), seen.asked_which))
+            })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while seen(&processes).is_none_or(|(replaced, _)| replaced.is_empty()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the init of the build before is told to use this worker's library");
+    assert_eq!(seen(&processes).unwrap(), (vec!["init-new".to_owned()], 1));
+    trial.end(working).await;
+}
+
+/// tests/init-before is init's proto as release/before has it. Where git and
+/// that commit are at hand (a checkout), a copy that differs fails with the
+/// command that refreshes it; elsewhere (a source tarball) this says it is
+/// skipped.
+#[test]
+fn init_before_is_the_proto_of_release_before() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest.join("../..");
+    let copy = manifest.join("tests/init-before");
+    let Ok(commit) = std::fs::read_to_string(root.join("release/before")) else {
+        println!("init-before: no release/before here; skipped");
+        return;
+    };
+    let commit = commit.trim();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| out.stdout)
+    };
+    let Some(listed) = git(&["ls-tree", "-r", "--name-only", commit, "guest/init/proto"]) else {
+        println!("init-before: git or {commit} is not at hand; skipped");
+        return;
+    };
+    let refresh = "worker/bin/tests/init-before/refresh";
+    let mut wanted: Vec<String> = String::from_utf8_lossy(&listed)
+        .lines()
+        .filter(|file| file.ends_with(".proto"))
+        .map(|file| file.trim_start_matches("guest/init/proto/").to_owned())
+        .collect();
+    wanted.sort();
+    let mut have = Vec::new();
+    let mut stack = vec![copy.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("the copy is readable") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "proto") {
+                have.push(
+                    path.strip_prefix(&copy)
+                        .expect("under the copy")
+                        .display()
+                        .to_string(),
+                );
+            }
+        }
+    }
+    have.sort();
+    assert_eq!(
+        have, wanted,
+        "tests/init-before does not hold the protos of {commit}: run {refresh}"
+    );
+    for file in &wanted {
+        let theirs = git(&["show", &format!("{commit}:guest/init/proto/{file}")])
+            .expect("a file git listed is shown");
+        let ours = std::fs::read(copy.join(file)).expect("the copy's file is readable");
+        assert!(
+            ours == theirs,
+            "tests/init-before/{file} is not as {commit} has it: run {refresh}"
+        );
+    }
 }

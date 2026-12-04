@@ -31,7 +31,7 @@ pub use configuration::{Common, Configuration, IngressConfig, Overcommit, Own, W
 pub use node::{Control, Ingress, Learner, Member, Node, NodeAddress, NodeName, Worker};
 use openraft::BasicNode;
 use openraft::async_runtime::watch::WatchReceiver;
-pub use proposer::{Helds, NotProposed, Proposer, Seen, Usage, Usages, never_proposed};
+pub use proposer::{Helds, NotProposed, Proposer, Said, Seen, Usage, Usages, never_proposed};
 pub use repository::{Held, Moves, Repository};
 pub use sizes::{LARGEST_CHANGE, LARGEST_MESSAGE};
 
@@ -79,6 +79,7 @@ pub struct Cluster {
     usage: Usages,
     seen: Seen,
     helds: Helds,
+    said: Said,
     heard: Arc<heard::Heard>,
     _raft_metrics: Option<raft::metrics::MetricsGuard>,
 }
@@ -113,6 +114,7 @@ impl Cluster {
             usage: Usages::default(),
             seen: Seen::default(),
             helds: Helds::default(),
+            said: Said::default(),
             heard: Arc::default(),
             _raft_metrics: None,
         })
@@ -151,6 +153,7 @@ impl Cluster {
             usage: Usages::default(),
             seen: Seen::default(),
             helds: Helds::default(),
+            said: Said::default(),
             heard: Arc::default(),
             _raft_metrics: Some(raft_metrics),
         })
@@ -178,6 +181,12 @@ impl Cluster {
 
     pub fn usage(&self) -> &Usages {
         &self.usage
+    }
+
+    /// What `node`'s build applies, as it last said to this control node,
+    /// whether it is a member yet or not.
+    pub fn applies_said(&self, node: &str) -> Option<proto::Applies> {
+        self.said.lock().ok()?.get(node).copied()
     }
 
     /// What holds `node` up, as it last said; none while nothing does.
@@ -309,6 +318,7 @@ impl Cluster {
                 Arc::clone(&self.usage),
                 Arc::clone(&self.seen),
                 Arc::clone(&self.helds),
+                Arc::clone(&self.said),
                 self.common.ranges.clone(),
                 Arc::clone(&self.repository),
             ))
