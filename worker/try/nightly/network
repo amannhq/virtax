@@ -7,7 +7,10 @@ workers, the networks kept apart, the networks' own names, and outside names loo
 NIGHTLY_DNS_RATE (150) a second, under boxd's cap of 200 a second per name server on the workers.
 Figures: public_port_mbit_s, host_https_mbit_s, egress_mbit_s, same_worker_mbit_s, across_workers_mbit_s (the lesser
 of a path's two directions, best of 1, 8 and 64 connections), dns_answers_failed_percent (outside names, from a
-machine), and baseline_mbit_s (this host to the outside host, no virtax between).
+machine), host_resolves_seconds (from making the host to its name resolving 25 times in a row; the host is measured
+only after), public_port_retransmit_percent (a figure, not judged: it crosses the same internet link as the baseline,
+which swings by itself; the check is the ingress node's own drops by reason on the public port's and host's paths),
+and baseline_mbit_s (this host to the outside host, no virtax between).
 
 What it needs besides staging: this host outside the cluster (the nightly's machine), ctl-0 as the outside host
 (its public address 109.94.97.83: an iperf3 and net-paths.py's servers on high ports there, as ctl-0's user, ended at
@@ -138,6 +141,27 @@ def judge(stage, state):
         words = bulk.read_text().split()
         if len(words) == 5 and words[1] in FIGURES:
             stage.figure(FIGURES[words[1]], float(words[4]), "Mbit/s", "higher")
+    for notes in state.glob("*-host.notes"):
+        for line in notes.read_text(errors="replace").splitlines():
+            words = line.split()
+            if len(words) >= 2 and words[0] == "resolves":
+                stage.figure("host_resolves_seconds", float(words[1]), "s", "lower")
+    for notes in state.glob("*-public.notes"):
+        for line in notes.read_text(errors="replace").splitlines():
+            words = line.split()
+            if len(words) == 4 and words[0] == "best":
+                stage.figure("public_port_retransmit_percent", float(words[3]) * 100.0, "%", "lower")
+    # The public port's retransmits cross the same internet link as the baseline, which swings by itself: they are
+    # a figure; the check is the ingress node's own drops, by reason, in the public port's and the host's windows.
+    if (state / "drops").exists():
+        ingress = os.environ.get("NET_INGRESS", "virtax-ingress-0")
+        for line in (state / "drops").read_text(errors="replace").splitlines():
+            words = line.split(":", 1)
+            head = words[0].split()
+            if len(head) >= 2 and head[1] in ("public-port", "host") and len(words) == 2:
+                theirs = [pair.strip() for pair in words[1].split(",") if pair.strip().startswith(ingress + " ")]
+                stage.check(f"the ingress node drops nothing on the {head[1]} path", not theirs,
+                            ", ".join(theirs) or "no drops")
     answered = failed = 0
     rates = []
     for notes in state.glob("*-egress.notes"):
@@ -170,7 +194,7 @@ def body(stage):
     seconds = "3" if budget_left > 900 else "2"
     sized = {} if budget_left > 900 else {"NET_FILE_BYTES": str(64 << 20), "NET_BULK_REPLY": "50M"}
     env = dict(os.environ, **sized, VX=str(vx_wrapper(stage, stage.out)), NET_IPERF3=str(iperf), NET_LABEL=stage.label,
-               NET_PASSES="1", NET_SECONDS=seconds, NET_DNS_RATE=DNS_RATE, TRY_BESIDE_OTHERS="1")
+               NET_PASSES="1", NET_SECONDS=seconds, NET_OUTSIDE_RETRANS="figure", NET_DNS_RATE=DNS_RATE, TRY_BESIDE_OTHERS="1")
     if cert:
         env.update(NET_HOST=hostname, NET_HOST_CERTIFICATE=cert)
     code, state, _ = run_net_paths(stage, env, stage.left() - 30)
