@@ -395,6 +395,11 @@ for f in said.get("reach", []):
     parts.append("reach " + " ".join(f))
     if f[-1] != "none":
         why.append("a packet crossed between the networks: " + " ".join(f))
+for f in said.get("callers", []):
+    kind, seen, want = (f + ["-", "-", "-"])[:3]
+    parts.append(f"the machine sees the caller over {kind} as {seen} (the caller is {want})")
+    if seen in ("none", "-") or want in ("none", "-") or seen != want:
+        why.append(f"over {kind} the machine sees the caller as {seen}, not as {want}")
 for f in said.get("resolves", []):
     parts.append(f"resolves reliably {f[0]} s after it was made")
 for f in said.get("skip", []):
@@ -524,6 +529,13 @@ for home in "${homes[@]}"; do
     port_http=$(allocate tcp "$p-http" 8080); http_id=$(jq -r '.id // empty' <<<"$port_http"); [ -n "$http_id" ] && made port "$http_id"
     if [ -n "$port_iperf_id" ] && [ -n "$echo_id" ] && [ -n "$dgram_id" ] && [ -n "$http_id" ]; then
         [ -n "$udp_id" ] || echo "skip udp: no UDP port $pnum beside the TCP one" >>"$notes"
+        # Through a public port the machine sees the caller's own address: the address its echo says, against the one
+        # the outside host's echo (no virtax between) says for this same host, over TCP and UDP.
+        for kind in tcp udp; do
+            want=$(probe_here peer "$outside" "$([ $kind = tcp ] && echo 17200 || echo 17202)" "$kind" | cut -d' ' -f1)
+            seen=$(probe_here peer "$pub" "$(jq -r .port <<<"$([ $kind = tcp ] && echo "$port_echo" || echo "$port_dgram")")" "$kind" | cut -d' ' -f1)
+            echo "callers $kind $seen $want" >>"$notes"
+        done
         measures here "$pub" "$pnum" "$(jq -r .port <<<"$port_echo")" "$(jq -r .port <<<"$port_dgram")" "$notes" "$p-a"
         reply_check here "$pub" "$pnum" "$notes" "$p-a"
         want_bytes=$(numfmt --from=iec "$bulk_reply")

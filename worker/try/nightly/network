@@ -149,6 +149,11 @@ def judge(stage, state):
     for notes in state.glob("*-public.notes"):
         for line in notes.read_text(errors="replace").splitlines():
             words = line.split()
+            if len(words) == 4 and words[0] == "callers":
+                kind, seen, want = words[1:]
+                stage.check(f"through a public port the machine sees the caller's own address ({kind})",
+                            seen == want and seen not in ("none", "-"),
+                            f"the machine sees {seen}; the caller is {want} (as the outside host sees it)")
             if len(words) == 4 and words[0] == "best":
                 stage.figure("public_port_retransmit_percent", float(words[3]) * 100.0, "%", "lower")
     # The public port's retransmits cross the same internet link as the baseline, which swings by itself: they are
