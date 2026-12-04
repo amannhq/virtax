@@ -388,6 +388,10 @@ impl Serialize for Error {
             Self::Unavailable(Unavailable::Unreachable { machine }) => {
                 out.field("machine", machine)?
             }
+            Self::Unavailable(Unavailable::NotSettled { machine, on }) => {
+                out.field("machine", machine)?;
+                out.field("on", on)?
+            }
         }
         out.end()
     }
@@ -520,6 +524,11 @@ fn conflict<M: SerializeMap>(failure: &Conflict, out: &mut Object<M>) -> Result<
         Conflict::NoInit { machine } => out.field("machine", machine),
         Conflict::BootBlockStays { block } => out.field("block", block),
         Conflict::NotDrained { node } => out.field("node", node),
+        Conflict::NotArriving { machine } => out.field("machine", machine),
+        Conflict::RunsThere { machine, on } | Conflict::NotHeard { machine, on } => {
+            out.field("machine", machine)?;
+            out.field("on", on)
+        }
         Conflict::PortTaken { port, address } => {
             out.field("port", port)?;
             out.maybe("address", address.as_ref())

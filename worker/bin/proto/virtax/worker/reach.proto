@@ -87,4 +87,6 @@ message RunsAnswer {
   // Whether the machine runs here: false when it surely does not, absent when
   // this worker cannot tell.
   optional bool runs = 1;
+  // The position of the view the answer came from.
+  optional uint64 view = 2;
 }

@@ -112,8 +112,9 @@ pub async fn start(
     start_applying(name, keep, network, crate::APPLIES).await
 }
 
-/// Brings a COPY of a node's keep from its replay base, or from the state
-/// kept there when the log no longer follows the base, to everything its log
+/// Brings a COPY of a node's keep from a snapshot it set aside (which this
+/// build installs, or is held up on), else from its replay base, else from
+/// the state kept there when the log no longer follows the base, to everything its log
 /// has committed, by this build's rules, and answers where it started, how
 /// far it came and the state. It refuses a log that lacks an entry after the
 /// state it starts from (purged past it), and a copy this build is held up on.
@@ -149,8 +150,19 @@ pub async fn replay(keep: &Path) -> std::io::Result<(Option<u64>, u64, crate::pr
         .and_then(index_of)
         .filter(|base| purged.is_none_or(|purged| purged <= *base))
         .filter(|base| kept.is_some_and(|kept| *base <= kept));
-    let kept = match base {
-        Some(base) => {
+    let aside: Option<u64> = connection
+        .query_row("SELECT meta FROM set_aside", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .ok()
+        .and_then(|meta| {
+            serde_json::from_str::<openraft::type_config::alias::SnapshotMetaOf<Types>>(&meta).ok()
+        })
+        .and_then(|meta| meta.last_log_id)
+        .map(|id| id.index);
+    let kept = match (aside, base) {
+        (Some(aside), _) => Some(aside),
+        (None, Some(base)) => {
             connection
                 .execute(
                     "UPDATE kept SET applied = b.applied, membership = b.membership, state = b.state
@@ -160,7 +172,7 @@ pub async fn replay(keep: &Path) -> std::io::Result<(Option<u64>, u64, crate::pr
                 .map_err(std::io::Error::other)?;
             Some(base)
         }
-        None => kept,
+        (None, None) => kept,
     };
     drop(connection);
     if let Some(purged) = purged

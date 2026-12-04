@@ -157,8 +157,9 @@ impl Reach for Reached {
     /// came here; does not when it has no vmm for it, or holds it only built
     /// ahead or paused and has never let it run, and from then on starts its
     /// guest only while its own view still has it here; says nothing only
-    /// when it cannot tell (a vmm found paused after it started again, or a
-    /// start that does not end within [`LANDING`]).
+    /// when it cannot tell (before it knows the guests it holds after it
+    /// started again, a vmm found paused then, or a start under way that does
+    /// not end within [`STARTING_WAIT`](crate::work::runs::STARTING_WAIT)).
     async fn runs(
         &self,
         request: Request<crate::proto::RunsRequest>,
@@ -176,7 +177,7 @@ impl Reach for Reached {
                 Answer::Starting => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
             }
         };
-        Ok(Response::new(crate::proto::RunsAnswer { runs }))
+        Ok(Response::new(crate::proto::RunsAnswer { runs, view: None }))
     }
 
     async fn progress(

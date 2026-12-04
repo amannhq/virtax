@@ -1712,8 +1712,8 @@ impl Cluster for Real {
             Some(virtax_cluster::apply::Outcome::Done(_)) => Ok(()),
             Some(virtax_cluster::apply::Outcome::Refused(refusal)) => {
                 Err(match refusal.detail_type.as_str() {
-                    "virtax.control.RunsThere" => Unbrought::RunsThere,
-                    "virtax.control.NotArriving" => Unbrought::NotArriving,
+                    "virtax.cluster.RunsThere" => Unbrought::RunsThere,
+                    "virtax.cluster.NotArriving" => Unbrought::NotArriving,
                     _ => Unbrought::Refused(refusal.reason),
                 })
             }
