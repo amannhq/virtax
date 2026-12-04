@@ -14,15 +14,24 @@ use super::{Cluster, HeldRegion, Processes, Shared, lock};
 use crate::memory::Outcome;
 use crate::names::{MachineId, MemoryLayerName, RegionName};
 
-/// One region left over, and the layer of its own that holds its pages.
+/// One region left over, the layer of its own that holds its pages, and the
+/// attempt of the move it was made for: none in a file of a build before.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeftOver {
     pub region: RegionName,
     pub own: MemoryLayerName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<String>,
 }
 
 /// Every machine's regions left over here.
 pub type LeftOvers = BTreeMap<MachineId, Vec<LeftOver>>;
+
+/// The attempts whose regions a test has swept for left-overs right after
+/// they are made, before they are among those being received.
+#[cfg(test)]
+pub static SWEPT_WHEN_MADE: std::sync::Mutex<BTreeSet<String>> =
+    std::sync::Mutex::new(BTreeSet::new());
 
 /// Where the regions left over are kept: beside the file of what the worker
 /// holds.
@@ -81,10 +90,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// Keeps `region` of machine `id`'s let-go attempt as left over: it is
     /// removed once nothing maps it any more.
     pub(super) fn leave_over(&self, id: &MachineId, region: &HeldRegion) {
+        let attempt = lock(&self.expecting)
+            .get(id)
+            .map(|expected| expected.attempt.clone());
         let mut left = lock(&self.left_over);
         left.entry(id.clone()).or_default().push(LeftOver {
             region: region.name.clone(),
             own: region.own.clone(),
+            attempt,
         });
         self.keep_left_over(&left);
     }
@@ -101,6 +114,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             left.remove(id);
         }
         self.keep_left_over(&left);
+    }
+
+    /// Whether `left` was made for the attempt machine `id` is expected under
+    /// now: its pages are coming, so it is no one's left over yet, whatever
+    /// maps it so far.
+    fn current(&self, id: &MachineId, left: &LeftOver) -> bool {
+        left.attempt.as_ref().is_some_and(|attempt| {
+            lock(&self.expecting)
+                .get(id)
+                .is_some_and(|expected| expected.attempt == *attempt)
+        })
     }
 
     /// Removes region `left` of machine `id`, saying how many bytes of its
@@ -134,7 +158,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let Some(regions) = left.remove(id) else {
             return Ok(());
         };
-        let still: Vec<LeftOver> = regions
+        let (current, earlier): (Vec<LeftOver>, Vec<LeftOver>) = regions
+            .into_iter()
+            .partition(|region| self.current(id, region));
+        let still: Vec<LeftOver> = earlier
             .into_iter()
             .filter(|region| !matches!(self.remove_one(id, region), Removal::Removed))
             .collect();
@@ -144,8 +171,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .collect::<Vec<_>>()
             .join(", ");
         let any = !still.is_empty();
-        if any {
-            left.insert(id.clone(), still);
+        let kept: Vec<LeftOver> = current.into_iter().chain(still).collect();
+        if !kept.is_empty() {
+            left.insert(id.clone(), kept);
         }
         self.keep_left_over(&left);
         if any {
@@ -160,8 +188,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// machine: what the machine does since is not asked. A region a machine
     /// here holds, or one made for a machine on its way here, is never
     /// removed, even when it was left over under the same name once (the
-    /// module names regions afresh only while it stays loaded). Nothing is
-    /// done while the regions being received cannot be looked at at once.
+    /// module names regions afresh only while it stays loaded); nor is one
+    /// made for the attempt its machine is expected under now, which may not
+    /// be among those received yet. Nothing is done while the regions being
+    /// received cannot be looked at at once.
     pub(super) fn sweep_left_over(&self) {
         if lock(&self.left_over).is_empty() {
             return;
@@ -185,6 +215,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         for (id, regions) in left.iter_mut() {
             regions.retain(|region| {
                 ours.contains(&region.region)
+                    || self.current(id, region)
                     || !matches!(self.remove_one(id, region), Removal::Removed)
             });
         }

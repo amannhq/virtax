@@ -3620,6 +3620,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         for region in &made {
             self.leave_over(id, region);
         }
+        #[cfg(test)]
+        if lock(&self.expecting)
+            .get(id)
+            .is_some_and(|expected| lock(&left_over::SWEPT_WHEN_MADE).contains(&expected.attempt))
+        {
+            self.sweep_left_over();
+        }
         tracing::info!(%id, regions = made.len(), took_us = started.elapsed().as_micros(), "the regions for a coming machine's pages are made");
         let (prepared, told) = tokio::sync::watch::channel(None);
         self.receiving.lock().await.insert(
