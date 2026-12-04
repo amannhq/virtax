@@ -11,7 +11,9 @@ use crate::state::{DnsName, DnsRecord, HostName, RecordKind, View, Zone};
 const REFRESH: i32 = 3600;
 const RETRY: i32 = 600;
 const EXPIRE: i32 = 1_209_600;
-const NEGATIVE_TTL: u32 = 60;
+/// How long a resolver may keep a zone's "no such name" (or "no such kind"): the SOA's minimum and the TTL of
+/// the SOA a negative answer carries, whichever a resolver takes.
+const NEGATIVE_TTL: u32 = 5;
 const SOA_TTL: u32 = 300;
 const NS_TTL: u32 = 3600;
 const TXT_STRING: usize = 255;
@@ -23,7 +25,7 @@ pub struct Authority {
 
 pub struct Served {
     apex: LowerName,
-    soa: Record,
+    negative: Record,
     nodes: HashMap<LowerName, Node>,
     wildcards: HashMap<LowerName, Node>,
 }
@@ -108,6 +110,8 @@ impl Served {
                 NEGATIVE_TTL,
             )),
         );
+        let mut negative = soa.clone();
+        negative.ttl = NEGATIVE_TTL;
         let mut found: HashMap<Owner, Vec<Record>> = HashMap::new();
         let mut at_apex = vec![soa.clone()];
         for server in servers {
@@ -151,14 +155,15 @@ impl Served {
         }
         Ok(Self {
             apex,
-            soa,
+            negative,
             nodes,
             wildcards,
         })
     }
 
-    pub fn soa(&self) -> &Record {
-        &self.soa
+    /// The SOA a negative answer carries in its authority section.
+    pub fn negative(&self) -> &Record {
+        &self.negative
     }
 
     pub fn node(&self, name: &LowerName) -> Option<Node> {

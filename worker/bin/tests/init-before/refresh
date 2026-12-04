@@ -1,0 +1,14 @@
+#!/bin/sh
+# Makes this directory the .proto files of guest/init as release/before has them: the worker's tests answer as the
+# init of the build before with them. The pull request that moves release/before runs it.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(git -C "$here" rev-parse --show-toplevel)
+commit=$(cat "$root/release/before")
+rm -rf "$here/virtax"
+git -C "$root" ls-tree -r --name-only "$commit" guest/init/proto | grep '\.proto$' | while read -r file; do
+    copy="$here/${file#guest/init/proto/}"
+    mkdir -p "$(dirname "$copy")"
+    git -C "$root" show "$commit:$file" >"$copy"
+done
+echo "init-before: the protos of $commit"

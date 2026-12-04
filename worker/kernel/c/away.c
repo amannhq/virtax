@@ -148,6 +148,37 @@ bool virtax_fail_writeback(void)
 	return false;
 }
 
+/*
+ * Calls of the module (a write or a layer's fill) waiting for the away
+ * thread to make room: while any waits, the thread puts pages away at once,
+ * with no settling at the start of a lap and no rest between turns.
+ */
+static atomic_t virtax_away_writers = ATOMIC_INIT(0);
+/* Set when no slot was free; cleared by anything given back (virtax_away_freed). */
+static atomic_t virtax_away_full = ATOMIC_INIT(0);
+
+void virtax_away_found_full(void)
+{
+	atomic_set(&virtax_away_full, 1);
+}
+
+void virtax_away_writer_waits(void)
+{
+	atomic_inc(&virtax_away_writers);
+	virtax_away_kick();
+}
+
+void virtax_away_writer_done(void)
+{
+	atomic_dec(&virtax_away_writers);
+}
+
+/* Writers wait, and there is a slot to put a page away in. */
+bool virtax_away_hurried(void)
+{
+	return atomic_read(&virtax_away_writers) != 0 && !atomic_read(&virtax_away_full);
+}
+
 void virtax_away_kick(void)
 {
 	atomic_set(&virtax_away_kicked, 1);
@@ -162,6 +193,7 @@ void virtax_away_flush_soon(void)
 
 void virtax_away_freed(void)
 {
+	atomic_set(&virtax_away_full, 0);
 	atomic64_inc(&virtax_away_generation);
 	if (wq_has_sleeper(&virtax_away_room_queue))
 		wake_up_all(&virtax_away_room_queue);
@@ -206,10 +238,13 @@ static int virtax_away_loop(void *unused)
 			while (!kthread_should_stop() && time_before(jiffies, until)) {
 				wait_event_interruptible_timeout(virtax_away_work_queue,
 								 kthread_should_stop() ||
-									 atomic_read(&virtax_away_flushing),
+									 atomic_read(&virtax_away_flushing) ||
+									 virtax_away_hurried(),
 								 until - jiffies);
 				if (atomic_xchg(&virtax_away_flushing, 0))
 					virtax_away_flush();
+				if (virtax_away_hurried())
+					break;
 			}
 		} else if (virtax_away_listed()) {
 			wait_event_interruptible_timeout(virtax_away_work_queue,

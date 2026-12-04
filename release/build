@@ -29,9 +29,13 @@ trap 'rm -rf "$scratch"' EXIT
 
 mkdir -p "$out"
 cd "$repo"
+commit=$(git rev-parse HEAD)
+releases=${VIRTAX_RELEASES_URL:-https://storage.googleapis.com/virtax-releases}
 
 say "building release binaries"
-cargo build --release \
+# vx says the release and the commit it was built from (vx version); only the
+# cli crate reads these, so no other program's bytes change with them.
+VIRTAX_RELEASE=$version VIRTAX_COMMIT=$commit cargo build --release \
     --package virtax-control \
     --package virtax-console \
     --package virtax-worker \
@@ -179,6 +183,52 @@ fi
 install -m 0644 "$firmware_cache" "$guest_stage/firmware.fd"
 printf 'VIRTAX_GUEST_LIBRARY=%s\n' "$guest_library" >"$guest_stage/manifest"
 
+# What the guest's files are built from, and the files themselves, as one
+# digest each; then the guest is compared with the release before: the same
+# source must give the same files, and when the files differ the release says
+# why (guest_change in manifest.json).
+say "comparing the guest with the release before"
+guest_source=$("$repo/guest/init/try/source" "firmware $firmware_sha256")
+guest_files=$(cd "$guest_stage" && find . -type f ! -name manifest -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -d' ' -f1)
+before=${VIRTAX_RELEASE_BEFORE:-$(curl -fsS --retry 3 "$releases/releases/latest")} ||
+    { echo "release: cannot read $releases/releases/latest to compare the guest with the release before (VIRTAX_RELEASE_BEFORE names it, or none)" >&2; exit 1; }
+before_manifest=$scratch/before.json
+if [ "$before" = none ]; then
+    echo '{}' >"$before_manifest"
+else
+    curl -fsS --retry 3 -o "$before_manifest" "$releases/releases/$before/manifest.json" ||
+        { echo "release: cannot read the manifest of the release before, $before" >&2; exit 1; }
+fi
+before_commit=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("commit", ""))' "$before_manifest")
+changed=""
+if [ -n "$before_commit" ] && { git cat-file -e "$before_commit^{commit}" 2>/dev/null || git fetch --quiet --depth 1 origin "$before_commit" 2>/dev/null; }; then
+    # Word splitting on purpose: one path a word.
+    # shellcheck disable=SC2046
+    changed=$(git diff --name-only "$before_commit" "$commit" -- $("$repo/guest/init/try/source" --paths) | paste -sd ' ' -)
+fi
+guest_change=$(python3 - "$before" "$before_manifest" "$guest_source" "$guest_files" "$guest_library" "$changed" <<'PYTHON'
+import json, sys
+before, manifest, source, files, library, changed = sys.argv[1:]
+was = json.load(open(manifest))
+if before == "none":
+    print("no release before is compared")
+elif "guest_files" not in was:
+    if was.get("guest_library") == library:
+        print("the same library as %s, which names no guest files" % before)
+    else:
+        print("%s was built before its guest was built the same on any builder (library %s, now %s)" % (before, was.get("guest_library", "?")[:16], library[:16]))
+elif was["guest_files"] == files:
+    print("none: the guest's files are those of %s" % before)
+elif was.get("guest_source") == source:
+    sys.exit("release: the guest's files differ from %s's though they are built from the same source (%s): the guest is not built the same on every builder" % (before, source[:16]))
+elif changed:
+    print("its source changed since %s: %s" % (before, changed))
+else:
+    print("its source changed since %s (%s, now %s)" % (before, was.get("guest_source", "?")[:16], source[:16]))
+PYTHON
+)
+say "guest: $guest_change"
+
 say "packaging virtax-guest-x86_64.tar.gz"
 tar -C "$guest_stage" -czf "$out/virtax-guest-x86_64.tar.gz" .
 
@@ -196,15 +246,25 @@ say "packaging virtax-sdk (Rust)"
 "$here/build-rust-sdk" "$version"
 
 say "writing manifest.json and SHA256SUMS"
-kernel_list=$(printf '"%s", ' "${kernel_releases[@]}")
-cat >"$out/manifest.json" <<MANIFEST
-{
-  "version": "$version",
-  "kernel_release": "${kernel_releases[0]}",
-  "kernel_releases": [${kernel_list%, }],
-  "guest_library": "$guest_library"
+python3 - "$out/manifest.json" "$version" "$commit" "$("$repo/release/cluster-build" "$repo/cluster")" \
+    "$guest_library" "$guest_source" "$guest_files" "$guest_change" "${kernel_releases[@]}" <<'PYTHON'
+import json, sys
+path, version, commit, cluster, library, source, files, change, *kernels = sys.argv[1:]
+manifest = {
+    "version": version,
+    "commit": commit,
+    "cluster": cluster,
+    "kernel_release": kernels[0],
+    "kernel_releases": kernels,
+    "guest_library": library,
+    "guest_source": source,
+    "guest_files": files,
+    "guest_change": change,
 }
-MANIFEST
+with open(path, "w") as f:
+    json.dump(manifest, f, indent=2)
+    f.write("\n")
+PYTHON
 
 (
     cd "$out"

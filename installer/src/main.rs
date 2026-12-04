@@ -10,6 +10,8 @@ mod spec;
 mod ssh;
 mod state;
 #[cfg(test)]
+mod stubs;
+#[cfg(test)]
 mod tests;
 mod up;
 

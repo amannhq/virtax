@@ -13,6 +13,9 @@
 #   rollout roll SHA NODE...     roll nodes onto SHA (worker-0, worker-1,
 #                                control, ingress, or all)
 #   rollout back SHA NODE...     the same, onto an earlier staged SHA
+#                                (a roll or a back holds staging's lock,
+#                                ctl-0:/var/tmp/virtax-staging.lock.d, while
+#                                it runs, and refuses while another holds it)
 #   rollout step SHA HOST CALL   one call of a roll's plan on one host, to go
 #                                on with a roll from where it stopped
 #   rollout check SHA WORKER stay|moves|still|ends   a first-check on WORKER
@@ -40,6 +43,14 @@
 #               needed), each move's path and hold printed. A worker that fails stays
 #               drained on its old programs; one that does not drain is
 #               undrained, and no machine is ever stopped.
+#   --cross-build  with --one-by-one (roll only; ours on staging, never a
+#               client's): once the first worker is rolled, first-checked and
+#               undrained, run SHA's worker/try/move-cross-build between it
+#               and the other worker (still on release/before's build), with
+#               control's vx; PASS goes on, FAIL rolls the first worker back
+#               onto release/before's build one by one and stops, REFUSED
+#               stops and puts nothing back. It restarts a worker's program
+#               under its own test machines (see that script)
 #   --through-points  go on with a roll one by one although the two builds'
 #               guest assets differ (moves between them go through a point)
 #   --put-away  roll workers whose [own] sets put_away (refused without it):
@@ -75,9 +86,10 @@ ingress_card=eno2.2063
 ingress_addresses="10.20.63.11/32 10.20.63.100/32"
 firmware_url=https://github.com/cloud-hypervisor/edk2/releases/download/ch-97eeb7b09/CLOUDHV.fd
 firmware_sha256=dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624
+releases_url=${VIRTAX_RELEASES_URL:-https://storage.googleapis.com/virtax-releases}
 programs=(virtax-worker virtax-vmm virtax-control virtax-console virtax-ingress vx)
 
-dry_run="" module="" beside="" one_by_one="" through_points="" put_away="" reuse_file=""
+dry_run="" module="" beside="" one_by_one="" through_points="" put_away="" reuse_file="" cross_build=""
 own_keys=()
 given=()
 for argument in "$@"; do
@@ -87,6 +99,7 @@ for argument in "$@"; do
     --beside) beside=1 ;;
     --one-by-one) one_by_one=1 ;;
     --through-points) through_points=1 ;;
+    --cross-build) cross_build=1 ;;
     --put-away) put_away=1 ;;
     --reuse-file) reuse_file=1 ;;
     --unset=*) own_keys+=("${argument#--unset=}=") ;;
@@ -99,6 +112,39 @@ set -- "${given[@]}"
 
 say() { printf 'rollout %s: %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 fail() { printf 'rollout: %s\n' "$*" >&2; exit 1; }
+
+# One user of staging at a time: a roll holds the lock the nightly's runner takes (a directory on the control
+# host with an owner file) for as long as it runs, and refuses while someone else holds it. A roll this one
+# starts (a back after a failed roll one by one) runs under the same lock.
+staging_lock=/var/tmp/virtax-staging.lock.d
+staging_owner=""
+# shellcheck disable=SC2029 # the lock's path and owner are put into the command here, on purpose
+lock_staging() {
+    local verb=$1 sha=$2 said
+    if [ -n "${ROLLOUT_STAGING_OWNER:-}" ]; then
+        said=$(ssh "$control_host" "cat $staging_lock/owner 2>/dev/null") || said=""
+        [ "$said" = "$ROLLOUT_STAGING_OWNER" ] && return 0
+    fi
+    staging_owner="rollout $verb ${sha:0:12} by $(id -un)@$(hostname) since $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    if ! ssh "$control_host" "mkdir $staging_lock 2>/dev/null && printf '%s\n' $(printf %q "$staging_owner") >$staging_lock/owner"; then
+        said=$(ssh "$control_host" "cat $staging_lock/owner 2>/dev/null") || said=""
+        staging_owner=""
+        fail "staging is in use, the roll waits for it: $control_host:$staging_lock is held by ${said:-an owner that says nothing}"
+    fi
+    export ROLLOUT_STAGING_OWNER=$staging_owner
+    trap unlock_staging EXIT
+    say "staging's lock is taken: $staging_owner"
+}
+# shellcheck disable=SC2029 # the lock's path and owner are put into the command here, on purpose
+unlock_staging() {
+    [ -n "$staging_owner" ] || return 0
+    if ssh "$control_host" "[ \"\$(cat $staging_lock/owner 2>/dev/null)\" = $(printf %q "$staging_owner") ] && rm -rf $staging_lock"; then
+        say "staging's lock is given back"
+    else
+        echo "rollout: staging's lock $control_host:$staging_lock is not ours any more or could not be given back" >&2
+    fi
+    staging_owner=""
+}
 usage() { sed -n '2,/^set /p' "$0" | grep '^#' | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 full_sha() {
@@ -127,6 +173,26 @@ kernel_tree() {
     flock -u 8
     [ "$(cat "$tree/linux/include/config/kernel.release")" = "$release" ] || fail "$tree is not kernel $release"
     printf '%s %s\n' "$tree/linux" "$release"
+}
+
+# How a build's guest compares with the newest release's (its manifest.json):
+# one line for the build's manifest.
+guest_against_release() {
+    local source=$1 files=$2 latest manifest
+    latest=$(curl -fsS --retry 2 "$releases_url/releases/latest" 2>/dev/null) || { echo "unknown: $releases_url cannot be read"; return; }
+    manifest=$(curl -fsS --retry 2 "$releases_url/releases/$latest/manifest.json" 2>/dev/null) || { echo "unknown: no manifest.json for $latest"; return; }
+    python3 - "$latest" "$source" "$files" "$manifest" <<'PYTHON'
+import json, sys
+latest, source, files, manifest = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4])
+if "guest_files" not in manifest:
+    print("other than %s's, which was built before its guest was built the same on any builder" % latest)
+elif manifest["guest_files"] == files:
+    print("the same files as %s" % latest)
+elif manifest.get("guest_source") == source:
+    print("NOT THE SAME FILES as %s though built from the same source: the guest is not built the same here as there" % latest)
+else:
+    print("other than %s's: its source differs" % latest)
+PYTHON
 }
 
 build_now() {
@@ -210,6 +276,18 @@ PYTHON
         mv "$home/cache/firmware.fd.part" "$home/cache/firmware.fd"
     fi
     install -m 0644 "$home/cache/firmware.fd" "$out.part/firmware.fd"
+    # The guest as a release digests it (release/build): what it is built from
+    # and its files (bzImage, firmware.fd, assets/), so a build is compared
+    # with the newest release; a SHA from before guest/init/try/source has none.
+    local guest_source="" guest_files="" guest_release=""
+    if [ -x "$src/guest/init/try/source" ]; then
+        guest_source=$("$src/guest/init/try/source" "firmware $firmware_sha256")
+        guest_files=$(cd "$out.part" && { find assets -type f; echo firmware.fd; echo bzImage; } | LC_ALL=C sort |
+            while read -r file; do
+                case "$file" in bzImage) printf '%s  bzImage\n' "$(sha256sum <guest-bzImage | cut -d' ' -f1)" ;; *) sha256sum "$file" ;; esac
+            done | sha256sum | cut -d' ' -f1)
+        guest_release=$(guest_against_release "$guest_source" "$guest_files")
+    fi
     {
         echo "sha=$sha"
         echo "built=$(date -u +%FT%TZ)"
@@ -221,6 +299,9 @@ PYTHON
         [ -z "$rules" ] || echo "rules=$rules"
         [ -z "$abi" ] || echo "abi=$abi"
         [ -z "$abis" ] || echo "abis=$abis"
+        [ -z "$guest_source" ] || echo "guest_source=$guest_source"
+        [ -z "$guest_files" ] || echo "guest_files=$guest_files"
+        [ -z "$guest_release" ] || echo "guest_release=$guest_release"
     } >"$out.part/manifest"
     (cd "$out.part" && find . -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum >SHA256SUMS)
     rm -rf "$out" && mv "$out.part" "$out"
@@ -1127,7 +1208,7 @@ on() {
     if [ -n "$dry_run" ]; then
         printf '  on %-9s %s\n' "$host:" "$call"
     else
-        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight worker_down worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
+        ssh "$host" "sudo bash -s" <<<"$(declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight worker_down module_holds worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight); $call"
     fi
 }
 
@@ -1207,15 +1288,13 @@ worker_preflight() {
     argv=$(systemctl show -p ExecStart --value "virtax-storage-$host" | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//')
     file=$(grep -o -- '--config [^ ]*' <<<"$argv" | cut -d' ' -f2)
     [ -z "$file" ] || config_checked "$host storage server $file" "$new/virtax-worker" check-config --config "$file" --as storage || exit 1
-    if [ -n "$module" ]; then
-        local regions
-        regions=$(python3 -c '
-import fcntl, os, struct
-fd = os.open("/dev/virtax-control", os.O_RDWR)
-buf = bytearray(40)
-fcntl.ioctl(fd, (3 << 30) | (40 << 16) | (ord("x") << 8) | 12, buf, True)
-print(struct.unpack("<5Q", buf)[4])')
-        [ "$regions" = 0 ] || { echo "the host module on $host holds $regions regions: it is not swapped" >&2; exit 1; }
+    # A module change unloads the module: before anything is stopped or
+    # replaced, it must hold nothing (the look on the host, else the
+    # build's). Refused here, nothing has changed.
+    if [ -n "$module" ] && ! cmp -s "$new/virtax_host.ko" "$node_dir/bin/virtax_host.ko"; then
+        local look=$node_dir/bin/virtax-module-look
+        [ -x "$look" ] || look=$new/virtax-module-look
+        module_holds "$look" || { echo "REFUSED on $host: its host module would be unloaded and holds what is above; nothing is changed" >&2; exit 1; }
     fi
     echo "preflight on $host: $new verifies; libraries kept: $(cd "$node_dir/bin/assets/init" && ls -d [0-9a-f]* | cut -c1-12 | tr '\n' ' ')"
 }
@@ -1231,7 +1310,7 @@ worker_plan() {
     printf '  %s: virtax-worker %s -> %s (storage server and worker), virtax-vmm %s -> %s\n' "$host" \
         "$([ "$pid" != 0 ] && short "/proc/$pid/exe" || short "$bin/virtax-worker")" "$(short "$new/virtax-worker")" "$(short "$bin/virtax-vmm")" "$(short "$new/virtax-vmm")"
     printf '  %s: module %s srcversion %s -> %s srcversion %s%s\n' "$host" "$(short "$bin/virtax_host.ko")" "$(cat /sys/module/virtax_host/srcversion 2>/dev/null)" \
-        "$(short "$new/virtax_host.ko")" "$(sed -n 's/^srcversion=//p' "$new/manifest")" "$(if cmp -s "$new/virtax_host.ko" "$bin/virtax_host.ko"; then echo ' (the same: not touched)'; elif [ -n "$module" ]; then echo ' (swapped: rmmod, insmod)'; else echo ' (NOT swapped: no --module)'; fi)"
+        "$(short "$new/virtax_host.ko")" "$(sed -n 's/^srcversion=//p' "$new/manifest")" "$(if cmp -s "$new/virtax_host.ko" "$bin/virtax_host.ko"; then echo ' (the same: not touched)'; elif [ -n "$module" ]; then echo ' (swapped: only if it holds nothing, then rmmod, insmod)'; else echo ' (NOT swapped: no --module)'; fi)"
     printf '  %s: --library %s -> %s; worker unit stop timeout %s -> 1min\n' "$host" \
         "$(systemctl show -p ExecStart --value "virtax-worker-$host" | grep -o -- '--library [0-9a-f]*' | cut -d' ' -f2 | cut -c1-12)" \
         "$(sed -n 's/^library=//p' "$new/manifest" | cut -c1-12)" "$(systemctl show -p TimeoutStopUSec --value "virtax-worker-$host")"
@@ -1327,6 +1406,29 @@ print(struct.unpack("<5Q", buf)[4])' 2>/dev/null || echo 0)
     echo "$host is down: both units stopped, no vmm left; the units are kept in $keep"
 }
 
+# On a worker: what the loaded host module holds, as the virtax-module-look
+# LOOK says it with `held` (one line of JSON), or, with no LOOK, as control
+# ioctl 12 itself answers; 0 when it holds nothing a module change could lose
+# (put_away, regions and layers all 0), 1 when it holds something, 2 when it
+# cannot be told. `held` (ioctl 12) is the same since ABI 1, so a look of any
+# build tells any loaded module's.
+module_holds() {
+    local look=$1 held
+    if [ -x "$look" ]; then
+        held=$("$look" held 2>&1) || { echo "$look held failed: ${held:0:300}"; return 2; }
+    else
+        held=$(python3 -c '
+import fcntl, json, os, struct
+fd = os.open("/dev/virtax-control", os.O_RDWR)
+buf = bytearray(40)
+fcntl.ioctl(fd, (3 << 30) | (40 << 16) | (ord("x") << 8) | 12, buf, True)
+in_memory, put_away, room, layers, regions = struct.unpack("<5Q", buf)
+print(json.dumps({"in_memory": in_memory, "put_away": put_away, "room": room, "layers": layers, "regions": regions}))' 2>&1) || { echo "the host module's held does not read: ${held:0:300}"; return 2; }
+    fi
+    echo "the host module holds: $held"
+    python3 -c 'import json, sys; held = json.loads(sys.argv[1]); sys.exit(0 if (held["put_away"], held["regions"], held["layers"]) == (0, 0, 0) else 1)' "$held"
+}
+
 worker_swap() {
     local host=$1 node_dir=$2 sha=$3 module=$4
     shift 4
@@ -1358,6 +1460,17 @@ worker_swap() {
     (cd "$bin/assets/init" && find . -maxdepth 1 -name '[0-9a-f]*' -exec cp -a --update=none {} "$bin/assets.new/init/" \;)
     rm -rf "$bin/assets.old" && mv "$bin/assets" "$bin/assets.old" && mv "$bin/assets.new" "$bin/assets" && rm -rf "$bin/assets.old"
     if [ -n "$module" ] && ! cmp -s "$new/virtax_host.ko" "$bin/virtax_host.ko"; then
+        # Nothing held may be lost to the unload: a layer not yet in the pool
+        # or a page put away. Anything held stops the change here: the old
+        # programs run again (the module is not touched), and a drained
+        # worker stays drained for a person to look at.
+        local holds=0
+        module_holds "$bin/virtax-module-look" || holds=$?
+        if [ "$holds" != 0 ]; then
+            echo "REFUSED on $host: the host module is not unloaded (above); its old programs are put back and started again, no vmm signalled, and the worker stays as it was left (drained, if it was), for a person" >&2
+            worker_restore "$host" "$node_dir" "$sha" quiet >&2 || echo "putting $host's old programs back failed too (above)" >&2
+            exit 1
+        fi
         rmmod virtax_host
         install -m 0644 "$new/virtax_host.ko" "$bin/virtax_host.ko"
         insmod "$bin/virtax_host.ko"
@@ -1510,9 +1623,11 @@ worker_up() {
 }
 
 # Puts back what worker_swap replaced (the programs, and the module when it
-# was swapped) and starts the units again with the arguments they had.
+# was swapped) and starts the units again with the arguments they had. Any
+# vmm left is sent TERM first, unless QUIET (a refused swap's put-back, which
+# signals nothing).
 worker_restore() {
-    local host=$1 node_dir=$2 sha=$3
+    local host=$1 node_dir=$2 sha=$3 quiet=${4:-}
     set -euo pipefail
     local bin=$node_dir/bin kept
     kept=$(find "$bin" -maxdepth 1 -name "before-$sha-*" -type d | sort | tail -n 1)
@@ -1520,12 +1635,16 @@ worker_restore() {
     systemctl stop "virtax-worker-$host" 2>/dev/null || :
     systemctl stop "virtax-storage-$host" 2>/dev/null || :
     local name pid
-    for pid in $(pids_named virtax-vmm); do kill -TERM "$pid" 2>/dev/null || :; done
+    if [ -z "$quiet" ]; then
+        for pid in $(pids_named virtax-vmm); do kill -TERM "$pid" 2>/dev/null || :; done
+    fi
     for name in virtax-worker virtax-vmm guest-bzImage firmware.fd; do
         cp -a "$kept/$name" "$bin/$name.restore" && mv "$bin/$name.restore" "$bin/$name"
     done
     [ ! -e "$kept/node.toml" ] || cp -a "$kept/node.toml" "$node_dir/run/$host/worker/node.toml"
     if ! cmp -s "$kept/virtax_host.ko" "$bin/virtax_host.ko"; then
+        # A put-back is never refused: what the module holds is only said.
+        module_holds "$bin/virtax-module-look" || echo "putting $host's module back with that held (above)"
         rmmod virtax_host
         cp -a "$kept/virtax_host.ko" "$bin/virtax_host.ko"
         insmod "$bin/virtax_host.ko"
@@ -2192,7 +2311,7 @@ roll() {
             ssh "$control_host" "sudo bash -s" <<<"$(declare -f pids_named); for name in virtax-control virtax-console virtax-ingress; do pid=\$(pids_named \$name | tail -n 1); printf '  ctl-0: %s %s -> %s, same command line, directory, user and environment\n' \$name \"\$(sha256sum /proc/\$pid/exe | cut -c1-12)\" \"\$(sha256sum /var/tmp/virtax-$sha/\$name | cut -c1-12)\"; done"
         fi
         printf '\n----- the host functions each call below runs, as root over ssh -----\n'
-        declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight worker_down worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight
+        declare -f pids_named made_anew started_as keep_copied serving own_set unit_started config_checked program_checked worker_preflight worker_down module_holds worker_swap worker_up worker_restore program_roll program_down program_up program_restore ingress_preflight
         printf '\n----- and on ctl-0, as its user, each first-check step -----\n'
         declare -f fc_remote
         printf '\n----- the calls, in order -----\n'
@@ -2550,6 +2669,11 @@ roll_one_by_one() {
     before_sha=$(worker_runs "${rolling[0]:-${workers[0]}}")
     before_sha=${before_sha:-$control_vx}
     [ ${#rolling[@]} -eq 0 ] || assets_check "$sha" "${workers[@]}"
+    if [ -n "$cross_build" ]; then
+        [ "$verb" = roll ] || fail "--cross-build is for a roll, not a $verb"
+        [ ${#rolling[@]} -ge 1 ] || fail "--cross-build needs a worker to roll"
+        cross_build_ready "$sha"
+    fi
     # Every node's configuration is read by its staged program before the
     # first drain, so that no node is left unable to start halfway through.
     for node in "${nodes[@]}"; do
@@ -2604,7 +2728,8 @@ roll_one_by_one() {
             rm -f /tmp/rollout-drained-$$
             [ -n "$proven" ] || undrain_and_stop "$sha" "$worker" "control records $worker as drained but the node or control's record still holds something (above)"
         fi
-        on "$worker" "worker_preflight $worker $node_dir $sha module$(own_args)"
+        on "$worker" "worker_preflight $worker $node_dir $sha module$(own_args)" ||
+            fail "$worker's preflight refused (above): nothing of it is changed, and it STAYS DRAINED; once it is looked at: vx node undrain $worker"
         figures_before=""
         [ -n "$dry_run" ] || figures_before=$(figures "$sha" "$worker")
         if ! on "$worker" "worker_down $worker $node_dir $sha drained; worker_swap $worker $node_dir $sha module$(own_args); worker_up $worker $node_dir $sha new || { worker_restore $worker $node_dir $sha; exit 1; }"; then
@@ -2641,6 +2766,7 @@ roll_one_by_one() {
         [ "$moves" = moves ] || say "the first-check on $worker neither moves its machine nor hibernates and wakes it: the other workers do not hold ${sha:0:12}'s init library yet"
         first_check "$sha" "$worker" "$moves" || fail "the first-check on $worker failed: $worker runs ${sha:0:12} and serves; nothing more is rolled"
         end_check "$sha" "$worker" || fail "the end-check on $worker failed: $worker runs ${sha:0:12} and serves; nothing more is rolled"
+        [ -z "$cross_build" ] || [ ${#done_workers[@]} -ne 1 ] || cross_build_gate "$sha" "$worker"
     done
     local with_control="" with_ingress=""
     for node in "${nodes[@]}"; do case "$node" in control) with_control=1 ;; ingress) with_ingress=1 ;; esac; done
@@ -2717,6 +2843,77 @@ roll_one_by_one() {
     before_line "$sha" "$before_sha"
 }
 
+# The cross-build gate's checkout: SHA's worker/try and release/ in a new
+# directory (the build checkout is left alone), and a vx there that runs
+# control's vx on the control host. Prints the directory.
+cross_build_checkout() {
+    local sha=$1 gate
+    gate=$(mktemp -d /tmp/rollout-cross-build.XXXXXX)
+    git -C "$src" archive "$sha" worker/try release | tar -x -C "$gate"
+    # Expanded here on purpose: the host and the build; \$ is the wrapper's.
+    cat >"$gate/vx" <<WRAPPER
+#!/bin/bash
+exec ssh $control_host "source ~/virtax-env >/dev/null 2>&1; /var/tmp/virtax-${control_vx:-$sha}/vx \$(printf '%q ' "\$@")"
+WRAPPER
+    chmod +x "$gate/vx"
+    printf '%s\n' "$gate"
+}
+
+# Before a roll with --cross-build drains anything: SHA has the gate, and
+# release/before names a build staged on every worker to roll back onto.
+cross_build_ready() {
+    local sha=$1 gate before host
+    gate=$(cross_build_checkout "$sha")
+    [ -x "$gate/worker/try/move-cross-build" ] || fail "--cross-build: ${sha:0:12} has no worker/try/move-cross-build"
+    before=$(head -n 1 "$gate/release/before" 2>/dev/null | tr -d '[:space:]')
+    rm -rf "${gate:?}"
+    [ -n "$before" ] || fail "--cross-build: ${sha:0:12}'s release/before names no build to roll a failed worker back onto"
+    [ "$before" != "$sha" ] || fail "--cross-build: release/before names ${sha:0:12} itself"
+    for host in "${workers[@]}"; do
+        ssh "$host" "cd /var/tmp/virtax-$before 2>/dev/null && sha256sum --check --quiet SHA256SUMS" ||
+            fail "--cross-build: release/before's ${before:0:12} is not staged on $host: rollout stage $before"
+    done
+    say "--cross-build: after the first worker, worker/try/move-cross-build of ${sha:0:12} against release/before's ${before:0:12}"
+}
+
+# The cross-build gate after ROLLED, the first worker rolled: PASS goes on;
+# FAIL rolls ROLLED back onto release/before's build one by one and stops;
+# REFUSED, or any other end, stops with nothing put back.
+cross_build_gate() {
+    local sha=$1 rolled=$2 other="" host gate before code=0 flags=()
+    for host in "${workers[@]}"; do [ "$host" = "$rolled" ] || other=$host; done
+    gate=$(cross_build_checkout "$sha")
+    before=$(head -n 1 "$gate/release/before" | tr -d '[:space:]')
+    if [ -n "$dry_run" ]; then
+        printf '  the cross-build gate: VX=<vx of control on %s>%s worker/try/move-cross-build %s %s %s (from %s'"'"'s checkout)\n' \
+            "$control_host" "${through_points:+ XBUILD_POINTS=ok}" "$sha" "$rolled" "$other" "${sha:0:12}"
+        printf '  FAIL: rollout back %s %s --one-by-one, then stop; REFUSED: stop, nothing put back\n' "$before" "$rolled"
+        rm -rf "${gate:?}"
+        return 0
+    fi
+    say "--- the cross-build gate: $rolled on ${sha:0:12}, $other on release/before's ${before:0:12}"
+    if (cd "$gate" && VX="$gate/vx" XBUILD_POINTS="${through_points:+ok}" worker/try/move-cross-build "$sha" "$rolled" "$other"); then
+        code=0
+    else
+        code=$?
+    fi
+    rm -rf "${gate:?}"
+    case "$code" in
+    0) say "the cross-build gate: PASS; the roll goes on" ;;
+    1)
+        say "the cross-build gate: FAIL: $rolled is rolled back onto release/before's ${before:0:12} one by one"
+        [ -z "$beside" ] || flags+=(--beside)
+        [ -z "$through_points" ] || flags+=(--through-points)
+        [ -z "$put_away" ] || flags+=(--put-away --reuse-file)
+        "$0" back "$before" "$rolled" --one-by-one "${flags[@]}" ||
+            fail "the cross-build gate FAILED and $rolled could NOT be rolled back onto ${before:0:12} (above): nothing more is rolled"
+        fail "the cross-build gate FAILED (above): $rolled is back on release/before's ${before:0:12}; nothing more is rolled"
+        ;;
+    2) fail "the cross-build gate REFUSED (above): nothing more is rolled and nothing is put back; $rolled runs ${sha:0:12} and serves" ;;
+    *) fail "the cross-build gate ended with code $code (above): nothing more is rolled and nothing is put back; $rolled runs ${sha:0:12} and serves" ;;
+    esac
+}
+
 # Runs one call of a roll's plan (as --dry-run prints them) on one host, to
 # go on with a roll from where it stopped.
 step() {
@@ -2748,6 +2945,8 @@ status) shift; status "$@" ;;
 drained) [ $# -eq 2 ] || usage; drained "$2" ;;
 verify) [ $# -ge 2 ] || usage; sha=$(full_sha "$2"); shift 2; verify "$sha" "$@" ;;
 roll | back)
+    [ $# -ge 2 ] || usage
+    [ -n "$dry_run" ] || lock_staging "$1" "$(full_sha "$2")"
     if [ -n "$one_by_one" ]; then
         [ $# -ge 3 ] || usage
         verb=$1
@@ -2755,6 +2954,7 @@ roll | back)
         shift 2
         roll_one_by_one "$verb" "$sha" "$@"
     else
+        [ -z "$cross_build" ] || fail "--cross-build is only for a roll --one-by-one"
         roll "$@"
     fi
     ;;

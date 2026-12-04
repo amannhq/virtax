@@ -596,13 +596,9 @@ mod watched {
             );
         }
         let wanted = libc::c_int::try_from(super::WATCH_DELACK_MAX.as_micros()).unwrap();
-        let taken_here =
-            super::set_int(&stream, libc::IPPROTO_TCP, delack_max, wanted).is_ok();
+        let taken_here = super::set_int(&stream, libc::IPPROTO_TCP, delack_max, wanted).is_ok();
         for socket in [&stream, &taken] {
-            if taken_here
-                && let Some(cap) =
-                    super::get_int(socket, libc::IPPROTO_TCP, delack_max)
-            {
+            if taken_here && let Some(cap) = super::get_int(socket, libc::IPPROTO_TCP, delack_max) {
                 let cap = u128::try_from(cap).unwrap();
                 assert!(
                     cap >= super::WATCH_DELACK_MAX.as_micros()

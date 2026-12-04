@@ -1784,3 +1784,176 @@ fn a_batch_whose_write_back_fails_loses_nothing_and_its_pages_go_back_into_memor
     );
     stop_putting_away(&control);
 }
+
+/// Laying with write() into a worker at its keep: the away thread makes the
+/// room, its write-backs one batch ahead, and the laying's rate is printed.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn laying_at_keep_goes_at_the_away_threads_rate() {
+    const REGION: u64 = 256 * MIB / PAGE;
+    const CHUNK: u64 = 256;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("laying-rate", 512 * MIB);
+    let away = put_away(&control, &file, 32 * MIB);
+    let (busy, busy_mapping) = mapped(
+        &control,
+        32 * MIB / PAGE,
+        &[],
+        &format!("laying-rate-busy-{run}"),
+    );
+    for index in 0..32 * MIB / PAGE {
+        fill(&busy_mapping, 50, index);
+    }
+    let destination = control
+        .create(Bytes(REGION * PAGE), &[], &own())
+        .unwrap()
+        .unwrap();
+    let name = memory(&format!("laying-rate-{run}"));
+    control
+        .map(&destination.name, &name, Bytes(0))
+        .unwrap()
+        .unwrap();
+    // Made beforehand: in a debug build, making the pattern takes longer
+    // than laying it.
+    let data: Vec<u8> = (0..REGION).flat_map(|index| pattern(51, index)).collect();
+    let started = Instant::now();
+    for chunk in (0..REGION).step_by(CHUNK as usize) {
+        let from = usize::try_from(chunk * PAGE).unwrap();
+        let bytes = &data[from..from + usize::try_from(CHUNK * PAGE).unwrap()];
+        assert_eq!(
+            control
+                .write(&destination.name, Bytes(chunk * PAGE), bytes)
+                .unwrap(),
+            Ok(Bytes(CHUNK * PAGE)),
+            "chunk {chunk} is laid"
+        );
+    }
+    let took = started.elapsed();
+    let now = held(&control);
+    println!(
+        "virtax-try: 256 MiB laid with write() at a keep of 32 MiB in {:.0} ms: {:.0} MiB/s ({} MiB put away)",
+        took.as_secs_f64() * 1000.0,
+        256.0 / took.as_secs_f64(),
+        now.put_away.0 / MIB
+    );
+    let mapping = Mapping::of(Memory::take(&name).unwrap().unwrap());
+    assert_eq!(whole(&mapping, 51, REGION), 0, "every page reads as laid");
+    drop(mapping);
+    assert_eq!(
+        control.remove(&destination.name).unwrap(),
+        Ok(destination.name.clone())
+    );
+    removed(&control, vec![(busy, busy_mapping)]);
+    drop(away);
+    assert_eq!(
+        held(&control).put_away,
+        Bytes(0),
+        "nothing is left put away"
+    );
+    stop_putting_away(&control);
+}
+
+/// Reads of a region most of whose pages are put away: through the module's
+/// read() (as a move reads), out through the storage device (as a save and a
+/// hibernation do), and the put-away file itself read in order with
+/// O_DIRECT, for what the disk gives; each rate is printed.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn reads_of_pages_put_away_go_at_the_files_rate() {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    const REGION: u64 = 256 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let storage = Storage::open().unwrap();
+    let file = File::made("read-rate", 512 * MIB);
+    let (region, mapping) = mapped(&control, REGION, &[], &format!("read-rate-{run}"));
+    for index in 0..REGION {
+        fill(&mapping, 60, index);
+    }
+    let region = freeze(&control, &region);
+    let frozen = frozen_layer(&region);
+    let away = put_away(&control, &file, 16 * MIB);
+    let now = settled(&control, |held| held.put_away.0 >= 224 * MIB);
+    assert!(
+        now.put_away.0 >= 224 * MIB,
+        "most pages are put away: {now:?}"
+    );
+    let mut seen = vec![0u8; (REGION * PAGE) as usize];
+    let started = Instant::now();
+    control
+        .read(
+            &region.name,
+            Pages {
+                from: Bytes(0),
+                size: Bytes(REGION * PAGE),
+            },
+            &mut seen,
+        )
+        .unwrap()
+        .unwrap();
+    let through_read = started.elapsed();
+    let wrong = seen
+        .chunks(PAGE as usize)
+        .enumerate()
+        .filter(|(index, page)| !reads_as(page, 60, *index as u64))
+        .count();
+    assert_eq!(wrong, 0, "every page reads as written through read()");
+    let started = Instant::now();
+    let out = read_out(&storage, &frozen);
+    let through_storage = started.elapsed();
+    assert_eq!(out.len() as u64, REGION, "every page goes out");
+    let mut direct = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&file.0)
+        .unwrap();
+    const CHUNK: usize = 1 << 20;
+    // SAFETY: a fresh private anonymous mapping, page-aligned as O_DIRECT needs, unmapped below.
+    let buffer = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            CHUNK,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(buffer, libc::MAP_FAILED);
+    // SAFETY: the mapping made above, CHUNK bytes, alive until unmapped below.
+    let chunk = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), CHUNK) };
+    let started = Instant::now();
+    let mut read = 0u64;
+    while read < REGION * PAGE {
+        let got = direct.read(chunk).unwrap();
+        if got == 0 {
+            break;
+        }
+        read += got as u64;
+    }
+    let sequential = started.elapsed();
+    // SAFETY: the mapping made above.
+    unsafe { libc::munmap(buffer, CHUNK) };
+    let rate = |took: Duration| 256.0 / took.as_secs_f64();
+    println!(
+        "virtax-try: 256 MiB with {} MiB put away read: through read() {:.0} ms ({:.0} MiB/s); out through the storage device {:.0} ms ({:.0} MiB/s); the file in order with O_DIRECT {:.0} ms ({:.0} MiB/s)",
+        now.put_away.0 / MIB,
+        through_read.as_secs_f64() * 1000.0,
+        rate(through_read),
+        through_storage.as_secs_f64() * 1000.0,
+        rate(through_storage),
+        sequential.as_secs_f64() * 1000.0,
+        rate(sequential)
+    );
+    removed(&control, vec![(region, mapping)]);
+    forgotten(&control, [&frozen]);
+    drop(away);
+    assert_eq!(
+        held(&control).put_away,
+        Bytes(0),
+        "nothing is left put away"
+    );
+    stop_putting_away(&control);
+}

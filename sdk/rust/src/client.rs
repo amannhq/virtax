@@ -112,7 +112,7 @@ impl Client {
     /// Connects to the control API.
     ///
     /// `api` is the cluster's own API name or one of its control nodes' addresses, such as `api.virtax.example`
-    /// or `10.20.63.10`, whose control nodes are followed to the leader; or `https://` and the name the outside
+    /// or `192.0.2.10`, whose control nodes are followed to the leader; or `https://` and the name the outside
     /// reaches it by, used as one endpoint over TLS.
     ///
     /// # Errors

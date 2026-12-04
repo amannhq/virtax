@@ -161,6 +161,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     if sent.get(&volume).is_some_and(|before| *before >= through) {
                         continue;
                     }
+                    let held = shared.places_held(&shared.parts.cluster.state(), &live);
                     let asked = tokio::time::timeout(
                         TELLING,
                         peer.clone().pushed(wire::PushedRequest {
@@ -169,6 +170,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                             through,
                             at: shared.parts.cluster.position(),
                             left: None,
+                            held,
                         }),
                     )
                     .await
@@ -200,6 +202,38 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             }
         });
         DisksTold { told, stop }
+    }
+
+    /// The places of the pool the live layer `live` of a volume this worker
+    /// writes holds: those its view has this worker holding, and those it
+    /// granted itself that the cluster has not agreed yet.
+    fn places_held(&self, state: &crate::state::State, live: &LayerName) -> Vec<wire::HeldPlace> {
+        let node = self.parts.cluster.node();
+        let mut places: Vec<(String, u64)> = state
+            .layers
+            .get(live)
+            .map(|layer| {
+                layer
+                    .segments
+                    .iter()
+                    .filter(|placed| placed.by == *node)
+                    .map(|placed| (placed.on.0.clone(), placed.at))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for placed in self
+            .parts
+            .cluster
+            .granted_to(&crate::state::AnyLayer::Disk(live.clone()))
+        {
+            places.push((placed.on.0.clone(), placed.at));
+        }
+        places.sort();
+        places.dedup();
+        places
+            .into_iter()
+            .map(|(pool, at)| wire::HeldPlace { pool, at })
+            .collect()
     }
 
     /// Tells `to` where each released disk of `id` was let go, and waits
@@ -240,6 +274,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                                 })
                                 .collect(),
                         }),
+                        held: Vec::new(),
                     })
                     .await
                     .map_err(|status| {
@@ -347,12 +382,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             self.parts.link.order(Order::Follow {
                 volume: volume.clone(),
                 through: (request.through > 0).then_some(request.through),
-                held: request.left.as_ref().map_or_else(Vec::new, |left| {
-                    left.held
-                        .iter()
-                        .map(|place| (PoolVolumeName::from(place.pool.as_str()), place.at))
-                        .collect()
-                }),
+                held: request
+                    .left
+                    .as_ref()
+                    .map_or(&request.held, |left| &left.held)
+                    .iter()
+                    .map(|place| (PoolVolumeName::from(place.pool.as_str()), place.at))
+                    .collect(),
             });
             self.until_heard(
                 DISKS,

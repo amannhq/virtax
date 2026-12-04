@@ -309,12 +309,15 @@ pub type Usages = Arc<Mutex<BTreeMap<String, Usage>>>;
 pub type Seen = Arc<Mutex<BTreeMap<String, std::time::Instant>>>;
 /// What holds each node up, as it last said, by name.
 pub type Helds = Arc<Mutex<BTreeMap<String, String>>>;
+/// What each node, member or not yet, last said its build applies, by name.
+pub type Said = Arc<Mutex<BTreeMap<String, crate::proto::Applies>>>;
 
 pub struct Nodes {
     proposer: Arc<Proposer>,
     usage: Usages,
     seen: Seen,
     helds: Helds,
+    said: Said,
     ranges: Vec<crate::configuration::RangeConfig>,
     repository: Arc<crate::Repository>,
     builds: Mutex<std::collections::HashSet<(String, String)>>,
@@ -631,6 +634,12 @@ impl Nodes {
         }
     }
 
+    fn told_applies(&self, from: &str, applies: Option<crate::proto::Applies>) {
+        if let (Some(applies), Ok(mut said)) = (applies, self.said.lock()) {
+            said.insert(from.to_owned(), applies);
+        }
+    }
+
     fn told_held(&self, from: &str, held: Option<String>) {
         if let Ok(mut helds) = self.helds.lock() {
             match held.filter(|held| !held.is_empty()) {
@@ -718,6 +727,7 @@ impl nodes_server::Nodes for Nodes {
         let request = request.into_inner();
         self.saw(&request.from);
         self.told_held(&request.from, request.held.clone());
+        self.told_applies(&request.from, request.applies);
         self.built(&request.from, &request.build);
         self.record_build(&request.from, &request.build, request.applies)
             .await;
@@ -846,6 +856,7 @@ impl nodes_server::Nodes for Nodes {
         let request = request.into_inner();
         self.saw(&request.from);
         self.told_held(&request.from, request.held.clone());
+        self.told_applies(&request.from, request.applies);
         self.built(&request.from, &request.build);
         self.record_build(&request.from, &request.build, request.applies)
             .await;
@@ -883,6 +894,7 @@ pub(crate) fn nodes(
     usage: Usages,
     seen: Seen,
     helds: Helds,
+    said: Said,
     ranges: Vec<crate::configuration::RangeConfig>,
     repository: Arc<crate::Repository>,
 ) -> Nodes {
@@ -891,6 +903,7 @@ pub(crate) fn nodes(
         usage,
         seen,
         helds,
+        said,
         ranges,
         repository,
         builds: Mutex::default(),

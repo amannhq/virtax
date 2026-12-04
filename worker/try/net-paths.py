@@ -251,7 +251,7 @@ def answers(reply):
 
 
 def dns(server, name, want, seconds, rate="0"):
-    rate = float(rate)
+    rate = float(rate) if rate else 0.0
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(1)
     end = time.monotonic() + float(seconds)

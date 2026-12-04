@@ -1,0 +1,17 @@
+#!/bin/sh
+# The C compiler ./check gives cargo for aarch64-apple-darwin: Zig's clang
+# with the macOS headers Zig carries, as Linux has no Apple SDK. Drops the
+# target flags cc-rs adds for Apple targets (-arch, --target,
+# -mmacosx-version-min): Zig takes its own.
+set -eu
+skip=0
+for arg do
+    shift
+    if [ "$skip" = 1 ]; then skip=0; continue; fi
+    case "$arg" in
+    -arch | -target) skip=1 ;;
+    --target=* | -mmacosx-version-min=*) ;;
+    *) set -- "$@" "$arg" ;;
+    esac
+done
+exec zig cc -target aarch64-macos "$@"
