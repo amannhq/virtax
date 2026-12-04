@@ -1,0 +1,613 @@
+#!/usr/bin/env python3
+"""The nightly stage `operations`: how long each operation a person waits for takes on staging, timed as a caller on
+the control host sees it, from the call until the thing is true (for anything that starts a machine: until its guest
+answers an exec, or for an efi machine, until its serial console offers a login). Each is done several times on the
+same images and sizes every night, so that nights compare; a figure is the median, with the worst and the number of
+runs beside it.
+
+What it times, in this order (a part is left out when the budget has no room for it, and the notes say so):
+  image_prepare_seconds      a disk from an OCI image the cluster has never seen: alpine 3.21 with one more layer of
+                             128 MiB of random bytes, made and pushed to the registry on ctl-0 this very run, so its
+                             digest is new every night; the image's own blobs are deleted from the registry after.
+  cold_boot_oci_seconds      a machine (1 cpu, 2 GiB) made from a disk of alpine 3.21, until its guest answers
+  exec_first_ms, exec_ms     the first exec on a machine that runs and has had none, and the next ones
+  pause_ms, resume_ms
+  stop_seconds, start_seconds
+  hibernate_seconds, wake_seconds            a 2 GiB machine; its memory is checked after each wake
+  capture_seconds, start_from_point_seconds  a point of a running machine until it is ready; a machine from a copy
+                                             of its boot disk, checked to hold the point's file and memory
+  move_seconds               a live move of an idle 2 GiB machine, call to done
+  resize_seconds             one more processor and 1 GiB more memory to a running machine, until its guest sees them
+  disk_create_seconds, plug_seconds, unplug_seconds   a 10 GiB disk; plugged until the guest sees the device
+  disk_copy_seconds          a 10 GiB disk with 2 GiB written, checked by the copy's last 64 MiB
+  hibernate_seconds_8g, wake_seconds_8g      an 8 GiB machine with 6 GiB of its memory written, checked after wake
+  cold_boot_efi_seconds      Debian 12 (nocloud, from ctl-0's EFI image server) booted by the firmware
+  remove_seconds             a stopped machine removed, until it is gone
+Beside them: disk_from_image_seconds (a disk of an image already prepared), create_until_running_seconds,
+point_disk_copy_seconds, disk_from_url_seconds (the EFI image), stop_force_seconds.
+
+    operations --out DIR --budget SECONDS --run RUN
+    operations --cleanup --run RUN
+"""
+
+import json
+import os
+import shlex
+import statistics
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nightly  # noqa: E402
+
+IMAGE = "docker.io/library/alpine:3.21"
+REGISTRY = "10.20.63.10:5000"
+REPOSITORY = "virtax-nightly/prepare"
+CRANE = "/var/tmp/virtax-registry/crane"
+EFI_IMAGE = "http://10.20.63.10:8090/debian-12-nocloud-amd64.raw"
+RANDOM_LAYER = 128 << 20
+PATIENCE = 240
+SEED = 64 << 20
+
+
+class Gave(Exception):
+    """An operation did not give what it should."""
+
+
+def put(stage, name, values, unit):
+    """A figure: the median of VALUES, with the worst and how many runs."""
+    if not values:
+        return
+    scale = 1000.0 if unit == "ms" else 1.0
+    shown = [value * scale for value in values]
+    stage.figures[name] = {
+        "value": round(statistics.median(shown), 3),
+        "unit": unit,
+        "better": "lower",
+        "worst": round(max(shown), 3),
+        "runs": len(shown),
+    }
+    stage.say(f"figure {name}: {stage.figures[name]}")
+
+
+class Operations:
+    def __init__(self, stage):
+        self.stage = stage
+        self.label = stage.label
+        self.images = []
+        self.counter = 0
+
+    # vx, on ctl-0.
+    def call(self, *args, timeout=PATIENCE, as_json=True):
+        ok, answer, began, ended = self.stage.vx_at(*args, timeout=timeout, as_json=as_json)
+        if began is None:
+            raise nightly.Failed(f"{nightly.CONTROL} did not answer for vx {' '.join(map(str, args))}")
+        return ok, answer, began, ended
+
+    def must(self, *args, timeout=PATIENCE, as_json=True):
+        ok, answer, began, ended = self.call(*args, timeout=timeout, as_json=as_json)
+        if not ok:
+            raise Gave(f"vx {' '.join(map(str, args[:3]))}: {answer}")
+        return answer, began, ended
+
+    def name(self, what):
+        self.counter += 1
+        return f"nightly-{self.stage.run}-{what}-{self.counter}"
+
+    def inside(self, machine, script, timeout=120):
+        """SCRIPT run by sh in MACHINE: (ok, what it wrote, one line)."""
+        ok, said, _, _ = self.call("machine", "exec", machine, "--no-terminal", "--", "sh", "-c", script,
+                                   timeout=timeout, as_json=False)
+        return ok, said.strip()
+
+    def through(self, call, until, kind=None, timeout=PATIENCE):
+        """vx CALL, then the shell test UNTIL again and again until it holds, in one go on the control host, so
+        that no ssh from here falls between them: (answer, seconds from the call until UNTIL held). UNTIL may use
+        $V (vx) and $id (the id in CALL's answer). The id is kept as a KIND when KIND is given."""
+        words = " ".join(shlex.quote(str(word)) for word in call)
+        script = (
+            f"source ~/virtax-env; V={shlex.quote(self.stage.vx_path)}; b=$(date +%s.%N); "
+            f"out=$($V --json {words}); rc=$?; printf '%s\\n' \"$out\"; [ $rc -eq 0 ] || exit $rc; "
+            f"id=$(printf '%s' \"$out\" | jq -r '.id // empty'); end=$((SECONDS + {timeout})); "
+            f"until ( {until} ) >/dev/null 2>&1; do "
+            f"[ $SECONDS -lt $end ] || {{ echo 'nightly-clock timeout' >&2; exit 124; }}; sleep 0.02; done; "
+            f"echo \"nightly-clock $b $(date +%s.%N)\" >&2"
+        )
+        status, out, err = nightly.ssh(nightly.CONTROL, script, timeout=timeout + 120)
+        try:
+            answer = json.loads(out) if out.strip() else {}
+        except ValueError:
+            answer = {}
+        if kind and isinstance(answer, dict) and answer.get("id"):
+            self.stage.keep(kind, answer["id"])
+        clock = [line for line in err.splitlines() if line.startswith("nightly-clock ")]
+        if status != 0 or not clock or len(clock[-1].split()) != 3:
+            said = " ".join((out + " " + err).split())[:400]
+            if status == 124:
+                raise Gave(f"vx {' '.join(map(str, call[:3]))}: not true within {timeout} s: {until}")
+            raise Gave(f"vx {' '.join(map(str, call[:3]))}: {said}")
+        _, began, ended = clock[-1].split()
+        return answer, float(ended) - float(began)
+
+    @staticmethod
+    def answering(machine="$id"):
+        return f"$V machine exec {machine} --no-terminal -- true"
+
+    def phase(self, machine):
+        ok, answer, _, _ = self.call("machine", "get", machine, timeout=60)
+        return answer.get("phase") if ok and isinstance(answer, dict) else None
+
+    def disk_from_image(self, image):
+        """A disk of IMAGE, labelled and kept: (id, seconds from the call until it is ready)."""
+        answer, seconds = self.through(["disk", "from-image", image, "--name", self.name("disk"), "--label",
+                                        self.label], "$V disk wait $id", "disk", timeout=900)
+        return answer["id"], seconds
+
+    def disk_empty(self, size):
+        answer, seconds = self.through(["disk", "create", size, "--name", self.name("disk"), "--label", self.label],
+                                       "$V disk wait $id", "disk", timeout=600)
+        return answer["id"], seconds
+
+    def machine(self, disk, *extra, memory="2G"):
+        """A machine on DISK, labelled and kept: (id, seconds from the call until its guest answers)."""
+        answer, seconds = self.through(["machine", "create", disk, "--name", self.name("machine"), "--label",
+                                        self.label, "--memory", memory, *extra, "--", "sleep", "infinity"],
+                                       self.answering(), "machine")
+        return answer["id"], seconds
+
+    def running(self, memory="2G", *extra):
+        """A machine of alpine that answers: its id."""
+        disk, _ = self.disk_from_image(IMAGE)
+        machine, _ = self.machine(disk, *extra, memory=memory)
+        return machine
+
+    def blocks(self, machine):
+        ok, said = self.inside(machine, "ls /sys/block | grep -c '^vd'")
+        return int(said) if ok and said.isdigit() else None
+
+    # The image the cluster has never seen.
+    def make_image(self, n):
+        ref = f"{REGISTRY}/{REPOSITORY}:{self.stage.run}-{n}"
+        work = f"/var/tmp/virtax-nightly-operations-{self.stage.run}-{n}"
+        command = (
+            f"set -e; rm -rf {work}; mkdir -p {work}/layer/nightly; cd {work}; "
+            f"echo {shlex.quote(ref)} > layer/nightly/run; date -u +%FT%TZ >> layer/nightly/run; "
+            f"head -c {RANDOM_LAYER} /dev/urandom > layer/nightly/random; tar cf layer.tar -C layer nightly; "
+            f"{CRANE} append --insecure -b {IMAGE} -f layer.tar -t {shlex.quote(ref)} >/dev/null; "
+            f"{CRANE} manifest --insecure {shlex.quote(ref)} | jq -c '[.config.size + ([.layers[].size] | add), "
+            f".config.digest, ([.layers[].digest] | .[1:])]'; cd /; rm -rf {work}"
+        )
+        status, out, err = nightly.ssh(nightly.CONTROL, command, timeout=600)
+        if status != 0:
+            raise Gave(f"the image {ref} is not made: {' '.join(err.split())[:300]}")
+        self.images.append(ref)
+        size = int(out.strip().split(",")[0].lstrip("["))
+        return ref, size
+
+    # Each part.
+    def image_prepare(self):
+        times, sizes = [], []
+        for n in (1, 2, 3):
+            ref, size = self.make_image(n)
+            sizes.append(size)
+            disk, seconds = self.disk_from_image(ref)
+            ok, answer, _, _ = self.call("disk", "get", disk, timeout=60)
+            image = (answer.get("says") or {}).get("image") if ok and isinstance(answer, dict) else None
+            self.stage.check(f"image prepared {n}", ok and answer.get("ready") and image == ref,
+                             f"{ref}: {seconds:.1f} s, says {image}")
+            times.append(seconds)
+            self.stage.remove("disk", disk)
+        put(self.stage, "image_prepare_seconds", times, "s")
+        self.stage.notes.append(
+            f"image_prepare: {REGISTRY}/{REPOSITORY}:{self.stage.run}-N, {IMAGE} plus a fresh layer of 128 MiB of "
+            f"random bytes ({max(sizes) / 2**20:.0f} MiB compressed), made this run so its digest is new.")
+
+    def cold_boot_oci(self):
+        boots, disks = [], []
+        self.oci = []
+        for _ in range(5):
+            disk, seconds = self.disk_from_image(IMAGE)
+            disks.append(seconds)
+            machine, seconds = self.machine(disk)
+            boots.append(seconds)
+            self.oci.append(machine)
+        put(self.stage, "cold_boot_oci_seconds", boots, "s")
+        put(self.stage, "disk_from_image_seconds", disks, "s")
+        self.stage.check("cold boot oci answers", len(boots) == 5, f"{len(boots)} of 5")
+
+    def exec_first(self):
+        first, later, created = [], [], []
+        self.idle = []
+        for _ in range(3):
+            disk, _ = self.disk_from_image(IMAGE)
+            answer, began, ended = self.must("machine", "create", disk, "--name", self.name("machine"), "--label",
+                                             self.label, "--memory", "2G", "--wait", "--", "sleep", "infinity")
+            machine = answer["id"]
+            self.stage.keep("machine", machine)
+            created.append(ended - began)
+            self.idle.append(machine)
+            time.sleep(2)
+            _, b, e = self.must("machine", "exec", machine, "--no-terminal", "--", "true", as_json=False)
+            first.append(e - b)
+            for _ in range(5):
+                _, b, e = self.must("machine", "exec", machine, "--no-terminal", "--", "true", as_json=False)
+                later.append(e - b)
+        put(self.stage, "exec_first_ms", first, "ms")
+        put(self.stage, "exec_ms", later, "ms")
+        put(self.stage, "create_until_running_seconds", created, "s")
+
+    def pause_resume(self):
+        machine = self.oci[1]
+        paused, resumed = [], []
+        for _ in range(10):
+            _, b, e = self.must("machine", "pause", machine, "--wait")
+            paused.append(e - b)
+            _, b, e = self.must("machine", "resume", machine, "--wait")
+            resumed.append(e - b)
+        if not self.inside(machine, "true")[0]:
+            raise Gave(f"{machine} does not answer after it was resumed")
+        put(self.stage, "pause_ms", paused, "ms")
+        put(self.stage, "resume_ms", resumed, "ms")
+        self.stage.check("paused and resumed", True, f"{len(paused)} times; it answers after")
+
+    def stop_start(self):
+        machine = self.oci[0]
+        stops, starts = [], []
+        for _ in range(3):
+            _, b, e = self.must("machine", "stop", machine, "--wait")
+            stops.append(e - b)
+            phase = self.phase(machine)
+            if phase != "stopped":
+                raise Gave(f"{machine} is {phase} after a stop")
+            starts.append(self.through(["machine", "start", machine], self.answering(machine))[1])
+        put(self.stage, "stop_seconds", stops, "s")
+        self.stage.notes.append("stop_seconds is a stop with the default 10 s grace; the command (sleep) does not end "
+                                "on TERM, so it shows the grace; stop_force_seconds is a stop with --force.")
+        put(self.stage, "start_seconds", starts, "s")
+        self.stage.check("stopped and started", True, "3 times")
+
+    def marked(self, machine):
+        marker = f"nightly-{self.stage.run}-{time.time_ns()}"
+        ok, _ = self.inside(machine, f"echo {marker} > /dev/shm/marker")
+        if not ok:
+            raise Gave(f"no marker written in {machine}")
+        return marker
+
+    def holds(self, machine, marker):
+        ok, said = self.inside(machine, "cat /dev/shm/marker")
+        return ok and said == marker
+
+    def hibernate_2g(self):
+        machine = self.idle[0]
+        marker = self.marked(machine)
+        slept, woke, kept = [], [], 0
+        for _ in range(5):
+            _, b, e = self.must("machine", "hibernate", machine, "--wait")
+            slept.append(e - b)
+            woke.append(self.through(["machine", "wake", machine], self.answering(machine))[1])
+            kept += self.holds(machine, marker)
+        put(self.stage, "hibernate_seconds", slept, "s")
+        put(self.stage, "wake_seconds", woke, "s")
+        self.stage.check("a woken machine holds its memory", kept == 5, f"{kept} of 5 wakes")
+
+    def capture(self):
+        machine = self.idle[1]
+        marker = self.marked(machine)
+        token = f"pointed-{time.time_ns()}"
+        ok, _ = self.inside(machine, f"echo {token} > /root/pointed && sync")
+        if not ok:
+            raise Gave(f"no file written in {machine}")
+        captures, points = [], []
+        for _ in range(3):
+            answer, seconds = self.through(["machine", "capture", machine, "--name", self.name("point"), "--label",
+                                            self.label], "$V point wait $id", "point", timeout=600)
+            captures.append(seconds)
+            points.append(answer["id"])
+        put(self.stage, "capture_seconds", captures, "s")
+        starts, copies, right = [], [], 0
+        for point in points:
+            answer, _, _ = self.must("point", "get", point)
+            boot = next((disk["disk"] for disk in answer.get("disks", []) if disk.get("name") == "boot"), None)
+            if not boot:
+                raise Gave(f"{point} has no boot disk")
+            copy, seconds = self.through(["disk", "copy", boot, "--name", self.name("disk"), "--label", self.label],
+                                         "$V disk wait $id", "disk", timeout=600)
+            copies.append(seconds)
+            answer, seconds = self.through(["machine", "create", copy["id"], "--point", point, "--name",
+                                            self.name("machine"), "--label", self.label], self.answering(), "machine")
+            started = answer["id"]
+            starts.append(seconds)
+            ok, said = self.inside(started, "cat /root/pointed")
+            right += ok and said == token and self.holds(started, marker)
+            self.stage.remove("machine", started)
+        put(self.stage, "start_from_point_seconds", starts, "s")
+        put(self.stage, "point_disk_copy_seconds", copies, "s")
+        self.stage.check("a machine from a point has the point's disk and memory", right == len(points),
+                         f"{right} of {len(points)}")
+
+    def move(self):
+        machine = self.idle[2]
+        marker = self.marked(machine)
+        moves, moved, kept = [], 0, 0
+        for _ in range(5):
+            before = (self.must("machine", "get", machine)[0]).get("on")
+            _, b, e = self.must("machine", "move", machine, "--wait", timeout=600)
+            moves.append(e - b)
+            after = (self.must("machine", "get", machine)[0]).get("on")
+            moved += before != after
+            kept += self.holds(machine, marker)
+        put(self.stage, "move_seconds", moves, "s")
+        self.stage.check("a moved machine is on the other worker with its memory", moved == 5 and kept == 5,
+                         f"moved {moved} of 5, memory kept {kept} of 5")
+
+    def resize(self):
+        machine = self.running("1G", "--most-cpus", "4", "--most-memory", "4G")
+        times, seen = [], 0
+        for cpus in (2, 3, 4):
+            sees = (f"$V machine exec {machine} --no-terminal -- sh -c "
+                    f"'[ $(nproc) -eq {cpus} ] && [ $(awk \"/MemTotal/ {{print \\$2}}\" /proc/meminfo) -gt "
+                    f"{int((cpus - 0.5) * 2**20)} ]'")
+            try:
+                times.append(self.through(["machine", "resize", machine, "--cpus", cpus, "--memory", f"{cpus}G"],
+                                          sees)[1])
+                seen += 1
+            except Gave as error:
+                self.stage.say(str(error))
+        put(self.stage, "resize_seconds", times, "s")
+        self.stage.check("a resized machine's guest sees its processors and memory", seen == 3, f"{seen} of 3")
+        self.stage.remove("machine", machine)
+
+    @staticmethod
+    def counting(machine, wanted):
+        return f"[ \"$($V machine exec {machine} --no-terminal -- sh -c 'ls /sys/block | grep -c ^vd')\" = {wanted} ]"
+
+    def plug_unplug(self):
+        machine = self.oci[2]
+        creates, plugs, unplugs = [], [], []
+        base = self.blocks(machine)
+        if base is None:
+            raise Gave(f"{machine}'s block devices cannot be counted")
+        for n in range(3):
+            disk, seconds = self.disk_empty("10G")
+            creates.append(seconds)
+            plugs.append(self.through(["machine", "plug", machine, "block", f"extra{n}", disk],
+                                      self.counting(machine, base + 1))[1])
+            unplugs.append(self.through(["machine", "unplug", machine, f"extra{n}"],
+                                        self.counting(machine, base))[1])
+            self.stage.remove("disk", disk)
+        put(self.stage, "disk_create_seconds", creates, "s")
+        put(self.stage, "plug_seconds", plugs, "s")
+        put(self.stage, "unplug_seconds", unplugs, "s")
+        self.stage.check("a plugged disk is seen and an unplugged one is gone", True, "3 times")
+
+    def disk_copy(self):
+        machine = self.oci[2]
+        source, _ = self.disk_empty("10G")
+        self.must("machine", "plug", machine, "block", "source", source, "--mount", "/mnt/source")
+        ok, sum_seed = self.inside(
+            machine,
+            f"for i in $(seq 100); do mountpoint -q /mnt/source && break; sleep 0.1; done; "
+            f"head -c {SEED} /dev/urandom > /tmp/seed && "
+            f"for i in $(seq 32); do cat /tmp/seed; done > /mnt/source/data && sync && md5sum < /tmp/seed | cut -c1-32",
+            timeout=300)
+        if not ok or len(sum_seed) != 32:
+            raise Gave(f"2 GiB not written to {source}: {sum_seed[:200]}")
+        copies, right = [], 0
+        for n in range(2):
+            answer, seconds = self.through(["disk", "copy", source, "--name", self.name("disk"), "--label",
+                                            self.label], "$V disk wait $id", "disk", timeout=900)
+            copy = answer["id"]
+            copies.append(seconds)
+            if n == 0:
+                self.must("machine", "plug", machine, "block", "copy", copy, "--mount", "/mnt/copy")
+                ok, sum_copy = self.inside(
+                    machine,
+                    f"for i in $(seq 100); do mountpoint -q /mnt/copy && break; sleep 0.1; done; "
+                    f"tail -c {SEED} /mnt/copy/data | md5sum | cut -c1-32", timeout=300)
+                right = ok and sum_copy == sum_seed
+                self.must("machine", "unplug", machine, "copy")
+            self.stage.remove("disk", copy)
+        self.must("machine", "unplug", machine, "source")
+        put(self.stage, "disk_copy_seconds", copies, "s")
+        self.stage.check("a copied disk holds what was written", right, "the last 64 MiB of 2 GiB written")
+
+    def hibernate_8g(self):
+        machine = self.running("8G")
+        fill = (f"mount -o remount,size=7g /dev/shm && mkdir -p /dev/shm/fill && "
+                f"head -c {SEED} /dev/urandom > /dev/shm/fill/seed && "
+                f"for i in $(seq 96); do cat /dev/shm/fill/seed; done > /dev/shm/fill/big && md5sum < /dev/shm/fill/seed | cut -c1-32")
+        ok, sum_seed = self.inside(machine, fill, timeout=600)
+        if not ok or len(sum_seed) != 32:
+            raise Gave(f"6 GiB not written in {machine}: {sum_seed[:200]}")
+        chunks = (f"n=0; bad=0; first=; while [ $n -lt 96 ]; do "
+                  f"s=$(dd if=/dev/shm/fill/big bs=1M skip=$((n * 64)) count=64 2>/dev/null | md5sum | cut -c1-32); "
+                  f"[ \"$s\" = {sum_seed} ] || {{ bad=$((bad + 1)); [ -n \"$first\" ] || first=$n; }}; n=$((n + 1)); "
+                  f"done; echo $bad ${{first:--}} $(stat -c %s /dev/shm/fill/big)")
+
+        def differing():
+            ok, said = self.inside(machine, chunks, timeout=300)
+            words = said.split()
+            if not ok or len(words) != 3 or not words[0].isdigit():
+                raise Gave(f"{machine}'s 6 GiB cannot be read back: {said[:300]}")
+            return int(words[0]), words[1], words[2]
+
+        bad, first, size = differing()
+        if bad or size != str(96 * SEED):
+            raise Gave(f"{machine} reads back {bad} of 96 chunks wrong before any hibernation (size {size})")
+        slept, woke, kept = [], [], 0
+        for n in range(3):
+            _, b, e = self.must("machine", "hibernate", machine, "--wait", timeout=900)
+            slept.append(e - b)
+            woke.append(self.through(["machine", "wake", machine], self.answering(machine))[1])
+            bad, first, size = differing()
+            self.stage.say(f"wake {n + 1} of {machine}: {bad} of 96 chunks of 64 MiB differ (first {first}), "
+                           f"size {size}")
+            kept += bad == 0 and size == str(96 * SEED)
+        put(self.stage, "hibernate_seconds_8g", slept, "s")
+        put(self.stage, "wake_seconds_8g", woke, "s")
+        self.stage.check("a woken 8 GiB machine holds the 6 GiB written", kept == 3, f"{kept} of 3 wakes")
+        self.stage.remove("machine", machine)
+
+    def login(self, machine, since):
+        """Seconds from SINCE (time.time) until MACHINE's serial console offers a login."""
+        seen = threading.Event()
+        until = time.monotonic() + PATIENCE
+        while time.monotonic() < until and not seen.is_set():
+            console = subprocess.Popen(
+                nightly.SSH + [nightly.CONTROL, f"source ~/virtax-env && exec {shlex.quote(self.stage.vx_path)} "
+                                                f"machine console {shlex.quote(machine)}"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            when = []
+
+            def follow():
+                tail = b""
+                for chunk in iter(lambda: console.stdout.read1(4096), b""):
+                    tail = (tail + chunk)[-256:]
+                    if b"login:" in tail:
+                        when.append(time.time())
+                        seen.set()
+                        return
+
+            reader = threading.Thread(target=follow, daemon=True)
+            reader.start()
+            while reader.is_alive() and time.monotonic() < until and not seen.is_set():
+                time.sleep(0.05)
+            console.kill()
+            console.wait()
+            if when:
+                return when[0] - since
+            time.sleep(0.3)
+        raise Gave(f"{machine}'s console offers no login within {PATIENCE} s")
+
+    def cold_boot_efi(self):
+        answer, b, _ = self.must("disk", "from-url", EFI_IMAGE, "--name", self.name("disk"), "--label", self.label)
+        disk = answer["id"]
+        self.stage.keep("disk", disk)
+        _, _, e = self.must("disk", "wait", disk, timeout=900)
+        put(self.stage, "disk_from_url_seconds", [e - b], "s")
+        boots = []
+        since = time.time()
+        answer, _, _ = self.must("machine", "create", disk, "--kind", "efi", "--name", self.name("machine"),
+                                 "--label", self.label, "--memory", "2G")
+        machine = answer["id"]
+        self.stage.keep("machine", machine)
+        boots.append(self.login(machine, since))
+        for _ in range(2):
+            self.must("machine", "stop", machine, "--force", "--wait")
+            since = time.time()
+            self.must("machine", "start", machine)
+            boots.append(self.login(machine, since))
+        put(self.stage, "cold_boot_efi_seconds", boots, "s")
+        self.stage.check("an efi machine boots to a login", len(boots) == 3, f"{len(boots)} of 3")
+        self.stage.remove("machine", machine)
+        self.stage.notes.append("cold_boot_efi: Debian 12 nocloud (3 GiB raw from ctl-0's EFI image server), "
+                                "1 cpu, 2 GiB, until its serial console offers a login; then stopped and started twice.")
+
+    def remove(self):
+        times, forced = [], []
+        for machine in self.oci:
+            _, b, e = self.must("machine", "stop", machine, "--force", "--wait")
+            forced.append(e - b)
+            try:
+                times.append(self.through(["machine", "remove", machine], f"! $V machine get {machine}")[1])
+                self.stage.forget("machine", machine)
+            except Gave as error:
+                self.stage.say(str(error))
+        put(self.stage, "remove_seconds", times, "s")
+        put(self.stage, "stop_force_seconds", forced, "s")
+        self.stage.check("a removed machine is gone", len(times) == len(self.oci), f"{len(times)} of {len(self.oci)}")
+
+    def unpush(self):
+        """Deletes this run's images from the registry: their manifests and their own blobs (not the base's)."""
+        left = []
+        for ref in self.images:
+            if not delete_image(ref):
+                left.append(ref)
+        self.images = []
+        return left
+
+
+def delete_image(ref):
+    repository = ref.split("/", 1)[1].rsplit(":", 1)[0]
+    command = (
+        f"set -e; m=$({CRANE} manifest --insecure {shlex.quote(ref)}); "
+        f"{CRANE} delete --insecure {shlex.quote(ref)}; "
+        f"for b in $(echo \"$m\" | jq -r '.config.digest, (.layers[1:][] | .digest)'); do "
+        f"curl -fsS -o /dev/null -X DELETE http://{REGISTRY}/v2/{repository}/blobs/$b; done"
+    )
+    status, _, _ = nightly.ssh(nightly.CONTROL, command, timeout=120)
+    return status == 0
+
+
+def cleanup(stage):
+    """--cleanup beyond the label: this run's images in the registry on ctl-0."""
+    status, out, _ = nightly.ssh(nightly.CONTROL, f"{CRANE} ls --insecure {REGISTRY}/{REPOSITORY}", timeout=60)
+    left = []
+    if status == 0:
+        for tag in out.split():
+            if tag.startswith(f"{stage.run}-"):
+                ref = f"{REGISTRY}/{REPOSITORY}:{tag}"
+                if delete_image(ref):
+                    print(f"removed the image {ref}")
+                else:
+                    left.append(ref)
+    return left
+
+
+PARTS = [
+    ("image_prepare", 45, Operations.image_prepare),
+    ("cold_boot_oci", 40, Operations.cold_boot_oci),
+    ("exec_first", 30, Operations.exec_first),
+    ("pause_resume", 15, Operations.pause_resume),
+    ("stop_start", 60, Operations.stop_start),
+    ("hibernate_2g", 25, Operations.hibernate_2g),
+    ("capture", 30, Operations.capture),
+    ("move", 25, Operations.move),
+    ("resize", 30, Operations.resize),
+    ("plug_unplug", 30, Operations.plug_unplug),
+    ("disk_copy", 40, Operations.disk_copy),
+    ("hibernate_8g", 150, Operations.hibernate_8g),
+    ("cold_boot_efi", 100, Operations.cold_boot_efi),
+    ("remove", 20, Operations.remove),
+]
+NEEDS = {"pause_resume": "oci", "stop_start": "oci", "plug_unplug": "oci", "disk_copy": "oci", "remove": "oci",
+         "hibernate_2g": "idle", "capture": "idle", "move": "idle"}
+
+
+def body(stage):
+    operations = Operations(stage)
+    stage.notes.append(f"Build {stage.sha or 'unknown'}; vx {stage.vx_path}; every figure is the median from the "
+                       f"call until it is true, timed on {nightly.CONTROL}.")
+    only = set(filter(None, os.environ.get("NIGHTLY_OPERATIONS_ONLY", "").split(",")))
+    skipped = []
+    try:
+        for name, estimate, part in PARTS:
+            if only and name not in only:
+                continue
+            need = NEEDS.get(name)
+            if need and not hasattr(operations, need):
+                skipped.append(f"{name} (no {need} machines)")
+                continue
+            if stage.left() < estimate:
+                skipped.append(f"{name} ({stage.left():.0f} s left, {estimate} wanted)")
+                continue
+            began = time.monotonic()
+            stage.say(f"part {name}: begins with {stage.left():.0f} s left")
+            try:
+                part(operations)
+            except Gave as error:
+                stage.check(f"{name} gave what it should", False, str(error))
+            stage.say(f"part {name}: {time.monotonic() - began:.0f} s")
+    finally:
+        left = operations.unpush()
+        stage.left_behind.extend(left)
+    if skipped:
+        stage.notes.append("Left out for the budget or a part before: " + "; ".join(skipped) + ".")
+    return None
+
+
+if __name__ == "__main__":
+    nightly.main("operations", 300, body, cleanup)
