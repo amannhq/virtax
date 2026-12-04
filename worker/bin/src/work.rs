@@ -1527,6 +1527,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     pub async fn work(mut self, stop: CancellationToken) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.shared.parts.paths.vmms)?;
         self.inventory().await?;
+        if self.unanswered.is_empty() {
+            runs::ready(&self.shared.runs);
+        }
         self.asked = self
             .asked
             .take()
@@ -2411,6 +2414,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.shared.forget_receive_locks();
         for socket in std::mem::take(&mut self.unanswered) {
             self.take_in(socket).await;
+        }
+        if self.unanswered.is_empty() {
+            runs::ready(&self.shared.runs);
         }
         let seen = self.shared.parts.cluster.generation();
         let position = self.shared.parts.cluster.position();

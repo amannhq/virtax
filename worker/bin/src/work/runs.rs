@@ -65,6 +65,10 @@ pub struct RunsHere {
     path: Option<PathBuf>,
     /// The position of this worker's view when it was last followed.
     seen: u64,
+    /// The machines' guests this worker holds are known: its promises are
+    /// read and every vmm found when it started has said what it holds.
+    /// Nothing is answered false, nor promised, before.
+    ready: bool,
 }
 
 /// Shared between the worker and whoever answers for it.
@@ -134,6 +138,9 @@ pub fn kept_at(runs: &Runs, path: PathBuf) {
 /// since) promises too, since it has not run the guest since then.
 pub fn answer(runs: &Runs, id: &MachineId, at: Option<u64>, keep: bool) -> Answer {
     let mut here = lock(runs);
+    if !here.ready {
+        return Answer::CannotTell;
+    }
     match here.guests.get(id) {
         Some(Guest::Ran) => Answer::Runs,
         Some(Guest::Starting) => Answer::Starting,
@@ -197,6 +204,18 @@ pub fn started(runs: &Runs, id: &MachineId, ran: bool) {
                 here.guests.remove(id);
             }
         }
+    }
+}
+
+/// This worker knows the guests it holds now: its promises are read and every
+/// vmm it found has said what it holds.
+pub fn ready(runs: &Runs) {
+    let mut here = lock(runs);
+    if !here.ready {
+        here.ready = true;
+        tracing::info!(
+            "this worker knows which guests it holds: it answers whether it runs a machine from now on"
+        );
     }
 }
 
@@ -300,6 +319,12 @@ mod tests {
     #[test]
     fn each_answer_follows_what_this_worker_did_with_the_guest() {
         let runs = Runs::default();
+        assert_eq!(
+            answer(&runs, &id(), None, false),
+            Answer::CannotTell,
+            "nothing is answered before this worker knows its guests"
+        );
+        ready(&runs);
         may_start(&runs, &id(), true).unwrap();
         assert_eq!(answer(&runs, &id(), None, false), Answer::Starting);
         started(&runs, &id(), true);
@@ -346,6 +371,7 @@ mod tests {
         let here = NodeName::from("worker-1");
         let runs = Runs::default();
         kept_at(&runs, file.clone());
+        ready(&runs);
         follow(&runs, || (5, view("worker-0", None)), &here);
         assert_eq!(
             answer(&runs, &id(), Some(20), false),
@@ -371,6 +397,7 @@ mod tests {
         assert!(!promised(&again, &id()), "brought back: it is over");
         assert!(!file.exists(), "and nothing is kept for it");
         let placed = Runs::default();
+        ready(&placed);
         assert_eq!(answer(&placed, &id(), Some(30), false), Answer::DoesNot);
         follow(&placed, || (31, view("worker-1", None)), &here);
         assert!(
