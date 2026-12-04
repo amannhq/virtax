@@ -1,0 +1,109 @@
+#!/bin/bash
+# The host module change of rollout (module_holds, worker_swap with a module, worker_restore), tested with
+# stand-in host commands (rmmod, insmod, systemctl, modinfo, install, worker_up) that only log what they were
+# asked, a fake node directory and a fake staged build, so that nothing here reaches a host or a module: a
+# module that holds nothing is unloaded; one that holds pages put away, regions or layers is refused, says
+# what it holds, and its old programs are put back and started; with no virtax-module-look it is refused;
+# a put-back says what is held and goes on; an unchanged module is not touched.
+#
+# usage: rollout-module-test [ROLLOUT]     prints one line per case, then PASS or FAIL
+#
+# shellcheck disable=SC2016,SC2034 # each case's check is a string run by eval, which reads status there
+set -uo pipefail
+tool=${1:-$(cd "$(dirname "$0")" && pwd)/rollout}
+here=$(mktemp -d)
+stubs=$here/stubs
+mkdir -p "$stubs"
+for cmd in rmmod insmod modinfo; do
+    printf '#!/bin/bash\necho "%s $*" >> "$CALLS"\n' "$cmd" > "$stubs/$cmd"
+done
+printf '#!/bin/bash\nargs=(); while [ $# -gt 0 ]; do case $1 in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac; done\n/usr/bin/install "${args[@]}"\n' > "$stubs/install"
+chmod +x "$stubs"/*
+export PATH=$stubs:$PATH
+eval "$(sed -n '/^module_holds() {/,/^}/p;/^worker_preflight() {/,/^}/p;/^worker_swap() {/,/^}/p;/^worker_restore() {/,/^}/p' "$tool")"
+worker_up() { echo "worker_up $*" >> "$CALLS"; }
+# systemctl only logs, and shows a worker's command line as a host has it.
+systemctl() {
+    echo "systemctl $*" >> "$CALLS"
+    [ "${1:-}" != show ] || echo "argv[]=/node/bin/virtax-worker --config /node/node.toml --pools /node/storage.toml ; ignore_errors=no"
+}
+config_checked() { echo "config_checked $1" >> "$CALLS"; }
+# A vmm always seems to run, and kill only logs: a signal sent shows.
+pids_named() { echo 4242; }
+kill() { echo "kill $*" >> "$CALLS"; }
+
+setup() {
+    local case=$1
+    root=$here/$case && rm -rf "$root" && mkdir -p "$root"
+    node=$root/node && sha=test-$$-$case && new=/var/tmp/virtax-$sha
+    rm -rf "$new" && mkdir -p "$node/bin/assets/init" "$node/run/worker-9/worker" "$new/assets/init"
+    for f in virtax-worker virtax-vmm guest-bzImage firmware.fd; do echo old > "$node/bin/$f"; echo new > "$new/$f"; done
+    echo old-module > "$node/bin/virtax_host.ko"; echo new-module > "$new/virtax_host.ko"
+    mkdir -p "$node/bin/assets/init/abc123"
+    (cd "$new" && sha256sum virtax-worker virtax-vmm guest-bzImage firmware.fd virtax_host.ko > SHA256SUMS)
+    echo "[own]" > "$node/run/worker-9/worker/node.toml"
+    export CALLS=$root/calls && : > "$CALLS"
+}
+look() { printf '#!/bin/bash\necho %q\n' "$1" > "$2/virtax-module-look"; chmod +x "$2/virtax-module-look"; }
+result() { local name=$1 want=$2; if eval "$want"; then echo "PASS $name"; else echo "FAIL $name"; echo "  calls: $(tr '\n' ';' < "$CALLS")"; failed=1; fi; }
+failed=0
+
+setup empty; look '{"abi":2,"in_memory":0,"put_away":0,"room":549755813888,"layers":0,"regions":0}' "$new"
+( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1
+result "a module holding nothing is unloaded" 'grep -q "^rmmod virtax_host" "$CALLS" && grep -q "^insmod" "$CALLS"'
+
+setup held; look '{"abi":2,"in_memory":4096,"put_away":8192,"room":1,"layers":1,"regions":1}' "$new"
+( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a module holding something is refused: exit 1, no rmmod, no insmod" '[ $status = 1 ] && ! grep -q "^rmmod" "$CALLS" && ! grep -q "^insmod" "$CALLS"'
+result "the refusal says what is held" 'grep -q "REFUSED on worker-9" "$root/out" && grep -q "put_away\":8192" "$root/out"'
+result "the old programs are put back and started" 'grep -q "^worker_up worker-9 .* before" "$CALLS" && [ "$(cat "$node/bin/virtax-worker")" = old ] && [ "$(cat "$node/bin/virtax_host.ko")" = old-module ]'
+result "a swap refused late signals no vmm" '! grep -q "^kill" "$CALLS"'
+
+setup early; look '{"abi":2,"in_memory":4096,"put_away":8192,"room":1,"layers":1,"regions":1}' "$node/bin"
+( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a swap is refused in the preflight, before anything is stopped or replaced" '[ $status = 1 ] && grep -q "REFUSED on worker-9" "$root/out" && grep -q "put_away\":8192" "$root/out" && ! grep -qE "^(rmmod|insmod|systemctl stop)" "$CALLS" && [ "$(cat "$node/bin/virtax-worker")" = old ] && [ "$(cat "$node/bin/virtax_host.ko")" = old-module ]'
+result "a swap refused early signals no vmm" '! grep -q "^kill" "$CALLS"'
+
+setup earlybuild; look '{"abi":2,"in_memory":0,"put_away":4096,"room":1,"layers":0,"regions":0}' "$new"
+( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "the preflight uses the build's look when the host has none" '[ $status = 1 ] && grep -q "put_away\":4096" "$root/out"'
+
+setup earlyempty; look '{"abi":2,"in_memory":0,"put_away":0,"room":1,"layers":0,"regions":0}' "$node/bin"
+( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a module that holds nothing passes the preflight" '[ $status = 0 ] && grep -q "preflight on worker-9" "$root/out"'
+
+setup earlysame; look '{"abi":2,"in_memory":0,"put_away":4096,"room":1,"layers":1,"regions":1}' "$node/bin"; cp "$new/virtax_host.ko" "$node/bin/virtax_host.ko"
+( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "the preflight does not look when the module would not change" '[ $status = 0 ] && ! grep -q "holds:" "$root/out"'
+
+setup layers; look '{"abi":2,"in_memory":0,"put_away":0,"room":1,"layers":2,"regions":0}' "$new"
+( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a layer held alone is refused" '[ $status = 1 ] && ! grep -q "^rmmod" "$CALLS"'
+
+setup nolook
+( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "with no look anywhere, and no module to ask, it is refused" '[ $status = 1 ] && ! grep -q "^rmmod" "$CALLS" && grep -q "does not read" "$root/out"'
+
+setup oldlook; look '{"abi":1,"in_memory":0,"put_away":0,"room":0,"layers":0,"regions":0}' "$node/bin"
+( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1
+result "the build's look is used, or the old one kept in place when the build has none" 'grep -q "^rmmod virtax_host" "$CALLS"'
+
+setup putback; look '{"abi":2,"in_memory":0,"put_away":4096,"room":1,"layers":1,"regions":1}' "$new"
+mkdir -p "$node/bin/before-$sha-1"; for f in virtax-worker virtax-vmm guest-bzImage firmware.fd; do cp "$node/bin/$f" "$node/bin/before-$sha-1/"; done
+echo older-module > "$node/bin/before-$sha-1/virtax_host.ko"; cp "$new/virtax-module-look" "$node/bin/"
+( worker_restore worker-9 "$node" "$sha" ) > "$root/out" 2>&1
+result "a put-back says what is held and goes on" 'grep -q "putting worker-9.s module back with that held" "$root/out" && grep -q "^rmmod virtax_host" "$CALLS" && grep -q "^insmod" "$CALLS"'
+result "a put-back a person orders still ends the vmms left" 'grep -q "^kill -TERM 4242" "$CALLS"'
+
+setup unchanged; look '{"abi":2,"in_memory":0,"put_away":4096,"room":1,"layers":1,"regions":1}' "$new"; cp "$new/virtax_host.ko" "$node/bin/virtax_host.ko"
+( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1
+result "the same module is not touched, held or not" '! grep -q "^rmmod" "$CALLS"'
+
+rm -rf /var/tmp/virtax-test-$$-*
+rm -rf "$here"
+if [ $failed = 0 ]; then
+    echo PASS
+else
+    echo FAIL
+    exit 1
+fi
