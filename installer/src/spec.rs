@@ -81,6 +81,9 @@ pub struct ClusterConfig {
     pub dead_after: Option<u64>,
     /// Seconds a moved machine's existing outbound connections keep forwarding via its old worker (defaults to 3600)
     pub left_behind: Option<u64>,
+    /// Seconds every node must have been able to apply newer rules before the leader raises the cluster's rules to
+    /// them (defaults to 3600; 0 raises at once)
+    pub raise_after: Option<u64>,
     /// Optional host services (`[[cluster.host_services]]`)
     #[serde(default)]
     pub host_services: Vec<toml::Value>,

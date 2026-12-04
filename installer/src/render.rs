@@ -157,6 +157,15 @@ fn build_common_table(
             ),
         );
     }
+    if let Some(raise_after) = spec.cluster.raise_after {
+        common.insert(
+            "raise_after".to_owned(),
+            toml::Value::Integer(
+                i64::try_from(raise_after)
+                    .context("cluster.raise_after exceeds TOML integer range")?,
+            ),
+        );
+    }
     if let Some(left_behind) = spec.cluster.left_behind {
         common.insert(
             "left_behind".to_owned(),

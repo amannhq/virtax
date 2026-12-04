@@ -221,17 +221,30 @@ impl Service for Api {
             .iter()
             .map(|control| control.name.to_string())
             .collect();
-        let raise = virtax_cluster::rules::raise(&state, &names).map(|raise| Raise {
-            to: raise.to,
-            waits_for: raise
-                .waits_for
-                .into_iter()
-                .map(|waiting| RaiseWaitsFor {
-                    node: waiting.node,
-                    applies: waiting.applies,
-                })
-                .collect(),
-        });
+        let after = std::time::Duration::from_secs(self.cluster.common().raise_after.0);
+        let raise = match virtax_cluster::rules::raise(&state, &names) {
+            Some(raise) => Some(Raise {
+                to: raise.to,
+                waits_for: raise
+                    .waits_for
+                    .into_iter()
+                    .map(|waiting| RaiseWaitsFor {
+                        node: waiting.node,
+                        applies: waiting.applies,
+                    })
+                    .collect(),
+                due: None,
+            }),
+            None => virtax_cluster::rules::raisable(&state, &names).map(|to| Raise {
+                to,
+                waits_for: Vec::new(),
+                due: self
+                    .raise
+                    .due(to, after)
+                    .filter(|_| self.cluster.is_leader())
+                    .map(prost_types::Timestamp::from),
+            }),
+        };
         Ok(Response::new(VersionAnswer {
             build: String::from(build),
             differing,

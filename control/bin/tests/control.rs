@@ -36,6 +36,10 @@ fn start(config: &Path) -> Running {
 }
 
 fn configure(directory: &Path, address: Ipv4Addr) -> std::path::PathBuf {
+    configure_with(directory, address, "")
+}
+
+fn configure_with(directory: &Path, address: Ipv4Addr, more: &str) -> std::path::PathBuf {
     let config = directory.join("control.toml");
     std::fs::write(
         &config,
@@ -47,6 +51,7 @@ fn configure(directory: &Path, address: Ipv4Addr) -> std::path::PathBuf {
             node_key = "node-key"
             dead_after = 2
             ranges = [{{ name = "ports", use = "ports", blocks = ["10.99.0.0/30"] }}]
+            {more}
 
             [own]
             name = "ctl-0"
@@ -602,4 +607,86 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
     })
     .await
     .expect("the test finishes within two minutes");
+}
+
+#[tokio::test]
+async fn the_leader_raises_the_rules_once_every_node_could_apply_them_for_the_time_given_and_says_when()
+ {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let directory = tempfile::tempdir().unwrap();
+        let address = loopback();
+        let config = configure_with(directory.path(), address, "raise_after = 4");
+        let mut running = start(&config);
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        let proof = common::operator(&config).await;
+        led(&api, &proof).await;
+        let key: NodeKey = toml::Value::String("node-key".to_owned())
+            .try_into()
+            .unwrap();
+        let nodes_at = tcp(&mut running, SocketAddr::new(address.into(), ports::NODES)).await;
+        let mut up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
+        let mut cluster = ClusterClient::with_interceptor(api.clone(), proof.clone());
+        let newer = virtax_cluster::proto::Applies { from: 1, to: 2 };
+        cluster
+            .join(cluster::JoinRequest {
+                node: Some(Learner {
+                    kind: Some(learner::Kind::Worker(Worker {
+                        name: "worker-0".to_owned(),
+                        at: "127.0.0.1".to_owned(),
+                    })),
+                }),
+                applies: Some(newer),
+            })
+            .await
+            .unwrap();
+        let mut said_due = None;
+        let raised = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                up.usage(UsageRequest {
+                    from: "worker-0".to_owned(),
+                    build: virtax_cluster::BUILD.to_owned(),
+                    applies: Some(newer),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+                let version = cluster
+                    .version(cluster::VersionRequest {})
+                    .await
+                    .unwrap()
+                    .into_inner();
+                match &version.raise {
+                    Some(raise) if raise.waits_for.is_empty() => {
+                        assert_eq!(version.rules, 1, "not raised before it is due");
+                        if let Some(due) = raise.due {
+                            let due = std::time::UNIX_EPOCH
+                                + Duration::new(due.seconds as u64, due.nanos as u32);
+                            let ahead = due
+                                .duration_since(std::time::SystemTime::now())
+                                .unwrap_or_default();
+                            assert!(ahead <= Duration::from_secs(5), "due {ahead:?} ahead");
+                            said_due.get_or_insert(due);
+                        }
+                    }
+                    Some(_) => {}
+                    None if version.rules == 2 => return version,
+                    None => {}
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("the rules are raised in time");
+        let due = said_due.expect("version said when the raise was due before it came");
+        assert!(
+            std::time::SystemTime::now() >= due,
+            "the raise came no sooner than it was due"
+        );
+        assert_eq!(
+            raised.raise, None,
+            "nothing is due once the rules are agreed"
+        );
+    })
+    .await
+    .expect("the test ends in time");
 }

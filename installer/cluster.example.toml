@@ -47,6 +47,10 @@ name_servers = ["1.1.1.1", "8.8.8.8"]
 # sessions_last = 2592000          # console/OIDC session TTL (default: 30 days)
 # dead_after = 30                  # heartbeat timeout before marking a node dead (default: 30)
 # left_behind = 3600               # how long a moved VM's outbound flows stay forwarded via its old worker (default: 3600)
+# raise_after = 3600               # how long every node must have been able to apply newer rules before the leader
+#                                  # raises the cluster's rules to them, after which no node can be given the build
+#                                  # before again; 0 raises at once (default: 3600). A node of a release from before
+#                                  # this key refuses a configuration that has it: set it once every node runs one.
 
 # Public IP ranges that Virtax allocates when users expose VMs via the CLI (`vx`),
 # web console, or TypeScript SDK:

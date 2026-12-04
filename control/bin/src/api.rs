@@ -16,6 +16,7 @@ pub struct Api {
     pub events: Arc<crate::events::Log>,
     pub workers: crate::channels::Channels,
     pub stop: tokio_util::sync::CancellationToken,
+    pub raise: Arc<crate::build::Watch>,
 }
 
 impl Api {
@@ -26,6 +27,7 @@ impl Api {
             events: Arc::default(),
             workers: crate::channels::Channels::default(),
             stop: tokio_util::sync::CancellationToken::new(),
+            raise: Arc::default(),
         }
     }
 

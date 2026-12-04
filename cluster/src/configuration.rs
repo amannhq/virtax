@@ -402,6 +402,11 @@ pub struct Common {
     pub dead_after: Seconds,
     #[serde(default = "an_hour")]
     pub left_behind: Seconds,
+    /// How long every node must have been able to apply newer rules, without
+    /// a break, before the leader raises the cluster's rules to them. An hour
+    /// when not given; no wait at all when zero.
+    #[serde(default = "an_hour")]
+    pub raise_after: Seconds,
     /// How long a moving machine is held still for the switch, in seconds
     /// (a fraction, such as 0.05): what the rounds aim at. 50 milliseconds
     /// when not given.

@@ -384,6 +384,7 @@ fn renders_cluster_timing_acme_eab_and_services_into_node_configs() {
 sessions_last = 86400
 dead_after = 15
 left_behind = 900
+raise_after = 0
 default_issuer = "zerossl"
 
 [[cluster.issuers]]
@@ -428,6 +429,7 @@ at = "10.0.0.1"
     assert_eq!(cfg.common.sessions_last, Seconds(86400));
     assert_eq!(cfg.common.dead_after, Seconds(15));
     assert_eq!(cfg.common.left_behind, Seconds(900));
+    assert_eq!(cfg.common.raise_after, Seconds(0));
     assert_eq!(cfg.common.issuers.len(), 2);
     match &cfg.common.issuers[0] {
         Issuer::Acme(acme) => match acme.account.as_ref().expect("file account") {
