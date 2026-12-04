@@ -200,6 +200,7 @@ def question(name, ident):
 
 def answers(reply):
     ident, flags, qd, an, _, _ = struct.unpack(">HHHHHH", reply[:12])
+    kinds = []
     at = 12
     for _ in range(qd):
         while reply[at]:
@@ -214,11 +215,12 @@ def answers(reply):
                 at += reply[at] + 1
             at += 1
         kind, _, _, length = struct.unpack(">HHIH", reply[at : at + 10])
+        kinds.append(kind)
         at += 10
         if kind == 1 and length == 4:
             found.append(socket.inet_ntoa(reply[at : at + 4]))
         at += length
-    return ident, flags & 0xF, found
+    return ident, flags & 0xF, found, kinds
 
 
 def dns(server, name, want, seconds):
@@ -227,6 +229,7 @@ def dns(server, name, want, seconds):
     end = time.monotonic() + float(seconds)
     began = time.monotonic()
     asked = answered = wrong = failed = 0
+    why = {}
     while time.monotonic() < end:
         ident = random.randrange(65536)
         asked += 1
@@ -234,13 +237,16 @@ def dns(server, name, want, seconds):
             s.sendto(question(name, ident), (server, 53))
             while True:
                 reply, _ = s.recvfrom(4096)
-                got, code, found = answers(reply)
+                got, code, found, kinds = answers(reply)
                 if got == ident:
                     break
         except (OSError, struct.error, IndexError):
             failed += 1
             continue
         answered += 1
+        if not found and want != "none":
+            key = "rcode%d:%s" % (code, ",".join(str(k) for k in kinds) or "empty")
+            why[key] = why.get(key, 0) + 1
         if want == "none":
             wrong += 1 if found else 0
         elif want == "any":
@@ -248,7 +254,8 @@ def dns(server, name, want, seconds):
         else:
             wrong += 0 if want in found else 1
     took = time.monotonic() - began
-    print(f"rate {asked / took:.0f} answered {answered} wrong {wrong} failed {failed}")
+    print(f"rate {asked / took:.0f} answered {answered} wrong {wrong} failed {failed}"
+          + (" without_address " + ";".join(f"{k}={v}" for k, v in sorted(why.items())) if why else ""))
 
 
 def iperf(path):
