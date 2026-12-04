@@ -1,4 +1,3 @@
-use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 use tempfile::TempDir;
@@ -367,17 +366,13 @@ fn run_service_convergence_with_vmm(
             active_units.join("|")
         )
     };
-    let systemctl = bin.join("systemctl");
-    std::fs::write(
-        &systemctl,
-        format!(
+    crate::stubs::executable(
+        &bin.join("systemctl"),
+        &format!(
             "#!/bin/sh\nif [ \"$1\" = \"is-active\" ]; then\n    {active_case}\nfi\necho \"$*\" >> {}\nexit 0\n",
             log.display()
         ),
-    )
-    .expect("write stub systemctl");
-    std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod stub systemctl");
+    );
 
     let mut restart_invocations = String::new();
     for flag in restart_flags {
