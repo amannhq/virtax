@@ -21,6 +21,7 @@ fn joined(index: u64) -> EntryOf<Types> {
                     name: format!("w{index}"),
                     at: format!("10.0.0.{index}"),
                     kind: proto::NodeKind::Worker as i32,
+                    applies: None,
                 })),
             }
             .encode_to_vec(),

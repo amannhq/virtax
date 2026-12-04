@@ -440,11 +440,26 @@ async fn a_replay_refuses_a_log_purged_past_the_kept_state_and_replays_a_whole_o
             ))
             .await
             .expect("applied up to 3");
-        machine.keep().expect("kept at 3");
+        machine.keep().expect("kept at 3, the replay base");
+        machine
+            .apply(tokio_stream::iter(
+                entries(5)[3..]
+                    .iter()
+                    .cloned()
+                    .map(|entry| Ok((entry, None))),
+            ))
+            .await
+            .expect("applied up to 5");
+        machine.keep().expect("kept at 5");
     }
-    let (at, state) = super::super::replay(&keep)
+    let (from, at, state) = super::super::replay(&keep)
         .await
         .expect("a whole log replays");
+    assert_eq!(
+        from,
+        Some(3),
+        "it starts from the replay base, not the kept state"
+    );
     assert_eq!(at, 6);
     assert_eq!(names(&state), ["w1", "w2", "w3", "w4", "w5", "w6"]);
     {
